@@ -6616,6 +6616,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -6626,6 +6627,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -6636,6 +6638,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -6646,6 +6649,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -6656,6 +6660,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -6666,11 +6671,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
-    local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    local op_choice select_prompt _xhttp_choice
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -6680,6 +6686,29 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) # MENU-PORT: XHTTP deployment-form submenu. The form is a
+           # deployment form, not xhttpSettings.mode. Direct Reality
+           # deploys through the existing deploy_xray XHTTP path
+           # (Reality SNI flow, network xhttp, security reality,
+           # mode auto, path /xhttp); CDN Full-strict is a structural
+           # entry only and never deploys (no CF-managed domain).
+           while true; do
+           clear
+           msg "${CYAN}======================================================================${NC}"
+           msg "${BOLD}${GREEN}$(tr_msg xhttp_menu_title)${NC}"
+           msg "${CYAN}1.${NC}  $(tr_msg xhttp_menu_direct)"
+           msg "${CYAN}2.${NC}  $(tr_msg xhttp_menu_cdn)"
+           msg "${CYAN}0.${NC}  $(tr_msg xhttp_menu_back)"
+           read -r -p "$(tr_msg xhttp_menu_prompt)" _xhttp_choice || break
+           _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
+           case "$_xhttp_choice" in
+               1) deploy_xray XHTTP || pause_return; break ;;
+               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return ;;
+               0|"") break ;;
+               *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
+           esac
+           done
+           pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac

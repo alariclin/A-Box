@@ -5151,6 +5151,36 @@ tr_msg() {
         fa:dp_prune_confirm) echo 'ادامه و حذف پشته‌های بالا را تأیید می‌کنید؟ [Y/N]: ' ;;
         zh-tw:dp_prune_confirm) echo '確認繼續並清理上述主堆疊？[Y/N]: ' ;;
         ja:dp_prune_confirm) echo '続行し、上記のスタックを削除しますか？[Y/N]: ' ;;
+        zh:mp_all_xhttp_remove_warn) echo '检测到旧四合一实例仍在运行 XHTTP 入站；本次重建为三合一后，该入站将被移除。' ;;
+        en:mp_all_xhttp_remove_warn) echo 'The existing 4-in-1 instance still runs an XHTTP inbound; rebuilding it as a 3-in-1 will remove that inbound.' ;;
+        ru:mp_all_xhttp_remove_warn) echo 'Существующий экземпляр «4 в 1» всё ещё обслуживает XHTTP-входящее подключение; перестройка в «3 в 1» удалит его.' ;;
+        fa:mp_all_xhttp_remove_warn) echo 'نمونهٔ موجود «۴ در ۱» هنوز ورودی XHTTP را اجرا می‌کند؛ بازسازی آن به‌صورت «۳ در ۱» آن ورودی را حذف خواهد کرد.' ;;
+        zh-tw:mp_all_xhttp_remove_warn) echo '偵測到舊四合一實例仍在執行 XHTTP 入站；本次重建為三合一後，該入站將被移除。' ;;
+        ja:mp_all_xhttp_remove_warn) echo '既存の 4-in-1 インスタンスは現在も XHTTP インバウンドを実行しています。これを 3-in-1 として再構築すると、そのインバウンドは削除されます。' ;;
+        zh:mp_all_xhttp_remove_detail) echo '将移除的入站：xhttp（VLESS-XHTTP-Reality），实际端口 %s，path %s，SNI %s。' ;;
+        en:mp_all_xhttp_remove_detail) echo 'Inbound to be removed: xhttp (VLESS-XHTTP-Reality), live port %s, path %s, SNI %s.' ;;
+        ru:mp_all_xhttp_remove_detail) echo 'Удаляемое входящее подключение: xhttp (VLESS-XHTTP-Reality), действующий порт %s, путь %s, SNI %s.' ;;
+        fa:mp_all_xhttp_remove_detail) echo 'ورودی حذف‌شونده: xhttp (VLESS-XHTTP-Reality)، درگاه فعال %s، مسیر %s، SNI برابر %s.' ;;
+        zh-tw:mp_all_xhttp_remove_detail) echo '將移除的入站：xhttp（VLESS-XHTTP-Reality），實際連接埠 %s，path %s，SNI %s。' ;;
+        ja:mp_all_xhttp_remove_detail) echo '削除されるインバウンド: xhttp（VLESS-XHTTP-Reality）、実際のポート %s、path %s、SNI %s。' ;;
+        zh:mp_all_xhttp_remove_link) echo '失效的客户端链接：VLESS-XHTTP-Reality 节点（端口 %s，type=xhttp，path %s）；重建后该节点在订阅与菜单 12 导出中不再出现，旧链接无法连接。' ;;
+        en:mp_all_xhttp_remove_link) echo 'Client link that will stop working: the VLESS-XHTTP-Reality node (port %s, type=xhttp, path %s); after the rebuild it no longer appears in the subscription or menu 12 export, and the old link cannot connect.' ;;
+        ru:mp_all_xhttp_remove_link) echo 'Ссылка клиента, которая перестанет работать: узел VLESS-XHTTP-Reality (порт %s, type=xhttp, путь %s); после перестройки он больше не появится в подписке и экспорте меню 12, а старая ссылка не подключится.' ;;
+        fa:mp_all_xhttp_remove_link) echo 'لینک کلاینتی که از کار می‌افتد: نود VLESS-XHTTP-Reality (درگاه %s، type=xhttp، مسیر %s)؛ پس از بازسازی دیگر در اشتراک و خروجی منوی ۱۲ ظاهر نمی‌شود و لینک قدیمی وصل نمی‌شود.' ;;
+        zh-tw:mp_all_xhttp_remove_link) echo '失效的用戶端連結：VLESS-XHTTP-Reality 節點（連接埠 %s，type=xhttp，path %s）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
+        ja:mp_all_xhttp_remove_link) echo '無効になるクライアントリンク: VLESS-XHTTP-Reality ノード（ポート %s、type=xhttp、path %s）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
+        zh:mp_all_xhttp_remove_confirm) echo '确认移除 XHTTP 入站并继续重建吗？取消后旧配置、旧链接、旧通路保持可用；确认后先备份再重建，失败可回滚。 [y/N] ' ;;
+        en:mp_all_xhttp_remove_confirm) echo 'Remove the XHTTP inbound and continue rebuilding? Cancelling keeps the old config, links and paths working; confirming backs up first, then rebuilds, and a failure rolls back. [y/N] ' ;;
+        ru:mp_all_xhttp_remove_confirm) echo 'Удалить XHTTP-входящее подключение и продолжить перестройку? Отмена сохранит старую конфигурацию, ссылки и маршруты; подтверждение сначала создаст резервную копию, затем перестроит, а при сбое выполнит откат. [y/N] ' ;;
+        fa:mp_all_xhttp_remove_confirm) echo 'ورودی XHTTP حذف و بازسازی ادامه یابد؟ لغو، پیکربندی و لینک‌ها و مسیرهای قدیمی را سالم نگه می‌دارد؛ تأیید ابتدا پشتیبان می‌گیرد، سپس بازسازی می‌کند و در صورت خطا بازمی‌گردد. [y/N] ' ;;
+        zh-tw:mp_all_xhttp_remove_confirm) echo '確認移除 XHTTP 入站並繼續重建嗎？取消後舊設定、舊連結、舊通路保持可用；確認後先備份再重建，失敗可回復。 [y/N] ' ;;
+        ja:mp_all_xhttp_remove_confirm) echo 'XHTTP インバウンドを削除して再構築を続けますか？キャンセルすると古い設定・リンク・経路はそのまま使えます。確認するとまずバックアップを取り、再構築し、失敗時はロールバックします。[y/N] ' ;;
+        zh:mp_all_xhttp_remove_kept) echo '已取消：旧四合一配置、链接与通路保持不变。' ;;
+        en:mp_all_xhttp_remove_kept) echo 'Cancelled: the old 4-in-1 config, links and paths are unchanged.' ;;
+        ru:mp_all_xhttp_remove_kept) echo 'Отменено: старая конфигурация «4 в 1», ссылки и маршруты не изменены.' ;;
+        fa:mp_all_xhttp_remove_kept) echo 'لغو شد: پیکربندی و لینک‌ها و مسیرهای قدیمی «۴ در ۱» بدون تغییر باقی ماندند.' ;;
+        zh-tw:mp_all_xhttp_remove_kept) echo '已取消：舊四合一設定、連結與通路保持不變。' ;;
+        ja:mp_all_xhttp_remove_kept) echo 'キャンセルしました。古い 4-in-1 の設定・リンク・経路は変更されていません。' ;;
         zh:dp_choice_prompt) echo '请选择 [1/2，N 取消]: ' ;;
         en:dp_choice_prompt) echo 'Choose [1/2, N to cancel]: ' ;;
         ru:dp_choice_prompt) echo 'Выберите [1/2, N - отмена]: ' ;;
@@ -7107,6 +7137,42 @@ tr_msg() {
         fa:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: فهرست «مستقیم وصل می‌شوند» در بالا، سازگاری با این ترکیب را تأیید نمی‌کند؛ پروژهٔ بالادستی sing-box سازوکار انتقال XHTTP ندارد؛ پیاده‌سازی XHTTP در Hiddify v5 در این بررسی به‌طور مفصل راستی‌آزمایی نشده است؛ Shadowrocket 2.2.93 از سازوکار انتقال XHTTP پشتیبانی می‌کند، اما این ترکیب در این بررسی در عمل آزمایش نشده است و صرفاً به‌صورت نظری انتظار می‌رود که از سد ML-KEM عبور کند.' ;;
         zh-tw:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: 不能把上方「可直連」名單當作對此組合的相容性確認；上游 sing-box 沒有 XHTTP 傳輸；本次未逐條核實 Hiddify v5 的 XHTTP 實作；Shadowrocket 2.2.93 支援 XHTTP 傳輸，但本次未實測此組合，僅理論上認為該組合不再受 ML-KEM 門檻阻擋。' ;;
         ja:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: 上記の「直接接続可能」リストは、この組み合わせの互換性を確認したものではありません。上流の sing-box には XHTTP トランスポートがありません。Hiddify v5 の XHTTP 実装については、ここでは詳細に検証していません。Shadowrocket 2.2.93 は XHTTP トランスポートに対応していますが、この組み合わせでの実接続テストはここでは行っておらず、ML-KEM の障壁を越えられると理論上期待されるにとどまります。' ;;
+        zh:xhttp_menu_title) echo 'VLESS-XHTTP-Reality 部署方式' ;;
+        en:xhttp_menu_title) echo 'VLESS-XHTTP-Reality deployment form' ;;
+        ru:xhttp_menu_title) echo 'Форма развёртывания VLESS-XHTTP-Reality' ;;
+        fa:xhttp_menu_title) echo 'شکل استقرار VLESS-XHTTP-Reality' ;;
+        zh-tw:xhttp_menu_title) echo 'VLESS-XHTTP-Reality 部署方式' ;;
+        ja:xhttp_menu_title) echo 'VLESS-XHTTP-Reality デプロイ方式' ;;
+        zh:xhttp_menu_direct) echo '直连 Reality 部署' ;;
+        en:xhttp_menu_direct) echo 'Direct Reality deployment' ;;
+        ru:xhttp_menu_direct) echo 'Прямое развёртывание Reality' ;;
+        fa:xhttp_menu_direct) echo 'استقرار مستقیم Reality' ;;
+        zh-tw:xhttp_menu_direct) echo '直連 Reality 部署' ;;
+        ja:xhttp_menu_direct) echo '直接 Reality デプロイ' ;;
+        zh:xhttp_menu_cdn) echo 'CDN Full (strict) 部署' ;;
+        en:xhttp_menu_cdn) echo 'CDN Full (strict) deployment' ;;
+        ru:xhttp_menu_cdn) echo 'Развёртывание CDN Full (strict)' ;;
+        fa:xhttp_menu_cdn) echo 'استقرار CDN Full (strict)' ;;
+        zh-tw:xhttp_menu_cdn) echo 'CDN Full (strict) 部署' ;;
+        ja:xhttp_menu_cdn) echo 'CDN Full (strict) デプロイ' ;;
+        zh:xhttp_menu_back) echo '返回' ;;
+        en:xhttp_menu_back) echo 'Back' ;;
+        ru:xhttp_menu_back) echo 'Назад' ;;
+        fa:xhttp_menu_back) echo 'بازگشت' ;;
+        zh-tw:xhttp_menu_back) echo '返回' ;;
+        ja:xhttp_menu_back) echo '戻る' ;;
+        zh:xhttp_menu_prompt) echo '请选择 [0-2]：' ;;
+        en:xhttp_menu_prompt) echo 'Select [0-2]: ' ;;
+        ru:xhttp_menu_prompt) echo 'Выберите [0–2]: ' ;;
+        fa:xhttp_menu_prompt) echo 'انتخاب [۰ تا ۲]: ' ;;
+        zh-tw:xhttp_menu_prompt) echo '請選擇 [0-2]：' ;;
+        ja:xhttp_menu_prompt) echo '選択してください [0-2]: ' ;;
+        zh:xhttp_cdn_unavailable) echo 'CDN Full (strict) 部署尚未开放：需要一个 Cloudflare 托管域名（橙云）作回源验证，目前没有可用的受控域名；直连 Reality 是当前唯一可执行的 XHTTP 部署方式。' ;;
+        en:xhttp_cdn_unavailable) echo 'CDN Full (strict) deployment is not available yet: it needs a Cloudflare-managed domain (orange cloud) for origin verification, and no controlled domain is available; Direct Reality is currently the only deployable XHTTP form.' ;;
+        ru:xhttp_cdn_unavailable) echo 'Развёртывание CDN Full (strict) пока недоступно: для проверки источника требуется домен, управляемый Cloudflare (оранжевое облако), а доступного контролируемого домена нет; прямое развёртывание Reality — сейчас единственная доступная форма XHTTP.' ;;
+        fa:xhttp_cdn_unavailable) echo 'استقرار CDN Full (strict) هنوز در دسترس نیست: برای راستی‌آزمایی مبدأ به دامنه‌ای تحت مدیریت Cloudflare (ابر نارنجی) نیاز است و دامنهٔ تحت کنترل در دسترس نیست؛ استقرار مستقیم Reality در حال حاضر تنها شکل قابل‌اجرای XHTTP است.' ;;
+        zh-tw:xhttp_cdn_unavailable) echo 'CDN Full (strict) 部署尚未開放：需要一個 Cloudflare 託管網域（橙雲）作回源驗證，目前沒有可用的受控網域；直連 Reality 是目前唯一可執行的 XHTTP 部署方式。' ;;
+        ja:xhttp_cdn_unavailable) echo 'CDN Full (strict) デプロイはまだ利用できません。オリジン検証のため Cloudflare 管理ドメイン（オレンジクラウド）が必要ですが、利用可能な管理対象ドメインがありません。直接 Reality が現在唯一実行可能な XHTTP 方式です。' ;;
         zh:reality_mlkem_notice_unverified) echo '未核实：Stash 是否支持 ML-KEM 尚无公开证据；Streisand、V2Box 按内置 Xray 内核版本推断能连，未见针对 v26.11.9 的实测。' ;;
         en:reality_mlkem_notice_unverified) echo 'Not verified: no public evidence whether Stash supports ML-KEM; Streisand and V2Box are inferred to connect from their bundled Xray-core versions, with no live test against v26.11.9.' ;;
         ru:reality_mlkem_notice_unverified) echo 'Не проверено: нет открытых данных о поддержке ML-KEM в Stash; Streisand и V2Box, по версии встроенного Xray-core, предположительно подключаются, но живой проверки на v26.11.9 нет.' ;;
@@ -18130,6 +18196,50 @@ deployment_evidence_exists() {
     return 1
 }
 
+# MENU-PORT (fix-menu-port-20261128, Q2): rebuilding an old xray 4-in-1
+# (MODE=ALL) as the new 3-in-1 removes its XHTTP inbound. The decision
+# must rest on the LIVE config, never on MODE alone and never on a
+# leftover XHTTP_PORT in .env: only a live xhttp inbound earns this
+# prompt. No live inbound -> no-op (the ordinary replacement prompt
+# above still applies). Default is NO: a failed read (non-interactive
+# / EOF) refuses, and so does any answer other than an explicit y.
+# Cancelling aborts before any snapshot or transaction, so the old
+# config, links and paths stay usable. Confirming only lets the normal
+# deploy proceed: it still snapshots first, verifies the new config
+# (xray run -test), starts the service, and only then prunes rules and
+# exports; a failure rolls back. The old inbound is never auto-moved
+# to the menu 18 standalone XHTTP entry (coexistence unproven).
+xray_all_xhttp_removal_confirm() {
+    local _next_core="$1" _next_mode="$2"
+    [[ "$_next_core" == 'xray' ]] || return 0
+    case "$_next_mode" in *XHTTP*) return 0 ;; esac
+    [[ "${CORE:-}" == 'xray' ]] || return 0
+    case "${MODE:-}" in *ALL*) : ;; *) return 0 ;; esac
+    command -v jq >/dev/null 2>&1 || return 0
+    declare -F list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    local _cfg='' _port='' _path='' _sni='' _jq_cfg=''
+    _cfg=$(users_cfg_of xray 2>/dev/null) || return 0
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || return 0
+    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; return 0; fi
+    _port=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .port // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _path=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.xhttpSettings.path // "/xhttp"' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _sni=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.realitySettings.serverNames[0] // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    rm -f -- "$_jq_cfg"
+    [[ -n "$_port" ]] || return 0
+    [[ -n "$_path" ]] || _path='/xhttp'
+    [[ -n "$_sni" ]] || _sni='-'
+    msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_warn)${NC}"
+    msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
+    msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+    if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
+        return 0
+    fi
+    die "$(tr_msg mp_all_xhttp_remove_kept)"
+    return 1
+}
+
 confirm_deployment_replacement() {
     local next_core="$1" next_mode="$2" answer current="none" active_rc=1 _other_stacks='' _next_norm='' _c='' _answer2=''
     ABOX_PRESERVE_STANDALONE=0
@@ -18205,6 +18315,11 @@ confirm_deployment_replacement() {
         1) ;;
         *) is_yes "$answer" || { die "$(tr_msg dp_cancelled)"; return 1; } ;;
     esac
+    # MENU-PORT (fix-menu-port-20261128, Q2): an old xray 4-in-1 whose
+    # live config still runs XHTTP earns one more explicit confirmation
+    # before a rebuild/replacement drops that inbound. Runs after the
+    # general replacement choice, before any modification.
+    xray_all_xhttp_removal_confirm "$next_core" "$next_mode" || return 1
     export ABOX_PRESERVE_STANDALONE
     return 0
 }
@@ -28390,7 +28505,7 @@ _apply_ss_whitelist_txn() {
 pre_install_setup() {
     local CORE_IN=$1 MODE_IN=$2
     reset_protocol_vars
-    local DEF_V_PORT=443 DEF_X_PORT=8443 DEF_H_PORT=443 DEF_S_PORT=2053
+    local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
     # F3 B2: confirmed-rebuild defaults from the old .env. Each value
     # is validated (numeric port, not reserved) before it may replace
     # the stock default; an invalid value keeps the stock default, so
@@ -28418,12 +28533,14 @@ pre_install_setup() {
         *) L_GLOBAL=$(proto_label '全局') ;;
     esac
     [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_VISION=true
-    [[ "$CORE_IN" == 'xray' && ( "$MODE_IN" == *'XHTTP'* || "$MODE_IN" == *'ALL'* ) ]] && HAS_XHTTP=true
+    [[ "$CORE_IN" == 'xray' && "$MODE_IN" == *'XHTTP'* ]] && HAS_XHTTP=true
     [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && HAS_HY2=true
     [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_SS=true
 
-    # Xray ALL: Vision TCP 443 + XHTTP TCP 8443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053.
-    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053. XHTTP is intentionally excluded.
+    # Xray ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443.
+    # XHTTP is deployed only by the standalone XHTTP entry (menu 18),
+    # never as part of ALL (MENU-PORT: menu 5 is a 3-in-1).
+    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443. XHTTP is intentionally excluded.
 
     INGRESS_IF=$(get_active_interface)
     [[ -z "$INGRESS_IF" ]] && die "$(tr_msg pi_no_iface)"
@@ -28699,8 +28816,8 @@ build_xray_config() {
         --rawfile pk <(printf '%s' "${PK:-}") \
         --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
         --argjson vport "${VLESS_PORT:-443}" \
-        --argjson xport "${XHTTP_PORT:-8443}" \
-        --argjson ssport "${SS_PORT:-2053}" \
+        --argjson xport "${XHTTP_PORT:-2053}" \
+        --argjson ssport "${SS_PORT:-8443}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
@@ -28723,7 +28840,7 @@ build_xray_config() {
            + (if $sock == null then {} else {streamSettings:{sockopt:$sock}} end));
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
-        | if ($mode|contains("XHTTP")) or ($mode|contains("ALL")) then . + [xhttp] else . end
+        | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -29217,7 +29334,7 @@ build_singbox_config() {
         --arg v_sni "${VISION_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --arg x_sni "${XHTTP_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --rawfile pk <(printf '%s' "${PK:-}") --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
-        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-2053}" \
+        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
         --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
@@ -48469,7 +48586,7 @@ users_link_combo() {
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-2053}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -48478,7 +48595,7 @@ users_link_combo() {
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
-                "$(uri_host "$ip")" "${port:-${SS_PORT:-2053}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -68622,6 +68739,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -68632,6 +68750,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -68642,6 +68761,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -68652,6 +68772,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -68662,6 +68783,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -68672,11 +68794,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
-    local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    local op_choice select_prompt _xhttp_choice
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -68686,6 +68809,29 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) # MENU-PORT: XHTTP deployment-form submenu. The form is a
+           # deployment form, not xhttpSettings.mode. Direct Reality
+           # deploys through the existing deploy_xray XHTTP path
+           # (Reality SNI flow, network xhttp, security reality,
+           # mode auto, path /xhttp); CDN Full-strict is a structural
+           # entry only and never deploys (no CF-managed domain).
+           while true; do
+           clear
+           msg "${CYAN}======================================================================${NC}"
+           msg "${BOLD}${GREEN}$(tr_msg xhttp_menu_title)${NC}"
+           msg "${CYAN}1.${NC}  $(tr_msg xhttp_menu_direct)"
+           msg "${CYAN}2.${NC}  $(tr_msg xhttp_menu_cdn)"
+           msg "${CYAN}0.${NC}  $(tr_msg xhttp_menu_back)"
+           read -r -p "$(tr_msg xhttp_menu_prompt)" _xhttp_choice || break
+           _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
+           case "$_xhttp_choice" in
+               1) deploy_xray XHTTP || pause_return; break ;;
+               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return ;;
+               0|"") break ;;
+               *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
+           esac
+           done
+           pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -69807,7 +69953,7 @@ EOF_CLASH
   - name: "$proxy_name"
     type: vless
     server: "${LINK_IP:-}"
-    port: ${XHTTP_PORT:-8443}
+    port: ${XHTTP_PORT:-2053}
     uuid: "$client_uuid"
     udp: true
     tls: true
@@ -70108,7 +70254,7 @@ PY_CLASH_REALPATH
     fi
     # H-24: per-protocol port gates for the Clash YAML. A port is
     # skipped when it is empty or invalid (D-1): an empty port must
-    # not keep the historical :-default (443/8443/2053), which would
+    # not keep the historical :-default (443/2053/8443), which would
     # emit a node pointing at a port that does not exist. Warnings
     # are plain English (precedent: the cached-fingerprint warning
     # above).
@@ -70143,7 +70289,7 @@ PY_CLASH_REALPATH
         # been emitted (MODE scope, same as the emission gate below).
         # NOTE: on a sing-box ALL overlay with an empty .env SS_PORT
         # the warning still fires (MODE matches) and the live SS node
-        # on the 2053 default is still skipped from the YAML -- that
+        # on the 8443 default is still skipped from the YAML -- that
         # is the deliberate H-24 rule (an empty port must not keep
         # the historical default), not noise; fixing the underlying
         # .env persistence gap is a separate item.
@@ -70407,7 +70553,7 @@ EOF_CLASH
   - name: "$_ss_node_name"
     type: ss
     server: "${LINK_IP:-}"
-    port: ${SS_PORT:-2053}
+    port: ${SS_PORT:-8443}
     cipher: 2022-blake3-aes-128-gcm
     password: ${ss_pass_yaml}
     udp: true
@@ -70574,7 +70720,7 @@ PY_CLASH_REALPATH
     # Nothing to deliver unless a VLESS Reality leg exists for this node.
     # R60-M1: same per-protocol port gates as write_clash_yaml (H-24):
     # an empty or invalid port must not keep the historical :-default
-    # (443/8443) and emit a node pointing at a port that does not exist.
+    # (443/2053) and emit a node pointing at a port that does not exist.
     if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
         if valid_canonical_port "${VLESS_PORT:-}"; then
             _has_vision=1
@@ -76220,7 +76366,13 @@ EOF_SELFTEST_IPT
     VISION_SNI="$saved_vision_sni" VLESS_SNI="$saved_vless_sni" ABOX_AUTO_SNI_SELECTED="$saved_auto_sni"
     jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray SS-2022 2053 tcp,udp'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray Vision SNI split'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128): Xray ALL is a 3-in-1, so even
+    # with XHTTP_PORT set explicitly the ALL config must not contain an
+    # xhttp inbound. The XHTTP SNI split is covered by the standalone
+    # XHTTP build below (menu 18 entry).
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    ( build_xray_config XHTTP "$tmp/xray/config-xhttp.json" ) || { echo 'FAIL: build_xray_config XHTTP'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
@@ -76234,10 +76386,65 @@ EOF_SELFTEST_IPT
     [[ "$(stat -c %a "$tmp/sing-box/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: sing-box config permissions must be 0600'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 2053 default network'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[]; .type != "xhttp")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box ALL must not include XHTTP'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128, leg 0): functional default-port
+    # check. With VLESS/XHTTP/SS ports unset, the builders must fall back
+    # to the new defaults (Vision 443, XHTTP 2053, SS 8443) and Xray ALL
+    # must not include an xhttp inbound (menu 5 is a 3-in-1).
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config ALL "$tmp/menu-port-xray.json" ) || { echo 'FAIL: MENU-PORT build_xray_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==8443 and .settings.network=="tcp,udp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==443 and .streamSettings.network=="tcp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray Vision default port must stay 443'; failures=$((failures + 1)); }
+    ( unset VLESS_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config ALL "$tmp/menu-port-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==8443)' "$tmp/menu-port-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin (fix-menu-port-20261128, leg 0): xray
+    # VLESS_SS must build exactly Vision + SS2022 — no XHTTP inbound.
+    # Explicit ports here (not defaults) so the pin tests composition
+    # only; the baseline leg proves the same composition end-to-end on
+    # a real machine (deploy -> dual-link live connect -> firewall ->
+    # uninstall) before menu 2 is rewired to it.
+    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.network=="tcp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS Vision leg'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS SS-2022 leg'; failures=$((failures + 1)); }
+    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config VLESS_SS "$tmp/menu-port-vless-ss-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[].tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
     jq -e '(.route.rules[] | select(.action=="sniff")) and (.route.rules[] | select(.protocol=="bittorrent" and .action=="reject"))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff/reject route action'; failures=$((failures + 1)); }
     jq -e '.route.rules[0].action=="sniff" and .route.rules[0].network==["tcp"]' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff must remain TCP-only to avoid HY2 UDP sniff coupling'; failures=$((failures + 1)); }
     jq -e 'all(.outbounds[]; .type != "block")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box legacy block outbound remains'; failures=$((failures + 1)); }
     fi
+    # MENU-PORT (fix-menu-port-20261128, leg 0): menu layout + stock
+    # defaults. Menu 2 = VLESS+SS2022, menu 5 = Xray 3-in-1 without XHTTP,
+    # menu 18 gains an XHTTP direct entry; defaults SS 8443 / XHTTP 2053.
+    # Placed BEFORE the mid-run early-exit checkpoint below: a failure
+    # here must be reported together with the functional failures above,
+    # not swallowed by an early return.
+    # Anti-self-match: menu/DEF checks read sed ranges (this block lives
+    # in run_self_tests, outside those ranges); port-fallback needles
+    # are built from variables so the literal never appears in this block.
+    _mp_menu=$(sed -n '/^main_loop() {$/,/^clear() {$/p' "$0")
+    _mp_opm=$(sed -n '/^other_protocols_menu() {$/,/^_acheck_file_valid() {/p' "$0")
+    _mp_setup=$(sed -n '/^pre_install_setup() {$/,/^json_sockopt_xray() {/p' "$0")
+    _mp_dx=$(sed -n '/^deploy_xray() {$/,/^deploy_singbox() {/p' "$0")
+    _mp_new_xhttp='2053'; _mp_new_ss='8443'; _mp_old_xhttp='8443'; _mp_old_ss='2053'
+    grep -Fq '2) deploy_xray VLESS_SS' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 must dispatch deploy_xray VLESS_SS'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}2\.\$\{NC\} +VLESS \+ SS-2022' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 Xray label must be VLESS + SS-2022'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}5\.\$\{NC\} +全协议三合一 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 zh label must be 全协议三合一 (Xray+Hy2)'; failures=$((failures + 1)); }
+    grep -Eq 'All protocols: 3-in-1 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 en label must be All protocols: 3-in-1 (Xray+Hy2)'; failures=$((failures + 1)); }
+    ! grep -q 'VLESS-XHTTP-Reality' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list VLESS-XHTTP-Reality in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '四合一' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 四合一 in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '4-in-1' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 4-in-1 in rows 1-10'; failures=$((failures + 1)); }
+    grep -Fq 'deploy_xray XHTTP' <<< "$_mp_opm" || { echo 'FAIL: MENU-PORT menu 18 must dispatch deploy_xray XHTTP'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_X_PORT=2053' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_X_PORT must be 2053'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
+    ! grep -q "XHTTP_PORT:-${_mp_old_xhttp}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
+    ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 3 ]] || { echo 'FAIL: MENU-PORT expected 3 XHTTP fallback sites'; failures=$((failures + 1)); }
+    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 SS fallback sites'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
+    # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
+    grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" | grep -q "ALL" || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }
     # Parent-directory traversal regression for the dedicated runtime user.
     # R15C17-01: local init so an inherited environment value can never
     # reach the cleanup below (which previously deleted it).
@@ -77710,10 +77917,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core Deployment ]${NC}                ${CYAN}[ sing-box Deployment ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (Official)               ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  All protocols: 4-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
+                msg "${CYAN}5.${NC}  All protocols: 3-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Tools & System ]${NC}                      ${CYAN}[ Ops & Policy ]${NC}"
                 msg "${CYAN}11.${NC}  Toolbox                            ${CYAN}16.${NC}  Wipe Nodes & Reset Env"
@@ -77728,10 +77935,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Развёртывание Xray ]${NC}                  ${CYAN}[ Развёртывание sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (официальный)            ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  Все протоколы: 4 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
+                msg "${CYAN}5.${NC}  Все протоколы: 3 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Инструменты и система ]${NC}               ${CYAN}[ Управление и политики ]${NC}"
                 msg "${CYAN}11.${NC}  Панель инструментов                ${CYAN}16.${NC}  Сброс узлов и окружения"
@@ -77746,10 +77953,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ نصب Xray ]${NC}                            ${CYAN}[ نصب sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (رسمی)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۴ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
+                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۳ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ابزارها و سیستم ]${NC}                     ${CYAN}[ عملیات و سیاست‌ها ]${NC}"
                 msg "${CYAN}11.${NC}  جعبه ابزار                         ${CYAN}16.${NC}  پاکسازی نودها و بازنشانی محیط"
@@ -77764,10 +77971,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全協議四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全協議三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具與系統 ]${NC}                          ${CYAN}[ 運維與策略 ]${NC}"
                 msg "${CYAN}11.${NC}  綜合工具箱                         ${CYAN}16.${NC}  清空節點與重置環境"
@@ -77782,10 +77989,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core デプロイ ]${NC}                ${CYAN}[ sing-box デプロイ ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2（公式）                  ${CYAN}9.${NC}  Hysteria 2（sing-box）"
-                msg "${CYAN}5.${NC}  全プロトコル・4-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
+                msg "${CYAN}5.${NC}  全プロトコル・3-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ツールとシステム ]${NC}                    ${CYAN}[ 運用とポリシー ]${NC}"
                 msg "${CYAN}11.${NC}  総合ツールボックス                 ${CYAN}16.${NC}  全ノード削除と環境初期化"
@@ -77800,10 +78007,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全协议四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全协议三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具与系统 ]${NC}                          ${CYAN}[ 运维与策略 ]${NC}"
                 msg "${CYAN}11.${NC}  综合工具箱                         ${CYAN}16.${NC}  清空节点与重置环境"
@@ -77836,7 +78043,7 @@ main_loop() {
         unset _menu_lock_released
         case "$choice" in
             1) deploy_xray VISION || pause_return ;;
-            2) deploy_xray XHTTP || pause_return ;;
+            2) deploy_xray VLESS_SS || pause_return ;;
             3) deploy_xray SS || pause_return ;;
             4) deploy_official_hy2 NORMAL || pause_return ;;
             5) deploy_xray ALL || pause_return ;;

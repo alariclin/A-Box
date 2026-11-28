@@ -609,7 +609,7 @@ EOF_CLASH
   - name: "$proxy_name"
     type: vless
     server: "${LINK_IP:-}"
-    port: ${XHTTP_PORT:-8443}
+    port: ${XHTTP_PORT:-2053}
     uuid: "$client_uuid"
     udp: true
     tls: true
@@ -910,7 +910,7 @@ PY_CLASH_REALPATH
     fi
     # H-24: per-protocol port gates for the Clash YAML. A port is
     # skipped when it is empty or invalid (D-1): an empty port must
-    # not keep the historical :-default (443/8443/2053), which would
+    # not keep the historical :-default (443/2053/8443), which would
     # emit a node pointing at a port that does not exist. Warnings
     # are plain English (precedent: the cached-fingerprint warning
     # above).
@@ -945,7 +945,7 @@ PY_CLASH_REALPATH
         # been emitted (MODE scope, same as the emission gate below).
         # NOTE: on a sing-box ALL overlay with an empty .env SS_PORT
         # the warning still fires (MODE matches) and the live SS node
-        # on the 2053 default is still skipped from the YAML -- that
+        # on the 8443 default is still skipped from the YAML -- that
         # is the deliberate H-24 rule (an empty port must not keep
         # the historical default), not noise; fixing the underlying
         # .env persistence gap is a separate item.
@@ -1209,7 +1209,7 @@ EOF_CLASH
   - name: "$_ss_node_name"
     type: ss
     server: "${LINK_IP:-}"
-    port: ${SS_PORT:-2053}
+    port: ${SS_PORT:-8443}
     cipher: 2022-blake3-aes-128-gcm
     password: ${ss_pass_yaml}
     udp: true
@@ -1376,7 +1376,7 @@ PY_CLASH_REALPATH
     # Nothing to deliver unless a VLESS Reality leg exists for this node.
     # R60-M1: same per-protocol port gates as write_clash_yaml (H-24):
     # an empty or invalid port must not keep the historical :-default
-    # (443/8443) and emit a node pointing at a port that does not exist.
+    # (443/2053) and emit a node pointing at a port that does not exist.
     if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
         if valid_canonical_port "${VLESS_PORT:-}"; then
             _has_vision=1

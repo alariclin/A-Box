@@ -28390,7 +28390,7 @@ _apply_ss_whitelist_txn() {
 pre_install_setup() {
     local CORE_IN=$1 MODE_IN=$2
     reset_protocol_vars
-    local DEF_V_PORT=443 DEF_X_PORT=8443 DEF_H_PORT=443 DEF_S_PORT=2053
+    local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
     # F3 B2: confirmed-rebuild defaults from the old .env. Each value
     # is validated (numeric port, not reserved) before it may replace
     # the stock default; an invalid value keeps the stock default, so
@@ -28422,8 +28422,8 @@ pre_install_setup() {
     [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && HAS_HY2=true
     [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_SS=true
 
-    # Xray ALL: Vision TCP 443 + XHTTP TCP 8443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053.
-    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053. XHTTP is intentionally excluded.
+    # Xray ALL: Vision TCP 443 + XHTTP TCP 2053 + HY2 UDP 443 + SS-2022 TCP/UDP 8443.
+    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443. XHTTP is intentionally excluded.
 
     INGRESS_IF=$(get_active_interface)
     [[ -z "$INGRESS_IF" ]] && die "$(tr_msg pi_no_iface)"
@@ -28699,8 +28699,8 @@ build_xray_config() {
         --rawfile pk <(printf '%s' "${PK:-}") \
         --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
         --argjson vport "${VLESS_PORT:-443}" \
-        --argjson xport "${XHTTP_PORT:-8443}" \
-        --argjson ssport "${SS_PORT:-2053}" \
+        --argjson xport "${XHTTP_PORT:-2053}" \
+        --argjson ssport "${SS_PORT:-8443}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
@@ -29217,7 +29217,7 @@ build_singbox_config() {
         --arg v_sni "${VISION_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --arg x_sni "${XHTTP_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --rawfile pk <(printf '%s' "${PK:-}") --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
-        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-2053}" \
+        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
         --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
@@ -48469,7 +48469,7 @@ users_link_combo() {
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-2053}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -48478,7 +48478,7 @@ users_link_combo() {
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
-                "$(uri_host "$ip")" "${port:-${SS_PORT:-2053}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -69807,7 +69807,7 @@ EOF_CLASH
   - name: "$proxy_name"
     type: vless
     server: "${LINK_IP:-}"
-    port: ${XHTTP_PORT:-8443}
+    port: ${XHTTP_PORT:-2053}
     uuid: "$client_uuid"
     udp: true
     tls: true
@@ -70108,7 +70108,7 @@ PY_CLASH_REALPATH
     fi
     # H-24: per-protocol port gates for the Clash YAML. A port is
     # skipped when it is empty or invalid (D-1): an empty port must
-    # not keep the historical :-default (443/8443/2053), which would
+    # not keep the historical :-default (443/2053/8443), which would
     # emit a node pointing at a port that does not exist. Warnings
     # are plain English (precedent: the cached-fingerprint warning
     # above).
@@ -70143,7 +70143,7 @@ PY_CLASH_REALPATH
         # been emitted (MODE scope, same as the emission gate below).
         # NOTE: on a sing-box ALL overlay with an empty .env SS_PORT
         # the warning still fires (MODE matches) and the live SS node
-        # on the 2053 default is still skipped from the YAML -- that
+        # on the 8443 default is still skipped from the YAML -- that
         # is the deliberate H-24 rule (an empty port must not keep
         # the historical default), not noise; fixing the underlying
         # .env persistence gap is a separate item.
@@ -70407,7 +70407,7 @@ EOF_CLASH
   - name: "$_ss_node_name"
     type: ss
     server: "${LINK_IP:-}"
-    port: ${SS_PORT:-2053}
+    port: ${SS_PORT:-8443}
     cipher: 2022-blake3-aes-128-gcm
     password: ${ss_pass_yaml}
     udp: true
@@ -70574,7 +70574,7 @@ PY_CLASH_REALPATH
     # Nothing to deliver unless a VLESS Reality leg exists for this node.
     # R60-M1: same per-protocol port gates as write_clash_yaml (H-24):
     # an empty or invalid port must not keep the historical :-default
-    # (443/8443) and emit a node pointing at a port that does not exist.
+    # (443/2053) and emit a node pointing at a port that does not exist.
     if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
         if valid_canonical_port "${VLESS_PORT:-}"; then
             _has_vision=1
@@ -76234,10 +76234,65 @@ EOF_SELFTEST_IPT
     [[ "$(stat -c %a "$tmp/sing-box/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: sing-box config permissions must be 0600'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 2053 default network'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[]; .type != "xhttp")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box ALL must not include XHTTP'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128, leg 0): functional default-port
+    # check. With VLESS/XHTTP/SS ports unset, the builders must fall back
+    # to the new defaults (Vision 443, XHTTP 2053, SS 8443) and Xray ALL
+    # must not include an xhttp inbound (menu 5 is a 3-in-1).
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config ALL "$tmp/menu-port-xray.json" ) || { echo 'FAIL: MENU-PORT build_xray_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==8443 and .settings.network=="tcp,udp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==443 and .streamSettings.network=="tcp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray Vision default port must stay 443'; failures=$((failures + 1)); }
+    ( unset VLESS_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config ALL "$tmp/menu-port-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==8443)' "$tmp/menu-port-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin (fix-menu-port-20261128, leg 0): xray
+    # VLESS_SS must build exactly Vision + SS2022 — no XHTTP inbound.
+    # Explicit ports here (not defaults) so the pin tests composition
+    # only; the baseline leg proves the same composition end-to-end on
+    # a real machine (deploy -> dual-link live connect -> firewall ->
+    # uninstall) before menu 2 is rewired to it.
+    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.network=="tcp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS Vision leg'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS SS-2022 leg'; failures=$((failures + 1)); }
+    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config VLESS_SS "$tmp/menu-port-vless-ss-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[].tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
     jq -e '(.route.rules[] | select(.action=="sniff")) and (.route.rules[] | select(.protocol=="bittorrent" and .action=="reject"))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff/reject route action'; failures=$((failures + 1)); }
     jq -e '.route.rules[0].action=="sniff" and .route.rules[0].network==["tcp"]' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff must remain TCP-only to avoid HY2 UDP sniff coupling'; failures=$((failures + 1)); }
     jq -e 'all(.outbounds[]; .type != "block")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box legacy block outbound remains'; failures=$((failures + 1)); }
     fi
+    # MENU-PORT (fix-menu-port-20261128, leg 0): menu layout + stock
+    # defaults. Menu 2 = VLESS+SS2022, menu 5 = Xray 3-in-1 without XHTTP,
+    # menu 18 gains an XHTTP direct entry; defaults SS 8443 / XHTTP 2053.
+    # Placed BEFORE the mid-run early-exit checkpoint below: a failure
+    # here must be reported together with the functional failures above,
+    # not swallowed by an early return.
+    # Anti-self-match: menu/DEF checks read sed ranges (this block lives
+    # in run_self_tests, outside those ranges); port-fallback needles
+    # are built from variables so the literal never appears in this block.
+    _mp_menu=$(sed -n '/^main_loop() {$/,/^clear() {$/p' "$0")
+    _mp_opm=$(sed -n '/^other_protocols_menu() {$/,/^_acheck_file_valid() {/p' "$0")
+    _mp_setup=$(sed -n '/^pre_install_setup() {$/,/^json_sockopt_xray() {/p' "$0")
+    _mp_dx=$(sed -n '/^deploy_xray() {$/,/^deploy_singbox() {/p' "$0")
+    _mp_new_xhttp='2053'; _mp_new_ss='8443'; _mp_old_xhttp='8443'; _mp_old_ss='2053'
+    grep -Fq '2) deploy_xray VLESS_SS' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 must dispatch deploy_xray VLESS_SS'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}2\.\$\{NC\} +VLESS \+ SS-2022' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 Xray label must be VLESS + SS-2022'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}5\.\$\{NC\} +全协议三合一 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 zh label must be 全协议三合一 (Xray+Hy2)'; failures=$((failures + 1)); }
+    grep -Eq 'All protocols: 3-in-1 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 en label must be All protocols: 3-in-1 (Xray+Hy2)'; failures=$((failures + 1)); }
+    ! grep -q 'VLESS-XHTTP-Reality' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list VLESS-XHTTP-Reality in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '四合一' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 四合一 in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '4-in-1' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 4-in-1 in rows 1-10'; failures=$((failures + 1)); }
+    grep -Fq 'deploy_xray XHTTP' <<< "$_mp_opm" || { echo 'FAIL: MENU-PORT menu 18 must dispatch deploy_xray XHTTP'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_X_PORT=2053' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_X_PORT must be 2053'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
+    ! grep -q "XHTTP_PORT:-${_mp_old_xhttp}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
+    ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 3 ]] || { echo 'FAIL: MENU-PORT expected 3 XHTTP fallback sites'; failures=$((failures + 1)); }
+    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 SS fallback sites'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
+    # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
+    grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" | grep -q "ALL" || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }
     # Parent-directory traversal regression for the dedicated runtime user.
     # R15C17-01: local init so an inherited environment value can never
     # reach the cleanup below (which previously deleted it).

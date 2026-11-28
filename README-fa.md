@@ -34,21 +34,21 @@
 
 ## این چیست
 
-A-Box یک اسکریپت Bash تک‌فایل است (`install.sh`، حدود ۷۷٬۸۷۵ خط) که سرویس‌های پروکسی و شبکه را روی یک VPS لینوکسی مستقر و نگهداری می‌کند. Xray و sing-box و سرور رسمی Hysteria 2 را نصب و پیکربندی می‌کند، پیکربندی کلاینت تولید می‌کند و کارهای روزمره — قوانین فایروال، محافظت Fail2Ban، تنظیمات DNS، پشتیبان‌گیری، به‌روزرسانی و عیب‌یابی — را در یک منوی تعاملی شش‌زبانه گرد هم می‌آورد. تا وقتی در منو انتخاب نکنید چیزی مستقر نمی‌شود و عملیات مخرب همیشه تأیید می‌خواهند.
+A-Box یک اسکریپت Bash تک‌فایل است (`install.sh`، حدود ۷۸٬۰۸۲ خط) که سرویس‌های پروکسی و شبکه را روی یک VPS لینوکسی مستقر و نگهداری می‌کند. Xray و sing-box و سرور رسمی Hysteria 2 را نصب و پیکربندی می‌کند، پیکربندی کلاینت تولید می‌کند و کارهای روزمره — قوانین فایروال، محافظت Fail2Ban، تنظیمات DNS، پشتیبان‌گیری، به‌روزرسانی و عیب‌یابی — را در یک منوی تعاملی شش‌زبانه گرد هم می‌آورد. تا وقتی در منو انتخاب نکنید چیزی مستقر نمی‌شود و عملیات مخرب همیشه تأیید می‌خواهند.
 
 ## شروع سریع
 
 منبع رسمی، با دستور قفل‌شده روی یک کامیت تغییرناپذیر:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/e41fd891c276c332b35bdd20e7290b15e105b85e/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 آینه شخص ثالث همان فایل قفل‌شده (فقط مسیر انتقال است، نه یک درگاه رسمی). آن را مستقیم اجرا نکنید: ابتدا دانلود کنید، سپس بایت‌به‌بایت با منبع رسمی مقایسه کنید و تنها پس از تطابق اجرا کنید. آینه را فقط زمانی به کار ببرید که به پروکسی اعتماد دارید؛ فایل آینه بررسی‌نشده را هرگز در محیط واقعی اجرا نکنید:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/e41fd891c276c332b35bdd20e7290b15e105b85e/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/e41fd891c276c332b35bdd20e7290b15e105b85e/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,12 +62,12 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | شماره | هسته Xray | شماره | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
 | 4 | Hysteria 2 (سرور رسمی) | 9 | Hysteria 2 (Sing-box) |
-| 5 | همه‌کاره (Xray + Hy2) | 10 | همه‌کاره (Sing-box) |
+| 5 | همهٔ پروتکل‌ها، ۳ در ۱ (Xray + Hy2) | 10 | همه‌کاره (Sing-box) |
 
-بسته همه‌کاره Xray شامل Vision ‏(TCP 443)، ‏XHTTP ‏(TCP 8443)، ‏Shadowsocks-2022 ‏(TCP/UDP 2053) و Hysteria 2 ‏(UDP 443) است. بسته همه‌کاره sing-box شامل Vision و Shadowsocks-2022 و Hysteria 2 است و XHTTP ندارد.
+بسته ۳ در ۱ Xray شامل Vision ‏(TCP 443)، ‏Shadowsocks-2022 ‏(TCP/UDP 8443) و Hysteria 2 ‏(UDP 443) است. بسته ۳ در ۱ sing-box شامل Vision و Shadowsocks-2022 و Hysteria 2 است و XHTTP ندارد. XHTTP به‌عنوان یک ورودی مستقل در منوی ۱۸ (پروتکل‌های بیشتر) در دسترس است.
 
 | شماره | ابزارها و سیستم | شماره | عملیات |
 |---:|---|---:|---|

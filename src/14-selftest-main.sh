@@ -2525,7 +2525,13 @@ EOF_SELFTEST_IPT
     VISION_SNI="$saved_vision_sni" VLESS_SNI="$saved_vless_sni" ABOX_AUTO_SNI_SELECTED="$saved_auto_sni"
     jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray SS-2022 2053 tcp,udp'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray Vision SNI split'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128): Xray ALL is a 3-in-1, so even
+    # with XHTTP_PORT set explicitly the ALL config must not contain an
+    # xhttp inbound. The XHTTP SNI split is covered by the standalone
+    # XHTTP build below (menu 18 entry).
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    ( build_xray_config XHTTP "$tmp/xray/config-xhttp.json" ) || { echo 'FAIL: build_xray_config XHTTP'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     # XHTTP+CDN generator (verification branch): render + cert validation +
     # client round-trip with a throwaway self-signed cert for the reserved
@@ -4289,10 +4295,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core Deployment ]${NC}                ${CYAN}[ sing-box Deployment ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (Official)               ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  All protocols: 4-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
+                msg "${CYAN}5.${NC}  All protocols: 3-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Tools & System ]${NC}                      ${CYAN}[ Ops & Policy ]${NC}"
                 msg "${CYAN}11.${NC}  Toolbox                            ${CYAN}16.${NC}  Wipe Nodes & Reset Env"
@@ -4307,10 +4313,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Развёртывание Xray ]${NC}                  ${CYAN}[ Развёртывание sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (официальный)            ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  Все протоколы: 4 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
+                msg "${CYAN}5.${NC}  Все протоколы: 3 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Инструменты и система ]${NC}               ${CYAN}[ Управление и политики ]${NC}"
                 msg "${CYAN}11.${NC}  Панель инструментов                ${CYAN}16.${NC}  Сброс узлов и окружения"
@@ -4325,10 +4331,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ نصب Xray ]${NC}                            ${CYAN}[ نصب sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (رسمی)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۴ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
+                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۳ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ابزارها و سیستم ]${NC}                     ${CYAN}[ عملیات و سیاست‌ها ]${NC}"
                 msg "${CYAN}11.${NC}  جعبه ابزار                         ${CYAN}16.${NC}  پاکسازی نودها و بازنشانی محیط"
@@ -4343,10 +4349,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全協議四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全協議三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具與系統 ]${NC}                          ${CYAN}[ 運維與策略 ]${NC}"
                 msg "${CYAN}11.${NC}  綜合工具箱                         ${CYAN}16.${NC}  清空節點與重置環境"
@@ -4361,10 +4367,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core デプロイ ]${NC}                ${CYAN}[ sing-box デプロイ ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2（公式）                  ${CYAN}9.${NC}  Hysteria 2（sing-box）"
-                msg "${CYAN}5.${NC}  全プロトコル・4-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
+                msg "${CYAN}5.${NC}  全プロトコル・3-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ツールとシステム ]${NC}                    ${CYAN}[ 運用とポリシー ]${NC}"
                 msg "${CYAN}11.${NC}  総合ツールボックス                 ${CYAN}16.${NC}  全ノード削除と環境初期化"
@@ -4379,10 +4385,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全协议四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全协议三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具与系统 ]${NC}                          ${CYAN}[ 运维与策略 ]${NC}"
                 msg "${CYAN}11.${NC}  综合工具箱                         ${CYAN}16.${NC}  清空节点与重置环境"
@@ -4415,7 +4421,7 @@ main_loop() {
         unset _menu_lock_released
         case "$choice" in
             1) deploy_xray VISION || pause_return ;;
-            2) deploy_xray XHTTP || pause_return ;;
+            2) deploy_xray VLESS_SS || pause_return ;;
             3) deploy_xray SS || pause_return ;;
             4) deploy_official_hy2 NORMAL || pause_return ;;
             5) deploy_xray ALL || pause_return ;;

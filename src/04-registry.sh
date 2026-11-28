@@ -2551,6 +2551,50 @@ deployment_evidence_exists() {
     return 1
 }
 
+# MENU-PORT (fix-menu-port-20261128, Q2): rebuilding an old xray 4-in-1
+# (MODE=ALL) as the new 3-in-1 removes its XHTTP inbound. The decision
+# must rest on the LIVE config, never on MODE alone and never on a
+# leftover XHTTP_PORT in .env: only a live xhttp inbound earns this
+# prompt. No live inbound -> no-op (the ordinary replacement prompt
+# above still applies). Default is NO: a failed read (non-interactive
+# / EOF) refuses, and so does any answer other than an explicit y.
+# Cancelling aborts before any snapshot or transaction, so the old
+# config, links and paths stay usable. Confirming only lets the normal
+# deploy proceed: it still snapshots first, verifies the new config
+# (xray run -test), starts the service, and only then prunes rules and
+# exports; a failure rolls back. The old inbound is never auto-moved
+# to the menu 18 standalone XHTTP entry (coexistence unproven).
+xray_all_xhttp_removal_confirm() {
+    local _next_core="$1" _next_mode="$2"
+    [[ "$_next_core" == 'xray' ]] || return 0
+    case "$_next_mode" in *XHTTP*) return 0 ;; esac
+    [[ "${CORE:-}" == 'xray' ]] || return 0
+    case "${MODE:-}" in *ALL*) : ;; *) return 0 ;; esac
+    command -v jq >/dev/null 2>&1 || return 0
+    declare -F list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    local _cfg='' _port='' _path='' _sni='' _jq_cfg=''
+    _cfg=$(users_cfg_of xray 2>/dev/null) || return 0
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || return 0
+    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; return 0; fi
+    _port=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .port // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _path=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.xhttpSettings.path // "/xhttp"' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _sni=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.realitySettings.serverNames[0] // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    rm -f -- "$_jq_cfg"
+    [[ -n "$_port" ]] || return 0
+    [[ -n "$_path" ]] || _path='/xhttp'
+    [[ -n "$_sni" ]] || _sni='-'
+    msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_warn)${NC}"
+    msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
+    msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+    if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
+        return 0
+    fi
+    die "$(tr_msg mp_all_xhttp_remove_kept)"
+    return 1
+}
+
 confirm_deployment_replacement() {
     local next_core="$1" next_mode="$2" answer current="none" active_rc=1 _other_stacks='' _next_norm='' _c='' _answer2=''
     ABOX_PRESERVE_STANDALONE=0
@@ -2626,6 +2670,11 @@ confirm_deployment_replacement() {
         1) ;;
         *) is_yes "$answer" || { die "$(tr_msg dp_cancelled)"; return 1; } ;;
     esac
+    # MENU-PORT (fix-menu-port-20261128, Q2): an old xray 4-in-1 whose
+    # live config still runs XHTTP earns one more explicit confirmation
+    # before a rebuild/replacement drops that inbound. Runs after the
+    # general replacement choice, before any modification.
+    xray_all_xhttp_removal_confirm "$next_core" "$next_mode" || return 1
     export ABOX_PRESERVE_STANDALONE
     return 0
 }

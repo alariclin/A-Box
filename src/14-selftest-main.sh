@@ -2228,13 +2228,14 @@ Authentication: ML-KEM-768, Post-Quantum
     # descriptor (urlencoded) on the ENC port with the enc fragment.
     ABOX_ENV="$tmp/enc.env"
     XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
-    printf "UUID='%s'\nPUBLIC_KEY='publickey'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
     printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
     local _enc_link=''
     _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* ]] || { echo 'FAIL: vision-enc link must carry the client encryption descriptor'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the ENC port'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'flow=xtls-rprx-vision'* && "$_enc_link" == *'#vision-enc-main' ]] || { echo 'FAIL: vision-enc link must keep the Vision flow and enc fragment'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?'* ]] || { echo 'FAIL: vision-enc link must use the fixture LINK_IP, not a live public-IP lookup'; failures=$((failures + 1)); }
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
     # D-leg: users_link must route vision-enc to the combo builder (the

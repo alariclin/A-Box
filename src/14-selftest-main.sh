@@ -2237,6 +2237,17 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'flow=xtls-rprx-vision'* && "$_enc_link" == *'#vision-enc-main' ]] || { echo 'FAIL: vision-enc link must keep the Vision flow and enc fragment'; failures=$((failures + 1)); }
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    # D-leg: users_link must route vision-enc to the combo builder (the
+    # dispatch gate used to list only vision|xhttp|ss|hy2, so the ENC
+    # link was skipped at subscription export time).
+    local _enc_users_old="${ABOX_USERS_DIR:-}" _enc_users_had=0
+    [[ -n "${ABOX_USERS_DIR:-}" ]] && _enc_users_had=1
+    ABOX_USERS_DIR="$tmp/enc-users"
+    mkdir -p "$ABOX_USERS_DIR"
+    printf '%s' '{"protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    _enc_link=$(users_link xray vision-enc main 2>/dev/null) || { echo 'FAIL: users_link xray vision-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: users_link vision-enc must route to the combo builder with the ENC descriptor and port'; failures=$((failures + 1)); }
+    if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_enc_env_old"
     XRAY_SLOT_CFG="$_enc_cfg_old"
     VLESS_ENC_PAIR_FILE="$_enc_pair_old"

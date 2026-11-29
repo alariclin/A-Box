@@ -2357,7 +2357,7 @@ users_link() {
         if [[ "$_live_rc" == 1 ]]; then return 1; fi
     fi
     # Combo inbounds (either core) build from .env + live config values.
-    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
+    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
         users_link_combo "$core" "$tag" "$name" "$secret" "$ssecret" "$proto" "$enabled_count"
         return $?
     fi

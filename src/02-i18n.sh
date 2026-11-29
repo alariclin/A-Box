@@ -5867,12 +5867,6 @@ tr_msg() {
         fa:argo_m_cfproto) echo 'تغییر پروتکل انتقال تونل (quic/http2)' ;;
         zh-tw:argo_m_cfproto) echo '切換隧道傳輸協定 (quic/http2)' ;;
         ja:argo_m_cfproto) echo 'トンネル転送プロトコルを切替 (quic/http2)' ;;
-        zh:argo_m_upa) echo '更新 cloudflared 内核 (upa)' ;;
-        en:argo_m_upa) echo 'Update cloudflared core (upa)' ;;
-        ru:argo_m_upa) echo 'Обновить ядро cloudflared (upa)' ;;
-        fa:argo_m_upa) echo 'به‌روزرسانی هسته cloudflared (upa)' ;;
-        zh-tw:argo_m_upa) echo '更新 cloudflared 核心 (upa)' ;;
-        ja:argo_m_upa) echo 'cloudflared コアを更新 (upa)' ;;
         zh:argo_prompt) echo '请选择 [0-6]: ' ;;
         en:argo_prompt) echo 'Select [0-6]: ' ;;
         ru:argo_prompt) echo 'Выберите [0–6]: ' ;;

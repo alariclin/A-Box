@@ -708,6 +708,7 @@ rebuild_standalone_links() {
     local _tj_row='' _tj_rows='' _tj_tag='' _tj_stem='' _tj_seen='' _tj_legacy_n='' _tj_n='' _tj_leg='' _tj_leg_port='' _tj_sfx='' _tj_pc='' _tj_pc_port=''
     local _sk_row='' _sk_rows='' _sk_tag='' _sk_stem='' _sk_seen='' _sk_legacy_n='' _sk_n='' _sk_leg='' _sk_leg_port='' _sk_sfx='' _sk_pc='' _sk_pc_port='' _sk_type=''
     local _tuic_row='' _tuic_rows='' _tuic_seen='' _anytls_row='' _anytls_rows='' _anytls_seen='' _sh_row='' _sh_rows='' _sh_seen='' _tuic_tag='' _tuic_stem='' _anytls_tag='' _anytls_stem='' _sh_tag='' _sh_stem=''
+    local _snell_row='' _snell_rows='' _snell_seen='' _snell_tag='' _snell_stem='' _snell_links='' _snell_l1='' _snell_l2='' _psk='' _ver='' _mode=''
     if [[ -n "$_ip" && -f "$_xc" ]]; then
         _tj_rows=$(jsonc_strip_comments "$_xc" 2>/dev/null | jq -r '.inbounds[]? | select(.protocol=="trojan" and ((.streamSettings.realitySettings.privateKey // "") != "")) | [(.tag // ""), (.port|tostring), (.settings.clients[0].password // ""), (.streamSettings.realitySettings.privateKey // ""), (.streamSettings.realitySettings.serverNames[0] // ""), (.streamSettings.realitySettings.shortIds[0] // ""), ((.settings.clients[0].password // "") | contains("\u0000")), (.streamSettings.network // "tcp"), (.streamSettings.grpcSettings.serviceName // ""), (.streamSettings.wsSettings.path // ""), (.streamSettings.wsSettings.headers.Host // ""), (.streamSettings.xhttpSettings.path // "")] | @tsv' 2>/dev/null) || _tj_rows=''
         _tj_seen=''
@@ -903,6 +904,38 @@ rebuild_standalone_links() {
                 printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_tuic_stem")${NC}" >&2
             fi
             done <<< "$_tuic_rows"
+        fi
+        if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
+            # B01-01: iterate every matching inbound (same rows loop
+            # as TUIC above); first(...) only rebuilt the first
+            # snell-in and left snell-in-2 stale.
+            _snell_rows=$(jsonc_strip_comments "$_sc" 2>/dev/null | jq -r '.inbounds[]? | select((.tag // "") | test("^snell-in(-[0-9]+)?$")) | [(.listen_port|tostring), (.psk // ""), (.mode // "default"), (.version|tostring), ((.psk // "") | contains("\u0000")), (.tag // "")] | @tsv' 2>/dev/null) || _snell_rows=''
+            _snell_seen=''
+            while IFS= read -r _snell_row; do
+            [[ -n "$_snell_row" ]] || continue
+            _port=''; _psk=''; _mode=''; _ver=''; _nul=''
+            _tsv_split "$_snell_row" _port _psk _mode _ver _nul _snell_tag
+            _tsv_unescape "$_psk" _psk; _tsv_unescape "$_mode" _mode
+            # N3 (followup5 D-leg): register under the matched
+            # inbound's own stem (snell-in -> snell, snell-in-2 ->
+            # snell-in-2).
+            _snell_stem=$(users_link_stem sing-box "${_snell_tag:-}" 2>/dev/null || printf '%s' 'snell')
+            [[ -n "$_snell_stem" ]] || _snell_stem='snell'
+            case " $_snell_seen " in *" $_snell_stem "*) continue ;; esac
+            _snell_seen+=" $_snell_stem"
+            if [[ "$_nul" == 'true' ]]; then
+                printf '%s\n' "${YELLOW}snell psk contains a NUL byte, link skipped (${_snell_stem})${NC}" >&2
+            elif [[ "$_port" =~ ^[0-9]+$ && -n "$_psk" && "$_ver" == '6' ]]; then
+                # Both share links come from snell_links_for so the
+                # rebuild emits byte-identical URIs to the deploy.
+                _snell_links=$(snell_links_for "$_ip" "$_port" "$_psk")
+                _snell_l1=$(printf '%s' "$_snell_links" | sed -n '1p')
+                _snell_l2=$(printf '%s' "$_snell_links" | sed -n '2p')
+                register_standalone_link "$_snell_stem" "$(tprintf sl_node_port 'Snell-V6' "$_port")" "$_snell_l1" "$_snell_l2"
+            elif [[ -n "$_port$_psk" ]]; then
+                printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_snell_stem")${NC}" >&2
+            fi
+            done <<< "$_snell_rows"
         fi
         if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
             # B01-01: iterate every matching inbound (same rows loop

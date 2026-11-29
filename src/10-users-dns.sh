@@ -2184,6 +2184,7 @@ users_link_stem() {
         sing-box:tuic-in) printf '%s' 'tuic' ;;
         sing-box:anytls-in) printf '%s' 'anytls' ;;
         sing-box:shadowtls-in) printf '%s' 'shadowtls' ;;
+        sing-box:snell-in) printf '%s' 'snell' ;;
         sing-box:vmess-ws-in|sing-box:vless-ws-in) printf '%s' 'argo' ;;
         sing-box:mixed-in|sing-box:socks-in) printf '%s' 'socks5-sb' ;;
         hy2:*) printf '%s' 'hy2' ;;

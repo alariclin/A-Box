@@ -416,6 +416,24 @@ def shadowtls(inbound, inbounds):
     return {"node": node}
 
 
+def snell(inbound, inbounds):
+    require(inbound.get("type") == "snell", "unexpected inbound type")
+    require(type(inbound.get("version")) is int and inbound["version"] == 6,
+            "unsupported Snell version")
+    mode = text(inbound.get("mode"), "missing Snell mode")
+    require(mode in ("default", "unshaped", "unsafe-raw"),
+            "unsupported Snell mode")
+    node = common("Snell-V6", "snell", inbound, "listen_port")
+    node.update({
+        "psk": text(inbound.get("psk"), "missing Snell psk"),
+        "version": 6,
+        "mode": mode,
+        "udp": True,
+        "reuse": True,
+    })
+    return {"node": node}
+
+
 def socks_sb(inbound, inbounds):
     require(inbound.get("type") in ("socks", "mixed"), "unexpected inbound type")
     user = account(inbound, "users")
@@ -487,6 +505,7 @@ export(sb, "sing-box", "trojan-landing", trojan_sb)
 export(sb, "sing-box", "tuic-in", tuic)
 export(sb, "sing-box", "anytls-in", anytls)
 export(sb, "sing-box", "shadowtls-in", shadowtls)
+export(sb, "sing-box", "snell-in", snell)
 export(xr, "Xray", "socks5-landing", socks_xray)
 export(sb, "sing-box", "socks5-landing", socks_sb)
 PY_CLASH_STANDALONE

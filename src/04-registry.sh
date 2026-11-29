@@ -196,7 +196,7 @@ _prune_standalone_link_file() {
     local _m1_base="$stem"
     case "$_m1_base" in *-sb) _m1_base="${_m1_base%-sb}" ;; *-xray) _m1_base="${_m1_base%-xray}" ;; esac
     if [[ "$_m1_base" =~ -[0-9] ]]; then
-        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
+        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|snell-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
     fi
     case "$stem" in
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
@@ -248,6 +248,9 @@ _prune_standalone_link_file() {
         anytls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         shadowtls-in) [[ "$srv" == sing-box ]] || return 0; _keys=(shadowtls) ;;
         shadowtls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
+        snell) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         mixed-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;
         mixed-in-[0-9]*|socks-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         socks-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;

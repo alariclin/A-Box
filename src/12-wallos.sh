@@ -6602,7 +6602,7 @@ wallos_menu() {
 }
 other_protocols_menu() {
     # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5) that used to live in the toolbox. Self-looping like the
+    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -6616,6 +6616,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -6626,6 +6627,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -6636,6 +6638,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -6646,6 +6649,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -6656,6 +6660,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -6666,11 +6671,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -6680,6 +6686,7 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) deploy_with_instance_choice sing-box snell-in deploy_singbox_snell; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac

@@ -4427,6 +4427,250 @@ EOF_SVC
 }
 
 
+# Snell-V6 deployment (sing-box only; sing-box >= 1.14.0).
+# Same shape as deploy_singbox_tuic: standalone inbound merged into the
+# live sing-box config by tag, `sing-box check` first. No TLS cert is
+# needed (PSK auth); the firewall opens both TCP and UDP because the
+# v6 inbound also listens on UDP on the same port. Clients on Snell
+# v1-v4 cannot connect to a v6 node (different wire protocol; v6
+# replaces obfuscation with traffic shaping), so the deploy prints
+# the compatibility note after the links.
+# Snell-V6 share links (pure; stdout is the contract, asserted in
+# self-test): line 1 is the standard snell:// URI (Throne, sing-box
+# clients), line 2 is the base64 form Shadowrocket expects. The psk
+# is a UUID (36 chars, inside the 12-255 byte v6 range).
+snell_links_for() { # $1=ip $2=port $3=psk
+    local ip="${1:-}" port="${2:-}" psk="${3:-}" host='' b64=''
+    host=$(uri_host "$ip")
+    printf 'snell://%s@%s:%s?version=6&reuse=true&mode=default#Snell-V6\n' "$psk" "$host" "$port"
+    b64=$(printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 -w0 2>/dev/null || printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 2>/dev/null | tr -d '\n')
+    printf 'snell://%s?tfo=1&version=6&reuse=1&mode=default&udp=1#Snell-V6\n' "$b64"
+}
+
+deploy_singbox_snell() {
+    local port uuid cfg='/etc/sing-box/config.json'
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
+    # live config (all credentials); die() exits the process, so only
+    # an EXIT trap cleans them on the gate / post-install die paths
+    # (same chained idiom as deploy_singbox_tuic). Restored on the
+    # success path below, once both files are removed explicitly.
+    local _sb_snell_prev_trap_exit='' _sb_snell_exit_trap_cmd='' _sb_snell_old_cmd=''
+    _sb_snell_prev_trap_exit=$(trap -p EXIT || true)
+    _sb_snell_exit_trap_cmd='local _ec=$?; [[ -n "${tmp_json:-}" ]] && rm -f -- "$tmp_json" 2>/dev/null; [[ -n "${cfg_bak:-}" ]] && rm -f -- "$cfg_bak" 2>/dev/null; [[ -n "${tmp_cfg:-}" ]] && rm -f -- "$tmp_cfg" 2>/dev/null; [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null; (exit "$_ec")'
+    if [[ -n "$_sb_snell_prev_trap_exit" ]]; then
+        _sb_snell_old_cmd="${_sb_snell_prev_trap_exit#trap -- }"
+        _sb_snell_old_cmd="${_sb_snell_old_cmd% EXIT}"
+        _sb_snell_exit_trap_cmd="$_sb_snell_exit_trap_cmd; eval $_sb_snell_old_cmd"
+    fi
+    trap "$_sb_snell_exit_trap_cmd" EXIT
+    clear; msg "${BOLD}${GREEN}$(tr_msg snell_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+
+    # Upstream picks a random port (10000-65535); offer a random one in
+    # the 20000-55000 range as the prompt default.
+    local def_port=''
+    def_port=$(shuf -i 20000-55000 -n 1 2>/dev/null || printf '35152')
+    port=$(prompt_validated "$(tr_msg snell_port_prompt)" port "$def_port" tcp) || die 'Snell port input failed.'
+    uuid=$(generate_robust_uuid) || die 'Snell PSK generation failed.'
+
+    # Minimal sing-box install when the binary is missing.
+    # S1-Low-B (final-round follow-up): arm the same [fetch] segment
+    # guard as the main-stack deploys (B-C2), so a hung core download
+    # here is bounded by the 300s budget and logged the same way.
+    abox_fetch_guard_start "sing-box snell"
+    if [[ ! -x /usr/local/bin/sing-box ]]; then
+        singbox_vendor_takeover_gate || die 'sing-box vendor takeover declined or backup failed.'
+        local sb_tmp sb_tar sb_ext SB_PATH
+        get_architecture
+        sb_tmp=$(abox_mktemp_exec_dir A-Box-singbox-snell) || die "$(tr_msg dp_sb_tmpdir)"
+        ABOX_DEPLOY_TX_TMP="$sb_tmp"
+        sb_tar="$sb_tmp/singbox_core.tar.gz"
+        sb_ext="$sb_tmp/extract"
+        mkdir -p "$sb_ext" || die "$(tr_msg dp_sb_extdir)"
+        clear_core_release_resolution SagerNet/sing-box
+        fetch_github_release SagerNet/sing-box singbox_core.tar.gz "$sb_tar"
+        SB_PATH="$sb_ext/sing-box"
+        extract_tar_regular_basename_safely "$sb_tar" sing-box "$SB_PATH" || die "$(tr_msg dp_sb_extract)"
+        [[ -f "$SB_PATH" && ! -L "$SB_PATH" ]] || die "$(tr_msg dp_sb_bin)"
+        chmod 755 "$SB_PATH" || die 'sing-box staged binary chmod failed.'
+        "$SB_PATH" version >/dev/null 2>&1 || die 'sing-box staged binary execution check failed.'
+        install_binary_atomically "$SB_PATH" /usr/local/bin/sing-box || die 'sing-box binary atomic install failed.'
+        /usr/local/bin/sing-box version >/dev/null 2>&1 || die "$(tr_msg dp_sb_exec)"
+        prepare_abox_runtime_config_dir sing-box /etc/sing-box || die 'sing-box config directory preparation failed.'
+        rm -rf -- "$sb_tmp"
+        ABOX_DEPLOY_TX_TMP=''
+        # U31/U34: install the seed only when no usable config exists; an
+        # existing valid config is kept and merged in place below.
+        # R6C9-02: do NOT treat jq-reject as "needs seed": sing-box
+        # accepts JSONC comments that jq rejects; seeding here would
+        # overwrite a live commented config. A jq-invalid existing
+        # config is kept and the merge below fails closed.
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+            install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        fi
+        rm -f "$tmp_json"
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            write_file_atomically_from_stdin /etc/systemd/system/sing-box.service 644 <<'EOF_SVC' || die "$(tr_msg dp_sb_unit)"
+# Managed by A-Box
+[Unit]
+Description=A-Box Sing-Box Service
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+User=abox-singbox
+Group=abox-singbox
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=10
+LimitNOFILE=1048576
+LimitNPROC=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+        else
+            path_parent_chain_safe /etc/conf.d/sing-box || die "$(tr_msg dp_orc_parent)"
+            mkdir -p /etc/conf.d || die "$(tr_msg dp_orc_dir)"
+            write_file_atomically_from_stdin /etc/conf.d/sing-box 644 <<'EOF_SB_CONFD' || die "$(tr_msg dp_sb_confd)"
+rc_ulimit="-n 1048576"
+EOF_SB_CONFD
+            write_file_atomically_from_stdin /etc/init.d/sing-box 755 <<'EOF_SVC' || die "$(tr_msg dp_sb_initd)"
+#!/sbin/openrc-run
+# Managed by A-Box
+description="A-Box Sing-Box Service"
+command="/usr/local/bin/sing-box"
+command_args="run -c /etc/sing-box/config.json"
+command_background="yes"
+command_user="abox-singbox:abox-singbox"
+capabilities="^cap_net_bind_service"
+umask=077
+pidfile="/run/sing-box.pid"
+depend() { need net; }
+EOF_SVC
+            chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
+        fi
+        prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
+    fi
+    abox_fetch_guard_stop
+    # R16-F08-01: a pre-existing binary does not imply a service unit
+    # exists (same gap as R7-13 on the SOCKS5 path); ensure it here,
+    # before the config merge and restart.
+    ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
+    # Snell v6 inbound needs sing-box >= 1.14.0. A fresh install gets
+    # the pinned default (v1.14.4), but a box may already carry an
+    # older binary; refuse rather than install a config the core
+    # cannot parse.
+    local _sb_ver='' _sb_cmp=''
+    _sb_ver=$(core_version_from_output "$(/usr/local/bin/sing-box version 2>/dev/null | head -n 1)") || die "$(tr_msg snell_old_sb)"
+    _sb_cmp=$(core_version_compare "$_sb_ver" 'v1.14.0') || die "$(tr_msg snell_old_sb)"
+    (( _sb_cmp >= 0 )) || die "$(tr_msg snell_old_sb)"
+
+    # R1-09-C01/R10C9-01: function-level seed: the in-branch seed only
+    # runs when the binary was missing; a present binary with a missing
+    # config must also be seeded before the merge below reads it.
+    # Missing/empty/symlink only; a jq-invalid existing config is kept
+    # and the merge fails closed, it is not silently seeded over.
+    if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        rm -f "$tmp_json"
+    fi
+
+    # R30-M03: determine the listen address before any mutation.
+    local listen_addr
+    listen_addr=$(wildcard_listen_address) || die 'Failed to determine the wildcard listen address.'
+    # LOW-2: uniqueness gate runs BEFORE any mutation, so a refused
+    # redeploy leaves the live config byte-identical. Same guard as
+    # TUIC/ShadowTLS: an independent inbound that merely shares $tag
+    # must not be silently replaced by the merge below; only a single
+    # genuine Snell inbound proceeds.
+    # M-6 rescan: the live config may legally carry // or /* */
+    # comments, which bare jq rejects. Strip once here; the
+    # uniqueness gate below and the merge both read the stripped
+    # copy. Write paths still target $cfg.
+    local _cfg_stripped=''
+    _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
+        if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
+            msg "${YELLOW}$(tr_msg snell_exists)${NC}"
+        else
+            die "Tag '$tag' is already used by an independent inbound (not a Snell inbound) or appears more than once; refusing to replace it. Remove or rename that inbound, or deploy with a different tag."
+        fi
+    fi
+
+    # Build the Snell inbound object. Snell is single-user: redeploy
+    # replaces the psk (same as TUIC replacing the first user's creds).
+    tmp_json=$(mktemp /tmp/A-Box-sb-snell-inbound.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jq -n --argjson port "$port" --rawfile psk <(printf '%s' "$uuid") --arg tag "$tag" --arg listen_addr "$listen_addr" \
+        '{type:"snell",tag:$tag,listen:$listen_addr,listen_port:$port,version:6,psk:$psk,mode:"default"}' \
+        > "$tmp_json" || die "$(tr_msg dp_snell_json)"
+
+    local tmp_cfg
+    tmp_cfg=$(mktemp /tmp/A-Box-singbox-cfg.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    if ! jq --slurpfile nb "$tmp_json" --arg t "$tag" \
+            '.inbounds = (.inbounds // []) | .inbounds |= (map(select(.tag!=$t)) + $nb)' \
+            "$_cfg_stripped" > "$tmp_cfg" 2>/dev/null; then
+        rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_snell_update)"
+    fi
+    jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
+    singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
+        || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
+    cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    cp -a -- "$cfg" "$cfg_bak" && chmod 600 -- "$cfg_bak" || { rm -f -- "$cfg_bak"; die 'Config backup failed; refusing to replace the live config without a backup.'; }
+    install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f "$tmp_cfg" "$tmp_json"; restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_cfg)"; }
+    rm -f "$tmp_cfg" "$tmp_json"
+    prepare_abox_runtime_permissions sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_runtime)"; }
+    restart_service_soft sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_restart)"; }
+
+    # Snell v6 listens on UDP on the same port too; open both.
+    ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
+    ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
+    save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    trap - EXIT
+    restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
+    set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
+
+    local pub_ip
+    pub_ip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
+    local link1='' link2=''
+    { IFS= read -r link1; IFS= read -r link2; } < <(snell_links_for "$pub_ip" "$port" "$uuid")
+    msg "${GREEN}$(tr_msg snell_done)${NC}"
+    msg "$link1"
+    msg "$link2"
+    generate_qr "$link1"
+    msg "${YELLOW}$(tr_msg snell_compat)${NC}"
+    register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
+    ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    # S2-NEW-03: refresh the subscription export so the deployed node
+    # set is what subscribers see; without this the files keep serving
+    # dead links until menu E. Best-effort (see helper): the deploy
+    # already committed, so an export failure warns but must not fail it.
+    refresh_subscription_after_deploy || true
+}
+
+
 # AnyTLS deployment (sing-box only; Xray has no AnyTLS inbound).
 # AnyTLS + REALITY, same shape as deploy_singbox_trojan_landing: standalone
 # inbound merged into the live sing-box config by tag, `sing-box check` first.

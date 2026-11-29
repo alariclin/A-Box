@@ -755,6 +755,7 @@ rebuild_standalone_links() {
     local _tj_row='' _tj_rows='' _tj_tag='' _tj_stem='' _tj_seen='' _tj_legacy_n='' _tj_n='' _tj_leg='' _tj_leg_port='' _tj_sfx='' _tj_pc='' _tj_pc_port=''
     local _sk_row='' _sk_rows='' _sk_tag='' _sk_stem='' _sk_seen='' _sk_legacy_n='' _sk_n='' _sk_leg='' _sk_leg_port='' _sk_sfx='' _sk_pc='' _sk_pc_port='' _sk_type=''
     local _tuic_row='' _tuic_rows='' _tuic_seen='' _anytls_row='' _anytls_rows='' _anytls_seen='' _sh_row='' _sh_rows='' _sh_seen='' _tuic_tag='' _tuic_stem='' _anytls_tag='' _anytls_stem='' _sh_tag='' _sh_stem=''
+    local _snell_row='' _snell_rows='' _snell_seen='' _snell_tag='' _snell_stem='' _snell_links='' _snell_l1='' _snell_l2='' _psk='' _ver='' _mode=''
     if [[ -n "$_ip" && -f "$_xc" ]]; then
         _tj_rows=$(jsonc_strip_comments "$_xc" 2>/dev/null | jq -r '.inbounds[]? | select(.protocol=="trojan" and ((.streamSettings.realitySettings.privateKey // "") != "")) | [(.tag // ""), (.port|tostring), (.settings.clients[0].password // ""), (.streamSettings.realitySettings.privateKey // ""), (.streamSettings.realitySettings.serverNames[0] // ""), (.streamSettings.realitySettings.shortIds[0] // ""), ((.settings.clients[0].password // "") | contains("\u0000")), (.streamSettings.network // "tcp"), (.streamSettings.grpcSettings.serviceName // ""), (.streamSettings.wsSettings.path // ""), (.streamSettings.wsSettings.headers.Host // ""), (.streamSettings.xhttpSettings.path // "")] | @tsv' 2>/dev/null) || _tj_rows=''
         _tj_seen=''
@@ -950,6 +951,38 @@ rebuild_standalone_links() {
                 printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_tuic_stem")${NC}" >&2
             fi
             done <<< "$_tuic_rows"
+        fi
+        if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
+            # B01-01: iterate every matching inbound (same rows loop
+            # as TUIC above); first(...) only rebuilt the first
+            # snell-in and left snell-in-2 stale.
+            _snell_rows=$(jsonc_strip_comments "$_sc" 2>/dev/null | jq -r '.inbounds[]? | select((.tag // "") | test("^snell-in(-[0-9]+)?$")) | [(.listen_port|tostring), (.psk // ""), (.mode // "default"), (.version|tostring), ((.psk // "") | contains("\u0000")), (.tag // "")] | @tsv' 2>/dev/null) || _snell_rows=''
+            _snell_seen=''
+            while IFS= read -r _snell_row; do
+            [[ -n "$_snell_row" ]] || continue
+            _port=''; _psk=''; _mode=''; _ver=''; _nul=''
+            _tsv_split "$_snell_row" _port _psk _mode _ver _nul _snell_tag
+            _tsv_unescape "$_psk" _psk; _tsv_unescape "$_mode" _mode
+            # N3 (followup5 D-leg): register under the matched
+            # inbound's own stem (snell-in -> snell, snell-in-2 ->
+            # snell-in-2).
+            _snell_stem=$(users_link_stem sing-box "${_snell_tag:-}" 2>/dev/null || printf '%s' 'snell')
+            [[ -n "$_snell_stem" ]] || _snell_stem='snell'
+            case " $_snell_seen " in *" $_snell_stem "*) continue ;; esac
+            _snell_seen+=" $_snell_stem"
+            if [[ "$_nul" == 'true' ]]; then
+                printf '%s\n' "${YELLOW}snell psk contains a NUL byte, link skipped (${_snell_stem})${NC}" >&2
+            elif [[ "$_port" =~ ^[0-9]+$ && -n "$_psk" && "$_ver" == '6' ]]; then
+                # Both share links come from snell_links_for so the
+                # rebuild emits byte-identical URIs to the deploy.
+                _snell_links=$(snell_links_for "$_ip" "$_port" "$_psk")
+                _snell_l1=$(printf '%s' "$_snell_links" | sed -n '1p')
+                _snell_l2=$(printf '%s' "$_snell_links" | sed -n '2p')
+                register_standalone_link "$_snell_stem" "$(tprintf sl_node_port 'Snell-V6' "$_port")" "$_snell_l1" "$_snell_l2"
+            elif [[ -n "$_port$_psk" ]]; then
+                printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_snell_stem")${NC}" >&2
+            fi
+            done <<< "$_snell_rows"
         fi
         if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
             # B01-01: iterate every matching inbound (same rows loop
@@ -1875,12 +1908,12 @@ tr_msg() {
         fa:view_config_mode_label) echo 'حالت:' ;;
         zh-tw:view_config_mode_label) echo '模式：' ;;
         ja:view_config_mode_label) echo 'モード：' ;;
-        zh:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 单节点 URI' ;;
-        en:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox single-node URI' ;;
-        ru:view_config_single_node_uri_title) echo 'URI одного узла для Shadowrocket / v2rayNG / NekoBox' ;;
-        fa:view_config_single_node_uri_title) echo 'URI تک‌گره برای Shadowrocket / v2rayNG / NekoBox' ;;
-        zh-tw:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 單節點 URI' ;;
-        ja:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 単一ノード URI' ;;
+        zh:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 单节点 URI' ;;
+        en:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne single-node URI' ;;
+        ru:view_config_single_node_uri_title) echo 'URI одного узла для Shadowrocket / v2rayNG / Throne' ;;
+        fa:view_config_single_node_uri_title) echo 'URI تک‌گره برای Shadowrocket / v2rayNG / Throne' ;;
+        zh-tw:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 單節點 URI' ;;
+        ja:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 単一ノード URI' ;;
         zh:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · 端口 %s' ;;
         en:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · port %s' ;;
         ru:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · порт %s' ;;
@@ -7083,12 +7116,12 @@ tr_msg() {
         fa:reality_mlkem_notice_title) echo '[!] اطلاعیهٔ سازگاری REALITY: برخی کلاینت‌ها نمی‌توانند مستقیم به این گره وصل شوند' ;;
         zh-tw:reality_mlkem_notice_title) echo '[!] REALITY 相容性提示：部分用戶端無法直連本節點' ;;
         ja:reality_mlkem_notice_title) echo '[!] REALITY 互換性に関する注意：一部のクライアントはこのノードに直接接続できません' ;;
-        zh:reality_mlkem_notice_cannot) echo '无法连接：基于上游 sing-box 的客户端（官方 SFA、GUI.for.SingBox、NekoBox、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指纹时无法连接本节点，即使设置 reality-opts.support-x25519mlkem768: true 也无效。' ;;
-        en:reality_mlkem_notice_cannot) echo 'Cannot connect: clients based on upstream sing-box (official SFA, GUI.for.SingBox, NekoBox, original NekoRay), as well as Shadowrocket 2.2.92 and earlier versions. Mihomo cannot connect to this node when using the ios or edge fingerprint, even with reality-opts.support-x25519mlkem768: true.' ;;
-        ru:reality_mlkem_notice_cannot) echo 'Не могут подключиться: клиенты на базе upstream-версии sing-box (официальный SFA, GUI.for.SingBox, NekoBox, оригинальный NekoRay), а также Shadowrocket версии 2.2.92 и более ранних версий. Клиенты mihomo с отпечатком ios или edge не смогут подключиться к этому узлу даже при включённом reality-opts.support-x25519mlkem768: true.' ;;
-        fa:reality_mlkem_notice_cannot) echo 'وصل نمی‌شوند: کلاینت‌های مبتنی بر sing-box بالادستی (SFA رسمی، GUI.for.SingBox، NekoBox، NekoRay اصلی) و Shadowrocket نسخه 2.2.92 و نسخه‌های قدیمی‌تر. در mihomo هنگام استفاده از اثر انگشت ios یا edge، حتی با تنظیم reality-opts.support-x25519mlkem768: true نیز اتصال به این گره برقرار نمی‌شود.' ;;
-        zh-tw:reality_mlkem_notice_cannot) echo '無法連線：基於上游 sing-box 的用戶端（官方 SFA、GUI.for.SingBox、NekoBox、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指紋時無法連線本節點，即使設定 reality-opts.support-x25519mlkem768: true 也無效。' ;;
-        ja:reality_mlkem_notice_cannot) echo '接続不可：upstream sing-box コアを使用するクライアント（公式 SFA、GUI.for.SingBox、NekoBox、オリジナル版 NekoRay）、および Shadowrocket 2.2.92 以前のバージョン。mihomo で ios または edge フィンガープリントを使用すると、reality-opts.support-x25519mlkem768: true を設定してもこのノードには接続できません。' ;;
+        zh:reality_mlkem_notice_cannot) echo '无法连接：基于上游 sing-box 的客户端（官方 SFA、GUI.for.SingBox、Throne、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指纹时无法连接本节点，即使设置 reality-opts.support-x25519mlkem768: true 也无效。' ;;
+        en:reality_mlkem_notice_cannot) echo 'Cannot connect: clients based on upstream sing-box (official SFA, GUI.for.SingBox, Throne, original NekoRay), as well as Shadowrocket 2.2.92 and earlier versions. Mihomo cannot connect to this node when using the ios or edge fingerprint, even with reality-opts.support-x25519mlkem768: true.' ;;
+        ru:reality_mlkem_notice_cannot) echo 'Не могут подключиться: клиенты на базе upstream-версии sing-box (официальный SFA, GUI.for.SingBox, Throne, оригинальный NekoRay), а также Shadowrocket версии 2.2.92 и более ранних версий. Клиенты mihomo с отпечатком ios или edge не смогут подключиться к этому узлу даже при включённом reality-opts.support-x25519mlkem768: true.' ;;
+        fa:reality_mlkem_notice_cannot) echo 'وصل نمی‌شوند: کلاینت‌های مبتنی بر sing-box بالادستی (SFA رسمی، GUI.for.SingBox، Throne، NekoRay اصلی) و Shadowrocket نسخه 2.2.92 و نسخه‌های قدیمی‌تر. در mihomo هنگام استفاده از اثر انگشت ios یا edge، حتی با تنظیم reality-opts.support-x25519mlkem768: true نیز اتصال به این گره برقرار نمی‌شود.' ;;
+        zh-tw:reality_mlkem_notice_cannot) echo '無法連線：基於上游 sing-box 的用戶端（官方 SFA、GUI.for.SingBox、Throne、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指紋時無法連線本節點，即使設定 reality-opts.support-x25519mlkem768: true 也無效。' ;;
+        ja:reality_mlkem_notice_cannot) echo '接続不可：upstream sing-box コアを使用するクライアント（公式 SFA、GUI.for.SingBox、Throne、オリジナル版 NekoRay）、および Shadowrocket 2.2.92 以前のバージョン。mihomo で ios または edge フィンガープリントを使用すると、reality-opts.support-x25519mlkem768: true を設定してもこのノードには接続できません。' ;;
         zh:reality_mlkem_notice_mihomo) echo 'Mihomo 系客户端（Clash Verge Rev、CMFA、Clash Party、FlClash）须修改配置：将指纹设为 chrome，并添加 reality-opts.support-x25519mlkem768: true；请使用下方完整 YAML，不要扫描单个节点链接。' ;;
         en:reality_mlkem_notice_mihomo) echo 'Mihomo-based clients (Clash Verge Rev, CMFA, Clash Party, FlClash) require configuration changes: set the fingerprint to chrome and add reality-opts.support-x25519mlkem768: true; use the full YAML below instead of scanning a single-node link.' ;;
         ru:reality_mlkem_notice_mihomo) echo 'Для клиентов на базе Mihomo (Clash Verge Rev, CMFA, Clash Party, FlClash) нужно изменить настройки: выбрать TLS-отпечаток chrome и добавить reality-opts.support-x25519mlkem768: true; используйте полную конфигурацию YAML ниже, а не сканирование ссылки на отдельный узел.' ;;
@@ -7287,6 +7320,42 @@ tr_msg() {
         fa:tuic_done) echo 'TUIC مستقر شد، لینک زیر:' ;;
         zh-tw:tuic_done) echo 'TUIC 部署完成，連結如下：' ;;
         ja:tuic_done) echo 'TUIC をデプロイしました。リンク：' ;;
+        zh:snell_title) echo '部署 Snell-V6 落地代理 (sing-box)' ;;
+        en:snell_title) echo 'Deploy Snell-V6 landing proxy (sing-box)' ;;
+        ru:snell_title) echo 'Развернуть Snell-V6 (sing-box)' ;;
+        fa:snell_title) echo 'استقرار Snell-V6 (sing-box)' ;;
+        zh-tw:snell_title) echo '部署 Snell-V6 落地代理 (sing-box)' ;;
+        ja:snell_title) echo 'Snell-V6 をデプロイ (sing-box)' ;;
+        zh:snell_port_prompt) echo '请输入 Snell-V6 监听端口 (TCP/UDP, 回车随机): ' ;;
+        en:snell_port_prompt) echo 'Enter Snell-V6 listen port (TCP/UDP, Enter for random): ' ;;
+        ru:snell_port_prompt) echo 'Порт Snell-V6 (TCP/UDP, Enter = случайный): ' ;;
+        fa:snell_port_prompt) echo 'پورت Snell-V6 (TCP/UDP، Enter برای تصادفی): ' ;;
+        zh-tw:snell_port_prompt) echo '請輸入 Snell-V6 監聽連接埠 (TCP/UDP, 預設隨機): ' ;;
+        ja:snell_port_prompt) echo 'Snell-V6 のポート (TCP/UDP、デフォルトはランダム): ' ;;
+        zh:snell_exists) echo '检测到已存在 snell-in 入站，将更新其配置。' ;;
+        en:snell_exists) echo 'Existing snell-in inbound detected; updating its config.' ;;
+        ru:snell_exists) echo 'Обнаружен существующий snell-in; обновляю конфигурацию.' ;;
+        fa:snell_exists) echo 'ورودی snell-in موجود شناسایی شد؛ در حال به‌روزرسانی.' ;;
+        zh-tw:snell_exists) echo '偵測到已存在 snell-in 入站，將更新其設定。' ;;
+        ja:snell_exists) echo '既存の snell-in が見つかりました。設定を更新します。' ;;
+        zh:snell_done) echo 'Snell-V6 部署完成，链接如下：' ;;
+        en:snell_done) echo 'Snell-V6 deployed, links below:' ;;
+        ru:snell_done) echo 'Snell-V6 развернут, ссылки ниже:' ;;
+        fa:snell_done) echo 'Snell-V6 مستقر شد، لینک‌ها زیر:' ;;
+        zh-tw:snell_done) echo 'Snell-V6 部署完成，連結如下：' ;;
+        ja:snell_done) echo 'Snell-V6 をデプロイしました。リンク：' ;;
+        zh:snell_compat) echo '兼容说明：Snell v6 需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne；v1–v4 客户端无法连接 v6 节点（协议不同，v6 以流量整形代替混淆）。' ;;
+        en:snell_compat) echo 'Compatibility: Snell v6 needs sing-box 1.14+, Shadowrocket, Surge 5.20+/6.7+ or Throne; v1–v4 clients cannot connect to a v6 node (different wire protocol; v6 replaces obfuscation with traffic shaping).' ;;
+        ru:snell_compat) echo 'Совместимость: Snell v6 требует sing-box 1.14+, Shadowrocket, Surge 5.20+/6.7+ или Throne; клиенты v1–v4 не могут подключиться к узлу v6 (другой протокол: в v6 обфускация заменена шейпингом трафика).' ;;
+        fa:snell_compat) echo 'سازگاری: Snell نسخه ۶ به sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne نیاز دارد؛ کلاینت‌های نسخه ۱ تا ۴ نمی‌توانند به گره نسخه ۶ وصل شوند (پروتکل متفاوت است؛ نسخه ۶ به‌جای ابهام، شکل‌دهی ترافیک دارد).' ;;
+        zh-tw:snell_compat) echo '相容性說明：Snell v6 需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne；v1–v4 用戶端無法連線 v6 節點（協定不同，v6 以流量整形取代混淆）。' ;;
+        ja:snell_compat) echo '互換性：Snell v6 は sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne が必要です。v1–v4 クライアントは v6 ノードに接続できません（プロトコルが異なり、v6 は難読化の代わりにトラフィックシェーピングを使います）。' ;;
+        zh:snell_old_sb) echo 'Snell-V6 需要 sing-box 1.14.0 或更高版本，当前版本过低，请先升级 sing-box 核心。' ;;
+        en:snell_old_sb) echo 'Snell-V6 needs sing-box 1.14.0 or later; the installed version is too old. Upgrade the sing-box core first.' ;;
+        ru:snell_old_sb) echo 'Snell-V6 требует sing-box 1.14.0 или новее; установленная версия слишком старая. Сначала обновите ядро sing-box.' ;;
+        fa:snell_old_sb) echo 'Snell-V6 به sing-box 1.14.0 یا جدیدتر نیاز دارد؛ نسخه نصب‌شده قدیمی است. ابتدا هسته sing-box را به‌روز کنید.' ;;
+        zh-tw:snell_old_sb) echo 'Snell-V6 需要 sing-box 1.14.0 或更高版本，目前版本過低，請先升級 sing-box 核心。' ;;
+        ja:snell_old_sb) echo 'Snell-V6 には sing-box 1.14.0 以降が必要です。インストール済みのバージョンが古いため、まず sing-box コアを更新してください。' ;;
         zh:anytls_title) echo '部署 AnyTLS-Reality 落地代理 (sing-box)' ;;
         en:anytls_title) echo 'Deploy AnyTLS-Reality landing proxy (sing-box)' ;;
         ru:anytls_title) echo 'Развернуть AnyTLS-Reality (sing-box)' ;;
@@ -8139,12 +8208,24 @@ tr_msg() {
         ru:dp_tuic_json) echo 'Не удалось сгенерировать JSON входящего TUIC.' ;;
         fa:dp_tuic_json) echo 'ساخت JSON ورودی TUIC ناموفق بود.' ;;
         ja:dp_tuic_json) echo 'TUIC インバウンド JSON を生成できませんでした。' ;;
+        zh:dp_snell_json) echo 'Snell-V6 inbound JSON 生成失败。' ;;
+        zh-tw:dp_snell_json) echo 'Snell-V6 inbound JSON 產生失敗。' ;;
+        en:dp_snell_json) echo 'Failed to generate the Snell-V6 inbound JSON.' ;;
+        ru:dp_snell_json) echo 'Не удалось сгенерировать JSON входящего Snell-V6.' ;;
+        fa:dp_snell_json) echo 'ساخت JSON ورودی Snell-V6 ناموفق بود.' ;;
+        ja:dp_snell_json) echo 'Snell-V6 インバウンド JSON を生成できませんでした。' ;;
         zh:dp_tuic_update) echo 'TUIC inbound 配置更新失败。' ;;
         zh-tw:dp_tuic_update) echo 'TUIC inbound 設定更新失敗。' ;;
         en:dp_tuic_update) echo 'Failed to update the TUIC inbound configuration.' ;;
         ru:dp_tuic_update) echo 'Не удалось обновить конфигурацию входящего TUIC.' ;;
         fa:dp_tuic_update) echo 'به‌روزرسانی پیکربندی ورودی TUIC ناموفق بود.' ;;
         ja:dp_tuic_update) echo 'TUIC インバウンド設定の更新に失敗しました。' ;;
+        zh:dp_snell_update) echo 'Snell-V6 inbound 配置更新失败。' ;;
+        zh-tw:dp_snell_update) echo 'Snell-V6 inbound 設定更新失敗。' ;;
+        en:dp_snell_update) echo 'Failed to update the Snell-V6 inbound configuration.' ;;
+        ru:dp_snell_update) echo 'Не удалось обновить конфигурацию входящего Snell-V6.' ;;
+        fa:dp_snell_update) echo 'به‌روزرسانی پیکربندی ورودی Snell-V6 ناموفق بود.' ;;
+        ja:dp_snell_update) echo 'Snell-V6 インバウンド設定の更新に失敗しました。' ;;
         zh:dp_xray_bin) echo '安全提取后未找到 xray 主程序。' ;;
         zh-tw:dp_xray_bin) echo '安全提取後未找到 xray 主程式。' ;;
         en:dp_xray_bin) echo 'The xray binary was not found after safe extraction.' ;;
@@ -15778,7 +15859,7 @@ _prune_standalone_link_file() {
     local _m1_base="$stem"
     case "$_m1_base" in *-sb) _m1_base="${_m1_base%-sb}" ;; *-xray) _m1_base="${_m1_base%-xray}" ;; esac
     if [[ "$_m1_base" =~ -[0-9] ]]; then
-        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
+        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|snell-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
     fi
     case "$stem" in
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
@@ -15830,6 +15911,9 @@ _prune_standalone_link_file() {
         anytls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         shadowtls-in) [[ "$srv" == sing-box ]] || return 0; _keys=(shadowtls) ;;
         shadowtls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
+        snell) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         mixed-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;
         mixed-in-[0-9]*|socks-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         socks-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;
@@ -32745,6 +32829,250 @@ EOF_SVC
 }
 
 
+# Snell-V6 deployment (sing-box only; sing-box >= 1.14.0).
+# Same shape as deploy_singbox_tuic: standalone inbound merged into the
+# live sing-box config by tag, `sing-box check` first. No TLS cert is
+# needed (PSK auth); the firewall opens both TCP and UDP because the
+# v6 inbound also listens on UDP on the same port. Clients on Snell
+# v1-v4 cannot connect to a v6 node (different wire protocol; v6
+# replaces obfuscation with traffic shaping), so the deploy prints
+# the compatibility note after the links.
+# Snell-V6 share links (pure; stdout is the contract, asserted in
+# self-test): line 1 is the standard snell:// URI (Throne, sing-box
+# clients), line 2 is the base64 form Shadowrocket expects. The psk
+# is a UUID (36 chars, inside the 12-255 byte v6 range).
+snell_links_for() { # $1=ip $2=port $3=psk
+    local ip="${1:-}" port="${2:-}" psk="${3:-}" host='' b64=''
+    host=$(uri_host "$ip")
+    printf 'snell://%s@%s:%s?version=6&reuse=true&mode=default#Snell-V6\n' "$psk" "$host" "$port"
+    b64=$(printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 -w0 2>/dev/null || printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 2>/dev/null | tr -d '\n')
+    printf 'snell://%s?tfo=1&version=6&reuse=1&mode=default&udp=1#Snell-V6\n' "$b64"
+}
+
+deploy_singbox_snell() {
+    local port uuid cfg='/etc/sing-box/config.json'
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
+    # live config (all credentials); die() exits the process, so only
+    # an EXIT trap cleans them on the gate / post-install die paths
+    # (same chained idiom as deploy_singbox_tuic). Restored on the
+    # success path below, once both files are removed explicitly.
+    local _sb_snell_prev_trap_exit='' _sb_snell_exit_trap_cmd='' _sb_snell_old_cmd=''
+    _sb_snell_prev_trap_exit=$(trap -p EXIT || true)
+    _sb_snell_exit_trap_cmd='local _ec=$?; [[ -n "${tmp_json:-}" ]] && rm -f -- "$tmp_json" 2>/dev/null; [[ -n "${cfg_bak:-}" ]] && rm -f -- "$cfg_bak" 2>/dev/null; [[ -n "${tmp_cfg:-}" ]] && rm -f -- "$tmp_cfg" 2>/dev/null; [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null; (exit "$_ec")'
+    if [[ -n "$_sb_snell_prev_trap_exit" ]]; then
+        _sb_snell_old_cmd="${_sb_snell_prev_trap_exit#trap -- }"
+        _sb_snell_old_cmd="${_sb_snell_old_cmd% EXIT}"
+        _sb_snell_exit_trap_cmd="$_sb_snell_exit_trap_cmd; eval $_sb_snell_old_cmd"
+    fi
+    trap "$_sb_snell_exit_trap_cmd" EXIT
+    clear; msg "${BOLD}${GREEN}$(tr_msg snell_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+
+    # Upstream picks a random port (10000-65535); offer a random one in
+    # the 20000-55000 range as the prompt default.
+    local def_port=''
+    def_port=$(shuf -i 20000-55000 -n 1 2>/dev/null || printf '35152')
+    port=$(prompt_validated "$(tr_msg snell_port_prompt)" port "$def_port" tcp) || die 'Snell port input failed.'
+    uuid=$(generate_robust_uuid) || die 'Snell PSK generation failed.'
+
+    # Minimal sing-box install when the binary is missing.
+    # S1-Low-B (final-round follow-up): arm the same [fetch] segment
+    # guard as the main-stack deploys (B-C2), so a hung core download
+    # here is bounded by the 300s budget and logged the same way.
+    abox_fetch_guard_start "sing-box snell"
+    if [[ ! -x /usr/local/bin/sing-box ]]; then
+        singbox_vendor_takeover_gate || die 'sing-box vendor takeover declined or backup failed.'
+        local sb_tmp sb_tar sb_ext SB_PATH
+        get_architecture
+        sb_tmp=$(abox_mktemp_exec_dir A-Box-singbox-snell) || die "$(tr_msg dp_sb_tmpdir)"
+        ABOX_DEPLOY_TX_TMP="$sb_tmp"
+        sb_tar="$sb_tmp/singbox_core.tar.gz"
+        sb_ext="$sb_tmp/extract"
+        mkdir -p "$sb_ext" || die "$(tr_msg dp_sb_extdir)"
+        clear_core_release_resolution SagerNet/sing-box
+        fetch_github_release SagerNet/sing-box singbox_core.tar.gz "$sb_tar"
+        SB_PATH="$sb_ext/sing-box"
+        extract_tar_regular_basename_safely "$sb_tar" sing-box "$SB_PATH" || die "$(tr_msg dp_sb_extract)"
+        [[ -f "$SB_PATH" && ! -L "$SB_PATH" ]] || die "$(tr_msg dp_sb_bin)"
+        chmod 755 "$SB_PATH" || die 'sing-box staged binary chmod failed.'
+        "$SB_PATH" version >/dev/null 2>&1 || die 'sing-box staged binary execution check failed.'
+        install_binary_atomically "$SB_PATH" /usr/local/bin/sing-box || die 'sing-box binary atomic install failed.'
+        /usr/local/bin/sing-box version >/dev/null 2>&1 || die "$(tr_msg dp_sb_exec)"
+        prepare_abox_runtime_config_dir sing-box /etc/sing-box || die 'sing-box config directory preparation failed.'
+        rm -rf -- "$sb_tmp"
+        ABOX_DEPLOY_TX_TMP=''
+        # U31/U34: install the seed only when no usable config exists; an
+        # existing valid config is kept and merged in place below.
+        # R6C9-02: do NOT treat jq-reject as "needs seed": sing-box
+        # accepts JSONC comments that jq rejects; seeding here would
+        # overwrite a live commented config. A jq-invalid existing
+        # config is kept and the merge below fails closed.
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+            install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        fi
+        rm -f "$tmp_json"
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            write_file_atomically_from_stdin /etc/systemd/system/sing-box.service 644 <<'EOF_SVC' || die "$(tr_msg dp_sb_unit)"
+# Managed by A-Box
+[Unit]
+Description=A-Box Sing-Box Service
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+User=abox-singbox
+Group=abox-singbox
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=10
+LimitNOFILE=1048576
+LimitNPROC=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+        else
+            path_parent_chain_safe /etc/conf.d/sing-box || die "$(tr_msg dp_orc_parent)"
+            mkdir -p /etc/conf.d || die "$(tr_msg dp_orc_dir)"
+            write_file_atomically_from_stdin /etc/conf.d/sing-box 644 <<'EOF_SB_CONFD' || die "$(tr_msg dp_sb_confd)"
+rc_ulimit="-n 1048576"
+EOF_SB_CONFD
+            write_file_atomically_from_stdin /etc/init.d/sing-box 755 <<'EOF_SVC' || die "$(tr_msg dp_sb_initd)"
+#!/sbin/openrc-run
+# Managed by A-Box
+description="A-Box Sing-Box Service"
+command="/usr/local/bin/sing-box"
+command_args="run -c /etc/sing-box/config.json"
+command_background="yes"
+command_user="abox-singbox:abox-singbox"
+capabilities="^cap_net_bind_service"
+umask=077
+pidfile="/run/sing-box.pid"
+depend() { need net; }
+EOF_SVC
+            chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
+        fi
+        prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
+    fi
+    abox_fetch_guard_stop
+    # R16-F08-01: a pre-existing binary does not imply a service unit
+    # exists (same gap as R7-13 on the SOCKS5 path); ensure it here,
+    # before the config merge and restart.
+    ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
+    # Snell v6 inbound needs sing-box >= 1.14.0. A fresh install gets
+    # the pinned default (v1.14.4), but a box may already carry an
+    # older binary; refuse rather than install a config the core
+    # cannot parse.
+    local _sb_ver='' _sb_cmp=''
+    _sb_ver=$(core_version_from_output "$(/usr/local/bin/sing-box version 2>/dev/null | head -n 1)") || die "$(tr_msg snell_old_sb)"
+    _sb_cmp=$(core_version_compare "$_sb_ver" 'v1.14.0') || die "$(tr_msg snell_old_sb)"
+    (( _sb_cmp >= 0 )) || die "$(tr_msg snell_old_sb)"
+
+    # R1-09-C01/R10C9-01: function-level seed: the in-branch seed only
+    # runs when the binary was missing; a present binary with a missing
+    # config must also be seeded before the merge below reads it.
+    # Missing/empty/symlink only; a jq-invalid existing config is kept
+    # and the merge fails closed, it is not silently seeded over.
+    if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        rm -f "$tmp_json"
+    fi
+
+    # R30-M03: determine the listen address before any mutation.
+    local listen_addr
+    listen_addr=$(wildcard_listen_address) || die 'Failed to determine the wildcard listen address.'
+    # LOW-2: uniqueness gate runs BEFORE any mutation, so a refused
+    # redeploy leaves the live config byte-identical. Same guard as
+    # TUIC/ShadowTLS: an independent inbound that merely shares $tag
+    # must not be silently replaced by the merge below; only a single
+    # genuine Snell inbound proceeds.
+    # M-6 rescan: the live config may legally carry // or /* */
+    # comments, which bare jq rejects. Strip once here; the
+    # uniqueness gate below and the merge both read the stripped
+    # copy. Write paths still target $cfg.
+    local _cfg_stripped=''
+    _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
+        if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
+            msg "${YELLOW}$(tr_msg snell_exists)${NC}"
+        else
+            die "Tag '$tag' is already used by an independent inbound (not a Snell inbound) or appears more than once; refusing to replace it. Remove or rename that inbound, or deploy with a different tag."
+        fi
+    fi
+
+    # Build the Snell inbound object. Snell is single-user: redeploy
+    # replaces the psk (same as TUIC replacing the first user's creds).
+    tmp_json=$(mktemp /tmp/A-Box-sb-snell-inbound.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jq -n --argjson port "$port" --rawfile psk <(printf '%s' "$uuid") --arg tag "$tag" --arg listen_addr "$listen_addr" \
+        '{type:"snell",tag:$tag,listen:$listen_addr,listen_port:$port,version:6,psk:$psk,mode:"default"}' \
+        > "$tmp_json" || die "$(tr_msg dp_snell_json)"
+
+    local tmp_cfg
+    tmp_cfg=$(mktemp /tmp/A-Box-singbox-cfg.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    if ! jq --slurpfile nb "$tmp_json" --arg t "$tag" \
+            '.inbounds = (.inbounds // []) | .inbounds |= (map(select(.tag!=$t)) + $nb)' \
+            "$_cfg_stripped" > "$tmp_cfg" 2>/dev/null; then
+        rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_snell_update)"
+    fi
+    jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
+    singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
+        || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
+    cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    cp -a -- "$cfg" "$cfg_bak" && chmod 600 -- "$cfg_bak" || { rm -f -- "$cfg_bak"; die 'Config backup failed; refusing to replace the live config without a backup.'; }
+    install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f "$tmp_cfg" "$tmp_json"; restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_cfg)"; }
+    rm -f "$tmp_cfg" "$tmp_json"
+    prepare_abox_runtime_permissions sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_runtime)"; }
+    restart_service_soft sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_restart)"; }
+
+    # Snell v6 listens on UDP on the same port too; open both.
+    ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
+    ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
+    save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    trap - EXIT
+    restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
+    set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
+
+    local pub_ip
+    pub_ip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
+    local link1='' link2=''
+    { IFS= read -r link1; IFS= read -r link2; } < <(snell_links_for "$pub_ip" "$port" "$uuid")
+    msg "${GREEN}$(tr_msg snell_done)${NC}"
+    msg "$link1"
+    msg "$link2"
+    generate_qr "$link1"
+    msg "${YELLOW}$(tr_msg snell_compat)${NC}"
+    register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
+    ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    # S2-NEW-03: refresh the subscription export so the deployed node
+    # set is what subscribers see; without this the files keep serving
+    # dead links until menu E. Best-effort (see helper): the deploy
+    # already committed, so an export failure warns but must not fail it.
+    refresh_subscription_after_deploy || true
+}
+
+
 # AnyTLS deployment (sing-box only; Xray has no AnyTLS inbound).
 # AnyTLS + REALITY, same shape as deploy_singbox_trojan_landing: standalone
 # inbound merged into the live sing-box config by tag, `sing-box check` first.
@@ -42397,6 +42725,8 @@ _standalone_link_survivor() {
         anytls-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
         shadowtls) _cfg="$scfg"; _prog='.inbounds[]? | select((.tag // "") == "shadowtls-in")' ;;
         shadowtls-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
+        snell) _cfg="$scfg"; _prog='.inbounds[]? | select((.tag // "") == "snell-in")' ;;
+        snell-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
         socks5-sb) _cfg="$scfg"; _prog='.inbounds[]? | select(.type == "socks" or .type == "mixed")' ;;
         socks5-sb-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"socks5-landing-${key#socks5-sb-}\")" ;;
         socks5-xray) _cfg="$xcfg"; _prog='.inbounds[]? | select(.protocol == "socks")' ;;
@@ -48334,6 +48664,7 @@ users_link_stem() {
         sing-box:tuic-in) printf '%s' 'tuic' ;;
         sing-box:anytls-in) printf '%s' 'anytls' ;;
         sing-box:shadowtls-in) printf '%s' 'shadowtls' ;;
+        sing-box:snell-in) printf '%s' 'snell' ;;
         sing-box:vmess-ws-in|sing-box:vless-ws-in) printf '%s' 'argo' ;;
         sing-box:mixed-in|sing-box:socks-in) printf '%s' 'socks5-sb' ;;
         hy2:*) printf '%s' 'hy2' ;;
@@ -68778,7 +69109,7 @@ wallos_menu() {
 }
 other_protocols_menu() {
     # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5) that used to live in the toolbox. Self-looping like the
+    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -68792,6 +69123,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -68802,6 +69134,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -68812,6 +69145,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -68822,6 +69156,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -68832,6 +69167,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -68842,11 +69178,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -68856,6 +69193,7 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) deploy_with_instance_choice sing-box snell-in deploy_singbox_snell; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -69784,6 +70122,24 @@ def shadowtls(inbound, inbounds):
     return {"node": node}
 
 
+def snell(inbound, inbounds):
+    require(inbound.get("type") == "snell", "unexpected inbound type")
+    require(type(inbound.get("version")) is int and inbound["version"] == 6,
+            "unsupported Snell version")
+    mode = text(inbound.get("mode"), "missing Snell mode")
+    require(mode in ("default", "unshaped", "unsafe-raw"),
+            "unsupported Snell mode")
+    node = common("Snell-V6", "snell", inbound, "listen_port")
+    node.update({
+        "psk": text(inbound.get("psk"), "missing Snell psk"),
+        "version": 6,
+        "mode": mode,
+        "udp": True,
+        "reuse": True,
+    })
+    return {"node": node}
+
+
 def socks_sb(inbound, inbounds):
     require(inbound.get("type") in ("socks", "mixed"), "unexpected inbound type")
     user = account(inbound, "users")
@@ -69855,6 +70211,7 @@ export(sb, "sing-box", "trojan-landing", trojan_sb)
 export(sb, "sing-box", "tuic-in", tuic)
 export(sb, "sing-box", "anytls-in", anytls)
 export(sb, "sing-box", "shadowtls-in", shadowtls)
+export(sb, "sing-box", "snell-in", snell)
 export(xr, "Xray", "socks5-landing", socks_xray)
 export(sb, "sing-box", "socks5-landing", socks_sb)
 PY_CLASH_STANDALONE
@@ -75488,6 +75845,9 @@ PY_SELFTEST_TAR
     [[ "$(xray_version_compare v26.3.27 v26.7.28)" == '-1' ]] || { echo 'FAIL: Xray reverse version comparison'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v26.7.28 v26.3.27)" == '1' ]] || { echo 'FAIL: Xray prerelease-tag target should not downgrade a newer core'; failures=$((failures + 1)); }
     [[ "$(core_version_compare app/v2.13.0 v2.12.3)" == '1' ]] || { echo 'FAIL: Hysteria app/ release tag comparison'; failures=$((failures + 1)); }
+    [[ "$(core_version_from_output 'sing-box version 1.14.4')" == '1.14.4' ]] || { echo 'FAIL: sing-box version extraction'; failures=$((failures + 1)); }
+    [[ "$(core_version_compare 1.14.4 v1.14.0)" == '1' ]] || { echo 'FAIL: sing-box 1.14.4 must clear the Snell v6 minimum'; failures=$((failures + 1)); }
+    [[ "$(core_version_compare 1.13.9 v1.14.0)" == '-1' ]] || { echo 'FAIL: sing-box 1.13.9 must fail the Snell v6 minimum'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0-alpha.2)" == '1' ]] || { echo 'FAIL: numeric SemVer prerelease identifier ordering'; failures=$((failures + 1)); }
@@ -76769,12 +77129,16 @@ EOF_SELFTEST_IPT
         # helper). Fake sb/xray configs with one Trojan-Reality
         # inbound each; the sing-box node must NOT get the field.
         local _sa_sb="$clash_dir/sa-sb.json" _sa_xr="$clash_dir/sa-xray.json"
-        printf '%s' '{"inbounds": [{"tag": "trojan-landing", "type": "trojan", "listen_port": 8444, "users": [{"password": "sbpass123"}], "tls": {"enabled": true, "server_name": "www.jetbrains.com", "reality": {"enabled": true, "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "0123456789abcdef"}}}]}' > "$_sa_sb" || { echo 'FAIL: standalone ML-KEM fixture (sb config)'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds": [{"tag": "trojan-landing", "type": "trojan", "listen_port": 8444, "users": [{"password": "sbpass123"}], "tls": {"enabled": true, "server_name": "www.jetbrains.com", "reality": {"enabled": true, "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "0123456789abcdef"}}}, {"tag": "snell-in", "type": "snell", "listen_port": 35152, "version": 6, "psk": "11111111-1111-4111-8111-111111111111", "mode": "default"}]}' > "$_sa_sb" || { echo 'FAIL: standalone ML-KEM fixture (sb config)'; failures=$((failures + 1)); }
         printf '%s' '{"inbounds": [{"tag": "trojan-landing", "protocol": "trojan", "port": 8443, "settings": {"clients": [{"password": "testpassword123"}]}, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverNames": ["www.jetbrains.com"], "privateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "shortIds": ["0123456789abcdef"]}}}]}' > "$_sa_xr" || { echo 'FAIL: standalone ML-KEM fixture (xray config)'; failures=$((failures + 1)); }
         chmod 600 "$_sa_sb" "$_sa_xr" || { echo 'FAIL: standalone ML-KEM fixture (perms)'; failures=$((failures + 1)); }
         ABOX_SB_CFG="$_sa_sb" ABOX_XRAY_CFG="$_sa_xr" ABOX_XRAY_VERSION=v26.11.9 LINK_IP=203.0.113.10 write_clash_standalone_yaml "$clash_dir/sa-nodes-new.yaml" "$clash_dir/sa-groups-new.yaml" >/dev/null 2>&1 || { echo 'FAIL: standalone Clash YAML generation (new Xray)'; failures=$((failures + 1)); }
         [[ "$(grep -Fc 'support-x25519mlkem768: true' "$clash_dir/sa-nodes-new.yaml")" -eq 1 ]] || { echo 'FAIL: standalone Xray Trojan-Reality node must enable REALITY ML-KEM flag on new Xray'; failures=$((failures + 1)); }
         grep -q 'Trojan-Reality-sing-box' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone sing-box Trojan-Reality node missing'; failures=$((failures + 1)); }
+        grep -q 'Snell-V6' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node missing'; failures=$((failures + 1)); }
+        grep -q 'psk: "11111111-1111-4111-8111-111111111111"' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node psk missing'; failures=$((failures + 1)); }
+        grep -q 'version: 6' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node version must be 6'; failures=$((failures + 1)); }
+        grep -q 'mode: "default"' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node mode must be default'; failures=$((failures + 1)); }
         ABOX_SB_CFG="$_sa_sb" ABOX_XRAY_CFG="$_sa_xr" ABOX_XRAY_VERSION=v26.7.28 LINK_IP=203.0.113.10 write_clash_standalone_yaml "$clash_dir/sa-nodes-old.yaml" "$clash_dir/sa-groups-old.yaml" >/dev/null 2>&1 || { echo 'FAIL: standalone Clash YAML generation (old Xray)'; failures=$((failures + 1)); }
         [[ "$(grep -Fc 'support-x25519mlkem768: false' "$clash_dir/sa-nodes-old.yaml")" -eq 1 ]] || { echo 'FAIL: standalone Xray Trojan-Reality node must disable REALITY ML-KEM flag on old Xray'; failures=$((failures + 1)); }
         if ABOX_XRAY_VERSION=v26.11.9 ABOX_DIR="$clash_dir" ABOX_ENV="$clash_dir/.env" CORE=xray MODE=SS LINK_IP=203.0.113.10 UUID=11111111-1111-4111-8111-111111111111 SS_PORT=2053 MIHOMO_USER_YAML_PATH="$clash_dir/A-Box-mihomo-single-ss.yaml" write_mihomo_user_yaml >/dev/null 2>&1; then
@@ -77694,6 +78058,9 @@ PY_F05_TPUB
     g2_ordered_in_func deploy_xray_trojan_landing 'length) == 1 and $same[0].protocol == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X xray trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'length) == 1 and $same[0].type == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X sing-box trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_tuic 'length) == 1 and $same[0].type == "tuic"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X TUIC uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_snell 'length) == 1 and $same[0].type == "snell"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X Snell uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '1p')" == 'snell://11111111-1111-4111-8111-111111111111@203.0.113.10:35152?version=6&reuse=true&mode=default#Snell-V6' ]] || { echo 'FAIL: Snell standard share link mismatch'; failures=$((failures + 1)); }
+    [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '2p')" == 'snell://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNToxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTFAMjAzLjAuMTEzLjEwOjM1MTUy?tfo=1&version=6&reuse=1&mode=default&udp=1#Snell-V6' ]] || { echo 'FAIL: Snell Shadowrocket share link mismatch'; failures=$((failures + 1)); }
     g2_ordered_in_func argo_deploy_ws 'length) == 1 and $same[0].type == "vmess"' 'map(select(.tag=="vmess-ws-in" or .tag=="vless-ws-in"))' || { echo 'FAIL: S-X argo vmess uniqueness guard must precede the ws merge'; failures=$((failures + 1)); }
     g2_ordered_in_func argo_deploy_ws 'length) == 1 and $same[0].type == "vless"' 'map(select(.tag=="vmess-ws-in" or .tag=="vless-ws-in"))' || { echo 'FAIL: S-X argo vless uniqueness guard must precede the ws merge'; failures=$((failures + 1)); }
     # 7. C-2 (Gemini): a RETURN trap that cleans up a temp file must save

@@ -35,29 +35,36 @@ jobs:
         run: |
           bash build.sh /tmp/install.sh.rebuilt
           cmp /tmp/install.sh.rebuilt install.sh
-      - name: Add swap for ShellCheck on large install.sh
-        # shellcheck on the 63k-line install.sh needs >5 GB RSS and keeps
-        # growing; the ubuntu-latest runner (7 GB RAM) kills the runner
-        # mid-run ("runner has received a shutdown signal") once the heap
-        # crosses available memory. An 8 GB swapfile gives it headroom
-        # without changing the gate itself. Fail-closed: if swap cannot be
-        # created, fail here instead of dying silently inside shellcheck.
-        # NOTE: /swapfile already exists and is active on this image
-        # (fallocate there fails "Text file busy"), so use a fresh path.
-        run: |
-          swapon --show || true
-          free -h
-          df -h / | tail -1
-          sudo fallocate -l 8G /swapfile-abox
-          sudo chmod 600 /swapfile-abox
-          sudo mkswap /swapfile-abox
-          sudo swapon /swapfile-abox
-          free -h
-      - name: ShellCheck installation critical errors
+      - name: ShellCheck src modules (split)
+        # install.sh (77,875 lines) cannot be shellchecked in one process:
+        # peak RSS 7.40 GiB and demand >15.8 GB, above the 7 GB runner
+        # even with the 8 GB swapfile this job used to create (PR #223
+        # cancelled, PR #224 failed, main HEAD failed 4x the same way).
+        # Split by src/ module instead, one shellcheck process per file;
+        # locally measured: all 15 modules pass, worst single peak
+        # 3.41 GiB (14-selftest-main.sh), ~166 s total. install.sh itself
+        # keeps `bash -n` (Bash syntax step above) plus the build.sh
+        # rebuild + cmp byte-identity gate, so nothing goes unchecked.
+        # --shell=bash: modules carry no shebang (SC2148 otherwise).
+        # --severity=error stays: default severity floods with
+        # cross-module false positives (SC2034/SC2317, warning/info only).
+        # 00-header.sh: its shebang is on line 5, after the 4-line module
+        # attribution block build.sh strips; in the assembled install.sh
+        # it is line 1, so SC1128 is a fragment artifact, excluded here.
+        # Blind spot, stated: per-module analysis cannot catch cross-
+        # module errors (e.g. a renamed function still called elsewhere);
+        # that net stays the rebuild + cmp gate and --self-test.
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck --severity=error install.sh scripts/update-core-mirror.sh scripts/prune-core-mirror.sh
+          for f in src/*.sh; do
+            if [ "$f" = src/00-header.sh ]; then
+              shellcheck --severity=error --shell=bash --exclude=SC1128 "$f"
+            else
+              shellcheck --severity=error --shell=bash "$f"
+            fi
+          done
+          shellcheck --severity=error scripts/update-core-mirror.sh scripts/prune-core-mirror.sh
       - name: Lint GitHub Actions workflows
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12, pinned to commit SHA
       - name: Built-in self-test (root-only fixtures enabled)

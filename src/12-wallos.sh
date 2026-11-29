@@ -3613,6 +3613,20 @@ wallos_cftunnel_teardown() { # stop the tunnel front; returns 1 if it is still r
     # R14-02: the required token file must go; a stale log need not fail.
     rm -f "$WALLOS_CF_TOKEN_FILE" || return 1
     rm -f /etc/ddr/abox-wallos-cftunnel.log || true
+    # D-leg (stop-tunnel cleanup): the cloudflared binary is shared
+    # with Argo; remove it only when A-Box ownership is recorded AND
+    # no Argo tunnel unit needs it (mirrors argo_uninstall). The
+    # version file is kept: the next install_cloudflared reinstalls
+    # the upa-recorded version instead of downgrading to the pin, and
+    # the recovery path re-enters through wallos_cftunnel_setup.
+    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/argo-vmess.service && ! -e /etc/systemd/system/argo-vless.service && ! -e /etc/systemd/system/argo.service && ! -e /etc/init.d/argo-vmess && ! -e /etc/init.d/argo-vless && ! -e /etc/init.d/argo ]]; then
+        # 05e1-M2: binary first, marker only once the binary is gone.
+        if rm -f /usr/local/bin/cloudflared; then
+            rm -f /etc/ddr/.abox-cloudflared-owned || true
+        else
+            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     return 0
 }
 # Stop and remove the Wallos container itself. The container is

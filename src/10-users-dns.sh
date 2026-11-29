@@ -301,6 +301,21 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${VLESS_PORT:-}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
         done < "$_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted Vision
+        # profile beside the compatible one (same UUIDs, ENC port,
+        # client descriptor). Xray-only; never emitted to Clash.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_PORT:-}" && "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _enc_e=''
+            _enc_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _enc_e=''
+            if [[ -n "$_enc_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision-ENC'; else proxy_name="Vision-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_PORT:-}?encryption=$_enc_e&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
+                done < "$_uuid_list_tmp"
+            fi
+        fi
     fi
     # R9C11-03 (same mechanism): skip XHTTP when its port is gone.
     if [[ -n "${XHTTP_PORT:-}" && "${XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
@@ -323,6 +338,20 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
         done < "$_xhttp_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted XHTTP
+        # profile beside the compatible one. Xray-only.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_XHTTP_PORT:-}" && "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _encx_e=''
+            _encx_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _encx_e=''
+            if [[ -n "$_encx_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='XHTTP-ENC'; else proxy_name="XHTTP-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_XHTTP_PORT:-}?encryption=$_encx_e&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
+                done < "$_xhttp_uuid_list_tmp"
+            fi
+        fi
         rm -f -- "$_xhttp_uuid_list_tmp"
     fi
     rm -f -- "$_uuid_list_tmp"
@@ -2491,6 +2520,24 @@ users_link_combo() {
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        # D-leg (VLESS native encryption, opt-in): same profiles as
+        # vision/xhttp above, but encryption=<client descriptor> and
+        # the ENC port. Xray-only; the compatible link stays untouched.
+        vision-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${VISION_SNI:-${VLESS_SNI:-}}"
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        xhttp-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
+            local xpath=''
+            xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
+            [[ -n "$xpath" ]] || xpath='/xhttp'
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''

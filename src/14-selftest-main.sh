@@ -1037,6 +1037,8 @@ PY_SELFTEST_TAR
     ARGO_STATE_FILE="$_cf_old_state"
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: upa help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--vless-enc)' "$source_body_file" || { echo 'FAIL: --vless-enc CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh --vless-enc' "$source_body_file" || { echo 'FAIL: --vless-enc help text missing'; failures=$((failures + 1)); }
     grep -Fq -- '--protocol ${_proto}' "$source_body_file" || { echo 'FAIL: wallos cftunnel unit must carry the persisted protocol'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
@@ -2185,6 +2187,52 @@ EOF_SELFTEST_IPT
     else
         selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
     fi
+
+    # D-leg (VLESS native encryption, opt-in): the default build keeps
+    # decryption "none" and carries no ENC inbounds.
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must keep decryption none on vision/xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "vision-enc" and .tag != "xhttp-enc")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must not carry ENC inbounds'; failures=$((failures + 1)); }
+    local _enc_dec='mlkem768x25519plus.native.600s.QUJDREVGR0hJSg' _enc_enc='mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'
+    local _enc_pair_old="${VLESS_ENC_PAIR_FILE:-}" _enc_env_old="${ABOX_ENV:-}" _enc_cfg_old="${XRAY_SLOT_CFG:-}"
+    # Pair file parsing: valid pair loads, malformed decryption is refused.
+    VLESS_ENC_PAIR_FILE="$tmp/vless-enc-pair"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    vless_enc_load_pair || { echo 'FAIL: vless_enc_load_pair must parse a valid pair file'; failures=$((failures + 1)); }
+    [[ "${VLESS_ENC_DECRYPTION:-}" == "$_enc_dec" && "${VLESS_ENC_ENCRYPTION:-}" == "$_enc_enc" ]] || { echo 'FAIL: vless_enc_load_pair must load both descriptors'; failures=$((failures + 1)); }
+    printf 'decryption=bogus\nencryption=%s\n' "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    { vless_enc_load_pair; [[ "$?" == 1 ]]; } || { echo 'FAIL: vless_enc_load_pair must reject a malformed decryption descriptor'; failures=$((failures + 1)); }
+    # vlessenc output carries two pairs; the 2nd (ML-KEM-768) is the one to take.
+    local _vl_out='Choose one Authentication to use, do not mix them.
+Authentication: X25519, not Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
+"encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"
+Authentication: ML-KEM-768, Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.CCCCMKEM768"
+"encryption": "mlkem768x25519plus.native.0rtt.DDDDMKEM768"'
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')" == 'mlkem768x25519plus.native.600s.CCCCMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) decryption descriptor'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
+    # Opt-in build: both ENC inbounds appear with the pair descriptor
+    # on their own ports; the compatible inbounds stay "none".
+    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # ENC link round-trip: the combo builder emits the client
+    # descriptor (urlencoded) on the ENC port with the enc fragment.
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
+    printf "UUID='%s'\nPUBLIC_KEY='publickey'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    local _enc_link=''
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* ]] || { echo 'FAIL: vision-enc link must carry the client encryption descriptor'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the ENC port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'flow=xtls-rprx-vision'* && "$_enc_link" == *'#vision-enc-main' ]] || { echo 'FAIL: vision-enc link must keep the Vision flow and enc fragment'; failures=$((failures + 1)); }
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    ABOX_ENV="$_enc_env_old"
+    XRAY_SLOT_CFG="$_enc_cfg_old"
+    VLESS_ENC_PAIR_FILE="$_enc_pair_old"
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"
@@ -3612,6 +3660,14 @@ main() {
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;
         upa) prepare_noninteractive_service_control; argo_update_cloudflared; exit $? ;;
+        --vless-enc)
+            prepare_noninteractive_service_control
+            case "${2:-}" in
+                enable) vless_enc_enable; exit $? ;;
+                disable) vless_enc_disable; exit $? ;;
+                status) vless_enc_status; exit $? ;;
+                *) show_cli_help >&2; exit 2 ;;
+            esac ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

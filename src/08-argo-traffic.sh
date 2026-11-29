@@ -4437,6 +4437,15 @@ deploy_xray() {
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
     save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    # D-leg (VLESS native encryption, opt-in): ABOX_VLESS_ENC=1 at
+    # deploy time enables it; VLESS_ENC=1 from a previous .env keeps
+    # it across reruns without rotating the pair or the ports. Ports
+    # are picked here (before pre_install_setup opens them); the pair
+    # itself is generated after the new binary lands, below.
+    if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+    fi
     pre_install_setup xray "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     abox_fetch_guard_start "xray ${MODE_IN}"
     release_ports
@@ -4484,6 +4493,13 @@ deploy_xray() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
+    # D-leg (VLESS native encryption, opt-in): generate the pair with
+    # the just-installed binary and load the server descriptor for
+    # build_xray_config. An existing pair is kept, never rotated.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_ensure_pair || { deployment_transaction_rollback; return 1; }
+        vless_enc_load_pair || { deployment_transaction_rollback; return 1; }
+    fi
     build_xray_config "$MODE_IN"
     chmod 600 /usr/local/etc/xray/config.json || die 'Xray config permission hardening failed.'
     jsonc_strip_comments /usr/local/etc/xray/config.json 2>/dev/null | jq empty >/dev/null 2>&1 || die "$(tr_msg dp_xray_json)"
@@ -4616,6 +4632,11 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # D-leg (VLESS native encryption, opt-in): label the two ENC links
+    # Xray-only when the opt-in is on.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    fi
 }
 
 

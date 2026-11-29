@@ -10512,6 +10512,54 @@ tr_msg() {
         fa:cf_upa_current) echo 'cloudflared در حال حاضر جدیدترین نسخه است: %s' ;;
         zh-tw:cf_upa_current) echo 'cloudflared 已是最新版本：%s' ;;
         ja:cf_upa_current) echo 'cloudflared は既に最新バージョンです: %s' ;;
+        zh:vless_enc_note) echo '原生加密（仅 Xray 客户端）：以下两个链接走独立加密入站，需 Xray 26.11.9+ 客户端；未验证的客户端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）请继续用上方的兼容链接。' ;;
+        en:vless_enc_note) echo 'Native encryption (Xray clients only): the two links below use dedicated encrypted inbounds and need an Xray 26.11.9+ client; unverified clients (Shadowrocket / v2rayNG / sing-box / Mihomo, etc.) should keep using the compatible links above.' ;;
+        ru:vless_enc_note) echo 'Нативное шифрование (только клиенты Xray): две ссылки ниже используют отдельные зашифрованные inbound и требуют клиент Xray 26.11.9+; непроверенные клиенты (Shadowrocket / v2rayNG / sing-box / Mihomo и др.) должны продолжать использовать совместимые ссылки выше.' ;;
+        fa:vless_enc_note) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): دو لینک زیر از inboundهای رمزگذاری‌شده جداگانه استفاده می‌کنند و به کلاینت Xray 26.11.9+ نیاز دارند؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
+        zh-tw:vless_enc_note) echo '原生加密（僅 Xray 用戶端）：以下兩個連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
+        ja:vless_enc_note) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記の 2 リンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
+        zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s，XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s, XHTTP-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s, порт XHTTP-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
+        en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
+        ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
+        fa:vless_enc_disabled) echo 'رمزگذاری بومی غیرفعال شد: inboundهای رمزگذاری‌شده حذف شدند، جفت کلید نگه داشته شد (هر زمان می‌توان دوباره فعال کرد) و لینک‌های سازگار تحت تأثیر قرار نگرفتند.' ;;
+        zh-tw:vless_enc_disabled) echo '原生加密已停用：加密入站已刪除，金鑰對已保留（可隨時重新啟用），相容連結不受影響。' ;;
+        ja:vless_enc_disabled) echo 'ネイティブ暗号化を無効化しました：暗号化 inbound を削除し、鍵ペアは保持しました（いつでも再有効化できます）。互換リンクへの影響はありません。' ;;
+        zh:vless_enc_status_on) echo '原生加密：已启用（Vision-ENC 端口 %s，XHTTP-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on) echo 'Native encryption: enabled (Vision-ENC port %s, XHTTP-ENC port %s).' ;;
+        ru:vless_enc_status_on) echo 'Нативное шифрование: включено (порт Vision-ENC %s, порт XHTTP-ENC %s).' ;;
+        fa:vless_enc_status_on) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on) echo '原生加密：已啟用（Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s、XHTTP-ENC ポート %s）。' ;;
+        zh:vless_enc_status_off) echo '原生加密：未启用。兼容链接（encryption=none）正常工作。' ;;
+        en:vless_enc_status_off) echo 'Native encryption: disabled. The compatible links (encryption=none) work as before.' ;;
+        ru:vless_enc_status_off) echo 'Нативное шифрование: отключено. Совместимые ссылки (encryption=none) работают как прежде.' ;;
+        fa:vless_enc_status_off) echo 'رمزگذاری بومی: غیرفعال. لینک‌های سازگار (encryption=none) مثل قبل کار می‌کنند.' ;;
+        zh-tw:vless_enc_status_off) echo '原生加密：未啟用。相容連結（encryption=none）正常運作。' ;;
+        ja:vless_enc_status_off) echo 'ネイティブ暗号化：無効です。互換リンク（encryption=none）はこれまで通り動作します。' ;;
+        zh:vless_enc_pair_fail) echo '生成 VLESS 原生加密密钥对失败：需要已安装的 Xray 核心（xray vlessenc）。' ;;
+        en:vless_enc_pair_fail) echo 'Failed to generate the VLESS native-encryption key pair: an installed Xray core is required (xray vlessenc).' ;;
+        ru:vless_enc_pair_fail) echo 'Не удалось сгенерировать пару ключей нативного шифрования VLESS: требуется установленное ядро Xray (xray vlessenc).' ;;
+        fa:vless_enc_pair_fail) echo 'ایجاد جفت کلید رمزگذاری بومی VLESS ناموفق بود: به هسته نصب‌شده Xray نیاز است (xray vlessenc).' ;;
+        zh-tw:vless_enc_pair_fail) echo '產生 VLESS 原生加密金鑰對失敗：需要已安裝的 Xray 核心（xray vlessenc）。' ;;
+        ja:vless_enc_pair_fail) echo 'VLESS ネイティブ暗号化の鍵ペア生成に失敗しました：インストール済みの Xray コアが必要です（xray vlessenc）。' ;;
+        zh:vless_enc_no_xray) echo '未安装 Xray 核心，无法管理原生加密。' ;;
+        en:vless_enc_no_xray) echo 'No Xray core is installed, so native encryption cannot be managed.' ;;
+        ru:vless_enc_no_xray) echo 'Ядро Xray не установлено, управлять нативным шифрованием невозможно.' ;;
+        fa:vless_enc_no_xray) echo 'هسته Xray نصب نشده است، بنابراین نمی‌توان رمزگذاری بومی را مدیریت کرد.' ;;
+        zh-tw:vless_enc_no_xray) echo '未安裝 Xray 核心，無法管理原生加密。' ;;
+        ja:vless_enc_no_xray) echo 'Xray コアがインストールされていないため、ネイティブ暗号化を管理できません。' ;;
+        zh:vless_enc_no_template) echo '当前配置没有 Vision/XHTTP 入站，无法创建对应的加密入站。' ;;
+        en:vless_enc_no_template) echo 'The current config has no Vision/XHTTP inbound, so the matching encrypted inbound cannot be created.' ;;
+        ru:vless_enc_no_template) echo 'В текущей конфигурации нет inbound Vision/XHTTP, поэтому соответствующий зашифрованный inbound создать нельзя.' ;;
+        fa:vless_enc_no_template) echo 'پیکربندی فعلی inboundهای Vision/XHTTP ندارد، بنابراین نمی‌توان inbound رمزگذاری‌شده متناظر را ساخت.' ;;
+        zh-tw:vless_enc_no_template) echo '目前設定沒有 Vision/XHTTP 入站，無法建立對應的加密入站。' ;;
+        ja:vless_enc_no_template) echo '現在の設定には Vision/XHTTP inbound がないため、対応する暗号化 inbound を作成できません。' ;;
         zh:cf_upa_pin_fail) echo 'cloudflared 版本记录写入失败，下次安装可能回退到固定版本。' ;;
         en:cf_upa_pin_fail) echo 'Failed to record the cloudflared version; the next install may fall back to the pinned version.' ;;
         ru:cf_upa_pin_fail) echo 'Не удалось записать версию cloudflared; следующая установка может вернуться к закреплённой версии.' ;;
@@ -13099,6 +13147,7 @@ json_escape() { jq -n --rawfile v <(printf '%s' "${1:-}") '$v'; }
 clear_abox_env_vars() {
     unset CORE MODE UUID VLESS_SNI VISION_SNI XHTTP_SNI VLESS_PORT XHTTP_PORT HY2_BASE_PORT HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL
     unset SS_PORT SS_WHITELIST_IP PUBLIC_KEY PBK SHORT_ID HY2_PASS HY2_OBFS SS_PASS LINK_IP HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64
+    unset VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT VLESS_ENC_DECRYPTION VLESS_ENC_ENCRYPTION
     unset HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
@@ -13118,7 +13167,7 @@ validate_abox_env_semantics() {
             *) return 1 ;;
         esac
     fi
-    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT; do
+    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_canonical_port "$value" || return 1
     done
@@ -13145,6 +13194,8 @@ validate_abox_env_semantics() {
     [[ -z "${HY2_HOP_IMPL:-}" || "${HY2_HOP_IMPL:-}" =~ ^(none|manual|official)$ ]] || return 1
     [[ -z "${HY2_ACME_TYPE:-}" || "${HY2_ACME_TYPE:-}" =~ ^(http|dns)$ ]] || return 1
     [[ -z "${ENABLE_KEEPALIVE:-}" || "${ENABLE_KEEPALIVE:-}" =~ ^(true|false)$ ]] || return 1
+    # D-leg (VLESS native encryption, opt-in): flag is 0/1.
+    [[ -z "${VLESS_ENC:-}" || "${VLESS_ENC:-}" =~ ^(0|1)$ ]] || return 1
     [[ -z "${INGRESS_IF:-}" ]] || valid_interface_name "$INGRESS_IF" || return 1
     if [[ -n "${TRAFFIC_LIMIT_GB:-}" ]]; then
         valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || return 1
@@ -13233,7 +13284,7 @@ allowed = {
     "HY2_SB_PORTS", "HY2_RANGE_START", "HY2_RANGE_END", "INGRESS_IF",
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
-    "TROJAN_PORT",
+    "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
 }
 seen = set()
 with open(sys.argv[1], "r", encoding="utf-8", errors="strict") as handle:
@@ -25569,6 +25620,9 @@ PY_WRITE_ENV_OLD
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
+        printf 'VLESS_ENC=%s\n' "$(env_quote "${VLESS_ENC:-0}")"
+        printf 'VLESS_ENC_PORT=%s\n' "$(env_quote "${VLESS_ENC_PORT:-}")"
+        printf 'VLESS_ENC_XHTTP_PORT=%s\n' "$(env_quote "${VLESS_ENC_XHTTP_PORT:-}")"
         printf 'SOCKS_USER=%s\n' "$(env_quote "${SOCKS_USER:-}")"
         printf 'SOCKS_PASS=%s\n' "$(env_quote "${SOCKS_PASS:-}")"
         printf 'SOCKS_PROTO=%s\n' "$(env_quote "${SOCKS_PROTO:-}")"
@@ -25623,6 +25677,28 @@ env_set_trojan_port() {
         printf "TROJAN_PORT='%s'\n" "$_port" >> "$_envf" 2>/dev/null || return 1
     fi
     TROJAN_PORT="$_port"
+    return 0
+}
+
+# D-leg (VLESS native encryption, opt-in): generic single-key upsert
+# for .env (same replace-or-append model as env_set_trojan_port, but
+# without the port validation -- callers validate their own values).
+# Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
+# .env, write failure). The value is written single-quoted via
+# env_quote so a later load_abox_env reads it back verbatim.
+env_set_value() {
+    local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
+    [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
+    [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
+    _q=$(env_quote "$_val") || return 1
+    if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
+        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+    else
+        if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
+            printf '\n' >> "$_envf" 2>/dev/null || return 1
+        fi
+        printf '%s=%s\n' "$_key" "$_q" >> "$_envf" 2>/dev/null || return 1
+    fi
     return 0
 }
 
@@ -28818,6 +28894,12 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
+    # picked before this step (vless_enc_pick_ports in deploy_xray).
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
             allowPort 80 tcp
@@ -28864,6 +28946,9 @@ build_xray_config() {
         --argjson xport "${XHTTP_PORT:-8443}" \
         --argjson ssport "${SS_PORT:-2053}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
+        --argjson evport "${VLESS_ENC_PORT:-0}" \
+        --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
+        --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -28880,12 +28965,31 @@ build_xray_config() {
             streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
             sniffing:{enabled:true, destOverride:["http","tls","quic"]}
           };
+        # D-leg (VLESS native encryption, opt-in): second inbounds on
+        # distinct ports carrying the shared pair descriptor. Never
+        # edit the decryption:"none" inbounds above in place.
+        def vision_enc:
+          {
+            listen:$listen_addr, port:$evport, protocol:"vless", tag:"vision-enc",
+            settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision", email:"vision-enc/main"}], decryption:$enc_dec},
+            streamSettings:({network:"tcp", security:"reality", realitySettings:{target:($v_sni + ":443"), serverNames:[$v_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
+            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+          };
+        def xhttp_enc:
+          {
+            listen:$listen_addr, port:$encxport, protocol:"vless", tag:"xhttp-enc",
+            settings:{clients:[{id:$uuid, email:"xhttp-enc/main"}], decryption:$enc_dec},
+            streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
+            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+          };
         def ss:
           ({listen:$listen_addr, port:$ssport, protocol:"shadowsocks", tag:"ss", settings:{method:"2022-blake3-aes-128-gcm", password:$ss_pass, network:"tcp,udp"}}
            + (if $sock == null then {} else {streamSettings:{sockopt:$sock}} end));
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) or ($mode|contains("ALL")) then . + [xhttp] else . end
+        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
+        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -29116,6 +29220,224 @@ abox_tls13_alpn_probe() {
         return 2
     fi
     [[ "$any_nonpass" == '0' ]]
+}
+
+# ============ VLESS native encryption (opt-in, GPT-arbitrated) ============
+# Keep decryption:"none" on the existing and default REALITY/TLS
+# profiles. Native encryption is an explicit, separately advertised
+# Xray profile: on opt-in, a second inbound per transport (vision-enc
+# / xhttp-enc) is created on a distinct port with a matching descriptor
+# pair generated by the INSTALLED Xray binary. The pair is generated
+# once and never rotated across reruns or upgrades; disable removes
+# only the inbounds. The compatible (encryption=none) links are never
+# touched. Clash never gets an ENC block (Mihomo unverified); the ENC
+# links are Xray-only.
+VLESS_ENC_PAIR_FILE='/etc/ddr/.vless-enc-pair'
+
+# Validate one descriptor of the ML-KEM-768 native pair.
+# $1 = value, $2 = 600s (server) | 0rtt (client).
+_vless_enc_desc_valid() {
+    case "${2:-}" in
+        600s) [[ "$1" =~ ^mlkem768x25519plus\.native\.600s\.[A-Za-z0-9_-]+$ ]] ;;
+        0rtt) [[ "$1" =~ ^mlkem768x25519plus\.native\.0rtt\.[A-Za-z0-9_-]+$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+# Parse the pair file into VLESS_ENC_DECRYPTION / VLESS_ENC_ENCRYPTION.
+# rc 0 = both lines present and well-formed, rc 1 = missing/invalid.
+vless_enc_load_pair() {
+    local _f="${VLESS_ENC_PAIR_FILE:-/etc/ddr/.vless-enc-pair}" _dec='' _enc=''
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    _dec=$(grep -E '^decryption=' "$_f" 2>/dev/null | head -1 | sed 's/^decryption=//') || return 1
+    _enc=$(grep -E '^encryption=' "$_f" 2>/dev/null | head -1 | sed 's/^encryption=//') || return 1
+    _vless_enc_desc_valid "$_dec" 600s || return 1
+    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    VLESS_ENC_DECRYPTION="$_dec"
+    VLESS_ENC_ENCRYPTION="$_enc"
+    return 0
+}
+
+# Ensure the shared descriptor pair exists. An existing valid pair is
+# kept (never rotated); otherwise generate it with the INSTALLED Xray
+# binary -- `xray vlessenc` succeeding IS the installed-core gate
+# (not the script's default download version). Takes the 2nd
+# (ML-KEM-768, post-quantum) pair, matching argosbx; the 1st pair is
+# the X25519-derived short key and must not be mixed in.
+vless_enc_ensure_pair() {
+    if vless_enc_load_pair 2>/dev/null; then return 0; fi
+    [[ -x /usr/local/bin/xray ]] || return 1
+    local _out _dec _enc _tmp _f
+    _out=$(/usr/local/bin/xray vlessenc 2>/dev/null) || return 1
+    _dec=$(printf '%s' "$_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')
+    _enc=$(printf '%s' "$_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')
+    _vless_enc_desc_valid "$_dec" 600s || return 1
+    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    _f="${VLESS_ENC_PAIR_FILE:-/etc/ddr/.vless-enc-pair}"
+    _tmp=$(mktemp /tmp/A-Box-vless-enc-pair.XXXXXX) || return 1
+    printf 'decryption=%s\nencryption=%s\n' "$_dec" "$_enc" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$_f" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    VLESS_ENC_DECRYPTION="$_dec"
+    VLESS_ENC_ENCRYPTION="$_enc"
+    return 0
+}
+
+# Pick a free ENC port: same 20000-55000 ss-checked range as
+# _argo_pick_port, excluding the peer ENC port and the three live
+# VLESS-family ports.
+_vless_enc_pick_free_port() {
+    local _exclude="${1:-}" _p='' _tries=0
+    while (( _tries < 40 )); do
+        _tries=$(( _tries + 1 ))
+        _p=$(_argo_pick_port "$_exclude") || return 1
+        [[ -n "$_p" ]] || return 1
+        case "$_p" in
+            "${VLESS_PORT:-}"|"${XHTTP_PORT:-}"|"${SS_PORT:-}") continue ;;
+        esac
+        printf '%s' "$_p"
+        return 0
+    done
+    return 1
+}
+
+# Pick (once) and persist the two ENC listening ports. A port already
+# recorded in .env is kept. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
+vless_enc_pick_ports() {
+    local _p=''
+    if [[ -z "${VLESS_ENC_PORT:-}" || ! "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]]; then
+        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
+        VLESS_ENC_PORT="$_p"
+        env_set_value VLESS_ENC_PORT "$_p" || true
+    fi
+    if [[ -z "${VLESS_ENC_XHTTP_PORT:-}" || ! "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]]; then
+        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
+        VLESS_ENC_XHTTP_PORT="$_p"
+        env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+    fi
+    return 0
+}
+
+# Build the two ENC inbound objects from the live config's vision /
+# xhttp inbounds (copies: same Reality keypair/SNI/short-id, new tag,
+# new port, pair decryption, enc email). Prints a JSON array of the
+# objects that have a live template (0, 1 or 2 entries). rc 1 when
+# the config cannot be read or no pair is loaded.
+_vless_enc_build_inbounds() { # $1 = live config path
+    local _cfg="$1" _ve='' _xe='' _dec="${VLESS_ENC_DECRYPTION:-}"
+    [[ -n "$_dec" && -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    local _stripped
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
+    if [[ -n "${VLESS_ENC_PORT:-}" ]]; then
+        _ve=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+            (.inbounds[]? | select(.tag == "vision"))
+            | .tag = "vision-enc" | .port = $p
+            | .settings.decryption = $dec
+            | .settings.clients[0].email = "vision-enc/main"
+        ' 2>/dev/null | head -1) || true
+    fi
+    if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
+        _xe=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+            (.inbounds[]? | select(.tag == "xhttp"))
+            | .tag = "xhttp-enc" | .port = $p
+            | .settings.decryption = $dec
+            | .settings.clients[0].email = "xhttp-enc/main"
+        ' 2>/dev/null | head -1) || true
+    fi
+    jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
+}
+
+# Merge a JSON array of ENC inbounds into the live Xray config
+# (replacing any existing vision-enc/xhttp-enc entries), validate with
+# the core, and restart. $1 = config path, $2 = JSON array file.
+# rc 0 = merged+validated+restarted, rc 1 = failed (config restored).
+_vless_enc_apply_inbounds() {
+    local _cfg="$1" _arr_file="$2" _bak='' _tmp=''
+    [[ -f "$_cfg" && ! -L "$_cfg" && -f "$_arr_file" ]] || return 1
+    _bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || return 1
+    cp -a -- "$_cfg" "$_bak" || { rm -f -- "$_bak"; return 1; }
+    _tmp=$(mktemp /tmp/A-Box-xray-enc-new.XXXXXX) || { rm -f -- "$_bak"; return 1; }
+    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --slurpfile arr "$_arr_file" '
+        .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_bak" "$_tmp"; return 1; fi
+    if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
+        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+    fi
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    rm -f -- "$_tmp" "$_bak"
+    restart_service_soft xray >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# Enable the opt-in: pair + ports + live-config merge + firewall +
+# .env flag + registries + subscription refresh. Prints the two new
+# ports and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
+# live config is untouched on failure).
+vless_enc_enable() {
+    [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    vless_enc_ensure_pair || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
+    vless_enc_pick_ports || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
+    local _arr _arr_file
+    _arr=$(vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    printf '%s' "$_arr" | jq -e 'length > 0' >/dev/null 2>&1 || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
+    printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    rm -f -- "$_arr_file"
+    # Firewall: TCP on both ENC ports. Best-effort after the restart,
+    # so a firewall failure does not roll back a live config.
+    [[ -n "${VLESS_ENC_PORT:-}" ]] && ( allowPort "$VLESS_ENC_PORT" tcp ) || true
+    [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && ( allowPort "$VLESS_ENC_XHTTP_PORT" tcp ) || true
+    VLESS_ENC='1'
+    env_set_value VLESS_ENC '1' || true
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || true
+    # Adopt the new inbounds into the user registries and refresh the
+    # subscription export so the ENC links are issued.
+    local _t=''
+    for _t in vision-enc xhttp-enc; do
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
+    done
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    return 0
+}
+
+# Disable the opt-in: remove only the two ENC inbounds (rollback
+# never reissues the compatible link). The pair file and the ports
+# are kept, so a later re-enable restores the same pair. rc 0 =
+# disabled (or already disabled), rc 1 = failed.
+vless_enc_disable() {
+    [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    local _arr_file
+    _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
+    printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    rm -f -- "$_arr_file"
+    VLESS_ENC='0'
+    env_set_value VLESS_ENC '0' || true
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tr_msg vless_enc_disabled)${NC}"
+    return 0
+}
+
+# Print the opt-in state. rc 0 always (state is informational).
+vless_enc_status() {
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
+    else
+        msg "$(tr_msg vless_enc_status_off)"
+    fi
+    return 0
 }
 
 # ============ Xray API hot-reload (Version A experiment, 233boy style) ============
@@ -38554,6 +38876,15 @@ deploy_xray() {
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
     save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    # D-leg (VLESS native encryption, opt-in): ABOX_VLESS_ENC=1 at
+    # deploy time enables it; VLESS_ENC=1 from a previous .env keeps
+    # it across reruns without rotating the pair or the ports. Ports
+    # are picked here (before pre_install_setup opens them); the pair
+    # itself is generated after the new binary lands, below.
+    if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+    fi
     pre_install_setup xray "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     abox_fetch_guard_start "xray ${MODE_IN}"
     release_ports
@@ -38601,6 +38932,13 @@ deploy_xray() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
+    # D-leg (VLESS native encryption, opt-in): generate the pair with
+    # the just-installed binary and load the server descriptor for
+    # build_xray_config. An existing pair is kept, never rotated.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_ensure_pair || { deployment_transaction_rollback; return 1; }
+        vless_enc_load_pair || { deployment_transaction_rollback; return 1; }
+    fi
     build_xray_config "$MODE_IN"
     chmod 600 /usr/local/etc/xray/config.json || die 'Xray config permission hardening failed.'
     jsonc_strip_comments /usr/local/etc/xray/config.json 2>/dev/null | jq empty >/dev/null 2>&1 || die "$(tr_msg dp_xray_json)"
@@ -38733,6 +39071,11 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # D-leg (VLESS native encryption, opt-in): label the two ENC links
+    # Xray-only when the opt-in is on.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    fi
 }
 
 
@@ -47037,6 +47380,21 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${VLESS_PORT:-}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
         done < "$_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted Vision
+        # profile beside the compatible one (same UUIDs, ENC port,
+        # client descriptor). Xray-only; never emitted to Clash.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_PORT:-}" && "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _enc_e=''
+            _enc_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _enc_e=''
+            if [[ -n "$_enc_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision-ENC'; else proxy_name="Vision-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_PORT:-}?encryption=$_enc_e&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
+                done < "$_uuid_list_tmp"
+            fi
+        fi
     fi
     # R9C11-03 (same mechanism): skip XHTTP when its port is gone.
     if [[ -n "${XHTTP_PORT:-}" && "${XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
@@ -47059,6 +47417,20 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
         done < "$_xhttp_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted XHTTP
+        # profile beside the compatible one. Xray-only.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_XHTTP_PORT:-}" && "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _encx_e=''
+            _encx_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _encx_e=''
+            if [[ -n "$_encx_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='XHTTP-ENC'; else proxy_name="XHTTP-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_XHTTP_PORT:-}?encryption=$_encx_e&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
+                done < "$_xhttp_uuid_list_tmp"
+            fi
+        fi
         rm -f -- "$_xhttp_uuid_list_tmp"
     fi
     rm -f -- "$_uuid_list_tmp"
@@ -49227,6 +49599,24 @@ users_link_combo() {
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        # D-leg (VLESS native encryption, opt-in): same profiles as
+        # vision/xhttp above, but encryption=<client descriptor> and
+        # the ENC port. Xray-only; the compatible link stays untouched.
+        vision-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${VISION_SNI:-${VLESS_SNI:-}}"
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        xhttp-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
+            local xpath=''
+            xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
+            [[ -n "$xpath" ]] || xpath='/xhttp'
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -66376,6 +66766,20 @@ wallos_cftunnel_teardown() { # stop the tunnel front; returns 1 if it is still r
     # R14-02: the required token file must go; a stale log need not fail.
     rm -f "$WALLOS_CF_TOKEN_FILE" || return 1
     rm -f /etc/ddr/abox-wallos-cftunnel.log || true
+    # D-leg (stop-tunnel cleanup): the cloudflared binary is shared
+    # with Argo; remove it only when A-Box ownership is recorded AND
+    # no Argo tunnel unit needs it (mirrors argo_uninstall). The
+    # version file is kept: the next install_cloudflared reinstalls
+    # the upa-recorded version instead of downgrading to the pin, and
+    # the recovery path re-enters through wallos_cftunnel_setup.
+    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/argo-vmess.service && ! -e /etc/systemd/system/argo-vless.service && ! -e /etc/systemd/system/argo.service && ! -e /etc/init.d/argo-vmess && ! -e /etc/init.d/argo-vless && ! -e /etc/init.d/argo ]]; then
+        # 05e1-M2: binary first, marker only once the binary is gone.
+        if rm -f /usr/local/bin/cloudflared; then
+            rm -f /etc/ddr/.abox-cloudflared-owned || true
+        else
+            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     return 0
 }
 # Stop and remove the Wallos container itself. The container is
@@ -75050,6 +75454,8 @@ Usage:
   bash install.sh --stop             停止托管服务并保持手动停止状态 / Stop managed services
   bash install.sh --start            启动托管服务并恢复运行状态 / Start managed services
   bash install.sh upa                更新 cloudflared 内核到最新版本 / Update the cloudflared core to the latest release
+  bash install.sh --vless-enc enable|disable|status
+                                      管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） / Manage VLESS native encryption (separate opt-in inbounds, Xray clients only)
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media
@@ -76133,6 +76539,8 @@ PY_SELFTEST_TAR
     ARGO_STATE_FILE="$_cf_old_state"
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: upa help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--vless-enc)' "$source_body_file" || { echo 'FAIL: --vless-enc CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh --vless-enc' "$source_body_file" || { echo 'FAIL: --vless-enc help text missing'; failures=$((failures + 1)); }
     grep -Fq -- '--protocol ${_proto}' "$source_body_file" || { echo 'FAIL: wallos cftunnel unit must carry the persisted protocol'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
@@ -77281,6 +77689,52 @@ EOF_SELFTEST_IPT
     else
         selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
     fi
+
+    # D-leg (VLESS native encryption, opt-in): the default build keeps
+    # decryption "none" and carries no ENC inbounds.
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must keep decryption none on vision/xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "vision-enc" and .tag != "xhttp-enc")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must not carry ENC inbounds'; failures=$((failures + 1)); }
+    local _enc_dec='mlkem768x25519plus.native.600s.QUJDREVGR0hJSg' _enc_enc='mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'
+    local _enc_pair_old="${VLESS_ENC_PAIR_FILE:-}" _enc_env_old="${ABOX_ENV:-}" _enc_cfg_old="${XRAY_SLOT_CFG:-}"
+    # Pair file parsing: valid pair loads, malformed decryption is refused.
+    VLESS_ENC_PAIR_FILE="$tmp/vless-enc-pair"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    vless_enc_load_pair || { echo 'FAIL: vless_enc_load_pair must parse a valid pair file'; failures=$((failures + 1)); }
+    [[ "${VLESS_ENC_DECRYPTION:-}" == "$_enc_dec" && "${VLESS_ENC_ENCRYPTION:-}" == "$_enc_enc" ]] || { echo 'FAIL: vless_enc_load_pair must load both descriptors'; failures=$((failures + 1)); }
+    printf 'decryption=bogus\nencryption=%s\n' "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    { vless_enc_load_pair; [[ "$?" == 1 ]]; } || { echo 'FAIL: vless_enc_load_pair must reject a malformed decryption descriptor'; failures=$((failures + 1)); }
+    # vlessenc output carries two pairs; the 2nd (ML-KEM-768) is the one to take.
+    local _vl_out='Choose one Authentication to use, do not mix them.
+Authentication: X25519, not Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
+"encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"
+Authentication: ML-KEM-768, Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.CCCCMKEM768"
+"encryption": "mlkem768x25519plus.native.0rtt.DDDDMKEM768"'
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')" == 'mlkem768x25519plus.native.600s.CCCCMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) decryption descriptor'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
+    # Opt-in build: both ENC inbounds appear with the pair descriptor
+    # on their own ports; the compatible inbounds stay "none".
+    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # ENC link round-trip: the combo builder emits the client
+    # descriptor (urlencoded) on the ENC port with the enc fragment.
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
+    printf "UUID='%s'\nPUBLIC_KEY='publickey'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    local _enc_link=''
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* ]] || { echo 'FAIL: vision-enc link must carry the client encryption descriptor'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the ENC port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'flow=xtls-rprx-vision'* && "$_enc_link" == *'#vision-enc-main' ]] || { echo 'FAIL: vision-enc link must keep the Vision flow and enc fragment'; failures=$((failures + 1)); }
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    ABOX_ENV="$_enc_env_old"
+    XRAY_SLOT_CFG="$_enc_cfg_old"
+    VLESS_ENC_PAIR_FILE="$_enc_pair_old"
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"
@@ -78708,6 +79162,14 @@ main() {
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;
         upa) prepare_noninteractive_service_control; argo_update_cloudflared; exit $? ;;
+        --vless-enc)
+            prepare_noninteractive_service_control
+            case "${2:-}" in
+                enable) vless_enc_enable; exit $? ;;
+                disable) vless_enc_disable; exit $? ;;
+                status) vless_enc_status; exit $? ;;
+                *) show_cli_help >&2; exit 2 ;;
+            esac ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

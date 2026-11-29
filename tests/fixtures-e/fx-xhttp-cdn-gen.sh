@@ -20,13 +20,13 @@ source "$(dirname "$0")/fx-lib.sh"
 UUID_FX=00000000-0000-4000-8000-000000000000
 DOMAIN_FX=cdn.example.invalid
 TMP="$(mktemp -d)"
-XRAY_PID='' XRAYC_PID='' HTTP_PID='' LISTEN_PID=''
+XRAY_PID='' XRAYC_PID='' HTTP_PID='' LISTEN_PID='' XRAYD_PID='' XRAYW_PID=''
 cleanup() {
-    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID; do
+    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID $XRAYD_PID $XRAYW_PID; do
         [[ -n "$p" ]] && kill "$p" 2>/dev/null
     done
     sleep 1
-    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID; do
+    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID $XRAYD_PID $XRAYW_PID; do
         if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; fi
     done
     rm -rf -- "$TMP"
@@ -104,8 +104,12 @@ openssl x509 -in "$TMP/exp-cert.pem" -noout -checkend 0 >/dev/null 2>&1 && { pri
 # --- Extract the REAL functions from the built install.sh.
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_inbound "$TMP/gen.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_client "$TMP/client.sh" || exit 1
+fx_extract_func "$INSTALL_SH" abox_cdn_leaf_pin "$TMP/leafpin.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_validate_xhttp_cdn_cert "$TMP/cert.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _abox_cdn_host_covered "$TMP/hostcovered.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_ip_address "$TMP/valid_ip.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_ipv4_cidr "$TMP/valid_ipv4.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_ipv6_cidr "$TMP/valid_ipv6.sh" || exit 1
 fx_extract_func "$INSTALL_SH" valid_domain "$TMP/valid_domain.sh" || exit 1
 fx_extract_func "$INSTALL_SH" valid_decimal_upto "$TMP/valid_decimal_upto.sh" || exit 1
 fx_extract_func "$INSTALL_SH" valid_port "$TMP/valid_port.sh" || exit 1
@@ -119,7 +123,8 @@ fx_extract_colors "$TMP/colors.sh" || exit 1
     fx_msg_stub
     cat "$TMP/colors.sh" "$TMP/i18n.sh"
     cat "$TMP/valid_domain.sh" "$TMP/valid_decimal_upto.sh" "$TMP/valid_port.sh" "$TMP/is_reserved.sh" "$TMP/port_is_free.sh"
-    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/cert.sh" "$TMP/gen.sh" "$TMP/client.sh"
+    cat "$TMP/valid_ip.sh" "$TMP/valid_ipv4.sh" "$TMP/valid_ipv6.sh"
+    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh"
     # wildcard_listen_address is stubbed: this fixture asserts inbound
     # security/mode/path/SNI fields, not the listen address. Its real
     # implementation has duplicate definitions across modules, so
@@ -373,6 +378,116 @@ if ! kill -0 "$XRAY_PID" 2>/dev/null; then bad '(7) xray server died during tran
 if ! kill -0 "$XRAYC_PID" 2>/dev/null; then bad '(7) xray client died during transfer'; fi
 [[ "$total_bytes" == '131072000' ]] || bad "(7) total transferred bytes $total_bytes != 131072000"
 note "sustained transfer: $rounds_ok/5 rounds x 25 MiB through VLESS+XHTTP+TLS, $total_bytes bytes, sha256 verified"
+
+# --- (8) direct-origin-test profile (GPT 2026-11-29, problem 2, route A).
+# The standard cdn profile never carries a source pin; the direct profile
+# pins the leaf cert from a trusted LOCAL file (never trust-on-first-use
+# from an unverified handshake). A correct pin must pass a real Xray
+# loopback handshake; one flipped hex digit must be refused at runtime.
+# Independent DER pin (not from the renderer): first cert of the PEM,
+# DER-encoded, SHA-256 — never a hash of the PEM text / SPKI / chain.
+PIN_EXPECT=$(openssl x509 -in "$TMP/ok-cert.pem" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
+[[ "$PIN_EXPECT" =~ ^[0-9a-f]{64}$ ]] || bad '(8) independent DER pin computation failed'
+# (8a) Direct render: dials the origin, SNI/Host stay the domain, pin set.
+LINK_DIRECT=$(ABOX_CDN_SOCKS_PORT=10809 abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/direct-client.json" direct-origin-test 127.0.0.1 "$TMP/ok-cert.pem") || bad '(8a) direct-origin-test render refused'
+if [[ -f "$TMP/direct-client.json" ]]; then
+    jq -e '.outbounds[0].tag == "direct-origin-test"' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client tag must be direct-origin-test'
+    jq -e '.outbounds[0].settings.vnext[0].address == "127.0.0.1"' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client must dial the origin target'
+    jq -e '.outbounds[0].settings.vnext[0].port == 2083' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client port must be 2083'
+    jq -e --arg d "$DOMAIN_FX" '.outbounds[0].streamSettings.tlsSettings.serverName == $d' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client SNI must stay the domain'
+    jq -e --arg p "$PIN_EXPECT" '.outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 == $p' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client pin must equal the independent DER SHA-256'
+    jq -e '.outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 | test("^[0-9a-f]{64}$")' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) pin must be a 64-char lowercase hex string'
+    jq -e '.outbounds[0].streamSettings.tlsSettings | has("pinnedPeerCertSha256") and (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client must not carry allowInsecure or the old pin field'
+    jq -e '.outbounds[0].streamSettings.tlsSettings.alpn == ["h2"]' "$TMP/direct-client.json" >/dev/null 2>&1 || bad '(8a) direct client ALPN must stay [h2]'
+    [[ "$LINK_DIRECT" == *'@127.0.0.1:2083'* ]] || bad '(8a) direct link must dial the origin target'
+    [[ "$LINK_DIRECT" == *'sni=cdn.example.invalid'* ]] || bad '(8a) direct link SNI must stay the domain'
+    [[ "$LINK_DIRECT" == *'#XHTTP-CDN-DIRECT-ORIGIN-TEST' ]] || bad '(8a) direct link fragment must name the direct profile'
+    [[ "$(stat -c %a "$TMP/direct-client.json" 2>/dev/null)" == '600' ]] || bad '(8a) direct client file must be 0600'
+fi
+# Env-var sources work too (origin + cert), but only for the direct profile.
+if ! ABOX_CDN_SOCKS_PORT=10809 ABOX_CDN_ORIGIN=127.0.0.1 ABOX_CDN_PIN_CERT="$TMP/ok-cert.pem" \
+    abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/direct-env.json" direct-origin-test >/dev/null; then
+    bad '(8a) direct render via ABOX_CDN_ORIGIN/ABOX_CDN_PIN_CERT refused'
+else
+    jq -e --arg p "$PIN_EXPECT" '.outbounds[0].settings.vnext[0].address == "127.0.0.1" and .outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 == $p' "$TMP/direct-env.json" >/dev/null 2>&1 || bad '(8a) env-sourced direct render must dial origin with the right pin'
+fi
+# (8b) Parameter conflicts: cdn + any pin request is refused, no mixed output.
+rm -f "$TMP/conflict.json"
+if ABOX_CDN_PIN_CERT="$TMP/ok-cert.pem" abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/conflict.json" cdn 2>/dev/null; then
+    bad '(8b) cdn profile + ABOX_CDN_PIN_CERT must conflict'
+else
+    [[ ! -e "$TMP/conflict.json" ]] || bad '(8b) cdn+pin conflict must not produce a client file'
+fi
+rm -f "$TMP/conflict.json"
+if abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/conflict.json" cdn 127.0.0.1 "$TMP/ok-cert.pem" 2>/dev/null; then
+    bad '(8b) cdn profile + explicit pin cert must conflict'
+else
+    [[ ! -e "$TMP/conflict.json" ]] || bad '(8b) cdn+pin conflict must not produce a client file'
+fi
+rm -f "$TMP/conflict.json"
+if abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/conflict.json" bogus-profile 2>/dev/null; then
+    bad '(8b) unknown profile must be refused'
+else
+    [[ ! -e "$TMP/conflict.json" ]] || bad '(8b) unknown profile must not produce a client file'
+fi
+# (8c) Direct fail-closed: missing file / bad PEM / wrong host / expired /
+# missing origin / URL path / inline PEM text — all refuse, no file.
+printf 'not a pem at all\n' > "$TMP/garbage.pem"
+direct_must_fail() { # <label> <args...>
+    local label="$1"; shift
+    rm -f "$TMP/direct-refused.json"
+    if abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/direct-refused.json" "$@" 2>/dev/null; then
+        bad "(8c) $label must be refused"
+    else
+        [[ ! -e "$TMP/direct-refused.json" ]] || bad "(8c) $label must not produce a client file"
+    fi
+}
+direct_must_fail 'direct missing cert file' direct-origin-test 127.0.0.1 "$TMP/no-such-leaf.pem"
+direct_must_fail 'direct garbage PEM' direct-origin-test 127.0.0.1 "$TMP/garbage.pem"
+direct_must_fail 'direct wrong-host cert' direct-origin-test 127.0.0.1 "$TMP/wrong-cert.pem"
+direct_must_fail 'direct expired cert' direct-origin-test 127.0.0.1 "$TMP/exp-cert.pem"
+direct_must_fail 'direct missing origin' direct-origin-test
+direct_must_fail 'direct URL cert path' direct-origin-test 127.0.0.1 'https://example.invalid/leaf.pem'
+direct_must_fail 'direct inline PEM text' direct-origin-test 127.0.0.1 '-----BEGIN CERTIFICATE-----'
+# (8d) Forbidden fields must appear in NO output of either profile.
+for _jf in "$TMP/cdn-client.json" "$TMP/direct-client.json" "$TMP/cdn-inbound.json" "$TMP/cdn-client-raw.json"; do
+    [[ -f "$_jf" ]] || continue
+    grep -q 'allowInsecure' "$_jf" && bad "(8d) allowInsecure found in $_jf"
+    grep -q 'pinnedPeerCertificateChainSha256' "$_jf" && bad "(8d) old pin field found in $_jf"
+done
+# (8e) Real Xray loopback: renderer-produced direct client, correct pin.
+# Server (2083) and origin (18080) from section (7) are still running.
+"$XRAY_BIN" run -config "$TMP/direct-client.json" >"$TMP/xray-direct.log" 2>&1 &
+XRAYD_PID=$!
+if ! wait_port 10809 20; then bad '(8e) direct xray client did not listen on 10809'; fi
+if env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+    timeout 120 curl -fsS --socks5-hostname 127.0.0.1:10809 -o "$TMP/dl-direct.bin" 'http://127.0.0.1:18080/payload.bin' 2>"$TMP/curl-direct.err"; then
+    [[ "$(sha256sum "$TMP/dl-direct.bin" | awk '{print $1}')" == "$PAY_SHA" ]] || bad '(8e) correct-pin direct transfer sha256 mismatch'
+    rm -f "$TMP/dl-direct.bin"
+else
+    bad "(8e) correct-pin direct transfer failed: $(head -c 200 "$TMP/curl-direct.err" 2>/dev/null)"
+fi
+kill "$XRAYD_PID" 2>/dev/null; XRAYD_PID=''; sleep 1
+# (8f) Same setup, one flipped hex digit in the pin -> runtime refusal.
+_first="${PIN_EXPECT:0:1}"; [[ "$_first" == '0' ]] && _rep=1 || _rep=0
+PIN_WRONG="${_rep}${PIN_EXPECT:1}"
+jq --arg pin "$PIN_WRONG" \
+    '.outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 = $pin
+     | .inbounds[0].port = 10810' \
+    "$TMP/direct-client.json" > "$TMP/xray-client-wrongpin.json" || bad '(8f) wrong-pin client assembly failed'
+"$XRAY_BIN" run -config "$TMP/xray-client-wrongpin.json" >"$TMP/xray-wrongpin.log" 2>&1 &
+XRAYW_PID=$!
+if ! wait_port 10810 20; then bad '(8f) wrong-pin xray client did not listen on 10810'; fi
+rm -f "$TMP/dl-wrongpin.bin"
+if env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+    timeout 30 curl -fsS --socks5-hostname 127.0.0.1:10810 -o "$TMP/dl-wrongpin.bin" 'http://127.0.0.1:18080/payload.bin' 2>/dev/null; then
+    bad '(8f) wrong-pin transfer must be refused at runtime'
+else
+    [[ ! -e "$TMP/dl-wrongpin.bin" ]] || bad '(8f) wrong-pin transfer must not deliver a payload'
+    good '(8f) one flipped pin hex digit refused at runtime'
+fi
+kill "$XRAYW_PID" 2>/dev/null; XRAYW_PID=''; sleep 1
+note "direct-origin-test: pin $PIN_EXPECT (DER SHA-256 of leaf), correct-pin transfer OK, wrong-pin refused"
 
 if (( failures == 0 )); then good 'fx-xhttp-cdn-gen: all checks pass'; exit 0; fi
 printf 'fx-xhttp-cdn-gen: %s check(s) FAILED\n' "$failures" >&2

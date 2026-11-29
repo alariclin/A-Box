@@ -2098,6 +2098,53 @@ EOF_SELFTEST_IPT
             'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
             *) echo 'FAIL: CDN client link'; failures=$((failures + 1)); ;;
         esac
+        # Default CDN client must carry no pin and no insecure/legacy fields.
+        jq -e '.outbounds[0].streamSettings.tlsSettings | (has("pinnedPeerCertSha256") | not) and (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN default client must carry no pin and no insecure fields'; failures=$((failures + 1)); }
+        jq -e '.streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/inbound.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN inbound must carry no insecure fields'; failures=$((failures + 1)); }
+        # direct-origin-test: pin from the local leaf, dials the origin,
+        # SNI stays the domain; pin equals the independent DER SHA-256.
+        _cdn_pin=$(openssl x509 -in "$_cdn_tmp/cert.pem" -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
+        if ! [[ "$_cdn_pin" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'FAIL: CDN independent DER pin computation'; failures=$((failures + 1))
+        fi
+        ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 \
+        UUID=00000000-0000-4000-8000-000000000000 \
+        _cdn_direct_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/direct-client.json" direct-origin-test 127.0.0.1 "$_cdn_tmp/cert.pem") \
+            || { echo 'FAIL: CDN direct-origin-test render'; failures=$((failures + 1)); }
+        jq -e --arg p "$_cdn_pin" '.outbounds[0].tag == "direct-origin-test" and .outbounds[0].settings.vnext[0].address == "127.0.0.1" and .outbounds[0].settings.vnext[0].port == 2083 and .outbounds[0].streamSettings.tlsSettings.serverName == "cdn.example.invalid" and .outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 == $p' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN direct client fields/pin'; failures=$((failures + 1)); }
+        jq -e '.outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 | test("^[0-9a-f]{64}$")' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN direct pin must be 64 hex chars'; failures=$((failures + 1)); }
+        jq -e '.outbounds[0].streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN direct client must carry no insecure fields'; failures=$((failures + 1)); }
+        case "$_cdn_direct_link" in
+            'vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN-DIRECT-ORIGIN-TEST') ;;
+            *) echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); ;;
+        esac
+        # Fail closed: cdn + pin request conflicts, unknown profile refused,
+        # direct with a missing leaf file refused — none may publish a file.
+        rm -f "$_cdn_tmp/refused.json"
+        ABOX_CDN_PIN_CERT="$_cdn_tmp/cert.pem" UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/refused.json" cdn 2>/dev/null \
+            && { echo 'FAIL: CDN cdn profile + pin cert must conflict'; failures=$((failures + 1)); }
+        [[ ! -e "$_cdn_tmp/refused.json" ]] || { echo 'FAIL: CDN cdn+pin conflict must not publish a client'; failures=$((failures + 1)); }
+        rm -f "$_cdn_tmp/refused.json"
+        UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/refused.json" bogus-profile 2>/dev/null \
+            && { echo 'FAIL: CDN unknown profile must be refused'; failures=$((failures + 1)); }
+        [[ ! -e "$_cdn_tmp/refused.json" ]] || { echo 'FAIL: CDN unknown profile must not publish a client'; failures=$((failures + 1)); }
+        rm -f "$_cdn_tmp/refused.json"
+        UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/refused.json" direct-origin-test 127.0.0.1 "$_cdn_tmp/no-such-leaf.pem" 2>/dev/null \
+            && { echo 'FAIL: CDN direct with missing leaf must be refused'; failures=$((failures + 1)); }
+        [[ ! -e "$_cdn_tmp/refused.json" ]] || { echo 'FAIL: CDN direct with missing leaf must not publish a client'; failures=$((failures + 1)); }
+        rm -f "$_cdn_tmp/refused.json"
+        UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/refused.json" direct-origin-test 127.0.0.1 "$_cdn_tmp/wrong-cert.pem" 2>/dev/null \
+            && { echo 'FAIL: CDN direct with wrong-host leaf must be refused'; failures=$((failures + 1)); }
+        [[ ! -e "$_cdn_tmp/refused.json" ]] || { echo 'FAIL: CDN direct with wrong-host leaf must not publish a client'; failures=$((failures + 1)); }
         if selftest_has python3 && { command -v ss >/dev/null 2>&1 || command -v netstat >/dev/null 2>&1; }; then
             python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 2083)); s.listen(1); time.sleep(30)' &
             _cdn_listen_pid=$!

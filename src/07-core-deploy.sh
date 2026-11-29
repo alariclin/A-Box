@@ -568,6 +568,76 @@ abox_render_xhttp_cdn_inbound() {
     return 0
 }
 
+# ============ TLS 1.3 ALPN verdict probe (GPT 2026-11-29, problem 1) ============
+# The old acceptance probe read ALPN from the plaintext ServerHello. In TLS
+# 1.3 the selected ALPN lives in EncryptedExtensions (type 8, RFC 8446
+# §4.2/§4.3.1), readable only with the session key log — so "no ALPN in the
+# ServerHello" proves nothing about the negotiated protocol, and "type 8
+# not recovered" is insufficient evidence, never a FAIL.
+#   abox_tls13_alpn_probe <records-file>
+# Input: TSV records, one stream per line (tshark -T fields output or an
+# equivalent structured handshake record):
+#   stream<TAB>tls_version<TAB>sh_alpn<TAB>ee_status<TAB>ee_alpn<TAB>http_version<TAB>ch_offer<TAB>ch2_offer
+#   tls_version: 1.2 | 1.3; sh_alpn / ee_alpn: h2 | http/1.1 | - (absent)
+#   ee_status: decrypted | undecrypted | - (n/a for TLS 1.2)
+#   http_version: 2 | 1.1 | - (unknown); ch_offer / ch2_offer: comma list or -
+# Output: one line per stream: "stream <id> <VERDICT>[ http-mismatch]".
+#   TLS 1.2: the (plaintext) ServerHello ALPN decides: h2 -> PASS-h2,
+#     anything else -> FAIL-no-alpn.
+#   TLS 1.3: the ServerHello ALPN is IGNORED; only the decrypted EE decides:
+#     undecrypted EE -> INCONCLUSIVE (the ee_alpn field is ignored entirely,
+#     even if the record carries a ground-truth value from another source);
+#     decrypted EE with h2 -> PASS-h2; decrypted EE without h2 -> FAIL-no-alpn.
+#     PASS-h2 with observed HTTP/1.1 appends " http-mismatch" (EE says h2
+#     but the stream actually ran HTTP/1.1 — flagged, verdict unchanged).
+#   Malformed line / unknown version -> INCONCLUSIVE + stderr warning.
+# Exit: 0 iff every stream is PASS-h2; 1 if any FAIL-no-alpn or
+# INCONCLUSIVE; 2 on usage error (missing/unreadable/empty file, or no
+# data lines at all). Reads only the records file; never touches the network.
+abox_tls13_alpn_probe() {
+    local rec="${1:-}"
+    local stream tls sh_alpn ee_status ee_alpn http ch ch2 extra verdict
+    local any_nonpass=0 lines=0
+    [[ -n "$rec" && -f "$rec" && -r "$rec" ]] || { printf 'tls13-alpn-probe: records file is not a readable regular file: %s\n' "$rec" >&2; return 2; }
+    [[ -s "$rec" ]] || { printf 'tls13-alpn-probe: records file is empty: %s\n' "$rec" >&2; return 2; }
+    while IFS=$'\t' read -r stream tls sh_alpn ee_status ee_alpn http ch ch2 extra || [[ -n "$stream" ]]; do
+        [[ -z "${stream:-}" ]] && continue
+        lines=$((lines + 1))
+        verdict=''
+        if [[ -n "${extra:-}" || -z "${tls:-}" || -z "${sh_alpn:-}" || -z "${ee_status:-}" || -z "${ee_alpn:-}" || -z "${http:-}" || -z "${ch:-}" || -z "${ch2:-}" ]]; then
+            printf 'tls13-alpn-probe: malformed record for stream %s (expected 8 tab-separated fields)\n' "$stream" >&2
+            verdict='INCONCLUSIVE'
+        elif [[ "$tls" != '1.2' && "$tls" != '1.3' ]]; then
+            printf 'tls13-alpn-probe: unknown TLS version for stream %s: %s\n' "$stream" "$tls" >&2
+            verdict='INCONCLUSIVE'
+        elif [[ "$sh_alpn" != 'h2' && "$sh_alpn" != 'http/1.1' && "$sh_alpn" != '-' ]] || \
+             [[ "$ee_status" != 'decrypted' && "$ee_status" != 'undecrypted' && "$ee_status" != '-' ]] || \
+             [[ "$ee_alpn" != 'h2' && "$ee_alpn" != 'http/1.1' && "$ee_alpn" != '-' ]] || \
+             [[ "$http" != '2' && "$http" != '1.1' && "$http" != '-' ]]; then
+            printf 'tls13-alpn-probe: invalid field value for stream %s\n' "$stream" >&2
+            verdict='INCONCLUSIVE'
+        elif [[ "$tls" == '1.2' ]]; then
+            if [[ "$sh_alpn" == 'h2' ]]; then verdict='PASS-h2'; else verdict='FAIL-no-alpn'; fi
+        elif [[ "$ee_status" != 'decrypted' ]]; then
+            # No decrypted EncryptedExtensions: insufficient evidence.
+            # The ee_alpn field (if any) is deliberately ignored here.
+            verdict='INCONCLUSIVE'
+        elif [[ "$ee_alpn" == 'h2' ]]; then
+            verdict='PASS-h2'
+            if [[ "$http" == '1.1' ]]; then verdict='PASS-h2 http-mismatch'; fi
+        else
+            verdict='FAIL-no-alpn'
+        fi
+        printf 'stream %s %s\n' "$stream" "$verdict"
+        case "$verdict" in 'PASS-h2'|'PASS-h2 http-mismatch') ;; *) any_nonpass=1 ;; esac
+    done < "$rec"
+    if (( lines == 0 )); then
+        printf 'tls13-alpn-probe: no data lines in records file: %s\n' "$rec" >&2
+        return 2
+    fi
+    [[ "$any_nonpass" == '0' ]]
+}
+
 # ============ Xray API hot-reload (Version A experiment, 233boy style) ============
 # Control plane: 127.0.0.1:10085 ONLY. The gRPC API has no authentication, so the
 # address is a hardcoded constant here and in build_xray_config -- never derived

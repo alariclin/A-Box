@@ -708,6 +708,12 @@ PY_SELFTEST_TAR
     declare -F remove_ss_open_accept_rules >/dev/null 2>&1 || { echo 'FAIL: SS open ACCEPT cleanup missing'; failures=$((failures + 1)); }
     declare -F show_sni_preference_records >/dev/null 2>&1 || { echo 'FAIL: SNI record viewer missing'; failures=$((failures + 1)); }
     declare -F validate_abox_script_file >/dev/null 2>&1 || { echo 'FAIL: local script validation gate missing'; failures=$((failures + 1)); }
+    # d-7/item1: restore must validate the persisted script, never $0,
+    # and must return (never terminate the driver) on failure.
+    declare -F restore_shortcut_from_restored_script >/dev/null 2>&1 || { echo 'FAIL: d-7/item1 restore-only shortcut repair missing'; failures=$((failures + 1)); }
+    grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
+    ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
+    ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }

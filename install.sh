@@ -23463,6 +23463,45 @@ setup_shortcut() {
     # reports the direct launch path (bash /etc/ddr/A-Box.sh).
     shortcut_ensure || true
 }
+
+# d-7/item1: restore-only shortcut repair. Return-based ONLY: this
+# function must never terminate the calling shell, so the restore gate
+# (and the rollback inner behind it) always gets a return status it
+# can record as abort-stage: restore.
+# Backup contract: a backup never contains A-Box.sh (backup excludes
+# it and restore_abox_directory preserves the live file), so the only
+# legitimate source is the live persisted file. The invoking script
+# is never the product here: a test driver, a piped invocation, or
+# any other launcher must not become the persisted script, and a
+# missing/invalid persisted script fails the restore instead of
+# silently passing or installing the invoker. Directory safety is
+# checked with return-based helpers only; the directory was already
+# ensured earlier in the same restore, so a broken directory here is
+# a failure, not something to repair mid-restore.
+restore_shortcut_from_restored_script() {
+    local _persisted="${ABOX_DIR}/A-Box.sh" _uid
+    if [[ ! -d "$ABOX_DIR" || -L "$ABOX_DIR" ]]; then
+        printf '%s\n' 'restore shortcut: A-Box directory is not a safe regular directory.' >&2
+        return 1
+    fi
+    path_owned_by_root "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory is not root-owned.' >&2; return 1; }
+    path_mode_has_no_group_other_write "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory permissions are unsafe.' >&2; return 1; }
+    if [[ ! -f "$_persisted" || -L "$_persisted" ]]; then
+        printf '%s\n' 'restore shortcut: no persisted A-Box script to restore from (a backup carries none).' >&2
+        return 1
+    fi
+    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' 'restore shortcut: persisted A-Box script failed validation; refusing to persist the invoking script.' >&2; return 1; }
+    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' 'restore shortcut: persisted A-Box script owner lookup failed.' >&2; return 1; }
+    if [[ "$_uid" != 0 ]]; then
+        chown 0:0 -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script owner repair failed.' >&2; return 1; }
+    fi
+    if ! path_mode_has_no_group_other_write "$_persisted"; then
+        chmod go-w -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script permission repair failed.' >&2; return 1; }
+    fi
+    chmod +x -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script executable-bit repair failed.' >&2; return 1; }
+    shortcut_ensure || true
+    return 0
+}
 validate_downloaded_asset() {
     local asset_name="$1" f="${2:-/tmp/$1}" magic=''
     [[ -s "$f" ]] || { printf '%s\n' "$(tprintf va_empty "$asset_name")" >&2; return 1; }
@@ -62761,7 +62800,12 @@ regenerate_runtime_assets_after_restore() {
             return 1
         fi
     done
-    setup_shortcut || return 1
+    # d-7/item1: restore-only shortcut repair. The invoking script is
+    # never the product on a restore path (a test driver has no
+    # main-entry line and must not be validated or persisted); the
+    # persisted canonical script is validated instead, and any failure
+    # returns here so the restore gate can record it.
+    restore_shortcut_from_restored_script || return 1
     # L8: cron is restored from the backup, not rebuilt from defaults.
     # restore_abox_cron_from_backup installs exactly the blocks the
     # backup carries (or none) in one merge; a missing/invalid backup
@@ -63463,7 +63507,10 @@ PY_LATEST_BACKUP
         shortcut_is_managed_path "$path" && continue
         restore_auxiliary_path_from_backup "$root" "$path" || { msg "restore gate failed: restore-aux (work preserved at $work)" >&2; return 1; }
     done <<< "$aux_paths"
-    regenerate_runtime_assets_after_restore "$root" >/dev/null 2>&1 || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
+    # d-7/item1: drop stdout only. stderr stays visible so a restore
+    # helper failure (and its reason) reaches the log and the gate
+    # instead of vanishing into /dev/null with the driver.
+    regenerate_runtime_assets_after_restore "$root" >/dev/null || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
     validate_restored_zram_state
     apply_native_firewall_rules_from_state >/dev/null 2>&1 || { msg "restore gate failed: native-fw (work preserved at $work)" >&2; return 1; }
     backend=$(cat "$work/meta/firewall.backend" 2>/dev/null || echo iptables); [[ "$backend" == iptables ]] || mode=special
@@ -77244,6 +77291,12 @@ PY_SELFTEST_TAR
     declare -F remove_ss_open_accept_rules >/dev/null 2>&1 || { echo 'FAIL: SS open ACCEPT cleanup missing'; failures=$((failures + 1)); }
     declare -F show_sni_preference_records >/dev/null 2>&1 || { echo 'FAIL: SNI record viewer missing'; failures=$((failures + 1)); }
     declare -F validate_abox_script_file >/dev/null 2>&1 || { echo 'FAIL: local script validation gate missing'; failures=$((failures + 1)); }
+    # d-7/item1: restore must validate the persisted script, never $0,
+    # and must return (never terminate the driver) on failure.
+    declare -F restore_shortcut_from_restored_script >/dev/null 2>&1 || { echo 'FAIL: d-7/item1 restore-only shortcut repair missing'; failures=$((failures + 1)); }
+    grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
+    ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
+    ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }

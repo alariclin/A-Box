@@ -6505,7 +6505,12 @@ regenerate_runtime_assets_after_restore() {
             return 1
         fi
     done
-    setup_shortcut || return 1
+    # d-7/item1: restore-only shortcut repair. The invoking script is
+    # never the product on a restore path (a test driver has no
+    # main-entry line and must not be validated or persisted); the
+    # persisted canonical script is validated instead, and any failure
+    # returns here so the restore gate can record it.
+    restore_shortcut_from_restored_script || return 1
     # L8: cron is restored from the backup, not rebuilt from defaults.
     # restore_abox_cron_from_backup installs exactly the blocks the
     # backup carries (or none) in one merge; a missing/invalid backup
@@ -7207,7 +7212,10 @@ PY_LATEST_BACKUP
         shortcut_is_managed_path "$path" && continue
         restore_auxiliary_path_from_backup "$root" "$path" || { msg "restore gate failed: restore-aux (work preserved at $work)" >&2; return 1; }
     done <<< "$aux_paths"
-    regenerate_runtime_assets_after_restore "$root" >/dev/null 2>&1 || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
+    # d-7/item1: drop stdout only. stderr stays visible so a restore
+    # helper failure (and its reason) reaches the log and the gate
+    # instead of vanishing into /dev/null with the driver.
+    regenerate_runtime_assets_after_restore "$root" >/dev/null || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
     validate_restored_zram_state
     apply_native_firewall_rules_from_state >/dev/null 2>&1 || { msg "restore gate failed: native-fw (work preserved at $work)" >&2; return 1; }
     backend=$(cat "$work/meta/firewall.backend" 2>/dev/null || echo iptables); [[ "$backend" == iptables ]] || mode=special

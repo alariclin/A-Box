@@ -811,7 +811,15 @@ _vless_enc_apply_inbounds() {
         rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
     fi
     install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
-    rm -f -- "$_tmp" "$_bak"
+    rm -f -- "$_tmp"
+    # The service runs as abox-xray: a root:root 600 config is
+    # unreadable to it (permission denied on start). Restore the
+    # runtime read permission the deploy step sets; on failure put
+    # the old (readable) config back.
+    if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
+        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+    fi
+    rm -f -- "$_bak"
     restart_service_soft xray >/dev/null 2>&1 || return 1
     return 0
 }

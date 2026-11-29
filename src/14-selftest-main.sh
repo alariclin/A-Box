@@ -3280,6 +3280,11 @@ PY_F05_TPUB
     # functions, so a whole-file grep would pass on pre-fix code.
     g2_func_contains deploy_singbox 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_singbox must snapshot before mutating config'; failures=$((failures + 1)); }
     g2_func_contains deploy_official_hy2 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before mutating config'; failures=$((failures + 1)); }
+    # D-leg (VLESS native encryption, opt-in): the ENC config writer
+    # must restore the abox-xray read permission after installing a
+    # root:root 600 config, or the service cannot start (permission
+    # denied on the config file).
+    g2_func_contains _vless_enc_apply_inbounds 'prepare_abox_runtime_permissions xray' || { echo 'FAIL: _vless_enc_apply_inbounds must restore the abox-xray config read permission'; failures=$((failures + 1)); }
     g2_func_contains xray_config_reality_flags 'jsonc_strip_comments "$cfg" 2>/dev/null | jq -e' || { echo 'FAIL: M-6 reality flag probes must strip JSONC comments before jq'; failures=$((failures + 1)); }
     g2_func_contains _xrc_config_has_expected_data_inbound 'jsonc_strip_comments "$cfg" 2>/dev/null | jq -r' || { echo 'FAIL: M-6 xray port probe must strip JSONC comments before jq'; failures=$((failures + 1)); }
     g2_func_contains _xrc_restore_divergence_check 'jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r' || { echo 'FAIL: M-6 xray divergence check must strip JSONC comments before jq'; failures=$((failures + 1)); }

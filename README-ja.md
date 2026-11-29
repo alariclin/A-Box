@@ -30,7 +30,8 @@
 
 追加のプロトコル（メニュー 18）：
 
-![その他のプロトコル](docs/showcase-more-protocols-ja.png)
+![追加のプロトコル](docs/showcase-more-protocols-ja.png)
+選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、VLESS-XHTTP-Reality
 
 ## 概要
 

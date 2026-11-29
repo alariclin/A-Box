@@ -31,6 +31,7 @@
 更多協議（選單 18）：
 
 ![更多協議](docs/showcase-more-protocols-zh-tw.png)
+選項：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、VLESS-XHTTP-Reality
 
 ## 這是什麼
 

@@ -30,7 +30,8 @@
 
 Ещё протоколы (меню 18):
 
-![Дополнительные протоколы](docs/showcase-more-protocols-ru.png)
+![Ещё протоколы](docs/showcase-more-protocols-ru.png)
+Варианты: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), VLESS-XHTTP-Reality
 
 ## Что это
 

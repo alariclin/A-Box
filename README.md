@@ -31,6 +31,7 @@ Toolbox (menu 11):
 More protocols (menu 18):
 
 ![More protocols](docs/showcase-more-protocols-en.png)
+Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), VLESS-XHTTP-Reality
 
 ## What it is
 

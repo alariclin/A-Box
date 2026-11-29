@@ -31,6 +31,7 @@
 پروتکل‌های بیشتر (منوی ۱۸):
 
 ![پروتکل‌های بیشتر](docs/showcase-more-protocols-fa.png)
+گزینه‌ها: Trojan-Reality (Xray/sing-box)، TUIC (sing-box)، AnyTLS (sing-box)، SOCKS5/Mixed (Xray/sing-box)، ShadowTLS (sing-box)، Argo (CDN)، VLESS-XHTTP-Reality
 
 ## این چیست
 

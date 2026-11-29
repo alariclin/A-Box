@@ -833,6 +833,7 @@ json_escape() { jq -n --rawfile v <(printf '%s' "${1:-}") '$v'; }
 clear_abox_env_vars() {
     unset CORE MODE UUID VLESS_SNI VISION_SNI XHTTP_SNI VLESS_PORT XHTTP_PORT HY2_BASE_PORT HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL
     unset SS_PORT SS_WHITELIST_IP PUBLIC_KEY PBK SHORT_ID HY2_PASS HY2_OBFS SS_PASS LINK_IP HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64
+    unset VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT VLESS_ENC_DECRYPTION VLESS_ENC_ENCRYPTION
     unset HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
@@ -852,7 +853,7 @@ validate_abox_env_semantics() {
             *) return 1 ;;
         esac
     fi
-    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT; do
+    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_canonical_port "$value" || return 1
     done
@@ -879,6 +880,8 @@ validate_abox_env_semantics() {
     [[ -z "${HY2_HOP_IMPL:-}" || "${HY2_HOP_IMPL:-}" =~ ^(none|manual|official)$ ]] || return 1
     [[ -z "${HY2_ACME_TYPE:-}" || "${HY2_ACME_TYPE:-}" =~ ^(http|dns)$ ]] || return 1
     [[ -z "${ENABLE_KEEPALIVE:-}" || "${ENABLE_KEEPALIVE:-}" =~ ^(true|false)$ ]] || return 1
+    # D-leg (VLESS native encryption, opt-in): flag is 0/1.
+    [[ -z "${VLESS_ENC:-}" || "${VLESS_ENC:-}" =~ ^(0|1)$ ]] || return 1
     [[ -z "${INGRESS_IF:-}" ]] || valid_interface_name "$INGRESS_IF" || return 1
     if [[ -n "${TRAFFIC_LIMIT_GB:-}" ]]; then
         valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || return 1
@@ -967,7 +970,7 @@ allowed = {
     "HY2_SB_PORTS", "HY2_RANGE_START", "HY2_RANGE_END", "INGRESS_IF",
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
-    "TROJAN_PORT",
+    "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
 }
 seen = set()
 with open(sys.argv[1], "r", encoding="utf-8", errors="strict") as handle:

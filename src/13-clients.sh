@@ -416,6 +416,24 @@ def shadowtls(inbound, inbounds):
     return {"node": node}
 
 
+def snell(inbound, inbounds):
+    require(inbound.get("type") == "snell", "unexpected inbound type")
+    require(type(inbound.get("version")) is int and inbound["version"] == 6,
+            "unsupported Snell version")
+    mode = text(inbound.get("mode"), "missing Snell mode")
+    require(mode in ("default", "unshaped", "unsafe-raw"),
+            "unsupported Snell mode")
+    node = common("Snell-V6", "snell", inbound, "listen_port")
+    node.update({
+        "psk": text(inbound.get("psk"), "missing Snell psk"),
+        "version": 6,
+        "mode": mode,
+        "udp": True,
+        "reuse": True,
+    })
+    return {"node": node}
+
+
 def socks_sb(inbound, inbounds):
     require(inbound.get("type") in ("socks", "mixed"), "unexpected inbound type")
     user = account(inbound, "users")
@@ -487,6 +505,7 @@ export(sb, "sing-box", "trojan-landing", trojan_sb)
 export(sb, "sing-box", "tuic-in", tuic)
 export(sb, "sing-box", "anytls-in", anytls)
 export(sb, "sing-box", "shadowtls-in", shadowtls)
+export(sb, "sing-box", "snell-in", snell)
 export(xr, "Xray", "socks5-landing", socks_xray)
 export(sb, "sing-box", "socks5-landing", socks_sb)
 PY_CLASH_STANDALONE
@@ -5061,6 +5080,9 @@ Usage:
   bash install.sh --status           显示当前配置和服务状态 / Show current status
   bash install.sh --stop             停止托管服务并保持手动停止状态 / Stop managed services
   bash install.sh --start            启动托管服务并恢复运行状态 / Start managed services
+  bash install.sh upa                更新 cloudflared 内核到最新版本 / Update the cloudflared core to the latest release
+  bash install.sh --vless-enc enable|disable|status
+                                      管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） / Manage VLESS native encryption (separate opt-in inbounds, Xray clients only)
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media

@@ -755,6 +755,7 @@ rebuild_standalone_links() {
     local _tj_row='' _tj_rows='' _tj_tag='' _tj_stem='' _tj_seen='' _tj_legacy_n='' _tj_n='' _tj_leg='' _tj_leg_port='' _tj_sfx='' _tj_pc='' _tj_pc_port=''
     local _sk_row='' _sk_rows='' _sk_tag='' _sk_stem='' _sk_seen='' _sk_legacy_n='' _sk_n='' _sk_leg='' _sk_leg_port='' _sk_sfx='' _sk_pc='' _sk_pc_port='' _sk_type=''
     local _tuic_row='' _tuic_rows='' _tuic_seen='' _anytls_row='' _anytls_rows='' _anytls_seen='' _sh_row='' _sh_rows='' _sh_seen='' _tuic_tag='' _tuic_stem='' _anytls_tag='' _anytls_stem='' _sh_tag='' _sh_stem=''
+    local _snell_row='' _snell_rows='' _snell_seen='' _snell_tag='' _snell_stem='' _snell_links='' _snell_l1='' _snell_l2='' _psk='' _ver='' _mode=''
     if [[ -n "$_ip" && -f "$_xc" ]]; then
         _tj_rows=$(jsonc_strip_comments "$_xc" 2>/dev/null | jq -r '.inbounds[]? | select(.protocol=="trojan" and ((.streamSettings.realitySettings.privateKey // "") != "")) | [(.tag // ""), (.port|tostring), (.settings.clients[0].password // ""), (.streamSettings.realitySettings.privateKey // ""), (.streamSettings.realitySettings.serverNames[0] // ""), (.streamSettings.realitySettings.shortIds[0] // ""), ((.settings.clients[0].password // "") | contains("\u0000")), (.streamSettings.network // "tcp"), (.streamSettings.grpcSettings.serviceName // ""), (.streamSettings.wsSettings.path // ""), (.streamSettings.wsSettings.headers.Host // ""), (.streamSettings.xhttpSettings.path // "")] | @tsv' 2>/dev/null) || _tj_rows=''
         _tj_seen=''
@@ -950,6 +951,38 @@ rebuild_standalone_links() {
                 printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_tuic_stem")${NC}" >&2
             fi
             done <<< "$_tuic_rows"
+        fi
+        if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
+            # B01-01: iterate every matching inbound (same rows loop
+            # as TUIC above); first(...) only rebuilt the first
+            # snell-in and left snell-in-2 stale.
+            _snell_rows=$(jsonc_strip_comments "$_sc" 2>/dev/null | jq -r '.inbounds[]? | select((.tag // "") | test("^snell-in(-[0-9]+)?$")) | [(.listen_port|tostring), (.psk // ""), (.mode // "default"), (.version|tostring), ((.psk // "") | contains("\u0000")), (.tag // "")] | @tsv' 2>/dev/null) || _snell_rows=''
+            _snell_seen=''
+            while IFS= read -r _snell_row; do
+            [[ -n "$_snell_row" ]] || continue
+            _port=''; _psk=''; _mode=''; _ver=''; _nul=''
+            _tsv_split "$_snell_row" _port _psk _mode _ver _nul _snell_tag
+            _tsv_unescape "$_psk" _psk; _tsv_unescape "$_mode" _mode
+            # N3 (followup5 D-leg): register under the matched
+            # inbound's own stem (snell-in -> snell, snell-in-2 ->
+            # snell-in-2).
+            _snell_stem=$(users_link_stem sing-box "${_snell_tag:-}" 2>/dev/null || printf '%s' 'snell')
+            [[ -n "$_snell_stem" ]] || _snell_stem='snell'
+            case " $_snell_seen " in *" $_snell_stem "*) continue ;; esac
+            _snell_seen+=" $_snell_stem"
+            if [[ "$_nul" == 'true' ]]; then
+                printf '%s\n' "${YELLOW}snell psk contains a NUL byte, link skipped (${_snell_stem})${NC}" >&2
+            elif [[ "$_port" =~ ^[0-9]+$ && -n "$_psk" && "$_ver" == '6' ]]; then
+                # Both share links come from snell_links_for so the
+                # rebuild emits byte-identical URIs to the deploy.
+                _snell_links=$(snell_links_for "$_ip" "$_port" "$_psk")
+                _snell_l1=$(printf '%s' "$_snell_links" | sed -n '1p')
+                _snell_l2=$(printf '%s' "$_snell_links" | sed -n '2p')
+                register_standalone_link "$_snell_stem" "$(tprintf sl_node_port 'Snell-V6' "$_port")" "$_snell_l1" "$_snell_l2"
+            elif [[ -n "$_port$_psk" ]]; then
+                printf '%s\n' "${YELLOW}$(tprintf standalone_link_incomplete "$_snell_stem")${NC}" >&2
+            fi
+            done <<< "$_snell_rows"
         fi
         if true; then  # S1-NEW-02 (ported): always refresh from the live survivor
             # B01-01: iterate every matching inbound (same rows loop
@@ -1875,12 +1908,12 @@ tr_msg() {
         fa:view_config_mode_label) echo 'حالت:' ;;
         zh-tw:view_config_mode_label) echo '模式：' ;;
         ja:view_config_mode_label) echo 'モード：' ;;
-        zh:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 单节点 URI' ;;
-        en:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox single-node URI' ;;
-        ru:view_config_single_node_uri_title) echo 'URI одного узла для Shadowrocket / v2rayNG / NekoBox' ;;
-        fa:view_config_single_node_uri_title) echo 'URI تک‌گره برای Shadowrocket / v2rayNG / NekoBox' ;;
-        zh-tw:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 單節點 URI' ;;
-        ja:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / NekoBox 単一ノード URI' ;;
+        zh:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 单节点 URI' ;;
+        en:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne single-node URI' ;;
+        ru:view_config_single_node_uri_title) echo 'URI одного узла для Shadowrocket / v2rayNG / Throne' ;;
+        fa:view_config_single_node_uri_title) echo 'URI تک‌گره برای Shadowrocket / v2rayNG / Throne' ;;
+        zh-tw:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 單節點 URI' ;;
+        ja:view_config_single_node_uri_title) echo 'Shadowrocket / v2rayNG / Throne 単一ノード URI' ;;
         zh:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · 端口 %s' ;;
         en:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · port %s' ;;
         ru:view_config_vless_vision_reality_port) echo 'VLESS-Vision-Reality · порт %s' ;;
@@ -7083,12 +7116,12 @@ tr_msg() {
         fa:reality_mlkem_notice_title) echo '[!] اطلاعیهٔ سازگاری REALITY: برخی کلاینت‌ها نمی‌توانند مستقیم به این گره وصل شوند' ;;
         zh-tw:reality_mlkem_notice_title) echo '[!] REALITY 相容性提示：部分用戶端無法直連本節點' ;;
         ja:reality_mlkem_notice_title) echo '[!] REALITY 互換性に関する注意：一部のクライアントはこのノードに直接接続できません' ;;
-        zh:reality_mlkem_notice_cannot) echo '无法连接：基于上游 sing-box 的客户端（官方 SFA、GUI.for.SingBox、NekoBox、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指纹时无法连接本节点，即使设置 reality-opts.support-x25519mlkem768: true 也无效。' ;;
-        en:reality_mlkem_notice_cannot) echo 'Cannot connect: clients based on upstream sing-box (official SFA, GUI.for.SingBox, NekoBox, original NekoRay), as well as Shadowrocket 2.2.92 and earlier versions. Mihomo cannot connect to this node when using the ios or edge fingerprint, even with reality-opts.support-x25519mlkem768: true.' ;;
-        ru:reality_mlkem_notice_cannot) echo 'Не могут подключиться: клиенты на базе upstream-версии sing-box (официальный SFA, GUI.for.SingBox, NekoBox, оригинальный NekoRay), а также Shadowrocket версии 2.2.92 и более ранних версий. Клиенты mihomo с отпечатком ios или edge не смогут подключиться к этому узлу даже при включённом reality-opts.support-x25519mlkem768: true.' ;;
-        fa:reality_mlkem_notice_cannot) echo 'وصل نمی‌شوند: کلاینت‌های مبتنی بر sing-box بالادستی (SFA رسمی، GUI.for.SingBox، NekoBox، NekoRay اصلی) و Shadowrocket نسخه 2.2.92 و نسخه‌های قدیمی‌تر. در mihomo هنگام استفاده از اثر انگشت ios یا edge، حتی با تنظیم reality-opts.support-x25519mlkem768: true نیز اتصال به این گره برقرار نمی‌شود.' ;;
-        zh-tw:reality_mlkem_notice_cannot) echo '無法連線：基於上游 sing-box 的用戶端（官方 SFA、GUI.for.SingBox、NekoBox、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指紋時無法連線本節點，即使設定 reality-opts.support-x25519mlkem768: true 也無效。' ;;
-        ja:reality_mlkem_notice_cannot) echo '接続不可：upstream sing-box コアを使用するクライアント（公式 SFA、GUI.for.SingBox、NekoBox、オリジナル版 NekoRay）、および Shadowrocket 2.2.92 以前のバージョン。mihomo で ios または edge フィンガープリントを使用すると、reality-opts.support-x25519mlkem768: true を設定してもこのノードには接続できません。' ;;
+        zh:reality_mlkem_notice_cannot) echo '无法连接：基于上游 sing-box 的客户端（官方 SFA、GUI.for.SingBox、Throne、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指纹时无法连接本节点，即使设置 reality-opts.support-x25519mlkem768: true 也无效。' ;;
+        en:reality_mlkem_notice_cannot) echo 'Cannot connect: clients based on upstream sing-box (official SFA, GUI.for.SingBox, Throne, original NekoRay), as well as Shadowrocket 2.2.92 and earlier versions. Mihomo cannot connect to this node when using the ios or edge fingerprint, even with reality-opts.support-x25519mlkem768: true.' ;;
+        ru:reality_mlkem_notice_cannot) echo 'Не могут подключиться: клиенты на базе upstream-версии sing-box (официальный SFA, GUI.for.SingBox, Throne, оригинальный NekoRay), а также Shadowrocket версии 2.2.92 и более ранних версий. Клиенты mihomo с отпечатком ios или edge не смогут подключиться к этому узлу даже при включённом reality-opts.support-x25519mlkem768: true.' ;;
+        fa:reality_mlkem_notice_cannot) echo 'وصل نمی‌شوند: کلاینت‌های مبتنی بر sing-box بالادستی (SFA رسمی، GUI.for.SingBox، Throne، NekoRay اصلی) و Shadowrocket نسخه 2.2.92 و نسخه‌های قدیمی‌تر. در mihomo هنگام استفاده از اثر انگشت ios یا edge، حتی با تنظیم reality-opts.support-x25519mlkem768: true نیز اتصال به این گره برقرار نمی‌شود.' ;;
+        zh-tw:reality_mlkem_notice_cannot) echo '無法連線：基於上游 sing-box 的用戶端（官方 SFA、GUI.for.SingBox、Throne、原版 NekoRay），以及 Shadowrocket 2.2.92 及更早版本。mihomo 使用 ios 或 edge 指紋時無法連線本節點，即使設定 reality-opts.support-x25519mlkem768: true 也無效。' ;;
+        ja:reality_mlkem_notice_cannot) echo '接続不可：upstream sing-box コアを使用するクライアント（公式 SFA、GUI.for.SingBox、Throne、オリジナル版 NekoRay）、および Shadowrocket 2.2.92 以前のバージョン。mihomo で ios または edge フィンガープリントを使用すると、reality-opts.support-x25519mlkem768: true を設定してもこのノードには接続できません。' ;;
         zh:reality_mlkem_notice_mihomo) echo 'Mihomo 系客户端（Clash Verge Rev、CMFA、Clash Party、FlClash）须修改配置：将指纹设为 chrome，并添加 reality-opts.support-x25519mlkem768: true；请使用下方完整 YAML，不要扫描单个节点链接。' ;;
         en:reality_mlkem_notice_mihomo) echo 'Mihomo-based clients (Clash Verge Rev, CMFA, Clash Party, FlClash) require configuration changes: set the fingerprint to chrome and add reality-opts.support-x25519mlkem768: true; use the full YAML below instead of scanning a single-node link.' ;;
         ru:reality_mlkem_notice_mihomo) echo 'Для клиентов на базе Mihomo (Clash Verge Rev, CMFA, Clash Party, FlClash) нужно изменить настройки: выбрать TLS-отпечаток chrome и добавить reality-opts.support-x25519mlkem768: true; используйте полную конфигурацию YAML ниже, а не сканирование ссылки на отдельный узел.' ;;
@@ -7287,6 +7320,42 @@ tr_msg() {
         fa:tuic_done) echo 'TUIC مستقر شد، لینک زیر:' ;;
         zh-tw:tuic_done) echo 'TUIC 部署完成，連結如下：' ;;
         ja:tuic_done) echo 'TUIC をデプロイしました。リンク：' ;;
+        zh:snell_title) echo '部署 Snell-V6 落地代理 (sing-box)' ;;
+        en:snell_title) echo 'Deploy Snell-V6 landing proxy (sing-box)' ;;
+        ru:snell_title) echo 'Развернуть Snell-V6 (sing-box)' ;;
+        fa:snell_title) echo 'استقرار Snell-V6 (sing-box)' ;;
+        zh-tw:snell_title) echo '部署 Snell-V6 落地代理 (sing-box)' ;;
+        ja:snell_title) echo 'Snell-V6 をデプロイ (sing-box)' ;;
+        zh:snell_port_prompt) echo '请输入 Snell-V6 监听端口 (TCP/UDP, 回车随机): ' ;;
+        en:snell_port_prompt) echo 'Enter Snell-V6 listen port (TCP/UDP, Enter for random): ' ;;
+        ru:snell_port_prompt) echo 'Порт Snell-V6 (TCP/UDP, Enter = случайный): ' ;;
+        fa:snell_port_prompt) echo 'پورت Snell-V6 (TCP/UDP، Enter برای تصادفی): ' ;;
+        zh-tw:snell_port_prompt) echo '請輸入 Snell-V6 監聽連接埠 (TCP/UDP, 預設隨機): ' ;;
+        ja:snell_port_prompt) echo 'Snell-V6 のポート (TCP/UDP、デフォルトはランダム): ' ;;
+        zh:snell_exists) echo '检测到已存在 snell-in 入站，将更新其配置。' ;;
+        en:snell_exists) echo 'Existing snell-in inbound detected; updating its config.' ;;
+        ru:snell_exists) echo 'Обнаружен существующий snell-in; обновляю конфигурацию.' ;;
+        fa:snell_exists) echo 'ورودی snell-in موجود شناسایی شد؛ در حال به‌روزرسانی.' ;;
+        zh-tw:snell_exists) echo '偵測到已存在 snell-in 入站，將更新其設定。' ;;
+        ja:snell_exists) echo '既存の snell-in が見つかりました。設定を更新します。' ;;
+        zh:snell_done) echo 'Snell-V6 部署完成，链接如下：' ;;
+        en:snell_done) echo 'Snell-V6 deployed, links below:' ;;
+        ru:snell_done) echo 'Snell-V6 развернут, ссылки ниже:' ;;
+        fa:snell_done) echo 'Snell-V6 مستقر شد، لینک‌ها زیر:' ;;
+        zh-tw:snell_done) echo 'Snell-V6 部署完成，連結如下：' ;;
+        ja:snell_done) echo 'Snell-V6 をデプロイしました。リンク：' ;;
+        zh:snell_compat) echo '兼容说明：Snell v6 需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne；v1–v4 客户端无法连接 v6 节点（协议不同，v6 以流量整形代替混淆）。' ;;
+        en:snell_compat) echo 'Compatibility: Snell v6 needs sing-box 1.14+, Shadowrocket, Surge 5.20+/6.7+ or Throne; v1–v4 clients cannot connect to a v6 node (different wire protocol; v6 replaces obfuscation with traffic shaping).' ;;
+        ru:snell_compat) echo 'Совместимость: Snell v6 требует sing-box 1.14+, Shadowrocket, Surge 5.20+/6.7+ или Throne; клиенты v1–v4 не могут подключиться к узлу v6 (другой протокол: в v6 обфускация заменена шейпингом трафика).' ;;
+        fa:snell_compat) echo 'سازگاری: Snell نسخه ۶ به sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne نیاز دارد؛ کلاینت‌های نسخه ۱ تا ۴ نمی‌توانند به گره نسخه ۶ وصل شوند (پروتکل متفاوت است؛ نسخه ۶ به‌جای ابهام، شکل‌دهی ترافیک دارد).' ;;
+        zh-tw:snell_compat) echo '相容性說明：Snell v6 需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne；v1–v4 用戶端無法連線 v6 節點（協定不同，v6 以流量整形取代混淆）。' ;;
+        ja:snell_compat) echo '互換性：Snell v6 は sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne が必要です。v1–v4 クライアントは v6 ノードに接続できません（プロトコルが異なり、v6 は難読化の代わりにトラフィックシェーピングを使います）。' ;;
+        zh:snell_old_sb) echo 'Snell-V6 需要 sing-box 1.14.0 或更高版本，当前版本过低，请先升级 sing-box 核心。' ;;
+        en:snell_old_sb) echo 'Snell-V6 needs sing-box 1.14.0 or later; the installed version is too old. Upgrade the sing-box core first.' ;;
+        ru:snell_old_sb) echo 'Snell-V6 требует sing-box 1.14.0 или новее; установленная версия слишком старая. Сначала обновите ядро sing-box.' ;;
+        fa:snell_old_sb) echo 'Snell-V6 به sing-box 1.14.0 یا جدیدتر نیاز دارد؛ نسخه نصب‌شده قدیمی است. ابتدا هسته sing-box را به‌روز کنید.' ;;
+        zh-tw:snell_old_sb) echo 'Snell-V6 需要 sing-box 1.14.0 或更高版本，目前版本過低，請先升級 sing-box 核心。' ;;
+        ja:snell_old_sb) echo 'Snell-V6 には sing-box 1.14.0 以降が必要です。インストール済みのバージョンが古いため、まず sing-box コアを更新してください。' ;;
         zh:anytls_title) echo '部署 AnyTLS-Reality 落地代理 (sing-box)' ;;
         en:anytls_title) echo 'Deploy AnyTLS-Reality landing proxy (sing-box)' ;;
         ru:anytls_title) echo 'Развернуть AnyTLS-Reality (sing-box)' ;;
@@ -7383,12 +7452,54 @@ tr_msg() {
         fa:argo_m_back) echo 'بازگشت' ;;
         zh-tw:argo_m_back) echo '返回上級' ;;
         ja:argo_m_back) echo '戻る' ;;
-        zh:argo_prompt) echo '请选择 [0-4]: ' ;;
-        en:argo_prompt) echo 'Select [0-4]: ' ;;
-        ru:argo_prompt) echo 'Выберите [0–4]: ' ;;
-        fa:argo_prompt) echo 'انتخاب [۰ تا ۴]: ' ;;
-        zh-tw:argo_prompt) echo '請選擇 [0-4]：' ;;
-        ja:argo_prompt) echo '選択してください [0-4]: ' ;;
+        zh:argo_m_cfproto) echo '切换隧道传输协议 (quic/http2)' ;;
+        en:argo_m_cfproto) echo 'Switch tunnel transport protocol (quic/http2)' ;;
+        ru:argo_m_cfproto) echo 'Сменить транспортный протокол туннеля (quic/http2)' ;;
+        fa:argo_m_cfproto) echo 'تغییر پروتکل انتقال تونل (quic/http2)' ;;
+        zh-tw:argo_m_cfproto) echo '切換隧道傳輸協定 (quic/http2)' ;;
+        ja:argo_m_cfproto) echo 'トンネル転送プロトコルを切替 (quic/http2)' ;;
+        zh:argo_m_upa) echo '更新 cloudflared 内核 (upa)' ;;
+        en:argo_m_upa) echo 'Update cloudflared core (upa)' ;;
+        ru:argo_m_upa) echo 'Обновить ядро cloudflared (upa)' ;;
+        fa:argo_m_upa) echo 'به‌روزرسانی هسته cloudflared (upa)' ;;
+        zh-tw:argo_m_upa) echo '更新 cloudflared 核心 (upa)' ;;
+        ja:argo_m_upa) echo 'cloudflared コアを更新 (upa)' ;;
+        zh:argo_prompt) echo '请选择 [0-6]: ' ;;
+        en:argo_prompt) echo 'Select [0-6]: ' ;;
+        ru:argo_prompt) echo 'Выберите [0–6]: ' ;;
+        fa:argo_prompt) echo 'انتخاب [۰ تا ۶]: ' ;;
+        zh-tw:argo_prompt) echo '請選擇 [0-6]：' ;;
+        ja:argo_prompt) echo '選択してください [0-6]: ' ;;
+        zh:argo_cfproto_current) echo '当前隧道传输协议：%s' ;;
+        en:argo_cfproto_current) echo 'Current tunnel transport protocol: %s' ;;
+        ru:argo_cfproto_current) echo 'Текущий транспортный протокол туннеля: %s' ;;
+        fa:argo_cfproto_current) echo 'پروتکل انتقال فعلی تونل: %s' ;;
+        zh-tw:argo_cfproto_current) echo '目前隧道傳輸協定：%s' ;;
+        ja:argo_cfproto_current) echo '現在のトンネル転送プロトコル: %s' ;;
+        zh:argo_cfproto_prompt) echo '请选择传输协议 [1] quic (UDP) [2] http2 (TCP) [0] 返回：' ;;
+        en:argo_cfproto_prompt) echo 'Select transport protocol [1] quic (UDP) [2] http2 (TCP) [0] Back: ' ;;
+        ru:argo_cfproto_prompt) echo 'Выберите протокол [1] quic (UDP) [2] http2 (TCP) [0] Назад: ' ;;
+        fa:argo_cfproto_prompt) echo 'پروتکل انتقال را انتخاب کنید [۱] quic (UDP) [۲] http2 (TCP) [۰] بازگشت: ' ;;
+        zh-tw:argo_cfproto_prompt) echo '請選擇傳輸協定 [1] quic (UDP) [2] http2 (TCP) [0] 返回：' ;;
+        ja:argo_cfproto_prompt) echo '転送プロトコルを選択 [1] quic (UDP) [2] http2 (TCP) [0] 戻る: ' ;;
+        zh:argo_cfproto_done) echo '隧道传输协议已切换为 %s，全部已管隧道已重建并重启。' ;;
+        en:argo_cfproto_done) echo 'Tunnel transport protocol switched to %s; all managed tunnels rebuilt and restarted.' ;;
+        ru:argo_cfproto_done) echo 'Транспортный протокол туннеля изменён на %s; все управляемые туннели пересозданы и перезапущены.' ;;
+        fa:argo_cfproto_done) echo 'پروتکل انتقال تونل به %s تغییر کرد؛ همه تونل‌های مدیریت‌شده بازسازی و راه‌اندازی مجدد شدند.' ;;
+        zh-tw:argo_cfproto_done) echo '隧道傳輸協定已切換為 %s，全部已管隧道已重建並重新啟動。' ;;
+        ja:argo_cfproto_done) echo 'トンネル転送プロトコルを %s に切り替えました。管理対象トンネルをすべて再作成し再起動しました。' ;;
+        zh:argo_cfproto_none) echo '当前没有已管隧道，协议选择已保存，下次部署隧道时生效。' ;;
+        en:argo_cfproto_none) echo 'No managed tunnels right now; the protocol choice is saved and applies at the next tunnel deploy.' ;;
+        ru:argo_cfproto_none) echo 'Сейчас управляемых туннелей нет; выбор протокола сохранён и вступит в силу при следующем развёртывании.' ;;
+        fa:argo_cfproto_none) echo 'در حال حاضر تونلی مدیریت نمی‌شود؛ انتخاب پروتکل ذخیره شد و در استقرار بعدی اعمال می‌شود.' ;;
+        zh-tw:argo_cfproto_none) echo '目前沒有已管隧道，協定選擇已儲存，下次部署隧道時生效。' ;;
+        ja:argo_cfproto_none) echo '管理対象トンネルは現在ありません。プロトコル選択は保存され、次回のトンネルデプロイ時に適用されます。' ;;
+        zh:argo_cfproto_restart_fail) echo '隧道传输协议已保存，但部分已管隧道重建失败，请手动检查隧道状态。' ;;
+        en:argo_cfproto_restart_fail) echo 'Tunnel transport protocol saved, but rebuilding some managed tunnels failed; check the tunnel status manually.' ;;
+        ru:argo_cfproto_restart_fail) echo 'Протокол туннеля сохранён, но пересоздание части управляемых туннелей не удалось; проверьте статус туннелей вручную.' ;;
+        fa:argo_cfproto_restart_fail) echo 'پروتکل تونل ذخیره شد، اما بازسازی برخی تونل‌های مدیریت‌شده ناموفق بود؛ وضعیت تونل را دستی بررسی کنید.' ;;
+        zh-tw:argo_cfproto_restart_fail) echo '隧道傳輸協定已儲存，但部分已管隧道重建失敗，請手動檢查隧道狀態。' ;;
+        ja:argo_cfproto_restart_fail) echo 'トンネル転送プロトコルは保存されましたが、一部の管理対象トンネルの再作成に失敗しました。トンネルの状態を手動で確認してください。' ;;
         zh:argo_cf_installing) echo '正在下载并校验 cloudflared (固定版本 + SHA256)...' ;;
         en:argo_cf_installing) echo 'Downloading and verifying cloudflared (pinned + SHA256)...' ;;
         ru:argo_cf_installing) echo 'Загрузка и проверка cloudflared (пин + SHA256)...' ;;
@@ -8139,12 +8250,24 @@ tr_msg() {
         ru:dp_tuic_json) echo 'Не удалось сгенерировать JSON входящего TUIC.' ;;
         fa:dp_tuic_json) echo 'ساخت JSON ورودی TUIC ناموفق بود.' ;;
         ja:dp_tuic_json) echo 'TUIC インバウンド JSON を生成できませんでした。' ;;
+        zh:dp_snell_json) echo 'Snell-V6 inbound JSON 生成失败。' ;;
+        zh-tw:dp_snell_json) echo 'Snell-V6 inbound JSON 產生失敗。' ;;
+        en:dp_snell_json) echo 'Failed to generate the Snell-V6 inbound JSON.' ;;
+        ru:dp_snell_json) echo 'Не удалось сгенерировать JSON входящего Snell-V6.' ;;
+        fa:dp_snell_json) echo 'ساخت JSON ورودی Snell-V6 ناموفق بود.' ;;
+        ja:dp_snell_json) echo 'Snell-V6 インバウンド JSON を生成できませんでした。' ;;
         zh:dp_tuic_update) echo 'TUIC inbound 配置更新失败。' ;;
         zh-tw:dp_tuic_update) echo 'TUIC inbound 設定更新失敗。' ;;
         en:dp_tuic_update) echo 'Failed to update the TUIC inbound configuration.' ;;
         ru:dp_tuic_update) echo 'Не удалось обновить конфигурацию входящего TUIC.' ;;
         fa:dp_tuic_update) echo 'به‌روزرسانی پیکربندی ورودی TUIC ناموفق بود.' ;;
         ja:dp_tuic_update) echo 'TUIC インバウンド設定の更新に失敗しました。' ;;
+        zh:dp_snell_update) echo 'Snell-V6 inbound 配置更新失败。' ;;
+        zh-tw:dp_snell_update) echo 'Snell-V6 inbound 設定更新失敗。' ;;
+        en:dp_snell_update) echo 'Failed to update the Snell-V6 inbound configuration.' ;;
+        ru:dp_snell_update) echo 'Не удалось обновить конфигурацию входящего Snell-V6.' ;;
+        fa:dp_snell_update) echo 'به‌روزرسانی پیکربندی ورودی Snell-V6 ناموفق بود.' ;;
+        ja:dp_snell_update) echo 'Snell-V6 インバウンド設定の更新に失敗しました。' ;;
         zh:dp_xray_bin) echo '安全提取后未找到 xray 主程序。' ;;
         zh-tw:dp_xray_bin) echo '安全提取後未找到 xray 主程式。' ;;
         en:dp_xray_bin) echo 'The xray binary was not found after safe extraction.' ;;
@@ -10365,6 +10488,102 @@ tr_msg() {
         ru:cf_tmp) echo 'Не удалось создать временный каталог cloudflared.' ;;
         fa:cf_tmp) echo 'ایجاد پوشه موقت cloudflared ناموفق بود.' ;;
         ja:cf_tmp) echo 'cloudflared の一時ディレクトリを作成できませんでした。' ;;
+        zh:cf_version) echo 'cloudflared 版本：%s' ;;
+        en:cf_version) echo 'cloudflared version: %s' ;;
+        ru:cf_version) echo 'версия cloudflared: %s' ;;
+        fa:cf_version) echo 'نسخه cloudflared: ‏%s' ;;
+        zh-tw:cf_version) echo 'cloudflared 版本：%s' ;;
+        ja:cf_version) echo 'cloudflared バージョン: %s' ;;
+        zh:cf_upa_latest) echo '无法获取 cloudflared 最新版本号。' ;;
+        en:cf_upa_latest) echo 'Failed to determine the latest cloudflared version.' ;;
+        ru:cf_upa_latest) echo 'Не удалось определить последнюю версию cloudflared.' ;;
+        fa:cf_upa_latest) echo 'دریافت آخرین نسخه cloudflared ناموفق بود.' ;;
+        zh-tw:cf_upa_latest) echo '無法取得 cloudflared 最新版本號。' ;;
+        ja:cf_upa_latest) echo 'cloudflared の最新バージョンを取得できませんでした。' ;;
+        zh:cf_upa_verify) echo '下载的 cloudflared 版本与预期不符，拒绝安装。' ;;
+        en:cf_upa_verify) echo 'Downloaded cloudflared version does not match the expected release; refusing to install.' ;;
+        ru:cf_upa_verify) echo 'Версия скачанного cloudflared не совпадает с ожидаемой; установка отменена.' ;;
+        fa:cf_upa_verify) echo 'نسخه دانلودشده cloudflared با نسخه مورد انتظار مطابقت ندارد؛ نصب لغو شد.' ;;
+        zh-tw:cf_upa_verify) echo '下載的 cloudflared 版本與預期不符，拒絕安裝。' ;;
+        ja:cf_upa_verify) echo 'ダウンロードした cloudflared のバージョンが想定と異なるため、インストールを中止しました。' ;;
+        zh:cf_upa_current) echo 'cloudflared 已是最新版本：%s' ;;
+        en:cf_upa_current) echo 'cloudflared is already the latest version: %s' ;;
+        ru:cf_upa_current) echo 'cloudflared уже последней версии: %s' ;;
+        fa:cf_upa_current) echo 'cloudflared در حال حاضر جدیدترین نسخه است: %s' ;;
+        zh-tw:cf_upa_current) echo 'cloudflared 已是最新版本：%s' ;;
+        ja:cf_upa_current) echo 'cloudflared は既に最新バージョンです: %s' ;;
+        zh:vless_enc_note) echo '原生加密（仅 Xray 客户端）：以下两个链接走独立加密入站，需 Xray 26.11.9+ 客户端；未验证的客户端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）请继续用上方的兼容链接。' ;;
+        en:vless_enc_note) echo 'Native encryption (Xray clients only): the two links below use dedicated encrypted inbounds and need an Xray 26.11.9+ client; unverified clients (Shadowrocket / v2rayNG / sing-box / Mihomo, etc.) should keep using the compatible links above.' ;;
+        ru:vless_enc_note) echo 'Нативное шифрование (только клиенты Xray): две ссылки ниже используют отдельные зашифрованные inbound и требуют клиент Xray 26.11.9+; непроверенные клиенты (Shadowrocket / v2rayNG / sing-box / Mihomo и др.) должны продолжать использовать совместимые ссылки выше.' ;;
+        fa:vless_enc_note) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): دو لینک زیر از inboundهای رمزگذاری‌شده جداگانه استفاده می‌کنند و به کلاینت Xray 26.11.9+ نیاز دارند؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
+        zh-tw:vless_enc_note) echo '原生加密（僅 Xray 用戶端）：以下兩個連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
+        ja:vless_enc_note) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記の 2 リンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
+        zh:vless_enc_note_single) echo '原生加密（仅 Xray 客户端）：以下链接走独立加密入站，需 Xray 26.11.9+ 客户端；未验证的客户端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）请继续用上方的兼容链接。' ;;
+        en:vless_enc_note_single) echo 'Native encryption (Xray clients only): the link below uses a dedicated encrypted inbound and needs an Xray 26.11.9+ client; unverified clients (Shadowrocket / v2rayNG / sing-box / Mihomo, etc.) should keep using the compatible links above.' ;;
+        ru:vless_enc_note_single) echo 'Нативное шифрование (только клиенты Xray): ссылка ниже использует отдельный зашифрованный inbound и требует клиент Xray 26.11.9+; непроверенные клиенты (Shadowrocket / v2rayNG / sing-box / Mihomo и др.) должны продолжать использовать совместимые ссылки выше.' ;;
+        fa:vless_enc_note_single) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): لینک زیر از inbound رمزگذاری‌شده جداگانه استفاده می‌کند و به کلاینت Xray 26.11.9+ نیاز دارد؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
+        zh-tw:vless_enc_note_single) echo '原生加密（僅 Xray 用戶端）：以下連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
+        ja:vless_enc_note_single) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記のリンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
+        zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled) echo '原生加密已啟用：Vision-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_enabled_with_xhttp) echo '原生加密已启用：Vision-ENC 端口 %s，XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled_with_xhttp) echo 'Native encryption enabled: Vision-ENC port %s, XHTTP-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled_with_xhttp) echo 'Нативное шифрование включено: порт Vision-ENC %s, порт XHTTP-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled_with_xhttp) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled_with_xhttp) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled_with_xhttp) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
+        en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
+        ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
+        fa:vless_enc_disabled) echo 'رمزگذاری بومی غیرفعال شد: inboundهای رمزگذاری‌شده حذف شدند، جفت کلید نگه داشته شد (هر زمان می‌توان دوباره فعال کرد) و لینک‌های سازگار تحت تأثیر قرار نگرفتند.' ;;
+        zh-tw:vless_enc_disabled) echo '原生加密已停用：加密入站已刪除，金鑰對已保留（可隨時重新啟用），相容連結不受影響。' ;;
+        ja:vless_enc_disabled) echo 'ネイティブ暗号化を無効化しました：暗号化 inbound を削除し、鍵ペアは保持しました（いつでも再有効化できます）。互換リンクへの影響はありません。' ;;
+        zh:vless_enc_status_on) echo '原生加密：已启用（Vision-ENC 端口 %s，XHTTP-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on) echo 'Native encryption: enabled (Vision-ENC port %s, XHTTP-ENC port %s).' ;;
+        ru:vless_enc_status_on) echo 'Нативное шифрование: включено (порт Vision-ENC %s, порт XHTTP-ENC %s).' ;;
+        fa:vless_enc_status_on) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on) echo '原生加密：已啟用（Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s、XHTTP-ENC ポート %s）。' ;;
+        zh:vless_enc_status_off) echo '原生加密：未启用。兼容链接（encryption=none）正常工作。' ;;
+        en:vless_enc_status_off) echo 'Native encryption: disabled. The compatible links (encryption=none) work as before.' ;;
+        ru:vless_enc_status_off) echo 'Нативное шифрование: отключено. Совместимые ссылки (encryption=none) работают как прежде.' ;;
+        fa:vless_enc_status_off) echo 'رمزگذاری بومی: غیرفعال. لینک‌های سازگار (encryption=none) مثل قبل کار می‌کنند.' ;;
+        zh-tw:vless_enc_status_off) echo '原生加密：未啟用。相容連結（encryption=none）正常運作。' ;;
+        ja:vless_enc_status_off) echo 'ネイティブ暗号化：無効です。互換リンク（encryption=none）はこれまで通り動作します。' ;;
+        zh:vless_enc_pair_fail) echo '生成 VLESS 原生加密密钥对失败：需要已安装的 Xray 核心（xray vlessenc）。' ;;
+        en:vless_enc_pair_fail) echo 'Failed to generate the VLESS native-encryption key pair: an installed Xray core is required (xray vlessenc).' ;;
+        ru:vless_enc_pair_fail) echo 'Не удалось сгенерировать пару ключей нативного шифрования VLESS: требуется установленное ядро Xray (xray vlessenc).' ;;
+        fa:vless_enc_pair_fail) echo 'ایجاد جفت کلید رمزگذاری بومی VLESS ناموفق بود: به هسته نصب‌شده Xray نیاز است (xray vlessenc).' ;;
+        zh-tw:vless_enc_pair_fail) echo '產生 VLESS 原生加密金鑰對失敗：需要已安裝的 Xray 核心（xray vlessenc）。' ;;
+        ja:vless_enc_pair_fail) echo 'VLESS ネイティブ暗号化の鍵ペア生成に失敗しました：インストール済みの Xray コアが必要です（xray vlessenc）。' ;;
+        zh:vless_enc_no_xray) echo '未安装 Xray 核心，无法管理原生加密。' ;;
+        en:vless_enc_no_xray) echo 'No Xray core is installed, so native encryption cannot be managed.' ;;
+        ru:vless_enc_no_xray) echo 'Ядро Xray не установлено, управлять нативным шифрованием невозможно.' ;;
+        fa:vless_enc_no_xray) echo 'هسته Xray نصب نشده است، بنابراین نمی‌توان رمزگذاری بومی را مدیریت کرد.' ;;
+        zh-tw:vless_enc_no_xray) echo '未安裝 Xray 核心，無法管理原生加密。' ;;
+        ja:vless_enc_no_xray) echo 'Xray コアがインストールされていないため、ネイティブ暗号化を管理できません。' ;;
+        zh:vless_enc_no_template) echo '当前配置没有 Vision/XHTTP 入站，无法创建对应的加密入站。' ;;
+        en:vless_enc_no_template) echo 'The current config has no Vision/XHTTP inbound, so the matching encrypted inbound cannot be created.' ;;
+        ru:vless_enc_no_template) echo 'В текущей конфигурации нет inbound Vision/XHTTP, поэтому соответствующий зашифрованный inbound создать нельзя.' ;;
+        fa:vless_enc_no_template) echo 'پیکربندی فعلی inboundهای Vision/XHTTP ندارد، بنابراین نمی‌توان inbound رمزگذاری‌شده متناظر را ساخت.' ;;
+        zh-tw:vless_enc_no_template) echo '目前設定沒有 Vision/XHTTP 入站，無法建立對應的加密入站。' ;;
+        ja:vless_enc_no_template) echo '現在の設定には Vision/XHTTP inbound がないため、対応する暗号化 inbound を作成できません。' ;;
+        zh:cf_upa_pin_fail) echo 'cloudflared 版本记录写入失败，下次安装可能回退到固定版本。' ;;
+        en:cf_upa_pin_fail) echo 'Failed to record the cloudflared version; the next install may fall back to the pinned version.' ;;
+        ru:cf_upa_pin_fail) echo 'Не удалось записать версию cloudflared; следующая установка может вернуться к закреплённой версии.' ;;
+        fa:cf_upa_pin_fail) echo 'ثبت نسخه cloudflared ناموفق بود؛ نصب بعدی ممکن است به نسخه ثابت برگردد.' ;;
+        zh-tw:cf_upa_pin_fail) echo 'cloudflared 版本記錄寫入失敗，下次安裝可能回退到固定版本。' ;;
+        ja:cf_upa_pin_fail) echo 'cloudflared のバージョン記録に失敗しました。次回のインストールで固定版に戻る可能性があります。' ;;
+        zh:cf_upa_restart_fail) echo 'cloudflared 已更新，但已管隧道重启失败，请手动检查隧道状态。' ;;
+        en:cf_upa_restart_fail) echo 'cloudflared updated, but restarting the managed tunnels failed; check the tunnel status manually.' ;;
+        ru:cf_upa_restart_fail) echo 'cloudflared обновлён, но перезапуск управляемых туннелей не удался; проверьте статус туннелей вручную.' ;;
+        fa:cf_upa_restart_fail) echo 'cloudflared به‌روز شد، اما راه‌اندازی مجدد تونل‌های مدیریت‌شده ناموفق بود؛ وضعیت تونل را دستی بررسی کنید.' ;;
+        zh-tw:cf_upa_restart_fail) echo 'cloudflared 已更新，但已管隧道重新啟動失敗，請手動檢查隧道狀態。' ;;
+        ja:cf_upa_restart_fail) echo 'cloudflared を更新しましたが、管理対象トンネルの再起動に失敗しました。トンネルの状態を手動で確認してください。' ;;
         zh:gc_dir) echo '无法创建 Geo 更新目录。' ;;
         zh-tw:gc_dir) echo '無法建立 Geo 更新目錄。' ;;
         en:gc_dir) echo 'Cannot create the Geo update directory.' ;;
@@ -12940,6 +13159,7 @@ json_escape() { jq -n --rawfile v <(printf '%s' "${1:-}") '$v'; }
 clear_abox_env_vars() {
     unset CORE MODE UUID VLESS_SNI VISION_SNI XHTTP_SNI VLESS_PORT XHTTP_PORT HY2_BASE_PORT HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL
     unset SS_PORT SS_WHITELIST_IP PUBLIC_KEY PBK SHORT_ID HY2_PASS HY2_OBFS SS_PASS LINK_IP HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64
+    unset VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT VLESS_ENC_DECRYPTION VLESS_ENC_ENCRYPTION
     unset HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
@@ -12959,7 +13179,7 @@ validate_abox_env_semantics() {
             *) return 1 ;;
         esac
     fi
-    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT; do
+    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_canonical_port "$value" || return 1
     done
@@ -12986,6 +13206,8 @@ validate_abox_env_semantics() {
     [[ -z "${HY2_HOP_IMPL:-}" || "${HY2_HOP_IMPL:-}" =~ ^(none|manual|official)$ ]] || return 1
     [[ -z "${HY2_ACME_TYPE:-}" || "${HY2_ACME_TYPE:-}" =~ ^(http|dns)$ ]] || return 1
     [[ -z "${ENABLE_KEEPALIVE:-}" || "${ENABLE_KEEPALIVE:-}" =~ ^(true|false)$ ]] || return 1
+    # D-leg (VLESS native encryption, opt-in): flag is 0/1.
+    [[ -z "${VLESS_ENC:-}" || "${VLESS_ENC:-}" =~ ^(0|1)$ ]] || return 1
     [[ -z "${INGRESS_IF:-}" ]] || valid_interface_name "$INGRESS_IF" || return 1
     if [[ -n "${TRAFFIC_LIMIT_GB:-}" ]]; then
         valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || return 1
@@ -13074,7 +13296,7 @@ allowed = {
     "HY2_SB_PORTS", "HY2_RANGE_START", "HY2_RANGE_END", "INGRESS_IF",
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
-    "TROJAN_PORT",
+    "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
 }
 seen = set()
 with open(sys.argv[1], "r", encoding="utf-8", errors="strict") as handle:
@@ -15778,7 +16000,7 @@ _prune_standalone_link_file() {
     local _m1_base="$stem"
     case "$_m1_base" in *-sb) _m1_base="${_m1_base%-sb}" ;; *-xray) _m1_base="${_m1_base%-xray}" ;; esac
     if [[ "$_m1_base" =~ -[0-9] ]]; then
-        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
+        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|snell-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
     fi
     case "$stem" in
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
@@ -15830,6 +16052,9 @@ _prune_standalone_link_file() {
         anytls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         shadowtls-in) [[ "$srv" == sing-box ]] || return 0; _keys=(shadowtls) ;;
         shadowtls-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
+        snell) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in) [[ "$srv" == sing-box ]] || return 0; _keys=(snell) ;;
+        snell-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         mixed-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;
         mixed-in-[0-9]*|socks-in-[0-9]*) [[ "$srv" == sing-box ]] || return 0; _tag="$stem"; _cfgs=(/etc/sing-box/config.json) ;;
         socks-in) [[ "$srv" == sing-box ]] || return 0; _keys=(socks5-sb) ;;
@@ -21499,6 +21724,14 @@ allowPort() {
             return 0
             ;;
     esac
+    # Item2: the --vless-enc CLI path never runs init_system_environment()
+    # (menu path only) and the 06 assignment lives inside the
+    # socket_probe.sh heredoc, so IPT/IPT6 may be unset here under
+    # `set -u`. Lazily initialise on the shared iptables path, keeping
+    # any existing non-empty value and the /sbin fallback. This is not
+    # an availability proof: the v6 checks below still run.
+    : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
+    : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
     # R3C6-08: when the host has IPv6, the v6 rule is required, not
     # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
@@ -25407,6 +25640,9 @@ PY_WRITE_ENV_OLD
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
+        printf 'VLESS_ENC=%s\n' "$(env_quote "${VLESS_ENC:-0}")"
+        printf 'VLESS_ENC_PORT=%s\n' "$(env_quote "${VLESS_ENC_PORT:-}")"
+        printf 'VLESS_ENC_XHTTP_PORT=%s\n' "$(env_quote "${VLESS_ENC_XHTTP_PORT:-}")"
         printf 'SOCKS_USER=%s\n' "$(env_quote "${SOCKS_USER:-}")"
         printf 'SOCKS_PASS=%s\n' "$(env_quote "${SOCKS_PASS:-}")"
         printf 'SOCKS_PROTO=%s\n' "$(env_quote "${SOCKS_PROTO:-}")"
@@ -25461,6 +25697,28 @@ env_set_trojan_port() {
         printf "TROJAN_PORT='%s'\n" "$_port" >> "$_envf" 2>/dev/null || return 1
     fi
     TROJAN_PORT="$_port"
+    return 0
+}
+
+# D-leg (VLESS native encryption, opt-in): generic single-key upsert
+# for .env (same replace-or-append model as env_set_trojan_port, but
+# without the port validation -- callers validate their own values).
+# Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
+# .env, write failure). The value is written single-quoted via
+# env_quote so a later load_abox_env reads it back verbatim.
+env_set_value() {
+    local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
+    [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
+    [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
+    _q=$(env_quote "$_val") || return 1
+    if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
+        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+    else
+        if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
+            printf '\n' >> "$_envf" 2>/dev/null || return 1
+        fi
+        printf '%s=%s\n' "$_key" "$_q" >> "$_envf" 2>/dev/null || return 1
+    fi
     return 0
 }
 
@@ -28656,6 +28914,12 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
+    # picked before this step (vless_enc_pick_ports in deploy_xray).
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
             allowPort 80 tcp
@@ -28702,6 +28966,9 @@ build_xray_config() {
         --argjson xport "${XHTTP_PORT:-8443}" \
         --argjson ssport "${SS_PORT:-2053}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
+        --argjson evport "${VLESS_ENC_PORT:-0}" \
+        --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
+        --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -28718,12 +28985,31 @@ build_xray_config() {
             streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
             sniffing:{enabled:true, destOverride:["http","tls","quic"]}
           };
+        # D-leg (VLESS native encryption, opt-in): second inbounds on
+        # distinct ports carrying the shared pair descriptor. Never
+        # edit the decryption:"none" inbounds above in place.
+        def vision_enc:
+          {
+            listen:$listen_addr, port:$evport, protocol:"vless", tag:"vision-enc",
+            settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision", email:"vision-enc/main"}], decryption:$enc_dec},
+            streamSettings:({network:"tcp", security:"reality", realitySettings:{target:($v_sni + ":443"), serverNames:[$v_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
+            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+          };
+        def xhttp_enc:
+          {
+            listen:$listen_addr, port:$encxport, protocol:"vless", tag:"xhttp-enc",
+            settings:{clients:[{id:$uuid, email:"xhttp-enc/main"}], decryption:$enc_dec},
+            streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
+            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+          };
         def ss:
           ({listen:$listen_addr, port:$ssport, protocol:"shadowsocks", tag:"ss", settings:{method:"2022-blake3-aes-128-gcm", password:$ss_pass, network:"tcp,udp"}}
            + (if $sock == null then {} else {streamSettings:{sockopt:$sock}} end));
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) or ($mode|contains("ALL")) then . + [xhttp] else . end
+        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
+        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -28954,6 +29240,267 @@ abox_tls13_alpn_probe() {
         return 2
     fi
     [[ "$any_nonpass" == '0' ]]
+}
+
+# ============ VLESS native encryption (opt-in, GPT-arbitrated) ============
+# Keep decryption:"none" on the existing and default REALITY/TLS
+# profiles. Native encryption is an explicit, separately advertised
+# Xray profile: on opt-in, a second inbound per transport (vision-enc
+# / xhttp-enc) is created on a distinct port with a matching descriptor
+# pair generated by the INSTALLED Xray binary. The pair is generated
+# once and never rotated across reruns or upgrades; disable removes
+# only the inbounds. The compatible (encryption=none) links are never
+# touched. Clash never gets an ENC block (Mihomo unverified); the ENC
+# links are Xray-only.
+VLESS_ENC_PAIR_FILE='/etc/ddr/.vless-enc-pair'
+
+# Validate one descriptor of the ML-KEM-768 native pair.
+# $1 = value, $2 = 600s (server) | 0rtt (client).
+_vless_enc_desc_valid() {
+    case "${2:-}" in
+        600s) [[ "$1" =~ ^mlkem768x25519plus\.native\.600s\.[A-Za-z0-9_-]+$ ]] ;;
+        0rtt) [[ "$1" =~ ^mlkem768x25519plus\.native\.0rtt\.[A-Za-z0-9_-]+$ ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+# Parse the pair file into VLESS_ENC_DECRYPTION / VLESS_ENC_ENCRYPTION.
+# rc 0 = both lines present and well-formed, rc 1 = missing/invalid.
+vless_enc_load_pair() {
+    local _f="${VLESS_ENC_PAIR_FILE:-/etc/ddr/.vless-enc-pair}" _dec='' _enc=''
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    _dec=$(grep -E '^decryption=' "$_f" 2>/dev/null | head -1 | sed 's/^decryption=//') || return 1
+    _enc=$(grep -E '^encryption=' "$_f" 2>/dev/null | head -1 | sed 's/^encryption=//') || return 1
+    _vless_enc_desc_valid "$_dec" 600s || return 1
+    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    VLESS_ENC_DECRYPTION="$_dec"
+    VLESS_ENC_ENCRYPTION="$_enc"
+    return 0
+}
+
+# Ensure the shared descriptor pair exists. An existing valid pair is
+# kept (never rotated); otherwise generate it with the INSTALLED Xray
+# binary -- `xray vlessenc` succeeding IS the installed-core gate
+# (not the script's default download version). Takes the 2nd
+# (ML-KEM-768, post-quantum) pair, matching argosbx; the 1st pair is
+# the X25519-derived short key and must not be mixed in.
+vless_enc_ensure_pair() {
+    if vless_enc_load_pair 2>/dev/null; then return 0; fi
+    [[ -x /usr/local/bin/xray ]] || return 1
+    local _out _dec _enc _tmp _f
+    _out=$(/usr/local/bin/xray vlessenc 2>/dev/null) || return 1
+    _dec=$(printf '%s' "$_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')
+    _enc=$(printf '%s' "$_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')
+    _vless_enc_desc_valid "$_dec" 600s || return 1
+    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    _f="${VLESS_ENC_PAIR_FILE:-/etc/ddr/.vless-enc-pair}"
+    _tmp=$(mktemp /tmp/A-Box-vless-enc-pair.XXXXXX) || return 1
+    printf 'decryption=%s\nencryption=%s\n' "$_dec" "$_enc" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$_f" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    VLESS_ENC_DECRYPTION="$_dec"
+    VLESS_ENC_ENCRYPTION="$_enc"
+    return 0
+}
+
+# Pick a free ENC port: same 20000-55000 ss-checked range as
+# _argo_pick_port, excluding the peer ENC port and the three live
+# VLESS-family ports.
+_vless_enc_pick_free_port() {
+    local _exclude="${1:-}" _p='' _tries=0
+    while (( _tries < 40 )); do
+        _tries=$(( _tries + 1 ))
+        _p=$(_argo_pick_port "$_exclude") || return 1
+        [[ -n "$_p" ]] || return 1
+        case "$_p" in
+            "${VLESS_PORT:-}"|"${XHTTP_PORT:-}"|"${SS_PORT:-}") continue ;;
+        esac
+        printf '%s' "$_p"
+        return 0
+    done
+    return 1
+}
+
+# Pick (once) and persist the two ENC listening ports. A port already
+# recorded in .env is kept. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
+vless_enc_pick_ports() {
+    local _p=''
+    if [[ -z "${VLESS_ENC_PORT:-}" || ! "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]]; then
+        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
+        VLESS_ENC_PORT="$_p"
+        env_set_value VLESS_ENC_PORT "$_p" || true
+    fi
+    if [[ -z "${VLESS_ENC_XHTTP_PORT:-}" || ! "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]]; then
+        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
+        VLESS_ENC_XHTTP_PORT="$_p"
+        env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+    fi
+    return 0
+}
+
+# Build the two ENC inbound objects from the live config's vision /
+# xhttp inbounds (copies: same Reality keypair/SNI/short-id, new tag,
+# new port, pair decryption, enc email). Prints a JSON array of the
+# objects that have a live template (0, 1 or 2 entries). rc 1 when
+# the config cannot be read or no pair is loaded.
+_vless_enc_build_inbounds() { # $1 = live config path
+    local _cfg="$1" _ve='' _xe='' _dec="${VLESS_ENC_DECRYPTION:-}"
+    [[ -n "$_dec" && -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    local _stripped
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
+    if [[ -n "${VLESS_ENC_PORT:-}" ]]; then
+        _ve=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+            (.inbounds[]? | select(.tag == "vision"))
+            | .tag = "vision-enc" | .port = $p
+            | .settings.decryption = $dec
+            | .settings.clients[0].email = "vision-enc/main"
+        ' 2>/dev/null | head -1) || true
+    fi
+    if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
+        _xe=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+            (.inbounds[]? | select(.tag == "xhttp"))
+            | .tag = "xhttp-enc" | .port = $p
+            | .settings.decryption = $dec
+            | .settings.clients[0].email = "xhttp-enc/main"
+        ' 2>/dev/null | head -1) || true
+    fi
+    jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
+}
+
+# Merge a JSON array of ENC inbounds into the live Xray config
+# (replacing any existing vision-enc/xhttp-enc entries), validate with
+# the core, and restart. $1 = config path, $2 = JSON array file.
+# rc 0 = merged+validated+restarted, rc 1 = failed (config restored).
+_vless_enc_apply_inbounds() {
+    local _cfg="$1" _arr_file="$2" _bak='' _tmp=''
+    [[ -f "$_cfg" && ! -L "$_cfg" && -f "$_arr_file" ]] || return 1
+    _bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || return 1
+    cp -a -- "$_cfg" "$_bak" || { rm -f -- "$_bak"; return 1; }
+    _tmp=$(mktemp /tmp/A-Box-xray-enc-new.XXXXXX) || { rm -f -- "$_bak"; return 1; }
+    # Xray picks the config format from the file extension: an
+    # extensionless temp file fails validation with "Failed to get
+    # format". Rename to .json (mktemp + mv, not a .XXXXXX.json
+    # template: BusyBox mktemp rejects a suffix after XXXXXX).
+    mv -- "$_tmp" "$_tmp.json" || { rm -f -- "$_bak" "$_tmp"; return 1; }
+    _tmp="$_tmp.json"
+    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --slurpfile arr "$_arr_file" '
+        .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_bak" "$_tmp"; return 1; fi
+    if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
+        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+    fi
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    rm -f -- "$_tmp"
+    # The service runs as abox-xray: a root:root 600 config is
+    # unreadable to it (permission denied on start). Restore the
+    # runtime read permission the deploy step sets; on failure put
+    # the old (readable) config back.
+    if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
+        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+    fi
+    rm -f -- "$_bak"
+    restart_service_soft xray >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# Item2: open one ENC port, propagating failure. The subshell keeps
+# allowPort's die (exit) from killing the interactive process, while
+# the helper itself returns the subshell's exit code so the caller
+# can fail the operation instead of reporting success.
+allow_enc_tcp_if_present() {
+    [[ -n "${1:-}" ]] || return 0
+    ( allowPort "$1" tcp )       # last command: keep its exit code
+}
+
+# Enable the opt-in: pair + ports + live-config merge + firewall +
+# .env flag + registries + subscription refresh. Prints the enabled
+# ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
+# live config is untouched on failure).
+vless_enc_enable() {
+    [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    vless_enc_ensure_pair || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
+    vless_enc_pick_ports || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
+    local _arr _arr_file
+    _arr=$(_vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    printf '%s' "$_arr" | jq -e 'length > 0' >/dev/null 2>&1 || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
+    printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    rm -f -- "$_arr_file"
+    # Item2: only the ENC inbounds actually built from the live config
+    # get a firewall opening and a mention in the success message. The
+    # XHTTP port variable may still hold a stale default (e.g. 47361)
+    # when no live xhttp inbound exists, so "variable non-empty" must
+    # not stand in for "xhttp-enc inbound was generated and enabled".
+    local _has_xhttp_enc=0
+    printf '%s' "$_arr" | jq -e 'any(.[]; .tag == "xhttp-enc")' >/dev/null 2>&1 && _has_xhttp_enc=1
+    # Firewall: TCP on the ENC ports actually enabled. A failure is no
+    # longer best-effort: it returns non-zero and the success message
+    # below is never printed.
+    allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+    if (( _has_xhttp_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+    fi
+    VLESS_ENC='1'
+    env_set_value VLESS_ENC '1' || true
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || true
+    # Adopt the new inbounds into the user registries and refresh the
+    # subscription export so the ENC links are issued.
+    local _t=''
+    for _t in vision-enc xhttp-enc; do
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
+    done
+    refresh_subscription_after_deploy || true
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    else
+        msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
+    fi
+    # D-leg follow-up: the two-link note is only true when the XHTTP-ENC
+    # inbound was actually built; a Vision-only enable has one ENC link.
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    else
+        msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
+    fi
+    return 0
+}
+
+# Disable the opt-in: remove only the two ENC inbounds (rollback
+# never reissues the compatible link). The pair file and the ports
+# are kept, so a later re-enable restores the same pair. rc 0 =
+# disabled (or already disabled), rc 1 = failed.
+vless_enc_disable() {
+    [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    local _arr_file
+    _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
+    printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    rm -f -- "$_arr_file"
+    VLESS_ENC='0'
+    env_set_value VLESS_ENC '0' || true
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tr_msg vless_enc_disabled)${NC}"
+    return 0
+}
+
+# Print the opt-in state. rc 0 always (state is informational).
+vless_enc_status() {
+    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
+    else
+        msg "$(tr_msg vless_enc_status_off)"
+    fi
+    return 0
 }
 
 # ============ Xray API hot-reload (Version A experiment, 233boy style) ============
@@ -32745,6 +33292,250 @@ EOF_SVC
 }
 
 
+# Snell-V6 deployment (sing-box only; sing-box >= 1.14.0).
+# Same shape as deploy_singbox_tuic: standalone inbound merged into the
+# live sing-box config by tag, `sing-box check` first. No TLS cert is
+# needed (PSK auth); the firewall opens both TCP and UDP because the
+# v6 inbound also listens on UDP on the same port. Clients on Snell
+# v1-v4 cannot connect to a v6 node (different wire protocol; v6
+# replaces obfuscation with traffic shaping), so the deploy prints
+# the compatibility note after the links.
+# Snell-V6 share links (pure; stdout is the contract, asserted in
+# self-test): line 1 is the standard snell:// URI (Throne, sing-box
+# clients), line 2 is the base64 form Shadowrocket expects. The psk
+# is a UUID (36 chars, inside the 12-255 byte v6 range).
+snell_links_for() { # $1=ip $2=port $3=psk
+    local ip="${1:-}" port="${2:-}" psk="${3:-}" host='' b64=''
+    host=$(uri_host "$ip")
+    printf 'snell://%s@%s:%s?version=6&reuse=true&mode=default#Snell-V6\n' "$psk" "$host" "$port"
+    b64=$(printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 -w0 2>/dev/null || printf '%s' "chacha20-ietf-poly1305:${psk}@${host}:${port}" | base64 2>/dev/null | tr -d '\n')
+    printf 'snell://%s?tfo=1&version=6&reuse=1&mode=default&udp=1#Snell-V6\n' "$b64"
+}
+
+deploy_singbox_snell() {
+    local port uuid cfg='/etc/sing-box/config.json'
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
+    # live config (all credentials); die() exits the process, so only
+    # an EXIT trap cleans them on the gate / post-install die paths
+    # (same chained idiom as deploy_singbox_tuic). Restored on the
+    # success path below, once both files are removed explicitly.
+    local _sb_snell_prev_trap_exit='' _sb_snell_exit_trap_cmd='' _sb_snell_old_cmd=''
+    _sb_snell_prev_trap_exit=$(trap -p EXIT || true)
+    _sb_snell_exit_trap_cmd='local _ec=$?; [[ -n "${tmp_json:-}" ]] && rm -f -- "$tmp_json" 2>/dev/null; [[ -n "${cfg_bak:-}" ]] && rm -f -- "$cfg_bak" 2>/dev/null; [[ -n "${tmp_cfg:-}" ]] && rm -f -- "$tmp_cfg" 2>/dev/null; [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null; (exit "$_ec")'
+    if [[ -n "$_sb_snell_prev_trap_exit" ]]; then
+        _sb_snell_old_cmd="${_sb_snell_prev_trap_exit#trap -- }"
+        _sb_snell_old_cmd="${_sb_snell_old_cmd% EXIT}"
+        _sb_snell_exit_trap_cmd="$_sb_snell_exit_trap_cmd; eval $_sb_snell_old_cmd"
+    fi
+    trap "$_sb_snell_exit_trap_cmd" EXIT
+    clear; msg "${BOLD}${GREEN}$(tr_msg snell_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+
+    # Upstream picks a random port (10000-65535); offer a random one in
+    # the 20000-55000 range as the prompt default.
+    local def_port=''
+    def_port=$(shuf -i 20000-55000 -n 1 2>/dev/null || printf '35152')
+    port=$(prompt_validated "$(tr_msg snell_port_prompt)" port "$def_port" tcp) || die 'Snell port input failed.'
+    uuid=$(generate_robust_uuid) || die 'Snell PSK generation failed.'
+
+    # Minimal sing-box install when the binary is missing.
+    # S1-Low-B (final-round follow-up): arm the same [fetch] segment
+    # guard as the main-stack deploys (B-C2), so a hung core download
+    # here is bounded by the 300s budget and logged the same way.
+    abox_fetch_guard_start "sing-box snell"
+    if [[ ! -x /usr/local/bin/sing-box ]]; then
+        singbox_vendor_takeover_gate || die 'sing-box vendor takeover declined or backup failed.'
+        local sb_tmp sb_tar sb_ext SB_PATH
+        get_architecture
+        sb_tmp=$(abox_mktemp_exec_dir A-Box-singbox-snell) || die "$(tr_msg dp_sb_tmpdir)"
+        ABOX_DEPLOY_TX_TMP="$sb_tmp"
+        sb_tar="$sb_tmp/singbox_core.tar.gz"
+        sb_ext="$sb_tmp/extract"
+        mkdir -p "$sb_ext" || die "$(tr_msg dp_sb_extdir)"
+        clear_core_release_resolution SagerNet/sing-box
+        fetch_github_release SagerNet/sing-box singbox_core.tar.gz "$sb_tar"
+        SB_PATH="$sb_ext/sing-box"
+        extract_tar_regular_basename_safely "$sb_tar" sing-box "$SB_PATH" || die "$(tr_msg dp_sb_extract)"
+        [[ -f "$SB_PATH" && ! -L "$SB_PATH" ]] || die "$(tr_msg dp_sb_bin)"
+        chmod 755 "$SB_PATH" || die 'sing-box staged binary chmod failed.'
+        "$SB_PATH" version >/dev/null 2>&1 || die 'sing-box staged binary execution check failed.'
+        install_binary_atomically "$SB_PATH" /usr/local/bin/sing-box || die 'sing-box binary atomic install failed.'
+        /usr/local/bin/sing-box version >/dev/null 2>&1 || die "$(tr_msg dp_sb_exec)"
+        prepare_abox_runtime_config_dir sing-box /etc/sing-box || die 'sing-box config directory preparation failed.'
+        rm -rf -- "$sb_tmp"
+        ABOX_DEPLOY_TX_TMP=''
+        # U31/U34: install the seed only when no usable config exists; an
+        # existing valid config is kept and merged in place below.
+        # R6C9-02: do NOT treat jq-reject as "needs seed": sing-box
+        # accepts JSONC comments that jq rejects; seeding here would
+        # overwrite a live commented config. A jq-invalid existing
+        # config is kept and the merge below fails closed.
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+            install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        fi
+        rm -f "$tmp_json"
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            write_file_atomically_from_stdin /etc/systemd/system/sing-box.service 644 <<'EOF_SVC' || die "$(tr_msg dp_sb_unit)"
+# Managed by A-Box
+[Unit]
+Description=A-Box Sing-Box Service
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+User=abox-singbox
+Group=abox-singbox
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=10
+LimitNOFILE=1048576
+LimitNPROC=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+        else
+            path_parent_chain_safe /etc/conf.d/sing-box || die "$(tr_msg dp_orc_parent)"
+            mkdir -p /etc/conf.d || die "$(tr_msg dp_orc_dir)"
+            write_file_atomically_from_stdin /etc/conf.d/sing-box 644 <<'EOF_SB_CONFD' || die "$(tr_msg dp_sb_confd)"
+rc_ulimit="-n 1048576"
+EOF_SB_CONFD
+            write_file_atomically_from_stdin /etc/init.d/sing-box 755 <<'EOF_SVC' || die "$(tr_msg dp_sb_initd)"
+#!/sbin/openrc-run
+# Managed by A-Box
+description="A-Box Sing-Box Service"
+command="/usr/local/bin/sing-box"
+command_args="run -c /etc/sing-box/config.json"
+command_background="yes"
+command_user="abox-singbox:abox-singbox"
+capabilities="^cap_net_bind_service"
+umask=077
+pidfile="/run/sing-box.pid"
+depend() { need net; }
+EOF_SVC
+            chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
+        fi
+        prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
+    fi
+    abox_fetch_guard_stop
+    # R16-F08-01: a pre-existing binary does not imply a service unit
+    # exists (same gap as R7-13 on the SOCKS5 path); ensure it here,
+    # before the config merge and restart.
+    ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
+    # Snell v6 inbound needs sing-box >= 1.14.0. A fresh install gets
+    # the pinned default (v1.14.4), but a box may already carry an
+    # older binary; refuse rather than install a config the core
+    # cannot parse.
+    local _sb_ver='' _sb_cmp=''
+    _sb_ver=$(core_version_from_output "$(/usr/local/bin/sing-box version 2>/dev/null | head -n 1)") || die "$(tr_msg snell_old_sb)"
+    _sb_cmp=$(core_version_compare "$_sb_ver" 'v1.14.0') || die "$(tr_msg snell_old_sb)"
+    (( _sb_cmp >= 0 )) || die "$(tr_msg snell_old_sb)"
+
+    # R1-09-C01/R10C9-01: function-level seed: the in-branch seed only
+    # runs when the binary was missing; a present binary with a missing
+    # config must also be seeded before the merge below reads it.
+    # Missing/empty/symlink only; a jq-invalid existing config is kept
+    # and the merge fails closed, it is not silently seeded over.
+    if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+        tmp_json=$(mktemp /tmp/A-Box-singbox-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{level:"warn",timestamp:true,output:"/var/log/A-Box-singbox.log"},inbounds:[],outbounds:[{type:"direct",tag:"direct"}]}' > "$tmp_json" \
+            || die "$(tr_msg dp_sb_seed)"
+        install_file_atomically "$tmp_json" "$cfg" 600 || die "$(tr_msg dp_sb_cfg)"
+        rm -f "$tmp_json"
+    fi
+
+    # R30-M03: determine the listen address before any mutation.
+    local listen_addr
+    listen_addr=$(wildcard_listen_address) || die 'Failed to determine the wildcard listen address.'
+    # LOW-2: uniqueness gate runs BEFORE any mutation, so a refused
+    # redeploy leaves the live config byte-identical. Same guard as
+    # TUIC/ShadowTLS: an independent inbound that merely shares $tag
+    # must not be silently replaced by the merge below; only a single
+    # genuine Snell inbound proceeds.
+    # M-6 rescan: the live config may legally carry // or /* */
+    # comments, which bare jq rejects. Strip once here; the
+    # uniqueness gate below and the merge both read the stripped
+    # copy. Write paths still target $cfg.
+    local _cfg_stripped=''
+    _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
+        if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
+            msg "${YELLOW}$(tr_msg snell_exists)${NC}"
+        else
+            die "Tag '$tag' is already used by an independent inbound (not a Snell inbound) or appears more than once; refusing to replace it. Remove or rename that inbound, or deploy with a different tag."
+        fi
+    fi
+
+    # Build the Snell inbound object. Snell is single-user: redeploy
+    # replaces the psk (same as TUIC replacing the first user's creds).
+    tmp_json=$(mktemp /tmp/A-Box-sb-snell-inbound.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jq -n --argjson port "$port" --rawfile psk <(printf '%s' "$uuid") --arg tag "$tag" --arg listen_addr "$listen_addr" \
+        '{type:"snell",tag:$tag,listen:$listen_addr,listen_port:$port,version:6,psk:$psk,mode:"default"}' \
+        > "$tmp_json" || die "$(tr_msg dp_snell_json)"
+
+    local tmp_cfg
+    tmp_cfg=$(mktemp /tmp/A-Box-singbox-cfg.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    if ! jq --slurpfile nb "$tmp_json" --arg t "$tag" \
+            '.inbounds = (.inbounds // []) | .inbounds |= (map(select(.tag!=$t)) + $nb)' \
+            "$_cfg_stripped" > "$tmp_cfg" 2>/dev/null; then
+        rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_snell_update)"
+    fi
+    jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
+    singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
+        || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
+    cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    cp -a -- "$cfg" "$cfg_bak" && chmod 600 -- "$cfg_bak" || { rm -f -- "$cfg_bak"; die 'Config backup failed; refusing to replace the live config without a backup.'; }
+    install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f "$tmp_cfg" "$tmp_json"; restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_cfg)"; }
+    rm -f "$tmp_cfg" "$tmp_json"
+    prepare_abox_runtime_permissions sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_runtime)"; }
+    restart_service_soft sing-box || { restore_cfg_backup "$cfg_bak" "$cfg"; die "$(tr_msg dp_sb_restart)"; }
+
+    # Snell v6 listens on UDP on the same port too; open both.
+    ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
+    ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
+    save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    trap - EXIT
+    restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
+    set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
+
+    local pub_ip
+    pub_ip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
+    [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
+    local link1='' link2=''
+    { IFS= read -r link1; IFS= read -r link2; } < <(snell_links_for "$pub_ip" "$port" "$uuid")
+    msg "${GREEN}$(tr_msg snell_done)${NC}"
+    msg "$link1"
+    msg "$link2"
+    generate_qr "$link1"
+    msg "${YELLOW}$(tr_msg snell_compat)${NC}"
+    register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
+    ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    # S2-NEW-03: refresh the subscription export so the deployed node
+    # set is what subscribers see; without this the files keep serving
+    # dead links until menu E. Best-effort (see helper): the deploy
+    # already committed, so an export failure warns but must not fail it.
+    refresh_subscription_after_deploy || true
+}
+
+
 # AnyTLS deployment (sing-box only; Xray has no AnyTLS inbound).
 # AnyTLS + REALITY, same shape as deploy_singbox_trojan_landing: standalone
 # inbound merged into the live sing-box config by tag, `sing-box check` first.
@@ -33282,6 +34073,8 @@ WALLOS_CADDY_SHA256_ARM64='d8fc6d179a5d283028a472a5618564f6ad8a86fed513e64f032b3
 WALLOS_CADDY_LOG='/var/log/A-Box-wallos-caddy.log'
 WALLOS_CF_TOKEN_FILE='/etc/ddr/.wallos-cf-token'
 ARGO_STATE_FILE='/etc/ddr/.argo-state'
+ABOX_CF_PROTOCOL_FILE='/etc/ddr/.abox-cf-protocol'
+ABOX_CF_VERSION_FILE='/etc/ddr/.abox-cloudflared-version'
 ARGO_UUID='' ARGO_VMESS_PORT='' ARGO_VLESS_PORT=''
 
 _argo_state_get() {
@@ -33298,10 +34091,41 @@ _argo_state_write() { # $1 = full file content
     rm -f "$tmp_f"
 }
 
+# cloudflared tunnel transport protocol (quic|http2), persisted across
+# runs. Default http2; an unreadable or illegal value falls back to
+# http2 (fail-closed to the historical behaviour). Every cloudflared
+# unit the script writes (Argo temp/fixed, Wallos cftunnel) reads it
+# through _cf_protocol_get, so a switch rewrites all of them.
+_cf_protocol_get() {
+    local _p=''
+    if [[ -f "$ABOX_CF_PROTOCOL_FILE" && ! -L "$ABOX_CF_PROTOCOL_FILE" ]]; then
+        _p=$(tr -d '[:space:]' < "$ABOX_CF_PROTOCOL_FILE" 2>/dev/null)
+    fi
+    case "$_p" in quic|http2) printf '%s' "$_p" ;; *) printf '%s' 'http2' ;; esac
+}
+
+_cf_protocol_set() { # $1 = quic|http2
+    case "${1:-}" in quic|http2) ;; *) return 1 ;; esac
+    mkdir -p "$(dirname -- "$ABOX_CF_PROTOCOL_FILE")" || return 1
+    local _tmp
+    _tmp=$(mktemp /tmp/A-Box-cf-protocol.XXXXXX) || return 1
+    printf '%s\n' "$1" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_CF_PROTOCOL_FILE" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+}
+
 install_cloudflared() {
-    local _cf_installed=''
+    local _cf_installed='' _cf_want="$CLOUDFLARED_VERSION" _cf_override=''
     _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$CLOUDFLARED_VERSION" ]]; then
+    # upa override: the version file upa last wrote wins over the
+    # compile-time pin, so a post-upa reinstall does not downgrade
+    # back to the pin. An unreadable or malformed value is ignored.
+    if [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
+        _cf_override=$(tr -d '[:space:]' < "$ABOX_CF_VERSION_FILE" 2>/dev/null)
+        [[ "$_cf_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && _cf_want="$_cf_override"
+    fi
+    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$_cf_want" ]]; then
+        msg "$(tprintf cf_version "$_cf_installed")"
         return 0
     fi
     get_architecture
@@ -33311,22 +34135,34 @@ install_cloudflared() {
         arm64) want="$CLOUDFLARED_SHA256_ARM64" ;;
         *) die "$(tprintf cf_arch "$SB_ARCH")" ;;
     esac
-    url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${SB_ARCH}"
+    # The SHA pin only covers the compile-time version. An upa
+    # override version has no pinned hash: it is verified by TLS
+    # origin + the --version executability check below instead
+    # (see argo_update_cloudflared). Say so in the code, not just
+    # in the report, so a later reader does not "fix" the gap.
+    if [[ "$_cf_want" != "$CLOUDFLARED_VERSION" ]]; then want=''; fi
+    url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
     # step in this download fails (defence in depth: every die
     # branch below already removes "$tmp" explicitly).
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
-    if ! fetch_util_mirror_asset "cloudflared-${CLOUDFLARED_VERSION}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+    if [[ -n "$want" ]]; then
+        if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
+            || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+            if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
+                rm -rf "$tmp"; die "$(tr_msg cf_download)"
+            fi
+        fi
+        got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
+        if [[ "$got" != "$want" ]]; then
+            rm -rf "$tmp"; die "$(tr_msg cf_sha)"
+        fi
+    else
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
             rm -rf "$tmp"; die "$(tr_msg cf_download)"
         fi
-    fi
-    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
-        rm -rf "$tmp"; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; die "$(tr_msg cf_chmod)"; }
     "$tmp/cloudflared" --version >/dev/null 2>&1 || { rm -rf "$tmp"; die "$(tr_msg cf_exec)"; }
@@ -33339,6 +34175,62 @@ install_cloudflared() {
     touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
     rm -rf "$tmp"
     ABOX_DEPLOY_TX_TMP=''
+    _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    msg "$(tprintf cf_version "${_cf_installed:-$_cf_want}")"
+}
+
+# upa: update the cloudflared binary to the latest release, in place.
+# Version resolution needs no auth: the releases/latest redirect gives
+# the tag, the jsDelivr package API is the fallback. The download is
+# verified by TLS origin + the staged binary reporting the expected
+# version before the atomic install (no .sha256 assets exist for
+# cloudflared releases, so no hash pin is possible here). The new
+# version is written to the version file so install_cloudflared treats
+# it as the effective pin instead of downgrading to the compile-time
+# pin, and every managed tunnel is rewritten + restarted so the new
+# binary takes over.
+argo_update_cloudflared() {
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
+    _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
+    _upa_latest="${_upa_eff##*/tag/}"
+    if [[ "$_upa_latest" != "$_upa_eff" ]]; then
+        _upa_latest="${_upa_latest#v}"
+    else
+        _upa_latest=''
+    fi
+    if [[ -z "$_upa_latest" ]]; then
+        _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
+        _upa_latest="${_upa_latest#v}"
+    fi
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
+    if [[ -n "$_upa_installed" && "$_upa_latest" == "$_upa_installed" ]]; then
+        msg "$(tprintf cf_upa_current "$_upa_installed")"
+        return 0
+    fi
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
+    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
+    ABOX_DEPLOY_TX_TMP="$_upa_tmp"
+    if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+    fi
+    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
+    _upa_got=$("$_upa_tmp/cloudflared" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    [[ "$_upa_got" == "$_upa_latest" ]] || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" /usr/local/bin/cloudflared || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
+    printf '%s\n' "$_upa_latest" > "$ABOX_CF_VERSION_FILE" 2>/dev/null || msg "${YELLOW}[!] $(tr_msg cf_upa_pin_fail)${NC}"
+    chmod 600 "$ABOX_CF_VERSION_FILE" 2>/dev/null || true
+    rm -rf "$_upa_tmp"
+    ABOX_DEPLOY_TX_TMP=''
+    msg "$(tprintf cf_version "$_upa_latest")"
+    # rc 0 = tunnels rewritten, rc 2 = none managed (nothing to
+    # restart); only rc 1 is a real restart failure.
+    local _upa_rw=0
+    argo_rewrite_managed_units; _upa_rw=$?
+    if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
 }
 
 _argo_pick_port() {
@@ -33492,6 +34384,26 @@ argo_deploy_ws() {
 }
 
 # $1 = unit name (argo-vmess | argo-vless | argo), $2 = cloudflared args (no binary)
+# Single source for cloudflared unit args: deploy (temp/fixed) and the
+# protocol-switch / upa rewrites all build from here, so the three
+# paths can never drift apart. Temp ports prefer the live globals
+# (deploy_argo_temp calls this before the state file is written) and
+# fall back to the state file (rewrite path).
+argo_unit_args() { # $1 = unit name -> prints cloudflared args
+    local _p=''
+    case "$1" in
+        argo-vmess)
+            _p="${ARGO_VMESS_PORT:-$(_argo_state_get vmess_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo-vless)
+            _p="${ARGO_VLESS_PORT:-$(_argo_state_get vless_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo)
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) run" ;;
+        *) return 1 ;;
+    esac
+}
+
 argo_write_unit() {
     local name="$1" args="$2"
     local env_file_line='' rc_env_line=''
@@ -34151,8 +35063,8 @@ EOF_SVC
     _argo_ws_inbound_present "$cfg" vless-ws-in; _argo_pre_rc=$?
     [[ "$_argo_pre_rc" == 1 ]] && _argo_pre_vless=0
     argo_deploy_ws
-    argo_write_unit argo-vmess "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VMESS_PORT}"
-    argo_write_unit argo-vless "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VLESS_PORT}"
+    argo_write_unit argo-vmess "$(argo_unit_args argo-vmess)"
+    argo_write_unit argo-vless "$(argo_unit_args argo-vless)"
     local d1='' d2=''
     d1=$(argo_capture_domain /etc/ddr/argo-vmess.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vmess_domain)"; }
     d2=$(argo_capture_domain /etc/ddr/argo-vless.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vless_domain)"; }
@@ -34399,7 +35311,7 @@ EOF_SVC
     ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
     argo_deploy_ws
     if argo_unit_active argo 2>/dev/null; then _argo_was_running=1; fi
-    argo_write_unit argo "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run"
+    argo_write_unit argo "$(argo_unit_args argo)"
     # R13C9-01: restart succeeds before cloudflared authenticates;
     # do not commit mode=fixed until an authenticated connection
     # is seen, or fail the deploy (no state commit, no success).
@@ -34713,6 +35625,59 @@ argo_uninstall() {
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 
+# Rewrite every A-Box-managed cloudflared unit with the current
+# protocol selection and restart it (the writers restart). Used by
+# the protocol switch and by upa (the new binary takes over).
+# Units that do not exist, or are not A-Box-managed, are left alone.
+# rc 0 = at least one unit rewritten, rc 1 = a rewrite failed,
+# rc 2 = nothing managed to rewrite. Each rewrite runs in a subshell
+# so a die() inside a writer fails only that unit (the ( ... ) ||
+# idiom used by the standalone deploy tails), not the whole switch.
+argo_rewrite_managed_units() {
+    local _name='' _unit='' _rewrote=0
+    for _name in argo-vmess argo-vless argo; do
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit="/etc/systemd/system/${_name}.service"; else _unit="/etc/init.d/${_name}"; fi
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            ( argo_write_unit "$_name" "$(argo_unit_args "$_name")" ) || return 1
+            _rewrote=1
+        fi
+    done
+    # Wallos front: same treatment (its writer restarts too).
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit='/etc/systemd/system/abox-wallos-cftunnel.service'; else _unit='/etc/init.d/abox-wallos-cftunnel'; fi
+    if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+        ( wallos_cftunnel_write_unit ) || return 1
+        _rewrote=1
+    fi
+    (( _rewrote == 1 )) && return 0
+    return 2
+}
+
+# Interactive protocol switch (Argo menu item 5): persist the choice,
+# then rewrite + restart every managed tunnel so it takes effect at
+# once. With no managed tunnel the choice is still saved and applies
+# at the next tunnel deploy.
+argo_set_cf_protocol() {
+    local _cur='' _choice='' _new='' _rc=0
+    _cur=$(_cf_protocol_get)
+    msg "$(tprintf argo_cfproto_current "$_cur")"
+    read -r -p "$(tr_msg argo_cfproto_prompt)" _choice || return 0
+    _choice=$(normalize_fa_ar_digits "${_choice:-}")
+    case "$_choice" in
+        1) _new='quic' ;;
+        2) _new='http2' ;;
+        0|'') return 0 ;;
+        *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1; return 0 ;;
+    esac
+    if [[ "$_new" == "$_cur" ]]; then msg "$(tprintf argo_cfproto_current "$_cur")"; return 0; fi
+    _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'
+    argo_rewrite_managed_units; _rc=$?
+    case "$_rc" in
+        0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}" ;;
+        2) msg "${YELLOW}$(tr_msg argo_cfproto_none)${NC}" ;;
+        *) msg "${RED}$(tr_msg argo_cfproto_restart_fail)${NC}" ;;
+    esac
+}
+
 argo_menu() {
     local choice
     while true; do
@@ -34723,6 +35688,8 @@ argo_menu() {
         msg "${CYAN}2.${NC}  $(tr_msg argo_m_fixed)"
         msg "${CYAN}3.${NC}  $(tr_msg argo_m_status)"
         msg "${CYAN}4.${NC}  $(tr_msg argo_m_uninstall)"
+        msg "${CYAN}5.${NC}  $(tr_msg argo_m_cfproto)"
+        msg "${CYAN}6.${NC}  $(tr_msg argo_m_upa)"
         msg "${CYAN}0.${NC}  $(tr_msg argo_m_back)"
         read -r -p "$(tr_msg argo_prompt)" choice || choice=0
         choice=$(normalize_fa_ar_digits "${choice:-}")
@@ -34731,6 +35698,8 @@ argo_menu() {
             2) deploy_argo_fixed; pause_return ;;
             3) argo_status; pause_return ;;
             4) argo_uninstall; pause_return ;;
+            5) argo_set_cf_protocol; pause_return ;;
+            6) argo_update_cloudflared; pause_return ;;
             0) break ;;
             *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1 ;;
         esac
@@ -37970,6 +38939,15 @@ deploy_xray() {
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
     save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    # D-leg (VLESS native encryption, opt-in): ABOX_VLESS_ENC=1 at
+    # deploy time enables it; VLESS_ENC=1 from a previous .env keeps
+    # it across reruns without rotating the pair or the ports. Ports
+    # are picked here (before pre_install_setup opens them); the pair
+    # itself is generated after the new binary lands, below.
+    if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+    fi
     pre_install_setup xray "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     abox_fetch_guard_start "xray ${MODE_IN}"
     release_ports
@@ -38017,6 +38995,13 @@ deploy_xray() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
+    # D-leg (VLESS native encryption, opt-in): generate the pair with
+    # the just-installed binary and load the server descriptor for
+    # build_xray_config. An existing pair is kept, never rotated.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        vless_enc_ensure_pair || { deployment_transaction_rollback; return 1; }
+        vless_enc_load_pair || { deployment_transaction_rollback; return 1; }
+    fi
     build_xray_config "$MODE_IN"
     chmod 600 /usr/local/etc/xray/config.json || die 'Xray config permission hardening failed.'
     jsonc_strip_comments /usr/local/etc/xray/config.json 2>/dev/null | jq empty >/dev/null 2>&1 || die "$(tr_msg dp_xray_json)"
@@ -38149,6 +39134,20 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
+    # Xray-only when the opt-in is on. The two-link note is only true
+    # when the xhttp-enc inbound actually exists in the live config; a
+    # Vision-only deploy has a single ENC link, so it gets the
+    # single-link note. An unreadable config keeps the old note.
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        local _enc_note_xhttp='unknown'
+        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
+        if [[ "$_enc_note_xhttp" == 'no' ]]; then
+            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
+        else
+            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+        fi
+    fi
 }
 
 
@@ -42397,6 +43396,8 @@ _standalone_link_survivor() {
         anytls-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
         shadowtls) _cfg="$scfg"; _prog='.inbounds[]? | select((.tag // "") == "shadowtls-in")' ;;
         shadowtls-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
+        snell) _cfg="$scfg"; _prog='.inbounds[]? | select((.tag // "") == "snell-in")' ;;
+        snell-in-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"$key\")" ;;
         socks5-sb) _cfg="$scfg"; _prog='.inbounds[]? | select(.type == "socks" or .type == "mixed")' ;;
         socks5-sb-[0-9]*) _cfg="$scfg"; _prog=".inbounds[]? | select((.tag // \"\") == \"socks5-landing-${key#socks5-sb-}\")" ;;
         socks5-xray) _cfg="$xcfg"; _prog='.inbounds[]? | select(.protocol == "socks")' ;;
@@ -46451,6 +47452,21 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${VLESS_PORT:-}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
         done < "$_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted Vision
+        # profile beside the compatible one (same UUIDs, ENC port,
+        # client descriptor). Xray-only; never emitted to Clash.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_PORT:-}" && "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _enc_e=''
+            _enc_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _enc_e=''
+            if [[ -n "$_enc_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision-ENC'; else proxy_name="Vision-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_PORT:-}?encryption=$_enc_e&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
+                done < "$_uuid_list_tmp"
+            fi
+        fi
     fi
     # R9C11-03 (same mechanism): skip XHTTP when its port is gone.
     if [[ -n "${XHTTP_PORT:-}" && "${XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
@@ -46473,6 +47489,20 @@ export_lightweight_subscription() {
             url="vless://$client_uuid@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
             printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
         done < "$_xhttp_uuid_list_tmp"
+        # D-leg (VLESS native encryption, opt-in): the encrypted XHTTP
+        # profile beside the compatible one. Xray-only.
+        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_XHTTP_PORT:-}" && "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
+            local _encx_e=''
+            _encx_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _encx_e=''
+            if [[ -n "$_encx_e" ]]; then
+                while IFS= read -r client_uuid; do
+                    [[ -n "$client_uuid" ]] || continue
+                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='XHTTP-ENC'; else proxy_name="XHTTP-ENC-$client_uuid"; fi
+                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_XHTTP_PORT:-}?encryption=$_encx_e&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
+                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
+                done < "$_xhttp_uuid_list_tmp"
+            fi
+        fi
         rm -f -- "$_xhttp_uuid_list_tmp"
     fi
     rm -f -- "$_uuid_list_tmp"
@@ -48334,6 +49364,7 @@ users_link_stem() {
         sing-box:tuic-in) printf '%s' 'tuic' ;;
         sing-box:anytls-in) printf '%s' 'anytls' ;;
         sing-box:shadowtls-in) printf '%s' 'shadowtls' ;;
+        sing-box:snell-in) printf '%s' 'snell' ;;
         sing-box:vmess-ws-in|sing-box:vless-ws-in) printf '%s' 'argo' ;;
         sing-box:mixed-in|sing-box:socks-in) printf '%s' 'socks5-sb' ;;
         hy2:*) printf '%s' 'hy2' ;;
@@ -48477,7 +49508,7 @@ users_link() {
         if [[ "$_live_rc" == 1 ]]; then return 1; fi
     fi
     # Combo inbounds (either core) build from .env + live config values.
-    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
+    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
         users_link_combo "$core" "$tag" "$name" "$secret" "$ssecret" "$proto" "$enabled_count"
         return $?
     fi
@@ -48640,6 +49671,24 @@ users_link_combo() {
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        # D-leg (VLESS native encryption, opt-in): same profiles as
+        # vision/xhttp above, but encryption=<client descriptor> and
+        # the ENC port. Xray-only; the compatible link stays untouched.
+        vision-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${VISION_SNI:-${VLESS_SNI:-}}"
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        xhttp-enc)
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
+            local xpath=''
+            xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
+            [[ -n "$xpath" ]] || xpath='/xhttp'
+            vless_enc_load_pair 2>/dev/null || return 1
+            printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -65673,6 +66722,11 @@ wallos_cftunnel_write_unit() {
         msg "${RED}Refusing to overwrite a foreign 'abox-wallos-cftunnel' service; it is not A-Box-managed.${NC}"
         return 1
     }
+    # Both heredocs below are single-quoted (the OpenRC body must
+    # keep its $ literals), so the protocol cannot interpolate there:
+    # write first, then patch the one ExecStart / command_args line.
+    local _proto=''
+    _proto=$(_cf_protocol_get)
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         write_file_atomically_from_stdin "/etc/systemd/system/abox-wallos-cftunnel.service" 600 <<'EOF_WCFT' || return 1
 # Managed by A-Box
@@ -65692,6 +66746,7 @@ StandardError=append:/etc/ddr/abox-wallos-cftunnel.log
 [Install]
 WantedBy=multi-user.target
 EOF_WCFT
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/systemd/system/abox-wallos-cftunnel.service" || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         systemctl enable abox-wallos-cftunnel.service >/dev/null 2>&1 || return 1
@@ -65722,6 +66777,7 @@ start_pre() {
 }
 EOF_WCFTRC
         chmod +x "/etc/init.d/abox-wallos-cftunnel" || return 1
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/init.d/abox-wallos-cftunnel" || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         rc-update add abox-wallos-cftunnel default >/dev/null 2>&1 || return 1
         rc-service abox-wallos-cftunnel restart >/dev/null 2>&1 9>&- 10>&- || return 1
@@ -65782,6 +66838,20 @@ wallos_cftunnel_teardown() { # stop the tunnel front; returns 1 if it is still r
     # R14-02: the required token file must go; a stale log need not fail.
     rm -f "$WALLOS_CF_TOKEN_FILE" || return 1
     rm -f /etc/ddr/abox-wallos-cftunnel.log || true
+    # D-leg (stop-tunnel cleanup): the cloudflared binary is shared
+    # with Argo; remove it only when A-Box ownership is recorded AND
+    # no Argo tunnel unit needs it (mirrors argo_uninstall). The
+    # version file is kept: the next install_cloudflared reinstalls
+    # the upa-recorded version instead of downgrading to the pin, and
+    # the recovery path re-enters through wallos_cftunnel_setup.
+    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/argo-vmess.service && ! -e /etc/systemd/system/argo-vless.service && ! -e /etc/systemd/system/argo.service && ! -e /etc/init.d/argo-vmess && ! -e /etc/init.d/argo-vless && ! -e /etc/init.d/argo ]]; then
+        # 05e1-M2: binary first, marker only once the binary is gone.
+        if rm -f /usr/local/bin/cloudflared; then
+            rm -f /etc/ddr/.abox-cloudflared-owned || true
+        else
+            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     return 0
 }
 # Stop and remove the Wallos container itself. The container is
@@ -68778,7 +69848,7 @@ wallos_menu() {
 }
 other_protocols_menu() {
     # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5) that used to live in the toolbox. Self-looping like the
+    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -68792,6 +69862,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -68802,6 +69873,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -68812,6 +69884,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -68822,6 +69895,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -68832,6 +69906,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -68842,11 +69917,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -68856,6 +69932,7 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) deploy_with_instance_choice sing-box snell-in deploy_singbox_snell; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -69784,6 +70861,24 @@ def shadowtls(inbound, inbounds):
     return {"node": node}
 
 
+def snell(inbound, inbounds):
+    require(inbound.get("type") == "snell", "unexpected inbound type")
+    require(type(inbound.get("version")) is int and inbound["version"] == 6,
+            "unsupported Snell version")
+    mode = text(inbound.get("mode"), "missing Snell mode")
+    require(mode in ("default", "unshaped", "unsafe-raw"),
+            "unsupported Snell mode")
+    node = common("Snell-V6", "snell", inbound, "listen_port")
+    node.update({
+        "psk": text(inbound.get("psk"), "missing Snell psk"),
+        "version": 6,
+        "mode": mode,
+        "udp": True,
+        "reuse": True,
+    })
+    return {"node": node}
+
+
 def socks_sb(inbound, inbounds):
     require(inbound.get("type") in ("socks", "mixed"), "unexpected inbound type")
     user = account(inbound, "users")
@@ -69855,6 +70950,7 @@ export(sb, "sing-box", "trojan-landing", trojan_sb)
 export(sb, "sing-box", "tuic-in", tuic)
 export(sb, "sing-box", "anytls-in", anytls)
 export(sb, "sing-box", "shadowtls-in", shadowtls)
+export(sb, "sing-box", "snell-in", snell)
 export(xr, "Xray", "socks5-landing", socks_xray)
 export(sb, "sing-box", "socks5-landing", socks_sb)
 PY_CLASH_STANDALONE
@@ -74429,6 +75525,9 @@ Usage:
   bash install.sh --status           显示当前配置和服务状态 / Show current status
   bash install.sh --stop             停止托管服务并保持手动停止状态 / Stop managed services
   bash install.sh --start            启动托管服务并恢复运行状态 / Start managed services
+  bash install.sh upa                更新 cloudflared 内核到最新版本 / Update the cloudflared core to the latest release
+  bash install.sh --vless-enc enable|disable|status
+                                      管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） / Manage VLESS native encryption (separate opt-in inbounds, Xray clients only)
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media
@@ -75488,6 +76587,33 @@ PY_SELFTEST_TAR
     [[ "$(xray_version_compare v26.3.27 v26.7.28)" == '-1' ]] || { echo 'FAIL: Xray reverse version comparison'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v26.7.28 v26.3.27)" == '1' ]] || { echo 'FAIL: Xray prerelease-tag target should not downgrade a newer core'; failures=$((failures + 1)); }
     [[ "$(core_version_compare app/v2.13.0 v2.12.3)" == '1' ]] || { echo 'FAIL: Hysteria app/ release tag comparison'; failures=$((failures + 1)); }
+    [[ "$(core_version_from_output 'sing-box version 1.14.4')" == '1.14.4' ]] || { echo 'FAIL: sing-box version extraction'; failures=$((failures + 1)); }
+    [[ "$(core_version_compare 1.14.4 v1.14.0)" == '1' ]] || { echo 'FAIL: sing-box 1.14.4 must clear the Snell v6 minimum'; failures=$((failures + 1)); }
+    [[ "$(core_version_compare 1.13.9 v1.14.0)" == '-1' ]] || { echo 'FAIL: sing-box 1.13.9 must fail the Snell v6 minimum'; failures=$((failures + 1)); }
+    # D-leg (cloudflared protocol switch): the getter defaults to
+    # http2 and falls back on illegal values; the unit args builder
+    # carries the persisted protocol. Temp file paths keep the test
+    # off the live /etc/ddr state.
+    local _cf_old_proto_file="${ABOX_CF_PROTOCOL_FILE:-}" _cf_old_state="${ARGO_STATE_FILE:-}"
+    ABOX_CF_PROTOCOL_FILE="$tmp/cf-protocol"
+    ARGO_STATE_FILE="$tmp/argo-state"
+    printf '%s\n' 'vmess_port=28080' 'vless_port=28081' > "$ARGO_STATE_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must default to http2'; failures=$((failures + 1)); }
+    _cf_protocol_set quic || { echo 'FAIL: cf protocol set quic'; failures=$((failures + 1)); }
+    [[ "$(_cf_protocol_get)" == 'quic' ]] || { echo 'FAIL: cf protocol must read back quic'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vmess)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28080' ]] || { echo 'FAIL: argo vmess unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vless)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28081' ]] || { echo 'FAIL: argo vless unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic run' ]] || { echo 'FAIL: argo fixed unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    printf '%s\n' 'bogus' > "$ABOX_CF_PROTOCOL_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must fall back to http2 on illegal value'; failures=$((failures + 1)); }
+    { _cf_protocol_set bogus; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf protocol set must reject illegal value'; failures=$((failures + 1)); }
+    ABOX_CF_PROTOCOL_FILE="$_cf_old_proto_file"
+    ARGO_STATE_FILE="$_cf_old_state"
+    grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: upa CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: upa help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--vless-enc)' "$source_body_file" || { echo 'FAIL: --vless-enc CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh --vless-enc' "$source_body_file" || { echo 'FAIL: --vless-enc help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--protocol ${_proto}' "$source_body_file" || { echo 'FAIL: wallos cftunnel unit must carry the persisted protocol'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0-alpha.2)" == '1' ]] || { echo 'FAIL: numeric SemVer prerelease identifier ordering'; failures=$((failures + 1)); }
@@ -76635,6 +77761,101 @@ EOF_SELFTEST_IPT
     else
         selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
     fi
+
+    # D-leg (VLESS native encryption, opt-in): the default build keeps
+    # decryption "none" and carries no ENC inbounds.
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must keep decryption none on vision/xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "vision-enc" and .tag != "xhttp-enc")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: default build must not carry ENC inbounds'; failures=$((failures + 1)); }
+    local _enc_dec='mlkem768x25519plus.native.600s.QUJDREVGR0hJSg' _enc_enc='mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'
+    local _enc_pair_old="${VLESS_ENC_PAIR_FILE:-}" _enc_env_old="${ABOX_ENV:-}" _enc_cfg_old="${XRAY_SLOT_CFG:-}"
+    # Pair file parsing: valid pair loads, malformed decryption is refused.
+    VLESS_ENC_PAIR_FILE="$tmp/vless-enc-pair"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    vless_enc_load_pair || { echo 'FAIL: vless_enc_load_pair must parse a valid pair file'; failures=$((failures + 1)); }
+    [[ "${VLESS_ENC_DECRYPTION:-}" == "$_enc_dec" && "${VLESS_ENC_ENCRYPTION:-}" == "$_enc_enc" ]] || { echo 'FAIL: vless_enc_load_pair must load both descriptors'; failures=$((failures + 1)); }
+    printf 'decryption=bogus\nencryption=%s\n' "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    { vless_enc_load_pair; [[ "$?" == 1 ]]; } || { echo 'FAIL: vless_enc_load_pair must reject a malformed decryption descriptor'; failures=$((failures + 1)); }
+    # vlessenc output carries two pairs; the 2nd (ML-KEM-768) is the one to take.
+    local _vl_out='Choose one Authentication to use, do not mix them.
+Authentication: X25519, not Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
+"encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"
+Authentication: ML-KEM-768, Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.CCCCMKEM768"
+"encryption": "mlkem768x25519plus.native.0rtt.DDDDMKEM768"'
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')" == 'mlkem768x25519plus.native.600s.CCCCMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) decryption descriptor'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
+    # Opt-in build: both ENC inbounds appear with the pair descriptor
+    # on their own ports; the compatible inbounds stay "none".
+    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # D-leg: the enable-path inbound builder copies the live vision /
+    # xhttp inbounds with the pair decryption on the ENC ports.
+    local _enc_arr=''
+    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _enc_arr=$(_vless_enc_build_inbounds "$tmp/xray/config-enc.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a live config'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_enc_arr" | jq -e 'length == 2' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: _vless_enc_build_inbounds must return both ENC inbounds'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].email == "vision-enc/main"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.path == "/xhttp"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+    # ENC link round-trip: the combo builder emits the client
+    # descriptor (urlencoded) on the ENC port with the enc fragment.
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    printf 'decryption=%s\nencryption=%s\n' "$_enc_dec" "$_enc_enc" > "$VLESS_ENC_PAIR_FILE"
+    local _enc_link=''
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* ]] || { echo 'FAIL: vision-enc link must carry the client encryption descriptor'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the ENC port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'flow=xtls-rprx-vision'* && "$_enc_link" == *'#vision-enc-main' ]] || { echo 'FAIL: vision-enc link must keep the Vision flow and enc fragment'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?'* ]] || { echo 'FAIL: vision-enc link must use the fixture LINK_IP, not a live public-IP lookup'; failures=$((failures + 1)); }
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    # D-leg: users_link must route vision-enc to the combo builder (the
+    # dispatch gate used to list only vision|xhttp|ss|hy2, so the ENC
+    # link was skipped at subscription export time).
+    local _enc_users_old="${ABOX_USERS_DIR:-}" _enc_users_had=0
+    [[ -n "${ABOX_USERS_DIR:-}" ]] && _enc_users_had=1
+    ABOX_USERS_DIR="$tmp/enc-users"
+    mkdir -p "$ABOX_USERS_DIR"
+    printf '%s' '{"protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    _enc_link=$(users_link xray vision-enc main 2>/dev/null) || { echo 'FAIL: users_link xray vision-enc must emit a link'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: users_link vision-enc must route to the combo builder with the ENC descriptor and port'; failures=$((failures + 1)); }
+    # D-leg follow-up (item2-followup A+D): the ENC note must not claim
+    # two links when only Vision is enabled. The single-link note exists
+    # in all six languages, carries no dual-link wording, and the
+    # two-link note keeps its dual wording; the success lines split the
+    # same way (singular = Vision-ENC only, dual = both ports).
+    local _enc_note_lang='' _enc_note_single='' _enc_note_dual=''
+    for _enc_note_lang in zh en ru fa zh-tw ja; do
+        _enc_note_single=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note_single 2>/dev/null)
+        _enc_note_dual=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note 2>/dev/null)
+        [[ "$_enc_note_single" == *'26.11.9'* ]] || { echo "FAIL: vless_enc_note_single must be a real translation in $_enc_note_lang"; failures=$((failures + 1)); }
+        case "$_enc_note_lang" in
+            zh) [[ "$_enc_note_dual" == *'两个链接'* && "$_enc_note_single" != *'两个链接'* ]] ;;
+            en) [[ "$_enc_note_dual" == *'two links'* && "$_enc_note_single" != *'two links'* ]] ;;
+            ru) [[ "$_enc_note_dual" == *'две ссылки'* && "$_enc_note_single" != *'две ссылки'* ]] ;;
+            fa) [[ "$_enc_note_dual" == *'دو لینک'* && "$_enc_note_single" != *'دو لینک'* ]] ;;
+            zh-tw) [[ "$_enc_note_dual" == *'兩個連結'* && "$_enc_note_single" != *'兩個連結'* ]] ;;
+            ja) [[ "$_enc_note_dual" == *'2 リンク'* && "$_enc_note_single" != *'2 リンク'* ]] ;;
+        esac || { echo "FAIL: vless_enc_note dual/single wording must split in $_enc_note_lang"; failures=$((failures + 1)); }
+    done
+    local _enc_ok_single='' _enc_ok_dual=''
+    _enc_ok_single=$(tprintf vless_enc_enabled 41200 2>/dev/null)
+    _enc_ok_dual=$(tprintf vless_enc_enabled_with_xhttp 41200 41201 2>/dev/null)
+    [[ "$_enc_ok_single" == *'Vision-ENC'* && "$_enc_ok_single" != *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled (Vision-only) must not mention XHTTP-ENC'; failures=$((failures + 1)); }
+    [[ "$_enc_ok_dual" == *'Vision-ENC'* && "$_enc_ok_dual" == *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_with_xhttp must mention both ENC ports'; failures=$((failures + 1)); }
+    # Vision-only live config builds exactly one ENC inbound.
+    jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
+    local _enc_vision_only=''
+    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
+    if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
+    ABOX_ENV="$_enc_env_old"
+    XRAY_SLOT_CFG="$_enc_cfg_old"
+    VLESS_ENC_PAIR_FILE="$_enc_pair_old"
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"
@@ -76769,12 +77990,16 @@ EOF_SELFTEST_IPT
         # helper). Fake sb/xray configs with one Trojan-Reality
         # inbound each; the sing-box node must NOT get the field.
         local _sa_sb="$clash_dir/sa-sb.json" _sa_xr="$clash_dir/sa-xray.json"
-        printf '%s' '{"inbounds": [{"tag": "trojan-landing", "type": "trojan", "listen_port": 8444, "users": [{"password": "sbpass123"}], "tls": {"enabled": true, "server_name": "www.jetbrains.com", "reality": {"enabled": true, "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "0123456789abcdef"}}}]}' > "$_sa_sb" || { echo 'FAIL: standalone ML-KEM fixture (sb config)'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds": [{"tag": "trojan-landing", "type": "trojan", "listen_port": 8444, "users": [{"password": "sbpass123"}], "tls": {"enabled": true, "server_name": "www.jetbrains.com", "reality": {"enabled": true, "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "0123456789abcdef"}}}, {"tag": "snell-in", "type": "snell", "listen_port": 35152, "version": 6, "psk": "11111111-1111-4111-8111-111111111111", "mode": "default"}]}' > "$_sa_sb" || { echo 'FAIL: standalone ML-KEM fixture (sb config)'; failures=$((failures + 1)); }
         printf '%s' '{"inbounds": [{"tag": "trojan-landing", "protocol": "trojan", "port": 8443, "settings": {"clients": [{"password": "testpassword123"}]}, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverNames": ["www.jetbrains.com"], "privateKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "shortIds": ["0123456789abcdef"]}}}]}' > "$_sa_xr" || { echo 'FAIL: standalone ML-KEM fixture (xray config)'; failures=$((failures + 1)); }
         chmod 600 "$_sa_sb" "$_sa_xr" || { echo 'FAIL: standalone ML-KEM fixture (perms)'; failures=$((failures + 1)); }
         ABOX_SB_CFG="$_sa_sb" ABOX_XRAY_CFG="$_sa_xr" ABOX_XRAY_VERSION=v26.11.9 LINK_IP=203.0.113.10 write_clash_standalone_yaml "$clash_dir/sa-nodes-new.yaml" "$clash_dir/sa-groups-new.yaml" >/dev/null 2>&1 || { echo 'FAIL: standalone Clash YAML generation (new Xray)'; failures=$((failures + 1)); }
         [[ "$(grep -Fc 'support-x25519mlkem768: true' "$clash_dir/sa-nodes-new.yaml")" -eq 1 ]] || { echo 'FAIL: standalone Xray Trojan-Reality node must enable REALITY ML-KEM flag on new Xray'; failures=$((failures + 1)); }
         grep -q 'Trojan-Reality-sing-box' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone sing-box Trojan-Reality node missing'; failures=$((failures + 1)); }
+        grep -q 'Snell-V6' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node missing'; failures=$((failures + 1)); }
+        grep -q 'psk: "11111111-1111-4111-8111-111111111111"' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node psk missing'; failures=$((failures + 1)); }
+        grep -q 'version: 6' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node version must be 6'; failures=$((failures + 1)); }
+        grep -q 'mode: "default"' "$clash_dir/sa-nodes-new.yaml" || { echo 'FAIL: standalone Snell-V6 node mode must be default'; failures=$((failures + 1)); }
         ABOX_SB_CFG="$_sa_sb" ABOX_XRAY_CFG="$_sa_xr" ABOX_XRAY_VERSION=v26.7.28 LINK_IP=203.0.113.10 write_clash_standalone_yaml "$clash_dir/sa-nodes-old.yaml" "$clash_dir/sa-groups-old.yaml" >/dev/null 2>&1 || { echo 'FAIL: standalone Clash YAML generation (old Xray)'; failures=$((failures + 1)); }
         [[ "$(grep -Fc 'support-x25519mlkem768: false' "$clash_dir/sa-nodes-old.yaml")" -eq 1 ]] || { echo 'FAIL: standalone Xray Trojan-Reality node must disable REALITY ML-KEM flag on old Xray'; failures=$((failures + 1)); }
         if ABOX_XRAY_VERSION=v26.11.9 ABOX_DIR="$clash_dir" ABOX_ENV="$clash_dir/.env" CORE=xray MODE=SS LINK_IP=203.0.113.10 UUID=11111111-1111-4111-8111-111111111111 SS_PORT=2053 MIHOMO_USER_YAML_PATH="$clash_dir/A-Box-mihomo-single-ss.yaml" write_mihomo_user_yaml >/dev/null 2>&1; then
@@ -77671,6 +78896,11 @@ PY_F05_TPUB
     # functions, so a whole-file grep would pass on pre-fix code.
     g2_func_contains deploy_singbox 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_singbox must snapshot before mutating config'; failures=$((failures + 1)); }
     g2_func_contains deploy_official_hy2 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before mutating config'; failures=$((failures + 1)); }
+    # D-leg (VLESS native encryption, opt-in): the ENC config writer
+    # must restore the abox-xray read permission after installing a
+    # root:root 600 config, or the service cannot start (permission
+    # denied on the config file).
+    g2_func_contains _vless_enc_apply_inbounds 'prepare_abox_runtime_permissions xray' || { echo 'FAIL: _vless_enc_apply_inbounds must restore the abox-xray config read permission'; failures=$((failures + 1)); }
     g2_func_contains xray_config_reality_flags 'jsonc_strip_comments "$cfg" 2>/dev/null | jq -e' || { echo 'FAIL: M-6 reality flag probes must strip JSONC comments before jq'; failures=$((failures + 1)); }
     g2_func_contains _xrc_config_has_expected_data_inbound 'jsonc_strip_comments "$cfg" 2>/dev/null | jq -r' || { echo 'FAIL: M-6 xray port probe must strip JSONC comments before jq'; failures=$((failures + 1)); }
     g2_func_contains _xrc_restore_divergence_check 'jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r' || { echo 'FAIL: M-6 xray divergence check must strip JSONC comments before jq'; failures=$((failures + 1)); }
@@ -77694,6 +78924,9 @@ PY_F05_TPUB
     g2_ordered_in_func deploy_xray_trojan_landing 'length) == 1 and $same[0].protocol == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X xray trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'length) == 1 and $same[0].type == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X sing-box trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_tuic 'length) == 1 and $same[0].type == "tuic"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X TUIC uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_snell 'length) == 1 and $same[0].type == "snell"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X Snell uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '1p')" == 'snell://11111111-1111-4111-8111-111111111111@203.0.113.10:35152?version=6&reuse=true&mode=default#Snell-V6' ]] || { echo 'FAIL: Snell standard share link mismatch'; failures=$((failures + 1)); }
+    [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '2p')" == 'snell://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNToxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTFAMjAzLjAuMTEzLjEwOjM1MTUy?tfo=1&version=6&reuse=1&mode=default&udp=1#Snell-V6' ]] || { echo 'FAIL: Snell Shadowrocket share link mismatch'; failures=$((failures + 1)); }
     g2_ordered_in_func argo_deploy_ws 'length) == 1 and $same[0].type == "vmess"' 'map(select(.tag=="vmess-ws-in" or .tag=="vless-ws-in"))' || { echo 'FAIL: S-X argo vmess uniqueness guard must precede the ws merge'; failures=$((failures + 1)); }
     g2_ordered_in_func argo_deploy_ws 'length) == 1 and $same[0].type == "vless"' 'map(select(.tag=="vmess-ws-in" or .tag=="vless-ws-in"))' || { echo 'FAIL: S-X argo vless uniqueness guard must precede the ws merge'; failures=$((failures + 1)); }
     # 7. C-2 (Gemini): a RETURN trap that cleans up a temp file must save
@@ -78054,6 +79287,15 @@ main() {
         --status) show_status_report; exit 0 ;;
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;
+        upa) prepare_noninteractive_service_control; argo_update_cloudflared; exit $? ;;
+        --vless-enc)
+            prepare_noninteractive_service_control
+            case "${2:-}" in
+                enable) vless_enc_enable; exit $? ;;
+                disable) vless_enc_disable; exit $? ;;
+                status) vless_enc_status; exit $? ;;
+                *) show_cli_help >&2; exit 2 ;;
+            esac ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

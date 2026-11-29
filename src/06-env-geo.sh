@@ -203,6 +203,9 @@ PY_WRITE_ENV_OLD
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
+        printf 'VLESS_ENC=%s\n' "$(env_quote "${VLESS_ENC:-0}")"
+        printf 'VLESS_ENC_PORT=%s\n' "$(env_quote "${VLESS_ENC_PORT:-}")"
+        printf 'VLESS_ENC_XHTTP_PORT=%s\n' "$(env_quote "${VLESS_ENC_XHTTP_PORT:-}")"
         printf 'SOCKS_USER=%s\n' "$(env_quote "${SOCKS_USER:-}")"
         printf 'SOCKS_PASS=%s\n' "$(env_quote "${SOCKS_PASS:-}")"
         printf 'SOCKS_PROTO=%s\n' "$(env_quote "${SOCKS_PROTO:-}")"
@@ -257,6 +260,28 @@ env_set_trojan_port() {
         printf "TROJAN_PORT='%s'\n" "$_port" >> "$_envf" 2>/dev/null || return 1
     fi
     TROJAN_PORT="$_port"
+    return 0
+}
+
+# D-leg (VLESS native encryption, opt-in): generic single-key upsert
+# for .env (same replace-or-append model as env_set_trojan_port, but
+# without the port validation -- callers validate their own values).
+# Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
+# .env, write failure). The value is written single-quoted via
+# env_quote so a later load_abox_env reads it back verbatim.
+env_set_value() {
+    local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
+    [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
+    [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
+    _q=$(env_quote "$_val") || return 1
+    if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
+        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+    else
+        if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
+            printf '\n' >> "$_envf" 2>/dev/null || return 1
+        fi
+        printf '%s=%s\n' "$_key" "$_q" >> "$_envf" 2>/dev/null || return 1
+    fi
     return 0
 }
 

@@ -3497,6 +3497,11 @@ wallos_cftunnel_write_unit() {
         msg "${RED}Refusing to overwrite a foreign 'abox-wallos-cftunnel' service; it is not A-Box-managed.${NC}"
         return 1
     }
+    # Both heredocs below are single-quoted (the OpenRC body must
+    # keep its $ literals), so the protocol cannot interpolate there:
+    # write first, then patch the one ExecStart / command_args line.
+    local _proto=''
+    _proto=$(_cf_protocol_get)
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         write_file_atomically_from_stdin "/etc/systemd/system/abox-wallos-cftunnel.service" 600 <<'EOF_WCFT' || return 1
 # Managed by A-Box
@@ -3516,6 +3521,7 @@ StandardError=append:/etc/ddr/abox-wallos-cftunnel.log
 [Install]
 WantedBy=multi-user.target
 EOF_WCFT
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/systemd/system/abox-wallos-cftunnel.service" || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         systemctl enable abox-wallos-cftunnel.service >/dev/null 2>&1 || return 1
@@ -3546,6 +3552,7 @@ start_pre() {
 }
 EOF_WCFTRC
         chmod +x "/etc/init.d/abox-wallos-cftunnel" || return 1
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/init.d/abox-wallos-cftunnel" || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         rc-update add abox-wallos-cftunnel default >/dev/null 2>&1 || return 1
         rc-service abox-wallos-cftunnel restart >/dev/null 2>&1 9>&- 10>&- || return 1
@@ -3606,6 +3613,20 @@ wallos_cftunnel_teardown() { # stop the tunnel front; returns 1 if it is still r
     # R14-02: the required token file must go; a stale log need not fail.
     rm -f "$WALLOS_CF_TOKEN_FILE" || return 1
     rm -f /etc/ddr/abox-wallos-cftunnel.log || true
+    # D-leg (stop-tunnel cleanup): the cloudflared binary is shared
+    # with Argo; remove it only when A-Box ownership is recorded AND
+    # no Argo tunnel unit needs it (mirrors argo_uninstall). The
+    # version file is kept: the next install_cloudflared reinstalls
+    # the upa-recorded version instead of downgrading to the pin, and
+    # the recovery path re-enters through wallos_cftunnel_setup.
+    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/argo-vmess.service && ! -e /etc/systemd/system/argo-vless.service && ! -e /etc/systemd/system/argo.service && ! -e /etc/init.d/argo-vmess && ! -e /etc/init.d/argo-vless && ! -e /etc/init.d/argo ]]; then
+        # 05e1-M2: binary first, marker only once the binary is gone.
+        if rm -f /usr/local/bin/cloudflared; then
+            rm -f /etc/ddr/.abox-cloudflared-owned || true
+        else
+            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     return 0
 }
 # Stop and remove the Wallos container itself. The container is
@@ -6602,7 +6623,7 @@ wallos_menu() {
 }
 other_protocols_menu() {
     # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5) that used to live in the toolbox. Self-looping like the
+    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -6616,6 +6637,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -6626,6 +6648,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -6636,6 +6659,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -6646,6 +6670,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -6656,6 +6681,7 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -6666,11 +6692,12 @@ other_protocols_menu() {
             msg "${CYAN}4.${NC}  SOCKS5/Mixed (Xray/sing-box)"
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
+            msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-6]: ' ;; ru) select_prompt='Выберите [0–6]: ' ;; fa) select_prompt='انتخاب [۰ تا ۶]: ' ;; ja) select_prompt='選択してください [0-6]: ' ;; zh-tw) select_prompt='請選擇 [0-6]：' ;; *) select_prompt='请选择 [0-6]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -6680,6 +6707,7 @@ other_protocols_menu() {
         4) socks5_toolbox_entry; pause_return ;;
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
+        7) deploy_with_instance_choice sing-box snell-in deploy_singbox_snell; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac

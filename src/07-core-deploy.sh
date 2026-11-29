@@ -804,6 +804,12 @@ _vless_enc_apply_inbounds() {
     _bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || return 1
     cp -a -- "$_cfg" "$_bak" || { rm -f -- "$_bak"; return 1; }
     _tmp=$(mktemp /tmp/A-Box-xray-enc-new.XXXXXX) || { rm -f -- "$_bak"; return 1; }
+    # Xray picks the config format from the file extension: an
+    # extensionless temp file fails validation with "Failed to get
+    # format". Rename to .json (mktemp + mv, not a .XXXXXX.json
+    # template: BusyBox mktemp rejects a suffix after XXXXXX).
+    mv -- "$_tmp" "$_tmp.json" || { rm -f -- "$_bak" "$_tmp"; return 1; }
+    _tmp="$_tmp.json"
     if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --slurpfile arr "$_arr_file" '
         .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
     ' > "$_tmp" 2>/dev/null; then rm -f -- "$_bak" "$_tmp"; return 1; fi

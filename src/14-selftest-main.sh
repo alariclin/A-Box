@@ -1439,6 +1439,37 @@ N11EOF
         sni_probe_candidate_tier() { printf '%s\n' "${FX_SEL_TIER:-N}"; return 0; }
         sni_dns_resolvable() { return 0; }
         ABOX_DIR="$_sni_sel_abox"
+        # Alpine pure-BusyBox CI has no curl, so the selector's
+        # `command -v curl` gate skips every batch before the probe
+        # stubs run and (b)/(c) can never pass there (red run:
+        # SNI_BLOCK_RC=12). Provide a narrow fake curl in this block's
+        # private fakebin: presence + capability probes succeed, any
+        # real transfer fails (no network, no fake success), so the
+        # (f) download still falls back to cache. Production gates
+        # and all assertions are unchanged.
+        _sni_sel_fakebin="$_sni_sel_abox/fakebin"
+        mkdir -p -m 700 "$_sni_sel_fakebin" || exit 1
+        cat > "$_sni_sel_fakebin/curl" <<'EOF_FAKE_CURL'
+#!/bin/sh
+# Narrow test fake: presence + capability probes succeed; transfers fail.
+case "$1" in
+    --help)
+        printf '%s\n' ' --tlsv1.3' ' --http2'
+        exit 0
+        ;;
+    --version)
+        printf '%s\n' 'curl 8.0.0 (x86_64-alpine-linux-musl) libcurl/8.0.0 OpenSSL/3.5.9' 'Features: alt-svc HSTS HTTP2 HTTPS-proxy IPv6 libz SSL TLS-SRP UnixSockets' 'Protocols: dict file ftp ftps http https'
+        exit 0
+        ;;
+    *)
+        exit 22
+        ;;
+esac
+EOF_FAKE_CURL
+        chmod 700 "$_sni_sel_fakebin/curl" || exit 1
+        PATH="$_sni_sel_fakebin:$PATH"
+        hash -r 2>/dev/null || true
+        command -v curl >/dev/null 2>&1 || exit 1
         # (a) all batches fail, no saved target -> nonzero, no substitute name.
         FX_SEL_PASS=''; FX_SEL_TIER='D'
         ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 \

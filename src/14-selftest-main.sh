@@ -2058,6 +2058,61 @@ EOF_SELFTEST_IPT
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray Vision SNI split'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
+    # XHTTP+CDN generator (verification branch): render + cert validation +
+    # client round-trip with a throwaway self-signed cert for the reserved
+    # placeholder cdn.example.invalid. No network, no real domain, no Xray
+    # binary. The expired-cert refusal is covered by the E-leg fixture
+    # (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    if selftest_has jq && selftest_has openssl; then
+        local _cdn_tmp _cdn_link _cdn_listen_pid
+        _cdn_tmp="$tmp/xhttp-cdn"
+        mkdir -p "$_cdn_tmp" || { echo 'FAIL: CDN tmp dir'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/key.pem" -out "$_cdn_tmp/cert.pem" \
+            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
+            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/wrong-key.pem" -out "$_cdn_tmp/wrong-cert.pem" \
+            -days 2 -nodes -subj "/CN=other.example.invalid" \
+            -addext "subjectAltName=DNS:other.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/other-key.pem" -out "$_cdn_tmp/other-cert.pem" \
+            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
+            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
+        ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 ABOX_CDN_LISTEN=0.0.0.0 ABOX_CDN_SKIP_PORT_CHECK=1 \
+        UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/inbound.json" \
+            || { echo 'FAIL: CDN inbound render'; failures=$((failures + 1)); }
+        jq -e '.tag == "xhttp-cdn" and .port == 2083 and .streamSettings.security == "tls" and .streamSettings.xhttpSettings.mode == "packet-up" and .streamSettings.xhttpSettings.path == "/xhttp-cdn" and .streamSettings.tlsSettings.alpn == ["h2"]' "$_cdn_tmp/inbound.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN inbound fields'; failures=$((failures + 1)); }
+        ABOX_CDN_SKIP_PORT_CHECK=1 UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/wrong-cert.pem" "$_cdn_tmp/wrong-key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+            && { echo 'FAIL: CDN wrong-host cert must be refused'; failures=$((failures + 1)); }
+        ABOX_CDN_SKIP_PORT_CHECK=1 UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/other-key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+            && { echo 'FAIL: CDN key mismatch must be refused'; failures=$((failures + 1)); }
+        ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 \
+        UUID=00000000-0000-4000-8000-000000000000 \
+        _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client.json") \
+            || { echo 'FAIL: CDN client render'; failures=$((failures + 1)); }
+        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 2083 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN client fields'; failures=$((failures + 1)); }
+        case "$_cdn_link" in
+            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
+            *) echo 'FAIL: CDN client link'; failures=$((failures + 1)); ;;
+        esac
+        if selftest_has python3 && { command -v ss >/dev/null 2>&1 || command -v netstat >/dev/null 2>&1; }; then
+            python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 2083)); s.listen(1); time.sleep(30)' &
+            _cdn_listen_pid=$!
+            sleep 1
+            ABOX_CDN_SKIP_PORT_CHECK= UUID=00000000-0000-4000-8000-000000000000 \
+            abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+                && { echo 'FAIL: CDN busy port 2083 must be refused'; failures=$((failures + 1)); }
+            kill "$_cdn_listen_pid" 2>/dev/null || true
+            wait "$_cdn_listen_pid" 2>/dev/null || true
+        else
+            selftest_note 'CDN port-conflict check skipped (no python3 or no ss/netstat)'
+        fi
+    else
+        selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
+    fi
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"

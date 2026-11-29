@@ -468,6 +468,106 @@ build_xray_config() {
     umask "$_bx_umask"
 }
 
+# ============ XHTTP+CDN inbound generator (verification branch) ============
+# Renders ONE VLESS+XHTTP+TLS inbound (tag "xhttp-cdn") as a JSON object.
+# This is a building block for the later menu-18 CDN wiring; it does NOT
+# touch build_xray_config, the existing XHTTP/ALL/Reality paths, or any
+# deployed state. The CDN hostname is always a runtime parameter — no real
+# domain is ever hardcoded here (fixtures use cdn.example.invalid).
+#   abox_render_xhttp_cdn_inbound <domain> <cert_file> <key_file> <out_file>
+# Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
+#      ABOX_CDN_ALPN (default h2), ABOX_CDN_LISTEN (default 0.0.0.0),
+#      ABOX_CDN_SKIP_PORT_CHECK (1 skips the port-in-use probe),
+#      UUID (required).
+# Returns 0 and writes the inbound JSON (0600) on success; prints an error
+# to stderr and returns 1 on any validation failure. A busy port is
+# refused, never silently switched. Private-key material is never printed
+# or logged (only file paths are named).
+_abox_cdn_host_covered() {
+    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" entry rest
+    [[ -n "$domain" ]] || return 1
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "$domain" ]] && return 0
+        if [[ "$entry" == '*.'* ]]; then
+            rest="${entry#*.}"
+            if [[ "$domain" == *".$rest" && "${domain%."$rest"}" != *.* ]]; then return 0; fi
+        fi
+    done <<< "$san_list"
+    # No SAN at all: fall back to the CN (legacy certificates). When SANs
+    # exist they take precedence and the CN cannot rescue a mismatch.
+    if [[ -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
+        [[ "$cn" == "$domain" ]] && return 0
+    fi
+    return 1
+}
+
+abox_validate_xhttp_cdn_cert() {
+    local domain="${1:-}" cert="${2:-}" key="${3:-}"
+    local san_list cn_entry cert_pub key_pub
+    command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for certificate validation\n' >&2; return 1; }
+    [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    [[ -n "$cert" && -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
+    [[ -n "$key" && -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
+    openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: certificate is expired or unreadable: %s\n' "$cert" >&2; return 1; }
+    san_list=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    cn_entry=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
+    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+        printf 'xhttp-cdn: certificate does not cover hostname: %s\n' "$domain" >&2
+        return 1
+    fi
+    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$cert_pub" ]] || { printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
+    key_pub=$(openssl pkey -in "$key" -pubout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$key_pub" ]] || { printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    [[ "$cert_pub" == "$key_pub" ]] || { printf 'xhttp-cdn: certificate and key do not match\n' >&2; return 1; }
+    return 0
+}
+
+abox_render_xhttp_cdn_inbound() {
+    local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
+    local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
+    local tmp_out _umask
+    command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
+    [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
+    [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
+    valid_port "$port" || { printf 'xhttp-cdn: invalid port: %s\n' "$port" >&2; return 1; }
+    is_reserved_port "$port" && { printf 'xhttp-cdn: reserved port: %s\n' "$port" >&2; return 1; }
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { printf 'xhttp-cdn: invalid path: %s\n' "$path" >&2; return 1; }
+    case "$alpn" in h2|http/1.1) ;; *) printf 'xhttp-cdn: invalid ALPN: %s\n' "$alpn" >&2; return 1 ;; esac
+    if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
+        port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
+    fi
+    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
+    [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _umask=$(umask); umask 077
+    jq -n \
+        --arg listen "$listen" \
+        --argjson port "$((10#$port))" \
+        --rawfile uuid <(printf '%s' "${UUID:-}") \
+        --arg cert "$cert" \
+        --arg key "$key" \
+        --arg path "$path" \
+        --arg alpn "$alpn" \
+        '{
+          listen:$listen, port:$port, protocol:"vless", tag:"xhttp-cdn",
+          settings:{clients:[{id:$uuid, email:"xhttp-cdn/main"}], decryption:"none"},
+          streamSettings:{
+            network:"xhttp", security:"tls",
+            xhttpSettings:{mode:"packet-up", path:$path},
+            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+          },
+          sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+        }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
+    mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    umask "$_umask"
+    return 0
+}
+
 # ============ Xray API hot-reload (Version A experiment, 233boy style) ============
 # Control plane: 127.0.0.1:10085 ONLY. The gRPC API has no authentication, so the
 # address is a hardcoded constant here and in build_xray_config -- never derived

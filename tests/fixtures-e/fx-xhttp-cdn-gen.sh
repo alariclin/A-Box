@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# CDN generator leg: XHTTP+CDN inbound generator + client sample.
+# No domain is needed for any check here: the CDN hostname is a runtime
+# parameter, and the fixtures use the reserved placeholder
+# cdn.example.invalid (RFC 2606 .invalid — never resolvable).
+# Covers:
+#  (1) jq asserts on the new xhttp-cdn inbound (tag/fields/ALPN/cert paths);
+#  (2) existing XHTTP/ALL/Reality inbounds undisturbed (build_xray_config);
+#  (3) client config reverse-check (JSON + vless:// link parse back);
+#  (4) cert rejection: expired / wrong hostname;
+#  (5) cert/key mismatch;
+#  (6) port conflict on 2083 refuses without silently switching ports;
+#  (7) direct-TLS sustained transfer through a real Xray core (no
+#      Cloudflare; the orange-cloud comparison is a separate later step).
+# Fixture-first: on unmodified code the generator functions do not exist,
+# so extraction fails and this fixture fails. That failure is the evidence.
+set -u
+source "$(dirname "$0")/fx-lib.sh"
+
+UUID_FX=00000000-0000-4000-8000-000000000000
+DOMAIN_FX=cdn.example.invalid
+TMP="$(mktemp -d)"
+XRAY_PID='' XRAYC_PID='' HTTP_PID='' LISTEN_PID=''
+cleanup() {
+    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID; do
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null
+    done
+    sleep 1
+    for p in $XRAY_PID $XRAYC_PID $HTTP_PID $LISTEN_PID; do
+        if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; fi
+    done
+    rm -rf -- "$TMP"
+}
+trap cleanup EXIT
+
+failures=0
+note() { printf '%s\n' "$*"; }
+bad() { printf 'FAIL: %s\n' "$*" >&2; failures=$((failures + 1)); }
+good() { printf 'PASS: %s\n' "$*"; }
+
+for tool in openssl jq python3 curl ss; do
+    command -v "$tool" >/dev/null 2>&1 || { printf 'SETUP: %s missing, fixture cannot run\n' "$tool" >&2; exit 2; }
+done
+
+# --- Xray core: prefer the local cache, else the release zip, else download.
+XRAY_BIN="$TMP/xray"
+if [[ -f "$HOME/.cache/bleg-cores/extract-xray/xray" ]]; then
+    cp "$HOME/.cache/bleg-cores/extract-xray/xray" "$XRAY_BIN" && chmod +x "$XRAY_BIN"
+    cp "$HOME/.cache/bleg-cores/extract-xray/geoip.dat" "$HOME/.cache/bleg-cores/extract-xray/geosite.dat" "$TMP/" 2>/dev/null || true
+elif [[ -f "$HOME/.cache/bleg-cores/Xray-linux-64.zip" ]]; then
+    ( cd "$TMP" && unzip -o -q "$HOME/.cache/bleg-cores/Xray-linux-64.zip" xray geoip.dat geosite.dat ) || { printf 'SETUP: cached zip extract failed\n' >&2; exit 2; }
+    chmod +x "$XRAY_BIN"
+else
+    curl -fsSL --max-time 120 -o "$TMP/Xray-linux-64.zip" 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip' || { printf 'SETUP: Xray download failed\n' >&2; exit 2; }
+    ( cd "$TMP" && unzip -o -q Xray-linux-64.zip xray geoip.dat geosite.dat ) || { printf 'SETUP: downloaded zip extract failed\n' >&2; exit 2; }
+    chmod +x "$XRAY_BIN"
+fi
+"$XRAY_BIN" version >/dev/null 2>&1 || { printf 'SETUP: xray binary does not run\n' >&2; exit 2; }
+export XRAY_LOCATION_ASSET="$TMP"
+
+# --- Test certificates (all for the reserved placeholder domain).
+fx_mk_cert() { # <cn> <cert-out> <key-out> [days]
+    openssl req -x509 -newkey rsa:2048 -keyout "$3" -out "$2" \
+        -days "${4:-2}" -nodes -subj "/CN=$1" \
+        -addext "subjectAltName=DNS:$1" >/dev/null 2>&1
+}
+fx_mk_expired_cert() { # <cn> <cert-out> <key-out> (via minimal openssl ca)
+    local cn="$1" cert="$2" key="$3" ca="$TMP/exp-ca"
+    rm -rf -- "$ca"; mkdir -p "$ca/newcerts"
+    openssl req -x509 -newkey rsa:2048 -keyout "$ca/ca-key.pem" -out "$ca/ca-cert.pem" \
+        -days 3650 -nodes -subj "/CN=Test CA" >/dev/null 2>&1 || return 1
+    touch "$ca/index.txt"; printf '1000\n' > "$ca/serial"
+    cat > "$ca/ca.conf" <<'EOF_CA'
+[ca]
+default_ca = myca
+[myca]
+dir = .
+database = $dir/index.txt
+new_certs_dir = $dir/newcerts
+serial = $dir/serial
+private_key = $dir/ca-key.pem
+certificate = $dir/ca-cert.pem
+default_md = sha256
+policy = pol
+copy_extensions = copy
+[pol]
+commonName = supplied
+[req]
+distinguished_name = dn
+[dn]
+EOF_CA
+    ( cd "$ca" && openssl req -newkey rsa:2048 -keyout "$key" -out req.csr -nodes -subj "/CN=$cn" >/dev/null 2>&1 ) || return 1
+    ( cd "$ca" && openssl ca -config ca.conf -in req.csr -out "$cert" \
+        -startdate 20200101000000Z -enddate 20210101000000Z -batch >/dev/null 2>&1 ) || return 1
+    [[ -s "$cert" && -s "$key" ]]
+}
+fx_mk_cert "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" 2 || { printf 'SETUP: valid cert gen failed\n' >&2; exit 2; }
+fx_mk_cert "other.example.invalid" "$TMP/wrong-cert.pem" "$TMP/wrong-key.pem" 2 || { printf 'SETUP: wrong-host cert gen failed\n' >&2; exit 2; }
+fx_mk_cert "$DOMAIN_FX" "$TMP/mismatch-cert.pem" "$TMP/mismatch-cert-key.pem" 2 || { printf 'SETUP: mismatch cert gen failed\n' >&2; exit 2; }
+fx_mk_cert "$DOMAIN_FX" "$TMP/mismatch-other-cert.pem" "$TMP/mismatch-key.pem" 2 || { printf 'SETUP: mismatch key gen failed\n' >&2; exit 2; }
+fx_mk_expired_cert "$DOMAIN_FX" "$TMP/exp-cert.pem" "$TMP/exp-key.pem" || { printf 'SETUP: expired cert gen failed\n' >&2; exit 2; }
+openssl x509 -in "$TMP/exp-cert.pem" -noout -checkend 0 >/dev/null 2>&1 && { printf 'SETUP: expired cert is not expired\n' >&2; exit 2; }
+
+# --- Extract the REAL functions from the built install.sh.
+fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_inbound "$TMP/gen.sh" || exit 1
+fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_client "$TMP/client.sh" || exit 1
+fx_extract_func "$INSTALL_SH" abox_validate_xhttp_cdn_cert "$TMP/cert.sh" || exit 1
+fx_extract_func "$INSTALL_SH" _abox_cdn_host_covered "$TMP/hostcovered.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_domain "$TMP/valid_domain.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_decimal_upto "$TMP/valid_decimal_upto.sh" || exit 1
+fx_extract_func "$INSTALL_SH" valid_port "$TMP/valid_port.sh" || exit 1
+fx_extract_func "$INSTALL_SH" is_reserved_port "$TMP/is_reserved.sh" || exit 1
+fx_extract_func "$INSTALL_SH" port_is_free "$TMP/port_is_free.sh" || exit 1
+fx_extract_func "$INSTALL_SH" build_xray_config "$TMP/build_xray.sh" || exit 1
+fx_extract_func "$INSTALL_SH" json_sockopt_xray "$TMP/sockopt.sh" || exit 1
+fx_extract_i18n "$TMP/i18n.sh" || exit 1
+fx_extract_colors "$TMP/colors.sh" || exit 1
+{
+    fx_msg_stub
+    cat "$TMP/colors.sh" "$TMP/i18n.sh"
+    cat "$TMP/valid_domain.sh" "$TMP/valid_decimal_upto.sh" "$TMP/valid_port.sh" "$TMP/is_reserved.sh" "$TMP/port_is_free.sh"
+    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/cert.sh" "$TMP/gen.sh" "$TMP/client.sh"
+    # wildcard_listen_address is stubbed: this fixture asserts inbound
+    # security/mode/path/SNI fields, not the listen address. Its real
+    # implementation has duplicate definitions across modules, so
+    # extracting "the" one is ambiguous; the listen value is covered
+    # separately by the generator's own ABOX_CDN_LISTEN default test.
+    printf '%s\n' 'wildcard_listen_address() { printf "0.0.0.0\n"; }'
+    cat "$TMP/build_xray.sh"
+} > "$TMP/harness.sh"
+# shellcheck disable=SC1091
+source "$TMP/harness.sh"
+
+export UUID="$UUID_FX"
+export ROUTING_STATE_FILE="$TMP/no-routing-state.json"
+
+# --- (1) Render a valid CDN inbound; jq-assert every field.
+export ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 ABOX_CDN_LISTEN=0.0.0.0
+unset ABOX_CDN_SKIP_PORT_CHECK
+if ! abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/cdn-inbound.json"; then
+    bad '(1) valid render refused'
+else
+    jq -e '.tag == "xhttp-cdn"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) tag must be xhttp-cdn'
+    jq -e '.protocol == "vless"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) protocol must be vless'
+    jq -e '.port == 2083' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) port must be 2083'
+    jq -e '.listen == "0.0.0.0"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) listen default must be 0.0.0.0'
+    jq -e --arg u "$UUID_FX" '.settings.clients[0].id == $u' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) client id must be the UUID'
+    jq -e '.settings.decryption == "none"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) decryption must be none'
+    jq -e '.streamSettings.network == "xhttp"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) network must be xhttp'
+    jq -e '.streamSettings.security == "tls"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) security must be tls, not reality'
+    jq -e '.streamSettings.xhttpSettings.mode == "packet-up"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) xhttp mode must be packet-up'
+    jq -e '.streamSettings.xhttpSettings.path == "/xhttp-cdn"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) xhttp path must be /xhttp-cdn'
+    jq -e '.streamSettings.tlsSettings.alpn == ["h2"]' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) ALPN must be [h2]'
+    jq -e --arg c "$TMP/ok-cert.pem" '.streamSettings.tlsSettings.certificates[0].certificateFile == $c' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) certificateFile must be the cert path'
+    jq -e --arg k "$TMP/ok-key.pem" '.streamSettings.tlsSettings.certificates[0].keyFile == $k' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) keyFile must be the key path'
+    jq -e '.sniffing.enabled == true' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) sniffing must be enabled'
+    [[ "$(stat -c %a "$TMP/cdn-inbound.json" 2>/dev/null)" == '600' ]] || bad '(1) inbound file must be 0600'
+fi
+# Defaults: unset port/path must fall back to 2083 / /xhttp-cdn.
+unset ABOX_CDN_PORT ABOX_CDN_PATH
+if ! abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/cdn-default.json"; then
+    bad '(1) default render refused'
+else
+    jq -e '.port == 2083 and .streamSettings.xhttpSettings.path == "/xhttp-cdn"' "$TMP/cdn-default.json" >/dev/null 2>&1 || bad '(1) defaults must be port 2083 and path /xhttp-cdn'
+fi
+# Custom port/path are honored (proves the parameters, not constants).
+export ABOX_CDN_PORT=2084 ABOX_CDN_PATH=/xhttp-test
+if ! abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/cdn-custom.json"; then
+    bad '(1) custom render refused'
+else
+    jq -e '.port == 2084 and .streamSettings.xhttpSettings.path == "/xhttp-test"' "$TMP/cdn-custom.json" >/dev/null 2>&1 || bad '(1) custom port/path must be honored'
+fi
+export ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn
+# Listen override is honored.
+export ABOX_CDN_LISTEN=127.0.0.1
+if ! abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/cdn-loopback.json"; then
+    bad '(1) loopback render refused'
+else
+    jq -e '.listen == "127.0.0.1"' "$TMP/cdn-loopback.json" >/dev/null 2>&1 || bad '(1) ABOX_CDN_LISTEN must be honored'
+fi
+export ABOX_CDN_LISTEN=0.0.0.0
+
+# --- (2) Existing XHTTP/ALL/Reality inbounds undisturbed.
+(
+    UUID="$UUID_FX" VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com \
+    VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 \
+    HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ \
+    PK=privatekey PBK=publickey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true \
+    ABOX_AUTO_SNI_SELECTED='' ROUTING_STATE_FILE="$TMP/no-routing-state.json" \
+    build_xray_config ALL "$TMP/legacy-all.json"
+) || bad '(2) build_xray_config ALL failed'
+if [[ -f "$TMP/legacy-all.json" ]]; then
+    jq -e '.inbounds | map(select(.tag == "xhttp-cdn")) | length == 0' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must not contain an xhttp-cdn inbound'
+    jq -e '.inbounds[] | select(.tag == "xhttp" and .streamSettings.security == "reality" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp")' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) legacy xhttp inbound must stay reality/auto//xhttp'
+    jq -e '.inbounds[] | select(.tag == "vision" and .streamSettings.security == "reality")' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) legacy vision inbound must stay reality'
+    jq -e '[.inbounds[] | select(.protocol == "vless")] | length == 2' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must still have exactly 2 vless inbounds'
+fi
+
+# --- (3) Client config reverse-check: JSON + vless:// link parse back.
+export ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2
+LINK_FX=$(abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/cdn-client.json") || bad '(3) client render refused'
+if [[ -f "$TMP/cdn-client.json" ]]; then
+    jq -e '.outbounds[0].protocol == "vless"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client outbound must be vless'
+    jq -e --arg d "$DOMAIN_FX" '.outbounds[0].settings.vnext[0].address == $d' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client address must be the domain'
+    jq -e '.outbounds[0].settings.vnext[0].port == 2083' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client port must be 2083'
+    jq -e --arg u "$UUID_FX" '.outbounds[0].settings.vnext[0].users[0].id == $u' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client user id must be the UUID'
+    jq -e '.outbounds[0].settings.vnext[0].users[0].encryption == "none"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client encryption must be none'
+    jq -e '.outbounds[0].streamSettings.network == "xhttp"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client network must be xhttp'
+    jq -e '.outbounds[0].streamSettings.security == "tls"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client security must be tls'
+    jq -e --arg d "$DOMAIN_FX" '.outbounds[0].streamSettings.tlsSettings.serverName == $d' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client SNI must be the domain'
+    jq -e '.outbounds[0].streamSettings.tlsSettings.alpn == ["h2"]' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client ALPN must be [h2]'
+    jq -e '.outbounds[0].streamSettings.xhttpSettings.mode == "packet-up"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client xhttp mode must be packet-up'
+    jq -e '.outbounds[0].streamSettings.xhttpSettings.path == "/xhttp-cdn"' "$TMP/cdn-client.json" >/dev/null 2>&1 || bad '(3) client xhttp path must be /xhttp-cdn'
+fi
+if [[ -n "${LINK_FX:-}" ]]; then
+    LINK_OK=$(LINK_FX="$LINK_FX" UUID_FX="$UUID_FX" DOMAIN_FX="$DOMAIN_FX" python3 - <<'EOF_PY'
+import os, sys
+from urllib.parse import urlparse, parse_qs
+u = urlparse(os.environ["LINK_FX"])
+q = parse_qs(u.query)
+checks = [
+    u.scheme == "vless",
+    u.username == os.environ["UUID_FX"],
+    u.hostname == os.environ["DOMAIN_FX"],
+    u.port == 2083,
+    q.get("encryption") == ["none"],
+    q.get("security") == ["tls"],
+    q.get("sni") == [os.environ["DOMAIN_FX"]],
+    q.get("fp") == ["chrome"],
+    q.get("alpn") == ["h2"],
+    q.get("type") == ["xhttp"],
+    q.get("host") == [os.environ["DOMAIN_FX"]],
+    q.get("path") == ["/xhttp-cdn"],
+    q.get("mode") == ["packet-up"],
+    u.fragment == "XHTTP-CDN",
+]
+print("OK" if all(checks) else "BAD:" + ",".join(str(i) for i, c in enumerate(checks) if not c))
+EOF_PY
+)
+    [[ "$LINK_OK" == 'OK' ]] || bad "(3) vless:// link does not parse back ($LINK_OK)"
+else
+    bad '(3) client render printed no link'
+fi
+
+# --- (4) Cert rejection: expired / wrong hostname. (5) Cert/key mismatch.
+rm -f "$TMP/refused.json"
+if abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/exp-cert.pem" "$TMP/exp-key.pem" "$TMP/refused.json" 2>"$TMP/refused.err"; then
+    bad '(4) expired cert must be refused'
+else
+    [[ ! -e "$TMP/refused.json" ]] || bad '(4) expired cert must not produce an inbound file'
+    grep -qi 'expir' "$TMP/refused.err" || bad '(4) expired-cert error must say expired'
+fi
+rm -f "$TMP/refused.json"
+if abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/wrong-cert.pem" "$TMP/wrong-key.pem" "$TMP/refused.json" 2>"$TMP/refused.err"; then
+    bad '(4) wrong-hostname cert must be refused'
+else
+    [[ ! -e "$TMP/refused.json" ]] || bad '(4) wrong-hostname cert must not produce an inbound file'
+    grep -qi 'host\|name\|SAN' "$TMP/refused.err" || bad '(4) wrong-hostname error must name the mismatch'
+fi
+rm -f "$TMP/refused.json"
+if abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/mismatch-cert.pem" "$TMP/mismatch-key.pem" "$TMP/refused.json" 2>"$TMP/refused.err"; then
+    bad '(5) cert/key mismatch must be refused'
+else
+    [[ ! -e "$TMP/refused.json" ]] || bad '(5) cert/key mismatch must not produce an inbound file'
+    grep -qi 'match\|mismatch\|key' "$TMP/refused.err" || bad '(5) key-mismatch error must say so'
+fi
+# Missing files are refused too (no silent fallback to a default cert).
+rm -f "$TMP/refused.json"
+if abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/no-such-cert.pem" "$TMP/no-such-key.pem" "$TMP/refused.json" 2>/dev/null; then
+    bad '(4) missing cert/key must be refused'
+else
+    [[ ! -e "$TMP/refused.json" ]] || bad '(4) missing cert/key must not produce an inbound file'
+fi
+
+# --- (6) Port conflict on 2083 refuses without silently switching ports.
+python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 2083)); s.listen(1); time.sleep(60)' &
+LISTEN_PID=$!
+sleep 1
+rm -f "$TMP/refused.json"
+if abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/refused.json" 2>"$TMP/refused.err"; then
+    bad '(6) busy port 2083 must be refused'
+else
+    [[ ! -e "$TMP/refused.json" ]] || bad '(6) busy port must not produce an inbound file'
+    grep -qi '2083' "$TMP/refused.err" || bad '(6) port-conflict error must name port 2083'
+fi
+kill "$LISTEN_PID" 2>/dev/null; LISTEN_PID=''; sleep 1
+
+# --- (7) Direct-TLS sustained transfer through a real Xray core.
+# No Cloudflare here: the orange-cloud comparison is a separate later step.
+# curl runs with the proxy env cleared: this sandbox's no_proxy lists
+# 127.0.0.1, which would make curl bypass --socks5-hostname and download
+# straight from the origin (false pass). A negative control (no proxy up
+# yet) must fail first, so the rounds are proven to go through Xray.
+export ABOX_CDN_LISTEN=127.0.0.1 ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2
+if ! abox_render_xhttp_cdn_inbound "$DOMAIN_FX" "$TMP/ok-cert.pem" "$TMP/ok-key.pem" "$TMP/srv-inbound.json"; then
+    bad '(7) loopback inbound render refused'
+else
+    # Xray's freedom outbound blocks private-range egress by default
+    # (finalRules); the loopback origin needs an explicit allow. Test-only:
+    # the production config built by build_xray_config is untouched.
+    jq -n --slurpfile inb "$TMP/srv-inbound.json" \
+        '{log:{loglevel:"warning"}, inbounds:$inb, outbounds:[{protocol:"freedom", tag:"direct", settings:{finalRules:[{action:"allow"}]}}]}' \
+        > "$TMP/xray-server.json" || bad '(7) server config assembly failed'
+fi
+PIN_FX=$(openssl x509 -in "$TMP/ok-cert.pem" -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')
+if ! abox_render_xhttp_cdn_client "$DOMAIN_FX" "$TMP/cdn-client-raw.json" >/dev/null; then
+    bad '(7) client render refused'
+else
+    # Direct control: the client connects to 127.0.0.1 while SNI stays the
+    # placeholder domain; the pinned cert SHA256 keeps TLS verification real
+    # (no allowInsecure anywhere in this test). Xray 26.x renamed the pin
+    # field to pinnedPeerCertSha256 (comma-separated string); the old
+    # pinnedPeerCertificateChainSha256 name is silently ignored, so using
+    # it would leave the self-signed cert unverified-by-pin.
+    jq --arg pin "$PIN_FX" \
+        '.outbounds[0].settings.vnext[0].address = "127.0.0.1"
+         | .outbounds[0].streamSettings.tlsSettings.pinnedPeerCertSha256 = $pin
+         | .inbounds = [{listen:"127.0.0.1", port:10808, protocol:"socks", settings:{auth:"noauth", udp:true}, tag:"socks-in"}]
+         | .log = {loglevel:"warning"}' \
+        "$TMP/cdn-client-raw.json" > "$TMP/xray-client.json" || bad '(7) client config assembly failed'
+fi
+mkdir -p "$TMP/www"
+head -c 26214400 /dev/urandom > "$TMP/www/payload.bin" || bad '(7) payload generation failed'
+PAY_SHA=$(sha256sum "$TMP/www/payload.bin" | awk '{print $1}')
+# The origin is started directly (no subshell) so $! is the python PID and
+# the EXIT trap can kill it; a subshell wrapper would orphan it.
+python3 -m http.server 18080 --bind 127.0.0.1 --directory "$TMP/www" >"$TMP/http.log" 2>&1 &
+HTTP_PID=$!
+wait_port() { # <port> <tries>
+    local i
+    for i in $(seq 1 "${2:-20}"); do
+        ( exec 3<>"/dev/tcp/127.0.0.1/$1" ) 2>/dev/null && return 0
+        sleep 0.5
+    done
+    return 1
+}
+if ! wait_port 18080 20; then bad '(7) http origin did not listen on 18080'; fi
+# Negative control: with no SOCKS proxy listening on 10808, the download
+# MUST fail. If it succeeds, curl is bypassing the proxy (this sandbox's
+# no_proxy lists 127.0.0.1, so the proxy env must be cleared for the test
+# to be real — a bypass would make the rounds below a false pass).
+if env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+    timeout 10 curl -fsS --socks5-hostname 127.0.0.1:10808 -o "$TMP/neg.bin" 'http://127.0.0.1:18080/payload.bin' 2>/dev/null; then
+    bad '(7) negative control: download succeeded with no SOCKS proxy — proxy bypass suspected'
+fi
+"$XRAY_BIN" run -config "$TMP/xray-server.json" >"$TMP/xray-server.log" 2>&1 &
+XRAY_PID=$!
+"$XRAY_BIN" run -config "$TMP/xray-client.json" >"$TMP/xray-client.log" 2>&1 &
+XRAYC_PID=$!
+if ! wait_port 2083 20; then bad '(7) xray server did not listen on 2083'; fi
+if ! wait_port 10808 20; then bad '(7) xray client did not listen on 10808'; fi
+rounds_ok=0
+total_bytes=0
+for r in 1 2 3 4 5; do
+    if env -u no_proxy -u NO_PROXY -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+        timeout 120 curl -fsS --socks5-hostname 127.0.0.1:10808 -o "$TMP/dl-$r.bin" 'http://127.0.0.1:18080/payload.bin' 2>"$TMP/curl-$r.err"; then
+        if [[ "$(sha256sum "$TMP/dl-$r.bin" | awk '{print $1}')" == "$PAY_SHA" ]]; then
+            rounds_ok=$((rounds_ok + 1))
+            # Delete each verified round at once: /tmp is a small tmpfs and
+            # keeping all five 25 MiB downloads fills it (round 4 once
+            # failed with curl rc=23 when /tmp hit 100%).
+            total_bytes=$((total_bytes + $(stat -c %s "$TMP/dl-$r.bin")))
+            rm -f "$TMP/dl-$r.bin"
+        else
+            bad "(7) round $r payload sha256 mismatch"
+        fi
+    else
+        bad "(7) round $r transfer failed: $(head -c 200 "$TMP/curl-$r.err" 2>/dev/null)"
+    fi
+done
+[[ "$rounds_ok" == '5' ]] || bad "(7) only $rounds_ok/5 sustained rounds passed"
+if ! kill -0 "$XRAY_PID" 2>/dev/null; then bad '(7) xray server died during transfer'; fi
+if ! kill -0 "$XRAYC_PID" 2>/dev/null; then bad '(7) xray client died during transfer'; fi
+[[ "$total_bytes" == '131072000' ]] || bad "(7) total transferred bytes $total_bytes != 131072000"
+note "sustained transfer: $rounds_ok/5 rounds x 25 MiB through VLESS+XHTTP+TLS, $total_bytes bytes, sha256 verified"
+
+if (( failures == 0 )); then good 'fx-xhttp-cdn-gen: all checks pass'; exit 0; fi
+printf 'fx-xhttp-cdn-gen: %s check(s) FAILED\n' "$failures" >&2
+exit 1

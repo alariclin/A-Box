@@ -1916,6 +1916,64 @@ EOF_V2N
     pause_return
 }
 
+# ============ XHTTP+CDN client sample (verification branch) ============
+# Renders a minimal Xray client config for the xhttp-cdn inbound and prints
+# the matching vless:// link to stdout. The domain is always a runtime
+# parameter — no real domain is ever hardcoded here (fixtures use
+# cdn.example.invalid). The JSON is written 0600; the link carries no key
+# material (only the UUID, which is the client's own credential).
+#   abox_render_xhttp_cdn_client <domain> <out_json_file>
+# Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
+#      ABOX_CDN_ALPN (default h2), ABOX_CDN_SOCKS_PORT (default 10808),
+#      UUID (required).
+# Returns 0 on success; prints an error to stderr and returns 1 otherwise.
+abox_render_xhttp_cdn_client() {
+    local domain="${1:-}" out="${2:-}"
+    local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
+    local tmp_out _umask link_path
+    command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
+    [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json>\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
+    valid_port "$port" || { printf 'xhttp-cdn: invalid port: %s\n' "$port" >&2; return 1; }
+    valid_port "$socks_port" || { printf 'xhttp-cdn: invalid SOCKS port: %s\n' "$socks_port" >&2; return 1; }
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { printf 'xhttp-cdn: invalid path: %s\n' "$path" >&2; return 1; }
+    case "$alpn" in h2|http/1.1) ;; *) printf 'xhttp-cdn: invalid ALPN: %s\n' "$alpn" >&2; return 1 ;; esac
+    [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _umask=$(umask); umask 077
+    jq -n \
+        --arg domain "$domain" \
+        --argjson port "$((10#$port))" \
+        --argjson socks_port "$((10#$socks_port))" \
+        --rawfile uuid <(printf '%s' "${UUID:-}") \
+        --arg path "$path" \
+        --arg alpn "$alpn" \
+        '{
+          log:{loglevel:"warning"},
+          inbounds:[{listen:"127.0.0.1", port:$socks_port, protocol:"socks", settings:{auth:"noauth", udp:true}, tag:"socks-in"}],
+          outbounds:[{
+            protocol:"vless", tag:"xhttp-cdn",
+            settings:{vnext:[{address:$domain, port:$port, users:[{id:$uuid, encryption:"none"}]}]},
+            streamSettings:{
+              network:"xhttp", security:"tls",
+              tlsSettings:{serverName:$domain, alpn:[$alpn]},
+              xhttpSettings:{mode:"packet-up", path:$path}
+            }
+          }]
+        }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
+    mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    umask "$_umask"
+    # The link path segment is the URL-encoded path (only "/" is encoded;
+    # the path validator above already excludes query/fragment characters).
+    link_path="${path//\//%2F}"
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#XHTTP-CDN\n' \
+        "${UUID:-}" "$domain" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path"
+    return 0
+}
+
 show_usage() {
     clear
     msg "${CYAN}======================================================================${NC}"

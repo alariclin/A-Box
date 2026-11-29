@@ -28786,6 +28786,106 @@ build_xray_config() {
     umask "$_bx_umask"
 }
 
+# ============ XHTTP+CDN inbound generator (verification branch) ============
+# Renders ONE VLESS+XHTTP+TLS inbound (tag "xhttp-cdn") as a JSON object.
+# This is a building block for the later menu-18 CDN wiring; it does NOT
+# touch build_xray_config, the existing XHTTP/ALL/Reality paths, or any
+# deployed state. The CDN hostname is always a runtime parameter — no real
+# domain is ever hardcoded here (fixtures use cdn.example.invalid).
+#   abox_render_xhttp_cdn_inbound <domain> <cert_file> <key_file> <out_file>
+# Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
+#      ABOX_CDN_ALPN (default h2), ABOX_CDN_LISTEN (default 0.0.0.0),
+#      ABOX_CDN_SKIP_PORT_CHECK (1 skips the port-in-use probe),
+#      UUID (required).
+# Returns 0 and writes the inbound JSON (0600) on success; prints an error
+# to stderr and returns 1 on any validation failure. A busy port is
+# refused, never silently switched. Private-key material is never printed
+# or logged (only file paths are named).
+_abox_cdn_host_covered() {
+    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" entry rest
+    [[ -n "$domain" ]] || return 1
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "$domain" ]] && return 0
+        if [[ "$entry" == '*.'* ]]; then
+            rest="${entry#*.}"
+            if [[ "$domain" == *".$rest" && "${domain%."$rest"}" != *.* ]]; then return 0; fi
+        fi
+    done <<< "$san_list"
+    # No SAN at all: fall back to the CN (legacy certificates). When SANs
+    # exist they take precedence and the CN cannot rescue a mismatch.
+    if [[ -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
+        [[ "$cn" == "$domain" ]] && return 0
+    fi
+    return 1
+}
+
+abox_validate_xhttp_cdn_cert() {
+    local domain="${1:-}" cert="${2:-}" key="${3:-}"
+    local san_list cn_entry cert_pub key_pub
+    command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for certificate validation\n' >&2; return 1; }
+    [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    [[ -n "$cert" && -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
+    [[ -n "$key" && -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
+    openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: certificate is expired or unreadable: %s\n' "$cert" >&2; return 1; }
+    san_list=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    cn_entry=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
+    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+        printf 'xhttp-cdn: certificate does not cover hostname: %s\n' "$domain" >&2
+        return 1
+    fi
+    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$cert_pub" ]] || { printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
+    key_pub=$(openssl pkey -in "$key" -pubout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
+    [[ -n "$key_pub" ]] || { printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    [[ "$cert_pub" == "$key_pub" ]] || { printf 'xhttp-cdn: certificate and key do not match\n' >&2; return 1; }
+    return 0
+}
+
+abox_render_xhttp_cdn_inbound() {
+    local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
+    local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
+    local tmp_out _umask
+    command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
+    [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
+    [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
+    valid_port "$port" || { printf 'xhttp-cdn: invalid port: %s\n' "$port" >&2; return 1; }
+    is_reserved_port "$port" && { printf 'xhttp-cdn: reserved port: %s\n' "$port" >&2; return 1; }
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { printf 'xhttp-cdn: invalid path: %s\n' "$path" >&2; return 1; }
+    case "$alpn" in h2|http/1.1) ;; *) printf 'xhttp-cdn: invalid ALPN: %s\n' "$alpn" >&2; return 1 ;; esac
+    if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
+        port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
+    fi
+    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
+    [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _umask=$(umask); umask 077
+    jq -n \
+        --arg listen "$listen" \
+        --argjson port "$((10#$port))" \
+        --rawfile uuid <(printf '%s' "${UUID:-}") \
+        --arg cert "$cert" \
+        --arg key "$key" \
+        --arg path "$path" \
+        --arg alpn "$alpn" \
+        '{
+          listen:$listen, port:$port, protocol:"vless", tag:"xhttp-cdn",
+          settings:{clients:[{id:$uuid, email:"xhttp-cdn/main"}], decryption:"none"},
+          streamSettings:{
+            network:"xhttp", security:"tls",
+            xhttpSettings:{mode:"packet-up", path:$path},
+            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+          },
+          sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+        }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
+    mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    umask "$_umask"
+    return 0
+}
+
 # ============ Xray API hot-reload (Version A experiment, 233boy style) ============
 # Control plane: 127.0.0.1:10085 ONLY. The gRPC API has no authentication, so the
 # address is a hardcoded constant here and in build_xray_config -- never derived
@@ -71114,6 +71214,64 @@ EOF_V2N
     pause_return
 }
 
+# ============ XHTTP+CDN client sample (verification branch) ============
+# Renders a minimal Xray client config for the xhttp-cdn inbound and prints
+# the matching vless:// link to stdout. The domain is always a runtime
+# parameter — no real domain is ever hardcoded here (fixtures use
+# cdn.example.invalid). The JSON is written 0600; the link carries no key
+# material (only the UUID, which is the client's own credential).
+#   abox_render_xhttp_cdn_client <domain> <out_json_file>
+# Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
+#      ABOX_CDN_ALPN (default h2), ABOX_CDN_SOCKS_PORT (default 10808),
+#      UUID (required).
+# Returns 0 on success; prints an error to stderr and returns 1 otherwise.
+abox_render_xhttp_cdn_client() {
+    local domain="${1:-}" out="${2:-}"
+    local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
+    local tmp_out _umask link_path
+    command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
+    [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json>\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
+    valid_port "$port" || { printf 'xhttp-cdn: invalid port: %s\n' "$port" >&2; return 1; }
+    valid_port "$socks_port" || { printf 'xhttp-cdn: invalid SOCKS port: %s\n' "$socks_port" >&2; return 1; }
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { printf 'xhttp-cdn: invalid path: %s\n' "$path" >&2; return 1; }
+    case "$alpn" in h2|http/1.1) ;; *) printf 'xhttp-cdn: invalid ALPN: %s\n' "$alpn" >&2; return 1 ;; esac
+    [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _umask=$(umask); umask 077
+    jq -n \
+        --arg domain "$domain" \
+        --argjson port "$((10#$port))" \
+        --argjson socks_port "$((10#$socks_port))" \
+        --rawfile uuid <(printf '%s' "${UUID:-}") \
+        --arg path "$path" \
+        --arg alpn "$alpn" \
+        '{
+          log:{loglevel:"warning"},
+          inbounds:[{listen:"127.0.0.1", port:$socks_port, protocol:"socks", settings:{auth:"noauth", udp:true}, tag:"socks-in"}],
+          outbounds:[{
+            protocol:"vless", tag:"xhttp-cdn",
+            settings:{vnext:[{address:$domain, port:$port, users:[{id:$uuid, encryption:"none"}]}]},
+            streamSettings:{
+              network:"xhttp", security:"tls",
+              tlsSettings:{serverName:$domain, alpn:[$alpn]},
+              xhttpSettings:{mode:"packet-up", path:$path}
+            }
+          }]
+        }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
+    mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    umask "$_umask"
+    # The link path segment is the URL-encoded path (only "/" is encoded;
+    # the path validator above already excludes query/fragment characters).
+    link_path="${path//\//%2F}"
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#XHTTP-CDN\n' \
+        "${UUID:-}" "$domain" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path"
+    return 0
+}
+
 show_usage() {
     clear
     msg "${CYAN}======================================================================${NC}"
@@ -76222,6 +76380,61 @@ EOF_SELFTEST_IPT
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray Vision SNI split'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
+    # XHTTP+CDN generator (verification branch): render + cert validation +
+    # client round-trip with a throwaway self-signed cert for the reserved
+    # placeholder cdn.example.invalid. No network, no real domain, no Xray
+    # binary. The expired-cert refusal is covered by the E-leg fixture
+    # (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    if selftest_has jq && selftest_has openssl; then
+        local _cdn_tmp _cdn_link _cdn_listen_pid
+        _cdn_tmp="$tmp/xhttp-cdn"
+        mkdir -p "$_cdn_tmp" || { echo 'FAIL: CDN tmp dir'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/key.pem" -out "$_cdn_tmp/cert.pem" \
+            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
+            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/wrong-key.pem" -out "$_cdn_tmp/wrong-cert.pem" \
+            -days 2 -nodes -subj "/CN=other.example.invalid" \
+            -addext "subjectAltName=DNS:other.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/other-key.pem" -out "$_cdn_tmp/other-cert.pem" \
+            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
+            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
+        ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 ABOX_CDN_LISTEN=0.0.0.0 ABOX_CDN_SKIP_PORT_CHECK=1 \
+        UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/inbound.json" \
+            || { echo 'FAIL: CDN inbound render'; failures=$((failures + 1)); }
+        jq -e '.tag == "xhttp-cdn" and .port == 2083 and .streamSettings.security == "tls" and .streamSettings.xhttpSettings.mode == "packet-up" and .streamSettings.xhttpSettings.path == "/xhttp-cdn" and .streamSettings.tlsSettings.alpn == ["h2"]' "$_cdn_tmp/inbound.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN inbound fields'; failures=$((failures + 1)); }
+        ABOX_CDN_SKIP_PORT_CHECK=1 UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/wrong-cert.pem" "$_cdn_tmp/wrong-key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+            && { echo 'FAIL: CDN wrong-host cert must be refused'; failures=$((failures + 1)); }
+        ABOX_CDN_SKIP_PORT_CHECK=1 UUID=00000000-0000-4000-8000-000000000000 \
+        abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/other-key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+            && { echo 'FAIL: CDN key mismatch must be refused'; failures=$((failures + 1)); }
+        ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 \
+        UUID=00000000-0000-4000-8000-000000000000 \
+        _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client.json") \
+            || { echo 'FAIL: CDN client render'; failures=$((failures + 1)); }
+        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 2083 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
+            || { echo 'FAIL: CDN client fields'; failures=$((failures + 1)); }
+        case "$_cdn_link" in
+            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
+            *) echo 'FAIL: CDN client link'; failures=$((failures + 1)); ;;
+        esac
+        if selftest_has python3 && { command -v ss >/dev/null 2>&1 || command -v netstat >/dev/null 2>&1; }; then
+            python3 -c 'import socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 2083)); s.listen(1); time.sleep(30)' &
+            _cdn_listen_pid=$!
+            sleep 1
+            ABOX_CDN_SKIP_PORT_CHECK= UUID=00000000-0000-4000-8000-000000000000 \
+            abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/refused.json" 2>/dev/null \
+                && { echo 'FAIL: CDN busy port 2083 must be refused'; failures=$((failures + 1)); }
+            kill "$_cdn_listen_pid" 2>/dev/null || true
+            wait "$_cdn_listen_pid" 2>/dev/null || true
+        else
+            selftest_note 'CDN port-conflict check skipped (no python3 or no ss/netstat)'
+        fi
+    else
+        selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
+    fi
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"

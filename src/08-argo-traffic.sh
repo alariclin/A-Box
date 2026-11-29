@@ -4577,6 +4577,11 @@ EOF_SVC
     # prune failure must not fail the deploy.
     _prune_standalone_links xray || true
     commit_deployment_transaction
+    # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
+    # committed (never on mere nomination). Best-effort: a save failure must
+    # not fail a committed deploy.
+    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -5135,6 +5140,11 @@ EOF_SVC
     fi
     setup_geo_cron
     commit_deployment_transaction
+    # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
+    # committed (never on mere nomination). Best-effort: a save failure must
+    # not fail a committed deploy.
+    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the

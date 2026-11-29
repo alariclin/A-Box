@@ -14,7 +14,6 @@ api.apache.org
 api.archlinux.org
 api.arm.com
 api.azure.com
-api.bing.com
 api.boost.org
 api.bosch.com
 api.broadcom.com
@@ -62,7 +61,6 @@ api.linuxfoundation.org
 api.llvm.org
 api.lua.org
 api.mariadb.org
-api.microsoft.com
 api.mongodb.com
 api.mysql.com
 api.netbsd.org
@@ -123,7 +121,6 @@ assets.apache.org
 assets.archlinux.org
 assets.arm.com
 assets.azure.com
-assets.bing.com
 assets.boost.org
 assets.bosch.com
 assets.broadcom.com
@@ -171,7 +168,6 @@ assets.linuxfoundation.org
 assets.llvm.org
 assets.lua.org
 assets.mariadb.org
-assets.microsoft.com
 assets.mongodb.com
 assets.mysql.com
 assets.netbsd.org
@@ -223,7 +219,6 @@ assets.worldbank.org
 assets.wto.org
 atlas.ripe.net
 azure.com
-bing.com
 blog.almalinux.org
 blog.alpinelinux.org
 blog.amd.com
@@ -231,7 +226,6 @@ blog.apache.org
 blog.archlinux.org
 blog.arm.com
 blog.azure.com
-blog.bing.com
 blog.boost.org
 blog.bosch.com
 blog.broadcom.com
@@ -279,7 +273,6 @@ blog.linuxfoundation.org
 blog.llvm.org
 blog.lua.org
 blog.mariadb.org
-blog.microsoft.com
 blog.mongodb.com
 blog.mozilla.org
 blog.mysql.com
@@ -342,7 +335,6 @@ cdn.apache.org
 cdn.archlinux.org
 cdn.arm.com
 cdn.azure.com
-cdn.bing.com
 cdn.boost.org
 cdn.bosch.com
 cdn.broadcom.com
@@ -391,7 +383,6 @@ cdn.linuxfoundation.org
 cdn.llvm.org
 cdn.lua.org
 cdn.mariadb.org
-cdn.microsoft.com
 cdn.mongodb.com
 cdn.mysql.com
 cdn.netbsd.org
@@ -454,7 +445,6 @@ community.apache.org
 community.archlinux.org
 community.arm.com
 community.azure.com
-community.bing.com
 community.boost.org
 community.bosch.com
 community.broadcom.com
@@ -502,7 +492,6 @@ community.linuxfoundation.org
 community.llvm.org
 community.lua.org
 community.mariadb.org
-community.microsoft.com
 community.mongodb.com
 community.mysql.com
 community.netbsd.org
@@ -567,7 +556,6 @@ developer.apache.org
 developer.archlinux.org
 developer.arm.com
 developer.azure.com
-developer.bing.com
 developer.boost.org
 developer.bosch.com
 developer.broadcom.com
@@ -615,7 +603,6 @@ developer.linuxfoundation.org
 developer.llvm.org
 developer.lua.org
 developer.mariadb.org
-developer.microsoft.com
 developer.mongodb.com
 developer.mozilla.org
 developer.mysql.com
@@ -673,7 +660,6 @@ developers.apache.org
 developers.archlinux.org
 developers.arm.com
 developers.azure.com
-developers.bing.com
 developers.boost.org
 developers.bosch.com
 developers.broadcom.com
@@ -721,7 +707,6 @@ developers.linuxfoundation.org
 developers.llvm.org
 developers.lua.org
 developers.mariadb.org
-developers.microsoft.com
 developers.mongodb.com
 developers.mysql.com
 developers.netbsd.org
@@ -778,7 +763,6 @@ doc.apache.org
 doc.archlinux.org
 doc.arm.com
 doc.azure.com
-doc.bing.com
 doc.boost.org
 doc.bosch.com
 doc.broadcom.com
@@ -826,7 +810,6 @@ doc.linuxfoundation.org
 doc.llvm.org
 doc.lua.org
 doc.mariadb.org
-doc.microsoft.com
 doc.mongodb.com
 doc.mysql.com
 doc.netbsd.org
@@ -883,7 +866,6 @@ docs.apache.org
 docs.archlinux.org
 docs.arm.com
 docs.azure.com
-docs.bing.com
 docs.boost.org
 docs.bosch.com
 docs.broadcom.com
@@ -932,7 +914,6 @@ docs.linuxfoundation.org
 docs.llvm.org
 docs.lua.org
 docs.mariadb.org
-docs.microsoft.com
 docs.mongodb.com
 docs.mysql.com
 docs.netbsd.org
@@ -991,7 +972,6 @@ download.apache.org
 download.archlinux.org
 download.arm.com
 download.azure.com
-download.bing.com
 download.boost.org
 download.bosch.com
 download.broadcom.com
@@ -1039,7 +1019,6 @@ download.linuxfoundation.org
 download.llvm.org
 download.lua.org
 download.mariadb.org
-download.microsoft.com
 download.mongodb.com
 download.mysql.com
 download.netbsd.org
@@ -1096,7 +1075,6 @@ downloads.apache.org
 downloads.archlinux.org
 downloads.arm.com
 downloads.azure.com
-downloads.bing.com
 downloads.boost.org
 downloads.bosch.com
 downloads.broadcom.com
@@ -1144,7 +1122,6 @@ downloads.linuxfoundation.org
 downloads.llvm.org
 downloads.lua.org
 downloads.mariadb.org
-downloads.microsoft.com
 downloads.mongodb.com
 downloads.mysql.com
 downloads.netbsd.org
@@ -1208,7 +1185,6 @@ events.apache.org
 events.archlinux.org
 events.arm.com
 events.azure.com
-events.bing.com
 events.boost.org
 events.bosch.com
 events.broadcom.com
@@ -1255,7 +1231,6 @@ events.linuxfoundation.org
 events.llvm.org
 events.lua.org
 events.mariadb.org
-events.microsoft.com
 events.mongodb.com
 events.mysql.com
 events.netbsd.org
@@ -1313,7 +1288,6 @@ files.apache.org
 files.archlinux.org
 files.arm.com
 files.azure.com
-files.bing.com
 files.boost.org
 files.bosch.com
 files.broadcom.com
@@ -1361,7 +1335,6 @@ files.linuxfoundation.org
 files.llvm.org
 files.lua.org
 files.mariadb.org
-files.microsoft.com
 files.mongodb.com
 files.mysql.com
 files.netbsd.org
@@ -1418,7 +1391,6 @@ forum.apache.org
 forum.archlinux.org
 forum.arm.com
 forum.azure.com
-forum.bing.com
 forum.boost.org
 forum.bosch.com
 forum.broadcom.com
@@ -1466,7 +1438,6 @@ forum.linuxfoundation.org
 forum.llvm.org
 forum.lua.org
 forum.mariadb.org
-forum.microsoft.com
 forum.mongodb.com
 forum.mysql.com
 forum.netbsd.org
@@ -1523,7 +1494,6 @@ forums.apache.org
 forums.archlinux.org
 forums.arm.com
 forums.azure.com
-forums.bing.com
 forums.boost.org
 forums.bosch.com
 forums.broadcom.com
@@ -1571,7 +1541,6 @@ forums.linuxfoundation.org
 forums.llvm.org
 forums.lua.org
 forums.mariadb.org
-forums.microsoft.com
 forums.mongodb.com
 forums.mysql.com
 forums.netbsd.org
@@ -1638,7 +1607,6 @@ help.apache.org
 help.archlinux.org
 help.arm.com
 help.azure.com
-help.bing.com
 help.boost.org
 help.bosch.com
 help.broadcom.com
@@ -1686,7 +1654,6 @@ help.linuxfoundation.org
 help.llvm.org
 help.lua.org
 help.mariadb.org
-help.microsoft.com
 help.mongodb.com
 help.mysql.com
 help.netbsd.org
@@ -1747,6 +1714,7 @@ imf.org
 intel.com
 iso.org
 itu.int
+jetbrains.com
 juniper.net
 kde.org
 kernel.org
@@ -1757,7 +1725,6 @@ learn.apache.org
 learn.archlinux.org
 learn.arm.com
 learn.azure.com
-learn.bing.com
 learn.boost.org
 learn.bosch.com
 learn.broadcom.com
@@ -1805,7 +1772,6 @@ learn.linuxfoundation.org
 learn.llvm.org
 learn.lua.org
 learn.mariadb.org
-learn.microsoft.com
 learn.mongodb.com
 learn.mysql.com
 learn.netbsd.org
@@ -1868,7 +1834,6 @@ manual.apache.org
 manual.archlinux.org
 manual.arm.com
 manual.azure.com
-manual.bing.com
 manual.boost.org
 manual.bosch.com
 manual.broadcom.com
@@ -1916,7 +1881,6 @@ manual.linuxfoundation.org
 manual.llvm.org
 manual.lua.org
 manual.mariadb.org
-manual.microsoft.com
 manual.mongodb.com
 manual.mysql.com
 manual.netbsd.org
@@ -1967,7 +1931,6 @@ manual.windows.com
 manual.worldbank.org
 manual.wto.org
 mariadb.org
-microsoft.com
 mirror.almalinux.org
 mirror.alpinelinux.org
 mirror.amd.com
@@ -1975,7 +1938,6 @@ mirror.apache.org
 mirror.archlinux.org
 mirror.arm.com
 mirror.azure.com
-mirror.bing.com
 mirror.boost.org
 mirror.bosch.com
 mirror.broadcom.com
@@ -2023,7 +1985,6 @@ mirror.linuxfoundation.org
 mirror.llvm.org
 mirror.lua.org
 mirror.mariadb.org
-mirror.microsoft.com
 mirror.mongodb.com
 mirror.mysql.com
 mirror.netbsd.org
@@ -2080,7 +2041,6 @@ mirrors.apache.org
 mirrors.archlinux.org
 mirrors.arm.com
 mirrors.azure.com
-mirrors.bing.com
 mirrors.boost.org
 mirrors.bosch.com
 mirrors.broadcom.com
@@ -2128,7 +2088,6 @@ mirrors.linuxfoundation.org
 mirrors.llvm.org
 mirrors.lua.org
 mirrors.mariadb.org
-mirrors.microsoft.com
 mirrors.mongodb.com
 mirrors.mysql.com
 mirrors.netbsd.org
@@ -2188,7 +2147,6 @@ news.apache.org
 news.archlinux.org
 news.arm.com
 news.azure.com
-news.bing.com
 news.boost.org
 news.bosch.com
 news.broadcom.com
@@ -2235,7 +2193,6 @@ news.linuxfoundation.org
 news.llvm.org
 news.lua.org
 news.mariadb.org
-news.microsoft.com
 news.mongodb.com
 news.mysql.com
 news.netbsd.org
@@ -2306,7 +2263,6 @@ packages.apache.org
 packages.archlinux.org
 packages.arm.com
 packages.azure.com
-packages.bing.com
 packages.boost.org
 packages.bosch.com
 packages.broadcom.com
@@ -2354,7 +2310,6 @@ packages.linuxfoundation.org
 packages.llvm.org
 packages.lua.org
 packages.mariadb.org
-packages.microsoft.com
 packages.mongodb.com
 packages.mysql.com
 packages.netbsd.org
@@ -2414,7 +2369,6 @@ pkg.apache.org
 pkg.archlinux.org
 pkg.arm.com
 pkg.azure.com
-pkg.bing.com
 pkg.boost.org
 pkg.bosch.com
 pkg.broadcom.com
@@ -2463,7 +2417,6 @@ pkg.linuxfoundation.org
 pkg.llvm.org
 pkg.lua.org
 pkg.mariadb.org
-pkg.microsoft.com
 pkg.mongodb.com
 pkg.mysql.com
 pkg.netbsd.org
@@ -2520,7 +2473,6 @@ portal.apache.org
 portal.archlinux.org
 portal.arm.com
 portal.azure.com
-portal.bing.com
 portal.boost.org
 portal.bosch.com
 portal.broadcom.com
@@ -2567,7 +2519,6 @@ portal.linuxfoundation.org
 portal.llvm.org
 portal.lua.org
 portal.mariadb.org
-portal.microsoft.com
 portal.mongodb.com
 portal.mysql.com
 portal.netbsd.org
@@ -2633,7 +2584,6 @@ registry.apache.org
 registry.archlinux.org
 registry.arm.com
 registry.azure.com
-registry.bing.com
 registry.boost.org
 registry.bosch.com
 registry.broadcom.com
@@ -2681,7 +2631,6 @@ registry.linuxfoundation.org
 registry.llvm.org
 registry.lua.org
 registry.mariadb.org
-registry.microsoft.com
 registry.mongodb.com
 registry.mysql.com
 registry.netbsd.org
@@ -2738,7 +2687,6 @@ repo.apache.org
 repo.archlinux.org
 repo.arm.com
 repo.azure.com
-repo.bing.com
 repo.boost.org
 repo.bosch.com
 repo.broadcom.com
@@ -2786,7 +2734,6 @@ repo.linuxfoundation.org
 repo.llvm.org
 repo.lua.org
 repo.mariadb.org
-repo.microsoft.com
 repo.mongodb.com
 repo.mysql.com
 repo.netbsd.org
@@ -2843,7 +2790,6 @@ resources.apache.org
 resources.archlinux.org
 resources.arm.com
 resources.azure.com
-resources.bing.com
 resources.boost.org
 resources.bosch.com
 resources.broadcom.com
@@ -2891,7 +2837,6 @@ resources.linuxfoundation.org
 resources.llvm.org
 resources.lua.org
 resources.mariadb.org
-resources.microsoft.com
 resources.mongodb.com
 resources.mysql.com
 resources.netbsd.org
@@ -2955,7 +2900,6 @@ security.apache.org
 security.archlinux.org
 security.arm.com
 security.azure.com
-security.bing.com
 security.boost.org
 security.bosch.com
 security.broadcom.com
@@ -3003,7 +2947,6 @@ security.linuxfoundation.org
 security.llvm.org
 security.lua.org
 security.mariadb.org
-security.microsoft.com
 security.mongodb.com
 security.mysql.com
 security.netbsd.org
@@ -3061,7 +3004,6 @@ service.apache.org
 service.archlinux.org
 service.arm.com
 service.azure.com
-service.bing.com
 service.boost.org
 service.bosch.com
 service.broadcom.com
@@ -3108,7 +3050,6 @@ service.linuxfoundation.org
 service.llvm.org
 service.lua.org
 service.mariadb.org
-service.microsoft.com
 service.mongodb.com
 service.mysql.com
 service.netbsd.org
@@ -3165,7 +3106,6 @@ services.apache.org
 services.archlinux.org
 services.arm.com
 services.azure.com
-services.bing.com
 services.boost.org
 services.bosch.com
 services.broadcom.com
@@ -3212,7 +3152,6 @@ services.linuxfoundation.org
 services.llvm.org
 services.lua.org
 services.mariadb.org
-services.microsoft.com
 services.mongodb.com
 services.mysql.com
 services.netbsd.org
@@ -3263,6 +3202,7 @@ services.windows.com
 services.worldbank.org
 services.wto.org
 siemens.com
+slack.com
 sony.com
 source.android.com
 spring.io
@@ -3275,7 +3215,6 @@ static.apache.org
 static.archlinux.org
 static.arm.com
 static.azure.com
-static.bing.com
 static.boost.org
 static.bosch.com
 static.broadcom.com
@@ -3323,7 +3262,6 @@ static.linuxfoundation.org
 static.llvm.org
 static.lua.org
 static.mariadb.org
-static.microsoft.com
 static.mongodb.com
 static.mysql.com
 static.netbsd.org
@@ -3380,7 +3318,6 @@ status.apache.org
 status.archlinux.org
 status.arm.com
 status.azure.com
-status.bing.com
 status.boost.org
 status.bosch.com
 status.broadcom.com
@@ -3428,7 +3365,6 @@ status.linuxfoundation.org
 status.llvm.org
 status.lua.org
 status.mariadb.org
-status.microsoft.com
 status.mongodb.com
 status.mysql.com
 status.netbsd.org
@@ -3488,7 +3424,6 @@ support.apache.org
 support.archlinux.org
 support.arm.com
 support.azure.com
-support.bing.com
 support.boost.org
 support.bosch.com
 support.broadcom.com
@@ -3536,7 +3471,6 @@ support.linuxfoundation.org
 support.llvm.org
 support.lua.org
 support.mariadb.org
-support.microsoft.com
 support.mongodb.com
 support.mozilla.org
 support.mysql.com
@@ -3587,6 +3521,7 @@ support.who.int
 support.windows.com
 support.worldbank.org
 support.wto.org
+terraform.io
 training.almalinux.org
 training.alpinelinux.org
 training.amd.com
@@ -3594,7 +3529,6 @@ training.apache.org
 training.archlinux.org
 training.arm.com
 training.azure.com
-training.bing.com
 training.boost.org
 training.bosch.com
 training.broadcom.com
@@ -3642,7 +3576,6 @@ training.linuxfoundation.org
 training.llvm.org
 training.lua.org
 training.mariadb.org
-training.microsoft.com
 training.mongodb.com
 training.mysql.com
 training.netbsd.org
@@ -3705,7 +3638,6 @@ updates.apache.org
 updates.archlinux.org
 updates.arm.com
 updates.azure.com
-updates.bing.com
 updates.boost.org
 updates.bosch.com
 updates.broadcom.com
@@ -3753,7 +3685,6 @@ updates.linuxfoundation.org
 updates.llvm.org
 updates.lua.org
 updates.mariadb.org
-updates.microsoft.com
 updates.mongodb.com
 updates.mysql.com
 updates.netbsd.org
@@ -3827,11 +3758,11 @@ www.archlinux.org
 www.arin.net
 www.arm.com
 www.asus.com
+www.auckland.ac.nz
 www.australia.gov.au
 www.autodesk.com
 www.azure.com
 www.berkeley.edu
-www.bing.com
 www.boost.org
 www.bosch.com
 www.broadcom.com
@@ -3914,6 +3845,7 @@ www.isoc.org
 www.itu.int
 www.japan.go.jp
 www.jenkins.io
+www.jetbrains.com
 www.juniper.net
 www.kaist.ac.kr
 www.kde.org
@@ -3936,8 +3868,8 @@ www.manrs.org
 www.mariadb.org
 www.mathworks.com
 www.measurementlab.net
-www.microsoft.com
 www.mit.edu
+www.monash.edu
 www.mongodb.com
 www.mozilla.org
 www.mysql.com
@@ -4023,7 +3955,9 @@ www.stanford.edu
 www.statuspage.io
 www.suse.com
 www.swift.org
+www.sydney.edu.au
 www.tcpdump.org
+www.ti.com
 www.toshiba.com
 www.traefik.io
 www.tum.de
@@ -4037,6 +3971,7 @@ www.unesco.org
 www.uni-heidelberg.de
 www.unicode.org
 www.unimelb.edu.au
+www.unsw.edu.au
 www.usgs.gov
 www.utoronto.ca
 www.videolan.org
@@ -4060,7 +3995,6 @@ www2.apache.org
 www2.archlinux.org
 www2.arm.com
 www2.azure.com
-www2.bing.com
 www2.boost.org
 www2.bosch.com
 www2.broadcom.com
@@ -4107,7 +4041,6 @@ www2.linuxfoundation.org
 www2.llvm.org
 www2.lua.org
 www2.mariadb.org
-www2.microsoft.com
 www2.mongodb.com
 www2.mysql.com
 www2.netbsd.org

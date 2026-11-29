@@ -528,25 +528,6 @@ sni_probe_candidate_tier() {
     printf '%s\n' "$tier"
 }
 
-sni_verified_amazon_fallback() {
-    local fallback='www.amazon.com' tier=''
-    tier=$(sni_probe_candidate_tier "$fallback" 2>/dev/null) || tier='N'
-    case "$tier" in
-        A|B|C)
-            printf '[SNI auto] Amazon fallback passed TLS 1.3, h2, and certificate SAN checks.\n' >&2
-            printf '%s\n' "$fallback"
-            ;;
-        R)
-            printf '[SNI auto] Amazon fallback passed TLS 1.3, h2, and certificate SAN checks, but its CDN/shared-edge risk is elevated; using it only as a fallback.\n' >&2
-            printf '%s\n' "$fallback"
-            ;;
-        *)
-            printf '[SNI auto] Amazon fallback failed or could not complete TLS 1.3/h2/SAN verification; no automatic SNI will be selected.\n' >&2
-            return 1
-            ;;
-    esac
-}
-
 prompt_reality_sni() {
     local label="$1" port="$2" default_sni input answer prompt warned custom_tier dns_rc
     default_sni=$(default_sni_for_port "$port")

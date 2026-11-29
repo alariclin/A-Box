@@ -113,13 +113,24 @@ pre_install_setup() {
     valid_interface_name "$INGRESS_IF" || die "$(tr_msg pi_bad_iface)"
     GLOBAL_PUBLIC_IP=$(refresh_public_ip)
 
-    # Resolve one SNI per REALITY deployment. Amazon is used only after a live
-    # TLS 1.3, HTTP/2 ALPN, and certificate-SAN check. If neither a preferred
-    # candidate nor the fallback can be verified, interactive setup asks for a
-    # manually entered SNI; the one-click path fails closed.
+    # Resolve one SNI per REALITY deployment. There is no built-in substitute
+    # name: if no library candidate qualifies and no saved target reverifies,
+    # the selector returns nonzero and interactive setup asks for a manually
+    # entered SNI; the one-click path fails closed. An explicitly requested
+    # SNI (ABOX_SNI_EXPLICIT) that fails verification stops the deploy
+    # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
+        # Explicit choice failed inside the selector (the selector already
+        # explained why): stop here instead of falling through to the
+        # interactive prompt, which would deploy a different name behind
+        # the operator's back. The check compares output to input because
+        # the selector runs in a command substitution (its globals do not
+        # survive into this shell).
+        if [[ -n "${ABOX_SNI_EXPLICIT:-}" && "$ABOX_AUTO_SNI_SELECTED" != "$ABOX_SNI_EXPLICIT" ]]; then
+            return 1
+        fi
         if valid_sni "$ABOX_AUTO_SNI_SELECTED"; then
             msg "$(tprintf pi_sni_ok "$ABOX_AUTO_SNI_SELECTED")"
         else
@@ -4177,6 +4188,8 @@ deploy_xray_trojan_landing() {
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-xray}" "$(tprintf sl_node_port 'Trojan-Reality (Xray)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     # N1: trojan-path REALITY notice (trojan-variant mihomo line; no YAML here).
     show_reality_mlkem_notice 0 1
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
@@ -4420,6 +4433,8 @@ EOF_SVC
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-sb}" "$(tprintf sl_node_port 'Trojan-Reality (sing-box)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
@@ -4706,6 +4721,8 @@ EOF_SVC
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-tuic}" "$(tprintf sl_node_port 'TUIC' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: tuic" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -5196,6 +5213,8 @@ EOF_SVC
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-anytls}" "$(tprintf sl_node_port 'AnyTLS-Reality' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -5476,6 +5495,8 @@ EOF_SVC
     msg "Clash: - {name: \"ShadowTLS\", type: ss, server: ${pub_ip}, port: ${port}, cipher: 2022-blake3-aes-128-gcm, password: ${yq_inner}, plugin: shadow-tls, client-fingerprint: chrome, plugin-opts: {host: ${yq_sni}, password: ${yq_pass}, version: 3}}"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-shadowtls}" "$(tprintf sl_node_port 'ShadowTLS' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: shadowtls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node

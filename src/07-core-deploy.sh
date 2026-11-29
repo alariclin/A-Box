@@ -830,9 +830,18 @@ _vless_enc_apply_inbounds() {
     return 0
 }
 
+# Item2: open one ENC port, propagating failure. The subshell keeps
+# allowPort's die (exit) from killing the interactive process, while
+# the helper itself returns the subshell's exit code so the caller
+# can fail the operation instead of reporting success.
+allow_enc_tcp_if_present() {
+    [[ -n "${1:-}" ]] || return 0
+    ( allowPort "$1" tcp )       # last command: keep its exit code
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
-# .env flag + registries + subscription refresh. Prints the two new
-# ports and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
+# .env flag + registries + subscription refresh. Prints the enabled
+# ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
 # live config is untouched on failure).
 vless_enc_enable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
@@ -847,10 +856,20 @@ vless_enc_enable() {
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
-    # Firewall: TCP on both ENC ports. Best-effort after the restart,
-    # so a firewall failure does not roll back a live config.
-    [[ -n "${VLESS_ENC_PORT:-}" ]] && ( allowPort "$VLESS_ENC_PORT" tcp ) || true
-    [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && ( allowPort "$VLESS_ENC_XHTTP_PORT" tcp ) || true
+    # Item2: only the ENC inbounds actually built from the live config
+    # get a firewall opening and a mention in the success message. The
+    # XHTTP port variable may still hold a stale default (e.g. 47361)
+    # when no live xhttp inbound exists, so "variable non-empty" must
+    # not stand in for "xhttp-enc inbound was generated and enabled".
+    local _has_xhttp_enc=0
+    printf '%s' "$_arr" | jq -e 'any(.[]; .tag == "xhttp-enc")' >/dev/null 2>&1 && _has_xhttp_enc=1
+    # Firewall: TCP on the ENC ports actually enabled. A failure is no
+    # longer best-effort: it returns non-zero and the success message
+    # below is never printed.
+    allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+    if (( _has_xhttp_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+    fi
     VLESS_ENC='1'
     env_set_value VLESS_ENC '1' || true
     env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
@@ -862,7 +881,11 @@ vless_enc_enable() {
         users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
     done
     refresh_subscription_after_deploy || true
-    msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    else
+        msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
+    fi
     msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
     return 0
 }

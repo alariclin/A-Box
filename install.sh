@@ -10518,12 +10518,18 @@ tr_msg() {
         fa:vless_enc_note) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): دو لینک زیر از inboundهای رمزگذاری‌شده جداگانه استفاده می‌کنند و به کلاینت Xray 26.11.9+ نیاز دارند؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
         zh-tw:vless_enc_note) echo '原生加密（僅 Xray 用戶端）：以下兩個連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
         ja:vless_enc_note) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記の 2 リンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
-        zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s，XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
-        en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s, XHTTP-ENC port %s (Xray clients only).' ;;
-        ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s, порт XHTTP-ENC %s (только клиенты Xray).' ;;
-        fa:vless_enc_enabled) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
-        zh-tw:vless_enc_enabled) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
-        ja:vless_enc_enabled) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled) echo '原生加密已啟用：Vision-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_enabled_with_xhttp) echo '原生加密已启用：Vision-ENC 端口 %s，XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled_with_xhttp) echo 'Native encryption enabled: Vision-ENC port %s, XHTTP-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled_with_xhttp) echo 'Нативное шифрование включено: порт Vision-ENC %s, порт XHTTP-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled_with_xhttp) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled_with_xhttp) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled_with_xhttp) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -21712,6 +21718,14 @@ allowPort() {
             return 0
             ;;
     esac
+    # Item2: the --vless-enc CLI path never runs init_system_environment()
+    # (menu path only) and the 06 assignment lives inside the
+    # socket_probe.sh heredoc, so IPT/IPT6 may be unset here under
+    # `set -u`. Lazily initialise on the shared iptables path, keeping
+    # any existing non-empty value and the /sbin fallback. This is not
+    # an availability proof: the v6 checks below still run.
+    : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
+    : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
     # R3C6-08: when the host has IPv6, the v6 rule is required, not
     # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
@@ -29386,9 +29400,18 @@ _vless_enc_apply_inbounds() {
     return 0
 }
 
+# Item2: open one ENC port, propagating failure. The subshell keeps
+# allowPort's die (exit) from killing the interactive process, while
+# the helper itself returns the subshell's exit code so the caller
+# can fail the operation instead of reporting success.
+allow_enc_tcp_if_present() {
+    [[ -n "${1:-}" ]] || return 0
+    ( allowPort "$1" tcp )       # last command: keep its exit code
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
-# .env flag + registries + subscription refresh. Prints the two new
-# ports and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
+# .env flag + registries + subscription refresh. Prints the enabled
+# ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
 # live config is untouched on failure).
 vless_enc_enable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
@@ -29403,10 +29426,20 @@ vless_enc_enable() {
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
-    # Firewall: TCP on both ENC ports. Best-effort after the restart,
-    # so a firewall failure does not roll back a live config.
-    [[ -n "${VLESS_ENC_PORT:-}" ]] && ( allowPort "$VLESS_ENC_PORT" tcp ) || true
-    [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && ( allowPort "$VLESS_ENC_XHTTP_PORT" tcp ) || true
+    # Item2: only the ENC inbounds actually built from the live config
+    # get a firewall opening and a mention in the success message. The
+    # XHTTP port variable may still hold a stale default (e.g. 47361)
+    # when no live xhttp inbound exists, so "variable non-empty" must
+    # not stand in for "xhttp-enc inbound was generated and enabled".
+    local _has_xhttp_enc=0
+    printf '%s' "$_arr" | jq -e 'any(.[]; .tag == "xhttp-enc")' >/dev/null 2>&1 && _has_xhttp_enc=1
+    # Firewall: TCP on the ENC ports actually enabled. A failure is no
+    # longer best-effort: it returns non-zero and the success message
+    # below is never printed.
+    allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+    if (( _has_xhttp_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+    fi
     VLESS_ENC='1'
     env_set_value VLESS_ENC '1' || true
     env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
@@ -29418,7 +29451,11 @@ vless_enc_enable() {
         users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
     done
     refresh_subscription_after_deploy || true
-    msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    else
+        msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
+    fi
     msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
     return 0
 }

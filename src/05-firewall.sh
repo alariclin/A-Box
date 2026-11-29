@@ -1280,6 +1280,14 @@ allowPort() {
             return 0
             ;;
     esac
+    # Item2: the --vless-enc CLI path never runs init_system_environment()
+    # (menu path only) and the 06 assignment lives inside the
+    # socket_probe.sh heredoc, so IPT/IPT6 may be unset here under
+    # `set -u`. Lazily initialise on the shared iptables path, keeping
+    # any existing non-empty value and the /sbin fallback. This is not
+    # an availability proof: the v6 checks below still run.
+    : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
+    : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
     # R3C6-08: when the host has IPv6, the v6 rule is required, not
     # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6

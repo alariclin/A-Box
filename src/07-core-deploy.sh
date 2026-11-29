@@ -5510,6 +5510,209 @@ EOF_SVC
 CLOUDFLARED_VERSION='2026.10.2'
 CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
 CLOUDFLARED_SHA256_ARM64='b7e55b4d9702c2ab5f8348f780bb1db044527fc555367714c78e0595750a4665'
+# Item 3 (Argo gate 3): the administrator-selected cloudflared target.
+# The version file records the target an administrator chose (via upa or
+# explicit registration); it is the ONLY override install_cloudflared
+# reads. A plain install never writes it (Q4). The override digests below
+# are the vetted list (Q2.3): each value is copied from the publisher's
+# release notes ("SHA256 Checksums" on the release page,
+# https://github.com/cloudflare/cloudflared/releases/tag/<ver>) and
+# cross-checked against a download of the release asset; the 2026.10.2
+# values reproduce the compile-time pin exactly, which validates the
+# method. A new entry needs both checks plus code review -- never copy a
+# digest from an unverified mirror or a single download.
+ABOX_CF_VERSION_FILE='/etc/ddr/.abox-cloudflared-version'
+ABOX_CF_BIN='/usr/local/bin/cloudflared'
+ABOX_CF_OWNED_FILE='/etc/ddr/.abox-cloudflared-owned'
+CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281'
+
+# Trusted SHA-256 for (version, arch). Prints the digest, rc 0; rc 1 when
+# the version has no vetted entry -- callers must refuse, never proceed
+# on TLS alone.
+_cf_trusted_sha256() { # $1=version $2=arch
+    case "${1:-}:${2:-}" in
+        2026.10.2:amd64) printf '%s' "$CLOUDFLARED_SHA256_AMD64" ;;
+        2026.10.2:arm64) printf '%s' "$CLOUDFLARED_SHA256_ARM64" ;;
+        2026.11.2:amd64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64" ;;
+        2026.11.2:arm64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prepare the state directory (dirname of ABOX_CF_VERSION_FILE): it must
+# be a real, non-symlink, writable directory; missing dirs are created.
+# Refuses before any binary is touched. rc 0 ok, 1 unsafe/unwritable.
+_cf_state_dir_prepare() {
+    local _dir
+    _dir=$(dirname -- "$ABOX_CF_VERSION_FILE")
+    [[ ! -L "$_dir" ]] || return 1
+    if [[ -e "$_dir" && ! -d "$_dir" ]]; then return 1; fi
+    if [[ ! -d "$_dir" ]]; then
+        mkdir -p -- "$_dir" || return 1
+    fi
+    [[ -d "$_dir" && ! -L "$_dir" && -w "$_dir" ]] || return 1
+    return 0
+}
+
+# One lock for all cloudflared state (install, upa, register, cleanup):
+# the lock file lives next to the version file so tests can redirect it
+# with ABOX_CF_VERSION_FILE. flock -n: contention fails fast instead of
+# interleaving writes. Re-entrant in-process (a held fd short-circuits).
+# Callers prepare the state dir first; the lock itself only opens the file.
+_CF_STATE_LOCK_FD=''
+_cf_state_lock_file() {
+    printf '%s' "$(dirname -- "$ABOX_CF_VERSION_FILE")/.abox-cloudflared.lock"
+}
+_cf_lock_acquire() {
+    if [[ -n "${_CF_STATE_LOCK_FD:-}" ]] && [[ -e "/proc/$$/fd/${_CF_STATE_LOCK_FD}" ]]; then return 0; fi
+    local _lock_file
+    _lock_file=$(_cf_state_lock_file)
+    exec {_CF_STATE_LOCK_FD}>"$_lock_file" || return 1
+    flock -n "$_CF_STATE_LOCK_FD" || { exec {_CF_STATE_LOCK_FD}>&-; _CF_STATE_LOCK_FD=''; return 1; }
+    return 0
+}
+_cf_lock_release() {
+    [[ -n "${_CF_STATE_LOCK_FD:-}" ]] || return 0
+    flock -u "$_CF_STATE_LOCK_FD" 2>/dev/null || true
+    exec {_CF_STATE_LOCK_FD}>&- 2>/dev/null || true
+    _CF_STATE_LOCK_FD=''
+    return 0
+}
+
+# Strict target read. Prints the version, rc 0; rc 1 when the file is
+# absent (no override); rc 2 when it is present but unusable (symlink,
+# malformed, multi-line, empty, unreadable, or under a symlinked dir).
+# Never coerces whitespace or joins lines: a damaged file is an error,
+# not a fallback.
+_cf_read_target() {
+    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 1
+    local _dir
+    _dir=$(dirname -- "$ABOX_CF_VERSION_FILE")
+    [[ ! -L "$_dir" ]] || return 2
+    [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 2
+    [[ -r "$ABOX_CF_VERSION_FILE" ]] || return 2
+    local _line='' _n=0 _v=''
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _n=$((_n + 1))
+        [[ "$_n" == 1 ]] || return 2
+        [[ "$_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
+        _v="$_line"
+    done < "$ABOX_CF_VERSION_FILE"
+    [[ "$_n" == 1 ]] || return 2
+    printf '%s' "$_v"
+}
+
+# Resolve the effective install target. Prints "<version> <source>"
+# (source is "pin" or "override") on stdout, rc 0; rc 1 when the version
+# file is present but invalid. A valid override below the pin is warned
+# about (stderr) and ignored, so a stale file can never hold back a
+# security update. Warnings go to stderr so stdout stays machine-readable.
+_cf_effective_target() {
+    local _ov='' _rc=0 _cmp=''
+    _ov=$(_cf_read_target); _rc=$?
+    if (( _rc == 1 )); then
+        printf '%s %s' "$CLOUDFLARED_VERSION" 'pin'
+        return 0
+    fi
+    if (( _rc == 2 )); then return 1; fi
+    _cmp=$(core_version_compare "$_ov" "$CLOUDFLARED_VERSION") || return 1
+    if [[ "$_cmp" == '-1' ]]; then
+        msg "$(tprintf cf_override_below_pin "$_ov" "$CLOUDFLARED_VERSION")" >&2
+        printf '%s %s' "$CLOUDFLARED_VERSION" 'pin'
+        return 0
+    fi
+    printf '%s %s' "$_ov" 'override'
+}
+
+# Record a target version. Caller MUST hold the state lock. Validates the
+# format, prepares the state dir, then commits via install_file_atomically
+# (same-dir staging, mode 0600, atomic rename). rc 0 ok, 1 on any failure.
+_cf_target_set() { # $1=version
+    local _ver="${1:-}" _tmp=''
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    _cf_state_dir_prepare || return 1
+    _tmp=$(mktemp /tmp/A-Box-cf-target.XXXXXX) || return 1
+    printf '%s\n' "$_ver" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_CF_VERSION_FILE" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+    return 0
+}
+
+# Remove the recorded target (full uninstall / full cleanup only).
+# No-op when nothing is recorded. Acquires the state lock itself.
+# rc 0 removed-or-absent, 1 on failure (lock busy or removal unverified).
+_cf_target_clear() {
+    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
+    _cf_lock_acquire || return 1
+    rm -f -- "$ABOX_CF_VERSION_FILE" || { _cf_lock_release; return 1; }
+    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then _cf_lock_release; return 1; fi
+    _cf_lock_release
+    return 0
+}
+
+# Installed binary's self-reported version. Prints it, rc 0; rc 1 when
+# the binary is missing or its --version output has no X.Y.Z.
+_cf_installed_version() {
+    [[ -x "$ABOX_CF_BIN" ]] || return 1
+    local _v=''
+    _v=$("$ABOX_CF_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    [[ -n "$_v" ]] || return 1
+    printf '%s' "$_v"
+}
+
+# rc 0 iff the staged file's --version reports exactly $2.
+# Called after chmod, so the file is executable here.
+_cf_staged_reports() { # $1=path $2=version
+    local _self=''
+    [[ -x "$1" ]] || return 1
+    _self=$("$1" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    [[ "$_self" == "$2" ]]
+}
+
+# Shared register step (caller holds the lock): verify the installed
+# binary's bytes against the trusted digest for its version, then record
+# it as the target. rc 0 ok; 1 no trusted digest; 2 digest mismatch;
+# 3 target write failed.
+_cf_register_current() { # $1=installed-version $2=arch
+    local _want='' _got=''
+    _want=$(_cf_trusted_sha256 "$1" "$2") || return 1
+    _got=$(sha256sum "$ABOX_CF_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_got" == "$_want" ]] || return 2
+    _cf_target_set "$1" || return 3
+    return 0
+}
+
+# Unit path for a managed cloudflared unit. ABOX_CF_UNIT_DIR overrides
+# the init-system dirs (self-test seam); production always uses the real
+# dirs. $1=name -> prints the path.
+_cf_unit_path() { # $1=name
+    if [[ -n "${ABOX_CF_UNIT_DIR:-}" ]]; then printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then printf '%s' "/etc/systemd/system/${1}.service"; else printf '%s' "/etc/init.d/${1}"; fi
+}
+
+# Restart every A-Box-managed cloudflared unit that is currently active,
+# so a new binary takes over. Units are NOT rewritten here (this branch
+# carries no protocol state; a binary-only upgrade changes no args) and
+# stopped units are never started. rc 0 >=1 restarted, 1 restart failed,
+# 2 nothing managed+active.
+_cf_restart_managed_units() {
+    local _name='' _unit='' _restarted=0
+    for _name in argo-vmess argo-vless argo abox-wallos-cftunnel; do
+        _unit=$(_cf_unit_path "$_name")
+        [[ -f "$_unit" && ! -L "$_unit" ]] || continue
+        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
+        argo_unit_active "$_name" 2>/dev/null || continue
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            systemctl restart "$_name" >/dev/null 2>&1 || return 1
+        else
+            rc-service "$_name" restart >/dev/null 2>&1 9>&- 10>&- || return 1
+        fi
+        _restarted=1
+    done
+    (( _restarted == 1 )) && return 0
+    return 2
+}
 # Wallos HTTPS front (Caddy). Tarball SHA256 pins; the tarballs were
 # cross-verified against Caddy's official SHA512 checksums file.
 WALLOS_CADDY_VERSION='2.11.7'
@@ -5560,32 +5763,39 @@ _cf_protocol_set() { # $1 = quic|http2
 }
 
 install_cloudflared() {
-    local _cf_installed='' _cf_want="$CLOUDFLARED_VERSION" _cf_override=''
-    _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    # upa override: the version file upa last wrote wins over the
-    # compile-time pin, so a post-upa reinstall does not downgrade
-    # back to the pin. An unreadable or malformed value is ignored.
-    if [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
-        _cf_override=$(tr -d '[:space:]' < "$ABOX_CF_VERSION_FILE" 2>/dev/null)
-        [[ "$_cf_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && _cf_want="$_cf_override"
+    # Item 3: the target is the recorded administrator choice, or the
+    # compile-time pin when nothing is recorded. The state lock is held
+    # for the whole install so a concurrent upa/register/cleanup cannot
+    # interleave; it is released on every return path, and die() exits
+    # the process (the kernel releases the lock with it). A plain install
+    # never records a target (Q4). A downgrade is refused with die():
+    # the callers invoke this bare and the script has no `set -e`, so a
+    # plain `return 1` would be swallowed and the deploy would report
+    # success on top of a refused install.
+    _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
+    _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
+    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' want='' url='' tmp='' got=''
+    _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
+    read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
+    _cf_installed=$(_cf_installed_version); _cf_installed_rc=$?
+    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" != 0 ]]; then
+        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
     fi
-    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$_cf_want" ]]; then
+    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" == 0 && "$_cf_installed" == "$_cf_want" ]]; then
         msg "$(tprintf cf_version "$_cf_installed")"
+        _cf_lock_release
         return 0
     fi
+    if [[ "$_cf_installed_rc" == 0 ]]; then
+        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || _cf_cmp=''
+        if [[ "$_cf_cmp" == '1' ]]; then
+            if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
+            die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
+        fi
+    fi
     get_architecture
-    local want='' url='' tmp got
-    case "$SB_ARCH" in
-        amd64) want="$CLOUDFLARED_SHA256_AMD64" ;;
-        arm64) want="$CLOUDFLARED_SHA256_ARM64" ;;
-        *) die "$(tprintf cf_arch "$SB_ARCH")" ;;
-    esac
-    # The SHA pin only covers the compile-time version. An upa
-    # override version has no pinned hash: it is verified by TLS
-    # origin + the --version executability check below instead
-    # (see argo_update_cloudflared). Say so in the code, not just
-    # in the report, so a later reader does not "fix" the gap.
-    if [[ "$_cf_want" != "$CLOUDFLARED_VERSION" ]]; then want=''; fi
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
     url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
@@ -5593,50 +5803,51 @@ install_cloudflared() {
     # branch below already removes "$tmp" explicitly).
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
-    if [[ -n "$want" ]]; then
-        if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-            || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
-            if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
-                rm -rf "$tmp"; die "$(tr_msg cf_download)"
-            fi
-        fi
-        got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-        if [[ "$got" != "$want" ]]; then
-            rm -rf "$tmp"; die "$(tr_msg cf_sha)"
-        fi
-    else
+    if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
+        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
-            rm -rf "$tmp"; die "$(tr_msg cf_download)"
+            rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
         fi
     fi
-    chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; die "$(tr_msg cf_chmod)"; }
-    "$tmp/cloudflared" --version >/dev/null 2>&1 || { rm -rf "$tmp"; die "$(tr_msg cf_exec)"; }
-    install_binary_atomically "$tmp/cloudflared" /usr/local/bin/cloudflared || { rm -rf "$tmp"; die "$(tr_msg cf_install)"; }
+    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
+    if [[ "$got" != "$want" ]]; then
+        rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
+    fi
+    chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
+    _cf_staged_reports "$tmp/cloudflared" "$_cf_want" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    install_binary_atomically "$tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
     # R7C9-01: record A-Box ownership so uninstall can tell an
     # A-Box-installed binary from a foreign same-version one
     # that install_cloudflared early-returned on. Best-effort:
     # if the marker cannot be written, uninstall conservatively
     # keeps the binary instead of deleting a possibly foreign one.
-    touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
+    touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$tmp"
     ABOX_DEPLOY_TX_TMP=''
-    _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    _cf_lock_release
+    _cf_installed=$(_cf_installed_version 2>/dev/null || true)
     msg "$(tprintf cf_version "${_cf_installed:-$_cf_want}")"
 }
 
 # upa: update the cloudflared binary to the latest release, in place.
 # Version resolution needs no auth: the releases/latest redirect gives
 # the tag, the jsDelivr package API is the fallback. The download is
-# verified by TLS origin + the staged binary reporting the expected
-# version before the atomic install (no .sha256 assets exist for
-# cloudflared releases, so no hash pin is possible here). The new
-# version is written to the version file so install_cloudflared treats
-# it as the effective pin instead of downgrading to the compile-time
-# pin, and every managed tunnel is rewritten + restarted so the new
-# binary takes over.
+# verified against the trusted SHA-256 for (version, arch) AND by the
+# staged binary reporting the expected version before install. Order is
+# staging-verify -> commit target -> swap binary: a failed target commit
+# never swaps the binary, and a failed swap leaves the new target
+# recorded so the next run resumes toward it (never reported as success).
+# Managed tunnels are restarted (never started when stopped) so the new
+# binary takes over. This branch carries no protocol state, so units are
+# restarted, not rewritten (see _cf_restart_managed_units).
 argo_update_cloudflared() {
-    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
-    _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
+    _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0
+    _upa_installed=$(_cf_installed_version 2>/dev/null || true)
+    if [[ -x "$ABOX_CF_BIN" && -z "$_upa_installed" ]]; then
+        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
+    fi
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
     if [[ "$_upa_latest" != "$_upa_eff" ]]; then
@@ -5649,33 +5860,83 @@ argo_update_cloudflared() {
         _upa_latest="${_upa_latest#v}"
     fi
     [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
-    if [[ -n "$_upa_installed" && "$_upa_latest" == "$_upa_installed" ]]; then
-        msg "$(tprintf cf_upa_current "$_upa_installed")"
-        return 0
-    fi
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    # Already at the latest release: register the target in place when it
+    # is missing (the same shared register step as cf-register), never
+    # reinstall or restart.
+    if [[ -n "$_upa_installed" && "$_upa_latest" == "$_upa_installed" ]]; then
+        _upa_have=$(_cf_read_target 2>/dev/null || true)
+        if [[ "$_upa_have" == "$_upa_latest" ]]; then
+            msg "$(tprintf cf_upa_current "$_upa_installed")"
+            _cf_lock_release
+            return 0
+        fi
+        _cf_register_current "$_upa_latest" "$SB_ARCH"; _upa_reg_rc=$?
+        case "$_upa_reg_rc" in
+            0) msg "$(tprintf cf_register_done "$_upa_latest")"; _cf_lock_release; return 0 ;;
+            1) die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")" ;;
+            2) die "$(tprintf cf_register_verify "$_upa_latest" "$SB_ARCH")" ;;
+            *) die "$(tprintf cf_target_commit_fail "$_upa_latest")" ;;
+        esac
+    fi
+    # Downgrade guard: upa never installs below what is already running.
+    if [[ -n "$_upa_installed" ]]; then
+        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || _upa_cmp=''
+        if [[ "$_upa_cmp" == '1' ]]; then
+            die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")"
+        fi
+    fi
+    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
     _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
     if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
         rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
     fi
+    _upa_got=$(sha256sum "$_upa_tmp/cloudflared" 2>/dev/null | awk '{print $1}')
+    if [[ "$_upa_got" != "$_upa_want" ]]; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
+    fi
     chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
-    _upa_got=$("$_upa_tmp/cloudflared" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    [[ "$_upa_got" == "$_upa_latest" ]] || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
-    install_binary_atomically "$_upa_tmp/cloudflared" /usr/local/bin/cloudflared || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
-    touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
-    printf '%s\n' "$_upa_latest" > "$ABOX_CF_VERSION_FILE" 2>/dev/null || msg "${YELLOW}[!] $(tr_msg cf_upa_pin_fail)${NC}"
-    chmod 600 "$ABOX_CF_VERSION_FILE" 2>/dev/null || true
+    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    # Commit the target BEFORE swapping the binary; a failed commit aborts
+    # with the old binary still in place.
+    _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_upa_latest")"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$_upa_tmp"
     ABOX_DEPLOY_TX_TMP=''
     msg "$(tprintf cf_version "$_upa_latest")"
-    # rc 0 = tunnels rewritten, rc 2 = none managed (nothing to
-    # restart); only rc 1 is a real restart failure.
-    local _upa_rw=0
-    argo_rewrite_managed_units; _upa_rw=$?
+    # rc 0 = tunnels restarted, rc 2 = none managed (nothing to restart);
+    # only rc 1 is a real restart failure.
+    _cf_restart_managed_units; _upa_rw=$?
     if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
+    _cf_lock_release
+    return 0
+}
+
+# cf-register: register the currently installed cloudflared binary as the
+# administrator-selected target. State only: no download, no binary swap,
+# no unit rewrite, no restart. The installed bytes must hash to the
+# trusted digest for their version; anything else is refused.
+argo_register_cloudflared() {
+    _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
+    _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
+    local _cf_reg_installed='' _cf_reg_rc=0
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    [[ -x "$ABOX_CF_BIN" ]] || die "$(tr_msg cf_register_no_binary)"
+    _cf_reg_installed=$(_cf_installed_version) || die "$(tr_msg cf_register_no_binary)"
+    _cf_register_current "$_cf_reg_installed" "$SB_ARCH"; _cf_reg_rc=$?
+    case "$_cf_reg_rc" in
+        0) msg "$(tprintf cf_register_done "$_cf_reg_installed")" ;;
+        1) die "$(tprintf cf_no_trusted_sha "$_cf_reg_installed" "$SB_ARCH")" ;;
+        2) die "$(tprintf cf_register_verify "$_cf_reg_installed" "$SB_ARCH")" ;;
+        *) die "$(tprintf cf_target_commit_fail "$_cf_reg_installed")" ;;
+    esac
+    _cf_lock_release
+    return 0
 }
 
 _argo_pick_port() {

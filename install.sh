@@ -5214,6 +5214,18 @@ tr_msg() {
         fa:mp_all_xhttp_remove_kept) echo 'لغو شد: پیکربندی و لینک‌ها و مسیرهای قدیمی «۴ در ۱» بدون تغییر باقی ماندند.' ;;
         zh-tw:mp_all_xhttp_remove_kept) echo '已取消：舊四合一設定、連結與通路保持不變。' ;;
         ja:mp_all_xhttp_remove_kept) echo 'キャンセルしました。古い 4-in-1 の設定・リンク・経路は変更されていません。' ;;
+        zh:d6_live_kept) echo '重建默认端口取自当前运行配置：%s。' ;;
+        en:d6_live_kept) echo 'Rebuild defaults taken from the live config: %s.' ;;
+        ru:d6_live_kept) echo 'Порты по умолчанию для перестройки взяты из действующей конфигурации: %s.' ;;
+        fa:d6_live_kept) echo 'درگاه‌های پیش‌فرض بازسازی از پیکربندی فعال گرفته شد: %s.' ;;
+        zh-tw:d6_live_kept) echo '重建預設連接埠取自目前執行設定：%s。' ;;
+        ja:d6_live_kept) echo '再構築の既定ポートは現在の実行中設定から取得しました：%s。' ;;
+        zh:d6_live_fallback) echo '无法从当前运行配置确定 %s 端口，默认使用 %s；如需保留原端口，请手动输入。' ;;
+        en:d6_live_fallback) echo 'Could not determine the live %s port; defaulting to %s. Type the old port to keep it.' ;;
+        ru:d6_live_fallback) echo 'Не удалось определить действующий порт %s; используется значение по умолчанию %s. Чтобы сохранить прежний порт, введите его вручную.' ;;
+        fa:d6_live_fallback) echo 'نتوانستیم درگاه فعال %s را تعیین کنیم؛ مقدار پیش‌فرض %s استفاده می‌شود. برای حفظ درگاه قبلی، آن را دستی وارد کنید.' ;;
+        zh-tw:d6_live_fallback) echo '無法從目前執行設定確定 %s 連接埠，預設使用 %s；如需保留原連接埠，請手動輸入。' ;;
+        ja:d6_live_fallback) echo '現在の実行中設定から %s ポートを特定できませんでした。既定値 %s を使用します。元のポートを維持するには手動で入力してください。' ;;
         zh:dp_choice_prompt) echo '请选择 [1/2，N 取消]: ' ;;
         en:dp_choice_prompt) echo 'Choose [1/2, N to cancel]: ' ;;
         ru:dp_choice_prompt) echo 'Выберите [1/2, N - отмена]: ' ;;
@@ -28819,19 +28831,169 @@ _apply_ss_whitelist_txn() {
     done
     enforce_ss_whitelist_order "$SS_PORT" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
 }
+
+# D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
+# its LIVE value. Reads only the deploying core's own live config: xray
+# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
+# falls back to its stream network, the same classification as
+# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
+# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
+# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
+# not a single port, so it never maps to HY2_BASE_PORT). A live value
+# is used only when it is a valid, non-reserved port and the mapping is
+# unambiguous (exactly one distinct port per protocol). Anything else
+# falls through to the recorded .env value, then to the stock default,
+# with an explicit warning whenever live evidence for a port was
+# present but rejected (invalid / reserved / ambiguous / hop range).
+# Never dies and never calls die(): every failure leaves that
+# ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
+# recomputes ABOX_REBUILD_* from the current .env wherever live gave
+# nothing (the callers' conversion / orphan values come from the same
+# .env, so recomputing them is identical, and no stale value can leak
+# into a later menu choice). Called from pre_install_setup
+# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
+# stock. Retained ports are claimed first (live, then .env); the
+# fallback is always the fixed stock default, never an auto-picked
+# free port -- a stock default that collides with a retained port is
+# caught by the whole-group check_selected_ports_free, which dies
+# explicitly instead of silently moving a service.
+_rebuild_load_live_port_defaults() {
+    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    # --- live JSON configs (xray / sing-box) ---
+    case "$core" in
+        xray|singbox)
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
+            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+                _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
+                if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
+                    if [[ "$core" == 'xray' ]]; then
+                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                    else
+                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                    fi
+                    _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
+                    while read -r _cv _cp; do
+                        [[ -n "$_cv" && -n "$_cp" ]] || continue
+                        case "$_cv" in
+                            VLESS) _live_vless+=("$_cp") ;;
+                            XHTTP) _live_xhttp+=("$_cp") ;;
+                            HY2) _live_hy2+=("$_cp") ;;
+                            SS) _live_ss+=("$_cp") ;;
+                        esac
+                    done <<< "$_ports"
+                fi
+                rm -f -- "$_jq_cfg" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
+    if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
+        _cfg=$(users_cfg_of hy2 2>/dev/null || true)
+        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+            while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
+                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                _hy2_val="${_hy2_line#*:}"
+                _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
+                _hy2_q="${_hy2_val:0:1}"
+                if [[ "$_hy2_q" == '"' || "$_hy2_q" == "'" ]]; then
+                    _hy2_val="${_hy2_val:1}"
+                    _hy2_val="${_hy2_val%%"$_hy2_q"*}"
+                else
+                    _hy2_val="${_hy2_val%%#*}"
+                    _hy2_val="${_hy2_val%"${_hy2_val##*[![:space:]]}"}"
+                fi
+                if [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)$ ]]; then
+                    _live_hy2+=("${BASH_REMATCH[2]}")
+                elif [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)-([0-9]+)$ ]]; then
+                    # Hop range: the listen spec is a range, not the base
+                    # port -- record rejected evidence so the fallback
+                    # warns instead of silently taking the stock default.
+                    _bad+=("HY2")
+                fi
+            done < "$_cfg" 2>/dev/null || true
+        fi
+    fi
+    # --- resolve each class: live (valid + unambiguous) wins ---
+    for _class in VLESS XHTTP HY2 SS; do
+        case "$_class" in
+            VLESS) _distinct=$(printf '%s\n' "${_live_vless[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            XHTTP) _distinct=$(printf '%s\n' "${_live_xhttp[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            HY2) _distinct=$(printf '%s\n' "${_live_hy2[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            SS) _distinct=$(printf '%s\n' "${_live_ss[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+        esac
+        _n=$(printf '%s' "$_distinct" | wc -w)
+        if (( _n == 1 )); then
+            _want="${_distinct// /}"
+            if valid_port "$_want" && ! is_reserved_port "$_want"; then
+                case "$_class" in
+                    VLESS) ABOX_LIVE_VLESS_PORT="$_want" ;;
+                    XHTTP) ABOX_LIVE_XHTTP_PORT="$_want" ;;
+                    HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
+                    SS) ABOX_LIVE_SS_PORT="$_want" ;;
+                esac
+                _kept+="${_kept:+, }${_class} ${_want}"
+            else
+                _bad+=("$_class")
+            fi
+        elif (( _n > 1 )); then
+            _bad+=("$_class")
+        fi
+    done
+    # --- .env fallback: recomputed from the current .env on every call
+    # (never only-when-unset: deploy_official_hy2 never clears
+    # ABOX_REBUILD_*, so an only-when-unset fill would let a stale value
+    # shadow a newer .env in a later menu choice of the same process).
+    # Only where live gave nothing; the callers' conversion / orphan
+    # values come from the same .env, so recomputing them is identical.
+    if [[ -n "${ABOX_ENV:-}" ]]; then
+        _env_vals=$(load_abox_env "$ABOX_ENV" >/dev/null 2>&1; printf '%s|%s|%s|%s' "${VLESS_PORT:-}" "${XHTTP_PORT:-}" "${HY2_BASE_PORT:-}" "${SS_PORT:-}")
+        IFS='|' read -r _env_v _env_x _env_h _env_s <<< "$_env_vals"
+        if [[ -z "${ABOX_LIVE_VLESS_PORT:-}" ]]; then if valid_port "${_env_v:-}" && ! is_reserved_port "$_env_v"; then ABOX_REBUILD_VLESS_PORT="$_env_v"; else unset ABOX_REBUILD_VLESS_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    fi
+    export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    if (( ${#_bad[@]} > 0 )); then
+        for _b in "${_bad[@]}"; do
+            case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
+        done
+        for _b in "${_bad_u[@]}"; do
+            case "$_b" in
+                VLESS) _eff="${ABOX_LIVE_VLESS_PORT:-${ABOX_REBUILD_VLESS_PORT:-443}}" ;;
+                XHTTP) _eff="${ABOX_LIVE_XHTTP_PORT:-${ABOX_REBUILD_XHTTP_PORT:-2053}}" ;;
+                HY2) _eff="${ABOX_LIVE_HY2_BASE_PORT:-${ABOX_REBUILD_HY2_BASE_PORT:-443}}" ;;
+                SS) _eff="${ABOX_LIVE_SS_PORT:-${ABOX_REBUILD_SS_PORT:-8443}}" ;;
+            esac
+            msg "${YELLOW}$(tprintf d6_live_fallback "$_b" "$_eff")${NC}"
+        done
+    fi
+    return 0
+}
 pre_install_setup() {
     local CORE_IN=$1 MODE_IN=$2
     reset_protocol_vars
+    # D-6 (fix-menu-port-20261128): load live port defaults for any
+    # rebuild before the DEF lines below; never fails the wizard.
+    _rebuild_load_live_port_defaults "$CORE_IN"
     local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
-    # F3 B2: confirmed-rebuild defaults from the old .env. Each value
+    # D-6: rebuild defaults prefer the LIVE port, then the recorded
+    # .env value (ABOX_REBUILD_*), then the stock default. Each value
     # is validated (numeric port, not reserved) before it may replace
     # the stock default; an invalid value keeps the stock default, so
-    # a bad old .env can never break the wizard. These variables are
-    # cleared by the caller right after pre_install_setup returns.
-    if [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
+    # a bad live config or a bad old .env can never break the wizard.
+    # ABOX_REBUILD_* are cleared by the caller right after
+    # pre_install_setup returns; ABOX_LIVE_* are reassigned on every
+    # call of the loader above, so no stale value can leak.
+    if [[ -n "${ABOX_LIVE_VLESS_PORT:-}" ]] && valid_port "$ABOX_LIVE_VLESS_PORT" && ! is_reserved_port "$ABOX_LIVE_VLESS_PORT"; then DEF_V_PORT="$ABOX_LIVE_VLESS_PORT"; elif [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
+    if [[ -n "${ABOX_LIVE_XHTTP_PORT:-}" ]] && valid_port "$ABOX_LIVE_XHTTP_PORT" && ! is_reserved_port "$ABOX_LIVE_XHTTP_PORT"; then DEF_X_PORT="$ABOX_LIVE_XHTTP_PORT"; elif [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
+    if [[ -n "${ABOX_LIVE_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_LIVE_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_LIVE_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_LIVE_HY2_BASE_PORT"; elif [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
+    if [[ -n "${ABOX_LIVE_SS_PORT:-}" ]] && valid_port "$ABOX_LIVE_SS_PORT" && ! is_reserved_port "$ABOX_LIVE_SS_PORT"; then DEF_S_PORT="$ABOX_LIVE_SS_PORT"; elif [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
     local INPUT_H_DOMAIN INPUT_H_HOP INPUT_SS_WL INPUT_KA ip prompt proto holder check_rc
     local -a ss_whitelist_ips=()
     local HAS_VISION=false HAS_XHTTP=false HAS_HY2=false HAS_SS=false
@@ -79170,8 +79332,13 @@ Authentication: ML-KEM-768, Post-Quantum
     grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
     ! grep -q "XHTTP_PORT:-${_mp_old_xhttp}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
     ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
-    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 3 ]] || { echo 'FAIL: MENU-PORT expected 3 XHTTP fallback sites'; failures=$((failures + 1)); }
-    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 SS fallback sites'; failures=$((failures + 1)); }
+    # D-6 (fix-menu-port-20261128): the fallback counts grew by one site
+    # each -- _rebuild_load_live_port_defaults prints the effective
+    # default in its explicit fallback warning (XHTTP 2053 / SS 8443
+    # when neither live nor .env supplies the port). Any further change
+    # to the count still means a fallback site was added or removed.
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 XHTTP fallback sites'; failures=$((failures + 1)); }
+    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 5 ]] || { echo 'FAIL: MENU-PORT expected 5 SS fallback sites'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
     # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
     grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" | grep -q "ALL" || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }

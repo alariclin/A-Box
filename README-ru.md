@@ -34,21 +34,21 @@
 
 ## Что это
 
-A-Box — это один Bash-скрипт (`install.sh`, около 80 626 строк), который развёртывает и обслуживает прокси и сетевые службы на Linux VPS. Он устанавливает и настраивает Xray, sing-box и официальный сервер Hysteria 2, создаёт клиентские конфигурации и объединяет повседневные операции — правила межсетевого экрана, защиту Fail2Ban, настройки DNS, резервные копии, обновления и диагностику — в одном интерактивном меню на шести языках. Пока вы не выберете пункт меню, ничего не разворачивается, а разрушительные действия требуют подтверждения.
+A-Box — это один Bash-скрипт (`install.sh`, около 78 082 строк), который развёртывает и обслуживает прокси и сетевые службы на Linux VPS. Он устанавливает и настраивает Xray, sing-box и официальный сервер Hysteria 2, создаёт клиентские конфигурации и объединяет повседневные операции — правила межсетевого экрана, защиту Fail2Ban, настройки DNS, резервные копии, обновления и диагностику — в одном интерактивном меню на шести языках. Пока вы не выберете пункт меню, ничего не разворачивается, а разрушительные действия требуют подтверждения.
 
 ## Быстрый старт
 
 Официальный источник, команда закреплена за неизменяемым коммитом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 Стороннее зеркало того же закреплённого файла (только канал доставки, не официальный адрес). Не запускайте его напрямую: скачайте, побайтово сверьте с официальным источником и только потом запускайте. Используйте зеркало только если доверяете прокси; непроверенный файл из зеркала нельзя использовать в рабочей среде:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ceb8b6423537eeb72f75e27b607db630426aeb88/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,12 +62,12 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | № | Ядро Xray | № | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
 | 4 | Hysteria 2 (официальный сервер) | 9 | Hysteria 2 (Sing-box) |
-| 5 | Всё в одном (Xray + Hy2) | 10 | Всё в одном (Sing-box) |
+| 5 | Все протоколы: 3 в 1 (Xray + Hy2) | 10 | 3 в 1 (Sing-box) |
 
-Комплект Xray объединяет Vision (TCP 443), XHTTP (TCP 8443), Shadowsocks-2022 (TCP/UDP 2053) и Hysteria 2 (UDP 443). Комплект sing-box объединяет Vision, Shadowsocks-2022 и Hysteria 2; XHTTP в него не входит.
+Комплект Xray «3 в 1» объединяет Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) и Hysteria 2 (UDP 443). Комплект sing-box «3 в 1» объединяет Vision, Shadowsocks-2022 и Hysteria 2; XHTTP в него не входит. XHTTP доступен как отдельный пункт в меню 18 (Ещё протоколы).
 
 | № | Инструменты и система | № | Эксплуатация |
 |---:|---|---:|---|

@@ -28,7 +28,7 @@
 
 ![ツールボックス](docs/showcase-toolbox-ja.png)
 
-その他のプロトコル（メニュー 18）：
+追加のプロトコル（メニュー 18）：
 
 ![その他のプロトコル](docs/showcase-more-protocols-ja.png)
 
@@ -64,8 +64,8 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
 | 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
-| 4 | Hysteria 2（公式サーバー） | 9 | Hysteria 2（Sing-box） |
-| 5 | 全プロトコル・3-in-1（Xray+Hy2） | 10 | 3-in-1（Sing-box） |
+| 4 | Hysteria 2（公式サーバー） | 9 | Hysteria 2（sing-box） |
+| 5 | 全プロトコル・3-in-1（Xray+Hy2） | 10 | 全プロトコル・3-in-1（sing-box） |
 
 Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、Hysteria 2（UDP 443）の組み合わせです。sing-box の 3-in-1 は Vision、Shadowsocks-2022、Hysteria 2 の組み合わせで、XHTTP は含みません。XHTTP はメニュー 18（追加のプロトコル）の独立した項目として利用できます。
 
@@ -73,12 +73,12 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 |---:|---|---:|---|
 | 11 | ツールボックス | 16 | ノード消去と環境リセット（単一削除/全削除/環境リセット） |
 | 12 | ノード設定とリンクの表示 | 17 | 月間トラフィック制限 |
-| 13 | ユーザーガイドとマニュアル | 18 | その他のプロトコル（下記サブメニュー） |
+| 13 | ユーザーガイドとマニュアル | 18 | 追加のプロトコル（下記サブメニュー） |
 | 14 | コアとスクリプトの更新（OTA） | 19 | 言語設定 |
 | 15 | VPS 一括最適化 | 20 | スクリプトとコアのアンインストール |
 | 0 | 終了 | R | ワンクリック Reality（ショートカットキー） |
 
-### その他のプロトコル（メニュー 18）
+### 追加のプロトコル（メニュー 18）
 
 上記の統合パッケージとは独立した単体導入です。各プロトコルとも、ポートを尋ね、パスワードを生成または受け付け、書き込み前にコアで設定を検証し、共有リンクをメニュー 12 に登録し、終了時に Fail2Ban ルールを更新します。SNI を使うプロトコルでは、導入時に Enter で自動優選するかドメインを手入力するか選べます。導入済みノードの SNI はツールボックス（12）で変更できます。
 

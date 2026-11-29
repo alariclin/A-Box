@@ -3497,6 +3497,11 @@ wallos_cftunnel_write_unit() {
         msg "${RED}Refusing to overwrite a foreign 'abox-wallos-cftunnel' service; it is not A-Box-managed.${NC}"
         return 1
     }
+    # Both heredocs below are single-quoted (the OpenRC body must
+    # keep its $ literals), so the protocol cannot interpolate there:
+    # write first, then patch the one ExecStart / command_args line.
+    local _proto=''
+    _proto=$(_cf_protocol_get)
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         write_file_atomically_from_stdin "/etc/systemd/system/abox-wallos-cftunnel.service" 600 <<'EOF_WCFT' || return 1
 # Managed by A-Box
@@ -3516,6 +3521,7 @@ StandardError=append:/etc/ddr/abox-wallos-cftunnel.log
 [Install]
 WantedBy=multi-user.target
 EOF_WCFT
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/systemd/system/abox-wallos-cftunnel.service" || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         systemctl enable abox-wallos-cftunnel.service >/dev/null 2>&1 || return 1
@@ -3546,6 +3552,7 @@ start_pre() {
 }
 EOF_WCFTRC
         chmod +x "/etc/init.d/abox-wallos-cftunnel" || return 1
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/init.d/abox-wallos-cftunnel" || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         rc-update add abox-wallos-cftunnel default >/dev/null 2>&1 || return 1
         rc-service abox-wallos-cftunnel restart >/dev/null 2>&1 9>&- 10>&- || return 1

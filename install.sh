@@ -7452,12 +7452,54 @@ tr_msg() {
         fa:argo_m_back) echo 'بازگشت' ;;
         zh-tw:argo_m_back) echo '返回上級' ;;
         ja:argo_m_back) echo '戻る' ;;
-        zh:argo_prompt) echo '请选择 [0-4]: ' ;;
-        en:argo_prompt) echo 'Select [0-4]: ' ;;
-        ru:argo_prompt) echo 'Выберите [0–4]: ' ;;
-        fa:argo_prompt) echo 'انتخاب [۰ تا ۴]: ' ;;
-        zh-tw:argo_prompt) echo '請選擇 [0-4]：' ;;
-        ja:argo_prompt) echo '選択してください [0-4]: ' ;;
+        zh:argo_m_cfproto) echo '切换隧道传输协议 (quic/http2)' ;;
+        en:argo_m_cfproto) echo 'Switch tunnel transport protocol (quic/http2)' ;;
+        ru:argo_m_cfproto) echo 'Сменить транспортный протокол туннеля (quic/http2)' ;;
+        fa:argo_m_cfproto) echo 'تغییر پروتکل انتقال تونل (quic/http2)' ;;
+        zh-tw:argo_m_cfproto) echo '切換隧道傳輸協定 (quic/http2)' ;;
+        ja:argo_m_cfproto) echo 'トンネル転送プロトコルを切替 (quic/http2)' ;;
+        zh:argo_m_upa) echo '更新 cloudflared 内核 (upa)' ;;
+        en:argo_m_upa) echo 'Update cloudflared core (upa)' ;;
+        ru:argo_m_upa) echo 'Обновить ядро cloudflared (upa)' ;;
+        fa:argo_m_upa) echo 'به‌روزرسانی هسته cloudflared (upa)' ;;
+        zh-tw:argo_m_upa) echo '更新 cloudflared 核心 (upa)' ;;
+        ja:argo_m_upa) echo 'cloudflared コアを更新 (upa)' ;;
+        zh:argo_prompt) echo '请选择 [0-6]: ' ;;
+        en:argo_prompt) echo 'Select [0-6]: ' ;;
+        ru:argo_prompt) echo 'Выберите [0–6]: ' ;;
+        fa:argo_prompt) echo 'انتخاب [۰ تا ۶]: ' ;;
+        zh-tw:argo_prompt) echo '請選擇 [0-6]：' ;;
+        ja:argo_prompt) echo '選択してください [0-6]: ' ;;
+        zh:argo_cfproto_current) echo '当前隧道传输协议：%s' ;;
+        en:argo_cfproto_current) echo 'Current tunnel transport protocol: %s' ;;
+        ru:argo_cfproto_current) echo 'Текущий транспортный протокол туннеля: %s' ;;
+        fa:argo_cfproto_current) echo 'پروتکل انتقال فعلی تونل: %s' ;;
+        zh-tw:argo_cfproto_current) echo '目前隧道傳輸協定：%s' ;;
+        ja:argo_cfproto_current) echo '現在のトンネル転送プロトコル: %s' ;;
+        zh:argo_cfproto_prompt) echo '请选择传输协议 [1] quic (UDP) [2] http2 (TCP) [0] 返回：' ;;
+        en:argo_cfproto_prompt) echo 'Select transport protocol [1] quic (UDP) [2] http2 (TCP) [0] Back: ' ;;
+        ru:argo_cfproto_prompt) echo 'Выберите протокол [1] quic (UDP) [2] http2 (TCP) [0] Назад: ' ;;
+        fa:argo_cfproto_prompt) echo 'پروتکل انتقال را انتخاب کنید [۱] quic (UDP) [۲] http2 (TCP) [۰] بازگشت: ' ;;
+        zh-tw:argo_cfproto_prompt) echo '請選擇傳輸協定 [1] quic (UDP) [2] http2 (TCP) [0] 返回：' ;;
+        ja:argo_cfproto_prompt) echo '転送プロトコルを選択 [1] quic (UDP) [2] http2 (TCP) [0] 戻る: ' ;;
+        zh:argo_cfproto_done) echo '隧道传输协议已切换为 %s，全部已管隧道已重建并重启。' ;;
+        en:argo_cfproto_done) echo 'Tunnel transport protocol switched to %s; all managed tunnels rebuilt and restarted.' ;;
+        ru:argo_cfproto_done) echo 'Транспортный протокол туннеля изменён на %s; все управляемые туннели пересозданы и перезапущены.' ;;
+        fa:argo_cfproto_done) echo 'پروتکل انتقال تونل به %s تغییر کرد؛ همه تونل‌های مدیریت‌شده بازسازی و راه‌اندازی مجدد شدند.' ;;
+        zh-tw:argo_cfproto_done) echo '隧道傳輸協定已切換為 %s，全部已管隧道已重建並重新啟動。' ;;
+        ja:argo_cfproto_done) echo 'トンネル転送プロトコルを %s に切り替えました。管理対象トンネルをすべて再作成し再起動しました。' ;;
+        zh:argo_cfproto_none) echo '当前没有已管隧道，协议选择已保存，下次部署隧道时生效。' ;;
+        en:argo_cfproto_none) echo 'No managed tunnels right now; the protocol choice is saved and applies at the next tunnel deploy.' ;;
+        ru:argo_cfproto_none) echo 'Сейчас управляемых туннелей нет; выбор протокола сохранён и вступит в силу при следующем развёртывании.' ;;
+        fa:argo_cfproto_none) echo 'در حال حاضر تونلی مدیریت نمی‌شود؛ انتخاب پروتکل ذخیره شد و در استقرار بعدی اعمال می‌شود.' ;;
+        zh-tw:argo_cfproto_none) echo '目前沒有已管隧道，協定選擇已儲存，下次部署隧道時生效。' ;;
+        ja:argo_cfproto_none) echo '管理対象トンネルは現在ありません。プロトコル選択は保存され、次回のトンネルデプロイ時に適用されます。' ;;
+        zh:argo_cfproto_restart_fail) echo '隧道传输协议已保存，但部分已管隧道重建失败，请手动检查隧道状态。' ;;
+        en:argo_cfproto_restart_fail) echo 'Tunnel transport protocol saved, but rebuilding some managed tunnels failed; check the tunnel status manually.' ;;
+        ru:argo_cfproto_restart_fail) echo 'Протокол туннеля сохранён, но пересоздание части управляемых туннелей не удалось; проверьте статус туннелей вручную.' ;;
+        fa:argo_cfproto_restart_fail) echo 'پروتکل تونل ذخیره شد، اما بازسازی برخی تونل‌های مدیریت‌شده ناموفق بود؛ وضعیت تونل را دستی بررسی کنید.' ;;
+        zh-tw:argo_cfproto_restart_fail) echo '隧道傳輸協定已儲存，但部分已管隧道重建失敗，請手動檢查隧道狀態。' ;;
+        ja:argo_cfproto_restart_fail) echo 'トンネル転送プロトコルは保存されましたが、一部の管理対象トンネルの再作成に失敗しました。トンネルの状態を手動で確認してください。' ;;
         zh:argo_cf_installing) echo '正在下载并校验 cloudflared (固定版本 + SHA256)...' ;;
         en:argo_cf_installing) echo 'Downloading and verifying cloudflared (pinned + SHA256)...' ;;
         ru:argo_cf_installing) echo 'Загрузка и проверка cloudflared (пин + SHA256)...' ;;
@@ -10446,6 +10488,42 @@ tr_msg() {
         ru:cf_tmp) echo 'Не удалось создать временный каталог cloudflared.' ;;
         fa:cf_tmp) echo 'ایجاد پوشه موقت cloudflared ناموفق بود.' ;;
         ja:cf_tmp) echo 'cloudflared の一時ディレクトリを作成できませんでした。' ;;
+        zh:cf_version) echo 'cloudflared 版本：%s' ;;
+        en:cf_version) echo 'cloudflared version: %s' ;;
+        ru:cf_version) echo 'версия cloudflared: %s' ;;
+        fa:cf_version) echo 'نسخه cloudflared: ‏%s' ;;
+        zh-tw:cf_version) echo 'cloudflared 版本：%s' ;;
+        ja:cf_version) echo 'cloudflared バージョン: %s' ;;
+        zh:cf_upa_latest) echo '无法获取 cloudflared 最新版本号。' ;;
+        en:cf_upa_latest) echo 'Failed to determine the latest cloudflared version.' ;;
+        ru:cf_upa_latest) echo 'Не удалось определить последнюю версию cloudflared.' ;;
+        fa:cf_upa_latest) echo 'دریافت آخرین نسخه cloudflared ناموفق بود.' ;;
+        zh-tw:cf_upa_latest) echo '無法取得 cloudflared 最新版本號。' ;;
+        ja:cf_upa_latest) echo 'cloudflared の最新バージョンを取得できませんでした。' ;;
+        zh:cf_upa_verify) echo '下载的 cloudflared 版本与预期不符，拒绝安装。' ;;
+        en:cf_upa_verify) echo 'Downloaded cloudflared version does not match the expected release; refusing to install.' ;;
+        ru:cf_upa_verify) echo 'Версия скачанного cloudflared не совпадает с ожидаемой; установка отменена.' ;;
+        fa:cf_upa_verify) echo 'نسخه دانلودشده cloudflared با نسخه مورد انتظار مطابقت ندارد؛ نصب لغو شد.' ;;
+        zh-tw:cf_upa_verify) echo '下載的 cloudflared 版本與預期不符，拒絕安裝。' ;;
+        ja:cf_upa_verify) echo 'ダウンロードした cloudflared のバージョンが想定と異なるため、インストールを中止しました。' ;;
+        zh:cf_upa_current) echo 'cloudflared 已是最新版本：%s' ;;
+        en:cf_upa_current) echo 'cloudflared is already the latest version: %s' ;;
+        ru:cf_upa_current) echo 'cloudflared уже последней версии: %s' ;;
+        fa:cf_upa_current) echo 'cloudflared در حال حاضر جدیدترین نسخه است: %s' ;;
+        zh-tw:cf_upa_current) echo 'cloudflared 已是最新版本：%s' ;;
+        ja:cf_upa_current) echo 'cloudflared は既に最新バージョンです: %s' ;;
+        zh:cf_upa_pin_fail) echo 'cloudflared 版本记录写入失败，下次安装可能回退到固定版本。' ;;
+        en:cf_upa_pin_fail) echo 'Failed to record the cloudflared version; the next install may fall back to the pinned version.' ;;
+        ru:cf_upa_pin_fail) echo 'Не удалось записать версию cloudflared; следующая установка может вернуться к закреплённой версии.' ;;
+        fa:cf_upa_pin_fail) echo 'ثبت نسخه cloudflared ناموفق بود؛ نصب بعدی ممکن است به نسخه ثابت برگردد.' ;;
+        zh-tw:cf_upa_pin_fail) echo 'cloudflared 版本記錄寫入失敗，下次安裝可能回退到固定版本。' ;;
+        ja:cf_upa_pin_fail) echo 'cloudflared のバージョン記録に失敗しました。次回のインストールで固定版に戻る可能性があります。' ;;
+        zh:cf_upa_restart_fail) echo 'cloudflared 已更新，但已管隧道重启失败，请手动检查隧道状态。' ;;
+        en:cf_upa_restart_fail) echo 'cloudflared updated, but restarting the managed tunnels failed; check the tunnel status manually.' ;;
+        ru:cf_upa_restart_fail) echo 'cloudflared обновлён, но перезапуск управляемых туннелей не удался; проверьте статус туннелей вручную.' ;;
+        fa:cf_upa_restart_fail) echo 'cloudflared به‌روز شد، اما راه‌اندازی مجدد تونل‌های مدیریت‌شده ناموفق بود؛ وضعیت تونل را دستی بررسی کنید.' ;;
+        zh-tw:cf_upa_restart_fail) echo 'cloudflared 已更新，但已管隧道重新啟動失敗，請手動檢查隧道狀態。' ;;
+        ja:cf_upa_restart_fail) echo 'cloudflared を更新しましたが、管理対象トンネルの再起動に失敗しました。トンネルの状態を手動で確認してください。' ;;
         zh:gc_dir) echo '无法创建 Geo 更新目录。' ;;
         zh-tw:gc_dir) echo '無法建立 Geo 更新目錄。' ;;
         en:gc_dir) echo 'Cannot create the Geo update directory.' ;;
@@ -33610,6 +33688,8 @@ WALLOS_CADDY_SHA256_ARM64='d8fc6d179a5d283028a472a5618564f6ad8a86fed513e64f032b3
 WALLOS_CADDY_LOG='/var/log/A-Box-wallos-caddy.log'
 WALLOS_CF_TOKEN_FILE='/etc/ddr/.wallos-cf-token'
 ARGO_STATE_FILE='/etc/ddr/.argo-state'
+ABOX_CF_PROTOCOL_FILE='/etc/ddr/.abox-cf-protocol'
+ABOX_CF_VERSION_FILE='/etc/ddr/.abox-cloudflared-version'
 ARGO_UUID='' ARGO_VMESS_PORT='' ARGO_VLESS_PORT=''
 
 _argo_state_get() {
@@ -33626,10 +33706,41 @@ _argo_state_write() { # $1 = full file content
     rm -f "$tmp_f"
 }
 
+# cloudflared tunnel transport protocol (quic|http2), persisted across
+# runs. Default http2; an unreadable or illegal value falls back to
+# http2 (fail-closed to the historical behaviour). Every cloudflared
+# unit the script writes (Argo temp/fixed, Wallos cftunnel) reads it
+# through _cf_protocol_get, so a switch rewrites all of them.
+_cf_protocol_get() {
+    local _p=''
+    if [[ -f "$ABOX_CF_PROTOCOL_FILE" && ! -L "$ABOX_CF_PROTOCOL_FILE" ]]; then
+        _p=$(tr -d '[:space:]' < "$ABOX_CF_PROTOCOL_FILE" 2>/dev/null)
+    fi
+    case "$_p" in quic|http2) printf '%s' "$_p" ;; *) printf '%s' 'http2' ;; esac
+}
+
+_cf_protocol_set() { # $1 = quic|http2
+    case "${1:-}" in quic|http2) ;; *) return 1 ;; esac
+    mkdir -p "$(dirname -- "$ABOX_CF_PROTOCOL_FILE")" || return 1
+    local _tmp
+    _tmp=$(mktemp /tmp/A-Box-cf-protocol.XXXXXX) || return 1
+    printf '%s\n' "$1" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_CF_PROTOCOL_FILE" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+}
+
 install_cloudflared() {
-    local _cf_installed=''
+    local _cf_installed='' _cf_want="$CLOUDFLARED_VERSION" _cf_override=''
     _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$CLOUDFLARED_VERSION" ]]; then
+    # upa override: the version file upa last wrote wins over the
+    # compile-time pin, so a post-upa reinstall does not downgrade
+    # back to the pin. An unreadable or malformed value is ignored.
+    if [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
+        _cf_override=$(tr -d '[:space:]' < "$ABOX_CF_VERSION_FILE" 2>/dev/null)
+        [[ "$_cf_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && _cf_want="$_cf_override"
+    fi
+    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$_cf_want" ]]; then
+        msg "$(tprintf cf_version "$_cf_installed")"
         return 0
     fi
     get_architecture
@@ -33639,22 +33750,34 @@ install_cloudflared() {
         arm64) want="$CLOUDFLARED_SHA256_ARM64" ;;
         *) die "$(tprintf cf_arch "$SB_ARCH")" ;;
     esac
-    url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${SB_ARCH}"
+    # The SHA pin only covers the compile-time version. An upa
+    # override version has no pinned hash: it is verified by TLS
+    # origin + the --version executability check below instead
+    # (see argo_update_cloudflared). Say so in the code, not just
+    # in the report, so a later reader does not "fix" the gap.
+    if [[ "$_cf_want" != "$CLOUDFLARED_VERSION" ]]; then want=''; fi
+    url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
     # step in this download fails (defence in depth: every die
     # branch below already removes "$tmp" explicitly).
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
-    if ! fetch_util_mirror_asset "cloudflared-${CLOUDFLARED_VERSION}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+    if [[ -n "$want" ]]; then
+        if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
+            || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+            if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
+                rm -rf "$tmp"; die "$(tr_msg cf_download)"
+            fi
+        fi
+        got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
+        if [[ "$got" != "$want" ]]; then
+            rm -rf "$tmp"; die "$(tr_msg cf_sha)"
+        fi
+    else
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
             rm -rf "$tmp"; die "$(tr_msg cf_download)"
         fi
-    fi
-    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
-        rm -rf "$tmp"; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; die "$(tr_msg cf_chmod)"; }
     "$tmp/cloudflared" --version >/dev/null 2>&1 || { rm -rf "$tmp"; die "$(tr_msg cf_exec)"; }
@@ -33667,6 +33790,62 @@ install_cloudflared() {
     touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
     rm -rf "$tmp"
     ABOX_DEPLOY_TX_TMP=''
+    _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    msg "$(tprintf cf_version "${_cf_installed:-$_cf_want}")"
+}
+
+# upa: update the cloudflared binary to the latest release, in place.
+# Version resolution needs no auth: the releases/latest redirect gives
+# the tag, the jsDelivr package API is the fallback. The download is
+# verified by TLS origin + the staged binary reporting the expected
+# version before the atomic install (no .sha256 assets exist for
+# cloudflared releases, so no hash pin is possible here). The new
+# version is written to the version file so install_cloudflared treats
+# it as the effective pin instead of downgrading to the compile-time
+# pin, and every managed tunnel is rewritten + restarted so the new
+# binary takes over.
+argo_update_cloudflared() {
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
+    _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    _upa_eff=$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
+    _upa_latest="${_upa_eff##*/tag/}"
+    if [[ "$_upa_latest" != "$_upa_eff" ]]; then
+        _upa_latest="${_upa_latest#v}"
+    else
+        _upa_latest=''
+    fi
+    if [[ -z "$_upa_latest" ]]; then
+        _upa_latest=$(curl -fsSL --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
+        _upa_latest="${_upa_latest#v}"
+    fi
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
+    if [[ -n "$_upa_installed" && "$_upa_latest" == "$_upa_installed" ]]; then
+        msg "$(tprintf cf_upa_current "$_upa_installed")"
+        return 0
+    fi
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
+    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
+    ABOX_DEPLOY_TX_TMP="$_upa_tmp"
+    if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+    fi
+    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
+    _upa_got=$("$_upa_tmp/cloudflared" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    [[ "$_upa_got" == "$_upa_latest" ]] || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" /usr/local/bin/cloudflared || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
+    printf '%s\n' "$_upa_latest" > "$ABOX_CF_VERSION_FILE" 2>/dev/null || msg "${YELLOW}[!] $(tr_msg cf_upa_pin_fail)${NC}"
+    chmod 600 "$ABOX_CF_VERSION_FILE" 2>/dev/null || true
+    rm -rf "$_upa_tmp"
+    ABOX_DEPLOY_TX_TMP=''
+    msg "$(tprintf cf_version "$_upa_latest")"
+    # rc 0 = tunnels rewritten, rc 2 = none managed (nothing to
+    # restart); only rc 1 is a real restart failure.
+    local _upa_rw=0
+    argo_rewrite_managed_units; _upa_rw=$?
+    if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
 }
 
 _argo_pick_port() {
@@ -33820,6 +33999,26 @@ argo_deploy_ws() {
 }
 
 # $1 = unit name (argo-vmess | argo-vless | argo), $2 = cloudflared args (no binary)
+# Single source for cloudflared unit args: deploy (temp/fixed) and the
+# protocol-switch / upa rewrites all build from here, so the three
+# paths can never drift apart. Temp ports prefer the live globals
+# (deploy_argo_temp calls this before the state file is written) and
+# fall back to the state file (rewrite path).
+argo_unit_args() { # $1 = unit name -> prints cloudflared args
+    local _p=''
+    case "$1" in
+        argo-vmess)
+            _p="${ARGO_VMESS_PORT:-$(_argo_state_get vmess_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo-vless)
+            _p="${ARGO_VLESS_PORT:-$(_argo_state_get vless_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo)
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) run" ;;
+        *) return 1 ;;
+    esac
+}
+
 argo_write_unit() {
     local name="$1" args="$2"
     local env_file_line='' rc_env_line=''
@@ -34479,8 +34678,8 @@ EOF_SVC
     _argo_ws_inbound_present "$cfg" vless-ws-in; _argo_pre_rc=$?
     [[ "$_argo_pre_rc" == 1 ]] && _argo_pre_vless=0
     argo_deploy_ws
-    argo_write_unit argo-vmess "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VMESS_PORT}"
-    argo_write_unit argo-vless "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VLESS_PORT}"
+    argo_write_unit argo-vmess "$(argo_unit_args argo-vmess)"
+    argo_write_unit argo-vless "$(argo_unit_args argo-vless)"
     local d1='' d2=''
     d1=$(argo_capture_domain /etc/ddr/argo-vmess.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vmess_domain)"; }
     d2=$(argo_capture_domain /etc/ddr/argo-vless.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vless_domain)"; }
@@ -34727,7 +34926,7 @@ EOF_SVC
     ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
     argo_deploy_ws
     if argo_unit_active argo 2>/dev/null; then _argo_was_running=1; fi
-    argo_write_unit argo "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run"
+    argo_write_unit argo "$(argo_unit_args argo)"
     # R13C9-01: restart succeeds before cloudflared authenticates;
     # do not commit mode=fixed until an authenticated connection
     # is seen, or fail the deploy (no state commit, no success).
@@ -35041,6 +35240,59 @@ argo_uninstall() {
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 
+# Rewrite every A-Box-managed cloudflared unit with the current
+# protocol selection and restart it (the writers restart). Used by
+# the protocol switch and by upa (the new binary takes over).
+# Units that do not exist, or are not A-Box-managed, are left alone.
+# rc 0 = at least one unit rewritten, rc 1 = a rewrite failed,
+# rc 2 = nothing managed to rewrite. Each rewrite runs in a subshell
+# so a die() inside a writer fails only that unit (the ( ... ) ||
+# idiom used by the standalone deploy tails), not the whole switch.
+argo_rewrite_managed_units() {
+    local _name='' _unit='' _rewrote=0
+    for _name in argo-vmess argo-vless argo; do
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit="/etc/systemd/system/${_name}.service"; else _unit="/etc/init.d/${_name}"; fi
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            ( argo_write_unit "$_name" "$(argo_unit_args "$_name")" ) || return 1
+            _rewrote=1
+        fi
+    done
+    # Wallos front: same treatment (its writer restarts too).
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit='/etc/systemd/system/abox-wallos-cftunnel.service'; else _unit='/etc/init.d/abox-wallos-cftunnel'; fi
+    if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+        ( wallos_cftunnel_write_unit ) || return 1
+        _rewrote=1
+    fi
+    (( _rewrote == 1 )) && return 0
+    return 2
+}
+
+# Interactive protocol switch (Argo menu item 5): persist the choice,
+# then rewrite + restart every managed tunnel so it takes effect at
+# once. With no managed tunnel the choice is still saved and applies
+# at the next tunnel deploy.
+argo_set_cf_protocol() {
+    local _cur='' _choice='' _new='' _rc=0
+    _cur=$(_cf_protocol_get)
+    msg "$(tprintf argo_cfproto_current "$_cur")"
+    read -r -p "$(tr_msg argo_cfproto_prompt)" _choice || return 0
+    _choice=$(normalize_fa_ar_digits "${_choice:-}")
+    case "$_choice" in
+        1) _new='quic' ;;
+        2) _new='http2' ;;
+        0|'') return 0 ;;
+        *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1; return 0 ;;
+    esac
+    if [[ "$_new" == "$_cur" ]]; then msg "$(tprintf argo_cfproto_current "$_cur")"; return 0; fi
+    _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'
+    argo_rewrite_managed_units; _rc=$?
+    case "$_rc" in
+        0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}" ;;
+        2) msg "${YELLOW}$(tr_msg argo_cfproto_none)${NC}" ;;
+        *) msg "${RED}$(tr_msg argo_cfproto_restart_fail)${NC}" ;;
+    esac
+}
+
 argo_menu() {
     local choice
     while true; do
@@ -35051,6 +35303,8 @@ argo_menu() {
         msg "${CYAN}2.${NC}  $(tr_msg argo_m_fixed)"
         msg "${CYAN}3.${NC}  $(tr_msg argo_m_status)"
         msg "${CYAN}4.${NC}  $(tr_msg argo_m_uninstall)"
+        msg "${CYAN}5.${NC}  $(tr_msg argo_m_cfproto)"
+        msg "${CYAN}6.${NC}  $(tr_msg argo_m_upa)"
         msg "${CYAN}0.${NC}  $(tr_msg argo_m_back)"
         read -r -p "$(tr_msg argo_prompt)" choice || choice=0
         choice=$(normalize_fa_ar_digits "${choice:-}")
@@ -35059,6 +35313,8 @@ argo_menu() {
             2) deploy_argo_fixed; pause_return ;;
             3) argo_status; pause_return ;;
             4) argo_uninstall; pause_return ;;
+            5) argo_set_cf_protocol; pause_return ;;
+            6) argo_update_cloudflared; pause_return ;;
             0) break ;;
             *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1 ;;
         esac
@@ -66004,6 +66260,11 @@ wallos_cftunnel_write_unit() {
         msg "${RED}Refusing to overwrite a foreign 'abox-wallos-cftunnel' service; it is not A-Box-managed.${NC}"
         return 1
     }
+    # Both heredocs below are single-quoted (the OpenRC body must
+    # keep its $ literals), so the protocol cannot interpolate there:
+    # write first, then patch the one ExecStart / command_args line.
+    local _proto=''
+    _proto=$(_cf_protocol_get)
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         write_file_atomically_from_stdin "/etc/systemd/system/abox-wallos-cftunnel.service" 600 <<'EOF_WCFT' || return 1
 # Managed by A-Box
@@ -66023,6 +66284,7 @@ StandardError=append:/etc/ddr/abox-wallos-cftunnel.log
 [Install]
 WantedBy=multi-user.target
 EOF_WCFT
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/systemd/system/abox-wallos-cftunnel.service" || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         systemctl enable abox-wallos-cftunnel.service >/dev/null 2>&1 || return 1
@@ -66053,6 +66315,7 @@ start_pre() {
 }
 EOF_WCFTRC
         chmod +x "/etc/init.d/abox-wallos-cftunnel" || return 1
+        sed -i "s|tunnel --no-autoupdate run|tunnel --no-autoupdate --protocol ${_proto} run|" "/etc/init.d/abox-wallos-cftunnel" || return 1
         # R8C15-03: a failed boot registration must fail setup, not be swallowed.
         rc-update add abox-wallos-cftunnel default >/dev/null 2>&1 || return 1
         rc-service abox-wallos-cftunnel restart >/dev/null 2>&1 9>&- 10>&- || return 1
@@ -74786,6 +75049,7 @@ Usage:
   bash install.sh --status           显示当前配置和服务状态 / Show current status
   bash install.sh --stop             停止托管服务并保持手动停止状态 / Stop managed services
   bash install.sh --start            启动托管服务并恢复运行状态 / Start managed services
+  bash install.sh upa                更新 cloudflared 内核到最新版本 / Update the cloudflared core to the latest release
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media
@@ -75848,6 +76112,28 @@ PY_SELFTEST_TAR
     [[ "$(core_version_from_output 'sing-box version 1.14.4')" == '1.14.4' ]] || { echo 'FAIL: sing-box version extraction'; failures=$((failures + 1)); }
     [[ "$(core_version_compare 1.14.4 v1.14.0)" == '1' ]] || { echo 'FAIL: sing-box 1.14.4 must clear the Snell v6 minimum'; failures=$((failures + 1)); }
     [[ "$(core_version_compare 1.13.9 v1.14.0)" == '-1' ]] || { echo 'FAIL: sing-box 1.13.9 must fail the Snell v6 minimum'; failures=$((failures + 1)); }
+    # D-leg (cloudflared protocol switch): the getter defaults to
+    # http2 and falls back on illegal values; the unit args builder
+    # carries the persisted protocol. Temp file paths keep the test
+    # off the live /etc/ddr state.
+    local _cf_old_proto_file="${ABOX_CF_PROTOCOL_FILE:-}" _cf_old_state="${ARGO_STATE_FILE:-}"
+    ABOX_CF_PROTOCOL_FILE="$tmp/cf-protocol"
+    ARGO_STATE_FILE="$tmp/argo-state"
+    printf '%s\n' 'vmess_port=28080' 'vless_port=28081' > "$ARGO_STATE_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must default to http2'; failures=$((failures + 1)); }
+    _cf_protocol_set quic || { echo 'FAIL: cf protocol set quic'; failures=$((failures + 1)); }
+    [[ "$(_cf_protocol_get)" == 'quic' ]] || { echo 'FAIL: cf protocol must read back quic'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vmess)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28080' ]] || { echo 'FAIL: argo vmess unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vless)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28081' ]] || { echo 'FAIL: argo vless unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic run' ]] || { echo 'FAIL: argo fixed unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    printf '%s\n' 'bogus' > "$ABOX_CF_PROTOCOL_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must fall back to http2 on illegal value'; failures=$((failures + 1)); }
+    { _cf_protocol_set bogus; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf protocol set must reject illegal value'; failures=$((failures + 1)); }
+    ABOX_CF_PROTOCOL_FILE="$_cf_old_proto_file"
+    ARGO_STATE_FILE="$_cf_old_state"
+    grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: upa CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: upa help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--protocol ${_proto}' "$source_body_file" || { echo 'FAIL: wallos cftunnel unit must carry the persisted protocol'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0-alpha.2)" == '1' ]] || { echo 'FAIL: numeric SemVer prerelease identifier ordering'; failures=$((failures + 1)); }
@@ -78421,6 +78707,7 @@ main() {
         --status) show_status_report; exit 0 ;;
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;
+        upa) prepare_noninteractive_service_control; argo_update_cloudflared; exit $? ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

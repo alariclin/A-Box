@@ -5080,6 +5080,7 @@ Usage:
   bash install.sh --status           显示当前配置和服务状态 / Show current status
   bash install.sh --stop             停止托管服务并保持手动停止状态 / Stop managed services
   bash install.sh --start            启动托管服务并恢复运行状态 / Start managed services
+  bash install.sh upa                更新 cloudflared 内核到最新版本 / Update the cloudflared core to the latest release
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media

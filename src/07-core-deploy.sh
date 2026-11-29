@@ -5208,6 +5208,8 @@ WALLOS_CADDY_SHA256_ARM64='d8fc6d179a5d283028a472a5618564f6ad8a86fed513e64f032b3
 WALLOS_CADDY_LOG='/var/log/A-Box-wallos-caddy.log'
 WALLOS_CF_TOKEN_FILE='/etc/ddr/.wallos-cf-token'
 ARGO_STATE_FILE='/etc/ddr/.argo-state'
+ABOX_CF_PROTOCOL_FILE='/etc/ddr/.abox-cf-protocol'
+ABOX_CF_VERSION_FILE='/etc/ddr/.abox-cloudflared-version'
 ARGO_UUID='' ARGO_VMESS_PORT='' ARGO_VLESS_PORT=''
 
 _argo_state_get() {
@@ -5224,10 +5226,41 @@ _argo_state_write() { # $1 = full file content
     rm -f "$tmp_f"
 }
 
+# cloudflared tunnel transport protocol (quic|http2), persisted across
+# runs. Default http2; an unreadable or illegal value falls back to
+# http2 (fail-closed to the historical behaviour). Every cloudflared
+# unit the script writes (Argo temp/fixed, Wallos cftunnel) reads it
+# through _cf_protocol_get, so a switch rewrites all of them.
+_cf_protocol_get() {
+    local _p=''
+    if [[ -f "$ABOX_CF_PROTOCOL_FILE" && ! -L "$ABOX_CF_PROTOCOL_FILE" ]]; then
+        _p=$(tr -d '[:space:]' < "$ABOX_CF_PROTOCOL_FILE" 2>/dev/null)
+    fi
+    case "$_p" in quic|http2) printf '%s' "$_p" ;; *) printf '%s' 'http2' ;; esac
+}
+
+_cf_protocol_set() { # $1 = quic|http2
+    case "${1:-}" in quic|http2) ;; *) return 1 ;; esac
+    mkdir -p "$(dirname -- "$ABOX_CF_PROTOCOL_FILE")" || return 1
+    local _tmp
+    _tmp=$(mktemp /tmp/A-Box-cf-protocol.XXXXXX) || return 1
+    printf '%s\n' "$1" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_CF_PROTOCOL_FILE" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+}
+
 install_cloudflared() {
-    local _cf_installed=''
+    local _cf_installed='' _cf_want="$CLOUDFLARED_VERSION" _cf_override=''
     _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$CLOUDFLARED_VERSION" ]]; then
+    # upa override: the version file upa last wrote wins over the
+    # compile-time pin, so a post-upa reinstall does not downgrade
+    # back to the pin. An unreadable or malformed value is ignored.
+    if [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
+        _cf_override=$(tr -d '[:space:]' < "$ABOX_CF_VERSION_FILE" 2>/dev/null)
+        [[ "$_cf_override" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && _cf_want="$_cf_override"
+    fi
+    if [[ -x /usr/local/bin/cloudflared && "$_cf_installed" == "$_cf_want" ]]; then
+        msg "$(tprintf cf_version "$_cf_installed")"
         return 0
     fi
     get_architecture
@@ -5237,22 +5270,34 @@ install_cloudflared() {
         arm64) want="$CLOUDFLARED_SHA256_ARM64" ;;
         *) die "$(tprintf cf_arch "$SB_ARCH")" ;;
     esac
-    url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${SB_ARCH}"
+    # The SHA pin only covers the compile-time version. An upa
+    # override version has no pinned hash: it is verified by TLS
+    # origin + the --version executability check below instead
+    # (see argo_update_cloudflared). Say so in the code, not just
+    # in the report, so a later reader does not "fix" the gap.
+    if [[ "$_cf_want" != "$CLOUDFLARED_VERSION" ]]; then want=''; fi
+    url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
     # step in this download fails (defence in depth: every die
     # branch below already removes "$tmp" explicitly).
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
-    if ! fetch_util_mirror_asset "cloudflared-${CLOUDFLARED_VERSION}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+    if [[ -n "$want" ]]; then
+        if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
+            || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+            if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
+                rm -rf "$tmp"; die "$(tr_msg cf_download)"
+            fi
+        fi
+        got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
+        if [[ "$got" != "$want" ]]; then
+            rm -rf "$tmp"; die "$(tr_msg cf_sha)"
+        fi
+    else
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
             rm -rf "$tmp"; die "$(tr_msg cf_download)"
         fi
-    fi
-    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
-        rm -rf "$tmp"; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; die "$(tr_msg cf_chmod)"; }
     "$tmp/cloudflared" --version >/dev/null 2>&1 || { rm -rf "$tmp"; die "$(tr_msg cf_exec)"; }
@@ -5265,6 +5310,62 @@ install_cloudflared() {
     touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
     rm -rf "$tmp"
     ABOX_DEPLOY_TX_TMP=''
+    _cf_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    msg "$(tprintf cf_version "${_cf_installed:-$_cf_want}")"
+}
+
+# upa: update the cloudflared binary to the latest release, in place.
+# Version resolution needs no auth: the releases/latest redirect gives
+# the tag, the jsDelivr package API is the fallback. The download is
+# verified by TLS origin + the staged binary reporting the expected
+# version before the atomic install (no .sha256 assets exist for
+# cloudflared releases, so no hash pin is possible here). The new
+# version is written to the version file so install_cloudflared treats
+# it as the effective pin instead of downgrading to the compile-time
+# pin, and every managed tunnel is rewritten + restarted so the new
+# binary takes over.
+argo_update_cloudflared() {
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
+    _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    _upa_eff=$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
+    _upa_latest="${_upa_eff##*/tag/}"
+    if [[ "$_upa_latest" != "$_upa_eff" ]]; then
+        _upa_latest="${_upa_latest#v}"
+    else
+        _upa_latest=''
+    fi
+    if [[ -z "$_upa_latest" ]]; then
+        _upa_latest=$(curl -fsSL --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
+        _upa_latest="${_upa_latest#v}"
+    fi
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
+    if [[ -n "$_upa_installed" && "$_upa_latest" == "$_upa_installed" ]]; then
+        msg "$(tprintf cf_upa_current "$_upa_installed")"
+        return 0
+    fi
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
+    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
+    ABOX_DEPLOY_TX_TMP="$_upa_tmp"
+    if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+    fi
+    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
+    _upa_got=$("$_upa_tmp/cloudflared" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+    [[ "$_upa_got" == "$_upa_latest" ]] || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" /usr/local/bin/cloudflared || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    touch /etc/ddr/.abox-cloudflared-owned 2>/dev/null || true
+    printf '%s\n' "$_upa_latest" > "$ABOX_CF_VERSION_FILE" 2>/dev/null || msg "${YELLOW}[!] $(tr_msg cf_upa_pin_fail)${NC}"
+    chmod 600 "$ABOX_CF_VERSION_FILE" 2>/dev/null || true
+    rm -rf "$_upa_tmp"
+    ABOX_DEPLOY_TX_TMP=''
+    msg "$(tprintf cf_version "$_upa_latest")"
+    # rc 0 = tunnels rewritten, rc 2 = none managed (nothing to
+    # restart); only rc 1 is a real restart failure.
+    local _upa_rw=0
+    argo_rewrite_managed_units; _upa_rw=$?
+    if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
 }
 
 _argo_pick_port() {
@@ -5418,6 +5519,26 @@ argo_deploy_ws() {
 }
 
 # $1 = unit name (argo-vmess | argo-vless | argo), $2 = cloudflared args (no binary)
+# Single source for cloudflared unit args: deploy (temp/fixed) and the
+# protocol-switch / upa rewrites all build from here, so the three
+# paths can never drift apart. Temp ports prefer the live globals
+# (deploy_argo_temp calls this before the state file is written) and
+# fall back to the state file (rewrite path).
+argo_unit_args() { # $1 = unit name -> prints cloudflared args
+    local _p=''
+    case "$1" in
+        argo-vmess)
+            _p="${ARGO_VMESS_PORT:-$(_argo_state_get vmess_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo-vless)
+            _p="${ARGO_VLESS_PORT:-$(_argo_state_get vless_port)}"
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) --url http://127.0.0.1:${_p}" ;;
+        argo)
+            printf '%s' "tunnel --no-autoupdate --edge-ip-version auto --protocol $(_cf_protocol_get) run" ;;
+        *) return 1 ;;
+    esac
+}
+
 argo_write_unit() {
     local name="$1" args="$2"
     local env_file_line='' rc_env_line=''

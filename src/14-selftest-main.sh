@@ -1016,6 +1016,28 @@ PY_SELFTEST_TAR
     [[ "$(core_version_from_output 'sing-box version 1.14.4')" == '1.14.4' ]] || { echo 'FAIL: sing-box version extraction'; failures=$((failures + 1)); }
     [[ "$(core_version_compare 1.14.4 v1.14.0)" == '1' ]] || { echo 'FAIL: sing-box 1.14.4 must clear the Snell v6 minimum'; failures=$((failures + 1)); }
     [[ "$(core_version_compare 1.13.9 v1.14.0)" == '-1' ]] || { echo 'FAIL: sing-box 1.13.9 must fail the Snell v6 minimum'; failures=$((failures + 1)); }
+    # D-leg (cloudflared protocol switch): the getter defaults to
+    # http2 and falls back on illegal values; the unit args builder
+    # carries the persisted protocol. Temp file paths keep the test
+    # off the live /etc/ddr state.
+    local _cf_old_proto_file="${ABOX_CF_PROTOCOL_FILE:-}" _cf_old_state="${ARGO_STATE_FILE:-}"
+    ABOX_CF_PROTOCOL_FILE="$tmp/cf-protocol"
+    ARGO_STATE_FILE="$tmp/argo-state"
+    printf '%s\n' 'vmess_port=28080' 'vless_port=28081' > "$ARGO_STATE_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must default to http2'; failures=$((failures + 1)); }
+    _cf_protocol_set quic || { echo 'FAIL: cf protocol set quic'; failures=$((failures + 1)); }
+    [[ "$(_cf_protocol_get)" == 'quic' ]] || { echo 'FAIL: cf protocol must read back quic'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vmess)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28080' ]] || { echo 'FAIL: argo vmess unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo-vless)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic --url http://127.0.0.1:28081' ]] || { echo 'FAIL: argo vless unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    [[ "$(argo_unit_args argo)" == 'tunnel --no-autoupdate --edge-ip-version auto --protocol quic run' ]] || { echo 'FAIL: argo fixed unit args must carry the quic protocol'; failures=$((failures + 1)); }
+    printf '%s\n' 'bogus' > "$ABOX_CF_PROTOCOL_FILE"
+    [[ "$(_cf_protocol_get)" == 'http2' ]] || { echo 'FAIL: cf protocol must fall back to http2 on illegal value'; failures=$((failures + 1)); }
+    { _cf_protocol_set bogus; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf protocol set must reject illegal value'; failures=$((failures + 1)); }
+    ABOX_CF_PROTOCOL_FILE="$_cf_old_proto_file"
+    ARGO_STATE_FILE="$_cf_old_state"
+    grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: upa CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: upa help text missing'; failures=$((failures + 1)); }
+    grep -Fq -- '--protocol ${_proto}' "$source_body_file" || { echo 'FAIL: wallos cftunnel unit must carry the persisted protocol'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0)" == '-1' ]] || { echo 'FAIL: SemVer prerelease must sort below final release'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.14.3)" == '1' ]] || { echo 'FAIL: newer SemVer prerelease major/minor/patch ordering'; failures=$((failures + 1)); }
     [[ "$(core_version_compare v1.15.0-alpha.12 v1.15.0-alpha.2)" == '1' ]] || { echo 'FAIL: numeric SemVer prerelease identifier ordering'; failures=$((failures + 1)); }
@@ -3589,6 +3611,7 @@ main() {
         --status) show_status_report; exit 0 ;;
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;
+        upa) prepare_noninteractive_service_control; argo_update_cloudflared; exit $? ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

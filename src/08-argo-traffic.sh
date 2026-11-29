@@ -561,8 +561,8 @@ EOF_SVC
     _argo_ws_inbound_present "$cfg" vless-ws-in; _argo_pre_rc=$?
     [[ "$_argo_pre_rc" == 1 ]] && _argo_pre_vless=0
     argo_deploy_ws
-    argo_write_unit argo-vmess "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VMESS_PORT}"
-    argo_write_unit argo-vless "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --url http://127.0.0.1:${ARGO_VLESS_PORT}"
+    argo_write_unit argo-vmess "$(argo_unit_args argo-vmess)"
+    argo_write_unit argo-vless "$(argo_unit_args argo-vless)"
     local d1='' d2=''
     d1=$(argo_capture_domain /etc/ddr/argo-vmess.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vmess_domain)"; }
     d2=$(argo_capture_domain /etc/ddr/argo-vless.log) || { argo_temp_cleanup_on_failure "$_argo_pre_vmess" "$_argo_pre_vless"; die "$(tr_msg ag_vless_domain)"; }
@@ -809,7 +809,7 @@ EOF_SVC
     ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
     argo_deploy_ws
     if argo_unit_active argo 2>/dev/null; then _argo_was_running=1; fi
-    argo_write_unit argo "tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run"
+    argo_write_unit argo "$(argo_unit_args argo)"
     # R13C9-01: restart succeeds before cloudflared authenticates;
     # do not commit mode=fixed until an authenticated connection
     # is seen, or fail the deploy (no state commit, no success).
@@ -1123,6 +1123,59 @@ argo_uninstall() {
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 
+# Rewrite every A-Box-managed cloudflared unit with the current
+# protocol selection and restart it (the writers restart). Used by
+# the protocol switch and by upa (the new binary takes over).
+# Units that do not exist, or are not A-Box-managed, are left alone.
+# rc 0 = at least one unit rewritten, rc 1 = a rewrite failed,
+# rc 2 = nothing managed to rewrite. Each rewrite runs in a subshell
+# so a die() inside a writer fails only that unit (the ( ... ) ||
+# idiom used by the standalone deploy tails), not the whole switch.
+argo_rewrite_managed_units() {
+    local _name='' _unit='' _rewrote=0
+    for _name in argo-vmess argo-vless argo; do
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit="/etc/systemd/system/${_name}.service"; else _unit="/etc/init.d/${_name}"; fi
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            ( argo_write_unit "$_name" "$(argo_unit_args "$_name")" ) || return 1
+            _rewrote=1
+        fi
+    done
+    # Wallos front: same treatment (its writer restarts too).
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit='/etc/systemd/system/abox-wallos-cftunnel.service'; else _unit='/etc/init.d/abox-wallos-cftunnel'; fi
+    if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+        ( wallos_cftunnel_write_unit ) || return 1
+        _rewrote=1
+    fi
+    (( _rewrote == 1 )) && return 0
+    return 2
+}
+
+# Interactive protocol switch (Argo menu item 5): persist the choice,
+# then rewrite + restart every managed tunnel so it takes effect at
+# once. With no managed tunnel the choice is still saved and applies
+# at the next tunnel deploy.
+argo_set_cf_protocol() {
+    local _cur='' _choice='' _new='' _rc=0
+    _cur=$(_cf_protocol_get)
+    msg "$(tprintf argo_cfproto_current "$_cur")"
+    read -r -p "$(tr_msg argo_cfproto_prompt)" _choice || return 0
+    _choice=$(normalize_fa_ar_digits "${_choice:-}")
+    case "$_choice" in
+        1) _new='quic' ;;
+        2) _new='http2' ;;
+        0|'') return 0 ;;
+        *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1; return 0 ;;
+    esac
+    if [[ "$_new" == "$_cur" ]]; then msg "$(tprintf argo_cfproto_current "$_cur")"; return 0; fi
+    _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'
+    argo_rewrite_managed_units; _rc=$?
+    case "$_rc" in
+        0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}" ;;
+        2) msg "${YELLOW}$(tr_msg argo_cfproto_none)${NC}" ;;
+        *) msg "${RED}$(tr_msg argo_cfproto_restart_fail)${NC}" ;;
+    esac
+}
+
 argo_menu() {
     local choice
     while true; do
@@ -1133,6 +1186,8 @@ argo_menu() {
         msg "${CYAN}2.${NC}  $(tr_msg argo_m_fixed)"
         msg "${CYAN}3.${NC}  $(tr_msg argo_m_status)"
         msg "${CYAN}4.${NC}  $(tr_msg argo_m_uninstall)"
+        msg "${CYAN}5.${NC}  $(tr_msg argo_m_cfproto)"
+        msg "${CYAN}6.${NC}  $(tr_msg argo_m_upa)"
         msg "${CYAN}0.${NC}  $(tr_msg argo_m_back)"
         read -r -p "$(tr_msg argo_prompt)" choice || choice=0
         choice=$(normalize_fa_ar_digits "${choice:-}")
@@ -1141,6 +1196,8 @@ argo_menu() {
             2) deploy_argo_fixed; pause_return ;;
             3) argo_status; pause_return ;;
             4) argo_uninstall; pause_return ;;
+            5) argo_set_cf_protocol; pause_return ;;
+            6) argo_update_cloudflared; pause_return ;;
             0) break ;;
             *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1 ;;
         esac

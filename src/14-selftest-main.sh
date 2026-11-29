@@ -2800,7 +2800,15 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 SS fallback sites'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
     # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
-    grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" | grep -q "ALL" || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }
+    # PIPEFAIL-SIGPIPE (fix-menu-port-20261128-fix1): never pipe a producer
+    # into `grep -q` here -- install.sh runs under `set -o pipefail`, and
+    # grep -q exits on the first match, so BusyBox grep dies 141/SIGPIPE
+    # writing the trailing line (Alpine 3.18/3.19 SELF_TEST_FAILED=1).
+    # Capture first, then test the variable; `|| true` keeps the capture
+    # at rc 0 when the pattern is absent, so the [[ ]] test below is the
+    # sole verdict (an empty capture fails it, exactly as before).
+    _mp_hy2_gate=$(grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" || true)
+    [[ "$_mp_hy2_gate" == *ALL* ]] || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }
     # Parent-directory traversal regression for the dedicated runtime user.
     # R15C17-01: local init so an inherited environment value can never
     # reach the cleanup below (which previously deleted it).

@@ -10502,7 +10502,7 @@ tr_msg() {
         zh:mi_quick_r) echo '一键 Reality（按 R 执行）' ;;
         en:mi_quick_r) echo 'One-click Reality (press R)' ;;
         ru:mi_quick_r) echo 'Reality в один клик (клавиша R)' ;;
-        fa:mi_quick_r) echo 'ریالیتی تک‌کلیکی (با کلید R)' ;;
+        fa:mi_quick_r) echo 'Reality تک‌کلیکی (با کلید R)' ;;
         zh-tw:mi_quick_r) echo '一鍵 Reality（按 R 執行）' ;;
         ja:mi_quick_r) echo 'ワンクリック Reality（Rキーで実行）' ;;
         zh:mi_land) echo '落地' ;;

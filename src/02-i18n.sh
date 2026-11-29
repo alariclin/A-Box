@@ -3617,6 +3617,18 @@ tr_msg() {
         fa:mp_all_xhttp_remove_kept) echo 'لغو شد: پیکربندی و لینک‌ها و مسیرهای قدیمی «۴ در ۱» بدون تغییر باقی ماندند.' ;;
         zh-tw:mp_all_xhttp_remove_kept) echo '已取消：舊四合一設定、連結與通路保持不變。' ;;
         ja:mp_all_xhttp_remove_kept) echo 'キャンセルしました。古い 4-in-1 の設定・リンク・経路は変更されていません。' ;;
+        zh:d6_live_kept) echo '重建默认端口取自当前运行配置：%s。' ;;
+        en:d6_live_kept) echo 'Rebuild defaults taken from the live config: %s.' ;;
+        ru:d6_live_kept) echo 'Порты по умолчанию для перестройки взяты из действующей конфигурации: %s.' ;;
+        fa:d6_live_kept) echo 'درگاه‌های پیش‌فرض بازسازی از پیکربندی فعال گرفته شد: %s.' ;;
+        zh-tw:d6_live_kept) echo '重建預設連接埠取自目前執行設定：%s。' ;;
+        ja:d6_live_kept) echo '再構築の既定ポートは現在の実行中設定から取得しました：%s。' ;;
+        zh:d6_live_fallback) echo '无法从当前运行配置确定 %s 端口，默认使用 %s；如需保留原端口，请手动输入。' ;;
+        en:d6_live_fallback) echo 'Could not determine the live %s port; defaulting to %s. Type the old port to keep it.' ;;
+        ru:d6_live_fallback) echo 'Не удалось определить действующий порт %s; используется значение по умолчанию %s. Чтобы сохранить прежний порт, введите его вручную.' ;;
+        fa:d6_live_fallback) echo 'نتوانستیم درگاه فعال %s را تعیین کنیم؛ مقدار پیش‌فرض %s استفاده می‌شود. برای حفظ درگاه قبلی، آن را دستی وارد کنید.' ;;
+        zh-tw:d6_live_fallback) echo '無法從目前執行設定確定 %s 連接埠，預設使用 %s；如需保留原連接埠，請手動輸入。' ;;
+        ja:d6_live_fallback) echo '現在の実行中設定から %s ポートを特定できませんでした。既定値 %s を使用します。元のポートを維持するには手動で入力してください。' ;;
         zh:dp_choice_prompt) echo '请选择 [1/2，N 取消]: ' ;;
         en:dp_choice_prompt) echo 'Choose [1/2, N to cancel]: ' ;;
         ru:dp_choice_prompt) echo 'Выберите [1/2, N - отмена]: ' ;;

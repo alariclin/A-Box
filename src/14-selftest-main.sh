@@ -2796,8 +2796,13 @@ Authentication: ML-KEM-768, Post-Quantum
     grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
     ! grep -q "XHTTP_PORT:-${_mp_old_xhttp}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
     ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
-    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 3 ]] || { echo 'FAIL: MENU-PORT expected 3 XHTTP fallback sites'; failures=$((failures + 1)); }
-    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 SS fallback sites'; failures=$((failures + 1)); }
+    # D-6 (fix-menu-port-20261128): the fallback counts grew by one site
+    # each -- _rebuild_load_live_port_defaults prints the effective
+    # default in its explicit fallback warning (XHTTP 2053 / SS 8443
+    # when neither live nor .env supplies the port). Any further change
+    # to the count still means a fallback site was added or removed.
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 XHTTP fallback sites'; failures=$((failures + 1)); }
+    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 5 ]] || { echo 'FAIL: MENU-PORT expected 5 SS fallback sites'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
     # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
     # PIPEFAIL-SIGPIPE (fix-menu-port-20261128-fix1): never pipe a producer

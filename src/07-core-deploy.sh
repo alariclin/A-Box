@@ -827,7 +827,7 @@ vless_enc_enable() {
     vless_enc_ensure_pair || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     vless_enc_pick_ports || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     local _arr _arr_file
-    _arr=$(vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    _arr=$(_vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
     printf '%s' "$_arr" | jq -e 'length > 0' >/dev/null 2>&1 || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }

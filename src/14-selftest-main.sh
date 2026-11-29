@@ -2217,6 +2217,13 @@ Authentication: ML-KEM-768, Post-Quantum
     jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # D-leg: the enable-path inbound builder copies the live vision /
+    # xhttp inbounds with the pair decryption on the ENC ports.
+    local _enc_arr=''
+    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _enc_arr=$(_vless_enc_build_inbounds "$tmp/xray/config-enc.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a live config'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_enc_arr" | jq -e 'length == 2' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: _vless_enc_build_inbounds must return both ENC inbounds'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].email == "vision-enc/main"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.path == "/xhttp"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
     # ENC link round-trip: the combo builder emits the client
     # descriptor (urlencoded) on the ENC port with the enc fragment.
     ABOX_ENV="$tmp/enc.env"

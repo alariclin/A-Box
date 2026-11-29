@@ -65,7 +65,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
 | 4 | Hysteria 2 (official server) | 9 | Hysteria 2 (sing-box) |
-| 5 | All protocols: 3-in-1 (Xray + Hy2) | 10 | All-in-one (sing-box) |
+| 5 | All protocols: 3-in-1 (Xray + Hy2) | 10 | 3-in-1 (sing-box) |
 
 The Xray 3-in-1 combines Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) and Hysteria 2 (UDP 443). The sing-box 3-in-1 combines Vision, Shadowsocks-2022 and Hysteria 2; it does not include XHTTP. XHTTP is available as a standalone entry under menu 18 (More Protocols).
 

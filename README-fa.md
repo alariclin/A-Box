@@ -65,7 +65,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
 | 4 | Hysteria 2 (سرور رسمی) | 9 | Hysteria 2 (Sing-box) |
-| 5 | همهٔ پروتکل‌ها، ۳ در ۱ (Xray + Hy2) | 10 | همه‌کاره (Sing-box) |
+| 5 | همهٔ پروتکل‌ها، ۳ در ۱ (Xray + Hy2) | 10 | ۳ در ۱ (Sing-box) |
 
 بسته ۳ در ۱ Xray شامل Vision ‏(TCP 443)، ‏Shadowsocks-2022 ‏(TCP/UDP 8443) و Hysteria 2 ‏(UDP 443) است. بسته ۳ در ۱ sing-box شامل Vision و Shadowsocks-2022 و Hysteria 2 است و XHTTP ندارد. XHTTP به‌عنوان یک ورودی مستقل در منوی ۱۸ (پروتکل‌های بیشتر) در دسترس است.
 

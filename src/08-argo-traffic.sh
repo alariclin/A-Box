@@ -4440,7 +4440,15 @@ deploy_xray() {
     load_optional_abox_env_or_die
     light_preflight_check
     if [[ "$MODE_IN" == *'ALL'* ]]; then residue_takeover_plan xray hysteria || return 1; assert_no_foreign_core_conflicts xray hysteria; else residue_takeover_plan xray || return 1; assert_no_foreign_core_conflicts xray; fi
+    # MENU-PORT fix1 (20261128): reset the conversion flag for this deploy;
+    # only the removal confirmation inside confirm_deployment_replacement
+    # may set it. When set, load the old .env wizard ports right here --
+    # before the snapshot/transaction and before pre_install_setup, while
+    # the old .env is still intact. Fresh installs and unconfirmed
+    # rebuilds keep stock defaults.
+    _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=0
     confirm_deployment_replacement xray "$MODE_IN"
+    if [[ "${_XRAY_ALL_XHTTP_REMOVAL_CONFIRMED:-0}" == '1' ]]; then _xray_all_load_rebuild_port_defaults; fi
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || return 1
     if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || return 1; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || return 1; fi
     residue_takeover_clear || { deployment_transaction_rollback; return 1; }
@@ -4456,7 +4464,8 @@ deploy_xray() {
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
         vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
     fi
-    pre_install_setup xray "$MODE_IN" || { deployment_transaction_rollback; return 1; }
+    pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
+    _f3_clear_rebuild_wizard_defaults
     abox_fetch_guard_start "xray ${MODE_IN}"
     release_ports
     get_architecture
@@ -4897,6 +4906,25 @@ _f3_load_rebuild_wizard_defaults() {
 
 _f3_clear_rebuild_wizard_defaults() {
     unset ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_XHTTP_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT ABOX_REBUILD_SNI_ONCE
+    return 0
+}
+
+# MENU-PORT fix1 (20261128): old-xray-ALL -> new-3-in-1 rebuild port
+# carry-over. Ports-only on purpose, NOT _f3_load_rebuild_wizard_defaults:
+# that loader also carries ABOX_REBUILD_SNI_ONCE (Vision SNI is freshly
+# auto-selected on rebuild, never carried) and ABOX_REBUILD_XHTTP_PORT
+# (XHTTP is the inbound being removed; it must not come back). Vision /
+# Hy2 / SS ports are validated at the use site (pre_install_setup:
+# valid_port + !is_reserved_port); a missing, illegal or reserved old
+# value keeps the stock default (SS 8443). Only called from deploy_xray
+# after a confirmed 4-in-1 -> 3-in-1 conversion, and cleared by the
+# caller (_f3_clear_rebuild_wizard_defaults) right after pre_install_setup.
+_xray_all_load_rebuild_port_defaults() {
+    load_abox_env "$ABOX_ENV" >/dev/null 2>&1 || return 0
+    [[ -n "${VLESS_PORT:-}" ]] && ABOX_REBUILD_VLESS_PORT="$VLESS_PORT"
+    [[ -n "${HY2_BASE_PORT:-}" ]] && ABOX_REBUILD_HY2_BASE_PORT="$HY2_BASE_PORT"
+    [[ -n "${SS_PORT:-}" ]] && ABOX_REBUILD_SS_PORT="$SS_PORT"
+    export ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT
     return 0
 }
 

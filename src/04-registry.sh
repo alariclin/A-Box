@@ -2589,6 +2589,13 @@ xray_all_xhttp_removal_confirm() {
     msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
     msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
     if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
+        # MENU-PORT fix1 (20261128): the operator confirmed converting an
+        # old xray 4-in-1 to the new 3-in-1. Record it so deploy_xray can
+        # carry the old .env wizard ports into the rebuild; every no-op
+        # pass through this function (not xray, XHTTP mode, no old ALL,
+        # no live XHTTP) leaves the flag unset, and a fresh install keeps
+        # stock defaults.
+        _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=1
         return 0
     fi
     die "$(tr_msg mp_all_xhttp_remove_kept)"

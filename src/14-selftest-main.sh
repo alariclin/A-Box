@@ -2248,6 +2248,36 @@ Authentication: ML-KEM-768, Post-Quantum
     printf '%s' '{"protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
     _enc_link=$(users_link xray vision-enc main 2>/dev/null) || { echo 'FAIL: users_link xray vision-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: users_link vision-enc must route to the combo builder with the ENC descriptor and port'; failures=$((failures + 1)); }
+    # D-leg follow-up (item2-followup A+D): the ENC note must not claim
+    # two links when only Vision is enabled. The single-link note exists
+    # in all six languages, carries no dual-link wording, and the
+    # two-link note keeps its dual wording; the success lines split the
+    # same way (singular = Vision-ENC only, dual = both ports).
+    local _enc_note_lang='' _enc_note_single='' _enc_note_dual=''
+    for _enc_note_lang in zh en ru fa zh-tw ja; do
+        _enc_note_single=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note_single 2>/dev/null)
+        _enc_note_dual=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note 2>/dev/null)
+        [[ "$_enc_note_single" == *'26.11.9'* ]] || { echo "FAIL: vless_enc_note_single must be a real translation in $_enc_note_lang"; failures=$((failures + 1)); }
+        case "$_enc_note_lang" in
+            zh) [[ "$_enc_note_dual" == *'两个链接'* && "$_enc_note_single" != *'两个链接'* ]] ;;
+            en) [[ "$_enc_note_dual" == *'two links'* && "$_enc_note_single" != *'two links'* ]] ;;
+            ru) [[ "$_enc_note_dual" == *'две ссылки'* && "$_enc_note_single" != *'две ссылки'* ]] ;;
+            fa) [[ "$_enc_note_dual" == *'دو لینک'* && "$_enc_note_single" != *'دو لینک'* ]] ;;
+            zh-tw) [[ "$_enc_note_dual" == *'兩個連結'* && "$_enc_note_single" != *'兩個連結'* ]] ;;
+            ja) [[ "$_enc_note_dual" == *'2 リンク'* && "$_enc_note_single" != *'2 リンク'* ]] ;;
+        esac || { echo "FAIL: vless_enc_note dual/single wording must split in $_enc_note_lang"; failures=$((failures + 1)); }
+    done
+    local _enc_ok_single='' _enc_ok_dual=''
+    _enc_ok_single=$(tprintf vless_enc_enabled 41200 2>/dev/null)
+    _enc_ok_dual=$(tprintf vless_enc_enabled_with_xhttp 41200 41201 2>/dev/null)
+    [[ "$_enc_ok_single" == *'Vision-ENC'* && "$_enc_ok_single" != *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled (Vision-only) must not mention XHTTP-ENC'; failures=$((failures + 1)); }
+    [[ "$_enc_ok_dual" == *'Vision-ENC'* && "$_enc_ok_dual" == *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_with_xhttp must mention both ENC ports'; failures=$((failures + 1)); }
+    # Vision-only live config builds exactly one ENC inbound.
+    jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
+    local _enc_vision_only=''
+    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
     if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_enc_env_old"
     XRAY_SLOT_CFG="$_enc_cfg_old"

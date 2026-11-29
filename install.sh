@@ -10518,6 +10518,12 @@ tr_msg() {
         fa:vless_enc_note) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): دو لینک زیر از inboundهای رمزگذاری‌شده جداگانه استفاده می‌کنند و به کلاینت Xray 26.11.9+ نیاز دارند؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
         zh-tw:vless_enc_note) echo '原生加密（僅 Xray 用戶端）：以下兩個連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
         ja:vless_enc_note) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記の 2 リンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
+        zh:vless_enc_note_single) echo '原生加密（仅 Xray 客户端）：以下链接走独立加密入站，需 Xray 26.11.9+ 客户端；未验证的客户端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）请继续用上方的兼容链接。' ;;
+        en:vless_enc_note_single) echo 'Native encryption (Xray clients only): the link below uses a dedicated encrypted inbound and needs an Xray 26.11.9+ client; unverified clients (Shadowrocket / v2rayNG / sing-box / Mihomo, etc.) should keep using the compatible links above.' ;;
+        ru:vless_enc_note_single) echo 'Нативное шифрование (только клиенты Xray): ссылка ниже использует отдельный зашифрованный inbound и требует клиент Xray 26.11.9+; непроверенные клиенты (Shadowrocket / v2rayNG / sing-box / Mihomo и др.) должны продолжать использовать совместимые ссылки выше.' ;;
+        fa:vless_enc_note_single) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): لینک زیر از inbound رمزگذاری‌شده جداگانه استفاده می‌کند و به کلاینت Xray 26.11.9+ نیاز دارد؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
+        zh-tw:vless_enc_note_single) echo '原生加密（僅 Xray 用戶端）：以下連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
+        ja:vless_enc_note_single) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記のリンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
         zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s（仅 Xray 客户端）。' ;;
         en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s (Xray clients only).' ;;
         ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s (только клиенты Xray).' ;;
@@ -29456,7 +29462,13 @@ vless_enc_enable() {
     else
         msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
     fi
-    msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    # D-leg follow-up: the two-link note is only true when the XHTTP-ENC
+    # inbound was actually built; a Vision-only enable has one ENC link.
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    else
+        msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
+    fi
     return 0
 }
 
@@ -34180,7 +34192,7 @@ install_cloudflared() {
 argo_update_cloudflared() {
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
     _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    _upa_eff=$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
+    _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
     if [[ "$_upa_latest" != "$_upa_eff" ]]; then
         _upa_latest="${_upa_latest#v}"
@@ -34188,7 +34200,7 @@ argo_update_cloudflared() {
         _upa_latest=''
     fi
     if [[ -z "$_upa_latest" ]]; then
-        _upa_latest=$(curl -fsSL --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
+        _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
         _upa_latest="${_upa_latest#v}"
     fi
     [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
@@ -39122,10 +39134,19 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
-    # D-leg (VLESS native encryption, opt-in): label the two ENC links
-    # Xray-only when the opt-in is on.
+    # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
+    # Xray-only when the opt-in is on. The two-link note is only true
+    # when the xhttp-enc inbound actually exists in the live config; a
+    # Vision-only deploy has a single ENC link, so it gets the
+    # single-link note. An unreadable config keeps the old note.
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+        local _enc_note_xhttp='unknown'
+        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
+        if [[ "$_enc_note_xhttp" == 'no' ]]; then
+            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
+        else
+            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+        fi
     fi
 }
 
@@ -77801,6 +77822,36 @@ Authentication: ML-KEM-768, Post-Quantum
     printf '%s' '{"protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
     _enc_link=$(users_link xray vision-enc main 2>/dev/null) || { echo 'FAIL: users_link xray vision-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *':41200?encryption='* ]] || { echo 'FAIL: users_link vision-enc must route to the combo builder with the ENC descriptor and port'; failures=$((failures + 1)); }
+    # D-leg follow-up (item2-followup A+D): the ENC note must not claim
+    # two links when only Vision is enabled. The single-link note exists
+    # in all six languages, carries no dual-link wording, and the
+    # two-link note keeps its dual wording; the success lines split the
+    # same way (singular = Vision-ENC only, dual = both ports).
+    local _enc_note_lang='' _enc_note_single='' _enc_note_dual=''
+    for _enc_note_lang in zh en ru fa zh-tw ja; do
+        _enc_note_single=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note_single 2>/dev/null)
+        _enc_note_dual=$(ABOX_LANG="$_enc_note_lang" tr_msg vless_enc_note 2>/dev/null)
+        [[ "$_enc_note_single" == *'26.11.9'* ]] || { echo "FAIL: vless_enc_note_single must be a real translation in $_enc_note_lang"; failures=$((failures + 1)); }
+        case "$_enc_note_lang" in
+            zh) [[ "$_enc_note_dual" == *'两个链接'* && "$_enc_note_single" != *'两个链接'* ]] ;;
+            en) [[ "$_enc_note_dual" == *'two links'* && "$_enc_note_single" != *'two links'* ]] ;;
+            ru) [[ "$_enc_note_dual" == *'две ссылки'* && "$_enc_note_single" != *'две ссылки'* ]] ;;
+            fa) [[ "$_enc_note_dual" == *'دو لینک'* && "$_enc_note_single" != *'دو لینک'* ]] ;;
+            zh-tw) [[ "$_enc_note_dual" == *'兩個連結'* && "$_enc_note_single" != *'兩個連結'* ]] ;;
+            ja) [[ "$_enc_note_dual" == *'2 リンク'* && "$_enc_note_single" != *'2 リンク'* ]] ;;
+        esac || { echo "FAIL: vless_enc_note dual/single wording must split in $_enc_note_lang"; failures=$((failures + 1)); }
+    done
+    local _enc_ok_single='' _enc_ok_dual=''
+    _enc_ok_single=$(tprintf vless_enc_enabled 41200 2>/dev/null)
+    _enc_ok_dual=$(tprintf vless_enc_enabled_with_xhttp 41200 41201 2>/dev/null)
+    [[ "$_enc_ok_single" == *'Vision-ENC'* && "$_enc_ok_single" != *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled (Vision-only) must not mention XHTTP-ENC'; failures=$((failures + 1)); }
+    [[ "$_enc_ok_dual" == *'Vision-ENC'* && "$_enc_ok_dual" == *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_with_xhttp must mention both ENC ports'; failures=$((failures + 1)); }
+    # Vision-only live config builds exactly one ENC inbound.
+    jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
+    local _enc_vision_only=''
+    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
+    printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
     if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_enc_env_old"
     XRAY_SLOT_CFG="$_enc_cfg_old"

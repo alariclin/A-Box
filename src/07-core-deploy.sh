@@ -886,7 +886,13 @@ vless_enc_enable() {
     else
         msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
     fi
-    msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    # D-leg follow-up: the two-link note is only true when the XHTTP-ENC
+    # inbound was actually built; a Vision-only enable has one ENC link.
+    if (( _has_xhttp_enc == 1 )); then
+        msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
+    else
+        msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
+    fi
     return 0
 }
 
@@ -5610,7 +5616,7 @@ install_cloudflared() {
 argo_update_cloudflared() {
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_got='' _upa_eff=''
     _upa_installed=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-    _upa_eff=$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
+    _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
     if [[ "$_upa_latest" != "$_upa_eff" ]]; then
         _upa_latest="${_upa_latest#v}"
@@ -5618,7 +5624,7 @@ argo_update_cloudflared() {
         _upa_latest=''
     fi
     if [[ -z "$_upa_latest" ]]; then
-        _upa_latest=$(curl -fsSL --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
+        _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
         _upa_latest="${_upa_latest#v}"
     fi
     [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"

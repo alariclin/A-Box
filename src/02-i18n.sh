@@ -8921,6 +8921,12 @@ tr_msg() {
         fa:vless_enc_note) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): دو لینک زیر از inboundهای رمزگذاری‌شده جداگانه استفاده می‌کنند و به کلاینت Xray 26.11.9+ نیاز دارند؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
         zh-tw:vless_enc_note) echo '原生加密（僅 Xray 用戶端）：以下兩個連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
         ja:vless_enc_note) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記の 2 リンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
+        zh:vless_enc_note_single) echo '原生加密（仅 Xray 客户端）：以下链接走独立加密入站，需 Xray 26.11.9+ 客户端；未验证的客户端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）请继续用上方的兼容链接。' ;;
+        en:vless_enc_note_single) echo 'Native encryption (Xray clients only): the link below uses a dedicated encrypted inbound and needs an Xray 26.11.9+ client; unverified clients (Shadowrocket / v2rayNG / sing-box / Mihomo, etc.) should keep using the compatible links above.' ;;
+        ru:vless_enc_note_single) echo 'Нативное шифрование (только клиенты Xray): ссылка ниже использует отдельный зашифрованный inbound и требует клиент Xray 26.11.9+; непроверенные клиенты (Shadowrocket / v2rayNG / sing-box / Mihomo и др.) должны продолжать использовать совместимые ссылки выше.' ;;
+        fa:vless_enc_note_single) echo 'رمزگذاری بومی (فقط کلاینت‌های Xray): لینک زیر از inbound رمزگذاری‌شده جداگانه استفاده می‌کند و به کلاینت Xray 26.11.9+ نیاز دارد؛ کلاینت‌های تأییدنشده (Shadowrocket / v2rayNG / sing-box / Mihomo و غیره) باید از لینک‌های سازگار بالا استفاده کنند.' ;;
+        zh-tw:vless_enc_note_single) echo '原生加密（僅 Xray 用戶端）：以下連結走獨立加密入站，需 Xray 26.11.9+ 用戶端；未驗證的用戶端（Shadowrocket / v2rayNG / sing-box / Mihomo 等）請繼續用上方的相容連結。' ;;
+        ja:vless_enc_note_single) echo 'ネイティブ暗号化（Xray クライアントのみ）：下記のリンクは専用の暗号化 inbound を使用し、Xray 26.11.9+ クライアントが必要です。未検証のクライアント（Shadowrocket / v2rayNG / sing-box / Mihomo など）は上記の互換リンクを使い続けてください。' ;;
         zh:vless_enc_enabled) echo '原生加密已启用：Vision-ENC 端口 %s（仅 Xray 客户端）。' ;;
         en:vless_enc_enabled) echo 'Native encryption enabled: Vision-ENC port %s (Xray clients only).' ;;
         ru:vless_enc_enabled) echo 'Нативное шифрование включено: порт Vision-ENC %s (только клиенты Xray).' ;;

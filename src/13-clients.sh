@@ -1916,6 +1916,147 @@ EOF_V2N
     pause_return
 }
 
+# ============ XHTTP+CDN client sample (verification branch) ============
+# Renders a minimal Xray client config for the xhttp-cdn inbound and prints
+# the matching vless:// link to stdout. The domain is always a runtime
+# parameter — no real domain is ever hardcoded here (fixtures use
+# cdn.example.invalid). The JSON is written 0600; the link carries no key
+# material (only the UUID, which is the client's own credential).
+#   abox_render_xhttp_cdn_client <domain> <out_json_file> [profile] [origin] [leaf_cert]
+# Profiles (GPT 2026-11-29, problem 2):
+#   cdn (default): dials the domain, serverName + alpn, public-PKI
+#     verification of the edge. Never carries a source pin: if the caller
+#     also requests one (origin/leaf args, or ABOX_CDN_ORIGIN /
+#     ABOX_CDN_PIN_CERT set), the call fails with a parameter conflict and
+#     writes no mixed output.
+#   direct-origin-test: dials the explicit origin target (IP or hostname)
+#     while SNI and Host/:authority stay the domain, and pins the leaf
+#     certificate taken from a trusted LOCAL file (ABOX_CDN_PIN_CERT or the
+#     leaf_cert argument). Never trust-on-first-use from an unverified
+#     handshake. The pin is pinnedPeerCertSha256, a 64-char hex string of
+#     the DER-encoded leaf (see abox_cdn_leaf_pin). No allowInsecure and no
+#     legacy pinnedPeerCertificateChainSha256 in either profile.
+# Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
+#      ABOX_CDN_ALPN (default h2), ABOX_CDN_SOCKS_PORT (default 10808),
+#      ABOX_CDN_ORIGIN / ABOX_CDN_PIN_CERT (direct-origin-test only),
+#      UUID (required).
+# Returns 0 on success; prints an error to stderr and returns 1 otherwise.
+# On any failure nothing is written (atomic publish: temp file then rename).
+# Compute the leaf pin from a trusted LOCAL certificate file.
+#   abox_cdn_leaf_pin <domain> <leaf_cert_file>
+# Prints the 64-char lowercase hex SHA-256 of the DER encoding of the
+# FIRST certificate in the file (PEM/fullchain: openssl x509 reads the
+# first cert). The first cert must be the target leaf: it must parse, be
+# unexpired, and cover the domain (SAN/CN, same rule as the inbound
+# validator). A CA certificate that does not carry the domain SAN is
+# therefore refused by the coverage check; a BasicConstraints check is
+# deliberately NOT added, because self-signed test/acceptance leaves
+# (openssl req -x509) legitimately carry CA:TRUE.
+# The path must be a local file path — not a URL and not inline PEM text.
+# Only the pin is printed to stdout (never key material); errors go to
+# stderr and return 1. No fallback to an unpinned client on pin failure.
+abox_cdn_leaf_pin() {
+    local domain="${1:-}" leaf="${2:-}"
+    local san_list cn_entry tmp_der pin
+    command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for leaf pin\n' >&2; return 1; }
+    command -v sha256sum >/dev/null 2>&1 || { printf 'xhttp-cdn: sha256sum is required for leaf pin\n' >&2; return 1; }
+    [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    case "$leaf" in
+        *'://'*|http:*|https:*|ftp:*) printf 'xhttp-cdn: leaf cert must be a local file path, not a URL: %s\n' "$leaf" >&2; return 1 ;;
+        '-----BEGIN'*) printf 'xhttp-cdn: leaf cert must be a local file path, not inline PEM text\n' >&2; return 1 ;;
+    esac
+    case "$leaf" in *$'\n'*) printf 'xhttp-cdn: leaf cert path must be a single local file path\n' >&2; return 1 ;; esac
+    [[ -n "$leaf" && -f "$leaf" && -r "$leaf" ]] || { printf 'xhttp-cdn: leaf cert file is not a readable regular file: %s\n' "$leaf" >&2; return 1; }
+    openssl x509 -in "$leaf" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: leaf certificate is expired or unreadable: %s\n' "$leaf" >&2; return 1; }
+    san_list=$(openssl x509 -in "$leaf" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    cn_entry=$(openssl x509 -in "$leaf" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
+    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+        printf 'xhttp-cdn: leaf certificate does not cover hostname: %s\n' "$domain" >&2
+        return 1
+    fi
+    tmp_der=$(mktemp) || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    if ! openssl x509 -in "$leaf" -outform DER -out "$tmp_der" </dev/null >/dev/null 2>&1; then
+        rm -f "$tmp_der"; printf 'xhttp-cdn: cannot DER-encode leaf certificate: %s\n' "$leaf" >&2; return 1
+    fi
+    [[ -s "$tmp_der" ]] || { rm -f "$tmp_der"; printf 'xhttp-cdn: empty DER encoding for leaf certificate: %s\n' "$leaf" >&2; return 1; }
+    pin=$(sha256sum "$tmp_der" | awk '{print $1}')
+    rm -f "$tmp_der"
+    [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: leaf pin is not 64 hex chars\n' >&2; return 1; }
+    printf '%s\n' "$pin"
+    return 0
+}
+abox_render_xhttp_cdn_client() {
+    local domain="${1:-}" out="${2:-}" profile="${3:-cdn}"
+    local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
+    local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
+    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN'
+    command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
+    [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json> [profile] [origin] [leaf-cert]\n' >&2; return 1; }
+    valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
+    [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
+    valid_port "$port" || { printf 'xhttp-cdn: invalid port: %s\n' "$port" >&2; return 1; }
+    valid_port "$socks_port" || { printf 'xhttp-cdn: invalid SOCKS port: %s\n' "$socks_port" >&2; return 1; }
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || { printf 'xhttp-cdn: invalid path: %s\n' "$path" >&2; return 1; }
+    case "$alpn" in h2|http/1.1) ;; *) printf 'xhttp-cdn: invalid ALPN: %s\n' "$alpn" >&2; return 1 ;; esac
+    case "$profile" in
+        cdn)
+            if [[ -n "$origin" || -n "$leaf" ]]; then
+                printf 'xhttp-cdn: profile cdn conflicts with a source pin request (origin/leaf cert); use direct-origin-test\n' >&2
+                return 1
+            fi
+            ;;
+        direct-origin-test)
+            [[ -n "$origin" ]] || { printf 'xhttp-cdn: direct-origin-test requires an origin dial target\n' >&2; return 1; }
+            [[ -n "$leaf" ]] || { printf 'xhttp-cdn: direct-origin-test requires a local leaf certificate file\n' >&2; return 1; }
+            if ! valid_ip_address "$origin" && ! valid_domain "$origin"; then
+                printf 'xhttp-cdn: invalid origin dial target: %s\n' "$origin" >&2; return 1
+            fi
+            pin=$(abox_cdn_leaf_pin "$domain" "$leaf") || return 1
+            address="$origin"
+            tag='direct-origin-test'
+            fragment='XHTTP-CDN-DIRECT-ORIGIN-TEST'
+            ;;
+        *) printf 'xhttp-cdn: unknown profile: %s\n' "$profile" >&2; return 1 ;;
+    esac
+    [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _umask=$(umask); umask 077
+    jq -n \
+        --arg domain "$domain" \
+        --arg address "$address" \
+        --arg tag "$tag" \
+        --argjson port "$((10#$port))" \
+        --argjson socks_port "$((10#$socks_port))" \
+        --rawfile uuid <(printf '%s' "${UUID:-}") \
+        --arg path "$path" \
+        --arg alpn "$alpn" \
+        --arg pin "$pin" \
+        '{
+          log:{loglevel:"warning"},
+          inbounds:[{listen:"127.0.0.1", port:$socks_port, protocol:"socks", settings:{auth:"noauth", udp:true}, tag:"socks-in"}],
+          outbounds:[{
+            protocol:"vless", tag:$tag,
+            settings:{vnext:[{address:$address, port:$port, users:[{id:$uuid, encryption:"none"}]}]},
+            streamSettings:{
+              network:"xhttp", security:"tls",
+              tlsSettings:({serverName:$domain, alpn:[$alpn]} + (if $pin != "" then {pinnedPeerCertSha256:$pin} else {} end)),
+              xhttpSettings:{mode:"packet-up", path:$path}
+            }
+          }]
+        }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
+    mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    umask "$_umask"
+    # The link path segment is the URL-encoded path (only "/" is encoded;
+    # the path validator above already excludes query/fragment characters).
+    link_path="${path//\//%2F}"
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#%s\n' \
+        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$fragment"
+    return 0
+}
+
 show_usage() {
     clear
     msg "${CYAN}======================================================================${NC}"

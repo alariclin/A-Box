@@ -573,6 +573,16 @@ PY_SELFTEST_TAR
         [[ "$sni_count" =~ ^[0-9]+$ && "$sni_count" -ge 2500 ]] || { echo "FAIL: SNI library size < 2500 ($sni_count)"; failures=$((failures + 1)); }
         grep -qx 'www.confluent.io' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.confluent.io'; failures=$((failures + 1)); }
         grep -qx 'www.apache.org' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.apache.org'; failures=$((failures + 1)); }
+        if [[ "$selftest_sni_seed" == */data/sni-candidates.txt ]]; then
+            grep -qx 'www.jetbrains.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.jetbrains.com'; failures=$((failures + 1)); }
+            grep -qx 'www.ti.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.ti.com'; failures=$((failures + 1)); }
+            grep -qx 'slack.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing slack.com'; failures=$((failures + 1)); }
+            ! grep -Eq '(^|\.)(microsoft|bing)\.com$' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not contain microsoft/bing'; failures=$((failures + 1)); }
+            ! grep -Eq '^(api|status|cdn|assets|static|img|images|auth|login|mail|smtp|metrics|telemetry|edge|mobile|support|help|download|downloads|registry|acme-v02)\.' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not manufacture infrastructure prefixes'; failures=$((failures + 1)); }
+            ! grep -qx 'ftp.osuosl.org' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not contain TLS1.2-only ftp.osuosl.org'; failures=$((failures + 1)); }
+            # Freshness is a warning, never a failure.
+            sni_seed_freshness_warning "$selftest_sni_seed" || true
+        fi
         if grep -Eiq '(^|\.)(google|gstatic|googleapis|googleusercontent|youtube|facebook|instagram|twitter|x|tiktok|telegram|whatsapp|wikipedia|wikimedia|openai|anthropic|huggingface|torproject|apple|icloud|nist|cisa|github)\.' "$tmp/sni-full.txt"; then
             echo 'FAIL: SNI library contains high-risk blocked/sanction-sensitive domains'
             failures=$((failures + 1))
@@ -1393,23 +1403,117 @@ N11EOF
     HY2_ACME_TYPE=dns
     [[ "$(selected_port_pairs | grep -Fx 'tcp/80')" != 'tcp/80' ]] || { echo 'FAIL: DNS-01 must not reserve TCP/80'; failures=$((failures + 1)); }
     unset HY2_DOMAIN HY2_ACME_TYPE CORE_IN MODE_IN VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT HY2_HOP HY2_HOP_IMPL
+    # SNI leg ⑤: no built-in substitute name. The selector is exercised with
+    # stubbed probes (no network): all-batches-fail, later-batch success,
+    # explicit choice honored/failed, saved-target pass/fail, fresh
+    # non-interactive failure, and cache fallback on fetch failure.
+    ! declare -F sni_verified_amazon_fallback >/dev/null || { echo 'FAIL: Amazon fallback function must be gone'; failures=$((failures + 1)); }
+    ! grep -Fq 'sni_verified_amazon_fallback' "$source_body_file" || { echo 'FAIL: Amazon fallback reference must be gone'; failures=$((failures + 1)); }
+    declare -F sni_save_last_successful >/dev/null || { echo 'FAIL: SNI last-successful save helper missing'; failures=$((failures + 1)); }
+    declare -F sni_load_last_successful >/dev/null || { echo 'FAIL: SNI last-successful load helper missing'; failures=$((failures + 1)); }
+    declare -F sni_seed_freshness_warning >/dev/null || { echo 'FAIL: SNI seed freshness helper missing'; failures=$((failures + 1)); }
+    declare -F sni_mainland_status >/dev/null || { echo 'FAIL: SNI mainland status helper missing'; failures=$((failures + 1)); }
+    declare -F sni_record_mainland_result >/dev/null || { echo 'FAIL: SNI mainland record helper missing'; failures=$((failures + 1)); }
+    ! grep -Fq 'XTLS #2256' "$source_body_file" || { echo 'FAIL: XTLS #2256 citation must be downgraded'; failures=$((failures + 1)); }
     (
-        sni_probe_candidate_tier() { printf 'A\n'; }
-        [[ "$(sni_verified_amazon_fallback)" == 'www.amazon.com' ]] || exit 1
-        sni_probe_candidate_tier() { printf 'R\n'; }
-        [[ "$(sni_verified_amazon_fallback 2>/dev/null)" == 'www.amazon.com' ]] || exit 2
-        sni_probe_candidate_tier() { printf 'D\n'; }
-        [[ -z "$(sni_verified_amazon_fallback 2>/dev/null)" ]] || exit 3
-        sni_probe_candidate_tier() { printf 'N\n'; }
-        [[ -z "$(sni_verified_amazon_fallback 2>/dev/null)" ]] || exit 4
+        _sni_sel_abox="$tmp/sni-sel-abox"; _sni_sel_seed="$tmp/sni-sel-seed.txt"
+        mkdir -p -m 700 "$_sni_sel_abox" || exit 1
+        : > "$_sni_sel_seed"
+        for ((i = 1; i <= 40; i++)); do printf 'www.root%02d.com\n' "$i" >> "$_sni_sel_seed"; done
+        # 60 filler hosts so the seed clears the 100-row minimum (one shared
+        # root, so the pool stays 41 lines: roots 1-40 + filler001).
+        for ((i = 1; i <= 60; i++)); do printf 'filler%03d.example.org\n' "$i" >> "$_sni_sel_seed"; done
+        sni_probe_domain() {
+            case " ${FX_SEL_PASS:-} " in *" $1 "*) printf '%s\t%s\tapp=0.04s\tttfb=0.1s\ttotal=0.11s\thttp=2\tcode=200\tip=1.1.1.1\n' '1000' "$1" >> "$2" ;; esac
+            return 0
+        }
+        sni_verify_raw_report() {
+            local _v_in="$1" _v_out="$2" _s _d _c3 _c4 _c5 _c6 _c7 _c8
+            : > "$_v_out" || return 1
+            while IFS=$'\t' read -r _s _d _c3 _c4 _c5 _c6 _c7 _c8; do
+                [[ -n "$_d" ]] || continue
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\ttls13=1\talpn=h2\tsan=1\tasn=unknown\tcountry=unknown\tasnmatch=0\tsamecountry=0\torg=unknown\tcdnpenalty=0\n' "$_s" "$_d" "$_c3" "$_c4" "$_c5" "$_c6" "$_c7" "$_c8" >> "$_v_out"
+            done < "$_v_in"
+            return 0
+        }
+        sni_probe_candidate_tier() { printf '%s\n' "${FX_SEL_TIER:-N}"; return 0; }
+        sni_dns_resolvable() { return 0; }
+        ABOX_DIR="$_sni_sel_abox"
+        # Alpine pure-BusyBox CI has no curl, so the selector's
+        # `command -v curl` gate skips every batch before the probe
+        # stubs run and (b)/(c) can never pass there (red run:
+        # SNI_BLOCK_RC=12). Provide a narrow fake curl in this block's
+        # private fakebin: presence + capability probes succeed, any
+        # real transfer fails (no network, no fake success), so the
+        # (f) download still falls back to cache. Production gates
+        # and all assertions are unchanged.
+        _sni_sel_fakebin="$_sni_sel_abox/fakebin"
+        mkdir -p -m 700 "$_sni_sel_fakebin" || exit 1
+        cat > "$_sni_sel_fakebin/curl" <<'EOF_FAKE_CURL'
+#!/bin/sh
+# Narrow test fake: presence + capability probes succeed; transfers fail.
+case "$1" in
+    --help)
+        printf '%s\n' ' --tlsv1.3' ' --http2'
+        exit 0
+        ;;
+    --version)
+        printf '%s\n' 'curl 8.0.0 (x86_64-alpine-linux-musl) libcurl/8.0.0 OpenSSL/3.5.9' 'Features: alt-svc HSTS HTTP2 HTTPS-proxy IPv6 libz SSL TLS-SRP UnixSockets' 'Protocols: dict file ftp ftps http https'
+        exit 0
+        ;;
+    *)
+        exit 22
+        ;;
+esac
+EOF_FAKE_CURL
+        chmod 700 "$_sni_sel_fakebin/curl" || exit 1
+        PATH="$_sni_sel_fakebin:$PATH"
+        hash -r 2>/dev/null || true
+        command -v curl >/dev/null 2>&1 || exit 1
+        # (a) all batches fail, no saved target -> nonzero, no substitute name.
+        FX_SEL_PASS=''; FX_SEL_TIER='D'
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 \
+            sni_auto_select_default </dev/null >"$_sni_sel_abox/out.txt" 2>"$_sni_sel_abox/err.txt" && exit 10
+        grep -qi 'amazon' "$_sni_sel_abox/out.txt" "$_sni_sel_abox/err.txt" && exit 11
+        # (b) first batch fails, second batch succeeds.
+        FX_SEL_PASS='www.root17.com www.root18.com'
+        [[ "$(ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null 2>/dev/null)" == 'www.root17.com' ]] || exit 12
+        # (c) explicit SNI honored, explicit failure stops.
+        FX_SEL_TIER='A'
+        [[ "$(ABOX_SNI_EXPLICIT='www.root17.com' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null 2>/dev/null)" == 'www.root17.com' ]] || exit 13
+        FX_SEL_TIER='D'
+        ABOX_SNI_EXPLICIT='www.root17.com' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 \
+            sni_auto_select_default </dev/null >/dev/null 2>&1 && exit 14
+        unset ABOX_SNI_EXPLICIT
+        # (d) library unavailable + saved target reverifies (pass), then fails (D).
+        printf 'www.saved-example.com\t443\t2026-11-29\n' > "$_sni_sel_abox/A-Box-sni-last-successful"
+        chmod 600 "$_sni_sel_abox/A-Box-sni-last-successful"
+        FX_SEL_TIER='A'
+        [[ "$(ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' sni_auto_select_default </dev/null 2>/dev/null)" == 'www.saved-example.com' ]] || exit 15
+        FX_SEL_TIER='D'
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' sni_auto_select_default </dev/null >/dev/null 2>&1 && exit 16
+        rm -f -- "$_sni_sel_abox/A-Box-sni-last-successful"
+        # (e) fresh non-interactive: no library/cache/saved -> nonzero, exact message.
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' \
+            sni_auto_select_default </dev/null >"$_sni_sel_abox/out2.txt" 2>"$_sni_sel_abox/err2.txt" && exit 17
+        grep -q 'Candidate library unavailable; no candidates tested; no saved target' "$_sni_sel_abox/err2.txt" || exit 18
+        # (f) fetch fails but a validated cache exists -> cache is used, age reported.
+        : > "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        for ((i = 1; i <= 110; i++)); do printf 'cache%03d.example.org\n' "$i" >> "$_sni_sel_abox/A-Box-sni-candidates.txt"; done
+        cat "$_sni_sel_seed" >> "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        chmod 600 "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        : > "$_sni_sel_abox/seed-out.txt"
+        ABOX_SNI_CANDIDATE_URL='https://invalid.example.invalid/sni-candidates.txt' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='' \
+            sni_load_candidate_seed "$_sni_sel_abox/seed-out.txt" 2>/dev/null || exit 19
+        [[ "${SNI_SEED_ORIGIN:-}" == 'cache' ]] || exit 20
         ABOX_AUTO_SNI_SELECTED=''
-        [[ -z "$(default_sni_for_port 443)" ]] || exit 5
-    ) || { echo 'FAIL: Amazon fallback must pass TLS/h2/SAN checks before use'; failures=$((failures + 1)); }
+        [[ -z "$(default_sni_for_port 443)" ]] || exit 21
+    ) || { echo 'FAIL: SNI selector must fail closed without a substitute name (explicit/batch/saved/fresh/cache cases)'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty www.apple.com)" == '1800' ]] || { echo 'FAIL: Apple www SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty maps.apple.com)" == '2400' ]] || { echo 'FAIL: Apple subdomain SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty apple.com)" == '2400' ]] || { echo 'FAIL: Apple apex SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty github.com)" == '2400' ]] || { echo 'FAIL: GitHub apex SNI penalty'; failures=$((failures + 1)); }
-    [[ "$(sni_domain_penalty www.amazon.com)" == '0' ]] || { echo 'FAIL: Amazon SNI must be neutral (research-aligned fallback)'; failures=$((failures + 1)); }
+    [[ "$(sni_domain_penalty www.amazon.com)" == '0' ]] || { echo 'FAIL: Amazon SNI must stay neutral (no penalty, no privilege)'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
@@ -1420,11 +1524,11 @@ N11EOF
         'www.amazon.com' 'a.b.c.example.com' 'api.example.co.uk' \
         > "$sni_diverse_in"
     sni_build_diverse_candidate_pool "$sni_diverse_in" "$sni_diverse_out" || { echo 'FAIL: SNI diverse candidate pool builder'; failures=$((failures + 1)); }
-    [[ "$(wc -l < "$sni_diverse_out" | tr -d ' ')" == '4' ]] || { echo 'FAIL: SNI root-domain deduplication collapsed unrelated country domains'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$sni_diverse_out" | tr -d ' ')" == '5' ]] || { echo 'FAIL: SNI root-domain deduplication collapsed unrelated country domains'; failures=$((failures + 1)); }
     grep -Fxq 'www.example.co.uk' "$sni_diverse_out" || { echo 'FAIL: SNI multi-label suffix candidate omitted'; failures=$((failures + 1)); }
     grep -Fxq 'another.co.uk' "$sni_diverse_out" || { echo 'FAIL: distinct .co.uk registrable domain must survive deduplication'; failures=$((failures + 1)); }
     ! grep -Fxq 'example.co.uk' "$sni_diverse_out" || { echo 'FAIL: same registrable domain must be deduplicated'; failures=$((failures + 1)); }
-    ! grep -Fxq 'www.amazon.com' "$sni_diverse_out" || { echo 'FAIL: Amazon must remain fallback-only'; failures=$((failures + 1)); }
+    grep -Fxq 'www.amazon.com' "$sni_diverse_out" || { echo 'FAIL: Amazon must survive the pool like any other candidate (no fallback privilege, no exclusion)'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=1 samecountry=1 cdnpenalty=0)" == 'A' ]] || { echo 'FAIL: SNI same-ASN compatible tier'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=1 samecountry=1 cdnpenalty=500)" == 'R' ]] || { echo 'FAIL: SNI CDN-risk tier must override green recommendation'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=0 samecountry=1 cdnpenalty=0)" == 'B' ]] || { echo 'FAIL: SNI same-country compatible tier'; failures=$((failures + 1)); }
@@ -2074,9 +2178,9 @@ EOF_SELFTEST_IPT
     [[ "$(stat -c %a "$tmp/xray/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: Xray config permissions must be 0600'; failures=$((failures + 1)); }
     local saved_vision_sni="$VISION_SNI" saved_vless_sni="$VLESS_SNI" saved_auto_sni="${ABOX_AUTO_SNI_SELECTED:-}"
     unset VISION_SNI VLESS_SNI
-    ABOX_AUTO_SNI_SELECTED='www.amazon.com'
+    ABOX_AUTO_SNI_SELECTED='www.jetbrains.com'
     ( build_xray_config VISION "$tmp/xray/default-sni.json" ) || { echo 'FAIL: build_xray_config VISION'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .streamSettings.realitySettings.serverNames[0]=="www.amazon.com")' "$tmp/xray/default-sni.json" >/dev/null 2>&1 || { echo 'FAIL: explicitly selected fallback REALITY SNI must be preserved'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .streamSettings.realitySettings.serverNames[0]=="www.jetbrains.com")' "$tmp/xray/default-sni.json" >/dev/null 2>&1 || { echo 'FAIL: explicitly selected REALITY SNI must be preserved'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED='www.recommended.example'; sni_probe_candidate_tier() { printf 'A\n'; }; result=$(printf '\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.recommended.example' ]] ) || { echo 'FAIL: pressing Enter must accept the recommended SNI'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED='www.recommended.example'; sni_probe_candidate_tier() { printf 'A\n'; }; sni_dns_resolvable() { return 0; }; result=$(printf 'www.custom.example\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.custom.example' ]] ) || { echo 'FAIL: a valid custom SNI must override the recommendation'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED=''; sni_probe_candidate_tier() { printf 'A\n'; }; sni_dns_resolvable() { return 0; }; result=$(printf 'www.custom.example\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.custom.example' ]] ) || { echo 'FAIL: a valid custom SNI must remain available when no recommendation exists'; failures=$((failures + 1)); }

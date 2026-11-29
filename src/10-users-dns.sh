@@ -9,37 +9,37 @@ one_click_reality_deploy() {
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${RED}${BOLD}One-click Vision REALITY${NC}"
-            msg "Defaults: port 443, SNI auto-selected from this VPS; www.amazon.com is used only after TLS 1.3/h2/SAN verification. If no target verifies, one-click setup stops. KeepAlive off."
+            msg "Defaults: port 443, SNI auto-selected from this VPS by probing; if no candidate qualifies, one-click setup stops without substituting a default name. KeepAlive off."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='Deploy one-click Vision REALITY now? [Y/N]: ' ;;
         ru)
             msg "${RED}${BOLD}Vision REALITY в один клик${NC}"
-            msg "По умолчанию SNI выбирается по тестам этого VPS; www.amazon.com используется только после проверки TLS 1.3/h2/SAN. Если цель не подтверждена, установка в один клик остановится. KeepAlive выключен."
+            msg "По умолчанию: порт 443, SNI выбирается по пробам этого VPS; если ни один кандидат не подходит, установка в один клик останавливается без подстановки имени по умолчанию. KeepAlive выключен."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='Запустить установку Vision REALITY в один клик? [Y/N]: ' ;;
         fa)
             msg "${RED}${BOLD}نصب یک‌کلیکی Vision REALITY${NC}"
-            msg "پیش‌فرض SNI بر اساس آزمون‌های همین VPS انتخاب می‌شود؛ www.amazon.com فقط پس از بررسی TLS 1.3/h2/SAN استفاده می‌شود. اگر هیچ مقصدی تأیید نشود، نصب یک‌کلیکی متوقف می‌شود. KeepAlive خاموش است."
+            msg "پیش‌فرض: پورت 443، SNI با آزمون‌های همین VPS انتخاب می‌شود؛ اگر هیچ گزینه‌ای واجد شرایط نباشد، نصب یک‌کلیکی بدون جایگزینی نام پیش‌فرض متوقف می‌شود. KeepAlive خاموش است."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [Y/N]: ' ;;
         ja)
             msg "${RED}${BOLD}ワンクリック Vision REALITY${NC}"
-            msg "デフォルト: port 443。SNI はこの VPS の TLS/ASN/地域に関する実測結果に基づいて自動選択されます。www.amazon.com は TLS 1.3/h2/証明書 SAN の検証に成功した場合のみフォールバック先として使用されます。検証可能な接続先がない場合、ワンクリックインストールは停止します。KeepAlive は無効です。"
+            msg "デフォルト: port 443。SNI はこの VPS での実測により自動選択されます。適格な候補がない場合、既定名への置き換えなしにワンクリックインストールは停止します。KeepAlive は無効です。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[Y/N]: ' ;;
         zh-tw)
             msg "${RED}${BOLD}一鍵 Vision REALITY${NC}"
-            msg "預設 SNI 根據當前 VPS 的 TLS/ASN/地區實測自動選擇；僅在 www.amazon.com 透過 TLS 1.3/h2/證書 SAN 驗證後才用作回退。無可驗證目標時一鍵安裝會停止。KeepAlive 關閉。"
+            msg "預設：連接埠 443，SNI 依本 VPS 實測自動選擇；若無合格候選，一鍵安裝會停止，不會代入預設名稱。KeepAlive 關閉。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='現在開始一鍵部署 Vision REALITY？[Y/N]: ' ;;
         *)
             msg "${RED}${BOLD}一键 Vision REALITY${NC}"
-            msg "默认 SNI 根据当前 VPS 的 TLS/ASN/地区实测自动选择；仅在 www.amazon.com 通过 TLS 1.3/h2/证书 SAN 验证后才用作回退。无可验证目标时一键安装会停止。KeepAlive 关闭。"
+            msg "默认：端口 443，SNI 根据本 VPS 实测自动选择；若无合格候选，一键安装会停止，不会代入默认名称。KeepAlive 关闭。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='现在开始一键部署 Vision REALITY？[Y/N]: ' ;;
@@ -4433,7 +4433,7 @@ node_sni_menu() {
         msg "${CYAN}======================================================================${NC}"
         local rows='' i=0 core='' tag='' proto='' port='' probe='' kind='' cur='' key='' crt='' cfg=''
         rows=$(protocol_inventory 2>/dev/null || true)
-        local -a _cs=() _ts=() _ks=() _os=() _cfgs=()
+        local -a _cs=() _ts=() _ks=() _os=() _cfgs=() _ps=()
         while IFS=$'\t' read -r core tag proto port; do
             [[ -n "$core" && -n "$tag" ]] || continue
             case "$proto" in socks|mixed|shadowsocks|hysteria2) continue ;; esac
@@ -4443,7 +4443,7 @@ node_sni_menu() {
             IFS='|' read -r kind cur key crt cfg <<< "$probe"
             [[ -n "$cur" ]] || continue
             i=$((i + 1))
-            _cs+=("$core"); _ts+=("$tag"); _ks+=("$kind"); _os+=("$cur"); _cfgs+=("$cfg")
+            _cs+=("$core"); _ts+=("$tag"); _ks+=("$kind"); _os+=("$cur"); _cfgs+=("$cfg"); _ps+=("$port")
             printf '%3d. %-40s %-11s :%-6s %s: %s\n' "$i" "$(protocol_label "$tag" "$proto" 2>/dev/null || printf '%s' "$tag")" "$core" "$port" "$(tr_msg nsni_cur)" "$cur"
         done <<< "$rows"
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg nsni_none)${NC}"; fi
@@ -4486,6 +4486,10 @@ node_sni_menu() {
                     if _shown=$(_nsni_apply "${_cs[$_ix]}" "${_ts[$_ix]}" "${_ks[$_ix]}" "${_cfgs[$_ix]}" "${_os[$_ix]}" "$_new" "$_k2" "$_c2"); then
                         msg "${GREEN}$(tr_msg nsni_done)${NC}"
                         [[ -n "$_shown" ]] && msg "${LBLW}${_shown}${NC}"
+                        # SNI leg ⑤: persist the actually applied SNI (change committed above).
+                        sni_save_last_successful "$_new" "${_ps[$_ix]}" || true
+                        # SNI leg: the new SNI is VPS-side verified only until a mainland test is recorded.
+                        sni_mainland_verify_guide "$_new" "${_ps[$_ix]}" "$(get_public_ip 2>/dev/null || printf '<server-ip>')" || true
                         msg "${YELLOW}$(tr_msg nsni_warn)${NC}"
                     else
                         msg "${RED}$(tr_msg nsni_fail)${NC}"

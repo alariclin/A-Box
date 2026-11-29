@@ -5274,18 +5274,18 @@ tr_msg() {
         fa:pi_sni_ok) echo '[SNI auto] ‏SNI پیش‌فرض REALITY برای این VPS: ‏%s.' ;;
         zh-tw:pi_sni_ok) echo '[SNI auto] 本 VPS 的預設 REALITY SNI：%s。' ;;
         ja:pi_sni_ok) echo '[SNI auto] この VPS のデフォルト REALITY SNI: %s。' ;;
-        zh:pi_sni_none) echo '[SNI auto] 没有候选或 Amazon 回退通过实时 TLS 1.3/h2/SAN 验证；请手动输入并确认可用的 SNI。' ;;
-        en:pi_sni_none) echo '[SNI auto] No candidate or the Amazon fallback passed live TLS 1.3/h2/SAN verification; enter and confirm a working SNI manually.' ;;
-        ru:pi_sni_none) echo '[SNI auto] Ни один кандидат и запасной Amazon не прошли живую проверку TLS 1.3/h2/SAN; введите и подтвердите рабочий SNI вручную.' ;;
-        fa:pi_sni_none) echo '[SNI auto] هیچ نامزدی و جایگزین Amazon بررسی زنده TLS 1.3/h2/SAN را نگذراند؛ یک SNI قابل استفاده را دستی وارد و تأیید کنید.' ;;
-        zh-tw:pi_sni_none) echo '[SNI auto] 沒有候選或 Amazon 回退通過即時 TLS 1.3/h2/SAN 驗證；請手動輸入並確認可用的 SNI。' ;;
-        ja:pi_sni_none) echo '[SNI auto] 候補も Amazon フォールバックも TLS 1.3/h2/SAN のライブ検証を通過しませんでした。使用可能な SNI を手動で入力し確認してください。' ;;
-        zh:pi_oneclick_sni_fail) echo 'SNI 自动优选及 Amazon 回退均未通过实时验证；为避免部署不可用节点，已停止一键安装。请使用交互式安装并输入可验证的 SNI。' ;;
-        en:pi_oneclick_sni_fail) echo 'SNI auto-selection and the Amazon fallback both failed live verification; one-click install stopped to avoid deploying an unusable node. Use interactive install and enter a verifiable SNI.' ;;
-        ru:pi_oneclick_sni_fail) echo 'Автовыбор SNI и запасной Amazon не прошли живую проверку; установка в один клик остановлена, чтобы не развернуть нерабочий узел. Используйте интерактивную установку и введите проверяемый SNI.' ;;
-        fa:pi_oneclick_sni_fail) echo 'انتخاب خودکار SNI و جایگزین Amazon هر دو در بررسی زنده رد شدند؛ نصب یک‌کلیکه متوقف شد تا گره غیرقابل استفاده مستقر نشود. از نصب تعاملی استفاده کنید و یک SNI قابل بررسی وارد کنید.' ;;
-        zh-tw:pi_oneclick_sni_fail) echo 'SNI 自動優選及 Amazon 回退均未通過即時驗證；為避免部署不可用節點，已停止一鍵安裝。請使用互動式安裝並輸入可驗證的 SNI。' ;;
-        ja:pi_oneclick_sni_fail) echo 'SNI の自動選択と Amazon フォールバックの両方がライブ検証に失敗しました。使用できないノードのデプロイを避けるため、ワンクリックインストールを停止しました。対話型インストールで検証可能な SNI を入力してください。' ;;
+        zh:pi_sni_none) echo '[SNI auto] 没有合格候选；请手动输入并确认可用的 SNI。' ;;
+        en:pi_sni_none) echo '[SNI auto] No qualified candidate; enter and confirm a working SNI manually.' ;;
+        ru:pi_sni_none) echo '[SNI auto] Подходящих кандидатов нет; введите и подтвердите рабочий SNI вручную.' ;;
+        fa:pi_sni_none) echo '[SNI auto] هیچ گزینهٔ واجد شرایطی نیست؛ یک SNI قابل استفاده را دستی وارد و تأیید کنید.' ;;
+        zh-tw:pi_sni_none) echo '[SNI auto] 沒有合格候選；請手動輸入並確認可用的 SNI。' ;;
+        ja:pi_sni_none) echo '[SNI auto] 適格な候補がありません。使用可能な SNI を手動で入力し確認してください。' ;;
+        zh:pi_oneclick_sni_fail) echo 'SNI 自动优选未通过实时验证，且无合格候选可代入；为避免部署不可用节点，已停止一键安装。请使用交互式安装并输入可验证的 SNI。' ;;
+        en:pi_oneclick_sni_fail) echo 'SNI auto-selection failed live verification with no qualified candidate to use; one-click install stopped to avoid deploying an unusable node. Use interactive install and enter a verifiable SNI.' ;;
+        ru:pi_oneclick_sni_fail) echo 'Автовыбор SNI не прошёл живую проверку, подходящих кандидатов нет; установка в один клик остановлена, чтобы не развернуть нерабочий узел. Используйте интерактивную установку и введите проверяемый SNI.' ;;
+        fa:pi_oneclick_sni_fail) echo 'انتخاب خودکار SNI در بررسی زنده رد شد و گزینهٔ واجد شرایطی نیست؛ نصب یک‌کلیکه متوقف شد تا گره غیرقابل استفاده مستقر نشود. از نصب تعاملی استفاده کنید و یک SNI قابل بررسی وارد کنید.' ;;
+        zh-tw:pi_oneclick_sni_fail) echo 'SNI 自動優選未通過即時驗證，且無合格候選可代入；為避免部署不可用節點，已停止一鍵安裝。請使用互動式安裝並輸入可驗證的 SNI。' ;;
+        ja:pi_oneclick_sni_fail) echo 'SNI の自動選択がライブ検証に失敗し、代用できる適格な候補もありません。使用できないノードのデプロイを避けるため、ワンクリックインストールを停止しました。対話型インストールで検証可能な SNI を入力してください。' ;;
         zh:pi_oneclick_defaults) echo '[one-click] Vision REALITY 默认值：port=%s SNI=%s' ;;
         en:pi_oneclick_defaults) echo '[one-click] Vision REALITY defaults: port=%s SNI=%s' ;;
         ru:pi_oneclick_defaults) echo '[one-click] Значения Vision REALITY по умолчанию: port=%s SNI=%s' ;;
@@ -11790,12 +11790,6 @@ tr_msg() {
         fa:singbox_hy2_tls_json_pubkey_invalid) echo 'قالب HY2_CERT_PUBKEY_SHA256_B64 نامعتبر است؛ از تولید پیکربندی TLS برای sing-box خودداری می‌شود.' ;;
         zh-tw:singbox_hy2_tls_json_pubkey_invalid) echo 'HY2_CERT_PUBKEY_SHA256_B64 格式無效，拒絕產生 sing-box TLS 設定。' ;;
         ja:singbox_hy2_tls_json_pubkey_invalid) echo 'HY2_CERT_PUBKEY_SHA256_B64 の形式が無効なため、sing-box TLS 設定の生成を拒否します。' ;;
-        zh:sni_auto_select_default_amazon_fallback) echo '未找到通过深度验证的候选；正在单独验证 Amazon 回退。' ;;
-        en:sni_auto_select_default_amazon_fallback) echo 'No candidate passed deep validation; validating the Amazon fallback separately.' ;;
-        ru:sni_auto_select_default_amazon_fallback) echo 'Ни один кандидат не прошёл углублённую проверку; выполняется отдельная проверка резервного варианта Amazon.' ;;
-        fa:sni_auto_select_default_amazon_fallback) echo 'هیچ گزینه‌ای تأیید عمیق را پشت سر نگذاشت؛ گزینهٔ جایگزین Amazon به‌صورت جداگانه در حال بررسی است.' ;;
-        zh-tw:sni_auto_select_default_amazon_fallback) echo '找不到通過深度驗證的候選項目；正在個別驗證 Amazon 備援選項。' ;;
-        ja:sni_auto_select_default_amazon_fallback) echo '詳細検証を通過した候補が見つかりませんでした。Amazon のフォールバックを個別に検証しています。' ;;
         zh:sni_auto_select_default_chosen) echo '已按本机 TLS/SAN/ALPN 实测和 VPS ASN/地区评分选择 %s。' ;;
         en:sni_auto_select_default_chosen) echo 'Selected %s based on local TLS/SAN/ALPN tests and VPS ASN/region scores.' ;;
         ru:sni_auto_select_default_chosen) echo 'Выбран %s по результатам локальных тестов TLS/SAN/ALPN и оценок ASN/региона VPS.' ;;
@@ -12852,25 +12846,6 @@ sni_probe_candidate_tier() {
     tier=$(sni_report_fit_tier "$tls13" "$alpn" "$san" "$asnmatch" "$samecountry" "$cdnpenalty")
     rm -rf -- "$workdir"
     printf '%s\n' "$tier"
-}
-
-sni_verified_amazon_fallback() {
-    local fallback='www.amazon.com' tier=''
-    tier=$(sni_probe_candidate_tier "$fallback" 2>/dev/null) || tier='N'
-    case "$tier" in
-        A|B|C)
-            printf '[SNI auto] Amazon fallback passed TLS 1.3, h2, and certificate SAN checks.\n' >&2
-            printf '%s\n' "$fallback"
-            ;;
-        R)
-            printf '[SNI auto] Amazon fallback passed TLS 1.3, h2, and certificate SAN checks, but its CDN/shared-edge risk is elevated; using it only as a fallback.\n' >&2
-            printf '%s\n' "$fallback"
-            ;;
-        *)
-            printf '[SNI auto] Amazon fallback failed or could not complete TLS 1.3/h2/SAN verification; no automatic SNI will be selected.\n' >&2
-            return 1
-            ;;
-    esac
 }
 
 prompt_reality_sni() {
@@ -28689,13 +28664,24 @@ pre_install_setup() {
     valid_interface_name "$INGRESS_IF" || die "$(tr_msg pi_bad_iface)"
     GLOBAL_PUBLIC_IP=$(refresh_public_ip)
 
-    # Resolve one SNI per REALITY deployment. Amazon is used only after a live
-    # TLS 1.3, HTTP/2 ALPN, and certificate-SAN check. If neither a preferred
-    # candidate nor the fallback can be verified, interactive setup asks for a
-    # manually entered SNI; the one-click path fails closed.
+    # Resolve one SNI per REALITY deployment. There is no built-in substitute
+    # name: if no library candidate qualifies and no saved target reverifies,
+    # the selector returns nonzero and interactive setup asks for a manually
+    # entered SNI; the one-click path fails closed. An explicitly requested
+    # SNI (ABOX_SNI_EXPLICIT) that fails verification stops the deploy
+    # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
+        # Explicit choice failed inside the selector (the selector already
+        # explained why): stop here instead of falling through to the
+        # interactive prompt, which would deploy a different name behind
+        # the operator's back. The check compares output to input because
+        # the selector runs in a command substitution (its globals do not
+        # survive into this shell).
+        if [[ -n "${ABOX_SNI_EXPLICIT:-}" && "$ABOX_AUTO_SNI_SELECTED" != "$ABOX_SNI_EXPLICIT" ]]; then
+            return 1
+        fi
         if valid_sni "$ABOX_AUTO_SNI_SELECTED"; then
             msg "$(tprintf pi_sni_ok "$ABOX_AUTO_SNI_SELECTED")"
         else
@@ -32753,6 +32739,8 @@ deploy_xray_trojan_landing() {
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-xray}" "$(tprintf sl_node_port 'Trojan-Reality (Xray)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     # N1: trojan-path REALITY notice (trojan-variant mihomo line; no YAML here).
     show_reality_mlkem_notice 0 1
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
@@ -32996,6 +32984,8 @@ EOF_SVC
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-sb}" "$(tprintf sl_node_port 'Trojan-Reality (sing-box)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
@@ -33282,6 +33272,8 @@ EOF_SVC
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-tuic}" "$(tprintf sl_node_port 'TUIC' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: tuic" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -33772,6 +33764,8 @@ EOF_SVC
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-anytls}" "$(tprintf sl_node_port 'AnyTLS-Reality' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -34052,6 +34046,8 @@ EOF_SVC
     msg "Clash: - {name: \"ShadowTLS\", type: ss, server: ${pub_ip}, port: ${port}, cipher: 2022-blake3-aes-128-gcm, password: ${yq_inner}, plugin: shadow-tls, client-fingerprint: chrome, plugin-opts: {host: ${yq_sni}, password: ${yq_pass}, version: 3}}"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-shadowtls}" "$(tprintf sl_node_port 'ShadowTLS' "$port")" "$link"
+    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
+    sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: shadowtls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -39079,6 +39075,11 @@ EOF_SVC
     # prune failure must not fail the deploy.
     _prune_standalone_links xray || true
     commit_deployment_transaction
+    # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
+    # committed (never on mere nomination). Best-effort: a save failure must
+    # not fail a committed deploy.
+    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -39637,6 +39638,11 @@ EOF_SVC
     fi
     setup_geo_cron
     commit_deployment_transaction
+    # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
+    # committed (never on mere nomination). Best-effort: a save failure must
+    # not fail a committed deploy.
+    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -47160,37 +47166,37 @@ one_click_reality_deploy() {
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${RED}${BOLD}One-click Vision REALITY${NC}"
-            msg "Defaults: port 443, SNI auto-selected from this VPS; www.amazon.com is used only after TLS 1.3/h2/SAN verification. If no target verifies, one-click setup stops. KeepAlive off."
+            msg "Defaults: port 443, SNI auto-selected from this VPS by probing; if no candidate qualifies, one-click setup stops without substituting a default name. KeepAlive off."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='Deploy one-click Vision REALITY now? [Y/N]: ' ;;
         ru)
             msg "${RED}${BOLD}Vision REALITY в один клик${NC}"
-            msg "По умолчанию SNI выбирается по тестам этого VPS; www.amazon.com используется только после проверки TLS 1.3/h2/SAN. Если цель не подтверждена, установка в один клик остановится. KeepAlive выключен."
+            msg "По умолчанию: порт 443, SNI выбирается по пробам этого VPS; если ни один кандидат не подходит, установка в один клик останавливается без подстановки имени по умолчанию. KeepAlive выключен."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='Запустить установку Vision REALITY в один клик? [Y/N]: ' ;;
         fa)
             msg "${RED}${BOLD}نصب یک‌کلیکی Vision REALITY${NC}"
-            msg "پیش‌فرض SNI بر اساس آزمون‌های همین VPS انتخاب می‌شود؛ www.amazon.com فقط پس از بررسی TLS 1.3/h2/SAN استفاده می‌شود. اگر هیچ مقصدی تأیید نشود، نصب یک‌کلیکی متوقف می‌شود. KeepAlive خاموش است."
+            msg "پیش‌فرض: پورت 443، SNI با آزمون‌های همین VPS انتخاب می‌شود؛ اگر هیچ گزینه‌ای واجد شرایط نباشد، نصب یک‌کلیکی بدون جایگزینی نام پیش‌فرض متوقف می‌شود. KeepAlive خاموش است."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [Y/N]: ' ;;
         ja)
             msg "${RED}${BOLD}ワンクリック Vision REALITY${NC}"
-            msg "デフォルト: port 443。SNI はこの VPS の TLS/ASN/地域に関する実測結果に基づいて自動選択されます。www.amazon.com は TLS 1.3/h2/証明書 SAN の検証に成功した場合のみフォールバック先として使用されます。検証可能な接続先がない場合、ワンクリックインストールは停止します。KeepAlive は無効です。"
+            msg "デフォルト: port 443。SNI はこの VPS での実測により自動選択されます。適格な候補がない場合、既定名への置き換えなしにワンクリックインストールは停止します。KeepAlive は無効です。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[Y/N]: ' ;;
         zh-tw)
             msg "${RED}${BOLD}一鍵 Vision REALITY${NC}"
-            msg "預設 SNI 根據當前 VPS 的 TLS/ASN/地區實測自動選擇；僅在 www.amazon.com 透過 TLS 1.3/h2/證書 SAN 驗證後才用作回退。無可驗證目標時一鍵安裝會停止。KeepAlive 關閉。"
+            msg "預設：連接埠 443，SNI 依本 VPS 實測自動選擇；若無合格候選，一鍵安裝會停止，不會代入預設名稱。KeepAlive 關閉。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='現在開始一鍵部署 Vision REALITY？[Y/N]: ' ;;
         *)
             msg "${RED}${BOLD}一键 Vision REALITY${NC}"
-            msg "默认 SNI 根据当前 VPS 的 TLS/ASN/地区实测自动选择；仅在 www.amazon.com 通过 TLS 1.3/h2/证书 SAN 验证后才用作回退。无可验证目标时一键安装会停止。KeepAlive 关闭。"
+            msg "默认：端口 443，SNI 根据本 VPS 实测自动选择；若无合格候选，一键安装会停止，不会代入默认名称。KeepAlive 关闭。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
             prompt='现在开始一键部署 Vision REALITY？[Y/N]: ' ;;
@@ -51584,7 +51590,7 @@ node_sni_menu() {
         msg "${CYAN}======================================================================${NC}"
         local rows='' i=0 core='' tag='' proto='' port='' probe='' kind='' cur='' key='' crt='' cfg=''
         rows=$(protocol_inventory 2>/dev/null || true)
-        local -a _cs=() _ts=() _ks=() _os=() _cfgs=()
+        local -a _cs=() _ts=() _ks=() _os=() _cfgs=() _ps=()
         while IFS=$'\t' read -r core tag proto port; do
             [[ -n "$core" && -n "$tag" ]] || continue
             case "$proto" in socks|mixed|shadowsocks|hysteria2) continue ;; esac
@@ -51594,7 +51600,7 @@ node_sni_menu() {
             IFS='|' read -r kind cur key crt cfg <<< "$probe"
             [[ -n "$cur" ]] || continue
             i=$((i + 1))
-            _cs+=("$core"); _ts+=("$tag"); _ks+=("$kind"); _os+=("$cur"); _cfgs+=("$cfg")
+            _cs+=("$core"); _ts+=("$tag"); _ks+=("$kind"); _os+=("$cur"); _cfgs+=("$cfg"); _ps+=("$port")
             printf '%3d. %-40s %-11s :%-6s %s: %s\n' "$i" "$(protocol_label "$tag" "$proto" 2>/dev/null || printf '%s' "$tag")" "$core" "$port" "$(tr_msg nsni_cur)" "$cur"
         done <<< "$rows"
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg nsni_none)${NC}"; fi
@@ -51637,6 +51643,10 @@ node_sni_menu() {
                     if _shown=$(_nsni_apply "${_cs[$_ix]}" "${_ts[$_ix]}" "${_ks[$_ix]}" "${_cfgs[$_ix]}" "${_os[$_ix]}" "$_new" "$_k2" "$_c2"); then
                         msg "${GREEN}$(tr_msg nsni_done)${NC}"
                         [[ -n "$_shown" ]] && msg "${LBLW}${_shown}${NC}"
+                        # SNI leg ⑤: persist the actually applied SNI (change committed above).
+                        sni_save_last_successful "$_new" "${_ps[$_ix]}" || true
+                        # SNI leg: the new SNI is VPS-side verified only until a mainland test is recorded.
+                        sni_mainland_verify_guide "$_new" "${_ps[$_ix]}" "$(get_public_ip 2>/dev/null || printf '<server-ip>')" || true
                         msg "${YELLOW}$(tr_msg nsni_warn)${NC}"
                     else
                         msg "${RED}$(tr_msg nsni_fail)${NC}"
@@ -56396,6 +56406,121 @@ sni_store_candidate_cache() {
     path_owned_by_root "$cache" && path_mode_has_no_group_other_write "$cache"
 }
 
+# SNI leg: age of a seed file in whole days (empty when unstatable).
+sni_seed_age_days() {
+    local path="${1:-}" now mtime
+    [[ -n "$path" && -f "$path" ]] || { printf '\n'; return 0; }
+    now=$(date +%s 2>/dev/null || printf '0')
+    mtime=$(stat -c %Y "$path" 2>/dev/null || stat -f %m "$path" 2>/dev/null || printf '0')
+    [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ && "$now" -ge "$mtime" ]] || { printf '\n'; return 0; }
+    printf '%s\n' $(( (now - mtime) / 86400 ))
+}
+
+# SNI leg: warn (never fail) when a seed file is older than 90 days.
+# A stale seed still works (runtime probing drops dead hosts) but silently
+# wastes probe budget, so the age is surfaced instead of hidden.
+sni_seed_freshness_warning() {
+    local path="${1:-}" age
+    age=$(sni_seed_age_days "$path")
+    [[ -n "$age" ]] || return 0
+    if (( age > 90 )); then
+        printf '%s\n' "[SNI] Candidate seed ${path} is ${age} days old (>90 days); review data/sni-candidates.txt for dead hosts." >&2
+    fi
+    return 0
+}
+
+# SNI leg ⑤: record where the seed came from (download/cache/bundled/override)
+# and its age in days, for the selector's failure/exhaustion reporting.
+# Never fails: an unknown age is reported as unknown, not as an error.
+sni_note_seed_origin() {
+    local origin="${1:-unknown}" path="${2:-}"
+    SNI_SEED_ORIGIN="$origin"
+    SNI_SEED_AGE_DAYS=$(sni_seed_age_days "$path")
+    if [[ "$origin" == 'cache' || "$origin" == 'bundled' ]]; then
+        sni_seed_freshness_warning "$path"
+    fi
+    return 0
+}
+
+# SNI leg ⑤: last successfully APPLIED SNI, persisted only after a deploy
+# commits (never on mere nomination). Format: sni<TAB>port<TAB>YYYY-MM-DD.
+# A previously saved Amazon target gets exactly the same treatment as any
+# other saved target: reverify under the current policy, use only if it qualifies.
+sni_save_last_successful() {
+    local sni="${1:-}" port="${2:-}" file tmp
+    valid_sni "$sni" || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+    [[ -n "${ABOX_DIR:-}" && -d "$ABOX_DIR" && ! -L "$ABOX_DIR" ]] || return 1
+    file="${ABOX_DIR}/A-Box-sni-last-successful"
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+    tmp=$(umask 077; mktemp "${ABOX_DIR}/.sni-last.XXXXXX") || return 1
+    printf '%s\t%s\t%s\n' "$sni" "$port" "$(date +%F 2>/dev/null || printf 'unknown')" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$file" || { rm -f -- "$tmp"; return 1; }
+    [[ $EUID -eq 0 ]] && chown root:root "$file" 2>/dev/null || true
+    return 0
+}
+
+# Prints "sni<TAB>port<TAB>date" for the last successfully applied SNI, or returns 1.
+sni_load_last_successful() {
+    local file sni port sdate
+    [[ -n "${ABOX_DIR:-}" ]] || return 1
+    file="${ABOX_DIR}/A-Box-sni-last-successful"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    IFS=$'\t' read -r sni port sdate < "$file" || return 1
+    valid_sni "$sni" || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+    printf '%s\t%s\t%s\n' "$sni" "$port" "${sdate:-unknown}"
+}
+
+# SNI leg, mainland verification (the biggest design gap): VPS-side probing
+# can never prove a mainland client can reach this VPS with a given SNI.
+# These helpers guide + record a mainland check; an SNI without a mainland
+# record is only ever labelled "VPS-side verified", never "mainland reachable".
+# Sydney cannot test the mainland path: that gap is stated, never papered over.
+sni_mainland_verify_guide() {
+    local sni="${1:-}" port="${2:-443}" ip="${3:-<server-ip>}"
+    printf '%s\n' '[SNI mainland check] VPS-side probing cannot prove mainland reachability.' >&2
+    printf '%s\n' "[SNI mainland check] From a mainland network, run both steps for SNI ${sni} (port ${port}, VPS ${ip}):" >&2
+    printf '%s\n' "[SNI mainland check]   1. Ordinary TLS: curl -vk --resolve ${sni}:${port}:${ip} https://${sni}:${port}/ --max-time 10" >&2
+    printf '%s\n' '[SNI mainland check]      Expect HTTP 200/3xx via the Reality dest fallback; a timeout/reset means the path is blocked.' >&2
+    printf '%s\n' '[SNI mainland check]   2. Real Reality client: import the issued link for this SNI/port and connect; confirm traffic flows.' >&2
+    printf '%s\n' '[SNI mainland check] Then record the result with sni_record_mainland_result (or the Toolbox SNI records view). Until recorded, this SNI is "VPS-side verified" only.' >&2
+    return 0
+}
+
+# Interactive mainland record: prompts for the two mainland checks and appends
+# one TSV line (date<TAB>sni<TAB>port<TAB>tls_ok<TAB>reality_ok) to
+# $ABOX_DIR/A-Box-sni-mainland.tsv. EOF/cancel records nothing.
+sni_record_mainland_result() {
+    local sni="${1:-}" port="${2:-}" file tls_ans='' rt_ans='' tls_ok=0 rt_ok=0
+    valid_sni "$sni" || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+    [[ -n "${ABOX_DIR:-}" && -d "$ABOX_DIR" && ! -L "$ABOX_DIR" ]] || return 1
+    read -r -p '[SNI mainland] Ordinary TLS access from the mainland OK? [y/N]: ' tls_ans || return 1
+    read -r -p '[SNI mainland] Real Reality client connection OK? [y/N]: ' rt_ans || return 1
+    is_yes "$tls_ans" && tls_ok=1
+    is_yes "$rt_ans" && rt_ok=1
+    file="${ABOX_DIR}/A-Box-sni-mainland.tsv"
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%F 2>/dev/null || printf 'unknown')" "$sni" "$port" "$tls_ok" "$rt_ok" >> "$file" || return 1
+    chmod 600 "$file" 2>/dev/null || true
+    printf '%s\n' "[SNI mainland] Recorded: ${sni}:${port} tls_ok=${tls_ok} reality_ok=${rt_ok}." >&2
+    return 0
+}
+
+# Prints the latest mainland record, or states plainly that none exists.
+sni_mainland_status() {
+    local file line
+    [[ -n "${ABOX_DIR:-}" ]] || { printf '%s\n' '[SNI mainland] No mainland client test recorded; SNI is VPS-side verified only.' >&2; return 1; }
+    file="${ABOX_DIR}/A-Box-sni-mainland.tsv"
+    [[ -s "$file" && ! -L "$file" ]] || { printf '%s\n' '[SNI mainland] No mainland client test recorded; SNI is VPS-side verified only.' >&2; return 1; }
+    line=$(tail -n 1 "$file" 2>/dev/null || true)
+    [[ -n "$line" ]] || { printf '%s\n' '[SNI mainland] No mainland client test recorded; SNI is VPS-side verified only.' >&2; return 1; }
+    printf '%s\n' "[SNI mainland] Latest record: ${line}" >&2
+    return 0
+}
+
 sni_load_candidate_seed() {
     local output="${1:-}" override="${ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE:-}"
     local url="${ABOX_SNI_CANDIDATE_URL:-$ABOX_SNI_CANDIDATE_URL_DEFAULT}"
@@ -56408,6 +56533,7 @@ sni_load_candidate_seed() {
     if [[ -n "$override" ]]; then
         if sni_normalize_candidate_file "$override" "$normalized"; then
             cat -- "$normalized" > "$output" || { rm -f -- "$downloaded" "$normalized"; return 1; }
+            sni_note_seed_origin 'override' "$override"
             rm -f -- "$downloaded" "$normalized"
             return 0
         fi
@@ -56433,6 +56559,7 @@ sni_load_candidate_seed() {
     fi
     if (( download_ok == 1 )) && sni_normalize_candidate_file "$downloaded" "$normalized"; then
         if cat -- "$normalized" > "$output"; then
+            sni_note_seed_origin 'download' "$downloaded"
             if [[ $EUID -eq 0 && -d "$ABOX_DIR" && ! -L "$ABOX_DIR" ]]; then
                 if ! sni_store_candidate_cache "$normalized"; then
                     msg "${YELLOW}[!] $(tr_msg sni_load_candidate_seed_cache_update_failed)${NC}"
@@ -56448,7 +56575,9 @@ sni_load_candidate_seed() {
         { [[ $EUID -ne 0 ]] || { path_owned_by_root "$cache" && path_mode_has_no_group_other_write "$cache" && path_parent_chain_safe "$cache"; }; } && \
         sni_normalize_candidate_file "$cache" "$normalized"; then
         cat -- "$normalized" > "$output" || { rm -f -- "$downloaded" "$normalized"; return 1; }
+        sni_note_seed_origin 'cache' "$cache"
         msg "${YELLOW}[!] $(tr_msg sni_load_candidate_seed_use_cached)${NC}"
+        [[ -n "${SNI_SEED_AGE_DAYS:-}" ]] && printf '%s\n' "[SNI] Cached candidate seed is ${SNI_SEED_AGE_DAYS} days old." >&2
         rm -f -- "$downloaded" "$normalized"
         return 0
     fi
@@ -56458,6 +56587,7 @@ sni_load_candidate_seed() {
     local_seed="${script_dir:+$script_dir/data/sni-candidates.txt}"
     if [[ -n "$local_seed" && -f "$local_seed" && ! -L "$local_seed" ]] && sni_normalize_candidate_file "$local_seed" "$normalized"; then
         cat -- "$normalized" > "$output" || { rm -f -- "$downloaded" "$normalized"; return 1; }
+        sni_note_seed_origin 'bundled' "$local_seed"
         msg "${YELLOW}[!] $(tr_msg sni_load_candidate_seed_use_bundled)${NC}"
         rm -f -- "$downloaded" "$normalized"
         return 0
@@ -56529,15 +56659,20 @@ write_sni_candidate_library() {
     # over its implementation size limit, which aborted the whole
     # script via die (self-test printed no marker). Table lookup is
     # exact-match, identical semantics, and portable across mawk/gawk.
+    # SNI leg: the generation prefixes below are the only ones manufactured
+    # here. Infrastructure prefixes (api/status/cdn/assets/static/...) are
+    # deliberately NOT generated: the auto-select pool discards them, so
+    # generating them would only waste toolbox-radar probe budget. One rule
+    # for both paths: a host the pool would discard is never manufactured.
     if ! awk -F. 'BEGIN {
-        n = split("github cloudflare microsoft google apache mozilla docker kubernetes linuxfoundation cncf python rust-lang golang go oracle ibm redhat ubuntu debian nginx postgresql mongodb elastic hashicorp terraform confluent fastly akamai digitalocean linode vultr hetzner ovhcloud scaleway openai anthropic huggingface pytorch tensorflow ietf w3 rfc-editor openssl curl gnu kernel freebsd openbsd netbsd eclipse jetbrains npmjs nodejs typescriptlang redis sqlite mysql wikimedia wikipedia archive stackoverflow stackexchange nasa nist cisa stanford mit berkeley cambridge ox ethz epfl unimelb sydney unsw monash auckland cloudfront amazonaws", _strong, " ")
+        n = split("apache mozilla docker kubernetes linuxfoundation cncf python rust-lang golang go oracle ibm redhat ubuntu debian nginx postgresql mongodb elastic hashicorp terraform confluent digitalocean linode vultr hetzner scaleway ietf w3 rfc-editor openssl curl gnu kernel freebsd openbsd netbsd eclipse jetbrains npmjs nodejs typescriptlang redis sqlite mysql archive stackoverflow stackexchange nasa stanford mit berkeley ethz epfl", _strong, " ")
         for (i = 1; i <= n; i++) strong[_strong[i]] = 1
     }
     NF>=2 {
         base=$(NF-1); apex=base "." $NF
         if (base in strong) print apex
     }' "$generated" | awk '!seen[$0]++' | while IFS= read -r apex; do
-        for p in www docs doc developer developers api status support blog cdn static assets download downloads registry repo packages pkg files raw resources community help learn training security; do
+        for p in www docs doc developer developers blog repo packages pkg files raw resources community learn training security; do
             printf '%s.%s\n' "$p" "$apex"
         done
         printf '%s\n' "$apex"
@@ -56552,6 +56687,7 @@ write_sni_candidate_library() {
         sed -E 's#^https?://##; s#/.*$##; s/:443$//; s/[[:space:]]//g' | \
         grep -E '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' | \
         grep -Ev '(^|\.)(doubleclick|googlesyndication|googleadservices|facebook|tiktok|tracking|track|ads|analytics|telemetry)\.' | \
+        grep -Ev '^(api|status|cdn|assets|static|img|images|auth|login|mail|smtp|metrics|telemetry|edge|mobile|support|help|download|downloads|registry|acme-v02)\.' | \
         awk '!seen[$0]++' > "$tmp"; then
         rm -f "$raw" "$generated" "$tmp" "$append_tmp"
         die 'SNI candidate filtering failed.'
@@ -56597,10 +56733,15 @@ sni_domain_penalty() {
         *.google.com|*.gstatic.com|*.googleapis.com|*.youtube.com|*.facebook.com|*.instagram.com|*.twitter.com|*.x.com|*.tiktok.com|*.telegram.org|*.whatsapp.com|*.wikipedia.org|*.wikimedia.org|*.openai.com|*.anthropic.com|*.huggingface.co|*.torproject.org|*.nist.gov|*.cisa.gov|*.github.com|*.apple.com|*.icloud.com|apple.com|icloud.com|github.com|*.doubleclick.net|*.googlesyndication.com|*.googleadservices.com) penalty=$((penalty + 2400)) ;;
     esac
     case "$domain" in
-        # 2026-10-17: microsoft/bing removed from the -220 preferred tier per SNI research
-        # (XTLS #2256: microsoft/apple-class targets heavily abused; te-st.org 2026-09-30:
-        # RKN SNI-consistency checks on big-brand SNIs; Xray warns www.microsoft.com raises
-        # GFW block probability). amazon likewise neutral: it is the verified safer fallback.
+        # 2026-10-17: microsoft/bing removed from the -220 preferred tier.
+        # [无法核实] 2026-11-29: the earlier citations for this rule (an Xray
+        # issue thread, a 2026-09-30 blog post, claimed RKN SNI-consistency
+        # checks) could not be verified against a primary source, so none
+        # of them is cited here as an official finding. The rule stands as
+        # a per-hostname, dated, revocable scoring rule: microsoft/apple-
+        # class targets are heavily abused in the wild and earn no
+        # preference here.
+        # amazon stays neutral (penalty 0): no preference, no privilege.
         *.apache.org|*.ietf.org|*.rfc-editor.org|*.w3.org|*.unicode.org|*.icann.org|*.iana.org|*.iso.org|*.itu.int|*.nginx.org|*.openssl.org|*.curl.se|*.kernel.org|*.debian.org|*.ubuntu.com|*.linuxfoundation.org|*.cncf.io) penalty=$((penalty - 220)) ;;
         # B-09: Pure CDN hostnames must not be rewarded in stage 1 (stage 2 assigns +500 -> R tier).
         *.cloudflare.com|*.akamai.com|*.fastly.com) penalty=$((penalty + 400)) ;;
@@ -56635,14 +56776,43 @@ asn_lookup_ip() {
     http_code=${body##*$'\n'}
     body=${body%$'\n'*}
     if [[ "$http_code" == '429' ]]; then
+        # SNI leg: a 429 is locality-unknown, not a TLS failure and not
+        # evidence for an A or B tier. Mark it and fall through to the
+        # backup source below instead of giving up here.
         : > "$cache_dir/.rate_limited" 2>/dev/null || true
-        printf 'asn=unknown\tcountry=unknown\torg=unknown'
-        return 0
+        ABOX_SNI_ASN_RATE_LIMITED=1
     fi
     if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
         org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
         country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
         asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
+        [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
+    fi
+    if [[ -z "${asn:-}" || "$asn" == 'unknown' ]]; then
+        # SNI leg: backup ASN source (ip-api.com free endpoint, no key;
+        # free tier is HTTP-only). Only consulted when ipinfo gave nothing
+        # usable, so a 429 no longer means A/B tiers vanish for the day.
+        local _ipapi_body='' _ipapi_as='' _ipapi_cc='' _ipapi_org=''
+        _ipapi_body=$(curl -sS --connect-timeout 2 -m 4 "http://ip-api.com/json/${ip}?fields=status,as,countryCode,org" 2>/dev/null || true)
+        if [[ -n "$_ipapi_body" ]]; then
+            if command -v jq >/dev/null 2>&1; then
+                [[ "$(jq -r '.status // "fail"' <<< "$_ipapi_body" 2>/dev/null)" == 'success' ]] || _ipapi_body=''
+                _ipapi_as=$(jq -r '.as // ""' <<< "$_ipapi_body" 2>/dev/null || true)
+                _ipapi_cc=$(jq -r '.countryCode // ""' <<< "$_ipapi_body" 2>/dev/null || true)
+                _ipapi_org=$(jq -r '.org // ""' <<< "$_ipapi_body" 2>/dev/null || true)
+            else
+                grep -q '"status"[[:space:]]*:[[:space:]]*"success"' <<< "$_ipapi_body" || _ipapi_body=''
+                _ipapi_as=$(sed -nE 's/.*"as"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' <<< "$_ipapi_body")
+                _ipapi_cc=$(sed -nE 's/.*"countryCode"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' <<< "$_ipapi_body")
+                _ipapi_org=$(sed -nE 's/.*"org"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' <<< "$_ipapi_body")
+            fi
+            if [[ -n "$_ipapi_as" ]]; then
+                asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$_ipapi_as")
+                [[ -n "$_ipapi_cc" ]] && country="$_ipapi_cc"
+                [[ -n "$_ipapi_org" ]] && org="$_ipapi_org"
+                [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ip-api'
+            fi
+        fi
     fi
     [[ -n "$asn" ]] || asn='unknown'
     [[ -n "$country" ]] || country='unknown'
@@ -56837,6 +57007,13 @@ sni_verify_raw_report() {
             "$adj" "$domain" "$c3" "$c4" "$c5" "$c6" "$c7" "$c8" "$check" "$target_asn" "$target_country" "$asn_match" "$same_country" "$target_org" "$cdn_penalty" >> "$verified" || return 1
     done < "$raw_sorted" || return 1
     printf '\r[*] Stage 2 progress: %d/%d verified\n' "$(( n > verify_limit ? verify_limit : n ))" "$verify_limit" >&2
+    # SNI leg: if the VPS ASN/country itself is unknown (ipinfo 429, or both
+    # ASN sources down), A/B tiers are unavailable this run by construction
+    # (they need asn_match/same_country == 1). Record it so the selector can
+    # say so instead of silently grading everything C.
+    if [[ -f "$asn_cache/.rate_limited" || "$vps_asn" == 'unknown' ]]; then
+        ABOX_SNI_ASN_LOCALITY_UNKNOWN=1
+    fi
     # L13: sort by measured score first; same-ASN, then same-country,
     # only break exact score ties; domain last for determinism.
     # L13b (2026-11-27): the verified file has 17 tab-separated fields,
@@ -56873,7 +57050,7 @@ sni_report_fit_tier() {
         # openssl unavailable): it is unverified, not a failure.
         # Grade U (visible, never a safe fit) instead of the hard D
         # the check below would give. U is skipped by auto-select and
-        # refused by the Amazon fallback, so no unverified SNI is
+        # by the saved-target reverify, so no unverified SNI is
         # ever adopted on this path. (R would mislabel: its messages
         # claim the protocol checks passed.)
         printf 'U\n'
@@ -56918,7 +57095,11 @@ sni_build_diverse_candidate_pool() {
             if (line == "" || line ~ /^#/) next
             # Portable ERE: avoid {n,m} intervals (mawk does not support them).
             if (line !~ /^([a-z0-9]([a-z0-9-]*[a-z0-9])?[.])+[a-z][a-z]+$/) next
-            if (line ~ /(^|[.])microsoft[.]com$/ || line ~ /(^|[.])bing[.]com$/ || line ~ /(^|[.])amazon[.]com$/) next
+            # SNI leg ⑤: microsoft/bing stay discarded (dead weight: the seed
+            # no longer contains them). amazon.com is NOT discarded anymore:
+            # with the global fallback gone, Amazon is one candidate among
+            # others and is admitted or rejected by probing like any host.
+            if (line ~ /(^|[.])microsoft[.]com$/ || line ~ /(^|[.])bing[.]com$/) next
             if (line ~ /^(api|status|cdn|assets|static|img|images|auth|login|mail|smtp|metrics|telemetry|edge|mobile|support|help|download|downloads|registry|acme-v02)[.]/) next
             count = split(line, labels, /[.]/)
             suffix = labels[count-1] "." labels[count]
@@ -56930,18 +57111,70 @@ sni_build_diverse_candidate_pool() {
     ' "$input" > "$output"
 }
 
+# SNI leg ⑤ (GPT-arbitrated, 2026-11-29): the one selector for deploy and
+# DNS/restore. Order: (1) explicit operator choice, (2) library in disjoint
+# rotating batches, (3) reverify the last successfully applied target,
+# (4) fail explicitly, distinguishing failure from exhaustion. There is no
+# built-in substitute name anywhere in this path: a fresh install with no
+# library, no cache and no history reports exactly that and returns nonzero.
+# Env (documented, no TTY needed):
+#   ABOX_SNI_EXPLICIT=<hostname>  explicit SNI, probed with the same A/B/C policy
+#   ABOX_SNI_ROTATE_OFFSET=<n>    rotate the first batch start (default: epoch % total)
+#   ABOX_SNI_MAX_BATCHES=<n>      disjoint batches to try (default 3)
+#   ABOX_SNI_BATCH_SIZE=<n>       candidates per batch (default 16)
+#   ABOX_SNI_PROBE_BUDGET_S=<n>   wall-clock budget for batch probing (default 300)
+# Prints the selected SNI on stdout; diagnostics go to stderr. Returns 0 on
+# selection, 1 otherwise. Never writes config, restarts a service, or emits a link.
 sni_auto_select_default() {
-    local fallback='www.amazon.com' workdir seed pool candidates raw raw_sorted verified
-    local total step running=0 domain score app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty tier selected=''
-    local timeout_s=2 candidate_limit=16 verify_limit=6
+    local workdir seed pool candidates raw raw_sorted verified rotated
+    local total selected='' tier explicit='' saved_sni='' saved_port='' saved_date='' saved_line=''
+    local batch=0 batch_start=0 batch_count=0 probed_roots=0 offset=0 max_batches=3 batch_size=16 budget_s=300 start_s=0 now_s=0
+    local timeout_s=2 verify_limit=6 lib_ok=0 lib_note='' saved_note='no saved target'
+    local score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty
+    local _dns_rc=0 _tier='' _saved='' running=0
+    ABOX_SNI_ASN_LOCALITY_UNKNOWN=0
+    ABOX_SNI_EXPLICIT_FAILED=0
+    SNI_SEED_ORIGIN='unknown'
+    SNI_SEED_AGE_DAYS=''
+    start_s=$(date +%s 2>/dev/null || printf '0')
+    [[ "$start_s" =~ ^[0-9]+$ ]] || start_s=0
 
-    # A target is selected from this VPS's real outbound path, not from a global
-    # brand preference. VPS ASN/country, TLS 1.3, HTTP/2 ALPN, SAN and measured
-    # handshake latency affect ranking. Hardware model is not a reliable SNI predictor.
-    command -v curl >/dev/null 2>&1 || { sni_verified_amazon_fallback; return $?; }
-    command -v openssl >/dev/null 2>&1 || { sni_verified_amazon_fallback; return $?; }
-    workdir=$(mktemp -d /tmp/A-Box-sni-auto.XXXXXX) || { sni_verified_amazon_fallback; return $?; }
-    chmod 700 "$workdir" 2>/dev/null || { rm -rf -- "$workdir"; sni_verified_amazon_fallback; return $?; }
+    # (1) Explicit operator choice first: same A/B/C policy, no silent swap.
+    explicit="${ABOX_SNI_EXPLICIT:-}"
+    if [[ -n "$explicit" ]]; then
+        if ! valid_sni "$explicit"; then
+            printf '%s\n' "[SNI auto] Explicit SNI '${explicit}' is not a valid hostname; refusing to substitute another name." >&2
+            ABOX_SNI_EXPLICIT_FAILED=1
+            return 1
+        fi
+        if ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+            printf '%s\n' "[SNI auto] Explicit SNI '${explicit}' cannot be probed (curl/openssl missing); refusing to substitute another name." >&2
+            ABOX_SNI_EXPLICIT_FAILED=1
+            return 1
+        fi
+        sni_dns_resolvable "$explicit"; _dns_rc=$?
+        if (( _dns_rc == 1 )); then
+            printf '%s\n' "[SNI auto] Explicit SNI '${explicit}' does not resolve; refusing to substitute another name." >&2
+            ABOX_SNI_EXPLICIT_FAILED=1
+            return 1
+        fi
+        _tier=$(sni_probe_candidate_tier "$explicit" 2>/dev/null || printf 'N')
+        case "$_tier" in
+            A|B|C)
+                printf '%s\n' "[SNI auto] Explicit SNI ${explicit} verified (tier ${_tier})." >&2
+                printf '%s\n' "$explicit"
+                return 0
+                ;;
+            *)
+                printf '%s\n' "[SNI auto] Explicit SNI '${explicit}' failed verification (tier ${_tier}: D=protocol/SAN, R=CDN-risk, N=untestable); refusing to substitute another name." >&2
+                ABOX_SNI_EXPLICIT_FAILED=1
+                return 1
+                ;;
+        esac
+    fi
+
+    workdir=$(mktemp -d /tmp/A-Box-sni-auto.XXXXXX) || workdir=''
+    [[ -n "$workdir" ]] && chmod 700 "$workdir" 2>/dev/null || true
     # M-7: save/restore traps (L10-fix pattern). Every return path
     # below already removes $workdir; the RETURN trap guarantees the
     # probe jobs are killed and the workdir reaped even on a return
@@ -56978,103 +57211,153 @@ sni_auto_select_default() {
     raw="$workdir/results.raw.tsv"
     raw_sorted="$workdir/results.sorted.tsv"
     verified="$workdir/results.verified.tsv"
-    : > "$seed"
-    if ! sni_load_candidate_seed "$seed" >&2; then
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    fi
+    rotated="$workdir/rotated.txt"
 
-    # Use a registrable-domain-aware pool; unrelated multi-label country domains
-    # must not collapse to a shared suffix such as "co.uk" or "com.au".
-    sni_build_diverse_candidate_pool "$seed" "$pool" || {
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    }
-    [[ -s "$pool" ]] || {
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    }
-
-    total=$(wc -l < "$pool" | tr -d ' ')
-    [[ "$total" =~ ^[0-9]+$ ]] || total=0
-    (( total > 0 )) || {
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    }
-    step=$(( (total + candidate_limit - 1) / candidate_limit ))
-    (( step >= 1 )) || step=1
-    awk -v step="$step" 'NR == 1 || (NR - 1) % step == 0 { print; picked++; if (picked >= 16) exit }' "$pool" > "$candidates"
-    [[ -s "$candidates" ]] || {
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    }
-
-    ABOX_CURL_TLS13_SUPPORTED=0
-    ABOX_CURL_HTTP2_SUPPORTED=0
-    { curl --help all 2>/dev/null || curl --help 2>/dev/null; } | grep -F -- '--tlsv1.3' >/dev/null && ABOX_CURL_TLS13_SUPPORTED=1
-    curl --version 2>/dev/null | grep -qw 'HTTP2' && ABOX_CURL_HTTP2_SUPPORTED=1
-    : > "$raw"
-    while IFS= read -r domain; do
-        # Detach probe subshells from the terminal stdin so stray keystrokes
-        # during the long run cannot be consumed by them.
-        sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
-        running=$((running + 1))
-        if (( running >= 8 )); then
-            wait || true
-            running=0
-        fi
-    done < "$candidates"
-    wait || true
-    if [[ ! -s "$raw" ]]; then
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    fi
-
-    LC_ALL=C sort -t $'\t' -k1,1n -k2,2 "$raw" > "$raw_sorted" || {
-        rm -rf -- "$workdir"
-        sni_verified_amazon_fallback
-        return $?
-    }
-    # Deep verification is intentionally bounded to keep the install wizard usable.
-    if ! sni_verify_raw_report "$raw_sorted" "$verified" "$verify_limit" 3 >&2; then
-        # M-7: same fallback as run_builtin_sni_radar: keep the Stage-1
-        # rows (padded to 17 columns) instead of discarding them. The
-        # padded rows grade U, never A/B/C, so the tier loop below still
-        # falls through to the verified Amazon fallback when nothing
-        # verified.
-        if ! _sni_pad_unverified_rows "$raw_sorted" "$verified"; then
-            rm -rf -- "$workdir"
-            sni_verified_amazon_fallback
-            return $?
-        fi
-    fi
-
-    while IFS=$'\t' read -r score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty; do
-        [[ -n "$domain" ]] || continue
-        tier=$(sni_report_fit_tier "$tls13" "$alpn" "$san" "$asnmatch" "$samecountry" "$cdnpenalty")
-        case "$tier" in
-            A|B|C)
-                selected="$domain"
-                break
-                ;;
-        esac
-    done < "$verified"
-
-    rm -rf -- "$workdir"
-    if valid_sni "$selected"; then
-        printf '[SNI auto] %s\n' "$(tprintf sni_auto_select_default_chosen "$selected")" >&2
-        printf '%s\n' "$selected"
+    # (2) Library in disjoint rotating batches. A missing library is not
+    # fatal yet: the saved-target step below still gets its chance.
+    if [[ -z "$workdir" ]]; then
+        lib_note='candidate library unavailable (workdir creation failed)'
+    elif ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+        lib_note='candidate library unavailable (curl/openssl missing)'
     else
-        printf '[SNI auto] %s\n' "$(tr_msg sni_auto_select_default_amazon_fallback)" >&2
-        sni_verified_amazon_fallback
+        : > "$seed"
+        if sni_load_candidate_seed "$seed" >&2; then
+            # Use a registrable-domain-aware pool; unrelated multi-label country domains
+            # must not collapse to a shared suffix such as "co.uk" or "com.au".
+            if sni_build_diverse_candidate_pool "$seed" "$pool" && [[ -s "$pool" ]]; then
+                lib_ok=1
+            else
+                lib_note='candidate pool empty after registrable-domain deduplication'
+            fi
+        else
+            lib_note='candidate library unavailable (fetch failed and no usable cache/bundled copy)'
+        fi
     fi
+
+    if (( lib_ok == 1 )); then
+        total=$(wc -l < "$pool" | tr -d ' ')
+        [[ "$total" =~ ^[0-9]+$ ]] || total=0
+        if (( total > 0 )); then
+            # Rotate the starting position so a retry does not replay batch 1.
+            if [[ "${ABOX_SNI_ROTATE_OFFSET:-}" =~ ^[0-9]+$ ]]; then
+                offset=$(( 10#${ABOX_SNI_ROTATE_OFFSET} % total ))
+            else
+                offset=$(( $(date +%s 2>/dev/null || printf '0') % total ))
+            fi
+            awk -v off="$offset" 'NR<=off {buf[NR]=$0; next} {print} END {for (i=1;i<=off;i++) print buf[i]}' "$pool" > "$rotated" || : > "$rotated"
+            [[ -s "$rotated" ]] || cp -f "$pool" "$rotated"
+            [[ "${ABOX_SNI_MAX_BATCHES:-3}" =~ ^[0-9]+$ ]] && (( 10#${ABOX_SNI_MAX_BATCHES:-3} >= 1 && 10#${ABOX_SNI_MAX_BATCHES:-3} <= 16 )) && max_batches=$((10#${ABOX_SNI_MAX_BATCHES:-3}))
+            [[ "${ABOX_SNI_BATCH_SIZE:-16}" =~ ^[0-9]+$ ]] && (( 10#${ABOX_SNI_BATCH_SIZE:-16} >= 1 && 10#${ABOX_SNI_BATCH_SIZE:-16} <= 64 )) && batch_size=$((10#${ABOX_SNI_BATCH_SIZE:-16}))
+            [[ "${ABOX_SNI_PROBE_BUDGET_S:-300}" =~ ^[0-9]+$ ]] && (( 10#${ABOX_SNI_PROBE_BUDGET_S:-300} >= 10 && 10#${ABOX_SNI_PROBE_BUDGET_S:-300} <= 3600 )) && budget_s=$((10#${ABOX_SNI_PROBE_BUDGET_S:-300}))
+            ABOX_CURL_TLS13_SUPPORTED=0
+            ABOX_CURL_HTTP2_SUPPORTED=0
+            { curl --help all 2>/dev/null || curl --help 2>/dev/null; } | grep -F -- '--tlsv1.3' >/dev/null && ABOX_CURL_TLS13_SUPPORTED=1
+            curl --version 2>/dev/null | grep -qw 'HTTP2' && ABOX_CURL_HTTP2_SUPPORTED=1
+            while (( batch < max_batches )); do
+                batch_start=$(( batch * batch_size + 1 ))
+                (( batch_start > total )) && break
+                awk -v s="$batch_start" -v n="$batch_size" 'NR>=s && NR<s+n' "$rotated" > "$candidates"
+                [[ -s "$candidates" ]] || break
+                batch_count=$(wc -l < "$candidates" | tr -d ' ')
+                [[ "$batch_count" =~ ^[0-9]+$ ]] || batch_count=0
+                probed_roots=$((probed_roots + batch_count))
+                : > "$raw"
+                running=0
+                while IFS= read -r domain; do
+                    # Detach probe subshells from the terminal stdin so stray keystrokes
+                    # during the long run cannot be consumed by them.
+                    sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
+                    running=$((running + 1))
+                    if (( running >= 8 )); then
+                        wait || true
+                        running=0
+                    fi
+                done < "$candidates"
+                wait || true
+                if [[ -s "$raw" ]]; then
+                    LC_ALL=C sort -t $'\t' -k1,1n -k2,2 "$raw" > "$raw_sorted" || { batch=$((batch + 1)); continue; }
+                    # Deep verification is intentionally bounded to keep the install wizard usable.
+                    if ! sni_verify_raw_report "$raw_sorted" "$verified" "$verify_limit" 3 >&2; then
+                        # M-7: same fallback as run_builtin_sni_radar: keep the Stage-1
+                        # rows (padded to 17 columns) instead of discarding them. The
+                        # padded rows grade U, never A/B/C, so the tier loop below still
+                        # finds nothing in this batch.
+                        _sni_pad_unverified_rows "$raw_sorted" "$verified" || { batch=$((batch + 1)); continue; }
+                    fi
+                    while IFS=$'\t' read -r score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty; do
+                        [[ -n "$domain" ]] || continue
+                        tier=$(sni_report_fit_tier "$tls13" "$alpn" "$san" "$asnmatch" "$samecountry" "$cdnpenalty")
+                        case "$tier" in
+                            A|B|C)
+                                selected="$domain"
+                                break 2
+                                ;;
+                        esac
+                    done < "$verified"
+                fi
+                batch=$((batch + 1))
+                now_s=$(date +%s 2>/dev/null || printf '0')
+                [[ "$now_s" =~ ^[0-9]+$ ]] || now_s=0
+                (( now_s - start_s >= budget_s )) && break
+            done
+        else
+            lib_note='candidate pool empty after registrable-domain deduplication'
+        fi
+    fi
+
+    if valid_sni "$selected"; then
+        [[ -n "$workdir" ]] && rm -rf -- "$workdir"
+        printf '[SNI auto] %s\n' "$(tprintf sni_auto_select_default_chosen "$selected")" >&2
+        if [[ "${ABOX_SNI_ASN_LOCALITY_UNKNOWN:-0}" == '1' ]]; then
+            printf '%s\n' '[SNI auto] ASN/country locality unknown this run (ipinfo.io rate-limited or ASN sources unreachable); A/B tiers were unavailable, selection is C-tier by measured TLS/SAN/ALPN.' >&2
+        fi
+        printf '%s\n' '[SNI auto] VPS-side verified only; no mainland client test recorded for this SNI yet.' >&2
+        printf '%s\n' "$selected"
+        return 0
+    fi
+
+    # (3) Reverify the last successfully applied target, if any. It is
+    # probed afresh under the current policy (the probe is against the
+    # target's own 443, not the saved inbound port) and used only on A/B/C.
+    # A previously saved Amazon target gets exactly the same treatment.
+    if _saved=$(sni_load_last_successful 2>/dev/null); then
+        IFS=$'\t' read -r saved_sni saved_port saved_date <<< "$_saved"
+        if valid_sni "$saved_sni"; then
+            _tier=$(sni_probe_candidate_tier "$saved_sni" 2>/dev/null || printf 'N')
+            case "$_tier" in
+                A|B|C)
+                    [[ -n "$workdir" ]] && rm -rf -- "$workdir"
+                    printf '%s\n' "[SNI auto] Saved target ${saved_sni} (applied ${saved_date}, port ${saved_port}) reverified (tier ${_tier})." >&2
+                    printf '%s\n' '[SNI auto] VPS-side verified only; no mainland client test recorded for this SNI yet.' >&2
+                    printf '%s\n' "$saved_sni"
+                    return 0
+                    ;;
+                *)
+                    saved_note="saved target ${saved_sni} failed revalidation (tier ${_tier})"
+                    ;;
+            esac
+        fi
+    fi
+
+    # (4) Fail explicitly: distinguish failure from exhaustion, and never
+    # imply more was probed than was, or substitute another built-in name.
+    [[ -n "$workdir" ]] && rm -rf -- "$workdir"
+    if (( lib_ok == 0 )) && [[ "$saved_note" == 'no saved target' ]]; then
+        printf '%s\n' '[SNI auto] Candidate library unavailable; no candidates tested; no saved target.' >&2
+    elif (( lib_ok == 0 )); then
+        printf '%s\n' "[SNI auto] ${lib_note}; no candidates tested; ${saved_note}." >&2
+    else
+        printf '%s\n' "[SNI auto] No qualified candidate this round: ${probed_roots} of ${total} roots probed in ${batch} batch(es); ${saved_note}." >&2
+        if [[ -n "${SNI_SEED_ORIGIN:-}" && "$SNI_SEED_ORIGIN" != 'unknown' ]]; then
+            printf '%s\n' "[SNI auto] Seed source: ${SNI_SEED_ORIGIN}${SNI_SEED_AGE_DAYS:+, ${SNI_SEED_AGE_DAYS} days old}." >&2
+        fi
+    fi
+    if [[ "${ABOX_SNI_ASN_LOCALITY_UNKNOWN:-0}" == '1' ]]; then
+        printf '%s\n' '[SNI auto] ASN/country locality unknown this run (ipinfo.io rate-limited or ASN sources unreachable); A/B tiers were unavailable.' >&2
+    fi
+    return 1
 }
+
 # Deploy-time SNI choice: Enter keeps the automatic selection;
 # a typed domain is validated and used instead. Prompts go to
 # stderr so the result can be captured with $(...).
@@ -57315,6 +57598,9 @@ run_builtin_sni_radar() {
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
     msg "${GREEN}$(tprintf sn_saved "${ABOX_DIR}/A-Box-sni-${profile}.tsv")${NC}"
     msg "${YELLOW}$(tr_msg sn_grade_note)${NC}"
+    # SNI leg: mainland verification status. These rows are VPS-side only
+    # until a mainland client test is recorded for the chosen SNI.
+    sni_mainland_status || true
     rm -rf "$workdir"
     # M-7: normal exit already reaped the workdir above; restore the
     # caller's traps so a later script exit does not re-run this cleanup.
@@ -57382,6 +57668,8 @@ show_sni_preference_records() {
         shown=1
     done
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
+    # SNI leg: show the mainland verification state alongside the VPS-side rows.
+    sni_mainland_status || true
     if [[ "$shown" == '1' ]]; then
         msg "${YELLOW}Use only domains with tls13=1 and san=1. Prefer asnmatch=1/samecountry=1 when available.${NC}"
     fi
@@ -76147,6 +76435,16 @@ PY_SELFTEST_TAR
         [[ "$sni_count" =~ ^[0-9]+$ && "$sni_count" -ge 2500 ]] || { echo "FAIL: SNI library size < 2500 ($sni_count)"; failures=$((failures + 1)); }
         grep -qx 'www.confluent.io' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.confluent.io'; failures=$((failures + 1)); }
         grep -qx 'www.apache.org' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.apache.org'; failures=$((failures + 1)); }
+        if [[ "$selftest_sni_seed" == */data/sni-candidates.txt ]]; then
+            grep -qx 'www.jetbrains.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.jetbrains.com'; failures=$((failures + 1)); }
+            grep -qx 'www.ti.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing www.ti.com'; failures=$((failures + 1)); }
+            grep -qx 'slack.com' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library missing slack.com'; failures=$((failures + 1)); }
+            ! grep -Eq '(^|\.)(microsoft|bing)\.com$' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not contain microsoft/bing'; failures=$((failures + 1)); }
+            ! grep -Eq '^(api|status|cdn|assets|static|img|images|auth|login|mail|smtp|metrics|telemetry|edge|mobile|support|help|download|downloads|registry|acme-v02)\.' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not manufacture infrastructure prefixes'; failures=$((failures + 1)); }
+            ! grep -qx 'ftp.osuosl.org' "$tmp/sni-full.txt" || { echo 'FAIL: SNI library must not contain TLS1.2-only ftp.osuosl.org'; failures=$((failures + 1)); }
+            # Freshness is a warning, never a failure.
+            sni_seed_freshness_warning "$selftest_sni_seed" || true
+        fi
         if grep -Eiq '(^|\.)(google|gstatic|googleapis|googleusercontent|youtube|facebook|instagram|twitter|x|tiktok|telegram|whatsapp|wikipedia|wikimedia|openai|anthropic|huggingface|torproject|apple|icloud|nist|cisa|github)\.' "$tmp/sni-full.txt"; then
             echo 'FAIL: SNI library contains high-risk blocked/sanction-sensitive domains'
             failures=$((failures + 1))
@@ -76967,23 +77265,117 @@ N11EOF
     HY2_ACME_TYPE=dns
     [[ "$(selected_port_pairs | grep -Fx 'tcp/80')" != 'tcp/80' ]] || { echo 'FAIL: DNS-01 must not reserve TCP/80'; failures=$((failures + 1)); }
     unset HY2_DOMAIN HY2_ACME_TYPE CORE_IN MODE_IN VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT HY2_HOP HY2_HOP_IMPL
+    # SNI leg ⑤: no built-in substitute name. The selector is exercised with
+    # stubbed probes (no network): all-batches-fail, later-batch success,
+    # explicit choice honored/failed, saved-target pass/fail, fresh
+    # non-interactive failure, and cache fallback on fetch failure.
+    ! declare -F sni_verified_amazon_fallback >/dev/null || { echo 'FAIL: Amazon fallback function must be gone'; failures=$((failures + 1)); }
+    ! grep -Fq 'sni_verified_amazon_fallback' "$source_body_file" || { echo 'FAIL: Amazon fallback reference must be gone'; failures=$((failures + 1)); }
+    declare -F sni_save_last_successful >/dev/null || { echo 'FAIL: SNI last-successful save helper missing'; failures=$((failures + 1)); }
+    declare -F sni_load_last_successful >/dev/null || { echo 'FAIL: SNI last-successful load helper missing'; failures=$((failures + 1)); }
+    declare -F sni_seed_freshness_warning >/dev/null || { echo 'FAIL: SNI seed freshness helper missing'; failures=$((failures + 1)); }
+    declare -F sni_mainland_status >/dev/null || { echo 'FAIL: SNI mainland status helper missing'; failures=$((failures + 1)); }
+    declare -F sni_record_mainland_result >/dev/null || { echo 'FAIL: SNI mainland record helper missing'; failures=$((failures + 1)); }
+    ! grep -Fq 'XTLS #2256' "$source_body_file" || { echo 'FAIL: XTLS #2256 citation must be downgraded'; failures=$((failures + 1)); }
     (
-        sni_probe_candidate_tier() { printf 'A\n'; }
-        [[ "$(sni_verified_amazon_fallback)" == 'www.amazon.com' ]] || exit 1
-        sni_probe_candidate_tier() { printf 'R\n'; }
-        [[ "$(sni_verified_amazon_fallback 2>/dev/null)" == 'www.amazon.com' ]] || exit 2
-        sni_probe_candidate_tier() { printf 'D\n'; }
-        [[ -z "$(sni_verified_amazon_fallback 2>/dev/null)" ]] || exit 3
-        sni_probe_candidate_tier() { printf 'N\n'; }
-        [[ -z "$(sni_verified_amazon_fallback 2>/dev/null)" ]] || exit 4
+        _sni_sel_abox="$tmp/sni-sel-abox"; _sni_sel_seed="$tmp/sni-sel-seed.txt"
+        mkdir -p -m 700 "$_sni_sel_abox" || exit 1
+        : > "$_sni_sel_seed"
+        for ((i = 1; i <= 40; i++)); do printf 'www.root%02d.com\n' "$i" >> "$_sni_sel_seed"; done
+        # 60 filler hosts so the seed clears the 100-row minimum (one shared
+        # root, so the pool stays 41 lines: roots 1-40 + filler001).
+        for ((i = 1; i <= 60; i++)); do printf 'filler%03d.example.org\n' "$i" >> "$_sni_sel_seed"; done
+        sni_probe_domain() {
+            case " ${FX_SEL_PASS:-} " in *" $1 "*) printf '%s\t%s\tapp=0.04s\tttfb=0.1s\ttotal=0.11s\thttp=2\tcode=200\tip=1.1.1.1\n' '1000' "$1" >> "$2" ;; esac
+            return 0
+        }
+        sni_verify_raw_report() {
+            local _v_in="$1" _v_out="$2" _s _d _c3 _c4 _c5 _c6 _c7 _c8
+            : > "$_v_out" || return 1
+            while IFS=$'\t' read -r _s _d _c3 _c4 _c5 _c6 _c7 _c8; do
+                [[ -n "$_d" ]] || continue
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\ttls13=1\talpn=h2\tsan=1\tasn=unknown\tcountry=unknown\tasnmatch=0\tsamecountry=0\torg=unknown\tcdnpenalty=0\n' "$_s" "$_d" "$_c3" "$_c4" "$_c5" "$_c6" "$_c7" "$_c8" >> "$_v_out"
+            done < "$_v_in"
+            return 0
+        }
+        sni_probe_candidate_tier() { printf '%s\n' "${FX_SEL_TIER:-N}"; return 0; }
+        sni_dns_resolvable() { return 0; }
+        ABOX_DIR="$_sni_sel_abox"
+        # Alpine pure-BusyBox CI has no curl, so the selector's
+        # `command -v curl` gate skips every batch before the probe
+        # stubs run and (b)/(c) can never pass there (red run:
+        # SNI_BLOCK_RC=12). Provide a narrow fake curl in this block's
+        # private fakebin: presence + capability probes succeed, any
+        # real transfer fails (no network, no fake success), so the
+        # (f) download still falls back to cache. Production gates
+        # and all assertions are unchanged.
+        _sni_sel_fakebin="$_sni_sel_abox/fakebin"
+        mkdir -p -m 700 "$_sni_sel_fakebin" || exit 1
+        cat > "$_sni_sel_fakebin/curl" <<'EOF_FAKE_CURL'
+#!/bin/sh
+# Narrow test fake: presence + capability probes succeed; transfers fail.
+case "$1" in
+    --help)
+        printf '%s\n' ' --tlsv1.3' ' --http2'
+        exit 0
+        ;;
+    --version)
+        printf '%s\n' 'curl 8.0.0 (x86_64-alpine-linux-musl) libcurl/8.0.0 OpenSSL/3.5.9' 'Features: alt-svc HSTS HTTP2 HTTPS-proxy IPv6 libz SSL TLS-SRP UnixSockets' 'Protocols: dict file ftp ftps http https'
+        exit 0
+        ;;
+    *)
+        exit 22
+        ;;
+esac
+EOF_FAKE_CURL
+        chmod 700 "$_sni_sel_fakebin/curl" || exit 1
+        PATH="$_sni_sel_fakebin:$PATH"
+        hash -r 2>/dev/null || true
+        command -v curl >/dev/null 2>&1 || exit 1
+        # (a) all batches fail, no saved target -> nonzero, no substitute name.
+        FX_SEL_PASS=''; FX_SEL_TIER='D'
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 \
+            sni_auto_select_default </dev/null >"$_sni_sel_abox/out.txt" 2>"$_sni_sel_abox/err.txt" && exit 10
+        grep -qi 'amazon' "$_sni_sel_abox/out.txt" "$_sni_sel_abox/err.txt" && exit 11
+        # (b) first batch fails, second batch succeeds.
+        FX_SEL_PASS='www.root17.com www.root18.com'
+        [[ "$(ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null 2>/dev/null)" == 'www.root17.com' ]] || exit 12
+        # (c) explicit SNI honored, explicit failure stops.
+        FX_SEL_TIER='A'
+        [[ "$(ABOX_SNI_EXPLICIT='www.root17.com' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null 2>/dev/null)" == 'www.root17.com' ]] || exit 13
+        FX_SEL_TIER='D'
+        ABOX_SNI_EXPLICIT='www.root17.com' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$_sni_sel_seed" ABOX_SNI_ROTATE_OFFSET=0 \
+            sni_auto_select_default </dev/null >/dev/null 2>&1 && exit 14
+        unset ABOX_SNI_EXPLICIT
+        # (d) library unavailable + saved target reverifies (pass), then fails (D).
+        printf 'www.saved-example.com\t443\t2026-11-29\n' > "$_sni_sel_abox/A-Box-sni-last-successful"
+        chmod 600 "$_sni_sel_abox/A-Box-sni-last-successful"
+        FX_SEL_TIER='A'
+        [[ "$(ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' sni_auto_select_default </dev/null 2>/dev/null)" == 'www.saved-example.com' ]] || exit 15
+        FX_SEL_TIER='D'
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' sni_auto_select_default </dev/null >/dev/null 2>&1 && exit 16
+        rm -f -- "$_sni_sel_abox/A-Box-sni-last-successful"
+        # (e) fresh non-interactive: no library/cache/saved -> nonzero, exact message.
+        ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='/nonexistent/seed-missing.txt' \
+            sni_auto_select_default </dev/null >"$_sni_sel_abox/out2.txt" 2>"$_sni_sel_abox/err2.txt" && exit 17
+        grep -q 'Candidate library unavailable; no candidates tested; no saved target' "$_sni_sel_abox/err2.txt" || exit 18
+        # (f) fetch fails but a validated cache exists -> cache is used, age reported.
+        : > "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        for ((i = 1; i <= 110; i++)); do printf 'cache%03d.example.org\n' "$i" >> "$_sni_sel_abox/A-Box-sni-candidates.txt"; done
+        cat "$_sni_sel_seed" >> "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        chmod 600 "$_sni_sel_abox/A-Box-sni-candidates.txt"
+        : > "$_sni_sel_abox/seed-out.txt"
+        ABOX_SNI_CANDIDATE_URL='https://invalid.example.invalid/sni-candidates.txt' ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE='' \
+            sni_load_candidate_seed "$_sni_sel_abox/seed-out.txt" 2>/dev/null || exit 19
+        [[ "${SNI_SEED_ORIGIN:-}" == 'cache' ]] || exit 20
         ABOX_AUTO_SNI_SELECTED=''
-        [[ -z "$(default_sni_for_port 443)" ]] || exit 5
-    ) || { echo 'FAIL: Amazon fallback must pass TLS/h2/SAN checks before use'; failures=$((failures + 1)); }
+        [[ -z "$(default_sni_for_port 443)" ]] || exit 21
+    ) || { echo 'FAIL: SNI selector must fail closed without a substitute name (explicit/batch/saved/fresh/cache cases)'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty www.apple.com)" == '1800' ]] || { echo 'FAIL: Apple www SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty maps.apple.com)" == '2400' ]] || { echo 'FAIL: Apple subdomain SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty apple.com)" == '2400' ]] || { echo 'FAIL: Apple apex SNI penalty'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty github.com)" == '2400' ]] || { echo 'FAIL: GitHub apex SNI penalty'; failures=$((failures + 1)); }
-    [[ "$(sni_domain_penalty www.amazon.com)" == '0' ]] || { echo 'FAIL: Amazon SNI must be neutral (research-aligned fallback)'; failures=$((failures + 1)); }
+    [[ "$(sni_domain_penalty www.amazon.com)" == '0' ]] || { echo 'FAIL: Amazon SNI must stay neutral (no penalty, no privilege)'; failures=$((failures + 1)); }
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
@@ -76994,11 +77386,11 @@ N11EOF
         'www.amazon.com' 'a.b.c.example.com' 'api.example.co.uk' \
         > "$sni_diverse_in"
     sni_build_diverse_candidate_pool "$sni_diverse_in" "$sni_diverse_out" || { echo 'FAIL: SNI diverse candidate pool builder'; failures=$((failures + 1)); }
-    [[ "$(wc -l < "$sni_diverse_out" | tr -d ' ')" == '4' ]] || { echo 'FAIL: SNI root-domain deduplication collapsed unrelated country domains'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$sni_diverse_out" | tr -d ' ')" == '5' ]] || { echo 'FAIL: SNI root-domain deduplication collapsed unrelated country domains'; failures=$((failures + 1)); }
     grep -Fxq 'www.example.co.uk' "$sni_diverse_out" || { echo 'FAIL: SNI multi-label suffix candidate omitted'; failures=$((failures + 1)); }
     grep -Fxq 'another.co.uk' "$sni_diverse_out" || { echo 'FAIL: distinct .co.uk registrable domain must survive deduplication'; failures=$((failures + 1)); }
     ! grep -Fxq 'example.co.uk' "$sni_diverse_out" || { echo 'FAIL: same registrable domain must be deduplicated'; failures=$((failures + 1)); }
-    ! grep -Fxq 'www.amazon.com' "$sni_diverse_out" || { echo 'FAIL: Amazon must remain fallback-only'; failures=$((failures + 1)); }
+    grep -Fxq 'www.amazon.com' "$sni_diverse_out" || { echo 'FAIL: Amazon must survive the pool like any other candidate (no fallback privilege, no exclusion)'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=1 samecountry=1 cdnpenalty=0)" == 'A' ]] || { echo 'FAIL: SNI same-ASN compatible tier'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=1 samecountry=1 cdnpenalty=500)" == 'R' ]] || { echo 'FAIL: SNI CDN-risk tier must override green recommendation'; failures=$((failures + 1)); }
     [[ "$(sni_report_fit_tier tls13=1 alpn=h2 san=1 asnmatch=0 samecountry=1 cdnpenalty=0)" == 'B' ]] || { echo 'FAIL: SNI same-country compatible tier'; failures=$((failures + 1)); }
@@ -77648,9 +78040,9 @@ EOF_SELFTEST_IPT
     [[ "$(stat -c %a "$tmp/xray/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: Xray config permissions must be 0600'; failures=$((failures + 1)); }
     local saved_vision_sni="$VISION_SNI" saved_vless_sni="$VLESS_SNI" saved_auto_sni="${ABOX_AUTO_SNI_SELECTED:-}"
     unset VISION_SNI VLESS_SNI
-    ABOX_AUTO_SNI_SELECTED='www.amazon.com'
+    ABOX_AUTO_SNI_SELECTED='www.jetbrains.com'
     ( build_xray_config VISION "$tmp/xray/default-sni.json" ) || { echo 'FAIL: build_xray_config VISION'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .streamSettings.realitySettings.serverNames[0]=="www.amazon.com")' "$tmp/xray/default-sni.json" >/dev/null 2>&1 || { echo 'FAIL: explicitly selected fallback REALITY SNI must be preserved'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .streamSettings.realitySettings.serverNames[0]=="www.jetbrains.com")' "$tmp/xray/default-sni.json" >/dev/null 2>&1 || { echo 'FAIL: explicitly selected REALITY SNI must be preserved'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED='www.recommended.example'; sni_probe_candidate_tier() { printf 'A\n'; }; result=$(printf '\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.recommended.example' ]] ) || { echo 'FAIL: pressing Enter must accept the recommended SNI'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED='www.recommended.example'; sni_probe_candidate_tier() { printf 'A\n'; }; sni_dns_resolvable() { return 0; }; result=$(printf 'www.custom.example\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.custom.example' ]] ) || { echo 'FAIL: a valid custom SNI must override the recommendation'; failures=$((failures + 1)); }
     ( ABOX_AUTO_SNI_SELECTED=''; sni_probe_candidate_tier() { printf 'A\n'; }; sni_dns_resolvable() { return 0; }; result=$(printf 'www.custom.example\n' | prompt_reality_sni 'Vision test' 443); [[ "$result" == 'www.custom.example' ]] ) || { echo 'FAIL: a valid custom SNI must remain available when no recommendation exists'; failures=$((failures + 1)); }

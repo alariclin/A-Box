@@ -77584,7 +77584,14 @@ PY_SELFTEST_TAR
     # S11: a held state lock blocks install/upa/cleanup from interleaving.
     rm -f "$ABOX_CF_VERSION_FILE"
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf lock fixture'; failures=$((failures + 1)); }
-    ( exec 8>"$_cf_ddr/.abox-cloudflared.lock"; flock 8; sleep 20 ) &
+    # The sleep child must not inherit the lock fd (8<&-): on bash <= 5.1
+    # killing the holder orphans the sleep, and an inherited fd 8 keeps
+    # the flock alive after the holder is dead, so the acquire-after-
+    # release check below fails (Debian 10/11, Ubuntu 20.04/22.04, Rocky
+    # and AlmaLinux 8/9 all failed with exactly this one assertion;
+    # bash 5.2 reaps the child, which is why it passed there). Closing
+    # fd 8 in the sleep child makes the release deterministic everywhere.
+    ( exec 8>"$_cf_ddr/.abox-cloudflared.lock"; flock 8; sleep 20 8<&- ) &
     _cf_holder=$!
     sleep 1
     { _cf_lock_acquire; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf lock acquire must fail while held'; failures=$((failures + 1)); }

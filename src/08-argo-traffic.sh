@@ -1116,6 +1116,16 @@ argo_uninstall() {
         # (same reason as the do_cleanup block).
         if rm -f /usr/local/bin/cloudflared; then
             rm -f /etc/ddr/.abox-cloudflared-owned || true
+            # Item 3: the version target belongs to the binary. It is
+            # cleared only together with the binary: while the binary
+            # survives for the Wallos tunnel, the target must survive
+            # too, or the next Wallos-triggered install would downgrade
+            # the shared binary to the pin. A failed clear fails the
+            # uninstall instead of leaving a stale target behind.
+            if ! _cf_target_clear; then
+                msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+                return 1
+            fi
         else
             msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
         fi

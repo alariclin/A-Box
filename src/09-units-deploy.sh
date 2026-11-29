@@ -1511,13 +1511,19 @@ do_cleanup() {
         # removal (a retry needs its token and state). Everything else
         # is removed unconditionally below, outside the gate.
         rm -f "$ARGO_STATE_FILE" "$ABOX_DIR/.argo-token" 2>/dev/null || true
+        # Item 3: the recorded target is Argo state too: a full cleanup
+        # resets the next deploy to the pin. It stays gated on a
+        # successful unit removal, like the token and state above, so a
+        # retry keeps its target. A failed clear is caught by the
+        # verification below (the file is still there).
+        _cf_target_clear || true
         # R37-03: a failed token/state removal must not be swallowed --
         # the success branches below only check _argo_rm_failed, so a
         # leftover credential would be reported as cleaned. Verify
         # both paths are really gone; on failure keep the assets for
         # retry (the existing _argo_rm_failed machinery) and report.
-        if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" ]]; then
-            msg "${YELLOW}[!] Argo token/state removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+        if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" || -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+            msg "${YELLOW}[!] Argo token/state/target removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
             _argo_rm_failed=1
         fi
     fi
@@ -1679,7 +1685,7 @@ do_cleanup() {
         # ABOX_DIR is destroyed, so the retry still has them.
         if (( _argo_rm_failed == 1 )) && [[ -n "$uninstall_tx_dir" ]]; then
             install -d -m 700 "$uninstall_tx_dir/argo-retry" 2>/dev/null || true
-            for _argo_f in .argo-token .extra-uuids .traffic-pair-state .desired_state .traffic-block-state .argo-state .routing-state .abox-cloudflared-owned; do
+            for _argo_f in .argo-token .extra-uuids .traffic-pair-state .desired_state .traffic-block-state .argo-state .routing-state .abox-cloudflared-owned .abox-cloudflared-version; do
                 if [[ -f "$ABOX_DIR/$_argo_f" && ! -L "$ABOX_DIR/$_argo_f" ]]; then
                     # 05e1-M3: count what should be preserved and what
                     # actually was. The old code only recorded "at
@@ -5707,6 +5713,9 @@ check_virgin_state() {
         # (same reason as the do_cleanup block).
         if rm -f /usr/local/bin/cloudflared; then
             rm -f /etc/ddr/.abox-cloudflared-owned || true
+            # Item 3: a full reset drops the recorded target with the
+            # binary, so the next deploy starts from the pin.
+            _cf_target_clear || die 'Failed to clear the cloudflared version target; aborting the reset so the target is not left stale.'
         else
             msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
         fi

@@ -16,10 +16,23 @@ WALLOS_DIR="$TMP/wallos"; mkdir -p "$WALLOS_DIR"
 touch "$WALLOS_DIR/.A-Box-managed"
 export WALLOS_DIR
 
-# Fake docker: no wallos container exists.
+# Fake docker: no wallos container exists. Model REAL docker behavior:
+# `container inspect` of a missing container prints
+# "Error: No such container: wallos" to stderr and exits 1 (it is never
+# silent), and `ps -a` lists no wallos. (A silent exit-1 stub would also
+# match a dead daemon -- which the product must NOT treat as "gone",
+# see fx-b5-p2-4.sh scenario C -- so the stub must carry the real
+# "no such container" text.)
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/docker" <<'EOF_DOCK'
 #!/usr/bin/env bash
+if [[ "$1" == container && "$2" == inspect ]]; then
+    printf 'Error: No such container: %s\n' "${3:-wallos}" >&2
+    exit 1
+fi
+if [[ "$1" == ps ]]; then
+    exit 0
+fi
 exit 1
 EOF_DOCK
 chmod +x "$TMP/bin/docker"
@@ -30,10 +43,15 @@ fx_extract_colors "$TMP/colors.sh" || exit 1
 fx_extract_func "$INSTALL_SH" is_yes "$TMP/isyes.sh" || exit 1
 fx_extract_func "$INSTALL_SH" confirm_yes_no "$TMP/confirm.sh" || exit 1
 fx_extract_func "$INSTALL_SH" normalize_fa_ar_digits "$TMP/norm.sh" || exit 1
+# P2-4 fix: wallos_menu's remove branch classifies the container via
+# _wallos_container_gone; the helper must be in the harness too, or the
+# call fails (command not found) and the menu falls into the "unknown"
+# branch instead of the absent branch.
+fx_extract_func "$INSTALL_SH" _wallos_container_gone "$TMP/gone.sh" || exit 1
 fx_extract_func "$INSTALL_SH" wallos_menu "$TMP/menu.sh" || exit 1
 {
     fx_msg_stub
-    cat "$TMP/colors.sh" "$TMP/i18n.sh" "$TMP/isyes.sh" "$TMP/confirm.sh" "$TMP/norm.sh" "$TMP/menu.sh"
+    cat "$TMP/colors.sh" "$TMP/i18n.sh" "$TMP/isyes.sh" "$TMP/confirm.sh" "$TMP/norm.sh" "$TMP/gone.sh" "$TMP/menu.sh"
 } > "$TMP/harness.sh"
 # shellcheck disable=SC1091
 source "$TMP/harness.sh"

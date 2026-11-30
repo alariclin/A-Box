@@ -556,6 +556,7 @@ build_xray_config() {
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -595,8 +596,8 @@ build_xray_config() {
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
-        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
-        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir

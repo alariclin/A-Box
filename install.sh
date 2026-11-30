@@ -29364,6 +29364,7 @@ build_xray_config() {
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -29403,8 +29404,8 @@ build_xray_config() {
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
-        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
-        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -39768,7 +39769,7 @@ EOF_SVC
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
     if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -40350,7 +40351,7 @@ EOF_SVC
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
     if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -50399,19 +50400,40 @@ users_link_combo() {
         # the ENC port. Xray-only; the compatible link stays untouched.
         vision-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 pair (E1: :-443 and :-8443 must be deleted as a pair;
+            # S4a proves the :-443 guess fires a wrong link when the
+            # live inbound has no .port and env is unset). Same rule as
+            # xhttp-enc: live port wins over env, both levels must be a
+            # valid 1..65535 port, otherwise skip this one link
+            # (return 1, print nothing). The vision-enc skip selftest
+            # itself belongs to the B variant leg, not this leg.
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_PORT:-}"; then port="${VLESS_ENC_PORT}";
+            else return 1; fi
             local sni="${VISION_SNI:-${VLESS_SNI:-}}"
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         xhttp-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 (xhttp-enc only): the live port wins over the env
+            # value, and both levels must be a valid 1..65535 port.
+            # With neither usable, skip this one link (return 1, print
+            # nothing) -- never guess a port: the old :-8443 fallback
+            # pointed the client at the SS-2022 listener. Callers
+            # already skip a single failed link and keep the others
+            # (subscription export skips and continues; menu 12 shows
+            # no-link for that tag only).
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_XHTTP_PORT:-}"; then port="${VLESS_ENC_XHTTP_PORT}";
+            else return 1; fi
             local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
             local xpath=''
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
 
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
@@ -79285,17 +79307,43 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
     # Opt-in build: both ENC inbounds appear with the pair descriptor
     # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
+    # Case one: both plain templates present -> two ENC inbounds. The
+    # plain xhttp template comes from an independent XHTTP-mode build
+    # (ALL is a 3-in-1 with no plain xhttp); no *-enc product goes
+    # into this fixture.
+    ( unset VLESS_ENC_DECRYPTION VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT
+      build_xray_config XHTTP "$tmp/xray/config-plain-xhttp.json"
+    ) || { echo 'FAIL: build plain XHTTP template fixture'; failures=$((failures + 1)); }
+
+    jq --slurpfile x "$tmp/xray/config-plain-xhttp.json" '
+        .inbounds = ([.inbounds[] | select(.tag == "vision")] +
+                     [$x[0].inbounds[] | select(.tag == "xhttp")])
+    ' "$tmp/xray/config-enc.json" > "$tmp/xray/config-live-both.json" ||
+        { echo 'FAIL: assemble live vision+xhttp template fixture'; failures=$((failures + 1)); }
+
     local _enc_arr=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _enc_arr=$(_vless_enc_build_inbounds "$tmp/xray/config-enc.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a live config'; failures=$((failures + 1)); }
-    [[ "$(printf '%s' "$_enc_arr" | jq -e 'length == 2' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: _vless_enc_build_inbounds must return both ENC inbounds'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].email == "vision-enc/main"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.path == "/xhttp"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+    _enc_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-live-both.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from live vision+xhttp templates'; failures=$((failures + 1)); }
+
+    jq -e 'length == 2' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: two live templates must yield two ENC inbounds'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == $dec and .settings.clients[0].email == "vision-enc/main"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == $dec and .settings.clients[0].email == "xhttp-enc/main" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+
+    # Case two: the new 3-in-1 ALL has no plain xhttp, so even with
+    # both ENC ports set only vision-enc may come back. config-enc.json
+    # is reused deliberately: it also proves an existing xhttp-enc is
+    # not mistaken for a template.
+    local _enc_all_arr=''
+    _enc_all_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-enc.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from the 3-in-1 ALL config'; failures=$((failures + 1)); }
+
+    jq -e 'map(.tag) == ["vision-enc"]' <<<"$_enc_all_arr" >/dev/null || { echo 'FAIL: ALL without plain xhttp must yield exactly vision-enc even with both ENC ports set'; failures=$((failures + 1)); }
     # ENC link round-trip: the combo builder emits the client
     # descriptor (urlencoded) on the ENC port with the enc fragment.
     ABOX_ENV="$tmp/enc.env"
@@ -79310,6 +79358,41 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'@203.0.113.10:41200?'* ]] || { echo 'FAIL: vision-enc link must use the fixture LINK_IP, not a live public-IP lookup'; failures=$((failures + 1)); }
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    # P22 (xhttp-enc only): live port wins over the env value; with
+    # neither level holding a valid port the xhttp-enc link is skipped
+    # while the other links stay. Vision-enc is deliberately not
+    # covered here (its skip case belongs to the B variant leg).
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41299'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio.env"
+    ABOX_ENV="$tmp/enc-prio.env"
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link with a live port present'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41201?encryption='* ]] || { echo 'FAIL: xhttp-enc link must use the live port 41201, not the env port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" != *':41299?encryption='* ]] || { echo 'FAIL: xhttp-enc link must not fall back to the env port when a live port exists'; failures=$((failures + 1)); }
+    jq 'del(.inbounds[] | select(.tag == "xhttp-enc"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-no-xhttp.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config without xhttp-enc'; failures=$((failures + 1)); }
+    # The no-port env file carries no VLESS_ENC_XHTTP_PORT key at all:
+    # a non-empty value there must be a canonical port (the env loader
+    # rejects anything else and drops the whole file, LINK_IP included),
+    # so "no valid env port" is expressed by absence, not by 0.
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-noport.env"
+    ABOX_ENV="$tmp/enc-noport.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when neither live nor env holds a valid port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link must print nothing'; failures=$((failures + 1)); }
+    # An invalid live port is skipped the same way, with no env value.
+    jq '(.inbounds[] | select(.tag == "xhttp-enc") | .port) = 0' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-badport.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config with a bad xhttp-enc port'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-badport.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when the live port is invalid and env holds no port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link with a bad live port must print nothing'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: vision-enc link must still be emitted when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must keep the live port 41200 when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
     # D-leg: users_link must route vision-enc to the combo builder (the
     # dispatch gate used to list only vision|xhttp|ss|hy2, so the ENC
     # link was skipped at subscription export time).
@@ -79347,7 +79430,7 @@ Authentication: ML-KEM-768, Post-Quantum
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    _enc_vision_only=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
     [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
     printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
     if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
@@ -79364,7 +79447,7 @@ Authentication: ML-KEM-768, Post-Quantum
     rm -f "$tmp/sing-box/config.json.tmp.$$"
     jq empty "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: build_singbox_config JSON'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$tmp/sing-box/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: sing-box config permissions must be 0600'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 2053 default network'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 default network with explicit SS_PORT=2053'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[]; .type != "xhttp")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box ALL must not include XHTTP'; failures=$((failures + 1)); }
     # MENU-PORT (fix-menu-port-20261128, leg 0): functional default-port
     # check. With VLESS/XHTTP/SS ports unset, the builders must fall back
@@ -79378,16 +79461,30 @@ Authentication: ML-KEM-768, Post-Quantum
     ( unset VLESS_PORT SS_PORT HY2_BASE_PORT
       UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config ALL "$tmp/menu-port-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config ALL with unset ports'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==8443)' "$tmp/menu-port-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    # P22: plain-port defaults with no live values and no env ports.
+    # Plain XHTTP takes the menu 18 path (independent XHTTP mode, not
+    # ALL); SS 8443 is already pinned by the two ALL builds above.
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config XHTTP "$tmp/menu-port-xhttp.json" ) || { echo 'FAIL: MENU-PORT build_xray_config XHTTP with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag=="xhttp" and .port==2053 and .streamSettings.network=="xhttp")' "$tmp/menu-port-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT plain XHTTP default port must be 2053 via the menu 18 path'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin (fix-menu-port-20261128, leg 0): xray
     # VLESS_SS must build exactly Vision + SS2022 — no XHTTP inbound.
     # Explicit ports here (not defaults) so the pin tests composition
     # only; the baseline leg proves the same composition end-to-end on
     # a real machine (deploy -> dual-link live connect -> firewall ->
     # uninstall) before menu 2 is rewired to it.
-    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS'; failures=$((failures + 1)); }
+    ( VLESS_ENC=0 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS'; failures=$((failures + 1)); }
     jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.network=="tcp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS Vision leg'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS SS-2022 leg'; failures=$((failures + 1)); }
+    # D-leg ENC switch control (Q3 B): same valid descriptor and ports,
+    # only VLESS_ENC toggles 0/1. Off must stay exactly vision + ss;
+    # on must add exactly vision-enc on its own port.
+    ( VLESS_ENC=0 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss-enc0.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS with VLESS_ENC=0'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-enc0.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=0 must be exactly vision + ss'; failures=$((failures + 1)); }
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss-enc1.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS with VLESS_ENC=1'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision","vision-enc"]' "$tmp/menu-port-vless-ss-enc1.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=1 must be exactly vision + ss + vision-enc'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg"' "$tmp/menu-port-vless-ss-enc1.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=1 vision-enc must carry the pair decryption on 41200'; failures=$((failures + 1)); }
     ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config VLESS_SS "$tmp/menu-port-vless-ss-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config VLESS_SS'; failures=$((failures + 1)); }
     jq -e '[.inbounds[].tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
     jq -e '(.route.rules[] | select(.action=="sniff")) and (.route.rules[] | select(.protocol=="bittorrent" and .action=="reject"))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff/reject route action'; failures=$((failures + 1)); }
@@ -79418,14 +79515,22 @@ Authentication: ML-KEM-768, Post-Quantum
     grep -Fq 'deploy_xray XHTTP' <<< "$_mp_opm" || { echo 'FAIL: MENU-PORT menu 18 must dispatch deploy_xray XHTTP'; failures=$((failures + 1)); }
     grep -Fq 'DEF_X_PORT=2053' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_X_PORT must be 2053'; failures=$((failures + 1)); }
     grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
-    ! grep -q "XHTTP_PORT:-${_mp_old_xhttp}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
+    ! grep -Fq -- "\${XHTTP_PORT:-${_mp_old_xhttp}}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
     ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
     # D-6 (fix-menu-port-20261128): the fallback counts grew by one site
     # each -- _rebuild_load_live_port_defaults prints the effective
     # default in its explicit fallback warning (XHTTP 2053 / SS 8443
-    # when neither live nor .env supplies the port). Any further change
-    # to the count still means a fallback site was added or removed.
-    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 4 ]] || { echo 'FAIL: MENU-PORT expected 4 XHTTP fallback sites'; failures=$((failures + 1)); }
+    # when neither live nor .env supplies the port) -- plus two more
+    # XHTTP sites from the deploy-commit SNI saves (deploy_xray and
+    # deploy_singbox each save the XHTTP SNI with the new default
+    # after a successful deploy). Any further change to the count
+    # still means a fallback site was added or removed. The count
+    # keeps the historical substring form on purpose: the _rebuild
+    # site spells its fallback as ABOX_REBUILD_XHTTP_PORT, so a full
+    # ${XHTTP_PORT:-...} needle would count 5, not 6. The guard
+    # against a future ENC fallback on the same number is the 4c
+    # stale check above, which does match the full variable form.
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 6 ]] || { echo 'FAIL: MENU-PORT expected 6 XHTTP fallback sites'; failures=$((failures + 1)); }
     [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 5 ]] || { echo 'FAIL: MENU-PORT expected 5 SS fallback sites'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
     # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.

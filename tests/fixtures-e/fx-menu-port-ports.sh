@@ -47,7 +47,7 @@ grep -Fq 'SS_PORT:-8443' "$TMP/clash.sh" \
     || { fx_fail 'Clash SS template port must be 8443'; failures=$((failures + 1)); }
 # B3: no stale :- fallbacks in any of the six functions above.
 for _f in "$TMP/setup.sh" "$TMP/bx.sh" "$TMP/bs.sh" "$TMP/ulink.sh" "$TMP/mihomo.sh" "$TMP/clash.sh"; do
-    ! grep -q 'XHTTP_PORT:-8443' "$_f" \
+    ! grep -Fq -- '${XHTTP_PORT:-8443}' "$_f" \
         || { fx_fail "stale fallback \${XHTTP_PORT:-8443} in $(basename "$_f")"; failures=$((failures + 1)); }
     ! grep -q 'SS_PORT:-2053' "$_f" \
         || { fx_fail "stale fallback \${SS_PORT:-2053} in $(basename "$_f")"; failures=$((failures + 1)); }

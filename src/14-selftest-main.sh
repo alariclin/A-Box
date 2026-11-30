@@ -3954,6 +3954,26 @@ PY_F05_TPUB
     g2_ordered_in_func deploy_singbox_socks5_landing 'length) == 1 and ($same[0].type == "socks" or $same[0].type == "mixed")' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X socks5 uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_xray_trojan_landing 'length) == 1 and $same[0].protocol == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X xray trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'length) == 1 and $same[0].type == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X sing-box trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    # 6b. D1 (fix-226-d1): the merged config must be refused before any
+    # write when two inbounds share (overlapping listen, transport,
+    # port). The prompt only sees live listeners, so a stopped service
+    # + live vision:443 otherwise lets an explicit Trojan 443 through
+    # the merge, run -test (no bind) and the restart. The gate must
+    # run after the merge and before run -test / sing-box check.
+    g2_ordered_in_func deploy_xray_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 xray trojan deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 sing-box trojan deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":443,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-dup.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":8444,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-ok.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"hy2like","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"quic"}}]}' > "$tmp/d1-xray-tcp-udp.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-tcp-udp.json" xray
+    printf '%s' '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085,"listen":"127.0.0.1"},{"tag":"trojan-landing","protocol":"trojan","port":10085,"listen":"0.0.0.0","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-loopback.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-loopback.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":443}]}' > "$tmp/d1-sb-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-sb-dup.json" sing-box
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"hy2","type":"hysteria2","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":8444}]}' > "$tmp/d1-sb-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-sb-ok.json" sing-box
     g2_ordered_in_func deploy_singbox_tuic 'length) == 1 and $same[0].type == "tuic"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X TUIC uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_snell 'length) == 1 and $same[0].type == "snell"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X Snell uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '1p')" == 'snell://11111111-1111-4111-8111-111111111111@203.0.113.10:35152?version=6&reuse=true&mode=default#Snell-V6' ]] || { echo 'FAIL: Snell standard share link mismatch'; failures=$((failures + 1)); }

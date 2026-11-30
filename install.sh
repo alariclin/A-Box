@@ -32929,6 +32929,97 @@ EOF_SVC
     return 0
 }
 
+# D1 (fix-226-d1): merged-config port-collision gate for the Trojan
+# standalone deploys. Prompt validation only sees live listeners
+# (port_is_free via ss), so when the service is stopped it accepts a
+# port the live config already serves; the tag-only merge then writes
+# two inbounds on the same address/port, `xray run -test` does not
+# bind and passes, and the restart serves both (traffic is split
+# between them). Check the merged file before any write: two
+# inbounds collide when their listen addresses overlap, their L4
+# transport matches, and their ports are equal. TCP and UDP are
+# independent port spaces (TCP/443 + UDP/443 is fine). Listen overlap
+# follows real bind semantics (socket probe, Linux, no SO_REUSEPORT):
+# 0.0.0.0 covers every IPv4 address (including 127.0.0.1), :: is a
+# dual-stack wildcard (v6only=0) covering IPv4 and IPv6 alike, and
+# two distinct specific addresses do not overlap. A missing listen
+# defaults to the core wildcard (xray 0.0.0.0, sing-box ::).
+# Transports follow the #226 matrix probe: xray shadowsocks (or
+# settings.network tcp,udp) serves tcp+udp, kcp/quic ride udp,
+# everything else tcp; sing-box hysteria2/tuic ride udp, shadowsocks
+# tcp+udp, an explicit .network list wins, everything else tcp.
+# Inbounds without a numeric port are skipped (nothing to judge;
+# run -test / sing-box check remains the backstop for those).
+_abox_listen_overlaps() {
+    local a="${1:-}" b="${2:-}" _other
+    [[ "$a" == localhost ]] && a='127.0.0.1'
+    [[ "$b" == localhost ]] && b='127.0.0.1'
+    [[ "$a" == "$b" ]] && return 0
+    # :: is a dual-stack wildcard: overlaps every address.
+    [[ "$a" == '::' || "$b" == '::' ]] && return 0
+    # 0.0.0.0 is the IPv4 wildcard: overlaps any IPv4 address only.
+    if [[ "$a" == '0.0.0.0' || "$b" == '0.0.0.0' ]]; then
+        _other="$a"
+        [[ "$a" == '0.0.0.0' ]] && _other="$b"
+        case "$_other" in
+            *:* ) return 1 ;;
+            * ) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# check_merged_inbounds_no_port_conflict <merged-config> <core>
+# rc 0: no two inbounds share (overlapping listen, transport, port).
+# rc 1: collision found (details on stderr) or the file is unreadable.
+check_merged_inbounds_no_port_conflict() {
+    local cfg="${1:-}" core="${2:-xray}" rows=''
+    local -a _seen=()
+    local _nseen=0 _i _tag _listen _net _port _etag _elisten _enet _eport
+    case "$core" in
+        xray|sing-box) ;;
+        *) printf 'check_merged_inbounds_no_port_conflict: unknown core %s\n' "$core" >&2; return 1 ;;
+    esac
+    [[ -f "$cfg" && ! -L "$cfg" ]] || { printf 'check_merged_inbounds_no_port_conflict: unreadable config %s\n' "$cfg" >&2; return 1; }
+    if [[ "$core" == xray ]]; then
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "0.0.0.0") as $listen
+            | (.port // empty) as $port
+            | select($port | type == "number")
+            | (if .protocol == "shadowsocks" or (.settings.network // "") == "tcp,udp" then ["tcp","udp"]
+               elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"]
+               elif (.streamSettings.network // "tcp") == "domainsocket" then []
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    else
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "::") as $listen
+            | (.listen_port // empty) as $port
+            | select($port | type == "number")
+            | (if (.network // "") != "" then (.network | split(","))
+               elif .type == "hysteria2" or .type == "tuic" then ["udp"]
+               elif .type == "shadowsocks" then ["tcp","udp"]
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    fi
+    while IFS="$(printf '\t')" read -r _tag _listen _net _port; do
+        [[ -n "$_tag" && -n "$_net" && -n "$_port" ]] || continue
+        for (( _i = 0; _i < _nseen; _i++ )); do
+            IFS='|' read -r _etag _elisten _enet _eport <<< "${_seen[$_i]}"
+            [[ "$_enet" == "$_net" && "$_eport" == "$_port" ]] || continue
+            if _abox_listen_overlaps "$_listen" "$_elisten"; then
+                printf 'Port conflict: inbound "%s" (%s/%s/%s) collides with inbound "%s" (%s/%s/%s); refusing to write the merged config.\n' "$_tag" "$_listen" "$_net" "$_port" "$_etag" "$_elisten" "$_enet" "$_eport" >&2
+                return 1
+            fi
+        done
+        _seen[$_nseen]="$_tag|$_listen|$_net|$_port"
+        _nseen=$((_nseen + 1))
+    done <<< "$rows"
+    return 0
+}
+
 deploy_xray_trojan_landing() {
     local port pass sni pk pbk sid cfg='/usr/local/etc/xray/config.json'
     local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
@@ -33113,6 +33204,12 @@ deploy_xray_trojan_landing() {
         # H-07: enforce the loopback guard on the merged config before
         # validation; refuse to install an unguarded config.
         xray_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+        # D1: refuse a merged config with two inbounds on the same
+        # (listen, transport, port) -- the prompt only sees live
+        # listeners, so a stopped service would otherwise let a
+        # duplicate 443 through to the restart. Runs before run -test
+        # (which does not bind and cannot catch this).
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
         if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
             msg "${RED}$(tr_msg deploy_xray_trojan_landing_config_check_failed)${NC}"
             XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
@@ -33368,6 +33465,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1: same merged-config port-collision gate as the Xray Trojan
+    # deploy (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -80594,6 +80696,26 @@ PY_F05_TPUB
     g2_ordered_in_func deploy_singbox_socks5_landing 'length) == 1 and ($same[0].type == "socks" or $same[0].type == "mixed")' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X socks5 uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_xray_trojan_landing 'length) == 1 and $same[0].protocol == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X xray trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'length) == 1 and $same[0].type == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X sing-box trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    # 6b. D1 (fix-226-d1): the merged config must be refused before any
+    # write when two inbounds share (overlapping listen, transport,
+    # port). The prompt only sees live listeners, so a stopped service
+    # + live vision:443 otherwise lets an explicit Trojan 443 through
+    # the merge, run -test (no bind) and the restart. The gate must
+    # run after the merge and before run -test / sing-box check.
+    g2_ordered_in_func deploy_xray_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 xray trojan deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 sing-box trojan deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":443,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-dup.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":8444,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-ok.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"hy2like","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"quic"}}]}' > "$tmp/d1-xray-tcp-udp.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-tcp-udp.json" xray
+    printf '%s' '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085,"listen":"127.0.0.1"},{"tag":"trojan-landing","protocol":"trojan","port":10085,"listen":"0.0.0.0","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-loopback.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-loopback.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":443}]}' > "$tmp/d1-sb-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-sb-dup.json" sing-box
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"hy2","type":"hysteria2","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":8444}]}' > "$tmp/d1-sb-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-sb-ok.json" sing-box
     g2_ordered_in_func deploy_singbox_tuic 'length) == 1 and $same[0].type == "tuic"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X TUIC uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_snell 'length) == 1 and $same[0].type == "snell"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X Snell uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '1p')" == 'snell://11111111-1111-4111-8111-111111111111@203.0.113.10:35152?version=6&reuse=true&mode=default#Snell-V6' ]] || { echo 'FAIL: Snell standard share link mismatch'; failures=$((failures + 1)); }

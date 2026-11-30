@@ -4203,15 +4203,23 @@ _nsni_handshake_check() {
 
 _nsni_apply() {
     local core="$1" tag="$2" kind="$3" cfg="$4" old="$5" new="$6" key="${7:-}" crt="${8:-}"
+    # R3-24: a TUIC rotation with a missing key or certificate path cannot
+    # regenerate its certificate; the config would rotate while the old
+    # certificate (old SNI) stays bound. Refuse before touching anything.
+    if [[ "$kind" == 'tuic' && ( -z "$key" || -z "$crt" ) ]]; then return 1; fi
     local bak='' tmp='' bin='' filter=''
     bak=$(mktemp /tmp/A-Box-nsni-bak.XXXXXX) || return 1
     cp -a "$cfg" "$bak" && chmod 600 "$bak" || { rm -f "$bak"; return 1; }
     # H-06(3b): record the live config's mode/owner before any replace:
     # install_file_atomically swaps the inode (mv), so mode/owner must
     # be restored explicitly (plain `cat >` used to keep them).
-    local _cfgmode='600' _cfgowner='root:root'
-    _cfgmode=$(stat -c %a "$cfg" 2>/dev/null || printf '600')
-    _cfgowner=$(stat -c %U:%G "$cfg" 2>/dev/null || printf 'root:root')
+    # R3-20: a failed metadata read must abort the rotation, never guess
+    # 600/root:root and then rewrite the config's mode/owner from the
+    # guess. Only $bak exists at this point, so just drop it.
+    local _cfgmode='' _cfgowner=''
+    _cfgmode=$(stat -c %a "$cfg" 2>/dev/null) || { rm -f "$bak"; return 1; }
+    _cfgowner=$(stat -c %U:%G "$cfg" 2>/dev/null) || { rm -f "$bak"; return 1; }
+    [[ -n "$_cfgmode" && -n "$_cfgowner" ]] || { rm -f "$bak"; return 1; }
     local _was_running=0
     is_service_running "$core" 2>/dev/null && _was_running=1
     local _nsni_d=''
@@ -4236,10 +4244,43 @@ _nsni_apply() {
         trap 'rm -f -- "$_jq_cfg" 2>/dev/null || true; if [[ -n "${_jq_caller_trap:-}" ]]; then eval "$_jq_caller_trap"; else trap - RETURN; fi; true' RETURN
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     fi
+    # R3-17: the tag map is an assertion, not a transform. Before the
+    # jq rewrite, prove on the stripped view that (a/b) exactly one
+    # inbound carries this tag, (c) the kind's SNI path exists as an
+    # object, and (d) the live SNI still equals the probed $old (plus,
+    # for non-shadowtls kinds, the link file -- when present -- must
+    # still carry sni=$old). Any failure refuses before publication;
+    # the config and the link stay untouched.
+    local _nsni_count='' _nsni_cur='' _nsni_link_sni=''
+    _nsni_count=$(jq -r --arg t "$tag" '[.inbounds[]? | select(.tag == $t)] | length' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+    [[ "$_nsni_count" == 1 ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+    case "$kind" in
+        reality-xray) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.realitySettings | if type == "object" then (.serverNames[0] // "") else error("nsni: no realitySettings") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+        reality-sb) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .tls | if (.reality | type) == "object" then (.server_name // "") else error("nsni: no tls.reality") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+        tuic) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .tls | if type == "object" then (.server_name // "") else error("nsni: no tls") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+        shadowtls) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .handshake | if type == "object" then (.server // "") else error("nsni: no handshake") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+    esac
+    if [[ -n "$old" ]]; then
+        [[ "$_nsni_cur" == "$old" ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+        if [[ "$kind" != shadowtls ]]; then
+            local _pf_ldir="${ABOX_DIR:-/etc/ddr}/standalone-links.d" _pf_stem='' _pf_lf=''
+            _pf_stem=$(users_link_stem "$core" "$tag" 2>/dev/null || printf '%s' "$tag")
+            _pf_lf="$_pf_ldir/${_pf_stem}.link"
+            if [[ -f "$_pf_lf" && ! -L "$_pf_lf" ]]; then
+                # GPT review: grep -qF "sni=${old}" is a substring
+                # check -- a link carrying sni=<old>.evil.com passes.
+                # Extract the sni query value and compare it exactly.
+                _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_pf_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+                [[ "$_nsni_link_sni" == "$old" ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+            fi
+        fi
+    fi
     if ! jq --arg t "$tag" --arg s "$new" "$filter" "$_jq_cfg" > "$tmp" 2>/dev/null; then rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; fi
     case "$core" in
-        xray) bin='/usr/local/bin/xray'; if [[ -x "$bin" ]]; then XRAY_LOCATION_ASSET=/usr/local/share/xray "$bin" run -test -config "$tmp" >/dev/null 2>&1 || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }; fi ;;
-        sing-box) bin="${SB_PATH:-/usr/local/bin/sing-box}"; if [[ -x "$bin" ]]; then "$bin" check -c "$tmp" >/dev/null 2>&1 || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }; fi ;;
+        # R3-19: a missing or non-executable validator must refuse, never
+        # silently skip validation and install the config unvalidated.
+        xray) bin='/usr/local/bin/xray'; if [[ ! -x "$bin" ]]; then rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; fi; XRAY_LOCATION_ASSET=/usr/local/share/xray "$bin" run -test -config "$tmp" >/dev/null 2>&1 || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+        sing-box) bin="${SB_PATH:-/usr/local/bin/sing-box}"; if [[ ! -x "$bin" ]]; then rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; fi; "$bin" check -c "$tmp" >/dev/null 2>&1 || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
         *) rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1 ;;
     esac
     # H-06(3b): atomic commit via install_file_atomically (mv), with the
@@ -4317,6 +4358,13 @@ _nsni_apply() {
             return 1
         elif (( _hs_rc == 2 )); then
             msg "${YELLOW}[!] Handshake self-check unavailable; new SNI is unverified.${NC}" >&2
+        elif (( _hs_rc != 0 )); then
+            # R3-27: any unexpected handshake-check exit (7, 127, ...) is
+            # a failure, not a pass: roll back and return 1. Only rc 2
+            # (indeterminate) warns and continues; rc 0 is success.
+            msg "${RED}[!] New SNI handshake check failed (rc=${_hs_rc}); rolling back to the previous SNI.${NC}" >&2
+            if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "" "" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
+            return 1
         fi
     fi
     local _ldir="${ABOX_DIR:-/etc/ddr}/standalone-links.d" _lf='' _shown='' _stem='' _esc_old='' _esc_new='' _lbak=''
@@ -4347,7 +4395,10 @@ _nsni_apply() {
         fi
         _shown=$(cat "$_ldir/$_lf" 2>/dev/null)
     fi
-    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" ]] && grep -qF "sni=${old}" "$_ldir/$_lf" 2>/dev/null; then
+    # GPT review: same exact-value check as the preflight -- a link
+    # carrying sni=<old>.evil.com must not be treated as carrying sni=$old.
+    _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_ldir/$_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" && "$_nsni_link_sni" == "$old" ]]; then
         _esc_old=$(printf '%s' "$old" | sed 's/[][\\.|*^$]/\\&/g')
         _esc_new=$(printf '%s' "$new" | sed 's/[\\|&]/\\&/g')
         _lbak=$(mktemp /tmp/A-Box-nsni-linkbak.XXXXXX 2>/dev/null || true)
@@ -4416,9 +4467,14 @@ _nsni_apply() {
                     # commit above. The old `cat tmp > envf` truncated
                     # the live file first: a SIGKILL mid-copy left an
                     # empty/truncated .env with no fallback.
-                    local _envmode='600' _envowner='root:root'
-                    _envmode=$(stat -c %a "$_envf" 2>/dev/null || printf '600')
-                    _envowner=$(stat -c %U:%G "$_envf" 2>/dev/null || printf 'root:root')
+                    # R3-20: a failed metadata read must abort and roll
+                    # back, never guess 600/root:root for the .env.
+                    local _envmode='' _envowner=''
+                    if ! _envmode=$(stat -c %a "$_envf" 2>/dev/null) || ! _envowner=$(stat -c %U:%G "$_envf" 2>/dev/null) || [[ -z "$_envmode" || -z "$_envowner" ]]; then
+                        rm -f "$_etmp" "$_ebak"
+                        if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "$_ldir/$_lf" "$_lbak" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
+                        return 1
+                    fi
                     if install_file_atomically "$_etmp" "$_envf" "$_envmode" && chown "$_envowner" "$_envf" 2>/dev/null; then
                         rm -f "$_ebak"
                     elif cp -a "$_ebak" "$_envf" 2>/dev/null; then

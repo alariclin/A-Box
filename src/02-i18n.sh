@@ -9107,6 +9107,12 @@ tr_msg() {
         fa:vless_enc_enabled_with_xhttp) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
         zh-tw:vless_enc_enabled_with_xhttp) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
         ja:vless_enc_enabled_with_xhttp) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_enabled_xhttp_only) echo '原生加密已启用：XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled_xhttp_only) echo 'Native encryption enabled: XHTTP-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled_xhttp_only) echo 'Нативное шифрование включено: порт XHTTP-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled_xhttp_only) echo 'رمزگذاری بومی فعال شد: پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled_xhttp_only) echo '原生加密已啟用：XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled_xhttp_only) echo 'ネイティブ暗号化を有効化しました：XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -9125,6 +9131,12 @@ tr_msg() {
         fa:vless_enc_status_off) echo 'رمزگذاری بومی: غیرفعال. لینک‌های سازگار (encryption=none) مثل قبل کار می‌کنند.' ;;
         zh-tw:vless_enc_status_off) echo '原生加密：未啟用。相容連結（encryption=none）正常運作。' ;;
         ja:vless_enc_status_off) echo 'ネイティブ暗号化：無効です。互換リンク（encryption=none）はこれまで通り動作します。' ;;
+        zh:vless_enc_status_unverified) echo '注意：以上仅为配置状态（configured state only），运行时未核实——服务状态或防火墙残留与配置不一致。' ;;
+        en:vless_enc_status_unverified) echo 'Note: the above is the configured state only — the runtime was not verified (service or firewall state disagrees with the configuration).' ;;
+        ru:vless_enc_status_unverified) echo 'Примечание: выше указано только настроенное состояние (configured state only) — состояние среды выполнения не подтверждено (служба или правила брандмауэра расходятся с конфигурацией).' ;;
+        fa:vless_enc_status_unverified) echo 'توجه: موارد بالا فقط وضعیت پیکربندی‌شده است (configured state only) — وضعیت زمان اجرا تأیید نشد (وضعیت سرویس یا قوانین فایروال با پیکربندی مغایرت دارد).' ;;
+        zh-tw:vless_enc_status_unverified) echo '注意：以上僅為設定狀態（configured state only），執行時未核實——服務狀態或防火牆殘留與設定不一致。' ;;
+        ja:vless_enc_status_unverified) echo '注意：上記は設定上の状態（configured state only）です。実行時の状態は未検証です（サービスまたはファイアウォールの状態が設定と一致しません）。' ;;
         zh:vless_enc_pair_fail) echo '生成 VLESS 原生加密密钥对失败：需要已安装的 Xray 核心（xray vlessenc）。' ;;
         en:vless_enc_pair_fail) echo 'Failed to generate the VLESS native-encryption key pair: an installed Xray core is required (xray vlessenc).' ;;
         ru:vless_enc_pair_fail) echo 'Не удалось сгенерировать пару ключей нативного шифрования VLESS: требуется установленное ядро Xray (xray vlessenc).' ;;

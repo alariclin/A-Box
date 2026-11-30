@@ -60,10 +60,34 @@ fi
 export XRAY_LOCATION_ASSET="$TMP"
 
 # --- Test certificates (all for the reserved placeholder domain).
+# The "valid" certs must be genuine end-entity certificates: CA-signed
+# (issuer != subject), basicConstraints CA:FALSE, SAN DNS, EKU serverAuth,
+# currently valid. R4-06/R4-12 reject CA:TRUE and self-signed certificates,
+# so the old `openssl req -x509` self-signed CA:TRUE certs are no longer
+# valid fixtures for the positive path.
+fx_mk_ca() { # shared test CA for fx_mk_cert
+    local ca="$TMP/fx-ca"
+    [[ -s "$ca/ca-cert.pem" && -s "$ca/ca-key.pem" ]] && return 0
+    rm -rf -- "$ca"; mkdir -p "$ca"
+    openssl req -x509 -newkey rsa:2048 -keyout "$ca/ca-key.pem" -out "$ca/ca-cert.pem" \
+        -days 3650 -nodes -subj "/CN=Test FX CA" \
+        -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1
+}
 fx_mk_cert() { # <cn> <cert-out> <key-out> [days]
-    openssl req -x509 -newkey rsa:2048 -keyout "$3" -out "$2" \
-        -days "${4:-2}" -nodes -subj "/CN=$1" \
-        -addext "subjectAltName=DNS:$1" >/dev/null 2>&1
+    fx_mk_ca || return 1
+    # GPT review: `x509 -req -copy_extensions copy` is an OpenSSL 3.x
+    # option, unavailable on OpenSSL 1.1.1 (Debian 10 in the 14-system
+    # matrix). Use -extfile, which 1.1.1 and 3.x both support, and keep
+    # the CSR extension-free so nothing depends on req -addext either.
+    local cn="$1" cert="$2" key="$3" days="${4:-2}" ca="$TMP/fx-ca" csr ext
+    csr=$(mktemp "$TMP/fx-csr.XXXXXX") || return 1
+    ext=$(mktemp "$TMP/fx-ext.XXXXXX") || { rm -f "$csr"; return 1; }
+    printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$cn" > "$ext" || { rm -f "$csr" "$ext"; return 1; }
+    openssl req -newkey rsa:2048 -keyout "$key" -out "$csr" -nodes -subj "/CN=$cn" >/dev/null 2>&1 || { rm -f "$csr" "$ext"; return 1; }
+    openssl x509 -req -in "$csr" -CA "$ca/ca-cert.pem" -CAkey "$ca/ca-key.pem" \
+        -CAcreateserial -out "$cert" -days "$days" -extfile "$ext" >/dev/null 2>&1 || { rm -f "$csr" "$ext"; return 1; }
+    rm -f "$csr" "$ext"
+    [[ -s "$cert" && -s "$key" ]]
 }
 fx_mk_expired_cert() { # <cn> <cert-out> <key-out> (via minimal openssl ca)
     local cn="$1" cert="$2" key="$3" ca="$TMP/exp-ca"
@@ -107,6 +131,7 @@ fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_inbound "$TMP/gen.sh" || exi
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_client "$TMP/client.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_cdn_leaf_pin "$TMP/leafpin.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_validate_xhttp_cdn_cert "$TMP/cert.sh" || exit 1
+fx_extract_func "$INSTALL_SH" _abox_cdn_cert_covers_host "$TMP/covershost.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _abox_cdn_host_covered "$TMP/hostcovered.sh" || exit 1
 fx_extract_func "$INSTALL_SH" valid_ip_address "$TMP/valid_ip.sh" || exit 1
 fx_extract_func "$INSTALL_SH" valid_ipv4_cidr "$TMP/valid_ipv4.sh" || exit 1
@@ -125,7 +150,7 @@ fx_extract_colors "$TMP/colors.sh" || exit 1
     cat "$TMP/colors.sh" "$TMP/i18n.sh"
     cat "$TMP/valid_domain.sh" "$TMP/valid_decimal_upto.sh" "$TMP/valid_port.sh" "$TMP/is_reserved.sh" "$TMP/port_is_free.sh"
     cat "$TMP/valid_ip.sh" "$TMP/valid_ipv4.sh" "$TMP/valid_ipv6.sh"
-    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh"
+    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/covershost.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh"
     # wildcard_listen_address is stubbed: this fixture asserts inbound
     # security/mode/path/SNI fields, not the listen address. Its real
     # implementation has duplicate definitions across modules, so

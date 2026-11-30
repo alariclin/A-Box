@@ -2562,7 +2562,11 @@ deployment_evidence_exists() {
 # config, links and paths stay usable. Confirming only lets the normal
 # deploy proceed: it still snapshots first, verifies the new config
 # (xray run -test), starts the service, and only then prunes rules and
-# exports; a failure rolls back. The old inbound is never auto-moved
+# exports; failures during an active transaction may trigger a
+# rollback attempt, which can itself abort and leave the recovery
+# bundle for manual handling (see deployment_transaction_rollback_inner).
+# Failures before the transaction begins or after it commits are
+# outside that window. The old inbound is never auto-moved
 # to the menu 18 standalone XHTTP entry (coexistence unproven).
 xray_all_xhttp_removal_confirm() {
     local _next_core="$1" _next_mode="$2"

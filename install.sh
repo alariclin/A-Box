@@ -5221,11 +5221,11 @@ tr_msg() {
         zh-tw:mp_all_xhttp_remove_link_nopath) echo '失效的用戶端連結：VLESS-XHTTP 節點（連接埠 %s，type=xhttp，path 為預設路徑）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
         ja:mp_all_xhttp_remove_link_nopath) echo '無効になるクライアントリンク: VLESS-XHTTP ノード（ポート %s、type=xhttp、既定パス）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
         zh:mp_all_xhttp_remove_confirm) echo '确认移除 XHTTP 入站并继续重建吗？取消后旧配置、旧链接、旧通路保持可用；确认后先备份再重建，失败可回滚。 [y/N] ' ;;
-        en:mp_all_xhttp_remove_confirm) echo 'Remove the XHTTP inbound and continue rebuilding? Cancelling keeps the old config, links and paths working; confirming backs up first, then rebuilds, and a failure rolls back. [y/N] ' ;;
-        ru:mp_all_xhttp_remove_confirm) echo 'Удалить XHTTP-входящее подключение и продолжить перестройку? Отмена сохранит старую конфигурацию, ссылки и маршруты; подтверждение сначала создаст резервную копию, затем перестроит, а при сбое выполнит откат. [y/N] ' ;;
-        fa:mp_all_xhttp_remove_confirm) echo 'ورودی XHTTP حذف و بازسازی ادامه یابد؟ لغو، پیکربندی و لینک‌ها و مسیرهای قدیمی را سالم نگه می‌دارد؛ تأیید ابتدا پشتیبان می‌گیرد، سپس بازسازی می‌کند و در صورت خطا بازمی‌گردد. [y/N] ' ;;
+        en:mp_all_xhttp_remove_confirm) echo 'Remove the XHTTP inbound and continue rebuilding? Cancelling keeps the old config, links and paths working; confirming backs up first, then rebuilds, and a failure can be rolled back. [y/N] ' ;;
+        ru:mp_all_xhttp_remove_confirm) echo 'Удалить XHTTP-входящее подключение и продолжить перестройку? Отмена сохранит старую конфигурацию, ссылки и маршруты; подтверждение сначала создаст резервную копию, затем перестроит, а при сбое возможен откат. [y/N] ' ;;
+        fa:mp_all_xhttp_remove_confirm) echo 'ورودی XHTTP حذف و بازسازی ادامه یابد؟ لغو، پیکربندی و لینک‌ها و مسیرهای قدیمی را سالم نگه می‌دارد؛ تأیید ابتدا پشتیبان می‌گیرد، سپس بازسازی می‌کند و در صورت خطا امکان بازگشت وجود دارد. [y/N] ' ;;
         zh-tw:mp_all_xhttp_remove_confirm) echo '確認移除 XHTTP 入站並繼續重建嗎？取消後舊設定、舊連結、舊通路保持可用；確認後先備份再重建，失敗可回復。 [y/N] ' ;;
-        ja:mp_all_xhttp_remove_confirm) echo 'XHTTP インバウンドを削除して再構築を続けますか？キャンセルすると古い設定・リンク・経路はそのまま使えます。確認するとまずバックアップを取り、再構築し、失敗時はロールバックします。[y/N] ' ;;
+        ja:mp_all_xhttp_remove_confirm) echo 'XHTTP インバウンドを削除して再構築を続けますか？キャンセルすると古い設定・リンク・経路はそのまま使えます。確認するとまずバックアップを取り、再構築し、失敗時はロールバックが可能です。[y/N] ' ;;
         zh:mp_all_xhttp_remove_kept) echo '已取消：旧四合一配置、链接与通路保持不变。' ;;
         en:mp_all_xhttp_remove_kept) echo 'Cancelled: the old 4-in-1 config, links and paths are unchanged.' ;;
         ru:mp_all_xhttp_remove_kept) echo 'Отменено: старая конфигурация «4 в 1», ссылки и маршруты не изменены.' ;;
@@ -9810,6 +9810,72 @@ tr_msg() {
         ru:ss2_chmod) echo 'Не удалось задать право на исполнение главного скрипта A-Box.' ;;
         fa:ss2_chmod) echo 'تنظیم مجوز اجرای اسکریپت اصلی A-Box ناموفق بود.' ;;
         ja:ss2_chmod) echo 'A-Box メインスクリプトの実行権限設定に失敗しました。' ;;
+        zh:rs_dir_unset) echo '未设置 A-Box 目录，无法恢复快捷方式。' ;;
+        en:rs_dir_unset) echo 'The A-Box directory is not set; cannot restore the shortcut.' ;;
+        ru:rs_dir_unset) echo 'Каталог A-Box не задан; невозможно восстановить ярлык.' ;;
+        fa:rs_dir_unset) echo 'پوشه A-Box تنظیم نشده است؛ نمی‌توان میانبر را بازیابی کرد.' ;;
+        zh-tw:rs_dir_unset) echo '未設定 A-Box 目錄，無法還原捷徑。' ;;
+        ja:rs_dir_unset) echo 'A-Box ディレクトリが設定されていません。ショートカットを復元できません。' ;;
+        zh:rs_dir_not_safe) echo 'A-Box 目录不是安全的普通目录。' ;;
+        en:rs_dir_not_safe) echo 'The A-Box directory is not a safe regular directory.' ;;
+        ru:rs_dir_not_safe) echo 'Каталог A-Box не является безопасным обычным каталогом.' ;;
+        fa:rs_dir_not_safe) echo 'پوشه A-Box یک پوشه معمولی امن نیست.' ;;
+        zh-tw:rs_dir_not_safe) echo 'A-Box 目錄不是安全的一般目錄。' ;;
+        ja:rs_dir_not_safe) echo 'A-Box ディレクトリは安全な通常ディレクトリではありません。' ;;
+        zh:rs_dir_not_root) echo 'A-Box 目录不是 root 所有。' ;;
+        en:rs_dir_not_root) echo 'The A-Box directory is not owned by root.' ;;
+        ru:rs_dir_not_root) echo 'Каталог A-Box принадлежит не root.' ;;
+        fa:rs_dir_not_root) echo 'پوشه A-Box متعلق به root نیست.' ;;
+        zh-tw:rs_dir_not_root) echo 'A-Box 目錄不是 root 所有。' ;;
+        ja:rs_dir_not_root) echo 'A-Box ディレクトリの所有者が root ではありません。' ;;
+        zh:rs_dir_perms_unsafe) echo 'A-Box 目录权限不安全。' ;;
+        en:rs_dir_perms_unsafe) echo 'The A-Box directory permissions are unsafe.' ;;
+        ru:rs_dir_perms_unsafe) echo 'Права каталога A-Box небезопасны.' ;;
+        fa:rs_dir_perms_unsafe) echo 'مجوزهای پوشه A-Box ناامن است.' ;;
+        zh-tw:rs_dir_perms_unsafe) echo 'A-Box 目錄權限不安全。' ;;
+        ja:rs_dir_perms_unsafe) echo 'A-Box ディレクトリの権限が安全ではありません。' ;;
+        zh:rs_no_persisted) echo '没有可恢复的持久化 A-Box 脚本（备份中不含该脚本）。' ;;
+        en:rs_no_persisted) echo 'No persisted A-Box script to restore from (a backup carries none).' ;;
+        ru:rs_no_persisted) echo 'Нет сохранённого скрипта A-Box для восстановления (в резервной копии его нет).' ;;
+        fa:rs_no_persisted) echo 'اسکریپت ذخیره‌شده A-Box برای بازیابی وجود ندارد (پشتیبان چنین فایلی ندارد).' ;;
+        zh-tw:rs_no_persisted) echo '沒有可還原的持久化 A-Box 腳本（備份中不含該腳本）。' ;;
+        ja:rs_no_persisted) echo '復元元の永続化された A-Box スクリプトがありません（バックアップには含まれません）。' ;;
+        zh:rs_persisted_invalid) echo '持久化 A-Box 脚本校验失败；拒绝使用调用脚本代替。' ;;
+        en:rs_persisted_invalid) echo 'The persisted A-Box script failed validation; refusing to use the invoking script instead.' ;;
+        ru:rs_persisted_invalid) echo 'Сохранённый скрипт A-Box не прошёл проверку; использовать вызывающий скрипт вместо него запрещено.' ;;
+        fa:rs_persisted_invalid) echo 'اعتبارسنجی اسکریپت ذخیره‌شدهٔ A-Box ناموفق بود؛ استفاده از اسکریپت فراخواننده به‌جای آن رد می‌شود.' ;;
+        zh-tw:rs_persisted_invalid) echo '持久化 A-Box 腳本驗證失敗；拒絕使用呼叫腳本代替。' ;;
+        ja:rs_persisted_invalid) echo '永続化された A-Box スクリプトの検証に失敗しました。呼び出し元のスクリプトでの代替は行いません。' ;;
+        zh:rs_owner_lookup_failed) echo '持久化 A-Box 脚本属主查询失败。' ;;
+        en:rs_owner_lookup_failed) echo 'The persisted A-Box script owner lookup failed.' ;;
+        ru:rs_owner_lookup_failed) echo 'Не удалось определить владельца сохранённого скрипта A-Box.' ;;
+        fa:rs_owner_lookup_failed) echo 'بررسی مالک اسکریپت ذخیره‌شده A-Box ناموفق بود.' ;;
+        zh-tw:rs_owner_lookup_failed) echo '持久化 A-Box 腳本屬主查詢失敗。' ;;
+        ja:rs_owner_lookup_failed) echo '永続化された A-Box スクリプトの所有者の確認に失敗しました。' ;;
+        zh:rs_owner_refused) echo '持久化 A-Box 脚本不是 root 所有，拒绝修复；请先手动核查该文件。' ;;
+        en:rs_owner_refused) echo 'The persisted A-Box script is not owned by root; refusing to repair it. Inspect the file manually first.' ;;
+        ru:rs_owner_refused) echo 'Сохранённый скрипт A-Box принадлежит не root; исправление отклонено. Сначала проверьте файл вручную.' ;;
+        fa:rs_owner_refused) echo 'اسکریپت ذخیره‌شده A-Box متعلق به root نیست؛ تعمیر آن رد می‌شود. ابتدا فایل را دستی بررسی کنید.' ;;
+        zh-tw:rs_owner_refused) echo '持久化 A-Box 腳本不是 root 所有，拒絕修復；請先手動檢查該檔案。' ;;
+        ja:rs_owner_refused) echo '永続化された A-Box スクリプトの所有者が root ではありません。修復を拒否します。まず手動でファイルを確認してください。' ;;
+        zh:rs_perms_refused) echo '持久化 A-Box 脚本可被组/其他用户写入，拒绝修复；请先手动核查该文件。' ;;
+        en:rs_perms_refused) echo 'The persisted A-Box script is writable by group or others; refusing to repair it. Inspect the file manually first.' ;;
+        ru:rs_perms_refused) echo 'Сохранённый скрипт A-Box доступен для записи группе или остальным; исправление отклонено. Сначала проверьте файл вручную.' ;;
+        fa:rs_perms_refused) echo 'اسکریپت ذخیره‌شده A-Box برای گروه یا دیگران قابل‌نوشتن است؛ تعمیر آن رد می‌شود. ابتدا فایل را دستی بررسی کنید.' ;;
+        zh-tw:rs_perms_refused) echo '持久化 A-Box 腳本可被群組或其他使用者寫入，拒絕修復；請先手動檢查該檔案。' ;;
+        ja:rs_perms_refused) echo 'グループまたはその他のユーザーがこのファイルに書き込めるため、修復を拒否します。まず手動でファイルを確認してください。' ;;
+        zh:rs_exec_repair_failed) echo '持久化 A-Box 脚本可执行位修复失败。' ;;
+        en:rs_exec_repair_failed) echo 'The persisted A-Box script executable-bit repair failed.' ;;
+        ru:rs_exec_repair_failed) echo 'Не удалось восстановить бит исполняемости сохранённого скрипта A-Box.' ;;
+        fa:rs_exec_repair_failed) echo 'تعمیر بیت اجرایی اسکریپت ذخیره‌شده A-Box ناموفق بود.' ;;
+        zh-tw:rs_exec_repair_failed) echo '持久化 A-Box 腳本可執行位修復失敗。' ;;
+        ja:rs_exec_repair_failed) echo '永続化された A-Box スクリプトの実行ビットの修復に失敗しました。' ;;
+        zh:rs_shortcut_failed) echo '快捷方式恢复失败。' ;;
+        en:rs_shortcut_failed) echo 'Shortcut restoration failed.' ;;
+        ru:rs_shortcut_failed) echo 'Не удалось восстановить ярлык.' ;;
+        fa:rs_shortcut_failed) echo 'بازیابی میانبر ناموفق بود.' ;;
+        zh-tw:rs_shortcut_failed) echo '捷徑還原失敗。' ;;
+        ja:rs_shortcut_failed) echo 'ショートカットの復元に失敗しました。' ;;
         zh:ss2_ctx_current) echo '当前 A-Box 脚本' ;;
         zh-tw:ss2_ctx_current) echo '目前 A-Box 腳本' ;;
         en:ss2_ctx_current) echo 'the current A-Box script' ;;
@@ -18527,7 +18593,11 @@ deployment_evidence_exists() {
 # config, links and paths stay usable. Confirming only lets the normal
 # deploy proceed: it still snapshots first, verifies the new config
 # (xray run -test), starts the service, and only then prunes rules and
-# exports; a failure rolls back. The old inbound is never auto-moved
+# exports; failures during an active transaction may trigger a
+# rollback attempt, which can itself abort and leave the recovery
+# bundle for manual handling (see deployment_transaction_rollback_inner).
+# Failures before the transaction begins or after it commits are
+# outside that window. The old inbound is never auto-moved
 # to the menu 18 standalone XHTTP entry (coexistence unproven).
 xray_all_xhttp_removal_confirm() {
     local _next_core="$1" _next_mode="$2"
@@ -23560,27 +23630,53 @@ setup_shortcut() {
 # ensured earlier in the same restore, so a broken directory here is
 # a failure, not something to repair mid-restore.
 restore_shortcut_from_restored_script() {
-    local _persisted="${ABOX_DIR}/A-Box.sh" _uid
-    if [[ ! -d "$ABOX_DIR" || -L "$ABOX_DIR" ]]; then
-        printf '%s\n' 'restore shortcut: A-Box directory is not a safe regular directory.' >&2
+    local _abox_dir="${ABOX_DIR:-}" _persisted='' _uid='' _mode=''
+    if [[ -z "$_abox_dir" ]]; then
+        printf '%s\n' "restore shortcut: $(tr_msg rs_dir_unset)" >&2
         return 1
     fi
-    path_owned_by_root "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory is not root-owned.' >&2; return 1; }
-    path_mode_has_no_group_other_write "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory permissions are unsafe.' >&2; return 1; }
+    _persisted="$_abox_dir/A-Box.sh"
+    if [[ ! -d "$_abox_dir" || -L "$_abox_dir" ]]; then
+        printf '%s\n' "restore shortcut: $(tr_msg rs_dir_not_safe)" >&2
+        return 1
+    fi
+    path_owned_by_root "$_abox_dir" || { printf '%s\n' "restore shortcut: $(tr_msg rs_dir_not_root)" >&2; return 1; }
+    path_mode_has_no_group_other_write "$_abox_dir" || { printf '%s\n' "restore shortcut: $(tr_msg rs_dir_perms_unsafe)" >&2; return 1; }
     if [[ ! -f "$_persisted" || -L "$_persisted" ]]; then
-        printf '%s\n' 'restore shortcut: no persisted A-Box script to restore from (a backup carries none).' >&2
+        printf '%s\n' "restore shortcut: $(tr_msg rs_no_persisted)" >&2
         return 1
     fi
-    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' 'restore shortcut: persisted A-Box script failed validation; refusing to persist the invoking script.' >&2; return 1; }
-    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' 'restore shortcut: persisted A-Box script owner lookup failed.' >&2; return 1; }
+    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' "restore shortcut: $(tr_msg rs_persisted_invalid)" >&2; return 1; }
+    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_owner_lookup_failed)" >&2; return 1; }
+    # Q5-7 (fail-closed): a validator-accepted file with untrusted
+    # metadata is refused, never silently repaired. Content checks
+    # (banner + entry + bash -n) cannot prove the bytes were
+    # trustworthy before a metadata repair, so a non-root owner or a
+    # group/other-writable mode fails the restore instead of being
+    # normalized with chown/chmod. The operator must inspect the
+    # file and fix it by hand.
     if [[ "$_uid" != 0 ]]; then
-        chown 0:0 -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script owner repair failed.' >&2; return 1; }
+        printf '%s\n' "restore shortcut: $(tr_msg rs_owner_refused)" >&2
+        return 1
     fi
     if ! path_mode_has_no_group_other_write "$_persisted"; then
-        chmod go-w -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script permission repair failed.' >&2; return 1; }
+        printf '%s\n' "restore shortcut: $(tr_msg rs_perms_refused)" >&2
+        return 1
     fi
-    chmod +x -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script executable-bit repair failed.' >&2; return 1; }
-    shortcut_ensure || true
+    # Q5-2: chmod +x with no who is filtered by the umask (under
+    # umask 0177 a mode-0600 script stays 0600). Use an explicit
+    # who (u+x, umask-proof) and then verify the owner execute bit
+    # from the mode itself: test -x checks executable access, not
+    # u+x -- for root, an execute bit in any class suffices (a
+    # mode-0010 file passes test -x while u+x is missing). Keep the
+    # repair minimal (owner bit only): like the go-w strip above,
+    # never add group/other bits a 0700/0750 file did not have.
+    chmod u+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    _mode=$(stat -c %a "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    [[ "$((8#$_mode & 0100))" != 0 ]] || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    # Q5-1: a shortcut failure must fail the restore, so the call
+    # site's `|| return 1` can record abort-stage: restore.
+    shortcut_ensure || { printf '%s\n' "restore shortcut: $(tr_msg rs_shortcut_failed)" >&2; return 1; }
     return 0
 }
 validate_downloaded_asset() {
@@ -71508,7 +71604,7 @@ other_protocols_menu() {
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
-    local op_choice select_prompt _xhttp_choice
+    local op_choice select_prompt _xhttp_choice _xhttp_needs_pause
     case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
@@ -71526,6 +71622,11 @@ other_protocols_menu() {
            # (Reality SNI flow, network xhttp, security reality,
            # mode auto, path /xhttp); CDN Full-strict is a structural
            # entry only and never deploys (no CF-managed domain).
+           # Q5-4: the trailing pause below must run only when a deploy
+           # actually produced a result to acknowledge. A failed deploy
+           # already pauses on the failure branch, and Back / empty
+           # input / EOF have no result, so they must not pause.
+           _xhttp_needs_pause=0
            while true; do
            clear
            msg "${CYAN}======================================================================${NC}"
@@ -71536,13 +71637,13 @@ other_protocols_menu() {
            read -r -p "$(tr_msg xhttp_menu_prompt)" _xhttp_choice || break
            _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
            case "$_xhttp_choice" in
-               1) deploy_xray XHTTP || pause_return; break ;;
-               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return ;;
+               1) if deploy_xray XHTTP; then _xhttp_needs_pause=1; else pause_return; fi; break ;;
+               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return; _xhttp_needs_pause=0 ;;
                0|"") break ;;
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac
            done
-           pause_return ;;
+           if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -78269,7 +78370,7 @@ PY_SELFTEST_TAR
     # failure cannot kill the self-test process.
     local _cf_old_version_file="${ABOX_CF_VERSION_FILE:-}" _cf_old_bin="${ABOX_CF_BIN:-}" _cf_old_owned="${ABOX_CF_OWNED_FILE:-}" _cf_old_arch="${SB_ARCH:-}" _cf_old_xray_arch="${XRAY_ARCH:-}" _cf_old_hy2_arch="${HY2_ARCH:-}" _cf_old_unit_dir="${ABOX_CF_UNIT_DIR:-}" _cf_old_init="${INIT_SYS:-}"
     local _cf_ddr="$tmp/cf-ddr" _cf_bin_dir="$tmp/cf-bin" _cf_units="$tmp/cf-units" _cf_log="$tmp/cf-curl.log" _cf_restart_log="$tmp/cf-restarts.log"
-    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch=''
+    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch='' _cf_fixture_a_sha='' _cf_saved_trusted=''
     mkdir -p "$_cf_ddr" "$_cf_bin_dir" "$_cf_units" || { echo 'FAIL: cf test dirs'; failures=$((failures + 1)); }
     : > "$_cf_log"; : > "$_cf_restart_log"
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
@@ -78393,9 +78494,22 @@ PY_SELFTEST_TAR
     { _cf_effective_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf effective target must fail on a malformed file'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S5: no override -> install the pin; a plain install never self-records.
+    # Q6-S5: the install must prove byte integrity, not just plumbing.
+    # The trust entry is fixture A's REAL digest (computed with the real
+    # sha256sum), the sha stub is unset so the real sha256sum runs, and a
+    # second fixture B printing the same version must then fail at cf_sha
+    # without touching the installed binary or target.
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
     _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_MIRROR_SERVE=''
+    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
+    eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
+    _cf_trusted_sha256() {
+        if [[ "${1:-}:${2:-}" == "2026.10.2:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
+        _cf_trusted_sha256_prod "$1" "$2"
+    }
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA=''; _CF_STUB_MIRROR_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install of the pin must succeed'; failures=$((failures + 1)); }
@@ -78407,6 +78521,30 @@ PY_SELFTEST_TAR
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall at the pin must succeed'; failures=$((failures + 1)); }
     [[ "$(wc -l < "$_cf_log")" == "$_cf_n" ]] || { echo 'FAIL: cf reinstall at the pin must not download'; failures=$((failures + 1)); }
+    # S5c: a different fixture printing the same version must fail at
+    # cf_sha and leave the installed binary and target untouched: the
+    # gate compares REAL bytes against the trust entry, not a stub.
+    # (An older binary is staged first so the install actually
+    # downloads B: with the pin already installed, install_cloudflared
+    # early-returns and B would never reach the sha gate.)
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2-B" '2026.10.2' || { echo 'FAIL: cf fixture B 2026.10.2'; failures=$((failures + 1)); }
+    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    : > "$_cf_log"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
+    _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
+    # Restore the production trust table before the mirror/upgrade tests
+    # below, which rely on the vetted pin/112 digests.
+    eval "$_cf_saved_trusted"
+    unset -f _cf_trusted_sha256_prod
+    _CF_STUB_SHA="$_cf_pin_sha"
     # S5b: a mirror asset that passes the SHA gate is used without a direct download.
     rm -f "$ABOX_CF_BIN"
     _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SERVE=''

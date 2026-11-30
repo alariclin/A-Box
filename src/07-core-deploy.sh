@@ -3252,6 +3252,63 @@ _tx_family_config_archive_member() {
     esac
 }
 
+# R1-19: live path of a family's service unit, by init system.
+# Mirrors the unit entries core_family_paths reports for the family.
+_tx_family_unit_path() {
+    local init
+    init=$(effective_init_system 2>/dev/null || printf 'systemd')
+    case "$1" in
+        xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
+        sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
+        hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# R1-19: does the pinned archive carry this member (either spelling)?
+_tx_archive_has_member() {
+    local _list
+    _list=$(tar -tzf "$1" 2>/dev/null) || return 1
+    grep -Fxq "$2" <<< "$_list" || grep -Fxq "./$2" <<< "$_list"
+}
+
+# R1-19: has this family's service unit ALREADY been restored from the
+# pinned backup (byte-identical to the archived member)? Config
+# equality alone is not a restore-complete predicate: a restore that
+# writes configs but leaves the unit absent must not be reported
+# complete. rc 0 = unit restored (or the archive carries no unit
+# member for this family -- a backup may predate it), 1 = not
+# restored, 2 = unknown family/init.
+_tx_family_unit_matches_backup() {
+    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0
+    unit=$(_tx_family_unit_path "$srv") || return 2
+    member="root${unit}"
+    [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
+    _tx_archive_has_member "$pinned_archive" "$member" || return 0
+    [[ -f "$unit" && ! -L "$unit" ]] || return 1
+    work=$(mktemp -d /tmp/A-Box-tx-compare.XXXXXX) || return 1
+    tar -xzf "$pinned_archive" -C "$work" 2>/dev/null
+    _tries=0
+    while (( _tries < 5 )); do
+        if [[ -f "$work/$member" && ! -L "$work/$member" ]]; then
+            archived="$work/$member"
+            break
+        elif [[ -f "$work/./$member" && ! -L "$work/./$member" ]]; then
+            archived="$work/./$member"
+            break
+        fi
+        _tries=$(( _tries + 1 ))
+        sleep 0.1
+    done
+    if [[ -z "$archived" ]]; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if cmp -s -- "$unit" "$archived"; then rm -rf -- "$work"; return 0; fi
+    rm -rf -- "$work"
+    return 1
+}
+
 # F3 Q8: cheap, side-effect-free preflight, run AFTER the backup is
 # pinned and BEFORE the first destructive step (stop).
 #  (1) The pinned archive must list meta/services.state, the member
@@ -3263,6 +3320,25 @@ _tx_family_config_archive_member() {
 #      preflight remove_core_family_force runs, so a remove failure
 #      that used to abort AFTER services were stopped now aborts
 #      BEFORE them. A missing path is fine (nothing to remove).
+# R1-21d: re-verify a PINNED archive against its pinned sidecars.
+# verify_backup_restorable checks the shared backup when the pin is
+# created; a resume reuses the pin, and the pin may have been rebuilt
+# since (a flipped config byte with a refreshed inner manifest still
+# fails the outer checksum/hmac). Same gates, run against the pin
+# itself -- no re-pinning, no re-read of the shared backup path.
+_tx_reverify_pinned_archive() {
+    local _pinned_archive="${1:-}" _key_file="${2:-}"
+    [[ -n "$_pinned_archive" && -f "$_pinned_archive" && ! -L "$_pinned_archive" ]] || return 1
+    backup_checksum_verify "$_pinned_archive" "${_pinned_archive}.sha256" || return 1
+    if [[ -n "$_key_file" ]]; then
+        backup_auth_verify_with_key_file "$_pinned_archive" "${_pinned_archive}.hmac" "$_key_file" || return 1
+    else
+        backup_auth_verify "$_pinned_archive" "${_pinned_archive}.hmac" || return 1
+    fi
+    validate_backup_archive "$_pinned_archive" || return 1
+    return 0
+}
+
 # A family config member is deliberately NOT required: a legitimate
 # pre-deployment backup may predate the family (L8's empty backups
 # prove it), and restore tolerates a missing family. Returns 0 when
@@ -3346,6 +3422,39 @@ _tx_resume_cleanup_only() {
     local _pinned_dir="$1" _pinned_archive="$2"
     local _tx_tmp="${ABOX_DEPLOY_TX_TMP:-}" _eph="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    local _srv _mrc _member=''
+    # R1-19: this is the choke point for the 'rollback: complete'
+    # verdict, reached both from the config-match dispatch and from
+    # the `last_stage == restored` dispatch (which skips that check).
+    # Verify every target family before the pin is deleted: the unit
+    # must match when the archive carries one, and the config must
+    # match when the archive carries one. A member the archive does
+    # not carry imposes no requirement (a backup may predate the
+    # family). On failure the bundle is retained and no complete is
+    # written.
+    for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
+        _tx_family_unit_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc != 0 )); then
+            msg "${RED}[!] Rollback resume refused: ${_srv} unit not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+        _tx_family_config_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc == 0 )); then
+            :
+        elif (( _mrc == 1 )); then
+            _member=$(_tx_family_config_archive_member "$_srv" 2>/dev/null || true)
+            if [[ -n "$_member" ]] && _tx_archive_has_member "$_pinned_archive" "$_member"; then
+                msg "${RED}[!] Rollback resume refused: ${_srv} config not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+                _rollback_record_abort 'resume-verify' 1
+                return 1
+            fi
+        else
+            msg "${RED}[!] Rollback resume refused: cannot verify ${_srv} config against the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+    done
     # The files are restored, but services the snapshot marks active
     # may still be down: a stop-services abort can leave a partial
     # stop, and the restore's own restart never ran in that case.
@@ -3485,7 +3594,7 @@ _tx_state_has_unresolved_rollback() {
 # stage, and stops: there is no second retry.
 _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0
+    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
     # R1-22: the wrapper records the `retry:` line before calling this
     # function. A resume that cannot find its own record refuses
@@ -3505,12 +3614,18 @@ _tx_resume_run() {
         return "$_rrc"
     fi
     for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
-        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _mrc=$?
-        case "$_mrc" in
-            0) _any_restored=1 ;;
-            1) _any_not=1 ;;
-            *) _unknown=1 ;;
-        esac
+        # R1-19: a family counts as restored only when BOTH its config
+        # and its unit match the pinned backup -- config equality
+        # alone is not a restore-complete predicate.
+        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _cfg_rc=$?
+        _tx_family_unit_matches_backup "$_srv" "$pinned_archive"; _unit_rc=$?
+        if [[ "$_cfg_rc" == 0 && "$_unit_rc" == 0 ]]; then
+            _any_restored=1
+        elif [[ "$_cfg_rc" == 1 || "$_unit_rc" == 1 ]]; then
+            _any_not=1
+        else
+            _unknown=1
+        fi
     done
     if (( _unknown == 1 )); then
         msg "${RED}[!] Rollback resume refused: cannot verify a target family against the pinned backup. Recovery bundle retained: $pinned_archive${NC}" >&2
@@ -3631,6 +3746,19 @@ deployment_transaction_rollback_inner() {
         msg "${RED}[!] Rollback aborted: the retained recovery bundle is incomplete: ${_pinned_archive:-missing}.${NC}" >&2
         _rollback_record_abort 'pinned-incomplete' 1
         return 1
+    fi
+    # R1-21d: a serial retry reuses the pin established by the first
+    # attempt -- re-verify it against its pinned sidecars BEFORE any
+    # destructive step. A pin rebuilt since (flipped bytes, refreshed
+    # inner manifest, original outer sidecars) must abort here, while
+    # services still run, not at the restore's own verify after stop
+    # + removal.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" == 1 ]]; then
+        if ! _tx_reverify_pinned_archive "$_pinned_archive" "$tx_key_file"; then
+            msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'pinned-verify' 1
+            return 1
+        fi
     fi
     # F3: record the bundle/snapshot context for a later serial retry
     # (same or later process) and for the B1 orphan report.

@@ -69,19 +69,169 @@ _apply_ss_whitelist_txn() {
     done
     enforce_ss_whitelist_order "$SS_PORT" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
 }
+
+# D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
+# its LIVE value. Reads only the deploying core's own live config: xray
+# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
+# falls back to its stream network, the same classification as
+# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
+# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
+# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
+# not a single port, so it never maps to HY2_BASE_PORT). A live value
+# is used only when it is a valid, non-reserved port and the mapping is
+# unambiguous (exactly one distinct port per protocol). Anything else
+# falls through to the recorded .env value, then to the stock default,
+# with an explicit warning whenever live evidence for a port was
+# present but rejected (invalid / reserved / ambiguous / hop range).
+# Never dies and never calls die(): every failure leaves that
+# ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
+# recomputes ABOX_REBUILD_* from the current .env wherever live gave
+# nothing (the callers' conversion / orphan values come from the same
+# .env, so recomputing them is identical, and no stale value can leak
+# into a later menu choice). Called from pre_install_setup
+# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
+# stock. Retained ports are claimed first (live, then .env); the
+# fallback is always the fixed stock default, never an auto-picked
+# free port -- a stock default that collides with a retained port is
+# caught by the whole-group check_selected_ports_free, which dies
+# explicitly instead of silently moving a service.
+_rebuild_load_live_port_defaults() {
+    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    # --- live JSON configs (xray / sing-box) ---
+    case "$core" in
+        xray|singbox)
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
+            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+                _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
+                if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
+                    if [[ "$core" == 'xray' ]]; then
+                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                    else
+                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                    fi
+                    _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
+                    while read -r _cv _cp; do
+                        [[ -n "$_cv" && -n "$_cp" ]] || continue
+                        case "$_cv" in
+                            VLESS) _live_vless+=("$_cp") ;;
+                            XHTTP) _live_xhttp+=("$_cp") ;;
+                            HY2) _live_hy2+=("$_cp") ;;
+                            SS) _live_ss+=("$_cp") ;;
+                        esac
+                    done <<< "$_ports"
+                fi
+                rm -f -- "$_jq_cfg" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
+    if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
+        _cfg=$(users_cfg_of hy2 2>/dev/null || true)
+        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+            while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
+                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                _hy2_val="${_hy2_line#*:}"
+                _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
+                _hy2_q="${_hy2_val:0:1}"
+                if [[ "$_hy2_q" == '"' || "$_hy2_q" == "'" ]]; then
+                    _hy2_val="${_hy2_val:1}"
+                    _hy2_val="${_hy2_val%%"$_hy2_q"*}"
+                else
+                    _hy2_val="${_hy2_val%%#*}"
+                    _hy2_val="${_hy2_val%"${_hy2_val##*[![:space:]]}"}"
+                fi
+                if [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)$ ]]; then
+                    _live_hy2+=("${BASH_REMATCH[2]}")
+                elif [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)-([0-9]+)$ ]]; then
+                    # Hop range: the listen spec is a range, not the base
+                    # port -- record rejected evidence so the fallback
+                    # warns instead of silently taking the stock default.
+                    _bad+=("HY2")
+                fi
+            done < "$_cfg" 2>/dev/null || true
+        fi
+    fi
+    # --- resolve each class: live (valid + unambiguous) wins ---
+    for _class in VLESS XHTTP HY2 SS; do
+        case "$_class" in
+            VLESS) _distinct=$(printf '%s\n' "${_live_vless[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            XHTTP) _distinct=$(printf '%s\n' "${_live_xhttp[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            HY2) _distinct=$(printf '%s\n' "${_live_hy2[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            SS) _distinct=$(printf '%s\n' "${_live_ss[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+        esac
+        _n=$(printf '%s' "$_distinct" | wc -w)
+        if (( _n == 1 )); then
+            _want="${_distinct// /}"
+            if valid_port "$_want" && ! is_reserved_port "$_want"; then
+                case "$_class" in
+                    VLESS) ABOX_LIVE_VLESS_PORT="$_want" ;;
+                    XHTTP) ABOX_LIVE_XHTTP_PORT="$_want" ;;
+                    HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
+                    SS) ABOX_LIVE_SS_PORT="$_want" ;;
+                esac
+                _kept+="${_kept:+, }${_class} ${_want}"
+            else
+                _bad+=("$_class")
+            fi
+        elif (( _n > 1 )); then
+            _bad+=("$_class")
+        fi
+    done
+    # --- .env fallback: recomputed from the current .env on every call
+    # (never only-when-unset: deploy_official_hy2 never clears
+    # ABOX_REBUILD_*, so an only-when-unset fill would let a stale value
+    # shadow a newer .env in a later menu choice of the same process).
+    # Only where live gave nothing; the callers' conversion / orphan
+    # values come from the same .env, so recomputing them is identical.
+    if [[ -n "${ABOX_ENV:-}" ]]; then
+        _env_vals=$(load_abox_env "$ABOX_ENV" >/dev/null 2>&1; printf '%s|%s|%s|%s' "${VLESS_PORT:-}" "${XHTTP_PORT:-}" "${HY2_BASE_PORT:-}" "${SS_PORT:-}")
+        IFS='|' read -r _env_v _env_x _env_h _env_s <<< "$_env_vals"
+        if [[ -z "${ABOX_LIVE_VLESS_PORT:-}" ]]; then if valid_port "${_env_v:-}" && ! is_reserved_port "$_env_v"; then ABOX_REBUILD_VLESS_PORT="$_env_v"; else unset ABOX_REBUILD_VLESS_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    fi
+    export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    if (( ${#_bad[@]} > 0 )); then
+        for _b in "${_bad[@]}"; do
+            case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
+        done
+        for _b in "${_bad_u[@]}"; do
+            case "$_b" in
+                VLESS) _eff="${ABOX_LIVE_VLESS_PORT:-${ABOX_REBUILD_VLESS_PORT:-443}}" ;;
+                XHTTP) _eff="${ABOX_LIVE_XHTTP_PORT:-${ABOX_REBUILD_XHTTP_PORT:-2053}}" ;;
+                HY2) _eff="${ABOX_LIVE_HY2_BASE_PORT:-${ABOX_REBUILD_HY2_BASE_PORT:-443}}" ;;
+                SS) _eff="${ABOX_LIVE_SS_PORT:-${ABOX_REBUILD_SS_PORT:-8443}}" ;;
+            esac
+            msg "${YELLOW}$(tprintf d6_live_fallback "$_b" "$_eff")${NC}"
+        done
+    fi
+    return 0
+}
 pre_install_setup() {
     local CORE_IN=$1 MODE_IN=$2
     reset_protocol_vars
-    local DEF_V_PORT=443 DEF_X_PORT=8443 DEF_H_PORT=443 DEF_S_PORT=2053
-    # F3 B2: confirmed-rebuild defaults from the old .env. Each value
+    # D-6 (fix-menu-port-20261128): load live port defaults for any
+    # rebuild before the DEF lines below; never fails the wizard.
+    _rebuild_load_live_port_defaults "$CORE_IN"
+    local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
+    # D-6: rebuild defaults prefer the LIVE port, then the recorded
+    # .env value (ABOX_REBUILD_*), then the stock default. Each value
     # is validated (numeric port, not reserved) before it may replace
     # the stock default; an invalid value keeps the stock default, so
-    # a bad old .env can never break the wizard. These variables are
-    # cleared by the caller right after pre_install_setup returns.
-    if [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
+    # a bad live config or a bad old .env can never break the wizard.
+    # ABOX_REBUILD_* are cleared by the caller right after
+    # pre_install_setup returns; ABOX_LIVE_* are reassigned on every
+    # call of the loader above, so no stale value can leak.
+    if [[ -n "${ABOX_LIVE_VLESS_PORT:-}" ]] && valid_port "$ABOX_LIVE_VLESS_PORT" && ! is_reserved_port "$ABOX_LIVE_VLESS_PORT"; then DEF_V_PORT="$ABOX_LIVE_VLESS_PORT"; elif [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
+    if [[ -n "${ABOX_LIVE_XHTTP_PORT:-}" ]] && valid_port "$ABOX_LIVE_XHTTP_PORT" && ! is_reserved_port "$ABOX_LIVE_XHTTP_PORT"; then DEF_X_PORT="$ABOX_LIVE_XHTTP_PORT"; elif [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
+    if [[ -n "${ABOX_LIVE_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_LIVE_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_LIVE_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_LIVE_HY2_BASE_PORT"; elif [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
+    if [[ -n "${ABOX_LIVE_SS_PORT:-}" ]] && valid_port "$ABOX_LIVE_SS_PORT" && ! is_reserved_port "$ABOX_LIVE_SS_PORT"; then DEF_S_PORT="$ABOX_LIVE_SS_PORT"; elif [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
     local INPUT_H_DOMAIN INPUT_H_HOP INPUT_SS_WL INPUT_KA ip prompt proto holder check_rc
     local -a ss_whitelist_ips=()
     local HAS_VISION=false HAS_XHTTP=false HAS_HY2=false HAS_SS=false
@@ -100,12 +250,14 @@ pre_install_setup() {
         *) L_GLOBAL=$(proto_label '全局') ;;
     esac
     [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_VISION=true
-    [[ "$CORE_IN" == 'xray' && ( "$MODE_IN" == *'XHTTP'* || "$MODE_IN" == *'ALL'* ) ]] && HAS_XHTTP=true
+    [[ "$CORE_IN" == 'xray' && "$MODE_IN" == *'XHTTP'* ]] && HAS_XHTTP=true
     [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && HAS_HY2=true
     [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_SS=true
 
-    # Xray ALL: Vision TCP 443 + XHTTP TCP 8443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053.
-    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053. XHTTP is intentionally excluded.
+    # Xray ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443.
+    # XHTTP is deployed only by the standalone XHTTP entry (menu 18),
+    # never as part of ALL (MENU-PORT: menu 5 is a 3-in-1).
+    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443. XHTTP is intentionally excluded.
 
     INGRESS_IF=$(get_active_interface)
     [[ -z "$INGRESS_IF" ]] && die "$(tr_msg pi_no_iface)"
@@ -398,12 +550,13 @@ build_xray_config() {
         --rawfile pk <(printf '%s' "${PK:-}") \
         --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
         --argjson vport "${VLESS_PORT:-443}" \
-        --argjson xport "${XHTTP_PORT:-8443}" \
-        --argjson ssport "${SS_PORT:-2053}" \
+        --argjson xport "${XHTTP_PORT:-2053}" \
+        --argjson ssport "${SS_PORT:-8443}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -442,9 +595,9 @@ build_xray_config() {
            + (if $sock == null then {} else {streamSettings:{sockopt:$sock}} end));
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
-        | if ($mode|contains("XHTTP")) or ($mode|contains("ALL")) then . + [xhttp] else . end
-        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
-        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -1369,7 +1522,7 @@ build_singbox_config() {
         --arg v_sni "${VISION_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --arg x_sni "${XHTTP_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --rawfile pk <(printf '%s' "${PK:-}") --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
-        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-2053}" \
+        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
         --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
@@ -3968,6 +4121,97 @@ EOF_SVC
     return 0
 }
 
+# D1 (fix-226-d1): merged-config port-collision gate for the Trojan
+# standalone deploys. Prompt validation only sees live listeners
+# (port_is_free via ss), so when the service is stopped it accepts a
+# port the live config already serves; the tag-only merge then writes
+# two inbounds on the same address/port, `xray run -test` does not
+# bind and passes, and the restart serves both (traffic is split
+# between them). Check the merged file before any write: two
+# inbounds collide when their listen addresses overlap, their L4
+# transport matches, and their ports are equal. TCP and UDP are
+# independent port spaces (TCP/443 + UDP/443 is fine). Listen overlap
+# follows real bind semantics (socket probe, Linux, no SO_REUSEPORT):
+# 0.0.0.0 covers every IPv4 address (including 127.0.0.1), :: is a
+# dual-stack wildcard (v6only=0) covering IPv4 and IPv6 alike, and
+# two distinct specific addresses do not overlap. A missing listen
+# defaults to the core wildcard (xray 0.0.0.0, sing-box ::).
+# Transports follow the #226 matrix probe: xray shadowsocks (or
+# settings.network tcp,udp) serves tcp+udp, kcp/quic ride udp,
+# everything else tcp; sing-box hysteria2/tuic ride udp, shadowsocks
+# tcp+udp, an explicit .network list wins, everything else tcp.
+# Inbounds without a numeric port are skipped (nothing to judge;
+# run -test / sing-box check remains the backstop for those).
+_abox_listen_overlaps() {
+    local a="${1:-}" b="${2:-}" _other
+    [[ "$a" == localhost ]] && a='127.0.0.1'
+    [[ "$b" == localhost ]] && b='127.0.0.1'
+    [[ "$a" == "$b" ]] && return 0
+    # :: is a dual-stack wildcard: overlaps every address.
+    [[ "$a" == '::' || "$b" == '::' ]] && return 0
+    # 0.0.0.0 is the IPv4 wildcard: overlaps any IPv4 address only.
+    if [[ "$a" == '0.0.0.0' || "$b" == '0.0.0.0' ]]; then
+        _other="$a"
+        [[ "$a" == '0.0.0.0' ]] && _other="$b"
+        case "$_other" in
+            *:* ) return 1 ;;
+            * ) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# check_merged_inbounds_no_port_conflict <merged-config> <core>
+# rc 0: no two inbounds share (overlapping listen, transport, port).
+# rc 1: collision found (details on stderr) or the file is unreadable.
+check_merged_inbounds_no_port_conflict() {
+    local cfg="${1:-}" core="${2:-xray}" rows=''
+    local -a _seen=()
+    local _nseen=0 _i _tag _listen _net _port _etag _elisten _enet _eport
+    case "$core" in
+        xray|sing-box) ;;
+        *) printf 'check_merged_inbounds_no_port_conflict: unknown core %s\n' "$core" >&2; return 1 ;;
+    esac
+    [[ -f "$cfg" && ! -L "$cfg" ]] || { printf 'check_merged_inbounds_no_port_conflict: unreadable config %s\n' "$cfg" >&2; return 1; }
+    if [[ "$core" == xray ]]; then
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "0.0.0.0") as $listen
+            | (.port // empty) as $port
+            | select($port | type == "number")
+            | (if .protocol == "shadowsocks" or (.settings.network // "") == "tcp,udp" then ["tcp","udp"]
+               elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"]
+               elif (.streamSettings.network // "tcp") == "domainsocket" then []
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    else
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "::") as $listen
+            | (.listen_port // empty) as $port
+            | select($port | type == "number")
+            | (if (.network // "") != "" then (.network | split(","))
+               elif .type == "hysteria2" or .type == "tuic" then ["udp"]
+               elif .type == "shadowsocks" then ["tcp","udp"]
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    fi
+    while IFS="$(printf '\t')" read -r _tag _listen _net _port; do
+        [[ -n "$_tag" && -n "$_net" && -n "$_port" ]] || continue
+        for (( _i = 0; _i < _nseen; _i++ )); do
+            IFS='|' read -r _etag _elisten _enet _eport <<< "${_seen[$_i]}"
+            [[ "$_enet" == "$_net" && "$_eport" == "$_port" ]] || continue
+            if _abox_listen_overlaps "$_listen" "$_elisten"; then
+                printf 'Port conflict: inbound "%s" (%s/%s/%s) collides with inbound "%s" (%s/%s/%s); refusing to write the merged config.\n' "$_tag" "$_listen" "$_net" "$_port" "$_etag" "$_elisten" "$_enet" "$_eport" >&2
+                return 1
+            fi
+        done
+        _seen[$_nseen]="$_tag|$_listen|$_net|$_port"
+        _nseen=$((_nseen + 1))
+    done <<< "$rows"
+    return 0
+}
+
 deploy_xray_trojan_landing() {
     local port pass sni pk pbk sid cfg='/usr/local/etc/xray/config.json'
     local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
@@ -4152,6 +4396,12 @@ deploy_xray_trojan_landing() {
         # H-07: enforce the loopback guard on the merged config before
         # validation; refuse to install an unguarded config.
         xray_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+        # D1: refuse a merged config with two inbounds on the same
+        # (listen, transport, port) -- the prompt only sees live
+        # listeners, so a stopped service would otherwise let a
+        # duplicate 443 through to the restart. Runs before run -test
+        # (which does not bind and cannot catch this).
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
         if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
             msg "${RED}$(tr_msg deploy_xray_trojan_landing_config_check_failed)${NC}"
             XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
@@ -4407,6 +4657,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1: same merged-config port-collision gate as the Xray Trojan
+    # deploy (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"

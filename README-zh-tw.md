@@ -31,24 +31,25 @@
 更多協議（選單 18）：
 
 ![更多協議](docs/showcase-more-protocols-zh-tw.png)
+選項：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、VLESS-XHTTP-Reality
 
 ## 這是什麼
 
-A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 80,626 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2Ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
+A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 81,324 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2Ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
 
 ## 快速開始
 
 官方來源，指令已鎖定到不可變的提交：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方鏡像（與上面是同一個鎖定檔案，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,12 +63,12 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 編號 | Xray 核心 | 編號 | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
-| 4 | Hysteria 2（官方伺服器端） | 9 | Hysteria 2（Sing-box） |
-| 5 | 全協議四合一（Xray+Hy2） | 10 | 全協議三合一（Sing-box） |
+| 4 | Hysteria 2（官方伺服器端） | 9 | Hysteria 2（sing-box） |
+| 5 | 全協議三合一（Xray+Hy2） | 10 | 全協議三合一（sing-box） |
 
-Xray 四合一包含 Vision（TCP 443）、XHTTP（TCP 8443）、Shadowsocks-2022（TCP/UDP 2053）與 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 與 Hysteria 2，不含 XHTTP。
+Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 與 Hysteria 2，不含 XHTTP。XHTTP 已移至選單 18（更多協議）作為獨立入口。
 
 | 編號 | 工具與系統 | 編號 | 維運與策略 |
 |---:|---|---:|---|

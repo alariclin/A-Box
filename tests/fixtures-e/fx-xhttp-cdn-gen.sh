@@ -3,9 +3,10 @@
 # No domain is needed for any check here: the CDN hostname is a runtime
 # parameter, and the fixtures use the reserved placeholder
 # cdn.example.invalid (RFC 2606 .invalid — never resolvable).
+#  (2) ALL 3-in-1 baseline (build_xray_config);
 # Covers:
 #  (1) jq asserts on the new xhttp-cdn inbound (tag/fields/ALPN/cert paths);
-#  (2) existing XHTTP/ALL/Reality inbounds undisturbed (build_xray_config);
+#  (2) ALL 3-in-1 baseline (build_xray_config);
 #  (3) client config reverse-check (JSON + vless:// link parse back);
 #  (4) cert rejection: expired / wrong hostname;
 #  (5) cert/key mismatch;
@@ -185,8 +186,13 @@ else
 fi
 export ABOX_CDN_LISTEN=0.0.0.0
 
-# --- (2) Existing XHTTP/ALL/Reality inbounds undisturbed.
+# --- (2) ALL 3-in-1 baseline: Vision retains Reality; neither xhttp
+# nor xhttp-cdn is present (menu 5 is a 3-in-1; plain XHTTP lives only
+# under menu 18, covered by the independent XHTTP-mode case below).
+# The ENC opt-in variables are unset in the generating subshell so a
+# caller-side opt-in cannot pollute the baseline counts.
 (
+    unset VLESS_ENC_DECRYPTION VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT
     UUID="$UUID_FX" VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com \
     VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 \
     HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ \
@@ -195,10 +201,27 @@ export ABOX_CDN_LISTEN=0.0.0.0
     build_xray_config ALL "$TMP/legacy-all.json"
 ) || bad '(2) build_xray_config ALL failed'
 if [[ -f "$TMP/legacy-all.json" ]]; then
-    jq -e '.inbounds | map(select(.tag == "xhttp-cdn")) | length == 0' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must not contain an xhttp-cdn inbound'
-    jq -e '.inbounds[] | select(.tag == "xhttp" and .streamSettings.security == "reality" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp")' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) legacy xhttp inbound must stay reality/auto//xhttp'
-    jq -e '.inbounds[] | select(.tag == "vision" and .streamSettings.security == "reality")' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) legacy vision inbound must stay reality'
-    jq -e '[.inbounds[] | select(.protocol == "vless")] | length == 2' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must still have exactly 2 vless inbounds'
+    jq -e '([.inbounds[] | select(.protocol == "vless")] | length) == 1' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must have exactly 1 vless inbound'
+    jq -e '([.inbounds[] | select(.tag == "xhttp")] | length) == 0' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must not contain an xhttp inbound'
+    jq -e '([.inbounds[] | select(.tag == "vision" and .protocol == "vless" and .streamSettings.security == "reality")] | length) == 1' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must have exactly 1 vision inbound retaining Reality'
+    jq -e '([.inbounds[] | select(.tag == "xhttp-cdn")] | length) == 0' "$TMP/legacy-all.json" >/dev/null 2>&1 || bad '(2) ALL config must not contain an xhttp-cdn inbound'
+fi
+
+# --- (2b) Legacy XHTTP positive coverage, independent XHTTP mode:
+# exactly one plain xhttp inbound, with Reality, XHTTP network,
+# mode auto and path /xhttp on that same inbound.
+(
+    unset VLESS_ENC_DECRYPTION VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT
+    UUID="$UUID_FX" VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com \
+    VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 \
+    HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ \
+    PK=privatekey PBK=publickey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true \
+    ABOX_AUTO_SNI_SELECTED='' ROUTING_STATE_FILE="$TMP/no-routing-state.json" \
+    build_xray_config XHTTP "$TMP/legacy-xhttp.json"
+) || bad '(2b) build_xray_config XHTTP failed'
+if [[ -f "$TMP/legacy-xhttp.json" ]]; then
+    jq -e '([.inbounds[] | select(.tag == "xhttp")] | length) == 1' "$TMP/legacy-xhttp.json" >/dev/null 2>&1 || bad '(2b) XHTTP config must have exactly 1 plain xhttp inbound'
+    jq -e '.inbounds[] | select(.tag == "xhttp" and .streamSettings.security == "reality" and .streamSettings.network == "xhttp" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp")' "$TMP/legacy-xhttp.json" >/dev/null 2>&1 || bad '(2b) legacy xhttp inbound must stay reality/xhttp/auto//xhttp on the same inbound'
 fi
 
 # --- (3) Client config reverse-check: JSON + vless:// link parse back.

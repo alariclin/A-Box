@@ -28,27 +28,28 @@
 
 ![ツールボックス](docs/showcase-toolbox-ja.png)
 
-その他のプロトコル（メニュー 18）：
+追加のプロトコル（メニュー 18）：
 
-![その他のプロトコル](docs/showcase-more-protocols-ja.png)
+![追加のプロトコル](docs/showcase-more-protocols-ja.png)
+選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、VLESS-XHTTP-Reality
 
 ## 概要
 
-A-Box は単一ファイルの Bash スクリプト（`install.sh`、約80,626行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2Ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box は単一ファイルの Bash スクリプト（`install.sh`、約81,324行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2Ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
 公式ソース（不変のコミットに固定）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 サードパーティミラー（同じ固定ファイルの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,23 +63,23 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | No. | Xray コア | No. | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
-| 4 | Hysteria 2（公式サーバー） | 9 | Hysteria 2（Sing-box） |
-| 5 | オールインワン（Xray+Hy2） | 10 | オールインワン（Sing-box） |
+| 4 | Hysteria 2（公式サーバー） | 9 | Hysteria 2（sing-box） |
+| 5 | 全プロトコル・3-in-1（Xray+Hy2） | 10 | 全プロトコル・3-in-1（sing-box） |
 
-Xray のオールインワンは Vision（TCP 443）、XHTTP（TCP 8443）、Shadowsocks-2022（TCP/UDP 2053）、Hysteria 2（UDP 443）の組み合わせです。sing-box のオールインワンは Vision、Shadowsocks-2022、Hysteria 2 の組み合わせで、XHTTP は含みません。
+Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、Hysteria 2（UDP 443）の組み合わせです。sing-box の 3-in-1 は Vision、Shadowsocks-2022、Hysteria 2 の組み合わせで、XHTTP は含みません。XHTTP はメニュー 18（追加のプロトコル）の独立した項目として利用できます。
 
 | No. | ツールとシステム | No. | 運用 |
 |---:|---|---:|---|
 | 11 | ツールボックス | 16 | ノード消去と環境リセット（単一削除/全削除/環境リセット） |
 | 12 | ノード設定とリンクの表示 | 17 | 月間トラフィック制限 |
-| 13 | ユーザーガイドとマニュアル | 18 | その他のプロトコル（下記サブメニュー） |
+| 13 | ユーザーガイドとマニュアル | 18 | 追加のプロトコル（下記サブメニュー） |
 | 14 | コアとスクリプトの更新（OTA） | 19 | 言語設定 |
 | 15 | VPS 一括最適化 | 20 | スクリプトとコアのアンインストール |
 | 0 | 終了 | R | ワンクリック Reality（ショートカットキー） |
 
-### その他のプロトコル（メニュー 18）
+### 追加のプロトコル（メニュー 18）
 
 上記の統合パッケージとは独立した単体導入です。各プロトコルとも、ポートを尋ね、パスワードを生成または受け付け、書き込み前にコアで設定を検証し、共有リンクをメニュー 12 に登録し、終了時に Fail2Ban ルールを更新します。SNI を使うプロトコルでは、導入時に Enter で自動優選するかドメインを手入力するか選べます。導入済みノードの SNI はツールボックス（12）で変更できます。
 

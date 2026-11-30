@@ -28,27 +28,28 @@
 
 ![Панель инструментов](docs/showcase-toolbox-ru.png)
 
-Дополнительные протоколы (меню 18):
+Ещё протоколы (меню 18):
 
-![Дополнительные протоколы](docs/showcase-more-protocols-ru.png)
+![Ещё протоколы](docs/showcase-more-protocols-ru.png)
+Варианты: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), VLESS-XHTTP-Reality
 
 ## Что это
 
-A-Box — это один Bash-скрипт (`install.sh`, около 80 626 строк), который развёртывает и обслуживает прокси и сетевые службы на Linux VPS. Он устанавливает и настраивает Xray, sing-box и официальный сервер Hysteria 2, создаёт клиентские конфигурации и объединяет повседневные операции — правила межсетевого экрана, защиту Fail2Ban, настройки DNS, резервные копии, обновления и диагностику — в одном интерактивном меню на шести языках. Пока вы не выберете пункт меню, ничего не разворачивается, а разрушительные действия требуют подтверждения.
+A-Box — это один Bash-скрипт (`install.sh`, около 81 324 строк), который развёртывает и обслуживает прокси и сетевые службы на Linux VPS. Он устанавливает и настраивает Xray, sing-box и официальный сервер Hysteria 2, создаёт клиентские конфигурации и объединяет повседневные операции — правила межсетевого экрана, защиту Fail2Ban, настройки DNS, резервные копии, обновления и диагностику — в одном интерактивном меню на шести языках. Пока вы не выберете пункт меню, ничего не разворачивается, а разрушительные действия требуют подтверждения.
 
 ## Быстрый старт
 
 Официальный источник, команда закреплена за неизменяемым коммитом:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 Стороннее зеркало того же закреплённого файла (только канал доставки, не официальный адрес). Не запускайте его напрямую: скачайте, побайтово сверьте с официальным источником и только потом запускайте. Используйте зеркало только если доверяете прокси; непроверенный файл из зеркала нельзя использовать в рабочей среде:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,23 +63,23 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | № | Ядро Xray | № | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
-| 4 | Hysteria 2 (официальный сервер) | 9 | Hysteria 2 (Sing-box) |
-| 5 | Всё в одном (Xray + Hy2) | 10 | Всё в одном (Sing-box) |
+| 4 | Hysteria 2 (официальный сервер) | 9 | Hysteria 2 (sing-box) |
+| 5 | Все протоколы: 3 в 1 (Xray+Hy2) | 10 | Все протоколы: 3 в 1 (sing-box) |
 
-Комплект Xray объединяет Vision (TCP 443), XHTTP (TCP 8443), Shadowsocks-2022 (TCP/UDP 2053) и Hysteria 2 (UDP 443). Комплект sing-box объединяет Vision, Shadowsocks-2022 и Hysteria 2; XHTTP в него не входит.
+Комплект Xray «3 в 1» объединяет Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) и Hysteria 2 (UDP 443). Комплект sing-box «3 в 1» объединяет Vision, Shadowsocks-2022 и Hysteria 2; XHTTP в него не входит. XHTTP доступен как отдельный пункт в меню 18 (Ещё протоколы).
 
 | № | Инструменты и система | № | Эксплуатация |
 |---:|---|---:|---|
 | 11 | Панель инструментов | 16 | Сброс узлов и среды (удалить один / все / сброс) |
 | 12 | Просмотр конфигураций и ссылок узлов | 17 | Месячная квота трафика |
-| 13 | Руководство пользователя | 18 | Дополнительные протоколы (подменю ниже) |
+| 13 | Руководство пользователя | 18 | Ещё протоколы (подменю ниже) |
 | 14 | Обновление ядер и скрипта (OTA) | 19 | Настройки языка |
 | 15 | Оптимизация VPS | 20 | Удаление скрипта и ядер |
 | 0 | Выход | R | Reality одной клавишей (горячая клавиша) |
 
-### Дополнительные протоколы (меню 18)
+### Ещё протоколы (меню 18)
 
 Отдельные развёртывания, независимые от комплектов выше. Каждый протокол спрашивает порт, создаёт или принимает пароль, проверяет конфигурацию ядром до её записи, регистрирует свою ссылку в меню 12 и по завершении обновляет правила Fail2Ban. Для протоколов с SNI при развёртывании можно нажать Enter для автоматического подбора или ввести домен вручную; SNI уже развёрнутого узла меняется в панели инструментов (п. 12).
 

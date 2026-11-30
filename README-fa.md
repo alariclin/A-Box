@@ -31,24 +31,25 @@
 پروتکل‌های بیشتر (منوی ۱۸):
 
 ![پروتکل‌های بیشتر](docs/showcase-more-protocols-fa.png)
+گزینه‌ها: Trojan-Reality (Xray/sing-box)، TUIC (sing-box)، AnyTLS (sing-box)، SOCKS5/Mixed (Xray/sing-box)، ShadowTLS (sing-box)، Argo (CDN)، VLESS-XHTTP-Reality
 
 ## این چیست
 
-A-Box یک اسکریپت Bash تک‌فایل است (`install.sh`، حدود ۸۰٬۶۲۶ خط) که سرویس‌های پروکسی و شبکه را روی یک VPS لینوکسی مستقر و نگهداری می‌کند. Xray و sing-box و سرور رسمی Hysteria 2 را نصب و پیکربندی می‌کند، پیکربندی کلاینت تولید می‌کند و کارهای روزمره — قوانین فایروال، محافظت Fail2Ban، تنظیمات DNS، پشتیبان‌گیری، به‌روزرسانی و عیب‌یابی — را در یک منوی تعاملی شش‌زبانه گرد هم می‌آورد. تا وقتی در منو انتخاب نکنید چیزی مستقر نمی‌شود و عملیات مخرب همیشه تأیید می‌خواهند.
+A-Box یک اسکریپت Bash تک‌فایل است (`install.sh`، حدود ۸۱٬۳۲۴ خط) که سرویس‌های پروکسی و شبکه را روی یک VPS لینوکسی مستقر و نگهداری می‌کند. Xray و sing-box و سرور رسمی Hysteria 2 را نصب و پیکربندی می‌کند، پیکربندی کلاینت تولید می‌کند و کارهای روزمره — قوانین فایروال، محافظت Fail2Ban، تنظیمات DNS، پشتیبان‌گیری، به‌روزرسانی و عیب‌یابی — را در یک منوی تعاملی شش‌زبانه گرد هم می‌آورد. تا وقتی در منو انتخاب نکنید چیزی مستقر نمی‌شود و عملیات مخرب همیشه تأیید می‌خواهند.
 
 ## شروع سریع
 
 منبع رسمی، با دستور قفل‌شده روی یک کامیت تغییرناپذیر:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 آینه شخص ثالث همان فایل قفل‌شده (فقط مسیر انتقال است، نه یک درگاه رسمی). آن را مستقیم اجرا نکنید: ابتدا دانلود کنید، سپس بایت‌به‌بایت با منبع رسمی مقایسه کنید و تنها پس از تطابق اجرا کنید. آینه را فقط زمانی به کار ببرید که به پروکسی اعتماد دارید؛ فایل آینه بررسی‌نشده را هرگز در محیط واقعی اجرا نکنید:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/084d21400ec2845eff171f56e0e7052e86ccc818/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/6be04301e5d4dea1dd2a5d7251f9d98eb9cd2b4a/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -62,12 +63,12 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | شماره | هسته Xray | شماره | sing-box |
 |---:|---|---:|---|
 | 1 | VLESS-Vision-Reality | 6 | VLESS-Vision-Reality |
-| 2 | VLESS-XHTTP-Reality | 7 | VLESS + SS-2022 |
+| 2 | VLESS + SS-2022 | 7 | VLESS + SS-2022 |
 | 3 | Shadowsocks-2022 | 8 | Shadowsocks-2022 |
-| 4 | Hysteria 2 (سرور رسمی) | 9 | Hysteria 2 (Sing-box) |
-| 5 | همه‌کاره (Xray + Hy2) | 10 | همه‌کاره (Sing-box) |
+| 4 | Hysteria 2 (سرور رسمی) | 9 | Hysteria 2 (sing-box) |
+| 5 | همهٔ پروتکل‌ها، ۳ در ۱ (Xray+Hy2) | 10 | همهٔ پروتکل‌ها، ۳ در ۱ (sing-box) |
 
-بسته همه‌کاره Xray شامل Vision ‏(TCP 443)، ‏XHTTP ‏(TCP 8443)، ‏Shadowsocks-2022 ‏(TCP/UDP 2053) و Hysteria 2 ‏(UDP 443) است. بسته همه‌کاره sing-box شامل Vision و Shadowsocks-2022 و Hysteria 2 است و XHTTP ندارد.
+بسته ۳ در ۱ Xray شامل Vision ‏(TCP 443)، ‏Shadowsocks-2022 ‏(TCP/UDP 8443) و Hysteria 2 ‏(UDP 443) است. بسته ۳ در ۱ sing-box شامل Vision و Shadowsocks-2022 و Hysteria 2 است و XHTTP ندارد. XHTTP به‌عنوان یک ورودی مستقل در منوی ۱۸ (پروتکل‌های بیشتر) در دسترس است.
 
 | شماره | ابزارها و سیستم | شماره | عملیات |
 |---:|---|---:|---|
@@ -84,7 +85,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 
 | شماره | پروتکل | توضیح |
 |---:|---|---|
-| 1 | Trojan-Reality | Trojan مستقل با REALITY؛ هسته Xray یا sing-box به انتخاب شما |
+| 1 | Trojan-Reality | تروجان مستقل با REALITY؛ هسته Xray یا sing-box به انتخاب شما |
 | 2 | TUIC | ‏TUIC v5 روی sing-box، ‏UDP، گواهی خودامضا |
 | 3 | AnyTLS | ‏AnyTLS روی sing-box، با REALITY |
 | 4 | SOCKS5 / Mixed | ‏SOCKS5 مستقل با احراز هویت؛ هسته به انتخاب شما |

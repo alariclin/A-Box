@@ -5184,6 +5184,48 @@ tr_msg() {
         fa:dp_prune_confirm) echo 'ادامه و حذف پشته‌های بالا را تأیید می‌کنید؟ [Y/N]: ' ;;
         zh-tw:dp_prune_confirm) echo '確認繼續並清理上述主堆疊？[Y/N]: ' ;;
         ja:dp_prune_confirm) echo '続行し、上記のスタックを削除しますか？[Y/N]: ' ;;
+        zh:mp_all_xhttp_remove_warn) echo '检测到旧四合一实例仍在运行 XHTTP 入站；本次重建为三合一后，该入站将被移除。' ;;
+        en:mp_all_xhttp_remove_warn) echo 'The existing 4-in-1 instance still runs an XHTTP inbound; rebuilding it as a 3-in-1 will remove that inbound.' ;;
+        ru:mp_all_xhttp_remove_warn) echo 'Существующий экземпляр «4 в 1» всё ещё обслуживает XHTTP-входящее подключение; перестройка в «3 в 1» удалит его.' ;;
+        fa:mp_all_xhttp_remove_warn) echo 'نمونهٔ موجود «۴ در ۱» هنوز ورودی XHTTP را اجرا می‌کند؛ بازسازی آن به‌صورت «۳ در ۱» آن ورودی را حذف خواهد کرد.' ;;
+        zh-tw:mp_all_xhttp_remove_warn) echo '偵測到舊四合一實例仍在執行 XHTTP 入站；本次重建為三合一後，該入站將被移除。' ;;
+        ja:mp_all_xhttp_remove_warn) echo '既存の 4-in-1 インスタンスは現在も XHTTP インバウンドを実行しています。これを 3-in-1 として再構築すると、そのインバウンドは削除されます。' ;;
+        zh:mp_all_xhttp_remove_detail) echo '将移除的入站：xhttp（VLESS-XHTTP-Reality），实际端口 %s，path %s，SNI %s。' ;;
+        en:mp_all_xhttp_remove_detail) echo 'Inbound to be removed: xhttp (VLESS-XHTTP-Reality), live port %s, path %s, SNI %s.' ;;
+        ru:mp_all_xhttp_remove_detail) echo 'Удаляемое входящее подключение: xhttp (VLESS-XHTTP-Reality), действующий порт %s, путь %s, SNI %s.' ;;
+        fa:mp_all_xhttp_remove_detail) echo 'ورودی حذف‌شونده: xhttp (VLESS-XHTTP-Reality)، درگاه فعال %s، مسیر %s، SNI برابر %s.' ;;
+        zh-tw:mp_all_xhttp_remove_detail) echo '將移除的入站：xhttp（VLESS-XHTTP-Reality），實際連接埠 %s，path %s，SNI %s。' ;;
+        ja:mp_all_xhttp_remove_detail) echo '削除されるインバウンド: xhttp（VLESS-XHTTP-Reality）、実際のポート %s、path %s、SNI %s。' ;;
+        zh:mp_all_xhttp_remove_link) echo '失效的客户端链接：VLESS-XHTTP-Reality 节点（端口 %s，type=xhttp，path %s）；重建后该节点在订阅与菜单 12 导出中不再出现，旧链接无法连接。' ;;
+        en:mp_all_xhttp_remove_link) echo 'Client link that will stop working: the VLESS-XHTTP-Reality node (port %s, type=xhttp, path %s); after the rebuild it no longer appears in the subscription or menu 12 export, and the old link cannot connect.' ;;
+        ru:mp_all_xhttp_remove_link) echo 'Ссылка клиента, которая перестанет работать: узел VLESS-XHTTP-Reality (порт %s, type=xhttp, путь %s); после перестройки он больше не появится в подписке и экспорте меню 12, а старая ссылка не подключится.' ;;
+        fa:mp_all_xhttp_remove_link) echo 'لینک کلاینتی که از کار می‌افتد: نود VLESS-XHTTP-Reality (درگاه %s، type=xhttp، مسیر %s)؛ پس از بازسازی دیگر در اشتراک و خروجی منوی ۱۲ ظاهر نمی‌شود و لینک قدیمی وصل نمی‌شود.' ;;
+        zh-tw:mp_all_xhttp_remove_link) echo '失效的用戶端連結：VLESS-XHTTP-Reality 節點（連接埠 %s，type=xhttp，path %s）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
+        ja:mp_all_xhttp_remove_link) echo '無効になるクライアントリンク: VLESS-XHTTP-Reality ノード（ポート %s、type=xhttp、path %s）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
+        zh:mp_all_xhttp_remove_confirm) echo '确认移除 XHTTP 入站并继续重建吗？取消后旧配置、旧链接、旧通路保持可用；确认后先备份再重建，失败可回滚。 [y/N] ' ;;
+        en:mp_all_xhttp_remove_confirm) echo 'Remove the XHTTP inbound and continue rebuilding? Cancelling keeps the old config, links and paths working; confirming backs up first, then rebuilds, and a failure rolls back. [y/N] ' ;;
+        ru:mp_all_xhttp_remove_confirm) echo 'Удалить XHTTP-входящее подключение и продолжить перестройку? Отмена сохранит старую конфигурацию, ссылки и маршруты; подтверждение сначала создаст резервную копию, затем перестроит, а при сбое выполнит откат. [y/N] ' ;;
+        fa:mp_all_xhttp_remove_confirm) echo 'ورودی XHTTP حذف و بازسازی ادامه یابد؟ لغو، پیکربندی و لینک‌ها و مسیرهای قدیمی را سالم نگه می‌دارد؛ تأیید ابتدا پشتیبان می‌گیرد، سپس بازسازی می‌کند و در صورت خطا بازمی‌گردد. [y/N] ' ;;
+        zh-tw:mp_all_xhttp_remove_confirm) echo '確認移除 XHTTP 入站並繼續重建嗎？取消後舊設定、舊連結、舊通路保持可用；確認後先備份再重建，失敗可回復。 [y/N] ' ;;
+        ja:mp_all_xhttp_remove_confirm) echo 'XHTTP インバウンドを削除して再構築を続けますか？キャンセルすると古い設定・リンク・経路はそのまま使えます。確認するとまずバックアップを取り、再構築し、失敗時はロールバックします。[y/N] ' ;;
+        zh:mp_all_xhttp_remove_kept) echo '已取消：旧四合一配置、链接与通路保持不变。' ;;
+        en:mp_all_xhttp_remove_kept) echo 'Cancelled: the old 4-in-1 config, links and paths are unchanged.' ;;
+        ru:mp_all_xhttp_remove_kept) echo 'Отменено: старая конфигурация «4 в 1», ссылки и маршруты не изменены.' ;;
+        fa:mp_all_xhttp_remove_kept) echo 'لغو شد: پیکربندی و لینک‌ها و مسیرهای قدیمی «۴ در ۱» بدون تغییر باقی ماندند.' ;;
+        zh-tw:mp_all_xhttp_remove_kept) echo '已取消：舊四合一設定、連結與通路保持不變。' ;;
+        ja:mp_all_xhttp_remove_kept) echo 'キャンセルしました。古い 4-in-1 の設定・リンク・経路は変更されていません。' ;;
+        zh:d6_live_kept) echo '重建默认端口取自当前运行配置：%s。' ;;
+        en:d6_live_kept) echo 'Rebuild defaults taken from the live config: %s.' ;;
+        ru:d6_live_kept) echo 'Порты по умолчанию для перестройки взяты из действующей конфигурации: %s.' ;;
+        fa:d6_live_kept) echo 'درگاه‌های پیش‌فرض بازسازی از پیکربندی فعال گرفته شد: %s.' ;;
+        zh-tw:d6_live_kept) echo '重建預設連接埠取自目前執行設定：%s。' ;;
+        ja:d6_live_kept) echo '再構築の既定ポートは現在の実行中設定から取得しました：%s。' ;;
+        zh:d6_live_fallback) echo '无法从当前运行配置确定 %s 端口，默认使用 %s；如需保留原端口，请手动输入。' ;;
+        en:d6_live_fallback) echo 'Could not determine the live %s port; defaulting to %s. Type the old port to keep it.' ;;
+        ru:d6_live_fallback) echo 'Не удалось определить действующий порт %s; используется значение по умолчанию %s. Чтобы сохранить прежний порт, введите его вручную.' ;;
+        fa:d6_live_fallback) echo 'نتوانستیم درگاه فعال %s را تعیین کنیم؛ مقدار پیش‌فرض %s استفاده می‌شود. برای حفظ درگاه قبلی، آن را دستی وارد کنید.' ;;
+        zh-tw:d6_live_fallback) echo '無法從目前執行設定確定 %s 連接埠，預設使用 %s；如需保留原連接埠，請手動輸入。' ;;
+        ja:d6_live_fallback) echo '現在の実行中設定から %s ポートを特定できませんでした。既定値 %s を使用します。元のポートを維持するには手動で入力してください。' ;;
         zh:dp_choice_prompt) echo '请选择 [1/2，N 取消]: ' ;;
         en:dp_choice_prompt) echo 'Choose [1/2, N to cancel]: ' ;;
         ru:dp_choice_prompt) echo 'Выберите [1/2, N - отмена]: ' ;;
@@ -7140,6 +7182,42 @@ tr_msg() {
         fa:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: فهرست «مستقیم وصل می‌شوند» در بالا، سازگاری با این ترکیب را تأیید نمی‌کند؛ پروژهٔ بالادستی sing-box سازوکار انتقال XHTTP ندارد؛ پیاده‌سازی XHTTP در Hiddify v5 در این بررسی به‌طور مفصل راستی‌آزمایی نشده است؛ Shadowrocket 2.2.93 از سازوکار انتقال XHTTP پشتیبانی می‌کند، اما این ترکیب در این بررسی در عمل آزمایش نشده است و صرفاً به‌صورت نظری انتظار می‌رود که از سد ML-KEM عبور کند.' ;;
         zh-tw:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: 不能把上方「可直連」名單當作對此組合的相容性確認；上游 sing-box 沒有 XHTTP 傳輸；本次未逐條核實 Hiddify v5 的 XHTTP 實作；Shadowrocket 2.2.93 支援 XHTTP 傳輸，但本次未實測此組合，僅理論上認為該組合不再受 ML-KEM 門檻阻擋。' ;;
         ja:reality_mlkem_notice_xhttp) echo 'XHTTP+REALITY: 上記の「直接接続可能」リストは、この組み合わせの互換性を確認したものではありません。上流の sing-box には XHTTP トランスポートがありません。Hiddify v5 の XHTTP 実装については、ここでは詳細に検証していません。Shadowrocket 2.2.93 は XHTTP トランスポートに対応していますが、この組み合わせでの実接続テストはここでは行っておらず、ML-KEM の障壁を越えられると理論上期待されるにとどまります。' ;;
+        zh:xhttp_menu_title) echo 'VLESS-XHTTP-Reality 部署方式' ;;
+        en:xhttp_menu_title) echo 'VLESS-XHTTP-Reality deployment form' ;;
+        ru:xhttp_menu_title) echo 'Форма развёртывания VLESS-XHTTP-Reality' ;;
+        fa:xhttp_menu_title) echo 'شکل استقرار VLESS-XHTTP-Reality' ;;
+        zh-tw:xhttp_menu_title) echo 'VLESS-XHTTP-Reality 部署方式' ;;
+        ja:xhttp_menu_title) echo 'VLESS-XHTTP-Reality デプロイ方式' ;;
+        zh:xhttp_menu_direct) echo '直连 Reality 部署' ;;
+        en:xhttp_menu_direct) echo 'Direct Reality deployment' ;;
+        ru:xhttp_menu_direct) echo 'Прямое развёртывание Reality' ;;
+        fa:xhttp_menu_direct) echo 'استقرار مستقیم Reality' ;;
+        zh-tw:xhttp_menu_direct) echo '直連 Reality 部署' ;;
+        ja:xhttp_menu_direct) echo '直接 Reality デプロイ' ;;
+        zh:xhttp_menu_cdn) echo 'CDN Full (strict) 部署' ;;
+        en:xhttp_menu_cdn) echo 'CDN Full (strict) deployment' ;;
+        ru:xhttp_menu_cdn) echo 'Развёртывание CDN Full (strict)' ;;
+        fa:xhttp_menu_cdn) echo 'استقرار CDN Full (strict)' ;;
+        zh-tw:xhttp_menu_cdn) echo 'CDN Full (strict) 部署' ;;
+        ja:xhttp_menu_cdn) echo 'CDN Full (strict) デプロイ' ;;
+        zh:xhttp_menu_back) echo '返回' ;;
+        en:xhttp_menu_back) echo 'Back' ;;
+        ru:xhttp_menu_back) echo 'Назад' ;;
+        fa:xhttp_menu_back) echo 'بازگشت' ;;
+        zh-tw:xhttp_menu_back) echo '返回' ;;
+        ja:xhttp_menu_back) echo '戻る' ;;
+        zh:xhttp_menu_prompt) echo '请选择 [0-2]：' ;;
+        en:xhttp_menu_prompt) echo 'Select [0-2]: ' ;;
+        ru:xhttp_menu_prompt) echo 'Выберите [0–2]: ' ;;
+        fa:xhttp_menu_prompt) echo 'انتخاب [۰ تا ۲]: ' ;;
+        zh-tw:xhttp_menu_prompt) echo '請選擇 [0-2]：' ;;
+        ja:xhttp_menu_prompt) echo '選択してください [0-2]: ' ;;
+        zh:xhttp_cdn_unavailable) echo 'CDN Full (strict) 部署尚未开放：需要一个 Cloudflare 托管域名（橙云）作回源验证，目前没有可用的受控域名；直连 Reality 是当前唯一可执行的 XHTTP 部署方式。' ;;
+        en:xhttp_cdn_unavailable) echo 'CDN Full (strict) deployment is not available yet: it needs a Cloudflare-managed domain (orange cloud) for origin verification, and no controlled domain is available; Direct Reality is currently the only deployable XHTTP form.' ;;
+        ru:xhttp_cdn_unavailable) echo 'Развёртывание CDN Full (strict) пока недоступно: для проверки источника требуется домен, управляемый Cloudflare (оранжевое облако), а доступного контролируемого домена нет; прямое развёртывание Reality — сейчас единственная доступная форма XHTTP.' ;;
+        fa:xhttp_cdn_unavailable) echo 'استقرار CDN Full (strict) هنوز در دسترس نیست: برای راستی‌آزمایی مبدأ به دامنه‌ای تحت مدیریت Cloudflare (ابر نارنجی) نیاز است و دامنهٔ تحت کنترل در دسترس نیست؛ استقرار مستقیم Reality در حال حاضر تنها شکل قابل‌اجرای XHTTP است.' ;;
+        zh-tw:xhttp_cdn_unavailable) echo 'CDN Full (strict) 部署尚未開放：需要一個 Cloudflare 託管網域（橙雲）作回源驗證，目前沒有可用的受控網域；直連 Reality 是目前唯一可執行的 XHTTP 部署方式。' ;;
+        ja:xhttp_cdn_unavailable) echo 'CDN Full (strict) デプロイはまだ利用できません。オリジン検証のため Cloudflare 管理ドメイン（オレンジクラウド）が必要ですが、利用可能な管理対象ドメインがありません。直接 Reality が現在唯一実行可能な XHTTP 方式です。' ;;
         zh:reality_mlkem_notice_unverified) echo '未核实：Stash 是否支持 ML-KEM 尚无公开证据；Streisand、V2Box 按内置 Xray 内核版本推断能连，未见针对 v26.11.9 的实测。' ;;
         en:reality_mlkem_notice_unverified) echo 'Not verified: no public evidence whether Stash supports ML-KEM; Streisand and V2Box are inferred to connect from their bundled Xray-core versions, with no live test against v26.11.9.' ;;
         ru:reality_mlkem_notice_unverified) echo 'Не проверено: нет открытых данных о поддержке ML-KEM в Stash; Streisand и V2Box, по версии встроенного Xray-core, предположительно подключаются, но живой проверки на v26.11.9 нет.' ;;
@@ -18414,6 +18492,57 @@ deployment_evidence_exists() {
     return 1
 }
 
+# MENU-PORT (fix-menu-port-20261128, Q2): rebuilding an old xray 4-in-1
+# (MODE=ALL) as the new 3-in-1 removes its XHTTP inbound. The decision
+# must rest on the LIVE config, never on MODE alone and never on a
+# leftover XHTTP_PORT in .env: only a live xhttp inbound earns this
+# prompt. No live inbound -> no-op (the ordinary replacement prompt
+# above still applies). Default is NO: a failed read (non-interactive
+# / EOF) refuses, and so does any answer other than an explicit y.
+# Cancelling aborts before any snapshot or transaction, so the old
+# config, links and paths stay usable. Confirming only lets the normal
+# deploy proceed: it still snapshots first, verifies the new config
+# (xray run -test), starts the service, and only then prunes rules and
+# exports; a failure rolls back. The old inbound is never auto-moved
+# to the menu 18 standalone XHTTP entry (coexistence unproven).
+xray_all_xhttp_removal_confirm() {
+    local _next_core="$1" _next_mode="$2"
+    [[ "$_next_core" == 'xray' ]] || return 0
+    case "$_next_mode" in *XHTTP*) return 0 ;; esac
+    [[ "${CORE:-}" == 'xray' ]] || return 0
+    case "${MODE:-}" in *ALL*) : ;; *) return 0 ;; esac
+    command -v jq >/dev/null 2>&1 || return 0
+    declare -F list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    list_xhttp_live_uuids >/dev/null 2>&1 || return 0
+    local _cfg='' _port='' _path='' _sni='' _jq_cfg=''
+    _cfg=$(users_cfg_of xray 2>/dev/null) || return 0
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || return 0
+    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; return 0; fi
+    _port=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .port // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _path=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.xhttpSettings.path // "/xhttp"' "$_jq_cfg" 2>/dev/null | head -n 1)
+    _sni=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.realitySettings.serverNames[0] // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    rm -f -- "$_jq_cfg"
+    [[ -n "$_port" ]] || return 0
+    [[ -n "$_path" ]] || _path='/xhttp'
+    [[ -n "$_sni" ]] || _sni='-'
+    msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_warn)${NC}"
+    msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
+    msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+    if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
+        # MENU-PORT fix1 (20261128): the operator confirmed converting an
+        # old xray 4-in-1 to the new 3-in-1. Record it so deploy_xray can
+        # carry the old .env wizard ports into the rebuild; every no-op
+        # pass through this function (not xray, XHTTP mode, no old ALL,
+        # no live XHTTP) leaves the flag unset, and a fresh install keeps
+        # stock defaults.
+        _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=1
+        return 0
+    fi
+    die "$(tr_msg mp_all_xhttp_remove_kept)"
+    return 1
+}
+
 confirm_deployment_replacement() {
     local next_core="$1" next_mode="$2" answer current="none" active_rc=1 _other_stacks='' _next_norm='' _c='' _answer2=''
     ABOX_PRESERVE_STANDALONE=0
@@ -18489,6 +18618,11 @@ confirm_deployment_replacement() {
         1) ;;
         *) is_yes "$answer" || { die "$(tr_msg dp_cancelled)"; return 1; } ;;
     esac
+    # MENU-PORT (fix-menu-port-20261128, Q2): an old xray 4-in-1 whose
+    # live config still runs XHTTP earns one more explicit confirmation
+    # before a rebuild/replacement drops that inbound. Runs after the
+    # general replacement choice, before any modification.
+    xray_all_xhttp_removal_confirm "$next_core" "$next_mode" || return 1
     export ABOX_PRESERVE_STANDALONE
     return 0
 }
@@ -23335,6 +23469,45 @@ setup_shortcut() {
     # shortcut failure never fails the install: shortcut_ensure already
     # reports the direct launch path (bash /etc/ddr/A-Box.sh).
     shortcut_ensure || true
+}
+
+# d-7/item1: restore-only shortcut repair. Return-based ONLY: this
+# function must never terminate the calling shell, so the restore gate
+# (and the rollback inner behind it) always gets a return status it
+# can record as abort-stage: restore.
+# Backup contract: a backup never contains A-Box.sh (backup excludes
+# it and restore_abox_directory preserves the live file), so the only
+# legitimate source is the live persisted file. The invoking script
+# is never the product here: a test driver, a piped invocation, or
+# any other launcher must not become the persisted script, and a
+# missing/invalid persisted script fails the restore instead of
+# silently passing or installing the invoker. Directory safety is
+# checked with return-based helpers only; the directory was already
+# ensured earlier in the same restore, so a broken directory here is
+# a failure, not something to repair mid-restore.
+restore_shortcut_from_restored_script() {
+    local _persisted="${ABOX_DIR}/A-Box.sh" _uid
+    if [[ ! -d "$ABOX_DIR" || -L "$ABOX_DIR" ]]; then
+        printf '%s\n' 'restore shortcut: A-Box directory is not a safe regular directory.' >&2
+        return 1
+    fi
+    path_owned_by_root "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory is not root-owned.' >&2; return 1; }
+    path_mode_has_no_group_other_write "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory permissions are unsafe.' >&2; return 1; }
+    if [[ ! -f "$_persisted" || -L "$_persisted" ]]; then
+        printf '%s\n' 'restore shortcut: no persisted A-Box script to restore from (a backup carries none).' >&2
+        return 1
+    fi
+    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' 'restore shortcut: persisted A-Box script failed validation; refusing to persist the invoking script.' >&2; return 1; }
+    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' 'restore shortcut: persisted A-Box script owner lookup failed.' >&2; return 1; }
+    if [[ "$_uid" != 0 ]]; then
+        chown 0:0 -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script owner repair failed.' >&2; return 1; }
+    fi
+    if ! path_mode_has_no_group_other_write "$_persisted"; then
+        chmod go-w -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script permission repair failed.' >&2; return 1; }
+    fi
+    chmod +x -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script executable-bit repair failed.' >&2; return 1; }
+    shortcut_ensure || true
+    return 0
 }
 validate_downloaded_asset() {
     local asset_name="$1" f="${2:-/tmp/$1}" magic=''
@@ -28704,19 +28877,169 @@ _apply_ss_whitelist_txn() {
     done
     enforce_ss_whitelist_order "$SS_PORT" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
 }
+
+# D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
+# its LIVE value. Reads only the deploying core's own live config: xray
+# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
+# falls back to its stream network, the same classification as
+# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
+# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
+# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
+# not a single port, so it never maps to HY2_BASE_PORT). A live value
+# is used only when it is a valid, non-reserved port and the mapping is
+# unambiguous (exactly one distinct port per protocol). Anything else
+# falls through to the recorded .env value, then to the stock default,
+# with an explicit warning whenever live evidence for a port was
+# present but rejected (invalid / reserved / ambiguous / hop range).
+# Never dies and never calls die(): every failure leaves that
+# ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
+# recomputes ABOX_REBUILD_* from the current .env wherever live gave
+# nothing (the callers' conversion / orphan values come from the same
+# .env, so recomputing them is identical, and no stale value can leak
+# into a later menu choice). Called from pre_install_setup
+# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
+# stock. Retained ports are claimed first (live, then .env); the
+# fallback is always the fixed stock default, never an auto-picked
+# free port -- a stock default that collides with a retained port is
+# caught by the whole-group check_selected_ports_free, which dies
+# explicitly instead of silently moving a service.
+_rebuild_load_live_port_defaults() {
+    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    # --- live JSON configs (xray / sing-box) ---
+    case "$core" in
+        xray|singbox)
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
+            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+                _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
+                if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
+                    if [[ "$core" == 'xray' ]]; then
+                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                    else
+                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                    fi
+                    _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
+                    while read -r _cv _cp; do
+                        [[ -n "$_cv" && -n "$_cp" ]] || continue
+                        case "$_cv" in
+                            VLESS) _live_vless+=("$_cp") ;;
+                            XHTTP) _live_xhttp+=("$_cp") ;;
+                            HY2) _live_hy2+=("$_cp") ;;
+                            SS) _live_ss+=("$_cp") ;;
+                        esac
+                    done <<< "$_ports"
+                fi
+                rm -f -- "$_jq_cfg" 2>/dev/null || true
+            fi
+            ;;
+    esac
+    # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
+    if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
+        _cfg=$(users_cfg_of hy2 2>/dev/null || true)
+        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+            while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
+                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                _hy2_val="${_hy2_line#*:}"
+                _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
+                _hy2_q="${_hy2_val:0:1}"
+                if [[ "$_hy2_q" == '"' || "$_hy2_q" == "'" ]]; then
+                    _hy2_val="${_hy2_val:1}"
+                    _hy2_val="${_hy2_val%%"$_hy2_q"*}"
+                else
+                    _hy2_val="${_hy2_val%%#*}"
+                    _hy2_val="${_hy2_val%"${_hy2_val##*[![:space:]]}"}"
+                fi
+                if [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)$ ]]; then
+                    _live_hy2+=("${BASH_REMATCH[2]}")
+                elif [[ "$_hy2_val" =~ ^([^:]*|\[[^]]+\]):([0-9]+)-([0-9]+)$ ]]; then
+                    # Hop range: the listen spec is a range, not the base
+                    # port -- record rejected evidence so the fallback
+                    # warns instead of silently taking the stock default.
+                    _bad+=("HY2")
+                fi
+            done < "$_cfg" 2>/dev/null || true
+        fi
+    fi
+    # --- resolve each class: live (valid + unambiguous) wins ---
+    for _class in VLESS XHTTP HY2 SS; do
+        case "$_class" in
+            VLESS) _distinct=$(printf '%s\n' "${_live_vless[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            XHTTP) _distinct=$(printf '%s\n' "${_live_xhttp[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            HY2) _distinct=$(printf '%s\n' "${_live_hy2[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+            SS) _distinct=$(printf '%s\n' "${_live_ss[@]}" 2>/dev/null | awk 'NF && !seen[$0]++' | tr '\n' ' ') ;;
+        esac
+        _n=$(printf '%s' "$_distinct" | wc -w)
+        if (( _n == 1 )); then
+            _want="${_distinct// /}"
+            if valid_port "$_want" && ! is_reserved_port "$_want"; then
+                case "$_class" in
+                    VLESS) ABOX_LIVE_VLESS_PORT="$_want" ;;
+                    XHTTP) ABOX_LIVE_XHTTP_PORT="$_want" ;;
+                    HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
+                    SS) ABOX_LIVE_SS_PORT="$_want" ;;
+                esac
+                _kept+="${_kept:+, }${_class} ${_want}"
+            else
+                _bad+=("$_class")
+            fi
+        elif (( _n > 1 )); then
+            _bad+=("$_class")
+        fi
+    done
+    # --- .env fallback: recomputed from the current .env on every call
+    # (never only-when-unset: deploy_official_hy2 never clears
+    # ABOX_REBUILD_*, so an only-when-unset fill would let a stale value
+    # shadow a newer .env in a later menu choice of the same process).
+    # Only where live gave nothing; the callers' conversion / orphan
+    # values come from the same .env, so recomputing them is identical.
+    if [[ -n "${ABOX_ENV:-}" ]]; then
+        _env_vals=$(load_abox_env "$ABOX_ENV" >/dev/null 2>&1; printf '%s|%s|%s|%s' "${VLESS_PORT:-}" "${XHTTP_PORT:-}" "${HY2_BASE_PORT:-}" "${SS_PORT:-}")
+        IFS='|' read -r _env_v _env_x _env_h _env_s <<< "$_env_vals"
+        if [[ -z "${ABOX_LIVE_VLESS_PORT:-}" ]]; then if valid_port "${_env_v:-}" && ! is_reserved_port "$_env_v"; then ABOX_REBUILD_VLESS_PORT="$_env_v"; else unset ABOX_REBUILD_VLESS_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
+        if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    fi
+    export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
+    if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    if (( ${#_bad[@]} > 0 )); then
+        for _b in "${_bad[@]}"; do
+            case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
+        done
+        for _b in "${_bad_u[@]}"; do
+            case "$_b" in
+                VLESS) _eff="${ABOX_LIVE_VLESS_PORT:-${ABOX_REBUILD_VLESS_PORT:-443}}" ;;
+                XHTTP) _eff="${ABOX_LIVE_XHTTP_PORT:-${ABOX_REBUILD_XHTTP_PORT:-2053}}" ;;
+                HY2) _eff="${ABOX_LIVE_HY2_BASE_PORT:-${ABOX_REBUILD_HY2_BASE_PORT:-443}}" ;;
+                SS) _eff="${ABOX_LIVE_SS_PORT:-${ABOX_REBUILD_SS_PORT:-8443}}" ;;
+            esac
+            msg "${YELLOW}$(tprintf d6_live_fallback "$_b" "$_eff")${NC}"
+        done
+    fi
+    return 0
+}
 pre_install_setup() {
     local CORE_IN=$1 MODE_IN=$2
     reset_protocol_vars
-    local DEF_V_PORT=443 DEF_X_PORT=8443 DEF_H_PORT=443 DEF_S_PORT=2053
-    # F3 B2: confirmed-rebuild defaults from the old .env. Each value
+    # D-6 (fix-menu-port-20261128): load live port defaults for any
+    # rebuild before the DEF lines below; never fails the wizard.
+    _rebuild_load_live_port_defaults "$CORE_IN"
+    local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
+    # D-6: rebuild defaults prefer the LIVE port, then the recorded
+    # .env value (ABOX_REBUILD_*), then the stock default. Each value
     # is validated (numeric port, not reserved) before it may replace
     # the stock default; an invalid value keeps the stock default, so
-    # a bad old .env can never break the wizard. These variables are
-    # cleared by the caller right after pre_install_setup returns.
-    if [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
-    if [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
+    # a bad live config or a bad old .env can never break the wizard.
+    # ABOX_REBUILD_* are cleared by the caller right after
+    # pre_install_setup returns; ABOX_LIVE_* are reassigned on every
+    # call of the loader above, so no stale value can leak.
+    if [[ -n "${ABOX_LIVE_VLESS_PORT:-}" ]] && valid_port "$ABOX_LIVE_VLESS_PORT" && ! is_reserved_port "$ABOX_LIVE_VLESS_PORT"; then DEF_V_PORT="$ABOX_LIVE_VLESS_PORT"; elif [[ -n "${ABOX_REBUILD_VLESS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_VLESS_PORT" && ! is_reserved_port "$ABOX_REBUILD_VLESS_PORT"; then DEF_V_PORT="$ABOX_REBUILD_VLESS_PORT"; fi
+    if [[ -n "${ABOX_LIVE_XHTTP_PORT:-}" ]] && valid_port "$ABOX_LIVE_XHTTP_PORT" && ! is_reserved_port "$ABOX_LIVE_XHTTP_PORT"; then DEF_X_PORT="$ABOX_LIVE_XHTTP_PORT"; elif [[ -n "${ABOX_REBUILD_XHTTP_PORT:-}" ]] && valid_port "$ABOX_REBUILD_XHTTP_PORT" && ! is_reserved_port "$ABOX_REBUILD_XHTTP_PORT"; then DEF_X_PORT="$ABOX_REBUILD_XHTTP_PORT"; fi
+    if [[ -n "${ABOX_LIVE_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_LIVE_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_LIVE_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_LIVE_HY2_BASE_PORT"; elif [[ -n "${ABOX_REBUILD_HY2_BASE_PORT:-}" ]] && valid_port "$ABOX_REBUILD_HY2_BASE_PORT" && ! is_reserved_port "$ABOX_REBUILD_HY2_BASE_PORT"; then DEF_H_PORT="$ABOX_REBUILD_HY2_BASE_PORT"; fi
+    if [[ -n "${ABOX_LIVE_SS_PORT:-}" ]] && valid_port "$ABOX_LIVE_SS_PORT" && ! is_reserved_port "$ABOX_LIVE_SS_PORT"; then DEF_S_PORT="$ABOX_LIVE_SS_PORT"; elif [[ -n "${ABOX_REBUILD_SS_PORT:-}" ]] && valid_port "$ABOX_REBUILD_SS_PORT" && ! is_reserved_port "$ABOX_REBUILD_SS_PORT"; then DEF_S_PORT="$ABOX_REBUILD_SS_PORT"; fi
     local INPUT_H_DOMAIN INPUT_H_HOP INPUT_SS_WL INPUT_KA ip prompt proto holder check_rc
     local -a ss_whitelist_ips=()
     local HAS_VISION=false HAS_XHTTP=false HAS_HY2=false HAS_SS=false
@@ -28735,12 +29058,14 @@ pre_install_setup() {
         *) L_GLOBAL=$(proto_label '全局') ;;
     esac
     [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_VISION=true
-    [[ "$CORE_IN" == 'xray' && ( "$MODE_IN" == *'XHTTP'* || "$MODE_IN" == *'ALL'* ) ]] && HAS_XHTTP=true
+    [[ "$CORE_IN" == 'xray' && "$MODE_IN" == *'XHTTP'* ]] && HAS_XHTTP=true
     [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && HAS_HY2=true
     [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && HAS_SS=true
 
-    # Xray ALL: Vision TCP 443 + XHTTP TCP 8443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053.
-    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 2053. XHTTP is intentionally excluded.
+    # Xray ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443.
+    # XHTTP is deployed only by the standalone XHTTP entry (menu 18),
+    # never as part of ALL (MENU-PORT: menu 5 is a 3-in-1).
+    # sing-box ALL: Vision TCP 443 + HY2 UDP 443 + SS-2022 TCP/UDP 8443. XHTTP is intentionally excluded.
 
     INGRESS_IF=$(get_active_interface)
     [[ -z "$INGRESS_IF" ]] && die "$(tr_msg pi_no_iface)"
@@ -29033,12 +29358,13 @@ build_xray_config() {
         --rawfile pk <(printf '%s' "${PK:-}") \
         --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
         --argjson vport "${VLESS_PORT:-443}" \
-        --argjson xport "${XHTTP_PORT:-8443}" \
-        --argjson ssport "${SS_PORT:-2053}" \
+        --argjson xport "${XHTTP_PORT:-2053}" \
+        --argjson ssport "${SS_PORT:-8443}" \
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -29077,9 +29403,9 @@ build_xray_config() {
            + (if $sock == null then {} else {streamSettings:{sockopt:$sock}} end));
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
-        | if ($mode|contains("XHTTP")) or ($mode|contains("ALL")) then . + [xhttp] else . end
-        | if $enc_dec != "" and $evport != 0 and (($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") then . + [vision_enc] else . end
-        | if $enc_dec != "" and $encxport != 0 and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -30004,7 +30330,7 @@ build_singbox_config() {
         --arg v_sni "${VISION_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --arg x_sni "${XHTTP_SNI:-${VLESS_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}" \
         --rawfile pk <(printf '%s' "${PK:-}") --rawfile sid <(printf '%s' "${SHORT_ID:-}") \
-        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-2053}" \
+        --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
         --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
@@ -32603,6 +32929,97 @@ EOF_SVC
     return 0
 }
 
+# D1 (fix-226-d1): merged-config port-collision gate for the Trojan
+# standalone deploys. Prompt validation only sees live listeners
+# (port_is_free via ss), so when the service is stopped it accepts a
+# port the live config already serves; the tag-only merge then writes
+# two inbounds on the same address/port, `xray run -test` does not
+# bind and passes, and the restart serves both (traffic is split
+# between them). Check the merged file before any write: two
+# inbounds collide when their listen addresses overlap, their L4
+# transport matches, and their ports are equal. TCP and UDP are
+# independent port spaces (TCP/443 + UDP/443 is fine). Listen overlap
+# follows real bind semantics (socket probe, Linux, no SO_REUSEPORT):
+# 0.0.0.0 covers every IPv4 address (including 127.0.0.1), :: is a
+# dual-stack wildcard (v6only=0) covering IPv4 and IPv6 alike, and
+# two distinct specific addresses do not overlap. A missing listen
+# defaults to the core wildcard (xray 0.0.0.0, sing-box ::).
+# Transports follow the #226 matrix probe: xray shadowsocks (or
+# settings.network tcp,udp) serves tcp+udp, kcp/quic ride udp,
+# everything else tcp; sing-box hysteria2/tuic ride udp, shadowsocks
+# tcp+udp, an explicit .network list wins, everything else tcp.
+# Inbounds without a numeric port are skipped (nothing to judge;
+# run -test / sing-box check remains the backstop for those).
+_abox_listen_overlaps() {
+    local a="${1:-}" b="${2:-}" _other
+    [[ "$a" == localhost ]] && a='127.0.0.1'
+    [[ "$b" == localhost ]] && b='127.0.0.1'
+    [[ "$a" == "$b" ]] && return 0
+    # :: is a dual-stack wildcard: overlaps every address.
+    [[ "$a" == '::' || "$b" == '::' ]] && return 0
+    # 0.0.0.0 is the IPv4 wildcard: overlaps any IPv4 address only.
+    if [[ "$a" == '0.0.0.0' || "$b" == '0.0.0.0' ]]; then
+        _other="$a"
+        [[ "$a" == '0.0.0.0' ]] && _other="$b"
+        case "$_other" in
+            *:* ) return 1 ;;
+            * ) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# check_merged_inbounds_no_port_conflict <merged-config> <core>
+# rc 0: no two inbounds share (overlapping listen, transport, port).
+# rc 1: collision found (details on stderr) or the file is unreadable.
+check_merged_inbounds_no_port_conflict() {
+    local cfg="${1:-}" core="${2:-xray}" rows=''
+    local -a _seen=()
+    local _nseen=0 _i _tag _listen _net _port _etag _elisten _enet _eport
+    case "$core" in
+        xray|sing-box) ;;
+        *) printf 'check_merged_inbounds_no_port_conflict: unknown core %s\n' "$core" >&2; return 1 ;;
+    esac
+    [[ -f "$cfg" && ! -L "$cfg" ]] || { printf 'check_merged_inbounds_no_port_conflict: unreadable config %s\n' "$cfg" >&2; return 1; }
+    if [[ "$core" == xray ]]; then
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "0.0.0.0") as $listen
+            | (.port // empty) as $port
+            | select($port | type == "number")
+            | (if .protocol == "shadowsocks" or (.settings.network // "") == "tcp,udp" then ["tcp","udp"]
+               elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"]
+               elif (.streamSettings.network // "tcp") == "domainsocket" then []
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    else
+        rows=$(jq -r '.inbounds[]?
+            | (.tag // "?") as $tag
+            | (.listen // "::") as $listen
+            | (.listen_port // empty) as $port
+            | select($port | type == "number")
+            | (if (.network // "") != "" then (.network | split(","))
+               elif .type == "hysteria2" or .type == "tuic" then ["udp"]
+               elif .type == "shadowsocks" then ["tcp","udp"]
+               else ["tcp"] end)[] as $net
+            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+    fi
+    while IFS="$(printf '\t')" read -r _tag _listen _net _port; do
+        [[ -n "$_tag" && -n "$_net" && -n "$_port" ]] || continue
+        for (( _i = 0; _i < _nseen; _i++ )); do
+            IFS='|' read -r _etag _elisten _enet _eport <<< "${_seen[$_i]}"
+            [[ "$_enet" == "$_net" && "$_eport" == "$_port" ]] || continue
+            if _abox_listen_overlaps "$_listen" "$_elisten"; then
+                printf 'Port conflict: inbound "%s" (%s/%s/%s) collides with inbound "%s" (%s/%s/%s); refusing to write the merged config.\n' "$_tag" "$_listen" "$_net" "$_port" "$_etag" "$_elisten" "$_enet" "$_eport" >&2
+                return 1
+            fi
+        done
+        _seen[$_nseen]="$_tag|$_listen|$_net|$_port"
+        _nseen=$((_nseen + 1))
+    done <<< "$rows"
+    return 0
+}
+
 deploy_xray_trojan_landing() {
     local port pass sni pk pbk sid cfg='/usr/local/etc/xray/config.json'
     local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
@@ -32787,6 +33204,12 @@ deploy_xray_trojan_landing() {
         # H-07: enforce the loopback guard on the merged config before
         # validation; refuse to install an unguarded config.
         xray_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+        # D1: refuse a merged config with two inbounds on the same
+        # (listen, transport, port) -- the prompt only sees live
+        # listeners, so a stopped service would otherwise let a
+        # duplicate 443 through to the restart. Runs before run -test
+        # (which does not bind and cannot catch this).
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
         if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
             msg "${RED}$(tr_msg deploy_xray_trojan_landing_config_check_failed)${NC}"
             XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
@@ -33042,6 +33465,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1: same merged-config port-collision gate as the Xray Trojan
+    # deploy (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -39283,7 +39711,15 @@ deploy_xray() {
     load_optional_abox_env_or_die
     light_preflight_check
     if [[ "$MODE_IN" == *'ALL'* ]]; then residue_takeover_plan xray hysteria || return 1; assert_no_foreign_core_conflicts xray hysteria; else residue_takeover_plan xray || return 1; assert_no_foreign_core_conflicts xray; fi
+    # MENU-PORT fix1 (20261128): reset the conversion flag for this deploy;
+    # only the removal confirmation inside confirm_deployment_replacement
+    # may set it. When set, load the old .env wizard ports right here --
+    # before the snapshot/transaction and before pre_install_setup, while
+    # the old .env is still intact. Fresh installs and unconfirmed
+    # rebuilds keep stock defaults.
+    _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=0
     confirm_deployment_replacement xray "$MODE_IN"
+    if [[ "${_XRAY_ALL_XHTTP_REMOVAL_CONFIRMED:-0}" == '1' ]]; then _xray_all_load_rebuild_port_defaults; fi
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || return 1
     if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || return 1; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || return 1; fi
     residue_takeover_clear || { deployment_transaction_rollback; return 1; }
@@ -39299,7 +39735,8 @@ deploy_xray() {
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
         vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
     fi
-    pre_install_setup xray "$MODE_IN" || { deployment_transaction_rollback; return 1; }
+    pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
+    _f3_clear_rebuild_wizard_defaults
     abox_fetch_guard_start "xray ${MODE_IN}"
     release_ports
     get_architecture
@@ -39434,7 +39871,7 @@ EOF_SVC
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
     if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -39743,6 +40180,25 @@ _f3_clear_rebuild_wizard_defaults() {
     return 0
 }
 
+# MENU-PORT fix1 (20261128): old-xray-ALL -> new-3-in-1 rebuild port
+# carry-over. Ports-only on purpose, NOT _f3_load_rebuild_wizard_defaults:
+# that loader also carries ABOX_REBUILD_SNI_ONCE (Vision SNI is freshly
+# auto-selected on rebuild, never carried) and ABOX_REBUILD_XHTTP_PORT
+# (XHTTP is the inbound being removed; it must not come back). Vision /
+# Hy2 / SS ports are validated at the use site (pre_install_setup:
+# valid_port + !is_reserved_port); a missing, illegal or reserved old
+# value keeps the stock default (SS 8443). Only called from deploy_xray
+# after a confirmed 4-in-1 -> 3-in-1 conversion, and cleared by the
+# caller (_f3_clear_rebuild_wizard_defaults) right after pre_install_setup.
+_xray_all_load_rebuild_port_defaults() {
+    load_abox_env "$ABOX_ENV" >/dev/null 2>&1 || return 0
+    [[ -n "${VLESS_PORT:-}" ]] && ABOX_REBUILD_VLESS_PORT="$VLESS_PORT"
+    [[ -n "${HY2_BASE_PORT:-}" ]] && ABOX_REBUILD_HY2_BASE_PORT="$HY2_BASE_PORT"
+    [[ -n "${SS_PORT:-}" ]] && ABOX_REBUILD_SS_PORT="$SS_PORT"
+    export ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT
+    return 0
+}
+
 singbox_orphan_banner_report() {
     # Menu-banner orphan report (read-only; never rebuilds). Prints at
     # most one line, only when the verdict is not none.
@@ -39997,7 +40453,7 @@ EOF_SVC
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
     if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-8443}" || true; fi
+    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -50040,25 +50496,47 @@ users_link_combo() {
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-2053}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         # D-leg (VLESS native encryption, opt-in): same profiles as
         # vision/xhttp above, but encryption=<client descriptor> and
         # the ENC port. Xray-only; the compatible link stays untouched.
         vision-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 pair (E1: :-443 and :-8443 must be deleted as a pair;
+            # S4a proves the :-443 guess fires a wrong link when the
+            # live inbound has no .port and env is unset). Same rule as
+            # xhttp-enc: live port wins over env, both levels must be a
+            # valid 1..65535 port, otherwise skip this one link
+            # (return 1, print nothing). The vision-enc skip selftest
+            # itself belongs to the B variant leg, not this leg.
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_PORT:-}"; then port="${VLESS_ENC_PORT}";
+            else return 1; fi
             local sni="${VISION_SNI:-${VLESS_SNI:-}}"
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         xhttp-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 (xhttp-enc only): the live port wins over the env
+            # value, and both levels must be a valid 1..65535 port.
+            # With neither usable, skip this one link (return 1, print
+            # nothing) -- never guess a port: the old :-8443 fallback
+            # pointed the client at the SS-2022 listener. Callers
+            # already skip a single failed link and keep the others
+            # (subscription export skips and continues; menu 12 shows
+            # no-link for that tag only).
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_XHTTP_PORT:-}"; then port="${VLESS_ENC_XHTTP_PORT}";
+            else return 1; fi
             local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
             local xpath=''
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -50067,7 +50545,7 @@ users_link_combo() {
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
-                "$(uri_host "$ip")" "${port:-${SS_PORT:-2053}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -62481,7 +62959,12 @@ regenerate_runtime_assets_after_restore() {
             return 1
         fi
     done
-    setup_shortcut || return 1
+    # d-7/item1: restore-only shortcut repair. The invoking script is
+    # never the product on a restore path (a test driver has no
+    # main-entry line and must not be validated or persisted); the
+    # persisted canonical script is validated instead, and any failure
+    # returns here so the restore gate can record it.
+    restore_shortcut_from_restored_script || return 1
     # L8: cron is restored from the backup, not rebuilt from defaults.
     # restore_abox_cron_from_backup installs exactly the blocks the
     # backup carries (or none) in one merge; a missing/invalid backup
@@ -63183,7 +63666,10 @@ PY_LATEST_BACKUP
         shortcut_is_managed_path "$path" && continue
         restore_auxiliary_path_from_backup "$root" "$path" || { msg "restore gate failed: restore-aux (work preserved at $work)" >&2; return 1; }
     done <<< "$aux_paths"
-    regenerate_runtime_assets_after_restore "$root" >/dev/null 2>&1 || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
+    # d-7/item1: drop stdout only. stderr stays visible so a restore
+    # helper failure (and its reason) reaches the log and the gate
+    # instead of vanishing into /dev/null with the driver.
+    regenerate_runtime_assets_after_restore "$root" >/dev/null || { msg "restore gate failed: regen-assets (work preserved at $work)" >&2; return 1; }
     validate_restored_zram_state
     apply_native_firewall_rules_from_state >/dev/null 2>&1 || { msg "restore gate failed: native-fw (work preserved at $work)" >&2; return 1; }
     backend=$(cat "$work/meta/firewall.backend" 2>/dev/null || echo iptables); [[ "$backend" == iptables ]] || mode=special
@@ -70515,6 +71001,7 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -70526,6 +71013,7 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -70537,6 +71025,7 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -70548,6 +71037,7 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -70559,6 +71049,7 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -70570,11 +71061,12 @@ other_protocols_menu() {
             msg "${CYAN}5.${NC}  ShadowTLS (sing-box)"
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
+            msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
-    local op_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-7]: ' ;; ru) select_prompt='Выберите [0–7]: ' ;; fa) select_prompt='انتخاب [۰ تا ۷]: ' ;; ja) select_prompt='選択してください [0-7]: ' ;; zh-tw) select_prompt='請選擇 [0-7]：' ;; *) select_prompt='请选择 [0-7]：' ;; esac
+    local op_choice select_prompt _xhttp_choice
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -70585,6 +71077,29 @@ other_protocols_menu() {
         5) deploy_with_instance_choice sing-box shadowtls-in deploy_singbox_shadowtls; pause_return ;;
         6) argo_menu ;;
         7) deploy_with_instance_choice sing-box snell-in deploy_singbox_snell; pause_return ;;
+        8) # MENU-PORT: XHTTP deployment-form submenu. The form is a
+           # deployment form, not xhttpSettings.mode. Direct Reality
+           # deploys through the existing deploy_xray XHTTP path
+           # (Reality SNI flow, network xhttp, security reality,
+           # mode auto, path /xhttp); CDN Full-strict is a structural
+           # entry only and never deploys (no CF-managed domain).
+           while true; do
+           clear
+           msg "${CYAN}======================================================================${NC}"
+           msg "${BOLD}${GREEN}$(tr_msg xhttp_menu_title)${NC}"
+           msg "${CYAN}1.${NC}  $(tr_msg xhttp_menu_direct)"
+           msg "${CYAN}2.${NC}  $(tr_msg xhttp_menu_cdn)"
+           msg "${CYAN}0.${NC}  $(tr_msg xhttp_menu_back)"
+           read -r -p "$(tr_msg xhttp_menu_prompt)" _xhttp_choice || break
+           _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
+           case "$_xhttp_choice" in
+               1) deploy_xray XHTTP || pause_return; break ;;
+               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return ;;
+               0|"") break ;;
+               *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
+           esac
+           done
+           pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -71725,7 +72240,7 @@ EOF_CLASH
   - name: "$proxy_name"
     type: vless
     server: "${LINK_IP:-}"
-    port: ${XHTTP_PORT:-8443}
+    port: ${XHTTP_PORT:-2053}
     uuid: "$client_uuid"
     udp: true
     tls: true
@@ -72026,7 +72541,7 @@ PY_CLASH_REALPATH
     fi
     # H-24: per-protocol port gates for the Clash YAML. A port is
     # skipped when it is empty or invalid (D-1): an empty port must
-    # not keep the historical :-default (443/8443/2053), which would
+    # not keep the historical :-default (443/2053/8443), which would
     # emit a node pointing at a port that does not exist. Warnings
     # are plain English (precedent: the cached-fingerprint warning
     # above).
@@ -72061,7 +72576,7 @@ PY_CLASH_REALPATH
         # been emitted (MODE scope, same as the emission gate below).
         # NOTE: on a sing-box ALL overlay with an empty .env SS_PORT
         # the warning still fires (MODE matches) and the live SS node
-        # on the 2053 default is still skipped from the YAML -- that
+        # on the 8443 default is still skipped from the YAML -- that
         # is the deliberate H-24 rule (an empty port must not keep
         # the historical default), not noise; fixing the underlying
         # .env persistence gap is a separate item.
@@ -72325,7 +72840,7 @@ EOF_CLASH
   - name: "$_ss_node_name"
     type: ss
     server: "${LINK_IP:-}"
-    port: ${SS_PORT:-2053}
+    port: ${SS_PORT:-8443}
     cipher: 2022-blake3-aes-128-gcm
     password: ${ss_pass_yaml}
     udp: true
@@ -72492,7 +73007,7 @@ PY_CLASH_REALPATH
     # Nothing to deliver unless a VLESS Reality leg exists for this node.
     # R60-M1: same per-protocol port gates as write_clash_yaml (H-24):
     # an empty or invalid port must not keep the historical :-default
-    # (443/8443) and emit a node pointing at a port that does not exist.
+    # (443/2053) and emit a node pointing at a port that does not exist.
     if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
         if valid_canonical_port "${VLESS_PORT:-}"; then
             _has_vision=1
@@ -76935,6 +77450,12 @@ PY_SELFTEST_TAR
     declare -F remove_ss_open_accept_rules >/dev/null 2>&1 || { echo 'FAIL: SS open ACCEPT cleanup missing'; failures=$((failures + 1)); }
     declare -F show_sni_preference_records >/dev/null 2>&1 || { echo 'FAIL: SNI record viewer missing'; failures=$((failures + 1)); }
     declare -F validate_abox_script_file >/dev/null 2>&1 || { echo 'FAIL: local script validation gate missing'; failures=$((failures + 1)); }
+    # d-7/item1: restore must validate the persisted script, never $0,
+    # and must return (never terminate the driver) on failure.
+    declare -F restore_shortcut_from_restored_script >/dev/null 2>&1 || { echo 'FAIL: d-7/item1 restore-only shortcut repair missing'; failures=$((failures + 1)); }
+    grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
+    ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
+    ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }
@@ -78752,7 +79273,13 @@ EOF_SELFTEST_IPT
     VISION_SNI="$saved_vision_sni" VLESS_SNI="$saved_vless_sni" ABOX_AUTO_SNI_SELECTED="$saved_auto_sni"
     jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray SS-2022 2053 tcp,udp'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray Vision SNI split'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128): Xray ALL is a 3-in-1, so even
+    # with XHTTP_PORT set explicitly the ALL config must not contain an
+    # xhttp inbound. The XHTTP SNI split is covered by the standalone
+    # XHTTP build below (menu 18 entry).
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    ( build_xray_config XHTTP "$tmp/xray/config-xhttp.json" ) || { echo 'FAIL: build_xray_config XHTTP'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     # XHTTP+CDN generator (verification branch): render + cert validation +
     # client round-trip with a throwaway self-signed cert for the reserved
@@ -78882,17 +79409,43 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
     # Opt-in build: both ENC inbounds appear with the pair descriptor
     # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
+    # Case one: both plain templates present -> two ENC inbounds. The
+    # plain xhttp template comes from an independent XHTTP-mode build
+    # (ALL is a 3-in-1 with no plain xhttp); no *-enc product goes
+    # into this fixture.
+    ( unset VLESS_ENC_DECRYPTION VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT
+      build_xray_config XHTTP "$tmp/xray/config-plain-xhttp.json"
+    ) || { echo 'FAIL: build plain XHTTP template fixture'; failures=$((failures + 1)); }
+
+    jq --slurpfile x "$tmp/xray/config-plain-xhttp.json" '
+        .inbounds = ([.inbounds[] | select(.tag == "vision")] +
+                     [$x[0].inbounds[] | select(.tag == "xhttp")])
+    ' "$tmp/xray/config-enc.json" > "$tmp/xray/config-live-both.json" ||
+        { echo 'FAIL: assemble live vision+xhttp template fixture'; failures=$((failures + 1)); }
+
     local _enc_arr=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _enc_arr=$(_vless_enc_build_inbounds "$tmp/xray/config-enc.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a live config'; failures=$((failures + 1)); }
-    [[ "$(printf '%s' "$_enc_arr" | jq -e 'length == 2' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: _vless_enc_build_inbounds must return both ENC inbounds'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].email == "vision-enc/main"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.path == "/xhttp"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+    _enc_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-live-both.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from live vision+xhttp templates'; failures=$((failures + 1)); }
+
+    jq -e 'length == 2' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: two live templates must yield two ENC inbounds'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == $dec and .settings.clients[0].email == "vision-enc/main"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == $dec and .settings.clients[0].email == "xhttp-enc/main" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+
+    # Case two: the new 3-in-1 ALL has no plain xhttp, so even with
+    # both ENC ports set only vision-enc may come back. config-enc.json
+    # is reused deliberately: it also proves an existing xhttp-enc is
+    # not mistaken for a template.
+    local _enc_all_arr=''
+    _enc_all_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-enc.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from the 3-in-1 ALL config'; failures=$((failures + 1)); }
+
+    jq -e 'map(.tag) == ["vision-enc"]' <<<"$_enc_all_arr" >/dev/null || { echo 'FAIL: ALL without plain xhttp must yield exactly vision-enc even with both ENC ports set'; failures=$((failures + 1)); }
     # ENC link round-trip: the combo builder emits the client
     # descriptor (urlencoded) on the ENC port with the enc fragment.
     ABOX_ENV="$tmp/enc.env"
@@ -78907,6 +79460,41 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'@203.0.113.10:41200?'* ]] || { echo 'FAIL: vision-enc link must use the fixture LINK_IP, not a live public-IP lookup'; failures=$((failures + 1)); }
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    # P22 (xhttp-enc only): live port wins over the env value; with
+    # neither level holding a valid port the xhttp-enc link is skipped
+    # while the other links stay. Vision-enc is deliberately not
+    # covered here (its skip case belongs to the B variant leg).
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41299'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio.env"
+    ABOX_ENV="$tmp/enc-prio.env"
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link with a live port present'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41201?encryption='* ]] || { echo 'FAIL: xhttp-enc link must use the live port 41201, not the env port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" != *':41299?encryption='* ]] || { echo 'FAIL: xhttp-enc link must not fall back to the env port when a live port exists'; failures=$((failures + 1)); }
+    jq 'del(.inbounds[] | select(.tag == "xhttp-enc"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-no-xhttp.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config without xhttp-enc'; failures=$((failures + 1)); }
+    # The no-port env file carries no VLESS_ENC_XHTTP_PORT key at all:
+    # a non-empty value there must be a canonical port (the env loader
+    # rejects anything else and drops the whole file, LINK_IP included),
+    # so "no valid env port" is expressed by absence, not by 0.
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-noport.env"
+    ABOX_ENV="$tmp/enc-noport.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when neither live nor env holds a valid port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link must print nothing'; failures=$((failures + 1)); }
+    # An invalid live port is skipped the same way, with no env value.
+    jq '(.inbounds[] | select(.tag == "xhttp-enc") | .port) = 0' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-badport.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config with a bad xhttp-enc port'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-badport.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when the live port is invalid and env holds no port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link with a bad live port must print nothing'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: vision-enc link must still be emitted when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must keep the live port 41200 when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
     # D-leg: users_link must route vision-enc to the combo builder (the
     # dispatch gate used to list only vision|xhttp|ss|hy2, so the ENC
     # link was skipped at subscription export time).
@@ -78944,7 +79532,7 @@ Authentication: ML-KEM-768, Post-Quantum
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    _enc_vision_only=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
     [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
     printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
     if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi
@@ -78961,12 +79549,102 @@ Authentication: ML-KEM-768, Post-Quantum
     rm -f "$tmp/sing-box/config.json.tmp.$$"
     jq empty "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: build_singbox_config JSON'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$tmp/sing-box/config.json" 2>/dev/null)" == '600' ]] || { echo 'FAIL: sing-box config permissions must be 0600'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 2053 default network'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==2053 and (.network|not))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box SS-2022 default network with explicit SS_PORT=2053'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[]; .type != "xhttp")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box ALL must not include XHTTP'; failures=$((failures + 1)); }
+    # MENU-PORT (fix-menu-port-20261128, leg 0): functional default-port
+    # check. With VLESS/XHTTP/SS ports unset, the builders must fall back
+    # to the new defaults (Vision 443, XHTTP 2053, SS 8443) and Xray ALL
+    # must not include an xhttp inbound (menu 5 is a 3-in-1).
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config ALL "$tmp/menu-port-xray.json" ) || { echo 'FAIL: MENU-PORT build_xray_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==8443 and .settings.network=="tcp,udp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==443 and .streamSettings.network=="tcp")' "$tmp/menu-port-xray.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT Xray Vision default port must stay 443'; failures=$((failures + 1)); }
+    ( unset VLESS_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config ALL "$tmp/menu-port-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config ALL with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==8443)' "$tmp/menu-port-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    # P22: plain-port defaults with no live values and no env ports.
+    # Plain XHTTP takes the menu 18 path (independent XHTTP mode, not
+    # ALL); SS 8443 is already pinned by the two ALL builds above.
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config XHTTP "$tmp/menu-port-xhttp.json" ) || { echo 'FAIL: MENU-PORT build_xray_config XHTTP with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag=="xhttp" and .port==2053 and .streamSettings.network=="xhttp")' "$tmp/menu-port-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT plain XHTTP default port must be 2053 via the menu 18 path'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin (fix-menu-port-20261128, leg 0): xray
+    # VLESS_SS must build exactly Vision + SS2022 — no XHTTP inbound.
+    # Explicit ports here (not defaults) so the pin tests composition
+    # only; the baseline leg proves the same composition end-to-end on
+    # a real machine (deploy -> dual-link live connect -> firewall ->
+    # uninstall) before menu 2 is rewired to it.
+    ( VLESS_ENC=0 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==8443 and .streamSettings.network=="tcp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS Vision leg'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="shadowsocks" and .port==2053 and .settings.network=="tcp,udp")' "$tmp/menu-port-vless-ss.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS SS-2022 leg'; failures=$((failures + 1)); }
+    # D-leg ENC switch control (Q3 B): same valid descriptor and ports,
+    # only VLESS_ENC toggles 0/1. Off must stay exactly vision + ss;
+    # on must add exactly vision-enc on its own port.
+    ( VLESS_ENC=0 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss-enc0.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS with VLESS_ENC=0'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-enc0.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=0 must be exactly vision + ss'; failures=$((failures + 1)); }
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/menu-port-vless-ss-enc1.json" ) || { echo 'FAIL: MENU-PORT build_xray_config VLESS_SS with VLESS_ENC=1'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[] | select(.tag != "api") | .tag] | sort == ["ss","vision","vision-enc"]' "$tmp/menu-port-vless-ss-enc1.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=1 must be exactly vision + ss + vision-enc'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg"' "$tmp/menu-port-vless-ss-enc1.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT xray VLESS_SS with VLESS_ENC=1 vision-enc must carry the pair decryption on 41200'; failures=$((failures + 1)); }
+    ( UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config VLESS_SS "$tmp/menu-port-vless-ss-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config VLESS_SS'; failures=$((failures + 1)); }
+    jq -e '[.inbounds[].tag] | sort == ["ss","vision"]' "$tmp/menu-port-vless-ss-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box VLESS_SS inbounds must be exactly vision + ss'; failures=$((failures + 1)); }
     jq -e '(.route.rules[] | select(.action=="sniff")) and (.route.rules[] | select(.protocol=="bittorrent" and .action=="reject"))' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff/reject route action'; failures=$((failures + 1)); }
     jq -e '.route.rules[0].action=="sniff" and .route.rules[0].network==["tcp"]' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box sniff must remain TCP-only to avoid HY2 UDP sniff coupling'; failures=$((failures + 1)); }
     jq -e 'all(.outbounds[]; .type != "block")' "$tmp/sing-box/config.json" >/dev/null 2>&1 || { echo 'FAIL: sing-box legacy block outbound remains'; failures=$((failures + 1)); }
     fi
+    # MENU-PORT (fix-menu-port-20261128, leg 0): menu layout + stock
+    # defaults. Menu 2 = VLESS+SS2022, menu 5 = Xray 3-in-1 without XHTTP,
+    # menu 18 gains an XHTTP direct entry; defaults SS 8443 / XHTTP 2053.
+    # Placed BEFORE the mid-run early-exit checkpoint below: a failure
+    # here must be reported together with the functional failures above,
+    # not swallowed by an early return.
+    # Anti-self-match: menu/DEF checks read sed ranges (this block lives
+    # in run_self_tests, outside those ranges); port-fallback needles
+    # are built from variables so the literal never appears in this block.
+    _mp_menu=$(sed -n '/^main_loop() {$/,/^clear() {$/p' "$0")
+    _mp_opm=$(sed -n '/^other_protocols_menu() {$/,/^_acheck_file_valid() {/p' "$0")
+    _mp_setup=$(sed -n '/^pre_install_setup() {$/,/^json_sockopt_xray() {/p' "$0")
+    _mp_dx=$(sed -n '/^deploy_xray() {$/,/^deploy_singbox() {/p' "$0")
+    _mp_new_xhttp='2053'; _mp_new_ss='8443'; _mp_old_xhttp='8443'; _mp_old_ss='2053'
+    grep -Fq '2) deploy_xray VLESS_SS' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 must dispatch deploy_xray VLESS_SS'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}2\.\$\{NC\} +VLESS \+ SS-2022' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 Xray label must be VLESS + SS-2022'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}5\.\$\{NC\} +全协议三合一 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 zh label must be 全协议三合一 (Xray+Hy2)'; failures=$((failures + 1)); }
+    grep -Eq 'All protocols: 3-in-1 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 en label must be All protocols: 3-in-1 (Xray+Hy2)'; failures=$((failures + 1)); }
+    ! grep -q 'VLESS-XHTTP-Reality' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list VLESS-XHTTP-Reality in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '四合一' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 四合一 in rows 1-10'; failures=$((failures + 1)); }
+    ! grep -q '4-in-1' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list 4-in-1 in rows 1-10'; failures=$((failures + 1)); }
+    grep -Fq 'deploy_xray XHTTP' <<< "$_mp_opm" || { echo 'FAIL: MENU-PORT menu 18 must dispatch deploy_xray XHTTP'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_X_PORT=2053' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_X_PORT must be 2053'; failures=$((failures + 1)); }
+    grep -Fq 'DEF_S_PORT=8443' <<< "$_mp_setup" || { echo 'FAIL: MENU-PORT DEF_S_PORT must be 8443'; failures=$((failures + 1)); }
+    ! grep -Fq -- "\${XHTTP_PORT:-${_mp_old_xhttp}}" "$0" || { echo 'FAIL: MENU-PORT stale XHTTP fallback must not remain'; failures=$((failures + 1)); }
+    ! grep -q "SS_PORT:-${_mp_old_ss}" "$0" || { echo 'FAIL: MENU-PORT stale SS fallback must not remain'; failures=$((failures + 1)); }
+    # D-6 (fix-menu-port-20261128): the fallback counts grew by one site
+    # each -- _rebuild_load_live_port_defaults prints the effective
+    # default in its explicit fallback warning (XHTTP 2053 / SS 8443
+    # when neither live nor .env supplies the port) -- plus two more
+    # XHTTP sites from the deploy-commit SNI saves (deploy_xray and
+    # deploy_singbox each save the XHTTP SNI with the new default
+    # after a successful deploy). Any further change to the count
+    # still means a fallback site was added or removed. The count
+    # keeps the historical substring form on purpose: the _rebuild
+    # site spells its fallback as ABOX_REBUILD_XHTTP_PORT, so a full
+    # ${XHTTP_PORT:-...} needle would count 5, not 6. The guard
+    # against a future ENC fallback on the same number is the 4c
+    # stale check above, which does match the full variable form.
+    [[ "$(grep -c "XHTTP_PORT:-${_mp_new_xhttp}" "$0")" == 6 ]] || { echo 'FAIL: MENU-PORT expected 6 XHTTP fallback sites'; failures=$((failures + 1)); }
+    [[ "$(grep -c "SS_PORT:-${_mp_new_ss}" "$0")" == 5 ]] || { echo 'FAIL: MENU-PORT expected 5 SS fallback sites'; failures=$((failures + 1)); }
+    # MENU-PORT Q1 baseline pin: deploy_xray installs Hy2 only for MODE
+    # ALL (08:4491-4492), so a VLESS_SS deploy never deploys Hy2.
+    # PIPEFAIL-SIGPIPE (fix-menu-port-20261128-fix1): never pipe a producer
+    # into `grep -q` here -- install.sh runs under `set -o pipefail`, and
+    # grep -q exits on the first match, so BusyBox grep dies 141/SIGPIPE
+    # writing the trailing line (Alpine 3.18/3.19 SELF_TEST_FAILED=1).
+    # Capture first, then test the variable; `|| true` keeps the capture
+    # at rc 0 when the pattern is absent, so the [[ ]] test below is the
+    # sole verdict (an empty capture fails it, exactly as before).
+    _mp_hy2_gate=$(grep -B1 -F 'deploy_official_hy2 SILENT' <<< "$_mp_dx" || true)
+    [[ "$_mp_hy2_gate" == *ALL* ]] || { echo 'FAIL: MENU-PORT Hy2 install in deploy_xray must be ALL-gated'; failures=$((failures + 1)); }
     # Parent-directory traversal regression for the dedicated runtime user.
     # R15C17-01: local init so an inherited environment value can never
     # reach the cleanup below (which previously deleted it).
@@ -80018,6 +80696,26 @@ PY_F05_TPUB
     g2_ordered_in_func deploy_singbox_socks5_landing 'length) == 1 and ($same[0].type == "socks" or $same[0].type == "mixed")' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X socks5 uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_xray_trojan_landing 'length) == 1 and $same[0].protocol == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X xray trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'length) == 1 and $same[0].type == "trojan"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X sing-box trojan uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
+    # 6b. D1 (fix-226-d1): the merged config must be refused before any
+    # write when two inbounds share (overlapping listen, transport,
+    # port). The prompt only sees live listeners, so a stopped service
+    # + live vision:443 otherwise lets an explicit Trojan 443 through
+    # the merge, run -test (no bind) and the restart. The gate must
+    # run after the merge and before run -test / sing-box check.
+    g2_ordered_in_func deploy_xray_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 xray trojan deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 sing-box trojan deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":443,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-dup.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":8444,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-ok.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"hy2like","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"quic"}}]}' > "$tmp/d1-xray-tcp-udp.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-xray-tcp-udp.json" xray
+    printf '%s' '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085,"listen":"127.0.0.1"},{"tag":"trojan-landing","protocol":"trojan","port":10085,"listen":"0.0.0.0","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-loopback.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-loopback.json" xray
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":443}]}' > "$tmp/d1-sb-dup.json"
+    assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-sb-dup.json" sing-box
+    printf '%s' '{"inbounds":[{"tag":"vision","type":"vless","listen":"::","listen_port":443},{"tag":"hy2","type":"hysteria2","listen":"::","listen_port":443},{"tag":"trojan-landing","type":"trojan","listen":"::","listen_port":8444}]}' > "$tmp/d1-sb-ok.json"
+    assert_ok check_merged_inbounds_no_port_conflict "$tmp/d1-sb-ok.json" sing-box
     g2_ordered_in_func deploy_singbox_tuic 'length) == 1 and $same[0].type == "tuic"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X TUIC uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_snell 'length) == 1 and $same[0].type == "snell"' 'map(select(.tag!=$t))' || { echo 'FAIL: S-X Snell uniqueness guard must precede the tag-group merge'; failures=$((failures + 1)); }
     [[ "$(snell_links_for 203.0.113.10 35152 11111111-1111-4111-8111-111111111111 | sed -n '1p')" == 'snell://11111111-1111-4111-8111-111111111111@203.0.113.10:35152?version=6&reuse=true&mode=default#Snell-V6' ]] || { echo 'FAIL: Snell standard share link mismatch'; failures=$((failures + 1)); }
@@ -80461,10 +81159,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core Deployment ]${NC}                ${CYAN}[ sing-box Deployment ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (Official)               ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  All protocols: 4-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
+                msg "${CYAN}5.${NC}  All protocols: 3-in-1 (Xray+Hy2)    ${CYAN}10.${NC} All protocols: 3-in-1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Tools & System ]${NC}                      ${CYAN}[ Ops & Policy ]${NC}"
                 msg "${CYAN}11.${NC}  Toolbox                            ${CYAN}16.${NC}  Wipe Nodes & Reset Env"
@@ -80479,10 +81177,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Развёртывание Xray ]${NC}                  ${CYAN}[ Развёртывание sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (официальный)            ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  Все протоколы: 4 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
+                msg "${CYAN}5.${NC}  Все протоколы: 3 в 1 (Xray+Hy2)      ${CYAN}10.${NC} Все протоколы: 3 в 1 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ Инструменты и система ]${NC}               ${CYAN}[ Управление и политики ]${NC}"
                 msg "${CYAN}11.${NC}  Панель инструментов                ${CYAN}16.${NC}  Сброс узлов и окружения"
@@ -80497,10 +81195,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ نصب Xray ]${NC}                            ${CYAN}[ نصب sing-box ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (رسمی)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۴ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
+                msg "${CYAN}5.${NC}  همهٔ پروتکل‌ها، ۳ در ۱ (Xray+Hy2)   ${CYAN}10.${NC} همهٔ پروتکل‌ها، ۳ در ۱ (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ابزارها و سیستم ]${NC}                     ${CYAN}[ عملیات و سیاست‌ها ]${NC}"
                 msg "${CYAN}11.${NC}  جعبه ابزار                         ${CYAN}16.${NC}  پاکسازی نودها و بازنشانی محیط"
@@ -80515,10 +81213,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全協議四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全協議三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全協議三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具與系統 ]${NC}                          ${CYAN}[ 運維與策略 ]${NC}"
                 msg "${CYAN}11.${NC}  綜合工具箱                         ${CYAN}16.${NC}  清空節點與重置環境"
@@ -80533,10 +81231,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core デプロイ ]${NC}                ${CYAN}[ sing-box デプロイ ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2（公式）                  ${CYAN}9.${NC}  Hysteria 2（sing-box）"
-                msg "${CYAN}5.${NC}  全プロトコル・4-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
+                msg "${CYAN}5.${NC}  全プロトコル・3-in-1（Xray+Hy2）  ${CYAN}10.${NC} 全プロトコル・3-in-1（sing-box）"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ ツールとシステム ]${NC}                    ${CYAN}[ 運用とポリシー ]${NC}"
                 msg "${CYAN}11.${NC}  総合ツールボックス                 ${CYAN}16.${NC}  全ノード削除と環境初期化"
@@ -80551,10 +81249,10 @@ main_loop() {
                 _menu_info_display
                 msg "${CYAN}[ Xray-core 部署 ]${NC}                      ${CYAN}[ sing-box 部署 ]${NC}"
                 msg "${CYAN}1.${NC}  VLESS-Vision-Reality                ${CYAN}6.${NC}  VLESS-Vision-Reality"
-                msg "${CYAN}2.${NC}  VLESS-XHTTP-Reality                 ${CYAN}7.${NC}  VLESS + SS-2022"
+                msg "${CYAN}2.${NC}  VLESS + SS-2022                     ${CYAN}7.${NC}  VLESS + SS-2022"
                 msg "${CYAN}3.${NC}  Shadowsocks-2022                    ${CYAN}8.${NC}  Shadowsocks-2022"
                 msg "${CYAN}4.${NC}  Hysteria 2 (官方)                   ${CYAN}9.${NC}  Hysteria 2 (sing-box)"
-                msg "${CYAN}5.${NC}  全协议四合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
+                msg "${CYAN}5.${NC}  全协议三合一 (Xray+Hy2)             ${CYAN}10.${NC} 全协议三合一 (sing-box)"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}[ 工具与系统 ]${NC}                          ${CYAN}[ 运维与策略 ]${NC}"
                 msg "${CYAN}11.${NC}  综合工具箱                         ${CYAN}16.${NC}  清空节点与重置环境"
@@ -80587,7 +81285,7 @@ main_loop() {
         unset _menu_lock_released
         case "$choice" in
             1) deploy_xray VISION || pause_return ;;
-            2) deploy_xray XHTTP || pause_return ;;
+            2) deploy_xray VLESS_SS || pause_return ;;
             3) deploy_xray SS || pause_return ;;
             4) deploy_official_hy2 NORMAL || pause_return ;;
             5) deploy_xray ALL || pause_return ;;

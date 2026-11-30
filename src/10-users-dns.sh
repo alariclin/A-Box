@@ -2519,25 +2519,47 @@ users_link_combo() {
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-8443}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${XHTTP_PORT:-2053}}" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         # D-leg (VLESS native encryption, opt-in): same profiles as
         # vision/xhttp above, but encryption=<client descriptor> and
         # the ENC port. Xray-only; the compatible link stays untouched.
         vision-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 pair (E1: :-443 and :-8443 must be deleted as a pair;
+            # S4a proves the :-443 guess fires a wrong link when the
+            # live inbound has no .port and env is unset). Same rule as
+            # xhttp-enc: live port wins over env, both levels must be a
+            # valid 1..65535 port, otherwise skip this one link
+            # (return 1, print nothing). The vision-enc skip selftest
+            # itself belongs to the B variant leg, not this leg.
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_PORT:-}"; then port="${VLESS_ENC_PORT}";
+            else return 1; fi
             local sni="${VISION_SNI:-${VLESS_SNI:-}}"
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_PORT:-443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         xhttp-enc)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+            # P22 (xhttp-enc only): the live port wins over the env
+            # value, and both levels must be a valid 1..65535 port.
+            # With neither usable, skip this one link (return 1, print
+            # nothing) -- never guess a port: the old :-8443 fallback
+            # pointed the client at the SS-2022 listener. Callers
+            # already skip a single failed link and keep the others
+            # (subscription export skips and continues; menu 12 shows
+            # no-link for that tag only).
+            if valid_port "$port"; then :;
+            elif valid_port "${VLESS_ENC_XHTTP_PORT:-}"; then port="${VLESS_ENC_XHTTP_PORT}";
+            else return 1; fi
             local sni="${XHTTP_SNI:-${VLESS_SNI:-}}"
             local xpath=''
             xpath=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.xhttpSettings.path // "/xhttp"' 2>/dev/null | head -1)
             [[ -n "$xpath" ]] || xpath='/xhttp'
             vless_enc_load_pair 2>/dev/null || return 1
             printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&host=%s&path=%s&mode=stream-one#%s-%s' \
-                "$(urlencode "$secret")" "$(uri_host "$ip")" "${port:-${VLESS_ENC_XHTTP_PORT:-8443}}" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+
         ss)
             port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
@@ -2546,7 +2568,7 @@ users_link_combo() {
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
-                "$(uri_host "$ip")" "${port:-${SS_PORT:-2053}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+                "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)

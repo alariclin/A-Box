@@ -400,11 +400,44 @@ _prune_standalone_links() {
     (( _failed == 0 ))
 }
 
+# _prune_family_cleanup_debt <srv>
+# Returns 0 when a previous prune of <srv> died part-way and left
+# cleanup debt on disk, even though the family is no longer owned:
+# (a) user-registry files for the family still exist (the same files
+# users_registries_remove_core removes), or (b) hysteria only, the hop
+# ledger still has entries (the stranded hop-revocation analogy).
+# Without this, the ownership gate skips the family on retry and the
+# debt is never re-attempted. M3-F13 (20261130).
+_prune_family_cleanup_debt() {
+    local _srv="$1" _dir _prefix _f
+    _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}"
+    if [[ -d "$_dir" && ! -L "$_dir" ]]; then
+        # hysteria registers under both hy2 and hysteria prefixes
+        # (users_registries_remove_core iterates both).
+        case "$_srv" in
+            hysteria) _prefix='hy2 hysteria' ;;
+            *) _prefix="$_srv" ;;
+        esac
+        for _prefix in $_prefix; do
+            for _f in "$_dir/${_prefix}"__*.json; do
+                [[ -f "$_f" && ! -L "$_f" ]] && return 0
+            done
+        done
+    fi
+    if [[ "$_srv" == 'hysteria' ]] && _hy2hop_history_has_entries; then
+        return 0
+    fi
+    return 1
+}
+
 prune_owned_core_families_except() {
     local allowed=" $* " srv
     for srv in xray sing-box hysteria; do
         [[ "$allowed" == *" $srv "* ]] && continue
-        { abox_owns_service "$srv" || abox_owns_config_only_core_dir "$srv"; } || continue
+        # M3-F13 (20261130): a family whose removal succeeded but
+        # whose later cleanup step died must be re-opened on retry --
+        # the ownership gate alone would skip it and strand the debt.
+        { abox_owns_service "$srv" || abox_owns_config_only_core_dir "$srv" || _prune_family_cleanup_debt "$srv"; } || continue
         stop_abox_service "$srv" || die "$(tprintf pr_stop "$srv")"
         # L3 (2026-11-27): a pruned hysteria family must not leave
         # its official-hop NAT rules behind. The prune path never
@@ -702,8 +735,12 @@ residue_takeover_plan() {
     [[ -n "$ABOX_RESIDUE_TAKEOVER" ]] || return 0
     ABOX_RESIDUE_TAKEOVER="${ABOX_RESIDUE_TAKEOVER% }"
     msg "${YELLOW}$(tprintf rs_takeover_warn "$ABOX_RESIDUE_TAKEOVER")${NC}"
-    read -r -p "$(tr_msg rs_takeover_prompt)" _ans || return 1
-    is_yes "$_ans" || return 1
+    # M3-F14A (20261130): a declined plan must not leave the approval
+    # global set -- assert_no_foreign_core_conflicts treats a set
+    # ABOX_RESIDUE_TAKEOVER as approval and would silently drop the
+    # conflict.
+    read -r -p "$(tr_msg rs_takeover_prompt)" _ans || { ABOX_RESIDUE_TAKEOVER=''; return 1; }
+    is_yes "$_ans" || { ABOX_RESIDUE_TAKEOVER=''; return 1; }
     return 0
 }
 
@@ -712,7 +749,7 @@ residue_takeover_plan() {
 # for its family, unit still absent) before deleting it. A path
 # that changed shape since the plan is left alone.
 residue_takeover_clear() {
-    local _item='' _srv='' _path='' _unit='' _rp='' _failed=0 _rp_bin='' _rp_cfg=''
+    local _item='' _srv='' _path='' _unit='' _rp='' _failed=0 _rp_bin='' _rp_cfg='' _rp_aux=''
     [[ -n "${ABOX_RESIDUE_TAKEOVER:-}" ]] || return 0
     for _item in $ABOX_RESIDUE_TAKEOVER; do
         _srv="${_item%%|*}"; _path="${_item#*|}"
@@ -720,6 +757,7 @@ residue_takeover_clear() {
         # function only lists a dir while it is still empty), so a dir
         # that gained files after the plan is left alone, never rm -rf'd.
         _rp=$( { core_family_residue_paths "$_srv" 2>/dev/null; core_family_residue_aux_paths "$_srv" 2>/dev/null; } || true)
+        _rp_aux=$(core_family_residue_aux_paths "$_srv" 2>/dev/null || true)
         # R16-01: a path that vanished entirely is idempotent success;
         # a path that still exists but is no longer listed changed
         # shape since the plan (e.g. an aux dir that gained files)
@@ -741,8 +779,16 @@ residue_takeover_clear() {
         # grep -Fxq above.
         _rp_bin=$(printf '%s\n' "$_rp" | sed -n '1p')
         _rp_cfg=$(printf '%s\n' "$_rp" | sed -n '2p')
+        # M3-F14B (20261130): a path that vanished entirely since the
+        # plan is idempotent success (R16-01 states this, but the
+        # static path list below never let a vanished config reach
+        # that branch). Check it before the shape checks.
+        if [[ ! -e "$_path" && ! -L "$_path" ]]; then continue; fi
         if [[ "$_path" == "$_rp_bin" ]]; then
-            if [[ -d "$_path" && ! -L "$_path" ]]; then _failed=1; continue; fi
+            # M3-F6 (20261130): the binary slot must still be a regular
+            # file or a symlink -- a FIFO (or directory, or device)
+            # that arrived after the plan must fail, not reach rm -f.
+            if [[ ! -f "$_path" && ! -L "$_path" ]]; then _failed=1; continue; fi
         elif [[ "$_path" == "$_rp_cfg" ]]; then
             if [[ ! -d "$_path" || -L "$_path" ]]; then _failed=1; continue; fi
         fi
@@ -751,7 +797,13 @@ residue_takeover_clear() {
         # 3B-U3: ancestor-aware (same shape as R16-F05-02): a bind
         # mount on an ancestor is invisible to the subtree-only check.
         if path_tree_or_ancestors_mounted "$_path"; then _failed=1; continue; fi
-        if [[ -d "$_path" && ! -L "$_path" ]]; then rm -rf -- "$_path" 2>/dev/null || _failed=1
+        # M3-F6 (20261130): an auxiliary dir was approved ONLY because
+        # it was empty -- remove it with rmdir, so the emptiness
+        # condition is enforced by the operation itself (a child added
+        # after the listing can no longer be rm -rf'd).
+        if [[ -n "$_rp_aux" ]] && printf '%s\n' "$_rp_aux" | grep -Fxq -- "$_path"; then
+            rmdir -- "$_path" 2>/dev/null || _failed=1
+        elif [[ -d "$_path" && ! -L "$_path" ]]; then rm -rf -- "$_path" 2>/dev/null || _failed=1
         elif [[ -e "$_path" || -L "$_path" ]]; then rm -f -- "$_path" 2>/dev/null || _failed=1
         fi
     done
@@ -899,6 +951,10 @@ core_family_binary_orphaned() {
         *) return 1 ;;
     esac
     [[ -x "$bin" && ! -L "$bin" ]] || return 1
+    # M3-F15 (20261130): -x alone does not prove the binary slot is a
+    # file -- a searchable directory passed too. Require a regular
+    # executable file.
+    [[ -f "$bin" ]] || return 1
     # R16-F05-02: a mounted binary is never an orphan: deleting it
     # would delete shared backend data, not a local residue. The
     # check covers the binary itself, below it, and every ancestor
@@ -944,11 +1000,20 @@ with open(manifest, 'r', encoding='utf-8') as f:
         p=line.rstrip('\n').split('\t')
         if len(p)!=4 or p[0] not in {'F','D'} or not p[2].startswith('/') or '\x00' in line:
             raise SystemExit(1)
+        # M3-F16 (20261130): an F digest must be a SHA-256 digest
+        # (64 hex chars) -- a malformed registration (e.g.
+        # 'not-a-digest') is refused, never rewritten as ordinary
+        # content drift.
+        if p[0] == 'F' and not re.fullmatch(r'[0-9a-fA-F]{64}', p[3]):
+            raise SystemExit(1)
         rows.append(p)
 fam = [r for r in rows if r[1] == srv]
 if not fam:
     raise SystemExit(1)
-if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
+# M3-F16 (20261130): the duplicate key must not include the type --
+# a path cannot be both a file row and a directory row, so
+# contradictory F and D rows for the same family/path are duplicates.
+if len({(r[1], r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
 files = {r[2]: r[3] for r in fam if r[0] == 'F'}
 dirs = {r[2] for r in fam if r[0] == 'D'}
@@ -1310,6 +1375,11 @@ SHORTCUT_RESERVED_NAMES='xray sing-box hysteria bash sh sudo env xray-latest'
 
 # SHORTCUT_ERR: machine-readable reason set by the validators/checkers.
 SHORTCUT_ERR=''
+# Migration-record parse results (set by shortcut_parse_migrate_file).
+SHORTCUT_MIGRATE_OLD=''
+SHORTCUT_MIGRATE_NEW=''
+SHORTCUT_MIGRATE_STAGE=''
+SHORTCUT_MIGRATE_PENDING=''
 
 # shortcut_validate_name <name>
 # Name rule: [A-Za-z][A-Za-z0-9_-]{0,31} (1-32 ASCII chars, first char a
@@ -1333,6 +1403,18 @@ shortcut_validate_name() {
     return 0
 }
 
+# _file_contains_nul <file>
+# Returns 0 when the file contains a NUL byte. Bash read cannot hold a
+# NUL, so a strict parser would silently drop it and accept a changed
+# name set -- detect it first (byte count vs NUL-stripped byte count).
+# M3-F18 (20261130).
+_file_contains_nul() {
+    local _raw _stripped
+    _raw=$(wc -c < "$1" 2>/dev/null | tr -d ' ' || echo -1)
+    _stripped=$(LC_ALL=C tr -d '\000' < "$1" 2>/dev/null | wc -c | tr -d ' ' || echo -1)
+    [[ "$_raw" != "$_stripped" ]]
+}
+
 # shortcut_parse_state_file <file>
 # Strictly parses a state file into global SHORTCUT_NAMES. Never sources
 # or evaluates file content. Returns 0 on success, 1 when corrupt
@@ -1354,6 +1436,9 @@ shortcut_parse_state_file() {
     [[ "$_owner" == '0:0' ]] || { SHORTCUT_ERR='bad_owner'; return 1; }
     _mode=$(stat -c %a "$_file" 2>/dev/null || echo 999)
     [[ "$_mode" =~ ^0?600$ ]] || { SHORTCUT_ERR='bad_mode'; return 1; }
+    # M3-F18 (20261130): a NUL byte is corrupt input, never silently
+    # dropped by the read loop below.
+    if _file_contains_nul "$_file"; then SHORTCUT_ERR='bad_nul'; return 1; fi
     local _line _val
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         case "$_line" in
@@ -1454,10 +1539,67 @@ shortcut_primary_names() {
 
 # shortcut_primary_paths
 # Prints one /usr/local/bin/<name> line per active name.
+# M3-F17 (20261130): propagate the corrupt distinction -- a corrupt
+# state still prints the defaults (callers that only need a list keep
+# working) but returns 1, so inventory/destructive consumers can tell
+# "missing, defaults apply" (rc 0) from "corrupt, active set unknown".
 shortcut_primary_paths() {
-    local _names _n
-    _names=$(shortcut_primary_names) || true
+    local _names _n _rc=0
+    _names=$(shortcut_primary_names) || _rc=$?
     for _n in $_names; do printf '%s\n' "/usr/local/bin/$_n"; done
+    return "$_rc"
+}
+
+# shortcut_parse_migrate_file <file>
+# Strictly parses a migration record into globals
+# SHORTCUT_MIGRATE_OLD/NEW/STAGE/PENDING (raw space-separated values).
+# The writer always emits version=1, old, new, stage, pending (each
+# exactly once); anything else is corrupt. Returns 0 on success, 1 on
+# corrupt (SHORTCUT_ERR set: bad_type / bad_owner / bad_mode / bad_nul /
+# dup_<field> / bad_version / unknown_key / missing_field / bad_stage).
+# Name validation stays with the consumers (they skip invalid names
+# individually). M3-F9 (20261130).
+shortcut_parse_migrate_file() {
+    local _file="$1" _version='' _old='' _new='' _stage='' _pending=''
+    local _seen_version=0 _seen_old=0 _seen_new=0 _seen_stage=0 _seen_pending=0
+    SHORTCUT_ERR=''
+    SHORTCUT_MIGRATE_OLD=''; SHORTCUT_MIGRATE_NEW=''; SHORTCUT_MIGRATE_STAGE=''; SHORTCUT_MIGRATE_PENDING=''
+    [[ -f "$_file" && ! -L "$_file" ]] || { SHORTCUT_ERR='bad_type'; return 1; }
+    local _owner _mode
+    _owner=$(stat -c %u:%g "$_file" 2>/dev/null || echo -1:-1)
+    [[ "$_owner" == '0:0' ]] || { SHORTCUT_ERR='bad_owner'; return 1; }
+    _mode=$(stat -c %a "$_file" 2>/dev/null || echo 999)
+    [[ "$_mode" =~ ^0?600$ ]] || { SHORTCUT_ERR='bad_mode'; return 1; }
+    if _file_contains_nul "$_file"; then SHORTCUT_ERR='bad_nul'; return 1; fi
+    local _line _val
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        case "$_line" in
+            ''|'#'*) continue ;;
+        esac
+        case "$_line" in
+            version=*)
+                (( _seen_version == 0 )) || { SHORTCUT_ERR='dup_version'; return 1; }
+                _seen_version=1; _val="${_line#version=}"
+                [[ "$_val" == '1' ]] || { SHORTCUT_ERR='bad_version'; return 1; }
+                _version="$_val" ;;
+            old=*)
+                (( _seen_old == 0 )) || { SHORTCUT_ERR='dup_old'; return 1; }
+                _seen_old=1; _old="${_line#old=}" ;;
+            new=*)
+                (( _seen_new == 0 )) || { SHORTCUT_ERR='dup_new'; return 1; }
+                _seen_new=1; _new="${_line#new=}" ;;
+            stage=*)
+                (( _seen_stage == 0 )) || { SHORTCUT_ERR='dup_stage'; return 1; }
+                _seen_stage=1; _stage="${_line#stage=}" ;;
+            pending=*)
+                (( _seen_pending == 0 )) || { SHORTCUT_ERR='dup_pending'; return 1; }
+                _seen_pending=1; _pending="${_line#pending=}" ;;
+            *) SHORTCUT_ERR='unknown_key'; return 1 ;;
+        esac
+    done < "$_file"
+    (( _seen_version == 1 && _seen_old == 1 && _seen_new == 1 && _seen_stage == 1 && _seen_pending == 1 )) || { SHORTCUT_ERR='missing_field'; return 1; }
+    case "$_stage" in installing|committed|rolled-back|cleanup-blocked) ;; *) SHORTCUT_ERR='bad_stage'; return 1 ;; esac
+    SHORTCUT_MIGRATE_OLD="$_old"; SHORTCUT_MIGRATE_NEW="$_new"; SHORTCUT_MIGRATE_STAGE="$_stage"; SHORTCUT_MIGRATE_PENDING="$_pending"
     return 0
 }
 
@@ -1473,35 +1615,31 @@ shortcut_managed_paths() {
         _seen="$_seen$_p "
         printf '%s\n' "$_p"
     done < <(shortcut_primary_paths)
-    local _mfile _line _stage='' _new_vals=''
+    local _mfile _stage='' _new_vals=''
     _mfile=$(shortcut_migrate_path)
     if [[ -f "$_mfile" && ! -L "$_mfile" ]]; then
-        # R15-F05-04: enumerate new= names as well as pending= names. A
-        # transaction whose state commit failed leaves its new wrappers
-        # installed but uncommitted (record stage 'committed', new=...);
-        # reading only pending= orphaned them from backup/cleanup scans.
-        # The record writes new= before stage=, so collect first and
-        # emit after the stage is known; a 'rolled-back' record's new
-        # names were removed again and must not be listed.
-        local _pending_vals=''
-        while IFS= read -r _line || [[ -n "$_line" ]]; do
-            case "$_line" in
-                pending=*) _pending_vals="$_pending_vals ${_line#pending=}" ;;
-                new=*) _new_vals="$_new_vals ${_line#new=}" ;;
-                stage=*) _stage="${_line#stage=}" ;;
-            esac
-        done < "$_mfile"
-        if [[ "$_stage" != 'rolled-back' ]]; then
-            _pending_vals="$_pending_vals $_new_vals"
+        # M3-F9 (20261130): the record is a trust anchor, not a plain
+        # text scan -- an untrusted or incomplete record (wrong owner/
+        # mode, missing fields, bad version/stage, duplicate fields)
+        # establishes no membership at all. Only a strict parse
+        # contributes names; a 'rolled-back' record's new names were
+        # removed again and must not be listed.
+        if shortcut_parse_migrate_file "$_mfile"; then
+            local _pending_vals="$SHORTCUT_MIGRATE_PENDING"
+            _stage="$SHORTCUT_MIGRATE_STAGE"
+            _new_vals="$SHORTCUT_MIGRATE_NEW"
+            if [[ "$_stage" != 'rolled-back' ]]; then
+                _pending_vals="$_pending_vals $_new_vals"
+            fi
+            local _n
+            for _n in $_pending_vals; do
+                shortcut_validate_name "$_n" 2>/dev/null || continue
+                _p="/usr/local/bin/$_n"
+                case "$_seen" in *" $_p "*) continue ;; esac
+                _seen="$_seen$_p "
+                printf '%s\n' "$_p"
+            done
         fi
-        local _n
-        for _n in $_pending_vals; do
-            shortcut_validate_name "$_n" 2>/dev/null || continue
-            _p="/usr/local/bin/$_n"
-            case "$_seen" in *" $_p "*) continue ;; esac
-            _seen="$_seen$_p "
-            printf '%s\n' "$_p"
-        done
     fi
     return 0
 }
@@ -1610,6 +1748,18 @@ shortcut_check_candidate() {
 # unreadable PID (holder crashed between mkdir and the pid write) with
 # age > 120 is still reclaimable: the caller only passes such an
 # expectation from the age branch.
+# M3-F10 (20261130): a lock directory may only be reclaimed when it
+# contains nothing but the expected pid file. Unrelated contents prove
+# the path is not a lock dir this code owns -- refuse, never rm -rf.
+_shortcut_lock_dir_only_pid() {
+    local _lock="$1" _entry
+    [[ -d "$_lock" && ! -L "$_lock" ]] || return 1
+    for _entry in "$_lock"/* "$_lock"/.[!.]*; do
+        [[ -e "$_entry" || -L "$_entry" ]] || continue
+        case "${_entry##*/}" in pid) ;; *) return 1 ;; esac
+    done
+    return 0
+}
 _shortcut_lock_remove_if_pid_still() {
     local _lock="$1" _expect="$2" _cur
     if command -v flock >/dev/null 2>&1; then
@@ -1632,6 +1782,7 @@ _shortcut_lock_remove_if_pid_still() {
           if [[ "$_expect" =~ ^[0-9]+$ ]]; then
               kill -0 "$_expect" 2>/dev/null && exit 1
           fi
+          _shortcut_lock_dir_only_pid "$_lock" || exit 1
           rm -rf -- "$_lock" 2>/dev/null || true
           exit 0 )
         return $?
@@ -1641,6 +1792,7 @@ _shortcut_lock_remove_if_pid_still() {
     if [[ "$_expect" =~ ^[0-9]+$ ]]; then
         kill -0 "$_expect" 2>/dev/null && return 1
     fi
+    _shortcut_lock_dir_only_pid "$_lock" || return 1
     rm -rf -- "$_lock" 2>/dev/null || true
     return 0
 }
@@ -1824,7 +1976,7 @@ shortcut_change_transaction() {
     # so a stage whitelist would reopen the loss on the next interruption.
     # A record that exists but cannot be read fails closed (old record
     # kept, temp cleaned, lock released).
-    local _mfile _mcontent _mline _mval _mn
+    local _mfile
     _mfile=$(shortcut_migrate_path)
     # 03a-02: a symlinked record is fail-closed, not silently
     # skipped: skipping the merge and then overwriting the link
@@ -1833,32 +1985,37 @@ shortcut_change_transaction() {
         rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_symlink'; return 1
     fi
     if [[ -f "$_mfile" && ! -L "$_mfile" ]]; then
-        # M-34: same owner/mode gate as the state file (the
-        # writer creates the record 0600 root:root); a drifted
-        # record is refused fail-closed instead of merged into
-        # the pending set.
-        if [[ "$(stat -c %u:%g "$_mfile" 2>/dev/null || echo -1:-1)" != '0:0' ]] || [[ ! "$(stat -c %a "$_mfile" 2>/dev/null || echo 999)" =~ ^0?600$ ]]; then
-            rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_mode'; return 1
+        # M3-F9 (20261130): merge only from a strictly parsed record
+        # (owner/mode, version=1, complete fields, valid stage,
+        # unique fields, no NUL); an untrusted record fails closed
+        # instead of lending its names as cleanup debt. The M-34
+        # owner/mode drift keeps its 'migrate_mode' reason.
+        if ! shortcut_parse_migrate_file "$_mfile"; then
+            rm -f -- "$_tmp"; shortcut_lock_release
+            case "$SHORTCUT_ERR" in bad_owner|bad_mode) SHORTCUT_ERR='migrate_mode' ;; *) SHORTCUT_ERR='migrate_schema' ;; esac
+            return 1
         fi
-        _mcontent=$(cat -- "$_mfile" 2>/dev/null) || { rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_read'; return 1; }
         _pending="$_pending "
-        while IFS= read -r _mline || [[ -n "$_mline" ]]; do
-            # R14-F05-04: merge uncommitted new= names as well as
-            # pending= names. A previous transaction whose state
-            # commit failed leaves its new names installed but
-            # uncommitted; merging only pending= let the next
-            # noop/ensure transaction clear the record and orphan
-            # those wrappers. Merged names land in _pending, so
-            # step 9 either removes them (managed) or keeps them
-            # tracked as blocked (foreign) -- never forgotten.
-            case "$_mline" in pending=*) _mval="${_mline#pending=}" ;; new=*) _mval="${_mline#new=}" ;; *) continue ;; esac
-            for _mn in $_mval; do
-                shortcut_validate_name "$_mn" 2>/dev/null || continue
-                case " $_new_names " in *" $_mn "*) continue ;; esac
-                case " $_pending " in *" $_mn "*) continue ;; esac
-                _pending="$_pending$_mn "
-            done
-        done <<< "$_mcontent"
+        # R14-F05-04: merge uncommitted new= names as well as
+        # pending= names. A previous transaction whose state
+        # commit failed leaves its new names installed but
+        # uncommitted; merging only pending= let the next
+        # noop/ensure transaction clear the record and orphan
+        # those wrappers. Merged names land in _pending, so
+        # step 9 either removes them (managed) or keeps them
+        # tracked as blocked (foreign) -- never forgotten.
+        # M3-F22 (20261130): a 'rolled-back' record's new= names
+        # were removed again and must not be inherited as debt.
+        local _merge_vals="$SHORTCUT_MIGRATE_PENDING" _mn
+        if [[ "$SHORTCUT_MIGRATE_STAGE" != 'rolled-back' ]]; then
+            _merge_vals="$_merge_vals $SHORTCUT_MIGRATE_NEW"
+        fi
+        for _mn in $_merge_vals; do
+            shortcut_validate_name "$_mn" 2>/dev/null || continue
+            case " $_new_names " in *" $_mn "*) continue ;; esac
+            case " $_pending " in *" $_mn "*) continue ;; esac
+            _pending="$_pending$_mn "
+        done
         _pending="${_pending% }"
     fi
     shortcut_migrate_write "$_old_names" "$_new_names" 'installing' "$_pending" || { rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_write'; return 1; }
@@ -2120,6 +2277,9 @@ shortcut_migrate_legacy_file() {
     [[ "$_owner" == '0:0' ]] || { SHORTCUT_ERR='bad_owner'; return 1; }
     _mode=$(stat -c %a "$_file" 2>/dev/null || echo 999)
     [[ "$_mode" =~ ^0?600$ ]] || { SHORTCUT_ERR='bad_mode'; return 1; }
+    # M3-F18 (20261130): a NUL byte cannot survive the command
+    # substitution below -- corrupt input, never silently dropped.
+    if _file_contains_nul "$_file"; then SHORTCUT_ERR='bad_nul'; return 1; fi
     local _orig
     _orig=$(cat -- "$_file" 2>/dev/null) || { SHORTCUT_ERR='read'; return 1; }
     local _line _val

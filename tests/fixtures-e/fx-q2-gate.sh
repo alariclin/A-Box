@@ -60,6 +60,12 @@ expect_overlap() { # $1=a $2=b $3=1|0 $4=label
     if [[ "$_rc" == "$3" ]]; then fx_pass "$4: overlaps($1,$2)=$_rc";
     else fx_fail "$4: overlaps($1,$2)=$_rc, expected $3"; failures=$((failures + 1)); fi
 }
+expect_overlap4() { # $1=a $2=b $3=a-v6only $4=b-v6only $5=1|0 $6=label
+    total=$((total+1))
+    if _abox_listen_overlaps "$1" "$2" "$3" "$4"; then _rc=0; else _rc=1; fi
+    if [[ "$_rc" == "$5" ]]; then fx_pass "$6: overlaps($1,$2,v6=$3,$4)=$_rc";
+    else fx_fail "$6: overlaps($1,$2,v6=$3,$4)=$_rc, expected $5"; failures=$((failures + 1)); fi
+}
 w() { printf '%s' "$2" > "$TMP/$1"; }
 
 # --- _abox_addr_norm unit checks (Q2-2) ---
@@ -118,9 +124,24 @@ expect_refuse "$TMP/q2-lead0.json" xray 'Q2-2 127.0.0.1 vs 127.000.0.1 refused'
 w q2-v6distinct.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::1"},{"tag":"b","port":443,"protocol":"vless","listen":"::2"}]}'
 expect_accept "$TMP/q2-v6distinct.json" xray 'Q2-2 ::1 vs ::2 accepted'
 
-# --- Q2-3: kept fail-closed (:: vs IPv4 still refused) ---
+# --- Q2-3: v6only is a real config signal (xray sockopt.v6only) ---
+# Without the flag :: stays a dual-stack wildcard (fail-closed); with
+# v6only=true it binds IPv6 only, so it does not overlap an IPv4
+# address -- but it still overlaps ::1 and other IPv6 addresses.
 w q3.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::"},{"tag":"b","port":443,"protocol":"vless","listen":"127.0.0.1"}]}'
-expect_refuse "$TMP/q3.json" xray 'Q2-3 :: vs 127.0.0.1 still refused (fail-closed kept; Go cores force dual-stack)'
+expect_refuse "$TMP/q3.json" xray 'Q2-3 :: vs 127.0.0.1 still refused without v6only (fail-closed)'
+expect_overlap4 '::' '127.0.0.1' 1 0 1 'Q2-3 v6only :: vs 127.0.0.1 no overlap'
+expect_overlap4 '::' '::1' 1 0 0 'Q2-3 v6only :: vs ::1 still overlaps'
+expect_overlap4 '::' '0.0.0.0' 1 0 1 'Q2-3 v6only :: vs 0.0.0.0 no overlap'
+expect_overlap4 '::' '127.0.0.1' 0 1 0 'Q2-3 v6only on the other side only: still overlaps'
+w q3-v6.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::","streamSettings":{"sockopt":{"v6only":true}}},{"tag":"b","port":443,"protocol":"vless","listen":"127.0.0.1"}]}'
+expect_accept "$TMP/q3-v6.json" xray 'Q2-3 v6only :: vs IPv4 trojan 443 accepted'
+w q3-v6b.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::","streamSettings":{"sockopt":{"v6only":true}}},{"tag":"b","port":443,"protocol":"vless","listen":"::1"}]}'
+expect_refuse "$TMP/q3-v6b.json" xray 'Q2-3 v6only :: vs ::1 refused'
+w q3-v6c.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::","streamSettings":{"sockopt":{"v6only":true}}},{"tag":"b","port":443,"protocol":"vless","listen":"0.0.0.0"}]}'
+expect_accept "$TMP/q3-v6c.json" xray 'Q2-3 v6only :: vs 0.0.0.0 accepted'
+w q3-v6str.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"::","streamSettings":{"sockopt":{"v6only":"true"}}},{"tag":"b","port":443,"protocol":"vless","listen":"127.0.0.1"}]}'
+expect_refuse "$TMP/q3-v6str.json" xray 'Q2-3 v6only as string "true" is not true (strict bool) -- still refused'
 
 # --- Q2-4: dokodemo-door network ---
 w q4-udp.json '{"inbounds":[{"tag":"door","port":8443,"protocol":"dokodemo-door","listen":"0.0.0.0","settings":{"network":"udp","address":"127.0.0.1","port":80}},{"tag":"mkcp","port":8443,"protocol":"vless","listen":"0.0.0.0","streamSettings":{"network":"kcp"}}]}'
@@ -188,6 +209,97 @@ if [[ -z "${_ABOX_GATE_CONFLICT_DESC:-}" ]]; then
     fx_pass 'Q2-9 _ABOX_GATE_CONFLICT_DESC empty after accept'
 else
     fx_fail "Q2-9 _ABOX_GATE_CONFLICT_DESC not reset: $_ABOX_GATE_CONFLICT_DESC"; failures=$((failures + 1))
+fi
+
+# --- GPT round-1 arbitration cases (G1-G30; each failed on round-1 code) ---
+# G1/G2/G3: numeric-string bounds are enforced (1-65535).
+w g1.json '{"inbounds":[{"tag":"a","port":"65536","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g1.json" xray '65536' 'G1 string port "65536" refused fail-closed'
+w g2.json '{"inbounds":[{"tag":"a","port":"0","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g2.json" xray 'invalid port "0"' 'G2 string port "0" refused fail-closed'
+w g3.json '{"inbounds":[{"tag":"a","port":"443,65536","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g3.json" xray '65536' 'G3 comma member "65536" refused fail-closed'
+# G4: comma items are trimmed before parsing.
+w g4.json '{"inbounds":[{"tag":"a","port":"443, 8443","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":8443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse "$TMP/g4.json" xray 'G4 comma item with space "443, 8443" vs trojan 8443 refused'
+# G5: an array port is invalid, not "cannot parse".
+w g5.json '{"inbounds":[{"tag":"a","port":[443],"protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g5.json" xray 'invalid port' 'G5 array port [443] refused as invalid (not cannot-parse)'
+# G6: a sentinel survives an empty net list (domainsocket).
+w g6.json '{"inbounds":[{"tag":"a","port":"abc","protocol":"vless","listen":"0.0.0.0","streamSettings":{"network":"domainsocket"}},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g6.json" xray 'abc' 'G6 invalid port on a domainsocket inbound is still refused'
+# G7/G8/G9: hex-form mapped IPv6 spellings collapse to IPv4.
+expect_norm '::ffff:7f00:1' '127.0.0.1' 'G7 norm ::ffff:7f00:1'
+expect_norm '0::ffff:127.0.0.1' '127.0.0.1' 'G8 norm 0::ffff:127.0.0.1'
+expect_norm '::ffff:0:0' '0.0.0.0' 'G9 norm ::ffff:0:0'
+expect_norm '::127.0.0.1' '0:0:0:0:0:0:7f00:1' 'G9b compatible ::127.0.0.1 stays IPv6 (not mapped)'
+w g7.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"127.0.0.1"},{"tag":"b","port":443,"protocol":"vless","listen":"::ffff:7f00:1"}]}'
+expect_refuse "$TMP/g7.json" xray 'G7 127.0.0.1 vs ::ffff:7f00:1 refused'
+# G10/G11: scoped IPv6 -- same zone overlaps, zone case matters.
+w g10.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"fe80::1%eth0"},{"tag":"b","port":443,"protocol":"vless","listen":"fe80:0:0:0:0:0:0:1%eth0"}]}'
+expect_refuse "$TMP/g10.json" xray 'G10 fe80::1%eth0 vs expanded same-zone refused'
+w g11.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"fe80::1%ETH0"},{"tag":"b","port":443,"protocol":"vless","listen":"fe80::1%eth0"}]}'
+expect_accept "$TMP/g11.json" xray 'G11 fe80::1%ETH0 vs fe80::1%eth0 accepted (zones differ)'
+# G12: a double :: is malformed and never collapses onto a valid address.
+w g12.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"2001::abcd::1"},{"tag":"b","port":443,"protocol":"vless","listen":"2001::1"}]}'
+expect_accept "$TMP/g12.json" xray 'G12 2001::abcd::1 vs 2001::1 accepted (malformed, not collapsed)'
+# G13: LOCALHOST normalizes after lowercasing.
+w g13.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"LOCALHOST"},{"tag":"b","port":443,"protocol":"vless","listen":"127.0.0.1"}]}'
+expect_refuse "$TMP/g13.json" xray 'G13 LOCALHOST vs 127.0.0.1 refused'
+# G14/G14b: an empty listen is the core default wildcard.
+w g14.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":""},{"tag":"b","port":443,"protocol":"vless","listen":"0.0.0.0"}]}'
+expect_refuse "$TMP/g14.json" xray 'G14 empty listen "" vs 0.0.0.0 refused'
+w g14b.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":""},{"tag":"b","port":443,"protocol":"vless","listen":"127.0.0.1"}]}'
+expect_refuse "$TMP/g14b.json" xray 'G14b empty listen "" vs 127.0.0.1 refused'
+# G18/G19: xray settings.network accepts a list.
+w g18.json '{"inbounds":[{"tag":"ss","port":8443,"protocol":"shadowsocks","listen":"0.0.0.0","settings":{"network":["udp"]}},{"tag":"trojan","port":8443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_accept "$TMP/g18.json" xray 'G18 SS network ["udp"] + trojan TCP 8443 accepted'
+w g19.json '{"inbounds":[{"tag":"door","port":8443,"protocol":"dokodemo-door","listen":"0.0.0.0","settings":{"network":["udp"],"address":"127.0.0.1","port":80}},{"tag":"mkcp","port":8443,"protocol":"vless","listen":"0.0.0.0","streamSettings":{"network":"kcp"}}]}'
+expect_refuse "$TMP/g19.json" xray 'G19 dokodemo-door network ["udp"] + mKCP udp 8443 refused'
+# G20/G21: dokodemo-door workers map through the stream transport.
+w g20.json '{"inbounds":[{"tag":"door","port":8443,"protocol":"dokodemo-door","listen":"0.0.0.0","settings":{"network":"tcp","address":"127.0.0.1","port":80},"streamSettings":{"network":"kcp"}},{"tag":"mkcp","port":8443,"protocol":"vless","listen":"0.0.0.0","streamSettings":{"network":"kcp"}}]}'
+expect_refuse "$TMP/g20.json" xray 'G20 dokodemo-door tcp-worker + kcp stream + mKCP udp 8443 refused'
+w g20b.json '{"inbounds":[{"tag":"door","port":8443,"protocol":"dokodemo-door","listen":"0.0.0.0","settings":{"network":"tcp","address":"127.0.0.1","port":80},"streamSettings":{"network":"kcp"}},{"tag":"trojan","port":8443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_accept "$TMP/g20b.json" xray 'G20b dokodemo-door tcp-worker + kcp stream vs trojan TCP 8443 accepted'
+w g21.json '{"inbounds":[{"tag":"door","port":8443,"protocol":"dokodemo-door","listen":"0.0.0.0","settings":{"network":"tcp","address":"127.0.0.1","port":80},"streamSettings":{"network":"domainsocket"}},{"tag":"trojan","port":8443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_accept "$TMP/g21.json" xray 'G21 dokodemo-door tcp-worker + domainsocket stream opens no IP socket -- accepted'
+# G22: sing-box direct with an empty network list is tcp+udp.
+w g22.json '{"inbounds":[{"tag":"direct","type":"direct","listen":"0.0.0.0","listen_port":8443,"network":[]},{"tag":"hy2","type":"hysteria2","listen":"0.0.0.0","listen_port":8443}]}'
+expect_refuse "$TMP/g22.json" sing-box 'G22 sing-box direct network [] + hy2 8443 refused'
+# G23/G24: Q2-8 framing -- a U+001F tag cannot shift fields; empty tags participate.
+w g23.json '{"inbounds":[{"tag":"old\u001fvision","port":443,"protocol":"vless","listen":"0.0.0.0"},{"tag":"trojan","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse "$TMP/g23.json" xray 'G23 tag with U+001F + trojan 443 refused'
+w g24.json '{"inbounds":[{"tag":"","port":443,"protocol":"vless","listen":"0.0.0.0"},{"tag":"","port":443,"protocol":"vless","listen":"0.0.0.0"}]}'
+expect_refuse "$TMP/g24.json" xray 'G24 two empty-tag inbounds on 443 refused'
+# G26: an unexported shell variable does not resolve env:.
+Q2_PORT_LOCAL=443
+w g26.json '{"inbounds":[{"tag":"a","port":"env:Q2_PORT_LOCAL","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g26.json" xray 'Q2_PORT_LOCAL' 'G26 env:Q2_PORT_LOCAL unexported -- refused fail-closed naming the var'
+unset Q2_PORT_LOCAL
+# G27: sing-box listen_port must be a JSON number; a string is invalid.
+w g27.json '{"inbounds":[{"tag":"a","type":"vless","listen":"0.0.0.0","listen_port":"8443"},{"tag":"b","type":"trojan","listen":"0.0.0.0","listen_port":8443}]}'
+expect_refuse_match "$TMP/g27.json" sing-box '8443' 'G27 sing-box string listen_port "8443" refused fail-closed'
+# G28/G28b: the range cap counts ports (max 1024).
+w g28.json '{"inbounds":[{"tag":"a","port":"1-1025","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g28.json" xray '1-1025' 'G28 range "1-1025" (1025 ports) refused fail-closed'
+w g28b.json '{"inbounds":[{"tag":"a","port":"1-1024","protocol":"vless","listen":"0.0.0.0"},{"tag":"b","port":2000,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_accept "$TMP/g28b.json" xray 'G28b range "1-1024" (1024 ports) vs trojan 2000 accepted'
+# G29: malformed non-object .settings falls back to defaults, not "cannot parse".
+w g29.json '{"inbounds":[{"tag":"a","port":443,"protocol":"vless","listen":"0.0.0.0","settings":"x"},{"tag":"b","port":443,"protocol":"trojan","listen":"0.0.0.0"}]}'
+expect_refuse_match "$TMP/g29.json" xray 'Port conflict' 'G29 non-object .settings still yields a real conflict (not cannot-parse)'
+# G30: the caller has a generic validation-failed fallback when no pair was recorded.
+total=$((total+1))
+if grep -q 'failed validation (see the diagnostic above)' "$INSTALL_SH"; then
+    fx_pass 'G30 caller die has a generic validation-failed fallback'
+else
+    fx_fail 'G30 caller die lacks the generic validation-failed fallback'; failures=$((failures + 1))
+fi
+# No gate temp files are left behind after the calls above.
+total=$((total+1))
+if ls "${TMPDIR:-/tmp}"/abox-gate-rows.* >/dev/null 2>&1; then
+    fx_fail "gate temp files left behind: $(ls "${TMPDIR:-/tmp}"/abox-gate-rows.* 2>/dev/null | tr '\n' ' ')"; failures=$((failures + 1))
+else
+    fx_pass 'no abox-gate-rows.* temp files left behind'
 fi
 
 if (( failures == 0 )); then fx_pass "Q2 gate fixes ($total cases)"; exit 0; fi

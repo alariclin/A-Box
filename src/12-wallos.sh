@@ -6741,7 +6741,7 @@ other_protocols_menu() {
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac
            done
-           [[ "$_xhttp_needs_pause" == 1 ]] && pause_return ;;
+           if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac

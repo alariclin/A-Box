@@ -10,10 +10,12 @@ source "$(dirname "$0")/fx-lib.sh"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
+fx_extract_func "$INSTALL_SH" _abox_addr_norm "$TMP/norm.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _abox_listen_overlaps "$TMP/overlap.sh" || exit 1
 fx_extract_func "$INSTALL_SH" check_merged_inbounds_no_port_conflict "$TMP/check.sh" || exit 1
-# The helper calls _abox_listen_overlaps; keep both in one file.
-cat "$TMP/overlap.sh" "$TMP/check.sh" > "$TMP/fns.sh"
+# The helper calls _abox_listen_overlaps, which calls _abox_addr_norm;
+# keep all three in one file.
+cat "$TMP/norm.sh" "$TMP/overlap.sh" "$TMP/check.sh" > "$TMP/fns.sh"
 # Stub surroundings used by the extracted code (none call msg/die, but
 # keep the standard stubs so sourcing matches other fixtures).
 fx_msg_stub > "$TMP/stubs.sh"

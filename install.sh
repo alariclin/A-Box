@@ -26952,7 +26952,11 @@ abox_signing_timestamp_ok() {
     # ordered against the stamp. (SC2071, CI fix: numeric -ge -- both
     # sides are validated digit strings here, "0" or exactly 14 digits;
     # the old > was a string comparison, which happens to agree on
-    # equal-length digit strings but is the wrong operator for numbers.)
+    # equal-length digit strings but is the wrong operator for numbers.
+    # GPT arbitration: plain -ge reads a leading zero as octal, so a
+    # year-0999 floor/stamp containing 8/9 errored ("value too great
+    # for base") -- force decimal with 10#, the idiom the validator
+    # above already uses; 14 digits fit in signed 64-bit arithmetic.)
     min_ts="${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}"
     # M3-B2 (P1-8): only the exact raw value "0" means "no floor"; any
     # other string whose digits strip to "0" (e.g. "floor0") is malformed.
@@ -26964,7 +26968,7 @@ abox_signing_timestamp_ok() {
         min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
         _abox_timestamp_components_valid "$min_compact" || return 1
     fi
-    [[ "$compact" -ge "$min_compact" ]] || return 1
+    (( 10#$compact >= 10#$min_compact )) || return 1
     return 0
 }
 

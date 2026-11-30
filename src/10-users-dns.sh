@@ -3829,7 +3829,12 @@ _nsni_rollback() {
     if [[ -n "$_link" && -n "$_linkbak" && -f "$_linkbak" ]]; then
         if cp -a "$_linkbak" "$_link" 2>/dev/null; then rm -f "$_linkbak"; else _ok=0; fi
     fi
-    if (( _ok == 1 && _was_running == 1 )); then
+    # R3-26b (GPT re-review): restart after a restore whenever the
+    # service is running NOW, not only when it ran at entry -- another
+    # actor may have started it mid-apply. A running service must be
+    # converged to the restored files, or it keeps serving the
+    # pre-rollback config while the files say otherwise.
+    if (( _ok == 1 )) && { (( _was_running == 1 )) || is_service_running "$_core" 2>/dev/null; }; then
         if is_systemd; then systemctl restart "$_core" >/dev/null 2>&1 || _ok=0; else rc-service "$_core" restart >/dev/null 2>&1 9>&- 10>&- || _ok=0; fi
     fi
     (( _ok == 1 ))
@@ -4270,7 +4275,10 @@ _nsni_apply() {
                 # GPT review: grep -qF "sni=${old}" is a substring
                 # check -- a link carrying sni=<old>.evil.com passes.
                 # Extract the sni query value and compare it exactly.
-                _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_pf_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+                # R3-26c: [^&#] -- a link with sni as the last query
+                # parameter (sni=<old>#name) must not swallow the
+                # fragment into the value, or the rotation refuses.
+                _nsni_link_sni=$(grep -o 'sni=[^&#]*' "$_pf_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
                 [[ "$_nsni_link_sni" == "$old" ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
             fi
         fi
@@ -4332,7 +4340,16 @@ _nsni_apply() {
     # check skips the whole block and reports success with the service
     # down and the new link published. A service stopped at entry stays
     # stopped (no start), as before.
-    if (( _was_running == 1 )); then
+    # R3-26b (GPT re-review): the mirror image -- a service started by
+    # another actor AFTER the entry capture must be restarted too, or
+    # the new link is published while the process still serves the old
+    # SNI. Re-read liveness here; from this point on _running_now (not
+    # the entry snapshot) decides the restart block and the handshake
+    # gate. Rollback convergence for a mid-apply start is handled in
+    # _nsni_rollback (restart whenever the service is running now).
+    local _running_now=$_was_running
+    is_service_running "$core" 2>/dev/null && _running_now=1
+    if (( _running_now == 1 )); then
         # C-3 (Gemini): restart through restart_service_soft (daemon-reload
         # + restart + is-active check + ownership record) and confirm the
         # process is actually alive with ensure_service_running_soft (PID
@@ -4355,7 +4372,7 @@ _nsni_apply() {
     # SNI: failure (1) rolls back to the old SNI and returns 1;
     # indeterminate (2) only warns and continues. The message goes to
     # stderr so a caller capturing stdout cannot swallow it.
-    if [[ "$kind" == reality-xray || "$kind" == reality-sb ]] && (( _was_running == 1 )); then
+    if [[ "$kind" == reality-xray || "$kind" == reality-sb ]] && (( _running_now == 1 )); then
         msg "${CYAN}$(tr_msg nsni_checking)${NC}"
         _nsni_handshake_check "$core" "$tag" "$cfg" "$new"
         local _hs_rc=$?
@@ -4404,7 +4421,7 @@ _nsni_apply() {
     fi
     # GPT review: same exact-value check as the preflight -- a link
     # carrying sni=<old>.evil.com must not be treated as carrying sni=$old.
-    _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_ldir/$_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+    _nsni_link_sni=$(grep -o 'sni=[^&#]*' "$_ldir/$_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
     if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" && "$_nsni_link_sni" == "$old" ]]; then
         _esc_old=$(printf '%s' "$old" | sed 's/[][\\.|*^$]/\\&/g')
         _esc_new=$(printf '%s' "$new" | sed 's/[\\|&]/\\&/g')

@@ -9360,6 +9360,367 @@ tr_msg() {
         ru:gd_commit) echo 'Не удалось атомарно зафиксировать файл данных Geo %s.' ;;
         fa:gd_commit) echo 'ثبت اتمی فایل داده Geo ‏%s ناموفق بود.' ;;
         ja:gd_commit) echo 'Geo データファイル %s のアトミックコミットに失敗しました。' ;;
+        # M3-B2 batch 8: ports / download / watchdog / geo keys.
+        zh:pt_enum_fail) echo '端口枚举失败；拒绝在端口集合未知的情况下继续。' ;;
+        zh-tw:pt_enum_fail) echo '連接埠列舉失敗；拒絕在連接埠集合未知的情況下繼續。' ;;
+        en:pt_enum_fail) echo 'Port enumeration failed; refusing to continue with an unknown port set.' ;;
+        ru:pt_enum_fail) echo 'Не удалось перечислить порты; продолжение с неизвестным набором портов отклонено.' ;;
+        fa:pt_enum_fail) echo 'شمارش پورت‌ها ناموفق بود؛ ادامه با مجموعه پورت نامشخص رد می‌شود.' ;;
+        ja:pt_enum_fail) echo 'ポートの列挙に失敗しました。不明なポート集合のまま続行しません。' ;;
+        zh:ss2_epoch_read) echo '无法读取已安装脚本的构建版本；拒绝覆盖无法验证的构建。' ;;
+        zh-tw:ss2_epoch_read) echo '無法讀取已安裝指令碼的建置版本；拒絕覆蓋無法驗證的建置。' ;;
+        en:ss2_epoch_read) echo 'Could not read the installed script build epoch; refusing to install over an unverifiable build.' ;;
+        ru:ss2_epoch_read) echo 'Не удалось прочитать эпоху сборки установленного скрипта; установка поверх непроверяемой сборки отклонена.' ;;
+        fa:ss2_epoch_read) echo 'خواندن نسخه ساخت اسکریپت نصب‌شده ممکن نشد؛ نصب روی نسخه‌ای که قابل بررسی نیست رد می‌شود.' ;;
+        ja:ss2_epoch_read) echo 'インストール済みスクリプトのビルドエポックを読み取れません。検証できないビルドへの上書きを拒否します。' ;;
+        zh:ir_hash) echo '无法计算下载脚本的 SHA256；拒绝安装。' ;;
+        zh-tw:ir_hash) echo '無法計算下載指令碼的 SHA256；拒絕安裝。' ;;
+        en:ir_hash) echo 'Failed to compute the SHA256 of the downloaded script; refusing to install.' ;;
+        ru:ir_hash) echo 'Не удалось вычислить SHA256 скачанного скрипта; установка отклонена.' ;;
+        fa:ir_hash) echo 'محاسبه SHA256 اسکریپت دانلودشده ناموفق بود؛ نصب رد می‌شود.' ;;
+        ja:ir_hash) echo 'ダウンロードしたスクリプトの SHA256 を計算できませんでした。インストールしません。' ;;
+        zh:rc_unknown_policy) echo '未知更新策略“%s”（%s）；拒绝猜测。请设置受支持的策略（auto-stable 或 pinned）。' ;;
+        zh-tw:rc_unknown_policy) echo '未知更新策略「%s」（%s）；拒絕猜測。請設定受支援的策略（auto-stable 或 pinned）。' ;;
+        en:rc_unknown_policy) echo 'Unknown update policy "%s" for %s; refusing to guess. Set a supported policy (auto-stable or pinned).' ;;
+        ru:rc_unknown_policy) echo 'Неизвестная политика обновления «%s» для %s; угадывать не будем. Задайте поддерживаемую политику (auto-stable или pinned).' ;;
+        fa:rc_unknown_policy) echo 'سیاست به‌روزرسانی ناشناخته «%s» برای %s؛ از حدس زدن خودداری می‌شود. یک سیاست پشتیبانی‌شده تنظیم کنید (auto-stable یا pinned).' ;;
+        ja:rc_unknown_policy) echo '不明な更新ポリシー「%s」（%s）です。推測しません。対応するポリシー（auto-stable または pinned）を設定してください。' ;;
+        zh:fb_watchdog_unavailable) echo '获取看门狗对 %s 不可用；拒绝在没有超时保护的情况下启动获取段。' ;;
+        zh-tw:fb_watchdog_unavailable) echo '擷取看門狗對 %s 不可用；拒絕在沒有逾時保護的情況下啟動擷取段。' ;;
+        en:fb_watchdog_unavailable) echo 'Fetch watchdog unavailable for %s; refusing to start the fetch segment without timeout protection.' ;;
+        ru:fb_watchdog_unavailable) echo 'Сторожевой таймер загрузки недоступен для %s; запуск сегмента загрузки без защиты от тайм-аута отклонён.' ;;
+        fa:fb_watchdog_unavailable) echo 'نگهبان واکشی برای %s در دسترس نیست؛ شروع بخش واکشی بدون محافظت از مهلت زمانی رد می‌شود.' ;;
+        ja:fb_watchdog_unavailable) echo 'フェッチウォッチドッグが %s で利用できません。タイムアウト保護なしでフェッチセグメントを開始しません。' ;;
+        zh:ir_sha256) echo '远程脚本 SHA256：%s' ;;
+        zh-tw:ir_sha256) echo '遠端指令碼 SHA256：%s' ;;
+        en:ir_sha256) echo 'Remote script SHA256: %s' ;;
+        ru:ir_sha256) echo 'SHA256 удалённого скрипта: %s' ;;
+        fa:ir_sha256) echo 'SHA256 اسکریپت راه دور: %s' ;;
+        ja:ir_sha256) echo 'リモートスクリプトの SHA256: %s' ;;
+        zh:ir_guard_refresh) echo '脚本更新后用户守卫运行器未刷新；请打开一次多用户菜单以重建。' ;;
+        zh-tw:ir_guard_refresh) echo '指令碼更新後使用者守衛執行器未重新整理；請開啟一次多使用者選單以重建。' ;;
+        en:ir_guard_refresh) echo 'User-guard runner was not refreshed after the script update; open the multi-user menu once to rebuild it.' ;;
+        ru:ir_guard_refresh) echo 'После обновления скрипта исполнитель user-guard не обновлён; откройте один раз меню нескольких пользователей для перестройки.' ;;
+        fa:ir_guard_refresh) echo 'پس از به‌روزرسانی اسکریپت، اجراکننده user-guard به‌روز نشد؛ برای بازسازی یک بار منوی چندکاربره را باز کنید.' ;;
+        ja:ir_guard_refresh) echo 'スクリプト更新後にユーザーガードランナーが更新されませんでした。マルチユーザーメニューを一度開いて再生成してください。' ;;
+        zh:va_version_mismatch) echo '核心二进制版本与所选 Release 标签 %s 不匹配：%s' ;;
+        zh-tw:va_version_mismatch) echo '核心二進位版本與所選 Release 標籤 %s 不符：%s' ;;
+        en:va_version_mismatch) echo 'Core binary version does not match selected Release tag %s: %s' ;;
+        ru:va_version_mismatch) echo 'Версия бинарного файла ядра не соответствует выбранному тегу Release %s: %s' ;;
+        fa:va_version_mismatch) echo 'نسخه باینری هسته با برچسب Release انتخاب‌شده %s مطابقت ندارد: %s' ;;
+        ja:va_version_mismatch) echo 'コアバイナリのバージョンが選択した Release タグ %s と一致しません: %s' ;;
+        zh:fb_budget_expired) echo '获取总预算 %s 秒在 %s 期间耗尽；正在中止以便部署事务回滚。' ;;
+        zh-tw:fb_budget_expired) echo '擷取總預算 %s 秒在 %s 期間耗盡；正在中止以便部署交易復原。' ;;
+        en:fb_budget_expired) echo 'Total fetch budget of %s seconds expired during %s; aborting so the deployment transaction rolls back.' ;;
+        ru:fb_budget_expired) echo 'Общий бюджет загрузки (%s с) истёк во время %s; прерывание для отката транзакции развёртывания.' ;;
+        fa:fb_budget_expired) echo 'بودجه کل واکشی %s ثانیه در طول %s به پایان رسید؛ برای بازگشت تراکنش استقرار لغو می‌شود.' ;;
+        ja:fb_budget_expired) echo '合計フェッチ予算 %s 秒が %s の途中で期限切れになりました。デプロイトランザクションをロールバックするため中止します。' ;;
+        zh:fb_budget_invalid) echo '%s 的获取预算无效；拒绝在预算不可用的情况下继续。' ;;
+        zh-tw:fb_budget_invalid) echo '%s 的擷取預算無效；拒絕在預算不可用的情況下繼續。' ;;
+        en:fb_budget_invalid) echo 'Fetch budget for %s is invalid; refusing to continue with an unusable budget.' ;;
+        ru:fb_budget_invalid) echo 'Бюджет загрузки для %s недействителен; продолжение с непригодным бюджетом отклонено.' ;;
+        fa:fb_budget_invalid) echo 'بودجه واکشی برای %s نامعتبر است؛ ادامه با بودجه غیرقابل استفاده رد می‌شود.' ;;
+        ja:fb_budget_invalid) echo '%s のフェッチ予算が無効です。使用できない予算のまま続行しません。' ;;
+        zh:fb_segment_started) echo '%s：获取段开始于 %s（总预算 %s 秒；超时时部署回滚）' ;;
+        zh-tw:fb_segment_started) echo '%s：擷取段開始於 %s（總預算 %s 秒；逾時時部署復原）' ;;
+        en:fb_segment_started) echo '%s: fetch segment started at %s (total budget %s seconds; on timeout the deployment rolls back)' ;;
+        ru:fb_segment_started) echo '%s: сегмент загрузки начался в %s (общий бюджет %s с; по тайм-ауту развёртывание откатывается)' ;;
+        fa:fb_segment_started) echo '%s: بخش واکشی در %s آغاز شد (بودجه کل %s ثانیه؛ در صورت مهلت زمانی، استقرار بازمی‌گردد)' ;;
+        ja:fb_segment_started) echo '%s: フェッチセグメントを %s に開始しました（合計予算 %s 秒。タイムアウト時はデプロイをロールバックします）' ;;
+        zh:fb_segment_finished) echo '%s：获取段在 %s 秒内完成' ;;
+        zh-tw:fb_segment_finished) echo '%s：擷取段在 %s 秒內完成' ;;
+        en:fb_segment_finished) echo '%s: fetch segment finished in %s seconds' ;;
+        ru:fb_segment_finished) echo '%s: сегмент загрузки завершён за %s с' ;;
+        fa:fb_segment_finished) echo '%s: بخش واکشی در %s ثانیه تمام شد' ;;
+        ja:fb_segment_finished) echo '%s: フェッチセグメントが %s 秒で完了しました' ;;
+        zh:gh_403_anon) echo 'GitHub API 返回 403；共享匿名 API 速率限制可能已耗尽。' ;;
+        zh-tw:gh_403_anon) echo 'GitHub API 傳回 403；共用匿名 API 速率限制可能已耗盡。' ;;
+        en:gh_403_anon) echo 'GitHub API returned 403; shared anonymous API rate limits may be exhausted.' ;;
+        ru:gh_403_anon) echo 'GitHub API вернул 403; общий анонимный лимит запросов API может быть исчерпан.' ;;
+        fa:gh_403_anon) echo 'GitHub API کد 403 برگرداند؛ ممکن است محدودیت نرخ API ناشناس مشترک تمام شده باشد.' ;;
+        ja:gh_403_anon) echo 'GitHub API から 403 が返されました。共有の匿名 API レート制限が使い果たされた可能性があります。' ;;
+        zh:gh_rate_limit_token) echo '检测到 GitHub API 速率限制；请设置 GITHUB_TOKEN 以获得更高的认证限额。' ;;
+        zh-tw:gh_rate_limit_token) echo '偵測到 GitHub API 速率限制；請設定 GITHUB_TOKEN 以獲得更高的認證限額。' ;;
+        en:gh_rate_limit_token) echo 'GitHub API rate limit detected; set GITHUB_TOKEN for a higher authenticated limit.' ;;
+        ru:gh_rate_limit_token) echo 'Обнаружен лимит запросов GitHub API; задайте GITHUB_TOKEN для более высокого лимита с аутентификацией.' ;;
+        fa:gh_rate_limit_token) echo 'محدودیت نرخ GitHub API شناسایی شد؛ برای حد بالاتر احراز هویت‌شده، GITHUB_TOKEN را تنظیم کنید.' ;;
+        ja:gh_rate_limit_token) echo 'GitHub API のレート制限を検出しました。認証済みの上限を引き上げるには GITHUB_TOKEN を設定してください。' ;;
+        zh:sg_missing_sig) echo '%s 缺少签名（未找到 %s）' ;;
+        zh-tw:sg_missing_sig) echo '%s 缺少簽章（找不到 %s）' ;;
+        en:sg_missing_sig) echo 'missing signature for %s (%s not found)' ;;
+        ru:sg_missing_sig) echo 'отсутствует подпись для %s (%s не найден)' ;;
+        fa:sg_missing_sig) echo 'امضا برای %s وجود ندارد (%s یافت نشد)' ;;
+        ja:sg_missing_sig) echo '%s の署名がありません（%s が見つかりません）' ;;
+        zh:sg_invalid_sig) echo '%s 的 Ed25519 签名无效' ;;
+        zh-tw:sg_invalid_sig) echo '%s 的 Ed25519 簽章無效' ;;
+        en:sg_invalid_sig) echo 'invalid Ed25519 signature for %s' ;;
+        ru:sg_invalid_sig) echo 'недействительная подпись Ed25519 для %s' ;;
+        fa:sg_invalid_sig) echo 'امضای Ed25519 برای %s نامعتبر است' ;;
+        ja:sg_invalid_sig) echo '%s の Ed25519 署名が無効です' ;;
+        zh:sg_probe_failed) echo 'Ed25519 能力探测失败（临时基础设施错误）；没有可用于 %s 的 ctypes 验证器。' ;;
+        zh-tw:sg_probe_failed) echo 'Ed25519 能力探測失敗（暫時性基礎設施錯誤）；沒有可用於 %s 的 ctypes 驗證器。' ;;
+        en:sg_probe_failed) echo 'Ed25519 capability probe failed (transient infrastructure error); no ctypes verifier available for %s.' ;;
+        ru:sg_probe_failed) echo 'Проверка возможностей Ed25519 не удалась (временная ошибка инфраструктуры); для %s нет доступного верификатора ctypes.' ;;
+        fa:sg_probe_failed) echo 'بررسی قابلیت Ed25519 ناموفق بود (خطای موقت زیرساخت)؛ هیچ اعتبارسنج ctypes برای %s در دسترس نیست.' ;;
+        ja:sg_probe_failed) echo 'Ed25519 機能プローブに失敗しました（一時的なインフラエラー）。%s 用の ctypes 検証ツールがありません。' ;;
+        zh:sg_no_ctypes) echo 'OpenSSL 缺少 Ed25519/rawin 支持；没有可用于 %s 的 ctypes 验证器。' ;;
+        zh-tw:sg_no_ctypes) echo 'OpenSSL 缺少 Ed25519/rawin 支援；沒有可用於 %s 的 ctypes 驗證器。' ;;
+        en:sg_no_ctypes) echo 'OpenSSL lacks Ed25519/rawin support; no ctypes verifier available for %s.' ;;
+        ru:sg_no_ctypes) echo 'В OpenSSL нет поддержки Ed25519/rawin; для %s нет доступного верификатора ctypes.' ;;
+        fa:sg_no_ctypes) echo 'OpenSSL از Ed25519/rawin پشتیبانی نمی‌کند؛ هیچ اعتبارسنج ctypes برای %s در دسترس نیست.' ;;
+        ja:sg_no_ctypes) echo 'OpenSSL に Ed25519/rawin サポートがありません。%s 用の ctypes 検証ツールがありません。' ;;
+        zh:sg_enforce_reject) echo '签名强制已开启；拒绝 %s' ;;
+        zh-tw:sg_enforce_reject) echo '簽章強制已開啟；拒絕 %s' ;;
+        en:sg_enforce_reject) echo 'signature enforcement is ON; rejecting %s' ;;
+        ru:sg_enforce_reject) echo 'принудительная проверка подписи включена; %s отклоняется' ;;
+        fa:sg_enforce_reject) echo 'اجبار امضا فعال است؛ %s رد می‌شود' ;;
+        ja:sg_enforce_reject) echo '署名強制がオンです。%s を拒否します' ;;
+        zh:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE 必须使用 https://；拒绝明文镜像（完整性绕过）。' ;;
+        zh-tw:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE 必須使用 https://；拒絕明文鏡像（完整性繞過）。' ;;
+        en:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE must use https://; refusing plaintext mirror (integrity bypass).' ;;
+        ru:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE должен использовать https://; зеркало без шифрования отклонено (обход целостности).' ;;
+        fa:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE باید از https:// استفاده کند؛ آینه بدون رمزنگاری رد می‌شود (دور زدن یکپارچگی).' ;;
+        ja:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE は https:// を使う必要があります。平文ミラーは拒否します（整合性バイパス）。' ;;
+        zh:rc_mirror_fallback) echo '%s 没有可用的上游候选；使用当前镜像版本 %s。' ;;
+        zh-tw:rc_mirror_fallback) echo '%s 沒有可用的上游候選；使用目前鏡像版本 %s。' ;;
+        en:rc_mirror_fallback) echo 'No usable upstream candidate for %s; using current mirror version %s.' ;;
+        ru:rc_mirror_fallback) echo 'Для %s нет подходящего кандидата из апстрима; используется текущая версия зеркала %s.' ;;
+        fa:rc_mirror_fallback) echo 'برای %s هیچ نامزد بالادستی قابل استفاده‌ای نیست؛ از نسخه فعلی آینه %s استفاده می‌شود.' ;;
+        ja:rc_mirror_fallback) echo '%s に使用可能な上流候補がありません。現在のミラーバージョン %s を使います。' ;;
+        zh:cm_ts_missing_fatal) echo 'CORE-VERSIONS 缺少 updated_at_utc（需要防重放时间戳）' ;;
+        zh-tw:cm_ts_missing_fatal) echo 'CORE-VERSIONS 缺少 updated_at_utc（需要防重放時間戳）' ;;
+        en:cm_ts_missing_fatal) echo 'CORE-VERSIONS missing updated_at_utc (anti-replay timestamp required)' ;;
+        ru:cm_ts_missing_fatal) echo 'В CORE-VERSIONS отсутствует updated_at_utc (требуется метка времени против повтора)' ;;
+        fa:cm_ts_missing_fatal) echo 'CORE-VERSIONS فاقد updated_at_utc است (برچسب زمانی ضدتکرار لازم است)' ;;
+        ja:cm_ts_missing_fatal) echo 'CORE-VERSIONS に updated_at_utc がありません（リプレイ防止タイムスタンプが必要です）' ;;
+        zh:cm_ts_missing_warn) echo 'CORE-VERSIONS 缺少 updated_at_utc（已跳过防重放检查，强制已关闭）' ;;
+        zh-tw:cm_ts_missing_warn) echo 'CORE-VERSIONS 缺少 updated_at_utc（已跳過防重放檢查，強制已關閉）' ;;
+        en:cm_ts_missing_warn) echo 'CORE-VERSIONS missing updated_at_utc (anti-replay check skipped, enforcement off)' ;;
+        ru:cm_ts_missing_warn) echo 'В CORE-VERSIONS отсутствует updated_at_utc (проверка против повтора пропущена, принудительная проверка выключена)' ;;
+        fa:cm_ts_missing_warn) echo 'CORE-VERSIONS فاقد updated_at_utc است (بررسی ضدتکرار رد شد، اجبار خاموش است)' ;;
+        ja:cm_ts_missing_warn) echo 'CORE-VERSIONS に updated_at_utc がありません（リプレイ防止チェックをスキップしました。強制はオフです）' ;;
+        zh:cm_ts_old_fatal) echo 'CORE-VERSIONS 时间戳 %s 早于信任下限 %s' ;;
+        zh-tw:cm_ts_old_fatal) echo 'CORE-VERSIONS 時間戳 %s 早於信任下限 %s' ;;
+        en:cm_ts_old_fatal) echo 'CORE-VERSIONS timestamp %s is older than trust floor %s' ;;
+        ru:cm_ts_old_fatal) echo 'Метка времени CORE-VERSIONS %s старше доверенного минимума %s' ;;
+        fa:cm_ts_old_fatal) echo 'برچسب زمانی CORE-VERSIONS %s قدیمی‌تر از کف اعتماد %s است' ;;
+        ja:cm_ts_old_fatal) echo 'CORE-VERSIONS のタイムスタンプ %s は信頼下限 %s より古いです' ;;
+        zh:cm_ts_old_warn) echo 'CORE-VERSIONS 时间戳 %s 早于信任下限 %s（强制已关闭）' ;;
+        zh-tw:cm_ts_old_warn) echo 'CORE-VERSIONS 時間戳 %s 早於信任下限 %s（強制已關閉）' ;;
+        en:cm_ts_old_warn) echo 'CORE-VERSIONS timestamp %s is older than trust floor %s (enforcement off)' ;;
+        ru:cm_ts_old_warn) echo 'Метка времени CORE-VERSIONS %s старше доверенного минимума %s (принудительная проверка выключена)' ;;
+        fa:cm_ts_old_warn) echo 'برچسب زمانی CORE-VERSIONS %s قدیمی‌تر از کف اعتماد %s است (اجبار خاموش است)' ;;
+        ja:cm_ts_old_warn) echo 'CORE-VERSIONS のタイムスタンプ %s は信頼下限 %s より古いです（強制はオフです）' ;;
+        zh:gd_started) echo '下载开始于 %s' ;;
+        zh-tw:gd_started) echo '下載開始於 %s' ;;
+        en:gd_started) echo 'download started at %s' ;;
+        ru:gd_started) echo 'загрузка началась в %s' ;;
+        fa:gd_started) echo 'دانلود در %s آغاز شد' ;;
+        ja:gd_started) echo 'ダウンロードを %s に開始しました' ;;
+        zh:gd_finished) echo '在 %s 秒内完成' ;;
+        zh-tw:gd_finished) echo '在 %s 秒內完成' ;;
+        en:gd_finished) echo 'finished in %s seconds' ;;
+        ru:gd_finished) echo 'завершено за %s с' ;;
+        fa:gd_finished) echo 'در %s ثانیه تمام شد' ;;
+        ja:gd_finished) echo '%s 秒で完了しました' ;;
+        zh:gd_upstream_invalid) echo '上游载荷验证失败（大小或 HTML）；正在尝试签名镜像。' ;;
+        zh-tw:gd_upstream_invalid) echo '上游承載驗證失敗（大小或 HTML）；正在嘗試簽章鏡像。' ;;
+        en:gd_upstream_invalid) echo 'Upstream payload failed validation (size or HTML); trying the signed mirror.' ;;
+        ru:gd_upstream_invalid) echo 'Полезная нагрузка апстрима не прошла проверку (размер или HTML); пробуем подписанное зеркало.' ;;
+        fa:gd_upstream_invalid) echo 'بار بالادستی اعتبارسنجی را رد کرد (اندازه یا HTML)؛ آینه امضاشده امتحان می‌شود.' ;;
+        ja:gd_upstream_invalid) echo 'アップストリームのペイロードは検証に失敗しました（サイズまたは HTML）。署名付きミラーを試します。' ;;
+        zh:gd_mirror_invalid) echo '镜像载荷验证失败（大小或 HTML）。' ;;
+        zh-tw:gd_mirror_invalid) echo '鏡像承載驗證失敗（大小或 HTML）。' ;;
+        en:gd_mirror_invalid) echo 'Mirror payload failed validation (size or HTML).' ;;
+        ru:gd_mirror_invalid) echo 'Полезная нагрузка зеркала не прошла проверку (размер или HTML).' ;;
+        fa:gd_mirror_invalid) echo 'بار آینه اعتبارسنجی را رد کرد (اندازه یا HTML).' ;;
+        ja:gd_mirror_invalid) echo 'ミラーのペイロードは検証に失敗しました（サイズまたは HTML）。' ;;
+        zh:gd_mirror_recovered) echo '已从 A-Box 签名镜像恢复（%s）' ;;
+        zh-tw:gd_mirror_recovered) echo '已從 A-Box 簽章鏡像恢復（%s）' ;;
+        en:gd_mirror_recovered) echo 'recovered from A-Box signed mirror (%s)' ;;
+        ru:gd_mirror_recovered) echo 'восстановлено из подписанного зеркала A-Box (%s)' ;;
+        fa:gd_mirror_recovered) echo 'از آینه امضاشده A-Box بازیابی شد (%s)' ;;
+        ja:gd_mirror_recovered) echo 'A-Box 署名ミラーから復旧しました（%s）' ;;
+        zh:gd_mirror_base_plain) echo 'geo 镜像基础必须使用 https://；拒绝明文镜像。' ;;
+        zh-tw:gd_mirror_base_plain) echo 'geo 鏡像基礎必須使用 https://；拒絕明文鏡像。' ;;
+        en:gd_mirror_base_plain) echo 'geo mirror base must use https://; refusing plaintext mirror.' ;;
+        ru:gd_mirror_base_plain) echo 'база geo-зеркала должна использовать https://; зеркало без шифрования отклонено.' ;;
+        fa:gd_mirror_base_plain) echo 'پایه آینه geo باید از https:// استفاده کند؛ آینه بدون رمزنگاری رد می‌شود.' ;;
+        ja:gd_mirror_base_plain) echo 'geo ミラーのベースは https:// を使う必要があります。平文ミラーは拒否します。' ;;
+        zh:gd_meta_missing) echo 'Geo Release 元数据缺少资产名或标签。' ;;
+        zh-tw:gd_meta_missing) echo 'Geo Release 中繼資料缺少資產名稱或標籤。' ;;
+        en:gd_meta_missing) echo 'Geo Release metadata missing asset name or tag.' ;;
+        ru:gd_meta_missing) echo 'В метаданных Geo Release отсутствуют имя ассета или тег.' ;;
+        fa:gd_meta_missing) echo 'فراداده Geo Release نام دارایی یا برچسب ندارد.' ;;
+        ja:gd_meta_missing) echo 'Geo リリースのメタデータにアセット名またはタグがありません。' ;;
+        zh:gd_mirror_sig_fail) echo 'geo 镜像 SHA256SUMS 签名验证失败；拒绝镜像 %s。' ;;
+        zh-tw:gd_mirror_sig_fail) echo 'geo 鏡像 SHA256SUMS 簽章驗證失敗；拒絕鏡像 %s。' ;;
+        en:gd_mirror_sig_fail) echo 'geo mirror SHA256SUMS signature verification failed; refusing mirror %s.' ;;
+        ru:gd_mirror_sig_fail) echo 'Проверка подписи SHA256SUMS geo-зеркала не удалась; зеркало %s отклонено.' ;;
+        fa:gd_mirror_sig_fail) echo 'اعتبارسنجی امضای SHA256SUMS آینه geo ناموفق بود؛ آینه %s رد می‌شود.' ;;
+        ja:gd_mirror_sig_fail) echo 'geo ミラーの SHA256SUMS 署名検証に失敗しました。ミラー %s を拒否します。' ;;
+        zh:gd_mirror_sha_mismatch) echo 'geo 镜像 %s 的 SHA-256 不匹配；拒绝。' ;;
+        zh-tw:gd_mirror_sha_mismatch) echo 'geo 鏡像 %s 的 SHA-256 不符；拒絕。' ;;
+        en:gd_mirror_sha_mismatch) echo 'geo mirror SHA-256 mismatch for %s; refusing.' ;;
+        ru:gd_mirror_sha_mismatch) echo 'Несовпадение SHA-256 geo-зеркала для %s; отклонено.' ;;
+        fa:gd_mirror_sha_mismatch) echo 'عدم تطابق SHA-256 آینه geo برای %s؛ رد می‌شود.' ;;
+        ja:gd_mirror_sha_mismatch) echo 'geo ミラー %s の SHA-256 が一致しません。拒否します。' ;;
+        zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
+        zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
+        en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;
+        ru:sfr_nft_unsupported) echo 'Обнаружены нативные правила nftables; A-Box не может безопасно сохранить их или откатить. Правила межсетевого экрана не изменены.' ;;
+        fa:sfr_nft_unsupported) echo 'قوانین بومی nftables شناسایی شد؛ A-Box نمی‌تواند آن‌ها را به‌صورت ایمن ذخیره یا بازگرداند. هیچ قانون دیواری تغییر نکرد.' ;;
+        ja:sfr_nft_unsupported) echo 'ネイティブ nftables ルールが検出されました。A-Box はこれを安全に保存・ロールバックできません。ファイアウォールルールは変更されていません。' ;;
+        zh:rnfr_keep_80) echo '保留 80/tcp：Hy2 HTTP-01 证书续期仍需要它。' ;;
+        zh-tw:rnfr_keep_80) echo '保留 80/tcp：Hy2 HTTP-01 憑證續期仍需要它。' ;;
+        en:rnfr_keep_80) echo 'Keeping 80/tcp: still needed by Hy2 HTTP-01 certificate renewal.' ;;
+        ru:rnfr_keep_80) echo 'Сохраняем 80/tcp: он всё ещё нужен для продления сертификата Hy2 HTTP-01.' ;;
+        fa:rnfr_keep_80) echo 'پورت 80/tcp حفظ می‌شود: هنوز برای تمدید گواهی Hy2 HTTP-01 لازم است.' ;;
+        ja:rnfr_keep_80) echo '80/tcp を維持します：Hy2 HTTP-01 証明書更新でまだ必要です。' ;;
+        zh:clean_nft_unsupported) echo '检测到原生 nftables 规则；拒绝改动并行的 iptables 规则集。' ;;
+        zh-tw:clean_nft_unsupported) echo '檢測到原生 nftables 規則；拒絕改動並行的 iptables 規則集。' ;;
+        en:clean_nft_unsupported) echo 'Native nftables rules detected; refusing to mutate a parallel iptables ruleset.' ;;
+        ru:clean_nft_unsupported) echo 'Обнаружены нативные правила nftables; отказываемся изменять параллельный набор правил iptables.' ;;
+        fa:clean_nft_unsupported) echo 'قوانین بومی nftables شناسایی شد؛ از تغییر مجموعه قوانین موازی iptables خودداری می‌شود.' ;;
+        ja:clean_nft_unsupported) echo 'ネイティブ nftables ルールが検出されました。並行する iptables ルールセットを変更しません。' ;;
+        zh:rb_conflict_target) echo 'A-Box 防火墙回滚冲突：目标规则在本次事务外被改动；恢复快照保留于 %s' ;;
+        zh-tw:rb_conflict_target) echo 'A-Box 防火牆回滾衝突：目標規則在本次事務外被改動；恢復快照保留於 %s' ;;
+        en:rb_conflict_target) echo 'A-Box firewall rollback conflict: target rules changed outside this transaction; recovery snapshot preserved at %s' ;;
+        ru:rb_conflict_target) echo 'Конфликт отката межсетевого экрана A-Box: целевые правила изменены вне этой транзакции; снимок восстановления сохранён в %s' ;;
+        fa:rb_conflict_target) echo 'تعارض در بازگشت دیوار آتش A-Box: قوانین هدف خارج از این تراکنش تغییر کرده‌اند؛ تصویر بازیابی در %s حفظ شد' ;;
+        ja:rb_conflict_target) echo 'A-Box ファイアウォールロールバックの競合：対象ルールがこのトランザクション外で変更されました。復旧スナップショットは %s に保存されています' ;;
+        zh:rb_conflict_foreign) echo 'A-Box 防火墙回滚冲突：非 A-Box 的 INPUT 规则在本次事务外被改动；恢复快照保留于 %s' ;;
+        zh-tw:rb_conflict_foreign) echo 'A-Box 防火牆回滾衝突：非 A-Box 的 INPUT 規則在本次事務外被改動；恢復快照保留於 %s' ;;
+        en:rb_conflict_foreign) echo 'A-Box firewall rollback conflict: non-A-Box INPUT rules changed outside this transaction; recovery snapshot preserved at %s' ;;
+        ru:rb_conflict_foreign) echo 'Конфликт отката межсетевого экрана A-Box: правила INPUT, не принадлежащие A-Box, изменены вне этой транзакции; снимок восстановления сохранён в %s' ;;
+        fa:rb_conflict_foreign) echo 'تعارض در بازگشت دیوار آتش A-Box: قوانین INPUT غیر A-Box خارج از این تراکنش تغییر کرده‌اند؛ تصویر بازیابی در %s حفظ شد' ;;
+        ja:rb_conflict_foreign) echo 'A-Box ファイアウォールロールバックの競合：A-Box 管理外の INPUT ルールがこのトランザクション外で変更されました。復旧スナップショットは %s に保存されています' ;;
+        zh:rb_conflict_order) echo 'A-Box 防火墙回滚冲突：INPUT 规则顺序在本次事务外被改动；恢复快照保留于 %s' ;;
+        zh-tw:rb_conflict_order) echo 'A-Box 防火牆回滾衝突：INPUT 規則順序在本次事務外被改動；恢復快照保留於 %s' ;;
+        en:rb_conflict_order) echo 'A-Box firewall rollback conflict: INPUT rule order changed outside this transaction; recovery snapshot preserved at %s' ;;
+        ru:rb_conflict_order) echo 'Конфликт отката межсетевого экрана A-Box: порядок правил INPUT изменён вне этой транзакции; снимок восстановления сохранён в %s' ;;
+        fa:rb_conflict_order) echo 'تعارض در بازگشت دیوار آتش A-Box: ترتیب قوانین INPUT خارج از این تراکنش تغییر کرده است؛ تصویر بازیابی در %s حفظ شد' ;;
+        ja:rb_conflict_order) echo 'A-Box ファイアウォールロールバックの競合：INPUT ルールの順序がこのトランザクション外で変更されました。復旧スナップショットは %s に保存されています' ;;
+        zh:rb_no_restore) echo 'A-Box 防火墙回滚：未找到 iptables-restore；内层回滚未启动；恢复快照已保留。' ;;
+        zh-tw:rb_no_restore) echo 'A-Box 防火牆回滾：未找到 iptables-restore；內層回滾未啟動；恢復快照已保留。' ;;
+        en:rb_no_restore) echo 'A-Box firewall rollback: iptables-restore not found; inner rollback not started; recovery snapshot retained.' ;;
+        ru:rb_no_restore) echo 'Откат межсетевого экрана A-Box: iptables-restore не найден; внутренний откат не начат; снимок восстановления сохранён.' ;;
+        fa:rb_no_restore) echo 'بازگشت دیوار آتش A-Box: iptables-restore یافت نشد؛ بازگشت داخلی آغاز نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_no_restore) echo 'A-Box ファイアウォールロールバック：iptables-restore が見つかりません。内部ロールバックは開始されませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_no_backend) echo 'A-Box 防火墙回滚：无法确定 iptables 后端（版本探测失败）；内层回滚未启动；恢复快照已保留。' ;;
+        zh-tw:rb_no_backend) echo 'A-Box 防火牆回滾：無法確定 iptables 後端（版本探測失敗）；內層回滾未啟動；恢復快照已保留。' ;;
+        en:rb_no_backend) echo 'A-Box firewall rollback: could not determine iptables backend (version probe failed); inner rollback not started; recovery snapshot retained.' ;;
+        ru:rb_no_backend) echo 'Откат межсетевого экрана A-Box: не удалось определить бэкенд iptables (ошибка проверки версии); внутренний откат не начат; снимок восстановления сохранён.' ;;
+        fa:rb_no_backend) echo 'بازگشت دیوار آتش A-Box: تعیین بک‌اند iptables ممکن نشد (خطا در بررسی نسخه)؛ بازگشت داخلی آغاز نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_no_backend) echo 'A-Box ファイアウォールロールバック：iptables バックエンドを特定できませんでした（バージョン確認に失敗）。内部ロールバックは開始されませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_backend_mismatch) echo 'A-Box 防火墙回滚：iptables-restore 后端不匹配；内层回滚未启动；恢复快照已保留。' ;;
+        zh-tw:rb_backend_mismatch) echo 'A-Box 防火牆回滾：iptables-restore 後端不匹配；內層回滾未啟動；恢復快照已保留。' ;;
+        en:rb_backend_mismatch) echo 'A-Box firewall rollback: iptables-restore backend mismatch; inner rollback not started; recovery snapshot retained.' ;;
+        ru:rb_backend_mismatch) echo 'Откат межсетевого экрана A-Box: несоответствие бэкенда iptables-restore; внутренний откат не начат; снимок восстановления сохранён.' ;;
+        fa:rb_backend_mismatch) echo 'بازگشت دیوار آتش A-Box: عدم تطابق بک‌اند iptables-restore؛ بازگشت داخلی آغاز نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_backend_mismatch) echo 'A-Box ファイアウォールロールバック：iptables-restore のバックエンドが一致しません。内部ロールバックは開始されませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_line_guard) echo 'A-Box 防火墙回滚：内部错误：恢复载荷未通过严格行检查；恢复快照已保留。' ;;
+        zh-tw:rb_line_guard) echo 'A-Box 防火牆回滾：內部錯誤：恢復載荷未通過嚴格行檢查；恢復快照已保留。' ;;
+        en:rb_line_guard) echo 'A-Box firewall rollback: internal error: restore payload failed strict line guard; recovery snapshot retained.' ;;
+        ru:rb_line_guard) echo 'Откат межсетевого экрана A-Box: внутренняя ошибка: полезные данные восстановления не прошли строгую проверку строк; снимок восстановления сохранён.' ;;
+        fa:rb_line_guard) echo 'بازگشت دیوار آتش A-Box: خطای داخلی: بار بازیابی بررسی سختگیرانه خط را رد کرد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_line_guard) echo 'A-Box ファイアウォールロールバック：内部エラー：復旧ペイロードが厳格な行検査に失敗しました。復旧スナップショットは保持されています。' ;;
+        zh:rb_test_fail) echo 'A-Box 防火墙回滚：恢复载荷未通过 --test 预检；恢复快照已保留。' ;;
+        zh-tw:rb_test_fail) echo 'A-Box 防火牆回滾：恢復載荷未通過 --test 預檢；恢復快照已保留。' ;;
+        en:rb_test_fail) echo 'A-Box firewall rollback: restore payload failed --test pre-check; recovery snapshot retained.' ;;
+        ru:rb_test_fail) echo 'Откат межсетевого экрана A-Box: полезные данные восстановления не прошли предварительную проверку --test; снимок восстановления сохранён.' ;;
+        fa:rb_test_fail) echo 'بازگشت دیوار آتش A-Box: بار بازیابی پیش‌بررسی --test را رد کرد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_test_fail) echo 'A-Box ファイアウォールロールバック：復旧ペイロードが --test 事前チェックに失敗しました。復旧スナップショットは保持されています。' ;;
+        zh:rb_no_lock_warn) echo '警告：1.6.2 之前的 iptables 没有文件锁；正在无锁回滚（尽力而为）。' ;;
+        zh-tw:rb_no_lock_warn) echo '警告：1.6.2 之前的 iptables 沒有檔案鎖；正在無鎖回滾（盡力而為）。' ;;
+        en:rb_no_lock_warn) echo 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' ;;
+        ru:rb_no_lock_warn) echo 'ПРЕДУПРЕЖДЕНИЕ: в iptables до 1.6.2 нет файловой блокировки; выполняется откат без блокировки (по возможности).' ;;
+        fa:rb_no_lock_warn) echo 'هشدار: iptables پیش از 1.6.2 قفل فایل ندارد؛ بازگشت بدون قفل در حال انجام است (بهترین تلاش).' ;;
+        ja:rb_no_lock_warn) echo '警告：1.6.2 より前の iptables にはファイルロックがありません。ロックなしでロールバックを実行します（ベストエフォート）。' ;;
+        zh:rb_tx_fail) echo 'A-Box 防火墙回滚：恢复事务失败；恢复快照已保留。' ;;
+        zh-tw:rb_tx_fail) echo 'A-Box 防火牆回滾：恢復事務失敗；恢復快照已保留。' ;;
+        en:rb_tx_fail) echo 'A-Box firewall rollback: restore transaction failed; recovery snapshot retained.' ;;
+        ru:rb_tx_fail) echo 'Откат межсетевого экрана A-Box: транзакция восстановления не удалась; снимок восстановления сохранён.' ;;
+        fa:rb_tx_fail) echo 'بازگشت دیوار آتش A-Box: تراکنش بازیابی ناموفق بود؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_tx_fail) echo 'A-Box ファイアウォールロールバック：復旧トランザクションに失敗しました。復旧スナップショットは保持されています。' ;;
+        zh:rb_clamp_fail) echo 'A-Box 防火墙回滚：无法把 INPUT 策略钳制为 DROP；内层回滚未启动；恢复快照已保留。' ;;
+        zh-tw:rb_clamp_fail) echo 'A-Box 防火牆回滾：無法把 INPUT 策略鉗制為 DROP；內層回滾未啟動；恢復快照已保留。' ;;
+        en:rb_clamp_fail) echo 'A-Box firewall rollback: could not clamp INPUT policy to DROP; inner rollback not started; recovery snapshot retained.' ;;
+        ru:rb_clamp_fail) echo 'Откат межсетевого экрана A-Box: не удалось установить политику INPUT в DROP; внутренний откат не начат; снимок восстановления сохранён.' ;;
+        fa:rb_clamp_fail) echo 'بازگشت دیوار آتش A-Box: تنظیم سیاست INPUT روی DROP ممکن نشد؛ بازگشت داخلی آغاز نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_clamp_fail) echo 'A-Box ファイアウォールロールバック：INPUT ポリシーを DROP に固定できませんでした。内部ロールバックは開始されませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_policy_read_fail) echo 'A-Box 防火墙回滚：无法读取 INPUT 策略；内层回滚未启动；恢复快照已保留。' ;;
+        zh-tw:rb_policy_read_fail) echo 'A-Box 防火牆回滾：無法讀取 INPUT 策略；內層回滾未啟動；恢復快照已保留。' ;;
+        en:rb_policy_read_fail) echo 'A-Box firewall rollback: could not read INPUT policy; inner rollback not started; recovery snapshot retained.' ;;
+        ru:rb_policy_read_fail) echo 'Откат межсетевого экрана A-Box: не удалось прочитать политику INPUT; внутренний откат не начат; снимок восстановления сохранён.' ;;
+        fa:rb_policy_read_fail) echo 'بازگشت دیوار آتش A-Box: خواندن سیاست INPUT ممکن نشد؛ بازگشت داخلی آغاز نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_policy_read_fail) echo 'A-Box ファイアウォールロールバック：INPUT ポリシーを読めませんでした。内部ロールバックは開始されませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_inner_fail) echo 'A-Box 防火墙回滚：内层回滚失败；INPUT 策略保持 DROP（fail-closed）。恢复快照保留于 %s；请手动恢复：%s' ;;
+        zh-tw:rb_inner_fail) echo 'A-Box 防火牆回滾：內層回滾失敗；INPUT 策略保持 DROP（fail-closed）。恢復快照保留於 %s；請手動恢復：%s' ;;
+        en:rb_inner_fail) echo 'A-Box firewall rollback: inner rollback failed; leaving INPUT policy at DROP (fail-closed). Recovery snapshot retained at %s; restore it manually with: %s' ;;
+        ru:rb_inner_fail) echo 'Откат межсетевого экрана A-Box: внутренний откат не удался; политика INPUT остаётся DROP (fail-closed). Снимок восстановления сохранён в %s; восстановите его вручную: %s' ;;
+        fa:rb_inner_fail) echo 'بازگشت دیوار آتش A-Box: بازگشت داخلی ناموفق بود؛ سیاست INPUT روی DROP می‌ماند (fail-closed). تصویر بازیابی در %s حفظ شد؛ به‌صورت دستی بازیابی کنید: %s' ;;
+        ja:rb_inner_fail) echo 'A-Box ファイアウォールロールバック：内部ロールバックに失敗しました。INPUT ポリシーは DROP のままです（fail-closed）。復旧スナップショットは %s に保存されています。手動で復旧してください：%s' ;;
+        zh:rb_policy_restore_fail) echo 'A-Box 防火墙回滚：无法恢复 INPUT 策略；恢复快照已保留。' ;;
+        zh-tw:rb_policy_restore_fail) echo 'A-Box 防火牆回滾：無法恢復 INPUT 策略；恢復快照已保留。' ;;
+        en:rb_policy_restore_fail) echo 'A-Box firewall rollback: could not restore INPUT policy; recovery snapshot retained.' ;;
+        ru:rb_policy_restore_fail) echo 'Откат межсетевого экрана A-Box: не удалось восстановить политику INPUT; снимок восстановления сохранён.' ;;
+        fa:rb_policy_restore_fail) echo 'بازگشت دیوار آتش A-Box: بازیابی سیاست INPUT ممکن نشد؛ تصویر بازیابی حفظ شد.' ;;
+        ja:rb_policy_restore_fail) echo 'A-Box ファイアウォールロールバック：INPUT ポリシーを復旧できませんでした。復旧スナップショットは保持されています。' ;;
+        zh:rb_incomplete) echo 'A-Box 防火墙回滚未完成；恢复快照：%s' ;;
+        zh-tw:rb_incomplete) echo 'A-Box 防火牆回滾未完成；恢復快照：%s' ;;
+        en:rb_incomplete) echo 'A-Box firewall rollback incomplete; recovery snapshot: %s' ;;
+        ru:rb_incomplete) echo 'Откат межсетевого экрана A-Box не завершён; снимок восстановления: %s' ;;
+        fa:rb_incomplete) echo 'بازگشت دیوار آتش A-Box ناتمام ماند؛ تصویر بازیابی: %s' ;;
+        ja:rb_incomplete) echo 'A-Box ファイアウォールロールバックは未完了です。復旧スナップショット：%s' ;;
+        zh:ss_rb_line_guard) echo '错误：内部错误：恢复载荷未通过严格行检查' ;;
+        zh-tw:ss_rb_line_guard) echo '錯誤：內部錯誤：恢復載荷未通過嚴格行檢查' ;;
+        en:ss_rb_line_guard) echo 'ERROR: internal error: restore payload failed strict line guard' ;;
+        ru:ss_rb_line_guard) echo 'ОШИБКА: внутренняя ошибка: полезные данные восстановления не прошли строгую проверку строк' ;;
+        fa:ss_rb_line_guard) echo 'خطا: خطای داخلی: بار بازیابی بررسی سختگیرانه خط را رد کرد' ;;
+        ja:ss_rb_line_guard) echo 'エラー：内部エラー：復旧ペイロードが厳格な行検査に失敗しました' ;;
+        zh:ss_rb_test_fail) echo '错误：恢复载荷未通过 --test 预检' ;;
+        zh-tw:ss_rb_test_fail) echo '錯誤：恢復載荷未通過 --test 預檢' ;;
+        en:ss_rb_test_fail) echo 'ERROR: restore payload failed --test pre-check' ;;
+        ru:ss_rb_test_fail) echo 'ОШИБКА: полезные данные восстановления не прошли предварительную проверку --test' ;;
+        fa:ss_rb_test_fail) echo 'خطا: بار بازیابی پیش‌بررسی --test را رد کرد' ;;
+        ja:ss_rb_test_fail) echo 'エラー：復旧ペイロードが --test 事前チェックに失敗しました' ;;
+        zh:ss_rb_incomplete) echo '错误：防火墙回滚未完成（%s）；需要手动恢复。' ;;
+        zh-tw:ss_rb_incomplete) echo '錯誤：防火牆回滾未完成（%s）；需要手動恢復。' ;;
+        en:ss_rb_incomplete) echo 'ERROR: firewall rollback incomplete (%s); manual recovery required.' ;;
+        ru:ss_rb_incomplete) echo 'ОШИБКА: откат межсетевого экрана не завершён (%s); требуется ручное восстановление.' ;;
+        fa:ss_rb_incomplete) echo 'خطا: بازگشت دیوار آتش ناتمام ماند (%s)؛ بازیابی دستی لازم است.' ;;
+        ja:ss_rb_incomplete) echo 'エラー：ファイアウォールロールバックは未完了です（%s）。手動復旧が必要です。' ;;
+        zh:ss_rb_check_hint) echo '检查：对照快照核对 iptables -S INPUT / ip6tables -S INPUT。' ;;
+        zh-tw:ss_rb_check_hint) echo '檢查：對照快照核對 iptables -S INPUT / ip6tables -S INPUT。' ;;
+        en:ss_rb_check_hint) echo 'Check: iptables -S INPUT / ip6tables -S INPUT against snapshot.' ;;
+        ru:ss_rb_check_hint) echo 'Проверьте: iptables -S INPUT / ip6tables -S INPUT по снимку.' ;;
+        fa:ss_rb_check_hint) echo 'بررسی کنید: iptables -S INPUT / ip6tables -S INPUT را با تصویر مقایسه کنید.' ;;
+        ja:ss_rb_check_hint) echo '確認してください：スナップショットと照らして iptables -S INPUT / ip6tables -S INPUT を確認してください。' ;;
+        zh:ts_rollback_incomplete) echo '流量状态回滚不完整，需要手动检查。' ;;
+        zh-tw:ts_rollback_incomplete) echo '流量狀態回滾不完整，需要手動檢查。' ;;
+        en:ts_rollback_incomplete) echo 'Traffic state rollback incomplete; manual check required.' ;;
+        ru:ts_rollback_incomplete) echo 'Откат состояния трафика не завершён; требуется ручная проверка.' ;;
+        fa:ts_rollback_incomplete) echo 'بازگشت وضعیت ترافیک ناقص است؛ بررسی دستی لازم است.' ;;
+        ja:ts_rollback_incomplete) echo 'トラフィック状態のロールバックが不完全です。手動で確認してください。' ;;
+        zh:ts_pair_corrupt) echo '流量配对状态存在但不可读或已损坏；拒绝覆盖。需要手动修复。' ;;
+        zh-tw:ts_pair_corrupt) echo '流量配對狀態存在但不可讀或已損壞；拒絕覆寫。需要手動修復。' ;;
+        en:ts_pair_corrupt) echo 'Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.' ;;
+        ru:ts_pair_corrupt) echo 'Состояние пары трафика существует, но нечитаемо или повреждено; перезапись отклонена. Требуется ручное исправление.' ;;
+        fa:ts_pair_corrupt) echo 'وضعیت جفت ترافیک وجود دارد اما خوانا نیست یا خراب شده است؛ از بازنویسی خودداری می‌شود. تعمیر دستی لازم است.' ;;
+        ja:ts_pair_corrupt) echo 'トラフィックペア状態が存在しますが、読み取れないか破損しています。上書きを拒否します。手動での修復が必要です。' ;;
+        zh:ts_block_corrupt) echo '流量封禁状态存在但其周期不可读；拒绝覆盖。需要手动修复。' ;;
+        zh-tw:ts_block_corrupt) echo '流量封禁狀態存在但其週期不可讀；拒絕覆寫。需要手動修復。' ;;
+        en:ts_block_corrupt) echo 'Traffic block state exists but its period is unreadable; refusing to overwrite. Manual repair required.' ;;
+        ru:ts_block_corrupt) echo 'Состояние блокировки трафика существует, но его период нечитаем; перезапись отклонена. Требуется ручное исправление.' ;;
+        fa:ts_block_corrupt) echo 'وضعیت مسدودی ترافیک وجود دارد اما دوره آن خوانا نیست؛ از بازنویسی خودداری می‌شود. تعمیر دستی لازم است.' ;;
+        ja:ts_block_corrupt) echo 'トラフィックブロック状態が存在しますが、その期間が読み取れません。上書きを拒否します。手動での修復が必要です。' ;;
+        zh:ts_pair_not_clean) echo '流量配对状态不可读或已损坏；拒绝视为干净。' ;;
+        zh-tw:ts_pair_not_clean) echo '流量配對狀態不可讀或已損壞；拒絕視為乾淨。' ;;
+        en:ts_pair_not_clean) echo 'Traffic pair state is unreadable or corrupt; refusing to treat as clean.' ;;
+        ru:ts_pair_not_clean) echo 'Состояние пары трафика нечитаемо или повреждено; считать его чистым нельзя.' ;;
+        fa:ts_pair_not_clean) echo 'وضعیت جفت ترافیک خوانا نیست یا خراب شده است؛ نمی‌توان آن را تمیز دانست.' ;;
+        ja:ts_pair_not_clean) echo 'トラフィックペア状態が読み取れないか破損しています。クリーンとして扱うことを拒否します。' ;;
         zh:gd_digest) echo 'Geo 数据文件 %s 官方 digest 校验失败。' ;;
         zh-tw:gd_digest) echo 'Geo 資料檔案 %s 官方 digest 校驗失敗。' ;;
         en:gd_digest) echo 'The official digest verification of the Geo data file %s failed.' ;;
@@ -9672,6 +10033,24 @@ tr_msg() {
         ru:fw2_ufw_record_rb) echo 'Правило UFW добавлено, но не удалось записать состояние принадлежности; была предпринята попытка точного отката: %s' ;;
         fa:fw2_ufw_record_rb) echo 'قانون UFW افزوده شد، اما ثبت وضعیت مالکیت آن ناموفق بود؛ تلاش برای بازگشت دقیق انجام شد: %s' ;;
         ja:fw2_ufw_record_rb) echo 'UFW ルールは追加されましたが所有状態の記録に失敗し、正確なロールバックを試みました： %s' ;;
+        zh:fw2_ufw_rb_fail) echo 'UFW 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ufw_rb_fail) echo 'UFW 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ufw_rb_fail) echo 'UFW rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ufw_rb_fail) echo 'Не удалось откатить удаление в UFW; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ufw_rb_fail) echo 'حذف بازگشتی UFW ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ufw_rb_fail) echo 'UFW のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
+        zh:fw2_ipt_family) echo 'iptables/ip6tables 配置错误：v4 与 v6 工具指向了同一族，%s 未改动。' ;;
+        zh-tw:fw2_ipt_family) echo 'iptables/ip6tables 設定錯誤：v4 與 v6 工具指向了同一族，%s 未更動。' ;;
+        en:fw2_ipt_family) echo 'iptables/ip6tables misconfigured: the v4 and v6 tools point at the same family; %s was not changed.' ;;
+        ru:fw2_ipt_family) echo 'Ошибка настройки iptables/ip6tables: инструменты v4 и v6 указывают на одно семейство; %s не изменён.' ;;
+        fa:fw2_ipt_family) echo 'پیکربندی iptables/ip6tables نادرست است: ابزارهای v4 و v6 به یک خانواده اشاره می‌کنند؛ %s تغییر نکرد.' ;;
+        ja:fw2_ipt_family) echo 'iptables/ip6tables の設定が誤っています。v4 と v6 のツールが同じファミリーを指しています。%s は変更されていません。' ;;
+        zh:fw2_ipt_rb_fail) echo 'iptables 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ipt_rb_fail) echo 'iptables 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ipt_rb_fail) echo 'iptables rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ipt_rb_fail) echo 'Не удалось откатить удаление в iptables; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ipt_rb_fail) echo 'حذف بازگشتی iptables ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ipt_rb_fail) echo 'iptables のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
         zh:fw2_ufw_verify) echo 'UFW 规则后置归属验证失败: %s' ;;
         zh-tw:fw2_ufw_verify) echo 'UFW 規則後置歸屬驗證失敗: %s' ;;
         en:fw2_ufw_verify) echo 'The post-add UFW rule ownership verification failed: %s' ;;
@@ -20849,13 +21228,24 @@ EOF_ABOX_FW_OPENRC
     return 0
 }
 
+# M3-B2 (P0-11): classify a snapshot file by its header. A grep ERROR
+# (rc 2: unreadable file, I/O error) is not "no header": treating it
+# as no-header deletes a live old snapshot or removes persistence.
+# Returns 0 = has a "*table" header, 1 = no header, 2 = unreadable.
+_snapshot_has_header() {
+    local _f="$1" _rc
+    grep -q '^\*' "$_f" 2>/dev/null; _rc=$?
+    (( _rc <= 1 )) || return 2
+    return "$_rc"
+}
+
 save_firewall_rules() {
     local tmp4 tmp6 backend target target4="$ABOX_DIR/iptables.v4" target6="$ABOX_DIR/iptables.v6"
-    local backup4='' backup6='' restore_failed=0
+    local backup4='' backup6='' restore_failed=0 _hrc=0 _h4=0 _h6=0
     backend=$(firewall_backend) || return 1
     case "$backend" in
         nftables-unsupported)
-            msg "${RED}Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.${NC}"
+            msg "${RED}$(tr_msg sfr_nft_unsupported)${NC}"
             return 1
             ;;
         ufw|firewalld)
@@ -20906,7 +21296,8 @@ save_firewall_rules() {
             # existing IPv6 snapshot holds rules, a failed save must
             # fail the whole save and keep the old file, not silently
             # downgrade it to an empty snapshot and delete it below.
-            if grep -q '^\*' "$target6" 2>/dev/null; then
+            _snapshot_has_header "$target6"; _hrc=$?
+            if (( _hrc == 0 || _hrc == 2 )); then
                 rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"
                 return 1
             fi
@@ -20924,7 +21315,8 @@ save_firewall_rules() {
         # R19b-M1: same guard as the failed-save branch above: a
         # missing ip6tables-save binary does not prove the persisted
         # IPv6 snapshot is worthless.
-        if grep -q '^\*' "$target6" 2>/dev/null; then
+        _snapshot_has_header "$target6"; _hrc=$?
+        if (( _hrc == 0 || _hrc == 2 )); then
             rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
             return 1
         fi
@@ -20935,13 +21327,24 @@ save_firewall_rules() {
     # `sudo -g <non-root>` the published files would be 0:<non-root>
     # and firewall_state_file_safe (0:0) would refuse them later.
     chown root:root "$tmp4" "$tmp6" || { rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
-    if ! grep -q '^\*' "$tmp4" && ! grep -q '^\*' "$tmp6"; then
+    _snapshot_has_header "$tmp4"; _h4=$?
+    _snapshot_has_header "$tmp6"; _h6=$?
+    if (( _h4 == 2 || _h6 == 2 )); then
+        rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
+        return 1
+    fi
+    if (( _h4 == 1 && _h6 == 1 )); then
         rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
         remove_abox_firewall_persistence || return 1
         return 0
     fi
 
-    if grep -q '^\*' "$tmp4"; then
+    _snapshot_has_header "$tmp4"; _h4=$?
+    if (( _h4 == 2 )); then
+        rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
+        return 1
+    fi
+    if (( _h4 == 0 )); then
         if ! mv -f -- "$tmp4" "$target4"; then
             rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
             return 1
@@ -20950,7 +21353,15 @@ save_firewall_rules() {
         rm -f -- "$target4" || { rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
         rm -f -- "$tmp4"
     fi
-    if grep -q '^\*' "$tmp6"; then
+    _snapshot_has_header "$tmp6"; _h6=$?
+    if (( _h6 == 2 )); then
+        if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
+        rm -f -- "$tmp6"
+        if (( restore_failed == 0 )); then rm -f -- "$backup4" "$backup6"; else printf '%s\n' "A-Box firewall restore FAILED; pre-change backup(s) preserved: ${backup4:-none} ${backup6:-none} (restore iptables.v4/v6 from them manually)" >&2; fi
+        (( restore_failed == 0 )) || return 1
+        return 1
+    fi
+    if (( _h6 == 0 )); then
         if ! mv -f -- "$tmp6" "$target6"; then
             if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
             rm -f -- "$tmp6"
@@ -20980,10 +21391,17 @@ save_firewall_rules() {
 
 ufw_is_active() {
     command -v ufw >/dev/null 2>&1 || return 1
-    local out
-    out=$(LC_ALL=C ufw status 2>/dev/null || true)
-    [[ "$out" =~ Status: ]] || return 2
-    printf '%s\n' "$out" | awk 'tolower($0) ~ /^status:[ \t\r]*active/ { found=1 } END { exit !found }'
+    local out _rc _first
+    out=$(LC_ALL=C ufw status 2>/dev/null); _rc=$?
+    # M3-B2 (P1-6a/b): a failed query is UNKNOWN (rc 2), never "active"
+    # from its stdout and never "inactive" from an indeterminate text:
+    # rc 1 must mean "definitely inactive", so firewall_backend falls
+    # through to another backend only on a proven inactive UFW.
+    (( _rc == 0 )) || return 2
+    _first=$(printf '%s\n' "$out" | head -n 1)
+    if [[ "$_first" =~ ^Status:[[:space:]]*active ]]; then return 0; fi
+    if [[ "$_first" =~ ^Status:[[:space:]]*inactive ]]; then return 1; fi
+    return 2
 }
 
 nftables_native_rules_present() {
@@ -21003,20 +21421,28 @@ nftables_native_rules_present() {
     # firewall_backend: without this exclusion the classifier saw
     # our own hysteria tables as native nftables and refused with
     # nftables-unsupported, rolling the deploy back -- a self-made
-    # deadlock. Drop a table only when BOTH hold: (a) the name
+    # deadlock. Drop a table only when ALL THREE hold: (a) the name
     # matches the hysteria-generated pattern ^hysteria_[0-9a-fA-F]+$
     # (same pattern as the F-leg hop checker in src/06), and
     # (b) every chain in it is one of hysteria's own
     # (prerouting/output -- the exact shape in the 2026-11-27
-    # InstaBox real ruleset, ip/ip6 and inet alike). A table that
+    # InstaBox real ruleset, ip/ip6 and inet alike), and (c) no chain
+    # in it carries a base-chain header with a FOREIGN hook -- one
+    # outside hysteria's own {prerouting, output}. Hysteria's own
+    # chains DO carry base headers (type nat hook prerouting/output),
+    # so "has a base chain" alone proves nothing.
+    # M3-B2 (P0-10a): a chain merely NAMED output that is really an
+    # input-hook base chain is genuine native evidence, not a hysteria
+    # redirect; the old name-only check dropped exactly such a table.
+    # A table that
     # merely squats the name but carries any other chain (e.g. an
     # input base chain with real rules) is kept, so a genuine
     # native ruleset can never be masked by this exclusion; the
     # stage-2 classifier below still sees it. f2b logic untouched.
     ruleset=$(printf '%s\n' "$ruleset" | awk '
         function flush() {
-            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only))) printf "%s", buf
-            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1
+            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook))) printf "%s", buf
+            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0
         }
         /^[ \t\r]*table[ \t\r]+/ {
             flush()
@@ -21024,7 +21450,7 @@ nftables_native_rules_present() {
             f2b_table = (nm == "f2b" || nm ~ /^f2b[-_]/)
             f2b_only = 1
             hy_table = (nm ~ /^hysteria_[0-9a-fA-F]+$/)
-            hy_only = 1
+            hy_only = 1; hy_has_foreign_hook = 0
             buf = buf $0 "\n"
             in_table = 1
             next
@@ -21033,6 +21459,7 @@ nftables_native_rules_present() {
             cn=$2; gsub(/\{/, "", cn)
             if (!(cn == "f2b" || cn ~ /^f2b[-_]/)) f2b_only = 0
             if (!(cn == "prerouting" || cn == "output")) hy_only = 0
+            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1
             buf = buf $0 "\n"
             next
         }
@@ -21042,9 +21469,9 @@ nftables_native_rules_present() {
             in_table = 0
             next
         }
-        { if (in_table) buf = buf $0 "\n"; else print }
+        { if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1; if (in_table) buf = buf $0 "\n"; else print }
         END { flush() }
-    ')
+    ') || return 2
     printf '%s\n' "$ruleset" | awk '
         # U24/U25 (2026-10-24): a chain name alone never proves native
         # nftables. Only a BASE chain (its declaration block carries a
@@ -21127,6 +21554,10 @@ firewall_backend() {
 
 native_firewall_record_valid() {
     local line="$1" backend spec proto scope zone extra normalized
+    # M3-B2 (P1-13): a trailing '|' is a 5th empty field, not a 4-field
+    # record: IFS read silently drops it, so the old check on $extra
+    # could not see it. Reject any line ending in a pipe outright.
+    [[ "$line" != *'|' ]] || return 1
     IFS='|' read -r backend spec proto scope zone extra <<< "$line"
     [[ -z "$extra" ]] || return 1
     normalized=$(normalize_port_spec "$spec") || return 1
@@ -21166,6 +21597,57 @@ validate_native_firewall_state_file() {
     done < "$file"
 }
 
+# M3-B2 (P1-14): $ABOX_FW_STATE is written by three functions
+# (record_native_firewall_rule, forget_native_firewall_rule,
+# remove_native_firewall_rules) via read-modify-write + rename. Two
+# concurrent writers both read the old state and the later rename
+# silently drops the earlier update. Serialize all three with an
+# exclusive flock on a dedicated lock file; the lock is held for the
+# whole read-modify-write, including the final rename. Callers take
+# it right before first touching the state file and release it via a
+# RETURN trap, so every exit path unlocks. The lock file itself is
+# created root-only (umask 077 + noclobber) and never unlinked (a
+# waiter may already have it open). Blocking wait (30s): a writer
+# must queue, not fail, or a parallel operation would spuriously
+# error while the other one is mid-rename. Lock state lives in the
+# global ABOX_FW_STATE_LOCK_FD (no nesting: the three writers never
+# call each other while holding it; remove_abox_* delegates to
+# forget and takes no lock of its own).
+_abox_fw_state_lock() {
+    local lock_file lock_mode _tries=0
+    command -v flock >/dev/null 2>&1 || return 1
+    [[ -n "${ABOX_DIR:-}" ]] || return 1
+    lock_file="$ABOX_DIR/.firewall-native.lock"
+    while :; do
+        if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+            [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+            [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+            lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || return 1
+            else
+                return 1
+            fi
+            break
+        fi
+        if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            break
+        fi
+        _tries=$((_tries + 1))
+        (( _tries < 3 )) || return 1
+    done
+    exec {ABOX_FW_STATE_LOCK_FD}>>"$lock_file" || return 1
+    flock -w 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
+    return 0
+}
+_abox_fw_state_unlock() {
+    [[ -n "${ABOX_FW_STATE_LOCK_FD:-}" ]] || return 0
+    [[ "${ABOX_FW_STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]] || return 0
+    eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"
+    unset ABOX_FW_STATE_LOCK_FD
+    return 0
+}
+
 record_native_firewall_rule() {
     local backend="$1" spec proto="$3" scope="${4:-}" record tmp zone='' zone_override="${5:-}"
     spec=$(normalize_port_spec "$2") || return 1
@@ -21188,6 +21670,10 @@ record_native_firewall_rule() {
     fi
     native_firewall_record_valid "$record" || return 1
     install -d -o root -g root -m 711 "$ABOX_DIR" || return 1
+    # M3-B2 (P1-14): hold the state lock for the whole read-modify-write
+    # below; the RETURN trap releases it on every exit path.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
         validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     fi
@@ -21221,7 +21707,7 @@ record_native_firewall_rule() {
 # missing ufw binary, failed query, or a first line other than
 # `Status: active`): callers must never treat that as "absent".
 _ufw_matching_rules() {
-    local spec proto target expected_comment output line number body rest is6 owned
+    local spec proto target expected_comment output line number body rest is6 owned _comment
     spec=$(normalize_port_spec "$1") || return 2
     [[ "$2" == tcp || "$2" == udp ]] || return 2
     proto="$2"
@@ -21252,7 +21738,14 @@ _ufw_matching_rules() {
         rest="${rest#"${rest%%[![:space:]]*}"}"
         [[ "$rest" =~ ^Anywhere([[:space:]]+\(v6\))?([[:space:]]+#.*)?$ ]] || continue
         owned=0
-        if [[ "$rest" == *"$expected_comment" && "${rest##*# }" == "A-Box-${spec}-${proto}" ]]; then owned=1; fi
+        # M3-B2 (P0-2): ownership requires the comment to be EXACTLY the
+        # A-Box comment. A foreign rule whose comment merely ends with
+        # (or contains) it -- e.g. "# operations note # A-Box-443-tcp"
+        # -- must not be adopted as owned and deleted.
+        if [[ "$rest" == *'#'* ]]; then
+            _comment="#${rest#*#}"
+            [[ "$_comment" == "$expected_comment" ]] && owned=1
+        fi
         printf '%s\t%s\t%s\n' "$number" "$is6" "$owned"
     done <<< "$output"
 }
@@ -21417,6 +21910,81 @@ ufw_delete_owned_rules() {
     (( _verify_rc == 1 ))
 }
 
+# M3-B2 (P0-1/P1-2A/P1-2C): re-query UFW matching rules, retrying a failed
+# query twice. A single transient `ufw status numbered` failure must not
+# become an empty before-image (P1-2A) or an empty after-image (P1-2C).
+_ufw_matching_rules_retry() {
+    local _try=0 _out _rc
+    while (( _try < 3 )); do
+        _out=$(_ufw_matching_rules "$1" "$2" 2>/dev/null); _rc=$?
+        if (( _rc == 0 )); then printf '%s\n' "$_out"; return 0; fi
+        _try=$(( _try + 1 ))
+    done
+    return 2
+}
+
+# M3-B2 (P0-1): owned-rule counts per family ("<v4-count> <v6-count>").
+# One query only, so a caller can snapshot both families before mutating.
+_ufw_owned_family_counts() {
+    local spec proto records rc number is6 owned c4=0 c6=0
+    spec=$(normalize_port_spec "$1") || return 2
+    proto="$2"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    records=$(_ufw_matching_rules_retry "$spec" "$proto") || return 2
+    while IFS=$'\t' read -r number is6 owned || [[ -n "$number" ]]; do
+        [[ -n "$number" ]] || continue
+        [[ "$owned" == 1 ]] || continue
+        if (( is6 )); then c6=$(( c6 + 1 )); else c4=$(( c4 + 1 )); fi
+    done <<< "$records"
+    printf '%s %s\n' "$c4" "$c6"
+}
+
+# M3-B2 (P0-1): largest owned rule number of one family, or nothing.
+_ufw_owned_family_max() {
+    local spec proto want6 records rc number is6 owned _max=''
+    spec=$(normalize_port_spec "$1") || return 2
+    proto="$2"; want6="$3"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    [[ "$want6" == 0 || "$want6" == 1 ]] || return 2
+    records=$(_ufw_matching_rules_retry "$spec" "$proto") || return 2
+    while IFS=$'\t' read -r number is6 owned || [[ -n "$number" ]]; do
+        [[ -n "$number" ]] || continue
+        [[ "$owned" == 1 ]] || continue
+        (( is6 == want6 )) || continue
+        if [[ -z "$_max" || "$number" -gt "$_max" ]]; then _max="$number"; fi
+    done <<< "$records"
+    [[ -n "$_max" ]] && printf '%s\n' "$_max"
+    return 0
+}
+
+# M3-B2 (P0-1/P1-2B1/P1-2C): delete exactly the owned rules this call added
+# in one family: keep deleting the largest owned number of that family
+# (re-queried before each delete) until the count is back to
+# _before_count. Counting per family is immune to the number shift an
+# insert causes, which a number-difference rollback is not: deleting by
+# "after minus before" numbers removed the pre-existing v6 rule and left
+# the new v4 rule (P0-1).
+_ufw_rollback_added_family() {
+    local spec proto want6 before_count _cur _max _verify _guard=0
+    spec=$(normalize_port_spec "$1") || return 1
+    proto="$2"; want6="$3"; before_count="$4"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+    [[ "$want6" == 0 || "$want6" == 1 ]] || return 1
+    [[ "$before_count" =~ ^[0-9]+$ ]] || return 1
+    while :; do
+        _cur=$(_ufw_owned_family_counts "$spec" "$proto" 2>/dev/null) || return 1
+        if (( want6 )); then _cur="${_cur#* }"; else _cur="${_cur%% *}"; fi
+        [[ "$_cur" =~ ^[0-9]+$ ]] || return 1
+        (( _cur <= before_count )) && return 0
+        ((_guard++ < 50)) || return 1
+        _max=$(_ufw_owned_family_max "$spec" "$proto" "$want6" 2>/dev/null) || return 1
+        [[ -n "$_max" ]] || return 1
+        _verify=$(_ufw_matching_rules_retry "$spec" "$proto" 2>/dev/null) || return 1
+        printf '%s\n' "$_verify" | awk -F'\t' -v n="$_max" -v w="$want6" '$1==n && $2==w && $3==1 {found=1} END {exit !found}' || continue
+        ufw --force delete "$_max" >/dev/null 2>&1 || return 1
+    done
+}
+
 firewalld_zone_for_abox() {
     local zone=''
     if [[ -n "${INGRESS_IF:-}" ]] && command -v firewall-cmd >/dev/null 2>&1; then
@@ -21434,7 +22002,10 @@ firewalld_zone_for_abox() {
         fi
         [[ -n "$zone" && "$zone" != 'no zone' ]] && { printf '%s\n' "$zone"; return 0; }
     fi
-    zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
+    # M3-B2 (P1-6c): a failed --get-default-zone is unknown, never its
+    # stdout: a failing query that still prints "public" must not be
+    # accepted as the zone.
+    if ! zone=$(firewall-cmd --get-default-zone 2>/dev/null); then return 1; fi
     [[ -n "$zone" && "$zone" != 'no zone' ]] || return 1
     printf '%s\n' "$zone"
 }
@@ -21459,6 +22030,9 @@ firewalld_port_state() {
     local spec proto="$2" scope="${3:-runtime}" zone="${4:-}" fw_spec rc
     spec=$(normalize_port_spec "$1") || return 2
     [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    # M3-B2 (P1-15): an unknown scope is an error (rc 2), never the
+    # runtime branch: a bad scope used to return the runtime answer.
+    [[ "$scope" == runtime || "$scope" == permanent ]] || return 2
     fw_spec=$(port_spec_for_firewalld "$spec") || return 2
     command -v firewall-cmd >/dev/null 2>&1 || return 2
     firewall-cmd --state >/dev/null 2>&1 || return 2
@@ -21482,7 +22056,7 @@ firewalld_port_state() {
 # whole spec is already allowed. Returns 2 when the current port list
 # cannot be determined, so callers die instead of recording blindly.
 firewalld_uncovered_port_specs() {
-    local spec proto="$2" scope="$3" zone="${4:-}" lo hi out item pfx a b line
+    local spec proto="$2" scope="$3" zone="${4:-}" lo hi out item pfx a b line _sorted=''
     local -a covered=() merged=()
     local cur_lo cur_hi m_lo m_hi c_lo c_hi cursor u_hi
     spec=$(normalize_port_spec "$1") || return 2
@@ -21511,6 +22085,11 @@ firewalld_uncovered_port_specs() {
         (( 10#$a <= 10#$b )) || return 2
         covered+=("$a $b")
     done
+    # M3-B2 (P0-3): a failed sort must fail the query, never silently
+    # yield an empty merge that reports the whole spec uncovered (and
+    # gets it added a second time). Capture the sort output and its rc
+    # instead of consuming it through a process substitution.
+    _sorted=$(printf '%s\n' "${covered[@]}" | LC_ALL=C sort -t' ' -k1,1n -k2,2n) || return 2
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         read -r m_lo m_hi <<< "$line"
@@ -21520,7 +22099,7 @@ firewalld_uncovered_port_specs() {
         else
             merged+=("$cur_lo $cur_hi"); cur_lo="$m_lo"; cur_hi="$m_hi"
         fi
-    done < <(printf '%s\n' "${covered[@]}" | sort -t' ' -k1,1n -k2,2n)
+    done <<< "$_sorted"
     [[ -n "${cur_lo:-}" ]] && merged+=("$cur_lo $cur_hi")
     cursor="$lo"
     for line in "${merged[@]}"; do
@@ -21537,10 +22116,86 @@ firewalld_uncovered_port_specs() {
         if (( 10#$cursor == 10#$hi )); then printf '%s\n' "$cursor"; else printf '%s:%s\n' "$cursor" "$hi"; fi
     fi
 }
+# M3-B2 (P0-4): remove every live firewalld port token fully contained
+# in $1/$2 (scope $3, zone $4, exact-token removal). firewalld coalesces
+# ranges, so removing only the record's exact token can leave a live
+# subrange behind while the caller believes the spec is gone. A live
+# token that merely overlaps the spec but extends beyond it is NOT
+# removed (it may carry foreign allowances) -- the caller must fail
+# and keep the record instead. Returns 1 when the port list cannot be
+# determined or a contained token cannot be removed.
+_firewalld_remove_overlapping_ports() {
+    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args
+    spec=$(normalize_port_spec "$1") || return 1
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+    [[ "$scope" == runtime || "$scope" == permanent ]] || return 1
+    [[ -n "$zone" ]] || return 1
+    if [[ "$spec" == *:* ]]; then lo="${spec%%:*}"; hi="${spec##*:}"; else lo="$spec"; hi="$spec"; fi
+    if [[ "$scope" == permanent ]]; then
+        out=$(firewalld_cmd_zone "$zone" --permanent --list-ports 2>/dev/null) || return 1
+    else
+        out=$(firewalld_cmd_zone "$zone" --list-ports 2>/dev/null) || return 1
+    fi
+    for item in $out; do
+        [[ "$item" == */"$proto" ]] || continue
+        pfx="${item%/*}"
+        if [[ "$pfx" == *-* ]]; then a="${pfx%%-*}"; b="${pfx##*-}"; else a="$pfx"; b="$pfx"; fi
+        [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 1
+        (( 10#$b < 10#$lo || 10#$a > 10#$hi )) && continue
+        # Partial overlap beyond the record: refuse, do not delete
+        # foreign allowance.
+        (( 10#$a >= 10#$lo && 10#$b <= 10#$hi )) || return 1
+        _args=(--remove-port="${item}")
+        [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
+        command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+# M3-B2 (P1-4): roll back firewalld runtime additions made by allowPort:
+# remove each recorded runtime subrange and forget its record only after
+# removal succeeded AND absence is confirmed. Returns 1 when any
+# subrange could not be rolled back (caller reports it, never swallows).
+_allowport_firewalld_rollback_runtime() {
+    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
+    shift 2
+    for _sub in "$@"; do
+        _rrc=0
+        firewalld_cmd_zone "$zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
+        firewalld_port_state "$_sub" "$type" runtime "$zone"; _sirc=$?
+        if (( _rrc == 0 && _sirc == 1 )); then
+            forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" runtime >/dev/null 2>&1 || _rb_failed=1
+        else
+            _rb_failed=1
+        fi
+    done
+    return "$_rb_failed"
+}
+
+# M3-B2 (P1-4): permanent counterpart of the runtime rollback above.
+_allowport_firewalld_rollback_permanent() {
+    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
+    shift 2
+    for _sub in "$@"; do
+        _rrc=0
+        firewalld_cmd_zone "$zone" --permanent --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
+        firewalld_port_state "$_sub" "$type" permanent "$zone"; _sirc=$?
+        if (( _rrc == 0 && _sirc == 1 )); then
+            forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" permanent >/dev/null 2>&1 || _rb_failed=1
+        else
+            _rb_failed=1
+        fi
+    done
+    return "$_rb_failed"
+}
+
 remove_native_firewall_rules() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # M3-B2 (P1-14): see record_native_firewall_rule.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
-    local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp
+    local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp _rzone='' _unc=''
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.remaining.XXXXXX") || return 1
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
@@ -21557,14 +22212,35 @@ remove_native_firewall_rules() {
                 fw_spec=$(port_spec_for_firewalld "$spec" 2>/dev/null || true)
                 if [[ -z "$fw_spec" ]] || ! command -v firewall-cmd >/dev/null 2>&1 || ! firewall-cmd --state >/dev/null 2>&1; then
                     record_failed=1
-                elif [[ "$scope" == runtime ]]; then
-                    if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; else firewalld_cmd --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; fi
-                    firewalld_port_state "$spec" "$proto" runtime "$zone"
-                    [[ $? == 1 ]] || record_failed=1
-                elif [[ "$scope" == permanent ]]; then
-                    if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --permanent --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; else firewalld_cmd --permanent --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; fi
-                    firewalld_port_state "$spec" "$proto" permanent "$zone"
-                    [[ $? == 1 ]] || record_failed=1
+                elif [[ "$scope" == runtime || "$scope" == permanent ]]; then
+                    # M3-B2 (P0-5): pin the zone ONCE for this record.
+                    # Resolving it separately for removal and
+                    # verification lets a mid-operation default-zone
+                    # change verify a different zone than the one
+                    # mutated (removal fails in A, verification
+                    # passes in B, record forgotten, A still open).
+                    _rzone="$zone"
+                    if [[ -z "$_rzone" ]]; then
+                        _rzone=$(firewalld_zone_for_abox 2>/dev/null) || _rzone=''
+                    fi
+                    if [[ -z "$_rzone" ]]; then
+                        record_failed=1
+                    else
+                        # M3-B2 (P0-4): remove every live token fully
+                        # contained in the record (firewalld coalesces
+                        # ranges, so the exact token may not exist
+                        # while a subrange is still allowed), then
+                        # verify the WHOLE spec is uncovered -- an
+                        # exact-token query can report absent while a
+                        # subrange is still live.
+                        _firewalld_remove_overlapping_ports "$spec" "$proto" "$scope" "$_rzone" || record_failed=1
+                        if [[ "$record_failed" == 0 ]]; then
+                            _unc=$(firewalld_uncovered_port_specs "$spec" "$proto" "$scope" "$_rzone" 2>/dev/null) || record_failed=1
+                            if [[ "$record_failed" == 0 ]]; then
+                                [[ "$_unc" == "$spec" ]] || record_failed=1
+                            fi
+                        fi
+                    fi
                 else
                     record_failed=1
                 fi
@@ -21591,7 +22267,7 @@ remove_native_firewall_rules() {
 }
 
 forget_native_firewall_rule() {
-    local raw_spec="$1" proto="$2" target_backend="$3" target_zone target_scope spec tmp kept=0 rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra zone_given=0 scope_given=0
+    local raw_spec="$1" proto="$2" target_backend="$3" target_zone target_scope spec tmp kept=0 rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra zone_given=0 scope_given=0 _raw
     # R3C6-07: a 4th/5th argument, when provided (even empty), restricts
     # the match to that exact zone/scope; when omitted, that dimension
     # matches all. A caller that rolled back one record must pass that
@@ -21602,13 +22278,23 @@ forget_native_firewall_rule() {
     [[ "$proto" == tcp || "$proto" == udp ]] || return 1
     [[ "$target_backend" == ufw || "$target_backend" == firewalld || "$target_backend" == iptables ]] || return 1
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # M3-B2 (P1-14): see record_native_firewall_rule.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.forget.XXXXXX") || return 1
-    while IFS='|' read -r rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra || [[ -n "$rec_backend$rec_spec$rec_proto$rec_scope$rec_zone$_rec_extra" ]]; do
+    # M3-B2 (P1-13): survivors are written back VERBATIM. The old loop
+    # re-printed each survivor from its parsed fields, so a trailing-pipe
+    # line ('ufw|443|tcp|rule|') was rewritten as the canonical
+    # 'ufw|443|tcp|rule' -- identical to the line already there -- and
+    # the next validation rejected the file as duplicate. Parsing is
+    # still used for the match decision; only the output is verbatim.
+    while IFS= read -r _raw || [[ -n "$_raw" ]]; do
         # Empty lines are legal in the state file (the validator skips
-        # them); without this skip they would be rewritten as '|||'
-        # records and poison the whole file on the next validation.
-        [[ -n "$rec_backend$rec_spec$rec_proto$rec_scope$rec_zone$_rec_extra" ]] || continue
+        # them); forget drops them rather than copying them through,
+        # as before.
+        [[ -n "$_raw" ]] || continue
+        IFS='|' read -r rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra <<< "$_raw"
         if [[ "$rec_backend" == "$target_backend" && "$rec_spec" == "$spec" && "$rec_proto" == "$proto" ]]; then
             if (( zone_given == 0 )) || [[ "$rec_zone" == "$target_zone" ]]; then
                 if (( scope_given == 0 )) || [[ "$rec_scope" == "$target_scope" ]]; then
@@ -21616,11 +22302,7 @@ forget_native_firewall_rule() {
                 fi
             fi
         fi
-        if [[ -n "$rec_zone" ]]; then
-            printf '%s|%s|%s|%s|%s\n' "$rec_backend" "$rec_spec" "$rec_proto" "$rec_scope" "$rec_zone" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-        else
-            printf '%s|%s|%s|%s\n' "$rec_backend" "$rec_spec" "$rec_proto" "$rec_scope" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-        fi
+        printf '%s\n' "$_raw" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
         kept=1
     done < "$ABOX_FW_STATE"
     chown root:root "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
@@ -21674,22 +22356,34 @@ remove_abox_native_firewall_rule() {
     # HTTP-01 renewal still needs it; report success (the port stays
     # open, which is what the renewal wants).
     if [[ "$spec" == 80 && "$proto" == tcp ]] && hy2_http01_port_still_needed; then
-        msg "${YELLOW}[!] Keeping 80/tcp: still needed by Hy2 HTTP-01 certificate renewal.${NC}" >&2
+        msg "${YELLOW}[!] $(tr_msg rnfr_keep_80)${NC}" >&2
         return 0
     fi
     backend=$(firewall_backend) || return 1
     case "$backend" in
         ufw)
             (( _scope_given == 0 && _zone_given == 0 )) || return 1
+            local _did_delete=0 _rlo _rhi
             if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
                 validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
                 while IFS='|' read -r _backend _spec _proto _scope _zone _extra || [[ -n "$_backend$_spec$_proto$_scope$_zone$_extra" ]]; do
                     [[ "$_spec" == "$spec" && "$_proto" == "$proto" && "$_backend" == ufw ]] || continue
                     [[ "$_scope" == rule && -z "$_zone" && -z "$_extra" ]] || return 1
+                    # M3-B2 (P1-8): the Hy2 HTTP-01 protection is about
+                    # the port, not the spelling: a '79:81' record
+                    # contains the shared 80/tcp opening just as much
+                    # as scalar 80. Skip it; the forget below must not
+                    # run either, or the record would be dropped while
+                    # its rule stays live.
+                    _rlo=${_spec%%:*}; _rhi=${_spec##*:}
+                    if [[ "$proto" == tcp ]] && (( 10#$_rlo <= 80 && 80 <= 10#$_rhi )) && hy2_http01_port_still_needed; then
+                        continue
+                    fi
                     ufw_delete_owned_rules "$spec" "$proto" || return 1
+                    _did_delete=1
                     break
                 done < "$ABOX_FW_STATE"
-                forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1
+                (( _did_delete == 1 )) && { forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1; }
             fi
             return 0
             ;;
@@ -21701,8 +22395,8 @@ remove_abox_native_firewall_rule() {
             # is rejected BEFORE anything is deleted; pass 2 then
             # deletes, verifies and forgets each selected record by
             # its own spec/zone/scope. No overlap -> idempotent success.
-            local _req_lo _req_hi _lo _hi _rec _sirc _record_fw_spec
-            local -a _selected=() _args=()
+            local _req_lo _req_hi _lo _hi _rec _sirc _rzone2='' _unc2=''
+            local -a _selected=()
             _req_lo=${spec%%:*}; _req_hi=${spec##*:}
             _req_lo=$((10#$_req_lo)); _req_hi=$((10#$_req_hi))
             while IFS='|' read -r _backend _spec _proto _scope _zone _extra || [[ -n "$_backend$_spec$_proto$_scope$_zone$_extra" ]]; do
@@ -21726,7 +22420,11 @@ remove_abox_native_firewall_rule() {
                 # catches an exact-80 request). Skip just the protected
                 # record; the rest of the range is still deleted, and the
                 # skipped record stays registered (its rule stays live).
-                if [[ "$proto" == tcp && "$_spec" == 80 ]] && hy2_http01_port_still_needed; then
+                # M3-B2 (P1-8): the check is about the RECORD's range
+                # containing 80, not the record spelling '80': a
+                # '79:81' record IS the shared 80/tcp opening, and the
+                # old '$_spec == 80' test let it be deleted.
+                if [[ "$proto" == tcp ]] && (( _lo <= 80 && 80 <= _hi )) && hy2_http01_port_still_needed; then
                     continue
                 fi
                 _selected+=("$_spec|$_scope|$_zone")
@@ -21734,23 +22432,29 @@ remove_abox_native_firewall_rule() {
             for _rec in "${_selected[@]}"; do
                 IFS='|' read -r _spec _scope _zone <<< "$_rec"
                 firewall-cmd --state >/dev/null 2>&1 || return 1
-                _record_fw_spec=$(port_spec_for_firewalld "$_spec") || return 1
-                _args=("--remove-port=${_record_fw_spec}/${proto}")
-                if [[ "$_scope" == permanent ]]; then
-                    _args=(--permanent "${_args[@]}")
+                # M3-B2 (P0-4/P0-5): pin the zone once and remove every
+                # live token fully contained in the record, then verify
+                # the whole record spec is uncovered (an exact-token
+                # query can report absent while a subrange is live).
+                _rzone2="$_zone"
+                if [[ -z "$_rzone2" ]]; then
+                    _rzone2=$(firewalld_zone_for_abox 2>/dev/null) || _rzone2=''
                 fi
-                if [[ -n "$_zone" ]]; then
-                    firewall-cmd --zone="$_zone" "${_args[@]}" >/dev/null 2>&1 || true
-                else
-                    firewalld_cmd "${_args[@]}" >/dev/null 2>&1 || true
+                if [[ -z "$_rzone2" ]]; then
+                    failed=1
+                    continue
                 fi
-                if firewalld_port_state "$_spec" "$proto" "$_scope" "$_zone"; then
-                    _sirc=0
-                else
-                    _sirc=$?
+                if ! _firewalld_remove_overlapping_ports "$_spec" "$proto" "$_scope" "$_rzone2"; then
+                    failed=1
+                    continue
                 fi
-                if (( _sirc == 1 )); then
-                    forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                _unc2=''
+                if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
+                    if [[ "$_unc2" == "$_spec" ]]; then
+                        forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                    else
+                        failed=1
+                    fi
                 else
                     failed=1
                 fi
@@ -21759,22 +22463,35 @@ remove_abox_native_firewall_rule() {
             ;;
         iptables)
             (( _scope_given == 0 && _zone_given == 0 )) || return 1
-            local comment="A-Box-${spec}-${proto}" cmd check_rc
-            for cmd in "$IPT" "$IPT6"; do
-                [[ "$cmd" == "$IPT" || -x "$cmd" || -n "$(command -v "$cmd" 2>/dev/null)" ]] || continue
-                if [[ "$cmd" == "$IPT6" ]]; then
-                    # S27: binary missing: this script could not have built
-                    # v6 rules; skip (accepted narrow residue: the binary
-                    # was removed after the rules were built).
-                    command -v ip6tables >/dev/null 2>&1 || continue
-                    # S27: query failure (permission/lock/module) means v6
-                    # rules may still be present; never report success.
-                    # R4C6-03: excuse only when IPv6 is confirmed
-                    # unusable (kernel-disabled): then no v6 rules can
-                    # exist to delete.
+            _iptables_cmds_init
+            # M3-B2 (P0-6b): the two iterations must not alias. When
+            # $IPT6 names the v4 binary, the old `cmd == $IPT6` test
+            # applied the v6 guard to the v4 iteration too, so BOTH
+            # iterations skipped and the call reported success having
+            # deleted nothing. Refuse a misconfigured family mapping.
+            _iptables_family_ok || return 1
+            local comment="A-Box-${spec}-${proto}" cmd check_rc _fam
+            for _fam in v4 v6; do
+                if [[ "$_fam" == v4 ]]; then cmd="$IPT"; else cmd="$IPT6"; fi
+                if [[ "$_fam" == v6 ]]; then
+                    # M3-B2 (P0-7b): $IPT6 itself must be usable. A stale
+                    # path is a misconfiguration, fail -- never skip
+                    # silently. Only the script's own fallback paths may
+                    # be skipped when the binary is absent from the
+                    # system entirely (S27 residue: this script could
+                    # not have built v6 rules then).
+                    if ! { [[ -x "$IPT6" ]] || command -v "$IPT6" >/dev/null 2>&1; }; then
+                        if [[ "$IPT6" == /sbin/ip6tables || "$IPT6" == /usr/sbin/ip6tables ]] && ! command -v ip6tables >/dev/null 2>&1; then
+                            continue
+                        fi
+                        return 1
+                    fi
+                    # M3-B2 (P0-7a): a v6 query failure is unknown state,
+                    # never "no v6 rules": rules can persist while the
+                    # address is temporarily unavailable. No
+                    # host_has_usable_ipv6 excuse.
                     if ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
-                        if host_has_usable_ipv6; then return 1; fi
-                        continue
+                        return 1
                     fi
                 fi
                 while :; do
@@ -21807,6 +22524,11 @@ apply_native_firewall_rules_from_state() {
     [[ -n "$backend_out" && "$backend_out" != 'nftables-unsupported' ]] || return 1
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
+        # M3-B2 (P1-7): a record belongs to exactly one backend. Restoring
+        # a firewalld record while ufw is selected (or vice versa) would
+        # apply the rule to another manager and still report success.
+        # Refuse foreign-backend records instead of applying them.
+        if [[ "$backend" != "$backend_out" ]]; then failed=1; continue; fi
         case "$backend" in
             ufw)
                 if ! command -v ufw >/dev/null 2>&1; then failed=1; continue; fi
@@ -21889,6 +22611,33 @@ apply_native_firewall_rules_from_state() {
     (( failed == 0 ))
 }
 
+# M3-B2 (P1-1): $IPT/$IPT6 may be unset when a caller never ran
+# init_system_environment() (e.g. the --vless-enc CLI path): every bare
+# read aborts under `set -u`. Lazily initialise both to the system
+# binaries (keeping any existing non-empty value and the /sbin
+# fallback), so no 05 function aborts on an unset variable.
+_iptables_cmds_init() {
+    : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
+    : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
+}
+
+# M3-B2 (P0-6): $IPT must not name a v6 binary and $IPT6 must not name
+# a v4 binary, and the two must not be the same string. The xtables
+# tools dispatch on argv[0], so a v4-named $IPT6 would silently run
+# every "v6" query against the v4 table. Only provably-wrong names are
+# rejected (a mock/wrapper name that is neither is allowed); the inode
+# is deliberately NOT compared -- iptables and ip6tables are often one
+# multi-call binary reached through different names.
+_iptables_family_ok() {
+    local _b4="${IPT:-}" _b6="${IPT6:-}"
+    [[ -n "$_b4" && -n "$_b6" ]] || return 1
+    [[ "$_b4" != "$_b6" ]] || return 1
+    _b4="${_b4##*/}"; _b6="${_b6##*/}"
+    [[ "$_b4" == ip6tables* ]] && return 1
+    [[ "$_b6" == iptables || "$_b6" == iptables-* ]] && return 1
+    return 0
+}
+
 iptables_rule_check() {
     local cmd="$1" rc; shift
     if _iptables_q "$cmd" -C "$@" 2>/dev/null; then
@@ -21901,11 +22650,46 @@ iptables_rule_check() {
         *) return 2 ;;
     esac
 }
+
+# M3-B2 (P1-5a): delete the A-Box ACCEPT rule for $2/$3 via $1 when
+# present; 0 when it is absent afterwards, 1 when its state cannot be
+# determined or the delete fails.
+_iptables_delete_owned_rule() {
+    local cmd="$1" proto="$2" spec="$3" _rc
+    if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT; then _rc=0; else _rc=$?; fi
+    if (( _rc == 0 )); then
+        _iptables_do "$cmd" -D INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT >/dev/null 2>&1 || return 1
+        if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT; then _rc=0; else _rc=$?; fi
+        (( _rc == 1 )) || return 1
+    elif (( _rc != 1 )); then
+        return 1
+    fi
+    return 0
+}
+
+# M3-B2 (P1-5): apply the v6 ACCEPT for $1/$2 (spec/proto) with $IPT6:
+# 0 = present afterwards, 1 = failed (caller rolls back v4). Verifies
+# presence after insert: an insert that reports success without
+# installing the rule must not pass (P1-5b).
+_allowport_ipt_apply_v6() {
+    local spec="$1" type="$2" check_rc=0
+    command -v ip6tables >/dev/null 2>&1 || return 1
+    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || return 1
+    if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+    case "$check_rc" in
+        0) return 0 ;;
+        1)
+            _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || return 1
+            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then return 0; else return 1; fi
+            ;;
+        *) return 1 ;;
+    esac
+}
 # F12: removed zero-call restore_iptables_saved_snapshot (duplicate dead code)
 
 allowPort() {
-    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
-    local _before_numbers='' _after_numbers='' _rb_num=''
+    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 added_permanent=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
+    local _before_counts='' _before_c4=0 _before_c6=0
     local -a _uncovered_runtime=() _uncovered_permanent=()
     spec=$(normalize_port_spec "$raw_port") || die "$(tprintf fw2_bad_port "$raw_port")"
     [[ "$type" == tcp || "$type" == udp ]] || die "$(tprintf fw2_bad_proto "$type")"
@@ -21932,15 +22716,29 @@ allowPort() {
                     fi
                     case "$_foreign_rc" in
                         1)
-                            # R20b-M02: snapshot the owned rule numbers
-                            # before completing the missing family, so a
-                            # later record failure can roll back ONLY the
-                            # rule this call added (the pre-existing
-                            # family's rule must survive: a blanket
-                            # ufw_delete_owned_rules would delete it too).
-                            _before_numbers=$(ufw_global_rule_numbers "$spec" "$type" 1 2>/dev/null || true)
+                            # M3-B2 (P0-1/P1-2A): snapshot owned-rule
+                            # counts per family BEFORE completing the
+                            # missing family. A failed snapshot dies
+                            # here, before any mutation: a failed query
+                            # must never become an empty before-image
+                            # whose rollback deletes the pre-existing
+                            # family's rule.
+                            _before_counts=$(_ufw_owned_family_counts "$spec" "$type" 2>/dev/null) || die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
+                            read -r _before_c4 _before_c6 <<< "$_before_counts"
                             ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
-                            _ufw_owned_families_complete "$spec" "$type" || die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                            if ! _ufw_owned_families_complete "$spec" "$type"; then
+                                # M3-B2 (P1-2B1): verify failure rolls
+                                # back ONLY the families this call
+                                # added; a failed rollback is reported,
+                                # not swallowed.
+                                _rb_failed=0
+                                _ufw_rollback_added_family "$spec" "$type" 0 "$_before_c4" >/dev/null 2>&1 || _rb_failed=1
+                                _ufw_rollback_added_family "$spec" "$type" 1 "$_before_c6" >/dev/null 2>&1 || _rb_failed=1
+                                if (( _rb_failed == 1 )); then
+                                    msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                                fi
+                                die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                            fi
                             ;;
                         0)
                             die "$(tprintf fw2_ufw_partial_foreign "${spec}/${type}")"
@@ -21951,19 +22749,18 @@ allowPort() {
                     esac
                 fi
                 if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
-                    # R20b-M02: the record failed after this call added
-                    # the missing family: roll back ONLY the newly added
-                    # rule(s) (owned numbers not present before the
-                    # completion), largest-first so lower numbers do not
-                    # shift. When no completion happened (_before_numbers
-                    # empty) there is nothing to roll back. A failed
-                    # rollback still dies below; the record failure is
-                    # reported either way.
-                    if [[ -n "$_before_numbers" ]]; then
-                        _after_numbers=$(ufw_global_rule_numbers "$spec" "$type" 1 2>/dev/null || true)
-                        for _rb_num in $(printf '%s\n' $_after_numbers | LC_ALL=C sort -rn); do
-                            printf '%s\n' "$_before_numbers" | grep -qx "$_rb_num" || ufw --force delete "$_rb_num" >/dev/null 2>&1 || true
-                        done
+                    # M3-B2 (P0-1/P1-2C): roll back ONLY the families
+                    # this call added (count-based, immune to the
+                    # number shift an insert causes). When no
+                    # completion happened the counts are unset and
+                    # there is nothing to roll back.
+                    if [[ -n "$_before_counts" ]]; then
+                        _rb_failed=0
+                        _ufw_rollback_added_family "$spec" "$type" 0 "$_before_c4" >/dev/null 2>&1 || _rb_failed=1
+                        _ufw_rollback_added_family "$spec" "$type" 1 "$_before_c6" >/dev/null 2>&1 || _rb_failed=1
+                        if (( _rb_failed == 1 )); then
+                            msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                        fi
                     fi
                     die "$(tr_msg fw2_ufw_record)"
                 fi
@@ -21972,23 +22769,35 @@ allowPort() {
             else
                 ufw_rule_exists "$spec" "$type"; _rrc=$?
                 if (( _rrc == 0 )); then
+                    # M3-B2 (P1-3): a foreign same-spec rule (or a
+                    # LIMIT rule, which does not even allow) does not
+                    # satisfy the call: the port is not A-Box-owned
+                    # and no record exists. Warn, then fall through
+                    # and add the owned rules below.
                     msg "${YELLOW}[!] $(tprintf allowport_ufw_global_rule "${spec}" "${type}")${NC}"
                 elif (( _rrc == 2 )); then
                     die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
-                else
-                    ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
-                    # 03d-M02: first creation must verify ALL
-                    # families, not just any: a single surviving
-                    # family is a failed install, compensated by
-                    # deleting the partial rule, never recorded.
-                    if ! _ufw_owned_families_complete "$spec" "$type"; then
-                        ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1 || true
-                        die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                fi
+                ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                # 03d-M02: first creation must verify ALL
+                # families, not just any: a single surviving
+                # family is a failed install, compensated by
+                # deleting the partial rule, never recorded.
+                if ! _ufw_owned_families_complete "$spec" "$type"; then
+                    # M3-B2 (P1-2B1/B2): first creation had no owned
+                    # rules before, so a blanket delete removes only
+                    # what this call added; a failed rollback is
+                    # reported, not swallowed.
+                    if ! ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1; then
+                        msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
                     fi
-                    if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
-                        ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1 || true
-                        die "$(tprintf fw2_ufw_record_rb "${spec}/${type}")"
+                    die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                fi
+                if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
+                    if ! ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1; then
+                        msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
                     fi
+                    die "$(tprintf fw2_ufw_record_rb "${spec}/${type}")"
                 fi
             fi
             return 0
@@ -22047,7 +22856,17 @@ allowPort() {
                 fi
             fi
             if [[ "$permanent" == 0 ]]; then
-                _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone") || die "$(tr_msg fw2_fwd_perm_q)"
+                # M3-B2 (P1-4a): a permanent-planning failure must roll
+                # back the runtime opening (and its record) added above
+                # before dying -- the old `|| die` left both behind.
+                if ! _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone"); then
+                    if [[ "$added_runtime" == 1 ]]; then
+                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}"; then
+                            msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                        fi
+                    fi
+                    die "$(tr_msg fw2_fwd_perm_q)"
+                fi
                 _uncovered_permanent=()
                 while IFS= read -r _sub; do [[ -n "$_sub" ]] && _uncovered_permanent+=("$_sub"); done <<< "$_uncovered_out"
                 if (( ${#_uncovered_permanent[@]} == 0 )); then die "$(tr_msg fw2_fwd_perm_q)"; fi
@@ -22074,6 +22893,7 @@ allowPort() {
                     fi
                     die "$(tprintf fw2_fwd_perm_add "${fw_spec}/${type}")"
                 fi
+                added_permanent=1
                 _rec_failed=0
                 for _sub in "${_uncovered_permanent[@]}"; do
                     record_native_firewall_rule firewalld "$_sub" "$type" permanent "$_zone" || { _rec_failed=1; break; }
@@ -22122,8 +22942,36 @@ allowPort() {
                     die "$(tr_msg fw2_fwd_perm_record)"
                 fi
             fi
-            firewalld_port_state "$spec" "$type" runtime "$_zone" || die "$(tr_msg fw2_fwd_runtime_verify)"
-            firewalld_port_state "$spec" "$type" permanent "$_zone" || die "$(tr_msg fw2_fwd_perm_verify)"
+            # M3-B2 (P1-4b): a final-verification failure must roll back
+            # BOTH openings (and their records) added by this call before
+            # dying -- the old `|| die` left live openings and records
+            # behind while reporting failure.
+            if ! firewalld_port_state "$spec" "$type" runtime "$_zone"; then
+                _rb_failed=0
+                if [[ "$added_runtime" == 1 ]]; then
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                fi
+                if [[ "$added_permanent" == 1 ]]; then
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                fi
+                if (( _rb_failed == 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                fi
+                die "$(tr_msg fw2_fwd_runtime_verify)"
+            fi
+            if ! firewalld_port_state "$spec" "$type" permanent "$_zone"; then
+                _rb_failed=0
+                if [[ "$added_runtime" == 1 ]]; then
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                fi
+                if [[ "$added_permanent" == 1 ]]; then
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                fi
+                if (( _rb_failed == 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                fi
+                die "$(tr_msg fw2_fwd_perm_verify)"
+            fi
             return 0
             ;;
     esac
@@ -22135,6 +22983,10 @@ allowPort() {
     # an availability proof: the v6 checks below still run.
     : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
     : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
+    # M3-B2 (P0-6a): a proven-wrong family mapping (same string, or a v6
+    # name on the v4 slot / vice versa) must fail before any mutation:
+    # otherwise every "v6" query silently runs against the v4 table.
+    _iptables_family_ok || die "$(tprintf fw2_ipt_family "${spec}/${type}")"
     # R3C6-08: when the host has IPv6, the v6 rule is required, not
     # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
@@ -22143,29 +22995,38 @@ allowPort() {
         command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
         _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
     fi
-    local check_rc=0
+    local check_rc=0 _v4_added=0
     if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
     case "$check_rc" in
         0) ;;
-        1) _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")" ;;
+        1)
+            _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            # M3-B2 (P1-5b): an insert that reports success without
+            # installing the rule must not pass: re-verify presence.
+            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then :; else die "$(tprintf fw2_v4_allow "${spec}/${type}")"; fi
+            _v4_added=1
+            ;;
         *) die "$(tprintf fw2_v4_check "${spec}/${type}")" ;;
     esac
-    # R16-F06-04: the second v6 query (after the IPv4 change) must fail
-    # the function, like the pre-check above -- never silently skip v6 and
-    # report success with the port still unreachable over v6.
+    # R16-F06-04 + M3-B2 (P1-5a): the second v6 query (after the IPv4
+    # change) must fail the function, like the pre-check above -- never
+    # silently skip v6 and report success with the port still
+    # unreachable over v6. A v6 failure after the v4 insert rolls the
+    # v4 rule back instead of dying with the port half-open.
     if has_ipv6; then
-        command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
-        _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
-        if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-        case "$check_rc" in
-            0) ;;
-            1) _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v6_allow "${spec}/${type}")" ;;
-            *) die "$(tprintf fw2_v6_check "${spec}/${type}")" ;;
-        esac
+        if ! _allowport_ipt_apply_v6 "$spec" "$type"; then
+            if (( _v4_added == 1 )); then
+                if ! _iptables_delete_owned_rule "$IPT" "$type" "$spec" >/dev/null 2>&1; then
+                    msg "${YELLOW}$(tprintf fw2_ipt_rb_fail "${spec}/${type}")${NC}"
+                fi
+            fi
+            die "$(tprintf fw2_v6_check "${spec}/${type}")"
+        fi
     fi
 }
 
 remove_ss_open_accept_rules() {
+    _iptables_cmds_init
     local proto failed=0 comment check_rc
     [[ -n "${SS_PORT:-}" ]] || return 0
     for proto in tcp udp; do
@@ -22215,7 +23076,7 @@ __abox_normalize_managed_rule_line() {
     line=${line//\"/}
     # H-12: no backreferences in ERE (musl treats \3 as literal '3');
     # one plain -e per protocol instead of a shared \3 group.
-    line=$(printf '%s\n' "$line" | sed -E -e 's/(^|[[:space:]])-p[[:space:]]+tcp[[:space:]]+-m[[:space:]]+tcp([[:space:]]|$)/\1-p tcp\2/' -e 's/(^|[[:space:]])-p[[:space:]]+udp[[:space:]]+-m[[:space:]]+udp([[:space:]]|$)/\1-p udp\2/')
+    line=$(printf '%s\n' "$line" | sed -E -e 's/(^|[[:space:]])-p[[:space:]]+tcp[[:space:]]+-m[[:space:]]+tcp([[:space:]]|$)/\1-p tcp\2/' -e 's/(^|[[:space:]])-p[[:space:]]+udp[[:space:]]+-m[[:space:]]+udp([[:space:]]|$)/\1-p udp\2/') || return 1
     printf '%s\n' "$line"
 }
 
@@ -22257,10 +23118,16 @@ reorder_ss_whitelist_rules_one() {
     _reorder_caller_trap=$(trap -p RETURN 2>/dev/null || true)
     trap 'unset -f capture_firewall_views firewall_state_matches_expected firewall_rollback firewall_rollback_inner _marked_line_for _expected_remove_first; if [[ -n "${_reorder_caller_trap:-}" ]]; then eval "$_reorder_caller_trap"; else trap - RETURN; fi; true' RETURN
 
-    command -v "$cmd" >/dev/null 2>&1 || return 0
+    # M3-B2 (P1-9a): a missing iptables binary is unknown state, never
+    # "nothing to reorder": the whitelist order cannot be verified, so
+    # the caller must fail closed (rollback + die) instead of reporting
+    # success with an unverified chain.
+    command -v "$cmd" >/dev/null 2>&1 || return 1
     command -v "$save_cmd" >/dev/null 2>&1 || return 1
+    # M3-B2 (P1-9b): a failed -S query is unknown state, never "no
+    # rules": rules can persist while the address is temporarily
+    # unavailable, so the old no-address excuse is removed.
     if ! _iptables_q "$cmd" -S INPUT >/dev/null 2>&1; then
-        if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then return 0; fi
         return 1
     fi
     if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$port" -m comment --comment "$drop_comment" -j DROP; then check_rc=0; else check_rc=$?; fi
@@ -22333,15 +23200,15 @@ reorder_ss_whitelist_rules_one() {
         [[ -n "$recovery_snapshot" && -s "$recovery_snapshot" ]] || return 1
         capture_firewall_views || return 1
         [[ "$(printf '%s\n' "${current_target_lines[@]}")" == "$(printf '%s\n' "${expected_target_lines[@]}")" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: target rules changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_target "$recovery_snapshot")" >&2
             return 2
         }
         [[ "$(printf '%s\n' "${current_foreign_lines[@]}")" == "$(printf '%s\n' "${original_foreign_rules[@]}")" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: non-A-Box INPUT rules changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_foreign "$recovery_snapshot")" >&2
             return 2
         }
         [[ "$current_interleave" == "$expected_interleave" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: INPUT rule order changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_order "$recovery_snapshot")" >&2
             return 2
         }
         rollback_lines=("${current_target_lines[@]}")
@@ -22363,7 +23230,7 @@ reorder_ss_whitelist_rules_one() {
         # missing restore binary, refuse and keep the recovery snapshot
         # (never fall back to sequential delete+reinsert).
         if ! command -v "$_restore_bin" >/dev/null 2>&1; then
-            printf '%s\n' 'A-Box firewall rollback: iptables-restore not found; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_no_restore)" >&2
             return 1
         fi
         _cmd_ver="$("$cmd" --version 2>/dev/null || true)"
@@ -22374,8 +23241,16 @@ reorder_ss_whitelist_rules_one() {
             command -v "${cmd}-legacy-restore" >/dev/null 2>&1 && _restore_bin="${cmd}-legacy-restore"
         fi
         _restore_ver="$("$_restore_bin" --version 2>/dev/null || true)"
+        # M3-B2 (P1-10b): an empty version string means the probe failed;
+        # an unknown backend must not be treated as a match. Running the
+        # restore would write to the parallel ruleset, which the
+        # post-verify cannot undo. Refuse and keep the snapshot.
+        if [[ -z "$_cmd_ver" || -z "$_restore_ver" ]]; then
+            printf '%s\n' "$(tr_msg rb_no_backend)" >&2
+            return 1
+        fi
         if [[ "$_cmd_ver" == *'nf_tables'* && "$_restore_ver" != *'nf_tables'* ]] || [[ "$_cmd_ver" != *'nf_tables'* && "$_restore_ver" == *'nf_tables'* ]]; then
-            printf '%s\n' 'A-Box firewall rollback: iptables-restore backend mismatch; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_backend_mismatch)" >&2
             return 1
         fi
         for _rl in "${rollback_lines[@]}"; do
@@ -22406,14 +23281,14 @@ reorder_ss_whitelist_rules_one() {
                 }
             }
         ' <<< "$_restore_input" || [[ "${_restore_input//$'\n'/}" == *[[:cntrl:]]* ]]; then
-            printf '%s\n' 'A-Box firewall rollback: internal error: restore payload failed strict line guard; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_line_guard)" >&2
             return 1
         fi
         local _restore_rc=0 _w_probe_err=''
         if "$_restore_bin" --help 2>&1 | grep -q -- '--test'; then
             if ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush -w 5 --test >/dev/null 2>&1 &&
                ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush --test >/dev/null 2>&1; then
-                printf '%s\n' 'A-Box firewall rollback: restore payload failed --test pre-check; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_test_fail)" >&2
                 return 1
             fi
         fi
@@ -22427,12 +23302,12 @@ reorder_ss_whitelist_rules_one() {
             printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
-            printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2
+            printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
             printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         fi
         if (( _restore_rc != 0 )); then
-            printf '%s\n' 'A-Box firewall rollback: restore transaction failed; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_tx_fail)" >&2
             return 1
         fi
         capture_firewall_views || return 1
@@ -22463,20 +23338,20 @@ reorder_ss_whitelist_rules_one() {
             if _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
                 _clamped=1
             else
-                printf '%s\n' 'A-Box firewall rollback: could not clamp INPUT policy to DROP; inner rollback not started; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_clamp_fail)" >&2
                 return 1
             fi
         elif [[ -z "$_saved_policy" ]]; then
-            printf '%s\n' 'A-Box firewall rollback: could not read INPUT policy; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_policy_read_fail)" >&2
             return 1
         fi
         firewall_rollback_inner
         _inner_rc=$?
         if (( _clamped )); then
             if (( _inner_rc != 0 )); then
-                printf '%s\n' "A-Box firewall rollback: inner rollback failed; leaving INPUT policy at DROP (fail-closed). Recovery snapshot retained at $recovery_snapshot; restore it manually with: ${cmd}-restore < $recovery_snapshot" >&2
+                printf '%s\n' "$(tprintf rb_inner_fail "$recovery_snapshot" "${cmd}-restore < $recovery_snapshot")" >&2
             elif ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
-                printf '%s\n' 'A-Box firewall rollback: could not restore INPUT policy; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
                 _inner_rc=1
             fi
         fi
@@ -22586,15 +23461,15 @@ reorder_ss_whitelist_rules_one() {
         # line: the marker is what lets the delete phase tell this copy
         # apart from an identical pre-existing one. expected_line stays
         # the marked line until P5' swaps in the canonical rules.
-        _marked_line=$(_marked_line_for "${rules[i]}") || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _marked_line=$(_marked_line_for "${rules[i]}") || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         expected_line="$_marked_line"
         line=${_marked_line//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         firewall_state_matches_expected || {
             if (( mutated )); then
                 if ! firewall_rollback; then
-                    printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2
+                    printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2
                 fi
             else
                 rm -f -- "$recovery_snapshot" || true
@@ -22603,7 +23478,7 @@ reorder_ss_whitelist_rules_one() {
             return 1
         }
         if ! _iptables_do "$cmd" -I INPUT 1 "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
@@ -22624,13 +23499,13 @@ reorder_ss_whitelist_rules_one() {
     # R9 (F06-2, 加固) P2': the DROP is a duplicated spec too (old and new
     # DROP are textually identical), so it is marked exactly like the WL
     # copies. The marked DROP is recorded in _tmp_lines at position n.
-    _marked_drop_line=$(_marked_line_for "$expected_drop_line") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    _marked_drop_line=$(_marked_line_for "$expected_drop_line") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     line=${_marked_drop_line//\"/}
     read -r -a argv <<< "$line"
-    [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     if ! _iptables_do "$cmd" -I INPUT "$((n + 1))" "${argv[@]:2}" >/dev/null 2>&1; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -22638,7 +23513,7 @@ reorder_ss_whitelist_rules_one() {
     expected_target_lines=("${expected_target_lines[@]:0:n}" "$_marked_drop_line" "${expected_target_lines[@]:n}")
     expected_interleave="${expected_interleave:0:n}T${expected_interleave:n}"
 
-    rules_output=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    rules_output=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     current_lines=(); mapfile -t current_lines <<< "$rules_output"
     delete_lines=(); delete_target_indices=(); target_idx=0; rule_no=0
     for i in "${!current_lines[@]}"; do
@@ -22655,7 +23530,7 @@ reorder_ss_whitelist_rules_one() {
         fi
     done
     for ((j=${#delete_lines[@]}-1; j>=0; j--)); do
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         # R9 (F06-2, 加固) P4': delete by content spec, not by number, and
         # verify the result. The pre-delete state check above already
         # failed closed on any external change; a numbered delete would
@@ -22672,18 +23547,18 @@ reorder_ss_whitelist_rules_one() {
         # silently.
         line=${delete_lines[j]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        _delete_norm=$(__abox_normalize_managed_rule_line "${delete_lines[j]}") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _delete_norm=$(__abox_normalize_managed_rule_line "${delete_lines[j]}") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -D INPUT "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
         # R11-A (R9-2): only after the -D succeeds -- updating expected
         # first would make a failed delete look like an external change
         # and self-lock the rollback (live==expected mismatch, rc 2).
-        _expected_remove_first "$_delete_norm" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _expected_remove_first "$_delete_norm" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     done
     # R9 (F06-2, 加固) P5': swap the temporary marked copies for the
     # canonical rules at the same positions, then delete the marked
@@ -22692,10 +23567,10 @@ reorder_ss_whitelist_rules_one() {
     for ((i=n-1; i>=0; i--)); do
         line=${rules[i]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -I INPUT 1 "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
@@ -22703,9 +23578,9 @@ reorder_ss_whitelist_rules_one() {
         expected_target_lines=("${rules[i]}" "${expected_target_lines[@]}")
         expected_interleave="T$expected_interleave"
     done
-    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     if ! _iptables_do "$cmd" -I INPUT "$((n + 1))" -p "$proto" -m "$proto" --dport "$port" -m comment --comment "$drop_comment" -j DROP >/dev/null 2>&1; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -22715,21 +23590,21 @@ reorder_ss_whitelist_rules_one() {
     # unique to this transaction (marker), so the delete can only remove
     # this transaction's own copies, never an old or foreign rule.
     for ((i=0; i<${#_tmp_lines[@]}; i++)); do
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         line=${_tmp_lines[i]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -D INPUT "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
         # R11-A (R9-2): expected state only after the -D succeeds (see P4').
-        _expected_remove_first "${_tmp_lines[i]}" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _expected_remove_first "${_tmp_lines[i]}" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     done
     if ! firewall_state_matches_expected; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -22764,7 +23639,19 @@ host_has_usable_ipv6() {
     # Address evidence (any scope, incl. link-local). R10C6-03:
     # /proc/net/if_inet6 is procfs and reports st_size 0, so -s is
     # always false; test content, not size.
-    grep -qs . /proc/net/if_inet6 2>/dev/null && return 0
+    # M3-B2 (P1-16): loopback-only is not usable. A host with only ::1
+    # on lo has no address that can carry traffic, so the /proc check
+    # must skip the loopback address (000...0001) and the lo device
+    # instead of counting any content as evidence.
+    local _if6="${ABOX_IF_INET6_FILE:-/proc/net/if_inet6}" _addr _idx _plen _scope _flags _dev
+    if [[ -r "$_if6" ]]; then
+        while read -r _addr _idx _plen _scope _flags _dev; do
+            [[ -n "${_addr:-}" ]] || continue
+            [[ "$_addr" == 00000000000000000000000000000001 ]] && continue
+            [[ "${_dev:-}" == lo ]] && continue
+            return 0
+        done < "$_if6"
+    fi
     ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 ' && return 0
     ip -6 addr show scope link 2>/dev/null | grep -q 'inet6 ' && return 0
     return 1
@@ -22773,8 +23660,23 @@ host_has_usable_ipv6() {
 # Actual ip6tables functionality probe (not just binary presence): the
 # binary may exist without the kernel modules loaded.
 ip6tables_usable() {
-    command -v ip6tables >/dev/null 2>&1 || return 1
-    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1
+    # M3-B2 (P0-6c): $IPT6 must name the v6 binary: a v4-named $IPT6
+    # makes the probe below query the v4 table and "prove" v6 usable
+    # without ever touching it.
+    _ip6tables_probe
+    (( $? == 0 ))
+}
+# M3-B2 (P0-8): tri-state v6 probe. 0 = usable, 1 = the v6 binary is
+# genuinely absent (no v6 tool at all), 2 = the probe failed (unknown
+# state: family mismatch or a transient query failure). A transient
+# failure must never be recorded as "no v6": callers abort instead,
+# so a later rollback cannot silently drop the v6 rules.
+_ip6tables_probe() {
+    _iptables_cmds_init
+    _iptables_family_ok || return 2
+    { [[ -x "$IPT6" ]] || command -v "$IPT6" >/dev/null 2>&1; } || return 1
+    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || return 2
+    return 0
 }
 
 # Snapshot all A-Box SS rules for $SS_PORT before whitelist modification,
@@ -22782,27 +23684,39 @@ ip6tables_usable() {
 # Must be called before remove_ss_open_accept_rules in each whitelist flow.
 # Stores newline-separated rule specs (without the leading "-A INPUT").
 _ss_wl_snapshot_rules() {
+    _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}"
     [[ -n "$port" ]] || return 1
-    _SS_WL_SNAP_PORT="$port"
     # P2-01: distinguish "no rules" from "read failed". A failed iptables
     # query must abort the snapshot instead of being mistaken for empty.
-    local out rc
+    # M3-B2 (P0-9): the snapshot commits atomically. Payloads are built
+    # in locals and only published to the globals on full success, so a
+    # failed snapshot for port B can never leave A's payload under B's
+    # label with the taken flag still set.
+    local out rc _v4 _v6='' _v6_taken=0 _v6rc
     out="$(_iptables_q "$IPT" -S INPUT 2>/dev/null)"; rc=$?
     (( rc == 0 )) || return 1
-    _SS_WL_SNAP_V4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
-    _SS_WL_SNAP_V6=""
-    _SS_WL_SNAP_V6_TAKEN=0
+    _v4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
     # S34 (GPT-13): snapshot v6 gate is ip6tables_usable alone, aligned
     # with the delete gate. The host check can go false between rule
     # build and reorder (address lost) while ip6tables stays queryable;
     # the old gate then left deleted v6 rules with no snapshot to restore.
-    if ip6tables_usable; then
+    # M3-B2 (P0-8): the tri-state probe distinguishes a genuinely absent
+    # v6 tool (proceed, v6 not taken) from a transient query failure
+    # (abort: recording "no v6" would let a later rollback drop v6 rules).
+    _ip6tables_probe; _v6rc=$?
+    if (( _v6rc == 0 )); then
         out="$(_iptables_q "$IPT6" -S INPUT 2>/dev/null)"; rc=$?
         (( rc == 0 )) || return 1
-        _SS_WL_SNAP_V6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
-        _SS_WL_SNAP_V6_TAKEN=1
+        _v6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        _v6_taken=1
+    elif (( _v6rc == 2 )); then
+        return 1
     fi
+    _SS_WL_SNAP_PORT="$port"
+    _SS_WL_SNAP_V4="$_v4"
+    _SS_WL_SNAP_V6="$_v6"
+    _SS_WL_SNAP_V6_TAKEN="$_v6_taken"
     _SS_WL_SNAP_TAKEN=1
     return 0
 }
@@ -22817,6 +23731,7 @@ _ss_wl_snapshot_rules() {
 # Even with --noflush, iptables-restore will flush any user-defined
 # chain explicitly declared in the input stream.
 _ss_wl_rollback_to_snapshot() {
+    _iptables_cmds_init
     local ipt snap failed=0 restore_bin v4_ok=0 v6_ok=0 v6_needed=0
     [[ "${_SS_WL_SNAP_TAKEN:-0}" == 1 ]] || return 1
     [[ -n "${_SS_WL_SNAP_PORT:-}" ]] || return 1
@@ -22848,6 +23763,13 @@ _ss_wl_rollback_to_snapshot() {
             # post-verify cannot undo. Fail this family instead of running.
             if command -v "$restore_bin" >/dev/null 2>&1; then
                 restore_ver="$("$restore_bin" --version 2>/dev/null || echo "")"
+                # M3-B2 (P1-10b twin): an empty version string means the
+                # probe failed; unknown backend must not be treated as a
+                # match -- running restore would write to the parallel
+                # ruleset, which the post-verify cannot undo.
+                if [[ -z "$ipt_ver" || -z "$restore_ver" ]]; then
+                    failed=1; continue
+                fi
                 if [[ "$ipt_ver" == *"nf_tables"* && "$restore_ver" != *"nf_tables"* ]] ||
                    [[ "$ipt_ver" != *"nf_tables"* && "$restore_ver" == *"nf_tables"* ]]; then
                     failed=1; continue
@@ -22876,6 +23798,10 @@ _ss_wl_rollback_to_snapshot() {
             # must not leave a known-mismatched default to be executed.
             if command -v "$restore_bin" >/dev/null 2>&1; then
                 restore6_ver="$("$restore_bin" --version 2>/dev/null || echo "")"
+                # M3-B2 (P1-10b twin): same empty-probe guard as v4.
+                if [[ -z "$ipt6_ver" || -z "$restore6_ver" ]]; then
+                    failed=1; continue
+                fi
                 if [[ "$ipt6_ver" == *"nf_tables"* && "$restore6_ver" != *"nf_tables"* ]] ||
                    [[ "$ipt6_ver" != *"nf_tables"* && "$restore6_ver" == *"nf_tables"* ]]; then
                     failed=1; continue
@@ -22912,14 +23838,14 @@ _ss_wl_rollback_to_snapshot() {
                 }
             }
         ' <<< "$restore_input" || [[ "${restore_input//$'\n'/}" == *[[:cntrl:]]* ]]; then
-            printf '%s\n' 'ERROR: internal error: restore payload failed strict line guard' >&2
+            printf '%s\n' "$(tr_msg ss_rb_line_guard)" >&2
             failed=1
             continue
         fi
         if "$restore_bin" --help 2>&1 | grep -q -- "--test"; then
             if ! printf '%s\n' "$restore_input" | "$restore_bin" --noflush -w 5 --test >/dev/null 2>&1 &&
                ! printf '%s\n' "$restore_input" | "$restore_bin" --noflush --test >/dev/null 2>&1; then
-                printf '%s\n' 'ERROR: restore payload failed --test pre-check' >&2
+                printf '%s\n' "$(tr_msg ss_rb_test_fail)" >&2
                 failed=1
                 continue
             fi
@@ -22940,7 +23866,7 @@ _ss_wl_rollback_to_snapshot() {
         else
             # Pre-1.6.2 (e.g. 1.4.x): no -w support and no file lock.
             # 1.4.x restore never locked natively, so run unlocked best-effort.
-            printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2
+            printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
             printf '%s\n' "$restore_input" | "$restore_bin" --noflush >/dev/null 2>&1
             restore_rc=$?
         fi
@@ -23005,8 +23931,8 @@ _ss_wl_rollback_to_snapshot() {
         local fail_fams=""
         (( v4_ok == 0 )) && fail_fams="IPv4"
         (( v6_needed == 1 && v6_ok == 0 )) && fail_fams="${fail_fams:+$fail_fams,}IPv6"
-        printf '%s\n' "ERROR: firewall rollback incomplete (${fail_fams:-unknown}); manual recovery required." >&2
-        printf '%s\n' "Check: iptables -S INPUT / ip6tables -S INPUT against snapshot." >&2
+        printf '%s\n' "$(tprintf ss_rb_incomplete "${fail_fams:-unknown}")" >&2
+        printf '%s\n' "$(tr_msg ss_rb_check_hint)" >&2
         return 1
     fi
     _SS_WL_SNAP_TAKEN=0
@@ -23026,6 +23952,7 @@ ss_whitelist_ipv6_precheck() {
 }
 
 enforce_ss_whitelist_order() {
+    _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}" failed=0 proto
     if (( $# == 0 )) && [[ -z "${SS_PORT:-}" ]]; then
         return 0
@@ -23047,6 +23974,7 @@ enforce_ss_whitelist_order() {
 }
 
 clean_nat_rules() {
+    _iptables_cmds_init
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12
@@ -23055,7 +23983,7 @@ clean_nat_rules() {
     backend=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend" ]] || return 1
     [[ "$backend" != 'nftables-unsupported' ]] || {
-        msg "${RED}Native nftables rules detected; refusing to mutate a parallel iptables ruleset.${NC}"
+        msg "${RED}$(tr_msg clean_nft_unsupported)${NC}"
         return 1
     }
     local output rule failed=0 owned_re ipv6_nat_error
@@ -23074,7 +24002,7 @@ clean_nat_rules() {
             fi
             failed=1; break
         }
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -23084,7 +24012,7 @@ clean_nat_rules() {
         if _iptables_q "$IPT6" -t nat -S PREROUTING >/dev/null 2>&1; then
             while :; do
                 output=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>/dev/null) || { failed=1; break; }
-                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
                 [[ -n "$rule" ]] || break
                 rule=${rule//\"/}
                 read -r -a argv <<< "$rule"
@@ -23092,11 +24020,19 @@ clean_nat_rules() {
             done
         else
             ipv6_nat_error=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>&1 >/dev/null || true)
+            # M3-B2 (P1-12a, arbitrated NOT fixed): "incompatible" stays
+            # whitelisted by design -- the self-test requires
+            # clean_nat_rules to tolerate an nft-incompatible v6
+            # NAT table, and F2 G4.5 asserts the same. Unlike
+            # "permission denied" (state may exist unseen), an
+            # incompatible table was not created by the iptables
+            # API, so no iptables-managed v6 NAT rules can be in
+            # it; v4 has no such exemption (F2 G4.6).
             if ! grep -Eiq "table ['\"]?nat['\"]? does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool" <<< "$ipv6_nat_error"; then
                 failed=1
             fi
         fi
-    elif has_ipv6; then
+    elif host_has_usable_ipv6; then
         # Without the binary, previously managed IPv6 rules cannot be inspected.
         failed=1
     fi
@@ -23104,6 +24040,7 @@ clean_nat_rules() {
 }
 
 clean_input_rules() {
+    _iptables_cmds_init
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12
@@ -23112,7 +24049,7 @@ clean_input_rules() {
     backend=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend" ]] || return 1
     [[ "$backend" != 'nftables-unsupported' ]] || {
-        msg "${RED}Native nftables rules detected; refusing to mutate a parallel iptables ruleset.${NC}"
+        msg "${RED}$(tr_msg clean_nft_unsupported)${NC}"
         return 1
     }
     local output rule failed=0 owned_re
@@ -23121,7 +24058,7 @@ clean_input_rules() {
     remove_native_firewall_rules 2>/dev/null || failed=1
     while :; do
         output=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || { failed=1; break; }
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -23134,7 +24071,7 @@ clean_input_rules() {
         if _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
             while :; do
                 output=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || { failed=1; break; }
-                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
                 [[ -n "$rule" ]] || break
                 rule=${rule//\"/}
                 read -r -a argv <<< "$rule"
@@ -23165,24 +24102,47 @@ hy2_http01_enabled() {
        ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) ) ]]
 }
 
+# M3-B2 (P1-1/P1-4): canonicalize an enumerated proto/port list read on
+# stdin: numeric ports are reduced through 10# (tcp/0443 becomes tcp/443),
+# so a non-canonical enumerator spelling cannot hide a duplicate or an
+# occupied port. Blank lines and lines without '/' are skipped;
+# non-numeric ports pass through unchanged.
+_normalize_port_pairs() {
+    local line proto port
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" == */* ]] || continue
+        # GPT-review G3: exactly one separator -- ${line%/*} splits at the
+        # last slash while ${line#*/} splits at the first, so tcp/a/b would
+        # come out as the malformed pair tcp/a/a/b. Drop such lines.
+        [[ "${line//[^\/]}" == "/" ]] || continue
+        proto="${line%/*}"; port="${line#*/}"
+        if [[ "$port" =~ ^[0-9]+$ ]]; then
+            port=$((10#$port))
+        fi
+        printf '%s/%s\n' "$proto" "$port"
+    done
+    return 0
+}
+
 selected_port_pairs() {
     local pairs=''
-    add_port_pair pairs tcp "${VLESS_PORT:-}"
-    add_port_pair pairs tcp "${XHTTP_PORT:-}"
-    add_port_pair pairs tcp "${SS_PORT:-}"
-    add_port_pair pairs udp "${SS_PORT:-}"
+    add_port_pair pairs tcp "${VLESS_PORT:-}" || return 1
+    add_port_pair pairs tcp "${XHTTP_PORT:-}" || return 1
+    add_port_pair pairs tcp "${SS_PORT:-}" || return 1
+    add_port_pair pairs udp "${SS_PORT:-}" || return 1
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
     # occupancy all uncaught). TCP+UDP, matching deploy + fail2ban.
-    add_port_pair pairs tcp "${SOCKS_PORT:-}"
-    add_port_pair pairs udp "${SOCKS_PORT:-}"
+    add_port_pair pairs tcp "${SOCKS_PORT:-}" || return 1
+    add_port_pair pairs udp "${SOCKS_PORT:-}" || return 1
     if hy2_http01_enabled; then
-        add_port_pair pairs tcp 80
+        add_port_pair pairs tcp 80 || return 1
     fi
     # Native Hysteria official range mode listens on the first range port; the
     # separate base port is only real for non-hopping/manual redirect modes.
     if [[ "${HY2_HOP:-}" != true || "${HY2_HOP_IMPL:-none}" != official ]]; then
-        add_port_pair pairs udp "${HY2_BASE_PORT:-}"
+        add_port_pair pairs udp "${HY2_BASE_PORT:-}" || return 1
     fi
     printf '%s' "$pairs"
 }
@@ -23193,10 +24153,14 @@ selected_port_pairs() {
 # must resolve to a standard core binary; anything else (foreign
 # process, unparseable pid, deleted-suffix aside) fails closed.
 ss_holder_is_abox_owned() {
-    local line pid exe srv pids
+    local line pid exe srv pids _seen=0
     [[ -n "${1:-}" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -n "$line" ]] || continue
+        # M3-B2 (P1-17a): a newline-only input has no holder line at all;
+        # without a seen-holder proof the loop below never runs and the
+        # function must not report "owned".
+        _seen=1
         # R2C7-F06: validate EVERY pid on the line; the old greedy sed took
         # only the last pid, letting earlier foreign holders pass unchecked.
         pids=$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | sed 's/^pid=//' || true)
@@ -23218,6 +24182,7 @@ ss_holder_is_abox_owned() {
             [[ "$(managed_service_pid "$srv" 2>/dev/null || true)" == "$pid" ]] || return 1
         done <<< "$pids"
     done <<< "$1"
+    (( _seen == 1 )) || return 1
     return 0
 }
 
@@ -23259,7 +24224,10 @@ _preserve_snapshot_binds_port() {
                       else ["tcp"] end)
                  else ["tcp"] end)
               elif (.type // null) != null then
-                (if .type == "tuic" or .type == "hysteria2" or .type == "quic" then ["udp"]
+                # M3-B2 (P1-17b): hysteria v1 is QUIC over UDP, like
+                # hysteria2; the old list fell through to the ["tcp"]
+                # default and misclassified it as TCP-only.
+                (if .type == "tuic" or .type == "hysteria" or .type == "hysteria2" or .type == "quic" then ["udp"]
                  elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp", "udp"] end)
                  elif (.network // null) != null then (.network | split(",") | map(select(. == "tcp" or . == "udp")))
                  else ["tcp"] end)
@@ -23378,8 +24346,10 @@ _preserve_port_conflict() {
 
 check_selected_ports_free() {
     msg "${YELLOW}[*] $(tr_msg check_selected_ports_free_checking)${NC}"
-    local pairs pair proto p holder dup line _foreign_holder
-    pairs=$(selected_port_pairs | awk 'NF')
+    local pairs pair proto p holder dup line _foreign_holder _hy2_p
+    pairs=$(selected_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s' "$pairs" | _normalize_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | awk 'NF') || die "$(tr_msg pt_enum_fail)"
     dup=$(printf '%s\n' "$pairs" | awk 'NF { seen[$0]++ } END { for (k in seen) if (seen[k] > 1) { print k; break } }')
     [[ -n "$dup" ]] && die "$(tprintf pt_dup "$dup")"
 
@@ -23414,7 +24384,7 @@ check_selected_ports_free() {
                 if (local_addr ~ ("[:.]" p "$"))
                     print
             }
-        ' <<< "$holder" || true)
+        ' <<< "$holder") || die "$(tprintf pt_ss_fail "${p}/${proto}")"
         [[ -z "$holder" ]] && continue
         # SYD-B E2: an A-Box-owned holder is the old deployment itself
         # (still listening until release_ports runs after the wizard);
@@ -23462,7 +24432,10 @@ check_selected_ports_free() {
                 # Peer; with Netid, $4 is Send-Q and $5 is Local. Select
                 # the Local column once by layout; never fall back to
                 # Peer when port extraction fails.
-                p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
+                p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line") || die "$(tr_msg pt_hy2_ss_fail)"
+                # GPT-review G4: a failed sed used to leave p empty and
+                # the next line silently skipped the row; fail closed instead.
+                p=$(printf '%s' "$p" | sed -nE 's/.*[:.]([0-9]+)$/\1/p') || die "$(tr_msg pt_hy2_ss_fail)"
                 [[ "$p" =~ ^[0-9]+$ ]] || continue
                 if (( 10#$p >= 10#$HY2_RANGE_START && 10#$p <= 10#$HY2_RANGE_END )); then
                     holder+="$line"$'\n'
@@ -23476,7 +24449,24 @@ check_selected_ports_free() {
             _foreign_holder=''
             while IFS= read -r line || [[ -n "$line" ]]; do
                 [[ -n "$line" ]] || continue
-                ss_holder_is_abox_owned "$line" || _foreign_holder+="$line"$'\n'
+                if ss_holder_is_abox_owned "$line"; then
+                    # M3-B2 (P1-4b): in preserve mode an A-Box-owned
+                    # in-range socket is not automatically harmless: if
+                    # the preserve snapshot holds an inbound bound to
+                    # this port, it is a hard conflict (mirror of the
+                    # main loop's H-26(2b) logic).
+                    if [[ "${ABOX_PRESERVE_STANDALONE:-0}" == '1' ]]; then
+                        _hy2_p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
+                        [[ "$_hy2_p" =~ ^[0-9]+$ ]] || die "$(tr_msg pt_hy2_ss_fail)"
+                        _preserve_snapshot_binds_port udp "$_hy2_p"
+                        case "$?" in
+                            1) ;;
+                            *) _preserve_port_conflict udp "$_hy2_p" || return 1 ;;
+                        esac
+                    fi
+                else
+                    _foreign_holder+="$line"$'\n'
+                fi
             done <<< "$holder"
             holder="$_foreign_holder"
         fi
@@ -23513,7 +24503,10 @@ release_ports() {
     fi
     sleep 1
     local pairs pair proto p holder
-    pairs=$(selected_port_pairs | awk 'NF' | sort -u)
+    pairs=$(selected_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s' "$pairs" | _normalize_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | awk 'NF') || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | sort -u) || die "$(tr_msg pt_enum_fail)"
     if [[ -z "$pairs" ]]; then
         # Fresh install / empty .env: ports are chosen in the wizard after this
         # step. Occupancy for the newly selected ports is enforced by
@@ -23525,7 +24518,14 @@ release_ports() {
     command -v ss >/dev/null 2>&1 || die "$(tr_msg pt_no_ss)"
     for pair in $pairs; do
         proto=${pair%/*}; p=${pair#*/}
-        if ! holder=$(ss -H -n -l -p -A "$proto" 2>/dev/null); then
+        # R4C7-02: ss -l omits connected UDP sockets, whose local port is
+        # still bound (a new listener gets EADDRINUSE). Enumerate all UDP
+        # sockets; TCP keeps -l (only listeners block a new listener).
+        if [[ "$proto" == 'udp' ]]; then
+            if ! holder=$(ss -H -n -a -p -A udp 2>/dev/null); then
+                die "$(tprintf pt_ss_fail "${p}/${proto}")"
+            fi
+        elif ! holder=$(ss -H -n -l -p -A "$proto" 2>/dev/null); then
             die "$(tprintf pt_ss_fail "${p}/${proto}")"
         fi
         holder=$(awk -v p="$p" '
@@ -23537,7 +24537,7 @@ release_ports() {
                 if (local_addr ~ ("[:.]" p "$"))
                     print
             }
-        ' <<< "$holder" || true)
+        ' <<< "$holder") || die "$(tprintf pt_ss_fail "${p}/${proto}")"
         [[ -z "$holder" ]] && continue
         msg "${YELLOW}[!] $(tprintf release_ports_old_port_occupied "${p}" "${proto}")${NC}"
     done
@@ -23598,7 +24598,8 @@ install_remote_abox_script_guarded() {
         die "$(tr_msg ir_verify)"
     fi
     sha=$(sha256sum "$tmp" | awk '{print $1}')
-    msg "${YELLOW}[*] Remote script SHA256: ${sha}${NC}"
+    [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || { rm -f -- "$tmp"; die "$(tr_msg ir_hash)"; }
+    msg "${YELLOW}[*] $(tprintf ir_sha256 "$sha")${NC}"
     confirm_ota_script_hash "$sha" "$url" || { rm -f -- "$tmp"; die "$(tr_msg ir_cancelled)"; }
     write_if_changed "$dest" "$tmp" 700 || { rm -f -- "$tmp"; die "$(tr_msg ir_persist)"; }
     rm -f -- "$tmp"
@@ -23609,7 +24610,7 @@ install_remote_abox_script_guarded() {
     local _ota_zero_base
     _ota_zero_base=$(basename -- "$0" 2>/dev/null || printf '%s' "$0")
     if [[ "$_ota_zero_base" != 'bash' && "$_ota_zero_base" != '-bash' ]]; then
-        setup_user_guard >/dev/null 2>&1 || msg "${YELLOW}[!] User-guard runner was not refreshed after the script update; open the multi-user menu once to rebuild it.${NC}" >&2
+        setup_user_guard >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg ir_guard_refresh)${NC}" >&2
     fi
 }
 
@@ -23629,8 +24630,8 @@ setup_shortcut() {
         validate_abox_script_file "$0" "$(tr_msg ss2_ctx_current)" || die "$(tr_msg ss2_self_verify)"
         if [[ -f "$ABOX_DIR/A-Box.sh" ]]; then
             local current_build_epoch remote_build_epoch
-            current_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null || true)
-            remote_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$0" 2>/dev/null || true)
+            current_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
+            remote_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$0" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
             if [[ "$current_build_epoch" =~ ^[0-9]+$ && "$remote_build_epoch" =~ ^[0-9]+$ ]] && (( 10#$remote_build_epoch < 10#$current_build_epoch )); then
                 confirm_yes_no "$(tr_msg ss2_downgrade_prompt)" || die "$(tr_msg ss2_refuse_downgrade)"
             fi
@@ -23642,7 +24643,7 @@ setup_shortcut() {
         # A piped invocation has no readable $0 file to persist.
         if [[ -f "$ABOX_DIR/A-Box.sh" && ! -L "$ABOX_DIR/A-Box.sh" ]]; then
             local installed_epoch=''
-            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null || true)
+            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
             if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
                 msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
             else
@@ -23774,11 +24775,18 @@ validate_downloaded_asset() {
 # candidate can both hold and execute a file, so callers keep their
 # fail-closed behaviour.
 abox_mktemp_exec_dir() {
-    local prefix="$1" base='' dir='' probe=''
+    local prefix="$1" base='' dir='' probe='' _mode=''
     local -a _bases=()
     _bases=("${TMPDIR:-/tmp}" /var/tmp /etc/ddr /tmp)
     for base in "${_bases[@]}"; do
         [[ "$base" == /* && -d "$base" ]] || continue
+        # M3-B2 (P0-5): a world-writable base without the sticky bit
+        # lets any local user replace/rename the created dir (the
+        # probe below only proves the dir is usable, not that it stays
+        # ours). Skip such bases -- and skip on stat failure too
+        # (fail-closed: an unprovable base is not trusted).
+        _mode=$(stat -c %a -- "$base" 2>/dev/null) || continue
+        (( (8#$_mode & 8#002) == 0 || (8#$_mode & 8#1000) != 0 )) || continue
         dir=$(mktemp -d "$base/$prefix.XXXXXX" 2>/dev/null) || continue
         probe="$dir/.abox-exec-probe"
         if printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null && chmod 700 "$probe" 2>/dev/null && "$probe" >/dev/null 2>&1; then
@@ -23819,14 +24827,19 @@ validate_core_asset_binary_version() {
             # R6-06: a bare $f with no '/' would resolve through PATH
             # instead of the downloaded file; pin it to this directory.
             [[ "$f" == */* ]] || f="./$f"
-            chmod 700 "$f" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
-            output=$("$f" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # M3-B2 (P1-7): never execute the downloaded file in place:
+            # the download directory may be mounted noexec (or hostile).
+            # Copy it into the exec-probed workdir and run the copy.
+            binary="$workdir/hysteria"
+            cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
+            chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
+            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
     esac
     if ! core_binary_matches_release_ref "$expected_ref" "$output"; then
-        printf 'Core binary version does not match selected Release tag %s: %s\n' "$expected_ref" "$output" >&2
+        printf '%s\n' "$(tprintf va_version_mismatch "$expected_ref" "$output")" >&2
         rm -rf -- "$workdir"
         return 1
     fi
@@ -23973,31 +24986,45 @@ ABOX_FETCH_WATCHDOG_PID=''
 ABOX_DEPLOY_ROLLBACK_STATE_FILE='/run/A-Box-deploy-rollback-state'
 ABOX_DEPLOY_WATCHDOG_STALL_FILE='/run/A-Box-deploy-watchdog-stall.log'
 
+# Return codes: 0 = remaining seconds printed; 1 = no deadline armed;
+# 2 = deadline armed but malformed, or the clock is unreadable.
 abox_fetch_deadline_remaining() {
     local _now
     [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]] || return 1
-    [[ "$ABOX_FETCH_DEADLINE_EPOCH" =~ ^[0-9]+$ ]] || return 1
-    _now=$(date +%s 2>/dev/null || printf '0')
-    [[ "$_now" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$(( ABOX_FETCH_DEADLINE_EPOCH - _now ))"
+    [[ "$ABOX_FETCH_DEADLINE_EPOCH" =~ ^[0-9]+$ ]] || return 2
+    _now=$(date +%s 2>/dev/null) || return 2
+    [[ "$_now" =~ ^[0-9]+$ ]] || return 2
+    # GPT-review G1: force decimal -- a leading-zero epoch (08/09) is
+    # invalid octal in $(( )), which used to make the deadline silently
+    # vanish (arithmetic error -> remaining rc 1 -> callers read "unarmed").
+    printf '%s\n' "$(( 10#$ABOX_FETCH_DEADLINE_EPOCH - 10#$_now ))"
     return 0
 }
 
-# Returns 0 when no budget is armed or budget remains; 1 when expired.
+# Returns 0 when no budget is armed or budget remains; 1 when expired or
+# the armed budget is malformed (a malformed budget must never look
+# unarmed: callers would then run uncapped).
 abox_fetch_deadline_check() {
-    local _label="${1:-fetch}" _remaining
-    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || return 0
+    local _label="${1:-fetch}" _remaining _rrc=0
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 1 )); then return 0; fi
+    if (( _rrc == 2 )); then
+        printf '%s\n' "[A-Box][fetch-budget] $(tprintf fb_budget_invalid "$_label")" >&2
+        return 1
+    fi
     (( _remaining > 0 )) && return 0
-    printf '%s\n' "[A-Box][fetch-budget] total fetch budget (${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}s) expired during ${_label}; aborting so the deployment transaction rolls back." >&2
+    printf '%s\n' "[A-Box][fetch-budget] $(tprintf fb_budget_expired "${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}" "$_label")" >&2
     return 1
 }
 
 # Prints the curl -m cap for one call: min(default, remaining budget).
 # Returns 1 when the budget is already spent (caller must not start).
 abox_fetch_curl_max_time() {
-    local _def="${1:-60}" _remaining
+    local _def="${1:-60}" _remaining _rrc=0
     [[ "$_def" =~ ^[0-9]+$ ]] || _def=60
-    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || { printf '%s\n' "$_def"; return 0; }
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 1 )); then printf '%s\n' "$_def"; return 0; fi
+    if (( _rrc == 2 )); then return 1; fi
     (( _remaining <= 0 )) && return 1
     (( _remaining < _def )) && printf '%s\n' "$_remaining" || printf '%s\n' "$_def"
     return 0
@@ -24010,7 +25037,7 @@ abox_fetch_heartbeat() {
 }
 
 abox_fetch_guard_start() {
-    local _label="${1:-deploy}" _seconds="${2:-${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}}" _now _srv
+    local _label="${1:-deploy}" _seconds="${2:-${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}}" _now _srv _snap_ok=1
     [[ "$_seconds" =~ ^[0-9]+$ ]] || _seconds=300
     # R22-01: normalize to decimal -- a leading zero (08/010) would
     # otherwise be read as octal by $((...)) (08 errors and aborts
@@ -24022,20 +25049,31 @@ abox_fetch_guard_start() {
     ABOX_FETCH_SEGMENT_START="$_now"
     ABOX_FETCH_SEGMENT_LABEL="$_label"
     ABOX_FETCH_WATCHDOG_DIR=$(mktemp -d /tmp/A-Box-fetch-watchdog.XXXXXX 2>/dev/null) || ABOX_FETCH_WATCHDOG_DIR=''
-    if [[ -n "$ABOX_FETCH_WATCHDOG_DIR" ]]; then
-        : > "$ABOX_FETCH_WATCHDOG_DIR/heartbeat" 2>/dev/null || true
-        # Snapshot of the services running right now (pre-stop): if the
-        # foreground stalls past the budget, the watchdog restarts exactly
-        # these with their still-untouched configs.
-        : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || true
-        for _srv in xray sing-box hysteria; do
-            if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
-                printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || true
-            fi
-        done
-        ( trap - EXIT INT TERM HUP; ABOX_DIE_HOOK=''; ABOX_DEPLOY_TX_ACTIVE=0; abox_deploy_watchdog_loop "$ABOX_FETCH_WATCHDOG_DIR" "$$" "$ABOX_FETCH_DEADLINE_EPOCH" "$_label" ) & ABOX_FETCH_WATCHDOG_PID=$!
+    # M3-B2 (P1-19): a watchdog that could not be set up must fail the
+    # guard instead of arming a deadline with no timeout protection.
+    # The deadline stays armed; only the "started" message is withheld.
+    if [[ -z "$ABOX_FETCH_WATCHDOG_DIR" ]]; then
+        msg "${YELLOW}[!] $(tprintf fb_watchdog_unavailable "$_label")${NC}" >&2
+        return 1
     fi
-    msg "[fetch] ${_label}: fetch segment started at $(now_iso) (total budget ${_seconds}s; on timeout the deployment rolls back)"
+    : > "$ABOX_FETCH_WATCHDOG_DIR/heartbeat" 2>/dev/null || true
+    # Snapshot of the services running right now (pre-stop): if the
+    # foreground stalls past the budget, the watchdog restarts exactly
+    # these with their still-untouched configs.
+    : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
+    for _srv in xray sing-box hysteria; do
+        if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
+            printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
+        fi
+    done
+    if (( _snap_ok == 0 )); then
+        rm -rf -- "$ABOX_FETCH_WATCHDOG_DIR" 2>/dev/null || true
+        ABOX_FETCH_WATCHDOG_DIR=''
+        msg "${YELLOW}[!] $(tprintf fb_watchdog_unavailable "$_label")${NC}" >&2
+        return 1
+    fi
+    ( trap - EXIT INT TERM HUP; ABOX_DIE_HOOK=''; ABOX_DEPLOY_TX_ACTIVE=0; abox_deploy_watchdog_loop "$ABOX_FETCH_WATCHDOG_DIR" "$$" "$ABOX_FETCH_DEADLINE_EPOCH" "$_label" ) & ABOX_FETCH_WATCHDOG_PID=$!
+    msg "[fetch] $(tprintf fb_segment_started "$_label" "$(now_iso)" "$_seconds")"
     return 0
 }
 
@@ -24057,7 +25095,7 @@ abox_fetch_guard_stop() {
         _now=$(date +%s 2>/dev/null || printf '0')
         if [[ "$_now" =~ ^[0-9]+$ && "$ABOX_FETCH_SEGMENT_START" =~ ^[0-9]+$ ]]; then
             _elapsed=$(( _now - ABOX_FETCH_SEGMENT_START ))
-            msg "[fetch] ${ABOX_FETCH_SEGMENT_LABEL:-deploy}: fetch segment finished in ${_elapsed}s"
+            msg "[fetch] $(tprintf fb_segment_finished "${ABOX_FETCH_SEGMENT_LABEL:-deploy}" "$_elapsed")"
         fi
     fi
     ABOX_FETCH_DEADLINE_EPOCH=''
@@ -24079,7 +25117,7 @@ abox_deploy_watchdog_loop() {
     ABOX_DIE_HOOK=''
     ABOX_DEPLOY_TX_ACTIVE=0
     local _dir="$1" _parent="$2" _deadline="$3" _label="$4"
-    local _grace _now _stall _last_hb _srv _rc _rs_mtime _rollback_state
+    local _grace _now _stall _last_hb _srv _rc _rs_mtime _rollback_state _rs_pid _budget
     _grace="${ABOX_FETCH_WATCHDOG_GRACE_SECONDS:-60}"
     [[ "$_grace" =~ ^[0-9]+$ ]] || _grace=60
     # R22-01: normalize to decimal (see abox_fetch_guard_start) --
@@ -24095,10 +25133,27 @@ abox_deploy_watchdog_loop() {
         _now=$(date +%s 2>/dev/null || printf '0')
         [[ "$_now" =~ ^[0-9]+$ ]] || continue
         (( _now < _deadline + _grace )) && continue
-        # A rollback already in progress owns recovery now; stand down.
+        # M3-B2 (P1-20): a rollback owns recovery only while it is
+        # actually active. Decide by state, not by mtime alone:
+        #  (1) a completed rollback ("rollback: complete") is done:
+        #      the watchdog must proceed (fire);
+        #  (2) a rollback whose recorded pid is still alive is live:
+        #      stand down whatever its mtime is;
+        #  (3) a fresh state file (mtime within the fetch budget) is a
+        #      rollback that just started: stand down;
+        #  (4) anything older is stale: proceed (fire).
+        # A missing or unreadable state file has mtime 0 and proceeds.
         if [[ -f "$_rollback_state" ]]; then
-            _rs_mtime=$(stat -c %Y "$_rollback_state" 2>/dev/null || printf '0')
-            if [[ "$_rs_mtime" =~ ^[0-9]+$ ]] && (( _rs_mtime >= _deadline )); then exit 0; fi
+            if grep -q '^rollback: complete' "$_rollback_state" 2>/dev/null; then
+                :
+            else
+                _rs_pid=$(grep -oE 'pid: [0-9]+' "$_rollback_state" 2>/dev/null | tail -n 1 | sed 's/^pid: //' 2>/dev/null || true)
+                if [[ "$_rs_pid" =~ ^[0-9]+$ ]] && kill -0 "$_rs_pid" 2>/dev/null; then exit 0; fi
+                _rs_mtime=$(stat -c %Y "$_rollback_state" 2>/dev/null || printf '0')
+                _budget="${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}"
+                [[ "$_budget" =~ ^[0-9]+$ ]] || _budget=300
+                if [[ "$_rs_mtime" =~ ^[0-9]+$ ]] && (( _rs_mtime >= _now - 10#$_budget )); then exit 0; fi
+            fi
         fi
         _last_hb='unknown'
         [[ -f "$_dir/heartbeat" ]] && _last_hb=$(stat -c %y "$_dir/heartbeat" 2>/dev/null || printf 'unknown')
@@ -24186,12 +25241,12 @@ github_api_get() {
                     delay=$((10#$reset_epoch - now))
                 fi
             fi
-            [[ -n "${GITHUB_TOKEN:-}" ]] || printf '%s\n' 'GitHub API rate limit detected; set GITHUB_TOKEN for a higher authenticated limit.' >&2
+            [[ -n "${GITHUB_TOKEN:-}" ]] || printf '%s\n' "$(tr_msg gh_rate_limit_token)" >&2
         elif (( rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 35 || rc == 52 || rc == 56 )); then
             :
         else
             if [[ "$http_code" == 403 && -z "${GITHUB_TOKEN:-}" ]]; then
-                printf '%s\n' 'GitHub API returned 403; shared anonymous API rate limits may be exhausted.' >&2
+                printf '%s\n' "$(tr_msg gh_403_anon)" >&2
             fi
             rm -f -- "$tmp" "$headers"
             return 1
@@ -24393,23 +25448,51 @@ open(sys.argv[2], 'w').write(pem)
 # F-05 anti-replay: metadata timestamp (ISO UTC, e.g. 2026-10-15T02:30:00Z
 # or already-compact YYYYMMDDHHMMSS) must not be older than
 # ABOX_SIGNING_MIN_TIMESTAMP_UTC. Returns 0 iff acceptable.
+# M3-B2 (P1-8): a timestamp is a real calendar date, not just 14 digits.
+# Validates YYYY MM DD hh mm ss with month lengths and the leap-year rule.
+# Returns 0 iff $1 is exactly 14 digits forming a valid calendar instant
+# (a leap second of 60 is rejected: it is never a valid wall-clock second
+# here).
+_abox_timestamp_components_valid() {
+    local ts="${1:-}" y mo d h mi s dim
+    [[ "$ts" =~ ^[0-9]{14}$ ]] || return 1
+    y=$((10#${ts:0:4})); mo=$((10#${ts:4:2})); d=$((10#${ts:6:2}))
+    h=$((10#${ts:8:2})); mi=$((10#${ts:10:2})); s=$((10#${ts:12:2}))
+    (( mo >= 1 && mo <= 12 )) || return 1
+    case "$mo" in
+        1|3|5|7|8|10|12) dim=31 ;;
+        4|6|9|11) dim=30 ;;
+        2)
+            if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; else dim=28; fi
+            ;;
+    esac
+    (( d >= 1 && d <= dim )) || return 1
+    (( h <= 23 && mi <= 59 && s <= 59 )) || return 1
+    return 0
+}
+
 abox_signing_timestamp_ok() {
     local ts compact min_ts min_compact
     ts="${1:-}"
     # Normalize: strip everything except digits.
     compact=$(printf '%s' "$ts" | tr -cd '0-9')
-    [[ "$compact" =~ ^[0-9]{14}$ ]] || return 1
+    _abox_timestamp_components_valid "$compact" || return 1
     # S46 (argon P1-6a): normalize the floor the same way. A raw floor
     # must never reach the lexicographic comparison: an ISO floor such
     # as 2026-10-15T00:00:00Z compares SMALLER than any same-year stamp
     # (character 5: '-'=45 < '0'=48), letting an earlier stamp slip past
-    # the anti-replay floor. The :-0 default stays its own valid case
-    # ("0" = no floor); any other non-14-digit normalized floor fails
-    # closed (including fractional-second ISO floors, which strip to
-    # more than 14 digits).
+    # the anti-replay floor.
     min_ts="${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}"
-    min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
-    [[ "$min_compact" == "0" || "$min_compact" =~ ^[0-9]{14}$ ]] || return 1
+    # M3-B2 (P1-8): only the exact raw value "0" means "no floor"; any
+    # other string whose digits strip to "0" (e.g. "floor0") is malformed.
+    # A floor must also be a real calendar date (fractional-second ISO
+    # floors strip to more than 14 digits and fail closed).
+    if [[ "$min_ts" == '0' ]]; then
+        min_compact='0'
+    else
+        min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
+        _abox_timestamp_components_valid "$min_compact" || return 1
+    fi
     [[ "$compact" > "$min_compact" || "$compact" == "$min_compact" ]] || return 1
     return 0
 }
@@ -24568,7 +25651,9 @@ print(hashlib.sha256(raw).hexdigest())
 # F-05 enforcement gate for a downloaded metadata file + its .sig.
 #   $1 = metadata file path, $2 = .sig file path, $3 = description
 # Returns 0 if signature verifies (CLI or ctypes), or if enforcement is off (warns).
-# Returns 1 (fail-closed) iff ABOX_SIGNING_ENFORCE=1 and sig missing/invalid/unverifiable.
+# Returns 1 (fail-closed) iff ABOX_SIGNING_ENFORCE is not explicitly 0
+# and sig missing/invalid/unverifiable (M3-B2 P0-4: only an explicit 0
+# disables enforcement; unset, 1, or any other value enforces).
 abox_verify_sig_gate() {
     local file="$1" sigfile="$2" desc="${3:-metadata}"
     # V-C: CLI path unavailable; try the ctypes libcrypto verifier first.
@@ -24583,16 +25668,16 @@ abox_verify_sig_gate() {
             fi
         fi
         if [[ ! -f "$sigfile" ]]; then
-            printf '[A-Box][F-05] WARNING: missing signature for %s (%s not found)\n' "$desc" "$sigfile" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_missing_sig "$desc" "$sigfile")" >&2
         elif [[ "$_ct_rc" == "1" ]]; then
-            printf '[A-Box][F-05] WARNING: invalid Ed25519 signature for %s\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_invalid_sig "$desc")" >&2
         elif [[ "${_OPENSSL_ED25519_PROBE_FAILED:-0}" == '1' ]]; then
-            printf '[A-Box][F-05] WARNING: Ed25519 capability probe failed (transient infrastructure error); no ctypes verifier available for %s.\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_probe_failed "$desc")" >&2
         else
-            printf '[A-Box][F-05] WARNING: OpenSSL lacks Ed25519/rawin support; no ctypes verifier available for %s.\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_no_ctypes "$desc")" >&2
         fi
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
-            printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf sg_enforce_reject "$desc")" >&2
             return 1
         fi
         return 0
@@ -24601,12 +25686,12 @@ abox_verify_sig_gate() {
         if verify_ed25519_detached "$file" "$sigfile"; then
             return 0
         fi
-        printf '[A-Box][F-05] WARNING: invalid Ed25519 signature for %s\n' "$desc" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_invalid_sig "$desc")" >&2
     else
-        printf '[A-Box][F-05] WARNING: missing signature for %s (%s not found)\n' "$desc" "$sigfile" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_missing_sig "$desc" "$sigfile")" >&2
     fi
-    if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
-        printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
+    if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
+        printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf sg_enforce_reject "$desc")" >&2
         return 1
     fi
     return 0
@@ -24631,6 +25716,15 @@ except ValueError:
     raise SystemExit(1)
 if u.scheme != 'https' or u.hostname != 'github.com' or u.username or u.password or u.query or u.fragment:
     raise SystemExit(1)
+# M3-B2 (P1-11): only the default HTTPS port is allowed; an explicit
+# :443 is fine, any other port is rejected. .port raises ValueError for
+# an out-of-range port, which is also a rejection.
+try:
+    _port = u.port
+except ValueError:
+    raise SystemExit(1)
+if _port is not None and _port != 443:
+    raise SystemExit(1)
 # R6C7-01: normalize percent-encoding before comparison:
 # a namespaced tag URL may carry %2F where the expected
 # ref has a literal slash. Single unquote + exact match
@@ -24647,7 +25741,7 @@ PY_GITHUB_URL
         [[ -n "$tail" && "$tail" != */* && "$tail" != *'?'* && "$tail" != *'#'* && "$tail" != *'..'* && "$tail" != *'\\'* ]] || return 1
     else
         [[ "$url_lower" == "https://github.com/${repo_lower}/releases/download/"* ]] || return 1
-        local tail="${url#https://github.com/${repo_lower}/releases/download/}"
+        local tail="${url_lower#https://github.com/${repo_lower}/releases/download/}"
         [[ -n "$tail" && "$tail" != *'?'* && "$tail" != *'#'* && "$tail" != *'..'* && "$tail" != *'\\'* ]] || return 1
     fi
 }
@@ -24707,12 +25801,29 @@ xray_version_compare() {
 
 # Extract a semantic version from the first-line output of a core binary.
 core_version_from_output() {
-    local output="${1:-}"
-    if [[ "$output" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?) ]]; then
+    local output="${1:-}" first line
+    first="${output%%$'\n'*}"
+    if [[ "$first" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)([^[:alnum:]]|$) ]]; then
         printf '%s\n' "${BASH_REMATCH[2]}"
-    else
-        return 1
+        return 0
     fi
+    # GPT-review G6: a real `hysteria version` banner carries the version
+    # in a labelled `Version:` field, not on line 1 (logo, description,
+    # authors, blank line, then Version:/BuildDate:/...). Fall back to
+    # that field only; other lines are never scanned, so a later-line
+    # decoy (e.g. a library version) still cannot be picked up. A
+    # `Version:` field that holds no parseable version fails closed.
+    [[ "$output" == *$'\n'* ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^Version:[[:space:]]*(.*)$ ]] || continue
+        line="${BASH_REMATCH[1]}"
+        if [[ "$line" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)([^[:alnum:]]|$) ]]; then
+            printf '%s\n' "${BASH_REMATCH[2]}"
+            return 0
+        fi
+        return 1
+    done <<< "${output#*$'\n'}"
+    return 1
 }
 
 # Compare SemVer tags, including prerelease tags and release refs such as app/v2.13.0.
@@ -24840,7 +25951,7 @@ core_latest_stable_tag_from_json() {
           | sort_by(
               .tag_name
               | capture("^(?:app/)?v(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)$")
-              | [(.major | tonumber), (.minor | tonumber), (.patch | tonumber)]
+              | [(.major | length), .major, (.minor | length), .minor, (.patch | length), .patch]
             )
           | last
           | .tag_name // empty
@@ -24855,22 +25966,51 @@ core_latest_stable_release_ref() {
     # 2 = upstream API request failed; 3 = API worked but the release list
     # has no qualified stable candidate; 4 = API returned a response that
     # is not a valid release list. Callers must not collapse these codes.
-    local repo="${1:-}" json tag
+    local repo="${1:-}" json tag page=1 count
     case "$repo" in
         XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;;
         *) return 1 ;;
     esac
-    json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100") || return 2
-    # A successful request with a corrupt response must not be
-    # misreported as "no stable candidate".
-    jq -e '
-        if type == "array"
-        then all(.[]; type == "object")
-        else false
-        end
-    ' <<< "$json" >/dev/null 2>&1 || return 4
-    tag=$(core_latest_stable_tag_from_json "$repo" "$json") || return 3
-    printf '%s\n' "$tag"
+    # M3-B2 (P1-13): the release list is paginated (100 per page): a repo
+    # whose first page holds only prereleases still has a stable tag on a
+    # later page. Walk pages 1..10 in publication order.
+    # GPT-review G7: GitHub orders by publication time, not version, so the
+    # first page holding a candidate is not necessarily the maximum: a
+    # maintenance release published later can sit on page 1 while a higher
+    # stable major sits on page 2. Keep the best tag across all pages and
+    # return the global maximum; a short page (<100 records) ends the walk
+    # early. A later-page failure never discards an already-validated
+    # candidate: the best tag found so far is returned instead.
+    local best='' _cmp=0 _rc=3
+    while (( page <= 10 )); do
+        json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100&page=$page") || { _rc=2; break; }
+        # A successful request with a corrupt response must not be
+        # misreported as "no stable candidate": every record must be an
+        # object carrying a string tag_name.
+        jq -e '
+            if type == "array"
+            then all(.[]; type == "object" and (((.tag_name // null) | type) == "string"))
+            else false
+            end
+        ' <<< "$json" >/dev/null 2>&1 || { _rc=4; break; }
+        if tag=$(core_latest_stable_tag_from_json "$repo" "$json" 2>/dev/null); then
+            if [[ -z "$best" ]]; then
+                best="$tag"
+            else
+                _cmp=$(core_version_compare "$tag" "$best" 2>/dev/null) || _cmp=0
+                (( _cmp > 0 )) && best="$tag"
+            fi
+        fi
+        count=$(jq -r 'length' <<< "$json" 2>/dev/null) || { _rc=4; break; }
+        [[ "$count" =~ ^[0-9]+$ ]] || { _rc=4; break; }
+        (( count < 100 )) && break
+        page=$((page + 1))
+    done
+    if [[ -n "$best" ]]; then
+        printf '%s\n' "$best"
+        return 0
+    fi
+    return "$_rc"
 }
 
 core_release_mirror_version() {
@@ -24893,21 +26033,42 @@ core_latest_mirror_tag_from_text() {
 }
 
 core_latest_mirror_release_ref() {
-    local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts=''
+    local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts='' _m_max_time=15
     case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;; *) return 1 ;; esac
     base="${ABOX_CORE_MIRROR_BASE:-$ABOX_CORE_MIRROR_BASE_DEFAULT}"
     [[ -n "$base" ]] || return 1
     case "$base" in
         https://*) ;;
-        *) msg "${RED}[!] ABOX_CORE_MIRROR_BASE must use https://; refusing plaintext mirror (integrity bypass).${NC}" >&2; return 1 ;;
+        *) msg "${RED}[!] $(tr_msg cm_plain_mirror)${NC}" >&2; return 1 ;;
     esac
     workdir=$(mktemp -d /tmp/A-Box-core-mirror-meta.XXXXXX) || return 1
-    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/CORE-VERSIONS" -o "$workdir/CORE-VERSIONS" || ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/SHA256SUMS" -o "$workdir/SHA256SUMS"; then
+    # M3-B2 (P1-10): the mirror fetch honours the fetch budget: an expired
+    # deadline fails before any network call, and each curl call is capped
+    # at the remaining budget (recomputed before the manifest fetch).
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/CORE-VERSIONS" -o "$workdir/CORE-VERSIONS"; then
+        rm -rf -- "$workdir"; return 1
+    fi
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/SHA256SUMS" -o "$workdir/SHA256SUMS"; then
         rm -rf -- "$workdir"; return 1
     fi
     # F-05: fetch detached signatures (best-effort); gate enforces when on.
-    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/CORE-VERSIONS.sig" -o "$workdir/CORE-VERSIONS.sig" 2>/dev/null || true
-    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/SHA256SUMS.sig" -o "$workdir/SHA256SUMS.sig" 2>/dev/null || true
+    # GPT-review G2: recompute the cap here too -- the manifest fetch may
+    # have consumed the remaining budget, and a .sig fetch must not start
+    # after the deadline (nor with a stale, now-too-large cap).
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
+    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/CORE-VERSIONS.sig" -o "$workdir/CORE-VERSIONS.sig" 2>/dev/null || true
+    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$workdir/SHA256SUMS.sig" 2>/dev/null || true
     if ! abox_verify_sig_gate "$workdir/CORE-VERSIONS" "$workdir/CORE-VERSIONS.sig" "core mirror CORE-VERSIONS"; then
         rm -rf -- "$workdir"; return 1
     fi
@@ -24917,17 +26078,17 @@ core_latest_mirror_release_ref() {
     # F-05 anti-replay: CORE-VERSIONS timestamp must not predate trust floor.
     _f05_ts=$(awk -F= '$1=="updated_at_utc" {print $2; exit}' "$workdir/CORE-VERSIONS" 2>/dev/null || true)
     if [[ -z "$_f05_ts" ]]; then
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
-            printf '[A-Box][F-05] FATAL: CORE-VERSIONS missing updated_at_utc (anti-replay timestamp required)\n' >&2
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tr_msg cm_ts_missing_fatal)" >&2
             rm -rf -- "$workdir"; return 1
         fi
-        printf '[A-Box][F-05] WARNING: CORE-VERSIONS missing updated_at_utc (anti-replay check skipped, enforcement off)\n' >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tr_msg cm_ts_missing_warn)" >&2
     elif ! abox_signing_timestamp_ok "$_f05_ts"; then
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
-            printf '[A-Box][F-05] FATAL: CORE-VERSIONS timestamp %s is older than trust floor %s\n' "$_f05_ts" "$ABOX_SIGNING_MIN_TIMESTAMP_UTC" >&2
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf cm_ts_old_fatal "$_f05_ts" "${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}")" >&2
             rm -rf -- "$workdir"; return 1
         fi
-        printf '[A-Box][F-05] WARNING: CORE-VERSIONS timestamp %s is older than trust floor %s (enforcement off)\n' "$_f05_ts" "$ABOX_SIGNING_MIN_TIMESTAMP_UTC" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf cm_ts_old_warn "$_f05_ts" "${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}")" >&2
     fi
     expected=$(awk '$2 == "CORE-VERSIONS" {print $1; exit}' "$workdir/SHA256SUMS")
     actual=$(sha256sum "$workdir/CORE-VERSIONS" 2>/dev/null | awk '{print $1}') || actual=''
@@ -25022,7 +26183,7 @@ core_update_policy() {
 }
 
 resolve_core_release_target() {
-    local repo="${1:-}" override='' latest='' target='' source='' resolved='' resolved_source='' default_ref='' latest_rc=0
+    local repo="${1:-}" override='' latest='' target='' source='' resolved='' resolved_source='' default_ref='' latest_rc=0 _policy=''
     case "$repo" in
         XTLS/Xray-core) override="${ABOX_XRAY_VERSION:-}"; default_ref="$ABOX_XRAY_DEFAULT_VERSION" ;;
         SagerNet/sing-box) override="${ABOX_SINGBOX_VERSION:-}"; default_ref="$ABOX_SINGBOX_DEFAULT_VERSION" ;;
@@ -25035,9 +26196,10 @@ resolve_core_release_target() {
     else
         resolved=$(core_resolved_version "$repo" 2>/dev/null || true)
         resolved_source=$(core_resolved_source "$repo" 2>/dev/null || true)
+        _policy=$(core_update_policy "$repo" 2>/dev/null || true)
         if core_release_ref_valid "$repo" "$resolved" && [[ "$resolved_source" == 'upstream' || "$resolved_source" == 'mirror' || "$resolved_source" == 'mirror-latest' || "$resolved_source" == 'mirror-exact' || "$resolved_source" == 'pinned' ]]; then
             target="$resolved"; source="$resolved_source"
-        elif [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || [[ "$(core_update_policy "$repo" 2>/dev/null || true)" == 'auto-stable' ]]; then
+        elif [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || [[ "$_policy" == 'auto-stable' ]]; then
             if latest=$(core_latest_stable_release_ref "$repo" 2>/dev/null); then
                 latest_rc=0
             else
@@ -25063,15 +26225,19 @@ resolve_core_release_target() {
                     *) msg "${RED}[!] $(tprintf fg_resolve "$repo")${NC}" >&2; return 1 ;;
                 esac
                 # No usable upstream candidate: try mirror-latest.
-                latest=$(core_latest_mirror_release_ref "$repo" 2>/dev/null || true)
+                latest=$(core_latest_mirror_release_ref "$repo" || true)
                 if core_release_ref_valid "$repo" "$latest" && [[ "$latest" != *-* ]]; then
                     # No local cooling check (2026-11-10 policy): the current
                     # verified mirror version is adopted immediately.
                     target="$latest"; source='mirror-latest'
-                    msg "${YELLOW}[!] No usable upstream candidate for $repo; using current mirror version ${target}.${NC}" >&2
+                    msg "${YELLOW}[!] $(tprintf rc_mirror_fallback "$repo" "$target")${NC}" >&2
                 else msg "${RED}[!] $(tr_msg resolve_core_release_target_metadata_unavailable)${NC}" >&2; return 1; fi
             fi
-        else core_release_ref_valid "$repo" "$default_ref" || return 1; target="$default_ref"; source='pinned'
+        elif [[ "$_policy" == 'pinned' ]]; then
+            core_release_ref_valid "$repo" "$default_ref" || return 1; target="$default_ref"; source='pinned'
+        else
+            msg "${RED}[!] $(tprintf rc_unknown_policy "$_policy" "$repo")${NC}" >&2
+            return 1
         fi
     fi
     core_set_resolved_target "$repo" "$target" "$source"
@@ -25082,14 +26248,18 @@ effective_xray_version() {
     # Explicit operator override (ABOX_XRAY_VERSION) always wins first;
     # otherwise prefer the actual installed binary version over intent-based values.
     # ABOX_XRAY_VERSION_PROBE_SKIP=1 disables the binary probe (self-test).
-    local actual
+    local actual _probe_rc=0
     if [[ -n "${ABOX_XRAY_VERSION:-}" ]]; then
         printf '%s\n' "$ABOX_XRAY_VERSION"
         return 0
     fi
     if [[ "${ABOX_XRAY_VERSION_PROBE_SKIP:-0}" != '1' && -x /usr/local/bin/xray ]]; then
-        actual=$(/usr/local/bin/xray version 2>/dev/null | head -n 1 || true)
-        actual=$(core_version_from_output "$actual" 2>/dev/null || true)
+        actual=$(/usr/local/bin/xray version 2>/dev/null) || _probe_rc=$?
+        if (( _probe_rc == 0 )); then
+            actual=$(core_version_from_output "$actual" 2>/dev/null || true)
+        else
+            actual=''
+        fi
         if [[ -n "$actual" ]]; then
             # Normalize to v-prefixed tag for downstream comparisons.
             [[ "$actual" == v* ]] || actual="v$actual"
@@ -25340,7 +26510,7 @@ fetch_github_release() {
     # failed target was already tried as the same-tag mirror above, as was
     # the fixed-name asset where it applies (R9 F06-4).
     if [[ "$target_source" == 'upstream' || "$target_source" == 'mirror-latest' ]]; then
-        mirror_ref=$(core_latest_mirror_release_ref "$repo" 2>/dev/null || true)
+        mirror_ref=$(core_latest_mirror_release_ref "$repo" || true)
         if core_release_ref_valid "$repo" "$mirror_ref" && [[ "$mirror_ref" != *-* ]] && [[ "$mirror_ref" != "$target_ref" ]] && fetch_abox_mirror_asset "$repo" "$output_file" "$dest_file" "$mirror_ref"; then
             core_set_resolved_target "$repo" "$mirror_ref" mirror || die "$(tr_msg fg_record_pin)"
             ABOX_LAST_CORE_RELEASE_REF="$mirror_ref"; ABOX_LAST_CORE_SOURCE='mirror'
@@ -25377,7 +26547,7 @@ fetch_geo_upstream_data() {
     release_ref=$(jq -r '.tag_name // ""' <<< "$release_json")
     download_url=$(jq -r '.url' <<< "$asset_json")
     digest=$(jq -r '.digest // ""' <<< "$asset_json")
-    [[ -n "$asset_name" && -n "$release_ref" ]] || { printf '%s\n' 'Geo Release metadata missing asset name or tag.' >&2; return 1; }
+    [[ -n "$asset_name" && -n "$release_ref" ]] || { printf '%s\n' "$(tr_msg gd_meta_missing)" >&2; return 1; }
     valid_github_download_url "$repo" "$download_url" "$release_ref" "$asset_name" || { printf '%s\n' "$(tr_msg gd_url_mismatch)" >&2; return 1; }
     _geo_max_time=90
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
@@ -25412,7 +26582,7 @@ fetch_geo_mirror_data() {
     [[ -n "$base" ]] || return 1
     case "$base" in
         https://*) ;;
-        *) printf '%s\n' '[fetch] geo mirror base must use https://; refusing plaintext mirror.' >&2; return 1 ;;
+        *) printf '%s\n' "[fetch] $(tr_msg gd_mirror_base_plain)" >&2; return 1 ;;
     esac
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
         abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS)" || return 1
@@ -25436,7 +26606,7 @@ fetch_geo_mirror_data() {
     curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$sums_sig" 2>/dev/null || true
     if [[ -L "$sums" || ( -e "$sums_sig" && -L "$sums_sig" ) ]]; then rm -rf -- "$sum_dir"; return 1; fi
     if ! verify_ed25519_detached "$sums" "$sums_sig" >/dev/null 2>&1; then
-        printf '%s\n' "[fetch] geo mirror SHA256SUMS signature verification failed; refusing mirror ${file_name}." >&2
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_sig_fail "$file_name")" >&2
         rm -rf -- "$sum_dir"; return 1
     fi
     expected=$(awk -v f="$file_name" '$2==f || $2==("*" f) {print $1; exit}' "$sums") || expected=''
@@ -25451,7 +26621,7 @@ fetch_geo_mirror_data() {
     rm -rf -- "$sum_dir"
     actual=$(sha256sum < "$tmp_out" 2>/dev/null | awk '{print $1}') || actual=''
     if [[ "${actual,,}" != "${expected,,}" ]]; then
-        printf '%s\n' "[fetch] geo mirror SHA-256 mismatch for ${file_name}; refusing." >&2
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_sha_mismatch "$file_name")" >&2
         return 1
     fi
 }
@@ -25462,11 +26632,15 @@ fetch_geo_mirror_data() {
 # the other leg. A failed validation is a leg failure, not a local
 # error -- only the atomic commit below still dies.
 validate_geo_payload() {
-    local _f="${1:-}" _size
+    local _f="${1:-}" _size _head_out
     [[ -n "$_f" && -f "$_f" && ! -L "$_f" ]] || return 1
     _size=$(wc -c < "$_f" 2>/dev/null | tr -d ' ')
     [[ -n "$_size" && "$_size" -gt 500000 ]] || return 1
-    if head -c 256 "$_f" 2>/dev/null | grep -Eiq '<(html|!doctype)'; then
+    # M3-B2 (P1-17): head's failure must fail closed. A pipeline
+    # cannot tell "head failed" from "no HTML found" (grep returns 1
+    # either way), so capture head's output and check its rc first.
+    _head_out=$(head -c 256 "$_f" 2>/dev/null) || return 1
+    if grep -Eiq '<(html|!doctype)' <<< "$_head_out"; then
         return 1
     fi
     return 0
@@ -25487,7 +26661,7 @@ fetch_geo_data() {
     [[ ! -L "$out" && ! -d "$out" ]] || die "$(tprintf gd_out_notfile "$out")"
     mkdir -p "$(dirname "$out")" || die "$(tr_msg gd_out_dir)"
     _geo_t0=$(date +%s 2>/dev/null || printf '0')
-    msg "[fetch] geo ${file_name}: download started at $(now_iso)"
+    msg "[fetch] geo ${file_name}: $(tprintf gd_started "$(now_iso)")"
     tmp_out=$(umask 077; mktemp "${out}.download.XXXXXX") || { (( out_created == 1 )) && rm -f -- "$out"; die "$(tr_msg gd_tmp)"; }
 
     if [[ "$official_url" =~ ^https://github.com/([^/]+/[^/]+)/releases/latest/download/([^/?#]+)$ ]]; then
@@ -25502,15 +26676,15 @@ fetch_geo_data() {
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
             else
-                msg "[fetch] geo ${file_name}: upstream payload failed validation (size or HTML); trying the signed mirror."
+                msg "[fetch] geo ${file_name}: $(tr_msg gd_upstream_invalid)"
             fi
         fi
         if (( _geo_leg_ok == 0 )) && fetch_geo_mirror_data "$file_name" "$tmp_out"; then
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
-                msg "[fetch] geo ${file_name}: recovered from A-Box signed mirror (${ABOX_GEO_MIRROR_RELEASE:-geo-mirror})"
+                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror}")"
             else
-                msg "[fetch] geo ${file_name}: mirror payload failed validation (size or HTML)."
+                msg "[fetch] geo ${file_name}: $(tr_msg gd_mirror_invalid)"
             fi
         fi
         if (( _geo_leg_ok == 0 )); then
@@ -25526,7 +26700,7 @@ fetch_geo_data() {
     # plain mv would silently move the validated file INTO it and report
     # success while the expected file path never materializes.
     [[ ! -L "$out" && ! -d "$out" ]] || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
-    mv -f -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
+    mv -fT -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
     # Post-commit verification: even a final-microsecond swap must not
     # pass silently. If $out is now a directory, the file landed inside
     # it; remove the misplaced file and fail loudly.
@@ -25536,7 +26710,7 @@ fetch_geo_data() {
     fi
     _geo_now=$(date +%s 2>/dev/null || printf '0')
     if [[ "$_geo_t0" =~ ^[0-9]+$ && "$_geo_now" =~ ^[0-9]+$ ]]; then
-        msg "[fetch] geo ${file_name}: finished in $(( _geo_now - _geo_t0 ))s"
+        msg "[fetch] geo ${file_name}: $(tprintf gd_finished "$(( _geo_now - _geo_t0 ))")"
     fi
 }
 
@@ -25547,14 +26721,22 @@ traffic_period_valid() { [[ "${1:-}" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; }
 # Legacy .desired_state / .traffic-block-state are derived ONLY after pair publish
 # succeeds, for older helper readers that have not yet migrated.
 read_traffic_pair_fields() {
-    local line desired period uid gid mode
+    local line _second_line desired period uid gid mode
     [[ -r "$ABOX_TRAFFIC_PAIR_STATE" && -f "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]] || return 1
     uid=$(stat -c %u "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     gid=$(stat -c %g "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     mode=$(stat -c %a "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 8#077) == 0 )) || return 1
-    IFS= read -r line < "$ABOX_TRAFFIC_PAIR_STATE" || return 1
+    # M3-B2 (P1-22): the pair file is exactly one line. The old code
+    # read only the first line, so a second line -- e.g. a second
+    # TRAFFIC_BLOCKED record -- was silently ignored. Both reads run
+    # in one block on one open file: any second line at all (even
+    # blank) is corrupt; EOF on the second read is the clean case.
+    {
+        IFS= read -r line || return 1
+        IFS= read -r _second_line && return 1
+    } < "$ABOX_TRAFFIC_PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}
     period=${line#*|}
@@ -25582,8 +26764,24 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$pair_target" ]] && ! rm -f -- "$pair_target" 2>/dev/null; then
             restore_failed=1
+        # M3-B2 (P0-1): a directory (or FIFO/socket) target must never
+        # be "restored" by cp: cp -p into a directory succeeds and
+        # writes the backup INSIDE it, then the backups are deleted
+        # and the call reports success. Refuse instead.
+        elif [[ -e "$pair_target" && ! -f "$pair_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( pair_existed == 2 )); then
+        # M3-B2 (P0-2): the target existed but could not be backed up
+        # (FIFO, socket, directory -- cp cannot copy it). The rollback
+        # cannot restore it, but must not delete it either: leave it
+        # alone while it is still the same non-regular file; if it is
+        # gone or was replaced by a regular file, the restore is
+        # incomplete.
+        if [[ ! -e "$pair_target" || -f "$pair_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$pair_target" 2>/dev/null || restore_failed=1
@@ -25592,8 +26790,14 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$desired_target" ]] && ! rm -f -- "$desired_target" 2>/dev/null; then
             restore_failed=1
+        elif [[ -e "$desired_target" && ! -f "$desired_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( desired_existed == 2 )); then
+        if [[ ! -e "$desired_target" || -f "$desired_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$desired_target" 2>/dev/null || restore_failed=1
@@ -25602,8 +26806,14 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$block_target" ]] && ! rm -f -- "$block_target" 2>/dev/null; then
             restore_failed=1
+        elif [[ -e "$block_target" && ! -f "$block_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( block_existed == 2 )); then
+        if [[ ! -e "$block_target" || -f "$block_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$block_target" 2>/dev/null || restore_failed=1
@@ -25630,36 +26840,53 @@ commit_traffic_pair_state() {
     # (-f alone is true for a link to a regular file, so require ! -L).
     # A linked state file then fails loudly at the atomic-write step
     # (the writer refuses -L) and rollback removes the link itself.
-    if [[ -f "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
-        pair_existed=1; pair_backup=$(mktemp) || return 1
-        cp -p -- "$ABOX_TRAFFIC_PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+    # M3-B2 (P0-2): existence is -e, not -f: a pre-existing FIFO,
+    # socket or directory is not a regular file, so it cannot be
+    # backed up by cp -- but recording it as absent (existed=0) makes
+    # rollback delete it. Such files are marked existed=2 (present,
+    # unbacked-up); rollback leaves an intact one alone.
+    if [[ -e "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
+        if [[ -f "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
+            pair_existed=1; pair_backup=$(mktemp) || return 1
+            cp -p -- "$ABOX_TRAFFIC_PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+        else
+            pair_existed=2
+        fi
     fi
-    if [[ -f "$ABOX_DESIRED_STATE" && ! -L "$ABOX_DESIRED_STATE" ]]; then
-        desired_existed=1; desired_backup=$(mktemp) || { rm -f -- "$pair_backup"; return 1; }
-        cp -p -- "$ABOX_DESIRED_STATE" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+    if [[ -e "$ABOX_DESIRED_STATE" && ! -L "$ABOX_DESIRED_STATE" ]]; then
+        if [[ -f "$ABOX_DESIRED_STATE" ]]; then
+            desired_existed=1; desired_backup=$(mktemp) || { rm -f -- "$pair_backup"; return 1; }
+            cp -p -- "$ABOX_DESIRED_STATE" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+        else
+            desired_existed=2
+        fi
     fi
-    if [[ -f "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
-        block_existed=1; block_backup=$(mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
-        cp -p -- "$ABOX_TRAFFIC_BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+    if [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
+        if [[ -f "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
+            block_existed=1; block_backup=$(mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+            cp -p -- "$ABOX_TRAFFIC_BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+        else
+            block_existed=2
+        fi
     fi
     # Rollback helper: restore all three files to snapshot state. Reports failure.
     # 1) Atomic pair publish (sole authority for modern readers).
-    write_file_atomically_from_stdin "$ABOX_TRAFFIC_PAIR_STATE" 600 <<< "${desired}|${period}" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE"; return 1; }
+    write_file_atomically_from_stdin "$ABOX_TRAFFIC_PAIR_STATE" 600 <<< "${desired}|${period}" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
     # 2) Derive legacy files only after pair is durable.
     if ! write_file_atomically_from_stdin "$ABOX_DESIRED_STATE" 600 <<< "$desired"; then
-        __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] Traffic state rollback incomplete; manual check required.${NC}" >&2
+        __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2
         return 1
     fi
     if [[ -n "$period" ]]; then
         if ! write_file_atomically_from_stdin "$ABOX_TRAFFIC_BLOCK_STATE" 600 <<< "$period"; then
-            __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] Traffic state rollback incomplete; manual check required.${NC}" >&2
+            __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2
             return 1
         fi
     else
         if [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" || -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
-            path_tree_has_mountpoint "$ABOX_TRAFFIC_BLOCK_STATE" && { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
-            rm -f -- "$ABOX_TRAFFIC_BLOCK_STATE" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
-            [[ ! -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
+            path_tree_has_mountpoint "$ABOX_TRAFFIC_BLOCK_STATE" && { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
+            rm -f -- "$ABOX_TRAFFIC_BLOCK_STATE" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
+            [[ ! -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
         fi
     fi
     rm -f -- "$pair_backup" "$desired_backup" "$block_backup"
@@ -25700,18 +26927,28 @@ traffic_pair_file_exists() {
 }
 
 set_desired_state() {
-    local state="$1" period=''
+    local state="$1" period='' _pair
     desired_state_valid "$state" || return 1
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
-        msg "${RED}[!] Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
     fi
-    period=$(get_traffic_block_period 2>/dev/null || true)
+    if traffic_pair_file_exists; then
+        # M3-B2 (P0-3): the period must come from a successful re-read.
+        # get_traffic_block_period returns 1 both for "no block" and
+        # for "read failed", so its empty result cannot tell the two
+        # apart -- and an empty period would clear an existing quota
+        # block. A failed re-read fails the call instead.
+        _pair=$(read_traffic_pair_fields 2>/dev/null) || return 1
+        if [[ "$_pair" == *$'\n'* ]]; then period=${_pair#*$'\n'}; else period=''; fi
+    else
+        period=$(get_traffic_block_period 2>/dev/null || true)
+    fi
     # S22: when no pair exists, the period must come from the legacy block
     # file; a block file that exists but yields no period is corrupt, not
     # "no block" -- refusing beats letting commit delete it as a side effect.
     if ! traffic_pair_file_exists && [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" || -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] && [[ -z "$period" ]]; then
-        msg "${RED}[!] Traffic block state exists but its period is unreadable; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_block_corrupt)${NC}" >&2
         return 1
     fi
     commit_traffic_pair_state "$state" "$period"
@@ -25756,7 +26993,7 @@ set_traffic_block_period() {
     local period="$1" state
     traffic_period_valid "$period" || return 1
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
-        msg "${RED}[!] Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
     fi
     state=$(get_desired_state) || return 1
@@ -25764,7 +27001,7 @@ set_traffic_block_period() {
 }
 
 clear_traffic_block_period() {
-    local state pair_fields
+    local state pair_fields _second
     # B-03 fix: if the block file is absent AND the pair state exists but is
     # unreadable/corrupt, that is an error, not "nothing to clean".
     # If neither file ever existed (fresh box / never configured), there is
@@ -25774,10 +27011,14 @@ clear_traffic_block_period() {
             return 0
         fi
         if ! pair_fields=$(read_traffic_pair_fields 2>/dev/null); then
-            msg "${RED}[!] Traffic pair state is unreadable or corrupt; refusing to treat as clean.${NC}" >&2
+            msg "${RED}[!] $(tr_msg ts_pair_not_clean)${NC}" >&2
             return 1
         fi
-        [[ -z "$(sed -n '2p' <<< "$pair_fields")" ]] && return 0
+        # M3-B2 (P1-24): a failed sed prints nothing, which the old
+        # test read as "no second line, already clean". A failed
+        # probe is unknown state, never clean.
+        _second=$(sed -n '2p' <<< "$pair_fields") || return 1
+        [[ -z "$_second" ]] && return 0
     fi
     state=$(get_desired_state) || return 1
     commit_traffic_pair_state "$state" ""
@@ -25809,6 +27050,13 @@ remove_owned_runtime_helper() {
 
 update_traffic_state_atomically() {
     local limit="${1:-}" mode="${2:-}" tmp
+    # M3-B2 (P1-25): validate the limit and mode BEFORE creating
+    # .env -- an invalid limit used to leave an empty .env behind.
+    # The checks below stay as defense-in-depth.
+    if [[ -n "$limit" ]]; then
+        valid_traffic_limit_gb "$limit" || return 1
+        [[ "$mode" =~ ^(total|rx|tx)$ ]] || return 1
+    fi
     # Fresh boxes may have no .env yet (no deployment); create it securely
     # so a traffic limit can be set standalone.
     if [[ ! -e "$ABOX_ENV" && ! -L "$ABOX_ENV" ]]; then
@@ -25826,7 +27074,11 @@ update_traffic_state_atomically() {
     # inference is a hard failure: never persist an empty value.
     local _iface='' _inferred='' _write_iface=0
     if [[ -n "$limit" ]]; then
-        _iface=$(awk -F= '$1=="INGRESS_IF" {print substr($0, length($1)+2); exit}' "$ABOX_ENV" 2>/dev/null || true)
+        # M3-B2 (P1-26): a failed interface read is a failure, not
+        # "no interface" -- the old || true let a failed awk (or a
+        # failed inference that still printed a name) be treated as
+        # missing, silently rewriting INGRESS_IF and returning 0.
+        _iface=$(awk -F= '$1=="INGRESS_IF" {print substr($0, length($1)+2); exit}' "$ABOX_ENV" 2>/dev/null) || return 1
         # Strip one layer of shell quoting (%q/env_quote output).
         case "$_iface" in
             \"*\") _iface="${_iface#\"}"; _iface="${_iface%\"}";;
@@ -25835,7 +27087,7 @@ update_traffic_state_atomically() {
         if valid_interface_name "$_iface" 2>/dev/null; then
             _write_iface=0
         else
-            _inferred=$(get_active_interface 2>/dev/null || true)
+            _inferred=$(get_active_interface 2>/dev/null) || return 1
             if [[ -z "$_inferred" || "$_inferred" == *$'\n'* ]] || ! valid_interface_name "$_inferred" 2>/dev/null; then
                 return 1
             fi
@@ -25859,7 +27111,9 @@ update_traffic_state_atomically() {
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$tmp" || { rm -f "$tmp"; return 1; }; fi
     _abox_sync_file "$tmp" || { rm -f "$tmp"; return 1; }
-    mv -f "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
+    # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
+    # between the check and the publish must fail, not swallow $tmp.
+    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
     _abox_sync_file "$ABOX_DIR" || return 1
 }
 
@@ -25875,14 +27129,19 @@ reset_protocol_vars() {
 path_parent_chain_safe() {
     local target="$1" current
     [[ "$target" == /* ]] || return 1
-    current=$(dirname -- "$target")
+    # M3-B2 (P1-27): a failing dirname returns an empty string, so
+    # the loop below never reaches '/' and spins forever. Check the
+    # rc and the result at the first call and on every iteration.
+    current=$(dirname -- "$target") || return 1
+    [[ -n "$current" ]] || return 1
     while :; do
         [[ "$current" == '/' ]] && return 0
         [[ ! -L "$current" ]] || return 1
         if [[ -e "$current" && ! -d "$current" ]]; then
             return 1
         fi
-        current=$(dirname -- "$current")
+        current=$(dirname -- "$current") || return 1
+        [[ -n "$current" ]] || return 1
     done
 }
 
@@ -82681,6 +83940,17 @@ EOF_SVC_TEST_RCUPDATE
     # Also exercises the enforcement gate and anti-replay timestamp check.
     if selftest_has openssl && selftest_has python3; then
         _f05_tdir=$(umask 077; mktemp -d "$tmp/f05.XXXXXX") || { echo 'FAIL: F-05 mktemp'; failures=$((failures + 1)); }
+        # M3-B2 (P2-4): the sig-gate messages below are asserted in English;
+        # force English for this section (gate messages are translated per ABOX_LANG).
+        # GPT-review G5: restore ABOX_LANG exactly -- the old save turned an
+        # initially-unset variable into set-to-'' and left an initially
+        # set-but-unexported variable exported afterwards.
+        _f05_saved_lang_set=0; _f05_saved_lang_exported=0
+        if [[ -n "${ABOX_LANG+x}" ]]; then
+            _f05_saved_lang_set=1; _f05_saved_lang="$ABOX_LANG"
+            [[ "$(declare -p ABOX_LANG 2>/dev/null)" == *'declare -x'* ]] && _f05_saved_lang_exported=1
+        fi
+        export ABOX_LANG='en'
         if [[ -n "${_f05_tdir:-}" && -d "$_f05_tdir" ]]; then
             # Throwaway keypair (never the production key).
             if openssl genpkey -algorithm ed25519 -out "$_f05_tdir/priv.pem" 2>/dev/null && \
@@ -82875,6 +84145,12 @@ PY_F05_TPUB
                 selftest_note 'F-05 Ed25519 keygen unavailable; skipped'
             fi
             rm -rf -- "$_f05_tdir"
+        fi
+        if (( _f05_saved_lang_set )); then
+            ABOX_LANG="$_f05_saved_lang"
+            (( _f05_saved_lang_exported )) || export -n ABOX_LANG
+        else
+            unset ABOX_LANG
         fi
     else
         selftest_note 'F-05 Ed25519 tests skipped (openssl/python3 missing)'

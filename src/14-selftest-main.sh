@@ -3991,6 +3991,17 @@ EOF_SVC_TEST_RCUPDATE
     # Also exercises the enforcement gate and anti-replay timestamp check.
     if selftest_has openssl && selftest_has python3; then
         _f05_tdir=$(umask 077; mktemp -d "$tmp/f05.XXXXXX") || { echo 'FAIL: F-05 mktemp'; failures=$((failures + 1)); }
+        # M3-B2 (P2-4): the sig-gate messages below are asserted in English;
+        # force English for this section (gate messages are translated per ABOX_LANG).
+        # GPT-review G5: restore ABOX_LANG exactly -- the old save turned an
+        # initially-unset variable into set-to-'' and left an initially
+        # set-but-unexported variable exported afterwards.
+        _f05_saved_lang_set=0; _f05_saved_lang_exported=0
+        if [[ -n "${ABOX_LANG+x}" ]]; then
+            _f05_saved_lang_set=1; _f05_saved_lang="$ABOX_LANG"
+            [[ "$(declare -p ABOX_LANG 2>/dev/null)" == *'declare -x'* ]] && _f05_saved_lang_exported=1
+        fi
+        export ABOX_LANG='en'
         if [[ -n "${_f05_tdir:-}" && -d "$_f05_tdir" ]]; then
             # Throwaway keypair (never the production key).
             if openssl genpkey -algorithm ed25519 -out "$_f05_tdir/priv.pem" 2>/dev/null && \
@@ -4185,6 +4196,12 @@ PY_F05_TPUB
                 selftest_note 'F-05 Ed25519 keygen unavailable; skipped'
             fi
             rm -rf -- "$_f05_tdir"
+        fi
+        if (( _f05_saved_lang_set )); then
+            ABOX_LANG="$_f05_saved_lang"
+            (( _f05_saved_lang_exported )) || export -n ABOX_LANG
+        else
+            unset ABOX_LANG
         fi
     else
         selftest_note 'F-05 Ed25519 tests skipped (openssl/python3 missing)'

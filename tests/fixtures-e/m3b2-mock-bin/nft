@@ -1,0 +1,7 @@
+#!/bin/bash
+# Mock nft binary. Prints $NFT_RULESET_FILE (or $NFT_RULESET), rc $NFT_RC.
+set -u
+printf 'NFT:%s\n' "$*" >> "${FW_MOCK_DIR:-/tmp}/calls.log" 2>/dev/null || true
+if [[ -n "${NFT_RULESET_FILE:-}" && -f "$NFT_RULESET_FILE" ]]; then cat -- "$NFT_RULESET_FILE";
+elif [[ -n "${NFT_RULESET:-}" ]]; then printf '%s\n' "$NFT_RULESET"; fi
+exit "${NFT_RC:-0}"

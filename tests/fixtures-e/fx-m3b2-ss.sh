@@ -1,0 +1,164 @@
+#!/bin/bash
+# M3-B2 fix verification: Q2-part1 ss-whitelist/snapshot/reorder/records
+# P0-8, P0-9, P1-9a/b, P1-10b, P1-16, P1-17a/b. Asserts FIXED behaviour
+# (mirror of M3 t16, with expectations inverted).
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/m3b2-harness.sh"
+export UFW_STATUS=inactive
+mv "$BIN/firewall-cmd" "$BIN/firewall-cmd.off"
+hash -r
+export NFT_RC=0; unset NFT_RULESET_FILE NFT_RULESET
+export IPT=iptables IPT6=ip6tables HOST_V6=0
+
+echo "=== P0-8: transient v6 probe failure must abort the snapshot, not record 'no v6' ==="
+fw_mock_init
+rm -f "$ABOX_FW_STATE"
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+fw_rule v6 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL6" -j ACCEPT'
+touch "$FW_MOCK_DIR/v6s-fail-once"
+_ss_wl_snapshot_rules 443; rc=$?
+check_rc "P0-8 snapshot returns 1 on transient v6 probe failure" 1 "$rc"
+check "P0-8 snapshot NOT marked taken after transient failure" test "${_SS_WL_SNAP_TAKEN:-0}" == 0
+# Control: no failure -> snapshot succeeds with v6 taken.
+fw_mock_init
+rm -f "$ABOX_FW_STATE"
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+fw_rule v6 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL6" -j ACCEPT'
+_ss_wl_snapshot_rules 443; rc=$?
+check_rc "P0-8-control snapshot returns 0 when v6 probe works" 0 "$rc"
+check "P0-8-control v6 taken" test "${_SS_WL_SNAP_V6_TAKEN:-0}" == 1
+# Control: genuinely absent v6 binary -> snapshot proceeds, v6 not taken.
+fw_mock_init
+rm -f "$ABOX_FW_STATE"
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+mv "$BIN/ip6tables" "$BIN/ip6tables.off"
+OLD_PATH="$PATH"; PATH="$BIN:/usr/bin:/bin"; hash -r
+_ss_wl_snapshot_rules 443; rc=$?
+PATH="$OLD_PATH"; hash -r
+check_rc "P0-8-control2 snapshot returns 0 when v6 binary is genuinely absent" 0 "$rc"
+check "P0-8-control2 v6 NOT taken (genuinely absent)" test "${_SS_WL_SNAP_V6_TAKEN:-0}" == 0
+mv "$BIN/ip6tables.off" "$BIN/ip6tables"; hash -r
+
+echo "=== P0-9: failed B snapshot must leave A's globals untouched ==="
+fw_mock_init
+rm -f "$ABOX_FW_STATE"
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+fw_rule v6 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL6" -j ACCEPT'
+_ss_wl_snapshot_rules 443; arc=$?
+check_rc "P0-9 A snapshot returns 0" 0 "$arc"
+_A_PORT="$_SS_WL_SNAP_PORT"; _A_V4="$_SS_WL_SNAP_V4"; _A_TAKEN="$_SS_WL_SNAP_TAKEN"
+fw_rule v4 '-A INPUT -p tcp --dport 444 -m comment --comment "A-Box-444-tcp-WL" -j ACCEPT'
+export MOCK_V4_S_FAIL=1
+_ss_wl_snapshot_rules 444; rc=$?
+unset MOCK_V4_S_FAIL
+check_rc "P0-9 B snapshot returns 1 on v4 query failure" 1 "$rc"
+check "P0-9 port label still A (443)" test "$_SS_WL_SNAP_PORT" == "$_A_PORT"
+check "P0-9 v4 payload still A's" test "$_SS_WL_SNAP_V4" == "$_A_V4"
+check "P0-9 taken flag still A's ($_A_TAKEN)" test "$_SS_WL_SNAP_TAKEN" == "$_A_TAKEN"
+
+echo "=== P1-9a: enforce must fail when the iptables binary is missing ==="
+fw_mock_init
+export IPT=/nonexistent/iptables IPT6=/nonexistent/ip6tables HOST_V6=0
+enforce_ss_whitelist_order 443; rc=$?
+check_rc "P1-9a enforce returns 1 with missing binaries" 1 "$rc"
+export IPT=iptables IPT6=ip6tables
+# Control: binaries present, nothing to reorder -> returns 0.
+fw_mock_init
+enforce_ss_whitelist_order 443; rc=$?
+check_rc "P1-9a-control enforce returns 0 with binaries present" 0 "$rc"
+
+echo "=== P1-9b: reorder must fail on a v6 query error, never excuse it ==="
+fw_mock_init
+fw_rule v6 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP6" -j DROP'
+fw_rule v6 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL6" -j ACCEPT'
+export MOCK_V6_S_FAIL=1 HOST_V6=0
+reorder_ss_whitelist_rules_one ip6tables 443 tcp WL6 DROP6; rc=$?
+unset MOCK_V6_S_FAIL
+check_rc "P1-9b reorder returns 1 on v6 query failure" 1 "$rc"
+
+echo "=== P1-10b: rollback must refuse restore when version probes fail ==="
+fw_mock_init
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+export MOCK_VER_FAIL=1 MOCK_RESTORE_HELP_HAS_TEST=1 HOST_V6=0
+touch "$FW_MOCK_DIR/v4i-fail-once"
+reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
+check_rc "P1-10b reorder returns 1 when first insert fails" 1 "$rc"
+no_restore_apply() { ! grep -q 'RESTOREv4.*--noflush' "$FW_MOCK_DIR/calls.log"; }
+check "P1-10b restore NOT invoked (version probes failed)" no_restore_apply
+check_str "P1-10b policy left DROP (fail-closed)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT DROP'
+order_ok() { [[ "$(grep -o 'A-Box-443-tcp-[A-Z]*' "$FW_MOCK_DIR/v4filter.txt" | tr '\n' ' ')" == "A-Box-443-tcp-DROP A-Box-443-tcp-WL " ]]; }
+check "P1-10b chain untouched (still DROP, WL)" order_ok
+# Control: probes OK -> rollback runs restore, chain restored.
+fw_mock_init
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+unset MOCK_VER_FAIL
+touch "$FW_MOCK_DIR/v4i-fail-once"
+reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
+check_rc "P1-10b-control reorder returns 1 (insert failed, rollback ran)" 1 "$rc"
+check "P1-10b-control restore WAS invoked" grep -q 'RESTOREv4.*--noflush' "$FW_MOCK_DIR/calls.log"
+check "P1-10b-control chain restored to original order" order_ok
+unset MOCK_RESTORE_HELP_HAS_TEST
+
+echo "=== P1-16: loopback-only is NOT usable IPv6 ==="
+# Restore the REAL host_has_usable_ipv6 (harness overrides it with HOST_V6).
+unset -f host_has_usable_ipv6
+source "$REPO_ROOT/src/05-firewall.sh"
+ip() { return 1; }
+_IF6="$T/if_inet6"
+printf '00000000000000000000000000000001 01 80 10 80       lo\n' > "$_IF6"
+export ABOX_IF_INET6_FILE="$_IF6"
+host_has_usable_ipv6; rc=$?
+check_rc "P1-16 loopback-only (::1 on lo) returns 1" 1 "$rc"
+: > "$_IF6"
+host_has_usable_ipv6; rc=$?
+check_rc "P1-16 empty if_inet6 returns 1" 1 "$rc"
+printf 'fe8000000000000070dc7cfffe342ffd 02 40 20 80    host0\n' > "$_IF6"
+host_has_usable_ipv6; rc=$?
+check_rc "P1-16-control link-local on host0 returns 0" 0 "$rc"
+printf 'fd8b4f847d3200990000000000000002 02 40 00 80    host0\n' > "$_IF6"
+host_has_usable_ipv6; rc=$?
+check_rc "P1-16-control global on host0 returns 0" 0 "$rc"
+unset ABOX_IF_INET6_FILE; unset -f ip
+host_has_usable_ipv6() { [[ "${HOST_V6:-1}" == 1 ]]; }
+
+echo "=== P1-17a: newline-only input is NOT an owned holder ==="
+ss_holder_is_abox_owned $'\n'; rc=$?
+check_rc "P1-17a newline-only input returns 1" 1 "$rc"
+ss_holder_is_abox_owned $'\n\n'; rc=$?
+check_rc "P1-17a multiple newlines return 1" 1 "$rc"
+ss_holder_is_abox_owned ""; rc=$?
+check_rc "P1-17a-control empty input returns 1" 1 "$rc"
+ss_holder_is_abox_owned '""'; rc=$?
+check_rc "P1-17a-control quoted-empty returns 1" 1 "$rc"
+# Positive control: a real pid line owned by managed xray.
+readlink() { if [[ "${1:-}" == "/proc/4242/exe" ]]; then printf '%s\n' /usr/local/bin/xray; return 0; fi; command readlink "$@"; }
+export MANAGED_PID_xray=4242
+ss_holder_is_abox_owned 'tcp 0 0 0.0.0.0:443 users:(("xray",pid=4242,fd=3))'; rc=$?
+check_rc "P1-17a-control managed xray pid returns 0" 0 "$rc"
+ss_holder_is_abox_owned 'tcp 0 0 0.0.0.0:443 users:(("xray",pid=4243,fd=3))'; rc=$?
+check_rc "P1-17a-control unmanaged pid returns 1" 1 "$rc"
+unset -f readlink; unset MANAGED_PID_xray
+
+echo "=== P1-17b: sing-box hysteria v1 binds UDP, not TCP ==="
+_PF="$T/preserve.json"
+printf '%s' '[{"type":"hysteria","listen_port":4443}]' > "$_PF"
+export ABOX_PRESERVE_FILE="$_PF"
+_preserve_snapshot_binds_port udp 4443; rc=$?
+check_rc "P1-17b hysteria v1 binds UDP" 0 "$rc"
+_preserve_snapshot_binds_port tcp 4443; rc=$?
+check_rc "P1-17b hysteria v1 does NOT bind TCP" 1 "$rc"
+printf '%s' '[{"type":"hysteria2","listen_port":4443}]' > "$_PF"
+_preserve_snapshot_binds_port udp 4443; rc=$?
+check_rc "P1-17b-control hysteria2 binds UDP" 0 "$rc"
+printf '%s' '[{"protocol":"hysteria","port":4443}]' > "$_PF"
+_preserve_snapshot_binds_port udp 4443; rc=$?
+check_rc "P1-17b-control Xray-style protocol hysteria binds UDP" 0 "$rc"
+printf '%s' '[{"type":"socks","listen_port":4443,"settings":{"udp":false}}]' > "$_PF"
+_preserve_snapshot_binds_port tcp 4443; rc=$?
+check_rc "P1-17b-control socks binds TCP" 0 "$rc"
+unset ABOX_PRESERVE_FILE
+
+report
+[[ "$FAIL" == 0 ]]

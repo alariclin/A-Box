@@ -14902,6 +14902,28 @@ wildcard_listen_address() {
     fi
 }
 
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -14918,6 +14940,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -14927,6 +14950,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -20840,6 +20864,28 @@ host_has_usable_ipv6() {
     ip -6 addr show scope link 2>/dev/null | grep -q 'inet6 ' && return 0
     return 1
 }
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -20856,6 +20902,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -20865,6 +20912,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -20912,6 +20960,10 @@ clean_chain() {
 restore_one() {
     local file="$1" cmd="$2"
     [[ -s "$file" ]] || return 1
+    # R2-04 (GPT review): the only direct _iptables_probe_w call site
+    # outside _iptables_q/_iptables_do; gate the same identity rule
+    # before the probe executes $cmd.
+    _iptables_cmd_approved "$cmd" || return 1
     command -v "$cmd" >/dev/null 2>&1 || return 1
     grep -q '^\*' "$file" || return 1
     # P1-15: probe -w support separately from applying the real
@@ -22315,6 +22367,15 @@ _snapshot_has_header() {
     return "$_rc"
 }
 
+# R2-26: a raw *-save dump is complete only when EVERY table section is
+# COMMIT-terminated. A single COMMIT anywhere is not enough: a dump
+# truncated after the first table's COMMIT would otherwise publish a
+# snapshot missing the later tables' rules. An empty dump (no table at
+# all) is incomplete too.
+_iptables_save_complete() {
+    awk '/^\*/ { if (pending) exit 1; pending=1; next } /^COMMIT$/ { pending=0; committed=1; next } END { exit !(committed && !pending) }' "$1"
+}
+
 save_firewall_rules() {
     local tmp4 tmp6 backend target target4="$ABOX_DIR/iptables.v4" target6="$ABOX_DIR/iptables.v6"
     local backup4='' backup6='' restore_failed=0 _hrc=0 _h4=0 _h6=0
@@ -22355,10 +22416,18 @@ save_firewall_rules() {
     tmp4=$(mktemp "$ABOX_DIR/.iptables.v4.XXXXXX") || { rm -f -- "$backup4" "$backup6"; return 1; }
     tmp6=$(mktemp "$ABOX_DIR/.iptables.v6.XXXXXX") || { rm -f -- "$tmp4" "$backup4" "$backup6"; return 1; }
     iptables-save > "${tmp4}.all" 2>/dev/null || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
+    # R2-26: a zero exit code does not prove the dump is complete: a
+    # truncated save (header only, no COMMIT) extracts to an empty
+    # snapshot, which the publish phase below would mistake for "no
+    # rules" and use to delete the previously good snapshot. Reject an
+    # incomplete raw dump here, before any publish, keeping the old pair.
+    _iptables_save_complete "${tmp4}.all" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     extract_abox_iptables_rules "${tmp4}.all" all 1 > "$tmp4" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     rm -f "${tmp4}.all"
     if command -v ip6tables-save >/dev/null 2>&1; then
         if ip6tables-save > "${tmp6}.all" 2>/dev/null; then
+            # R2-26: same completeness check as the v4 dump above.
+            _iptables_save_complete "${tmp6}.all" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             extract_abox_iptables_rules "${tmp6}.all" all 1 > "$tmp6" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             rm -f "${tmp6}.all"
         elif ! host_has_usable_ipv6; then
@@ -24063,11 +24132,18 @@ allowPort() {
     # name on the v4 slot / vice versa) must fail before any mutation:
     # otherwise every "v6" query silently runs against the v4 table.
     _iptables_family_ok || die "$(tprintf fw2_ipt_family "${spec}/${type}")"
-    # R3C6-08: when the host has IPv6, the v6 rule is required, not
-    # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
+    # R3C6-08 + R2-09a/b: when the host has IPv6, the v6 rule is required,
+    # not optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
     # and reporting success with the port still unreachable over v6.
-    if has_ipv6; then
+    # The requirement is evaluated ONCE, from the OBJECTIVE check
+    # host_has_usable_ipv6 -- not the preference-aware has_ipv6 (a
+    # .ip-pref=ipv4 host still receives v6 traffic when it holds v6
+    # addresses, and a probe that flips false mid-call must not drop
+    # the v6 leg after the v4 rule was already installed).
+    local _v6_required=0
+    if host_has_usable_ipv6; then _v6_required=1; fi
+    if (( _v6_required == 1 )); then
         command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
         _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
     fi
@@ -24088,8 +24164,10 @@ allowPort() {
     # change) must fail the function, like the pre-check above -- never
     # silently skip v6 and report success with the port still
     # unreachable over v6. A v6 failure after the v4 insert rolls the
-    # v4 rule back instead of dying with the port half-open.
-    if has_ipv6; then
+    # v4 rule back instead of dying with the port half-open. The
+    # requirement is the single evaluation above (R2-09b): re-asking
+    # the probe here let a flipped answer drop the v6 leg.
+    if (( _v6_required == 1 )); then
         if ! _allowport_ipt_apply_v6 "$spec" "$type"; then
             if (( _v4_added == 1 )); then
                 if ! _iptables_delete_owned_rule "$IPT" "$type" "$spec" >/dev/null 2>&1; then
@@ -30483,6 +30561,28 @@ has_ipv6() { local _p; _p=$(read_ip_pref 2>/dev/null || printf dual); [[ "$_p" =
 # command exists since 1.4.20; pre-1.4.20 systems lack it. All callers use
 # this helper so very old systems degrade gracefully instead of failing
 # on an unrecognized option.
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -30499,6 +30599,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -30508,6 +30609,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"

@@ -1760,6 +1760,28 @@ wildcard_listen_address() {
     fi
 }
 
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -1776,6 +1798,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -1785,6 +1808,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"

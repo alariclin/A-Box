@@ -2704,12 +2704,26 @@ verify_backup_restorable() {
         ABOX_VERIFY_PINNED_WORK=''
     fi
     work=$(mktemp -d /tmp/A-Box-verify.XXXXXX) || return 1
-    chmod 700 "$work" 2>/dev/null || true
+    # R1-13d: the pin directory holds the recovery bundle (archive +
+    # sidecars); it must be private. A chmod that fails, or a mode
+    # that is not exactly 700, refuses rather than publishing a
+    # world-readable bundle.
+    chmod 700 "$work" || { rm -rf "$work"; return 1; }
+    [[ "$(stat -c %a "$work" 2>/dev/null)" == 700 ]] || { rm -rf "$work"; return 1; }
     _pbc="$work/$(basename "$backup")"
     cp -- "$backup" "$_pbc" || { rm -rf "$work"; return 1; }
     chmod 600 "$_pbc" || { rm -rf "$work"; return 1; }
     for _rbs in "${backup}.sha256" "${backup}.hmac" "${backup}.key"; do
+        # R1-13b: a sidecar that is a symlink must never be followed:
+        # the pinned copy would silently contain attacker-chosen bytes.
+        if [[ -L "$_rbs" ]]; then
+            rm -rf "$work"; return 1
+        fi
         if [[ -e "$_rbs" ]]; then
+            # R1-13c: a sidecar that exists but is not a regular file
+            # (FIFO, device, socket) must not reach cp: cp would
+            # block forever reading it. Refuse instead.
+            [[ -f "$_rbs" ]] || { rm -rf "$work"; return 1; }
             cp -- "$_rbs" "$work/$(basename "$_rbs")" || { rm -rf "$work"; return 1; }
         fi
     done
@@ -2886,11 +2900,15 @@ rollback_residual_inventory() {
 # _rollback_abort_cron_best_effort for the single narrow exception).
 _rollback_record_abort() {
     local _stage="${1:-unknown}" _rc="${2:-1}"
+    # R1-24c: never write the abort record through a symlinked state
+    # path; the message and the residual inventory still go to stderr.
+    if [[ ! -L "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" ]]; then
     {
         printf 'abort-stage: %s\n' "$_stage"
         printf 'abort-rc: %s\n' "$_rc"
         rollback_residual_inventory
     } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    fi
     msg "${RED}[!] Rollback aborted at stage: ${_stage} (rc=${_rc}). Residual A-Box state was preserved; inventory:${NC}" >&2
     rollback_residual_inventory >&2 || true
     return "$_rc"
@@ -3134,6 +3152,35 @@ _tx_resume_establish_context() {
     return 0
 }
 
+# R1-22: record the once-only retry in the rollback state file BEFORE
+# the resume runs. The record is the retry bound: it must exist before
+# any step that can fail (including a statedir remount inside the
+# resume), and a failed append refuses the resume instead of running
+# an unrecorded retry. Also refuses a symlinked state path (R1-24c).
+_tx_resume_record_retry() {
+    local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ ! -L "$_state" ]] || return 1
+    printf 'retry: 1 at %s pid %s\n' "$(now_iso)" "$$" >> "$_state" 2>/dev/null || return 1
+}
+
+# R1-17a: does the rollback state file record a rollback that never
+# completed? The bar is a CONSUMED retry: a state file naming a tx-id
+# (or an abort-stage) with a `retry:` line and no 'rollback: complete'
+# line means the one serial retry was already spent and the rollback
+# still did not complete. An idle rollback call must report that
+# (rc 1) instead of claiming success.
+# A state file with no retry line is NOT unresolved, even when the
+# resume binding is broken (foreign tx-id, live pid, missing backup):
+# the retry was never attempted, so the call is a plain idle no-op
+# (r1-21a/b/c demand rc 0 there).
+_tx_state_has_unresolved_rollback() {
+    local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ -f "$_state" && ! -L "$_state" ]] || return 1
+    grep -Fq 'rollback: complete' "$_state" 2>/dev/null && return 1
+    grep -q '^retry: ' "$_state" 2>/dev/null || return 1
+    grep -q '^tx-id: ' "$_state" 2>/dev/null || grep -q '^abort-stage: ' "$_state" 2>/dev/null
+}
+
 # F3 A2: run the serial retry once the context is established (same
 # process or a later process; the wrapper calls this inline after a
 # failed first attempt, and on a second wrapper call). Dispatches on
@@ -3153,7 +3200,15 @@ _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
     local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
-    printf 'retry: 1 at %s pid %s\n' "$(now_iso)" "$$" >> "$state" 2>/dev/null || true
+    # R1-22: the wrapper records the `retry:` line before calling this
+    # function. A resume that cannot find its own record refuses
+    # rather than running unrecorded (the bound lives in the state
+    # file, not in memory).
+    if ! grep -q '^retry: ' "$state" 2>/dev/null; then
+        msg "${RED}[!] Rollback resume refused: no retry record in the rollback state file.${NC}" >&2
+        ABOX_DEPLOY_TX_RESUMING=0
+        return 1
+    fi
     abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
     last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
     if [[ "$last_stage" == restored ]] || [[ "$abort_stage" == bundle-cleanup || "$abort_stage" == tx-tmp-cleanup || "$abort_stage" == ephemeral-cleanup ]]; then
@@ -3207,6 +3262,12 @@ deployment_transaction_rollback_inner() {
     else
         return 0
     fi
+    # R1-24c: the rollback state path must never be a symlink: every
+    # journal write in this function would follow it into the link
+    # target. Refuse before ANY state-file write (the header write
+    # below is the first).
+    local _rb_state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ ! -L "$_rb_state" ]] || return 1
     # B-C2: land a rollback state file FIRST, so a later inspection can
     # tell a rollback happened, when, why, and from which backup -- even
     # when the operator only killed the hung deploy or it timed out.
@@ -3384,7 +3445,17 @@ deployment_transaction_rollback_inner() {
 # exit evals it forever (the global PREV never changes).
 # The wrapper guarantees the restore for all inner returns.
 deployment_transaction_rollback() {
-    local _rc _had_tx=0
+    local _rc _had_tx=0 _restore_entry_traps=0
+    # R1-25: save the entry traps before arming, so an idle call (or a
+    # resume without a begin in this process) can put them back
+    # exactly. restore_deployment_transaction_traps restores the PREV
+    # values saved by begin; on a call with no begin those are empty
+    # and restoring them would clear the caller's traps.
+    local _entry_trap_exit _entry_trap_int _entry_trap_term _entry_trap_hup
+    _entry_trap_exit=$(trap -p EXIT || true)
+    _entry_trap_int=$(trap -p INT || true)
+    _entry_trap_term=$(trap -p TERM || true)
+    _entry_trap_hup=$(trap -p HUP || true)
     # OBS-2: record whether the best-effort fallback restart ran and
     # what it returned, so die() can tier its warning (restart
     # attempted vs restart failed). Cleared on entry so a stale value
@@ -3397,7 +3468,9 @@ deployment_transaction_rollback() {
     # here (idempotent) so a termination arriving mid-rollback only
     # records a pending request instead of re-entering a handler or
     # killing the rollback. The pre-transaction traps are restored at
-    # the end, exactly once, by restore_deployment_transaction_traps.
+    # the end, exactly once, by restore_deployment_transaction_traps
+    # (work branches) or from the entry traps saved above (idle and
+    # resume-without-begin branches, where the PREV values are empty).
     if [[ "${ABOX_TX_IN_ROLLBACK:-0}" != 1 ]]; then
         _tx_arm_rollback_critical_section
     fi
@@ -3412,10 +3485,13 @@ deployment_transaction_rollback() {
         # A retry whose contract cannot be established refuses and
         # the original failure stands.
         if (( _rc != 0 )) && [[ "${ABOX_DEPLOY_TX_RETRY_COUNT:-0}" == 0 ]] && _tx_resume_establish_context; then
-            if _tx_resume_run; then
+            # R1-22: record the retry in the state file BEFORE the
+            # resume runs; a failed record refuses the resume.
+            if _tx_resume_record_retry && _tx_resume_run; then
                 _rc=0
             else
                 _rc=$?
+                ABOX_DEPLOY_TX_RESUMING=0
             fi
         fi
     elif _tx_resume_establish_context; then
@@ -3423,10 +3499,26 @@ deployment_transaction_rollback() {
         # rollback: resume the same transaction instead of no-op'ing
         # on ACTIVE==0.
         _had_tx=1
-        _tx_resume_run
-        _rc=$?
+        _restore_entry_traps=1
+        # R1-22: record the retry in the state file BEFORE the resume
+        # runs; a failed record refuses the resume.
+        if _tx_resume_record_retry; then
+            _tx_resume_run
+            _rc=$?
+        else
+            ABOX_DEPLOY_TX_RESUMING=0
+            _rc=1
+        fi
     else
-        _rc=0
+        # R1-17a: no transaction and nothing resumable, but the state
+        # file may record an unresolved rollback: report it (rc 1)
+        # instead of claiming success.
+        _restore_entry_traps=1
+        if _tx_state_has_unresolved_rollback; then
+            _rc=1
+        else
+            _rc=0
+        fi
     fi
     # N6-A: the inner rollback can fail BEFORE any service restart
     # (pre-verification, retained pin, stop/firewall/remove failure)
@@ -3450,7 +3542,17 @@ deployment_transaction_rollback() {
     if (( _rc == 0 && _had_tx == 1 )); then
         _tx_clear_services_state_snapshot
     fi
-    restore_deployment_transaction_traps
+    if (( _restore_entry_traps == 1 )); then
+        # R1-25: idle call, or resume without a begin in this process:
+        # the PREV values restore_deployment_transaction_traps would
+        # use are empty here, so restore the entry traps exactly.
+        trap - EXIT; [[ -n "$_entry_trap_exit" ]] && eval "$_entry_trap_exit"
+        trap - INT; [[ -n "$_entry_trap_int" ]] && eval "$_entry_trap_int"
+        trap - TERM; [[ -n "$_entry_trap_term" ]] && eval "$_entry_trap_term"
+        trap - HUP; [[ -n "$_entry_trap_hup" ]] && eval "$_entry_trap_hup"
+    else
+        restore_deployment_transaction_traps
+    fi
     ABOX_TX_IN_ROLLBACK=0
     # F3 A1: a termination request recorded during an EXPLICIT or
     # die-hook rollback must still be honoured: the caller would

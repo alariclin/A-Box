@@ -5464,9 +5464,13 @@ validate_services_state_file() {
     [[ -f "$file" && ! -L "$file" ]] || return 1
     awk -F'|' '
       NF==0 {next}
+      {n++}
       NF!=3 || $1 !~ /^(xray|sing-box|hysteria|xray-latest)$/ || $2 !~ /^[01]$/ || $3 !~ /^(enabled|enabled-runtime|indirect|disabled)$/ {bad=1; exit}
       seen[$1]++ {bad=1; exit}
-      END {exit bad}
+      # R1-06c: a zero-row file is not a valid state file: without a
+      # row count the empty input exited 0 (bad never set), so a
+      # zero-byte services.state was accepted as "all services fine".
+      END {exit (bad || n==0)}
     ' "$file"
 }
 

@@ -2718,6 +2718,41 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'@203.0.113.10:41200?'* ]] || { echo 'FAIL: vision-enc link must use the fixture LINK_IP, not a live public-IP lookup'; failures=$((failures + 1)); }
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
+    # P22 (xhttp-enc only): live port wins over the env value; with
+    # neither level holding a valid port the xhttp-enc link is skipped
+    # while the other links stay. Vision-enc is deliberately not
+    # covered here (its skip case belongs to the B variant leg).
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41299'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio.env"
+    ABOX_ENV="$tmp/enc-prio.env"
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link with a live port present'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41201?encryption='* ]] || { echo 'FAIL: xhttp-enc link must use the live port 41201, not the env port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" != *':41299?encryption='* ]] || { echo 'FAIL: xhttp-enc link must not fall back to the env port when a live port exists'; failures=$((failures + 1)); }
+    jq 'del(.inbounds[] | select(.tag == "xhttp-enc"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-no-xhttp.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config without xhttp-enc'; failures=$((failures + 1)); }
+    # The no-port env file carries no VLESS_ENC_XHTTP_PORT key at all:
+    # a non-empty value there must be a canonical port (the env loader
+    # rejects anything else and drops the whole file, LINK_IP included),
+    # so "no valid env port" is expressed by absence, not by 0.
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-noport.env"
+    ABOX_ENV="$tmp/enc-noport.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when neither live nor env holds a valid port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link must print nothing'; failures=$((failures + 1)); }
+    # An invalid live port is skipped the same way, with no env value.
+    jq '(.inbounds[] | select(.tag == "xhttp-enc") | .port) = 0' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-badport.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config with a bad xhttp-enc port'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-badport.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: xhttp-enc link must be skipped when the live port is invalid and env holds no port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped xhttp-enc link with a bad live port must print nothing'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: vision-enc link must still be emitted when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must keep the live port 41200 when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    ABOX_ENV="$tmp/enc.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
     # D-leg: users_link must route vision-enc to the combo builder (the
     # dispatch gate used to list only vision|xhttp|ss|hy2, so the ENC
     # link was skipped at subscription export time).

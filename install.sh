@@ -1499,12 +1499,12 @@ assert_default_abox_parent_chain_trusted() {
     local dir="$1" parent uid gid mode
     [[ "$dir" == '/etc/ddr' ]] || return 0
     for parent in / /etc; do
-        [[ -d "$parent" && ! -L "$parent" ]] || die "$(tprintf pc_untrusted "$parent")"
-        uid=$(stat -c %u "$parent" 2>/dev/null) || die "$(tprintf pc_owner_read "$parent")"
-        gid=$(stat -c %g "$parent" 2>/dev/null) || die "$(tprintf pc_group_read "$parent")"
-        mode=$(stat -c %a "$parent" 2>/dev/null) || die "$(tprintf pc_mode_read "$parent")"
-        [[ "$uid" == 0 && "$gid" == 0 ]] || die "$(tprintf pc_not_root "$parent")"
-        [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || die "$(tprintf pc_writable "$parent")"
+        [[ -d "$parent" && ! -L "$parent" ]] || { msg "${RED}[!] $(tprintf pc_untrusted "$parent")${NC}" >&2; return 1; }
+        uid=$(stat -c %u "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_owner_read "$parent")${NC}" >&2; return 1; }
+        gid=$(stat -c %g "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_group_read "$parent")${NC}" >&2; return 1; }
+        mode=$(stat -c %a "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_mode_read "$parent")${NC}" >&2; return 1; }
+        [[ "$uid" == 0 && "$gid" == 0 ]] || { msg "${RED}[!] $(tprintf pc_not_root "$parent")${NC}" >&2; return 1; }
+        [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || { msg "${RED}[!] $(tprintf pc_writable "$parent")${NC}" >&2; return 1; }
     done
 }
 
@@ -1524,10 +1524,10 @@ abox_dir_tighten_secrets() {
     local dir="$1" f
     for f in "$dir/.env" "$dir/.env".* "$dir/.backup-hmac.key" "$dir/.argo-token" "$dir/.routing-state" "$dir/.wallos-cf-token" "$dir/.shortcut" "$dir/.shortcut-migrate" "$dir"/*.tar.gz; do
         [[ -e "$f" || -L "$f" ]] || continue
-        [[ ! -L "$f" ]] || die "$(tprintf do_secret_symlink "$f")"
+        [[ ! -L "$f" ]] || { msg "${RED}[!] $(tprintf do_secret_symlink "$f")${NC}" >&2; return 1; }
         [[ -f "$f" ]] || continue
-        chown root:root "$f" || die "$(tprintf do_secret_chown "$f")"
-        chmod 600 "$f" || die "$(tprintf do_secret_chmod "$f")"
+        chown root:root "$f" || { msg "${RED}[!] $(tprintf do_secret_chown "$f")${NC}" >&2; return 1; }
+        chmod 600 "$f" || { msg "${RED}[!] $(tprintf do_secret_chmod "$f")${NC}" >&2; return 1; }
     done
     if [[ -d "$dir/backups" && ! -L "$dir/backups" ]]; then
         # R02-01: the per-file [[ ! -L ]] check below is only sound
@@ -1535,14 +1535,14 @@ abox_dir_tighten_secrets() {
         # The parent $dir is pinned by ensure_abox_dir_owned, but the
         # backups subdir itself was never asserted: refuse an
         # untrusted one instead of chown/chmod-ing through it.
-        path_owned_by_root "$dir/backups" || die "$(tprintf do_not_root "$dir/backups")"
-        path_mode_has_no_group_other_write "$dir/backups" || die "$(tprintf do_writable "$dir/backups")"
+        path_owned_by_root "$dir/backups" || { msg "${RED}[!] $(tprintf do_not_root "$dir/backups")${NC}" >&2; return 1; }
+        path_mode_has_no_group_other_write "$dir/backups" || { msg "${RED}[!] $(tprintf do_writable "$dir/backups")${NC}" >&2; return 1; }
         for f in "$dir/backups"/*.tar.gz; do
             [[ -e "$f" || -L "$f" ]] || continue
-            [[ ! -L "$f" ]] || die "$(tprintf do_secret_symlink "$f")"
+            [[ ! -L "$f" ]] || { msg "${RED}[!] $(tprintf do_secret_symlink "$f")${NC}" >&2; return 1; }
             [[ -f "$f" ]] || continue
-            chown root:root "$f" || die "$(tprintf do_secret_chown "$f")"
-            chmod 600 "$f" || die "$(tprintf do_secret_chmod "$f")"
+            chown root:root "$f" || { msg "${RED}[!] $(tprintf do_secret_chown "$f")${NC}" >&2; return 1; }
+            chmod 600 "$f" || { msg "${RED}[!] $(tprintf do_secret_chmod "$f")${NC}" >&2; return 1; }
         done
     fi
 }
@@ -1554,37 +1554,37 @@ ensure_abox_dir_owned() {
     # so the abox-xray service user can traverse config directories.
     local dir="${1:-$ABOX_DIR}" owner tmp uid gid mode
     owner="$dir/.A-Box-owner"
-    assert_default_abox_parent_chain_trusted "$dir"
-    [[ ! -L "$dir" ]] || die "$(tprintf do_symlink "$dir")"
+    assert_default_abox_parent_chain_trusted "$dir" || return 1
+    [[ ! -L "$dir" ]] || { msg "${RED}[!] $(tprintf do_symlink "$dir")${NC}" >&2; return 1; }
     if [[ -e "$dir" && ! -d "$dir" ]]; then
-        die "$(tprintf do_notdir "$dir")"
+        msg "${RED}[!] $(tprintf do_notdir "$dir")${NC}" >&2; return 1
     fi
     if [[ -d "$dir" ]]; then
-        path_owned_by_root "$dir" || die "$(tprintf do_not_root "$dir")"
-        path_mode_has_no_group_other_write "$dir" || die "$(tprintf do_writable "$dir")"
+        path_owned_by_root "$dir" || { msg "${RED}[!] $(tprintf do_not_root "$dir")${NC}" >&2; return 1; }
+        path_mode_has_no_group_other_write "$dir" || { msg "${RED}[!] $(tprintf do_writable "$dir")${NC}" >&2; return 1; }
         if [[ -f "$owner" && ! -L "$owner" ]] && grep -Fxq 'A-Box managed directory v1' "$owner" 2>/dev/null; then
-            path_owned_by_root "$owner" || die "$(tprintf do_mark_not_root "$owner")"
-            mode=$(stat -c %a "$owner" 2>/dev/null) || die "$(tprintf do_mark_mode_read "$owner")"
-            [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || die "$(tprintf do_mark_mode_unsafe "$owner")"
-            abox_dir_tighten_secrets "$dir"
-            chmod 711 "$dir" || die "$(tprintf do_tighten_dir "$dir")"
-            chmod 600 "$owner" || die "$(tprintf do_tighten_mark "$owner")"
+            path_owned_by_root "$owner" || { msg "${RED}[!] $(tprintf do_mark_not_root "$owner")${NC}" >&2; return 1; }
+            mode=$(stat -c %a "$owner" 2>/dev/null) || { msg "${RED}[!] $(tprintf do_mark_mode_read "$owner")${NC}" >&2; return 1; }
+            [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || { msg "${RED}[!] $(tprintf do_mark_mode_unsafe "$owner")${NC}" >&2; return 1; }
+            abox_dir_tighten_secrets "$dir" || return 1
+            chmod 711 "$dir" || { msg "${RED}[!] $(tprintf do_tighten_dir "$dir")${NC}" >&2; return 1; }
+            chmod 600 "$owner" || { msg "${RED}[!] $(tprintf do_tighten_mark "$owner")${NC}" >&2; return 1; }
             return 0
         fi
-        abox_dir_has_legacy_fingerprint "$dir" || die "$(tprintf do_legacy "$dir")"
+        abox_dir_has_legacy_fingerprint "$dir" || { msg "${RED}[!] $(tprintf do_legacy "$dir")${NC}" >&2; return 1; }
     else
-        mkdir -p "$dir" || die "$(tprintf do_mkdir "$dir")"
+        mkdir -p "$dir" || { msg "${RED}[!] $(tprintf do_mkdir "$dir")${NC}" >&2; return 1; }
     fi
-    chown root:root "$dir" || die "$(tprintf do_chown "$dir")"
-    abox_dir_tighten_secrets "$dir"
-    chmod 711 "$dir" || die "$(tprintf do_chmod "$dir")"
-    tmp=$(umask 077; mktemp "$dir/.A-Box-owner.XXXXXX") || die "$(tr_msg do_mark_tmp)"
-    printf '%s\n' 'A-Box managed directory v1' > "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_write)"; }
-    chown root:root "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_chown)"; }
-    chmod 600 "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_chmod)"; }
-    [[ ! -d "$owner" && ! -L "$owner" ]] || { rm -f "$tmp"; die "$(tr_msg do_mark_commit)"; }
-    mv -f "$tmp" "$owner" || { rm -f "$tmp"; die "$(tr_msg do_mark_commit)"; }
-    path_owned_by_root "$owner" || die "$(tr_msg do_mark_verify)"
+    chown root:root "$dir" || { msg "${RED}[!] $(tprintf do_chown "$dir")${NC}" >&2; return 1; }
+    abox_dir_tighten_secrets "$dir" || return 1
+    chmod 711 "$dir" || { msg "${RED}[!] $(tprintf do_chmod "$dir")${NC}" >&2; return 1; }
+    tmp=$(umask 077; mktemp "$dir/.A-Box-owner.XXXXXX") || { msg "${RED}[!] $(tr_msg do_mark_tmp)${NC}" >&2; return 1; }
+    printf '%s\n' 'A-Box managed directory v1' > "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_write)${NC}" >&2; return 1; }
+    chown root:root "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_chown)${NC}" >&2; return 1; }
+    chmod 600 "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_chmod)${NC}" >&2; return 1; }
+    [[ ! -d "$owner" && ! -L "$owner" ]] || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_commit)${NC}" >&2; return 1; }
+    mv -f "$tmp" "$owner" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_commit)${NC}" >&2; return 1; }
+    path_owned_by_root "$owner" || { msg "${RED}[!] $(tr_msg do_mark_verify)${NC}" >&2; return 1; }
 }
 
 normalize_lang() {
@@ -12565,7 +12565,7 @@ detect_lang() {
 }
 
 save_lang() {
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     write_file_atomically_from_stdin "$LANG_FILE" 600 <<< "${ABOX_LANG:-zh}" || die "$(tr_msg tp_lang_write)"
 }
 
@@ -13648,7 +13648,7 @@ get_public_ip_fresh() {
 cache_public_ip() {
     local ip="$1"
     [[ -n "$ip" && "$ip" != 'N/A' ]] || return 0
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     write_file_atomically_from_stdin "$PUBLIC_IP_CACHE" 600 <<< "$ip" || return 1
 }
 
@@ -13977,7 +13977,7 @@ init_system_environment() {
         else
             "${install_cmd[@]}" "${deps[@]}" >/dev/null 2>&1 || die "$(tr_msg ie_deps)"
         fi
-        ensure_abox_dir_owned "$ABOX_DIR"
+        ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
         install -m 600 /dev/null "$DEPS_MARKER" || die "$(tr_msg ie_deps_marker)"
     fi
 
@@ -14516,7 +14516,7 @@ record_core_family_ownership() {
     local srv="$1" tmp
     local -a owned_roots=()
     abox_owns_service "$srv" || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     if [[ -e "$ABOX_CORE_OWNERSHIP" || -L "$ABOX_CORE_OWNERSHIP" ]]; then
         [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
         [[ "$(stat -c %u:%g "$ABOX_CORE_OWNERSHIP" 2>/dev/null || true)" == 0:0 ]] || return 1
@@ -25388,7 +25388,7 @@ commit_traffic_pair_state() {
     if [[ -n "$period" ]]; then
         traffic_period_valid "$period" || return 1
     fi
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # Snapshot all three files for full transactional rollback.
     # S45 (argon P1-4): a symlink is damaged, not a file to snapshot
     # (-f alone is true for a link to a regular file, so require ! -L).
@@ -25576,12 +25576,12 @@ update_traffic_state_atomically() {
     # Fresh boxes may have no .env yet (no deployment); create it securely
     # so a traffic limit can be set standalone.
     if [[ ! -e "$ABOX_ENV" && ! -L "$ABOX_ENV" ]]; then
-        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
         install -m 600 /dev/null "$ABOX_ENV" || return 1
         if [[ $EUID -eq 0 ]]; then chown root:root "$ABOX_ENV" || { rm -f -- "$ABOX_ENV"; return 1; }; fi
     fi
     validate_abox_env_file_for_write || return 1
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # H-05 (Carbon): a standalone quota must not leave INGRESS_IF unset —
     # the per-minute monitor fail-closes to TRAFFIC_BLOCKED on a missing
     # interface before any traffic query. When a non-empty limit is set
@@ -43491,7 +43491,7 @@ do_cleanup() {
     done
     remove_sni_candidate_cache || die "$(tr_msg cl_sni_clean)"
     if [[ -f "$DEPS_MARKER" && ! -L "$DEPS_MARKER" ]]; then rm -f -- "$DEPS_MARKER" || die "$(tr_msg cl_deps_clean)"; fi
-    setup_shortcut
+    setup_shortcut || die "$(tr_msg cu_shortcut)"
     commit_deployment_transaction
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _argo_rm_failed == 1 )); then
@@ -61113,7 +61113,7 @@ ensure_backup_auth_key() {
         [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]]
         return
     fi
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-key.XXXXXX") || return 1
     key=$(openssl rand -hex 32 2>/dev/null) || { rm -f -- "$tmp"; return 1; }
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || { rm -f -- "$tmp"; return 1; }
@@ -61205,7 +61205,7 @@ install_recovery_backup_key() {
     backup_sidecar_safe "$key_file" || return 1
     IFS= read -r key < "$key_file" || return 1
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-import.XXXXXX") || return 1
     printf '%s\n' "$key" > "$tmp" || { rm -f -- "$tmp"; return 1; }
     chown root:root "$tmp" || { rm -f -- "$tmp"; return 1; }
@@ -63912,7 +63912,7 @@ PY_RB_ENUM
     # 0711 traverse bit the non-root service users need (see
     # ensure_abox_dir_owned). Dies on failure, before the transaction
     # is committed, so a bad mode cannot be reported as restored.
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die 'Restored A-Box directory ownership verification failed; restore was not committed.'
     commit_deployment_transaction
     rm -rf "$work"
     report_restore_cron_status
@@ -76333,7 +76333,7 @@ enter_runtime() {
     detect_lang
     need_interactive_tty
     mkdir -p /var/run || die "$(tr_msg enter_runtime_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     # Registry rewrites (default-name normalization) must run under
     # the runtime lock, not before it.
@@ -76399,14 +76399,14 @@ prepare_noninteractive_file_operation() {
     detect_lang
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_file_operation_root_required)"
     mkdir -p /run || die "$(tr_msg prepare_noninteractive_file_operation_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
 }
 
 prepare_noninteractive_service_control() {
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_service_control_root_required)"
     mkdir -p /var/run || die "$(tr_msg prepare_noninteractive_service_control_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     if systemd_available; then INIT_SYS='systemd'; elif command -v rc-service >/dev/null 2>&1; then INIT_SYS='openrc'; else die "$(tr_msg prepare_noninteractive_service_control_no_init)"; fi
 }
@@ -77456,6 +77456,21 @@ PY_SELFTEST_TAR
     grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
     ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
     ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
+    # §8/A: ensure_abox_dir_owned and its two helpers are return-based;
+    # every call site must carry a guard (|| die / || return 1 / || {),
+    # or a failure is silently ignored. The snapshot excludes the
+    # run_self_tests region, so the self-test call site itself is
+    # checked against $0 with a needle built from parts: the full
+    # literal never appears on one line here, so this assertion cannot
+    # match itself.
+    local _ensure_unguarded=''
+    _ensure_unguarded=$(grep -F 'ensure_abox_dir_owned "' "$source_body_file" | grep -vE '\|\| (die|return 1|\{)' || true)
+    [[ -z "$_ensure_unguarded" ]] || { echo 'FAIL: ensure_abox_dir_owned call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
+    ! sed -n '/^ensure_abox_dir_owned() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: ensure_abox_dir_owned must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^assert_default_abox_parent_chain_trusted() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: assert_default_abox_parent_chain_trusted must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^abox_dir_tighten_secrets() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: abox_dir_tighten_secrets must be return-based and never die'; failures=$((failures + 1)); }
+    local _ensure_selftest_needle='ensure_abox_dir_owned "$clash_dir" ||'
+    grep -Fq "${_ensure_selftest_needle} {" "$0" || { echo 'FAIL: ensure_abox_dir_owned self-test call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }

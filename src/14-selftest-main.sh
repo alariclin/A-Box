@@ -714,6 +714,21 @@ PY_SELFTEST_TAR
     grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
     ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
     ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
+    # §8/A: ensure_abox_dir_owned and its two helpers are return-based;
+    # every call site must carry a guard (|| die / || return 1 / || {),
+    # or a failure is silently ignored. The snapshot excludes the
+    # run_self_tests region, so the self-test call site itself is
+    # checked against $0 with a needle built from parts: the full
+    # literal never appears on one line here, so this assertion cannot
+    # match itself.
+    local _ensure_unguarded=''
+    _ensure_unguarded=$(grep -F 'ensure_abox_dir_owned "' "$source_body_file" | grep -vE '\|\| (die|return 1|\{)' || true)
+    [[ -z "$_ensure_unguarded" ]] || { echo 'FAIL: ensure_abox_dir_owned call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
+    ! sed -n '/^ensure_abox_dir_owned() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: ensure_abox_dir_owned must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^assert_default_abox_parent_chain_trusted() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: assert_default_abox_parent_chain_trusted must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^abox_dir_tighten_secrets() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: abox_dir_tighten_secrets must be return-based and never die'; failures=$((failures + 1)); }
+    local _ensure_selftest_needle='ensure_abox_dir_owned "$clash_dir" ||'
+    grep -Fq "${_ensure_selftest_needle} {" "$0" || { echo 'FAIL: ensure_abox_dir_owned self-test call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }

@@ -83,7 +83,7 @@ detect_lang() {
 }
 
 save_lang() {
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     write_file_atomically_from_stdin "$LANG_FILE" 600 <<< "${ABOX_LANG:-zh}" || die "$(tr_msg tp_lang_write)"
 }
 
@@ -1166,7 +1166,7 @@ get_public_ip_fresh() {
 cache_public_ip() {
     local ip="$1"
     [[ -n "$ip" && "$ip" != 'N/A' ]] || return 0
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     write_file_atomically_from_stdin "$PUBLIC_IP_CACHE" 600 <<< "$ip" || return 1
 }
 
@@ -1495,7 +1495,7 @@ init_system_environment() {
         else
             "${install_cmd[@]}" "${deps[@]}" >/dev/null 2>&1 || die "$(tr_msg ie_deps)"
         fi
-        ensure_abox_dir_owned "$ABOX_DIR"
+        ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
         install -m 600 /dev/null "$DEPS_MARKER" || die "$(tr_msg ie_deps_marker)"
     fi
 
@@ -2034,7 +2034,7 @@ record_core_family_ownership() {
     local srv="$1" tmp
     local -a owned_roots=()
     abox_owns_service "$srv" || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     if [[ -e "$ABOX_CORE_OWNERSHIP" || -L "$ABOX_CORE_OWNERSHIP" ]]; then
         [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
         [[ "$(stat -c %u:%g "$ABOX_CORE_OWNERSHIP" 2>/dev/null || true)" == 0:0 ]] || return 1

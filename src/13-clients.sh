@@ -4721,7 +4721,7 @@ enter_runtime() {
     detect_lang
     need_interactive_tty
     mkdir -p /var/run || die "$(tr_msg enter_runtime_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     # Registry rewrites (default-name normalization) must run under
     # the runtime lock, not before it.
@@ -4787,14 +4787,14 @@ prepare_noninteractive_file_operation() {
     detect_lang
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_file_operation_root_required)"
     mkdir -p /run || die "$(tr_msg prepare_noninteractive_file_operation_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
 }
 
 prepare_noninteractive_service_control() {
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_service_control_root_required)"
     mkdir -p /var/run || die "$(tr_msg prepare_noninteractive_service_control_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     if systemd_available; then INIT_SYS='systemd'; elif command -v rc-service >/dev/null 2>&1; then INIT_SYS='openrc'; else die "$(tr_msg prepare_noninteractive_service_control_no_init)"; fi
 }

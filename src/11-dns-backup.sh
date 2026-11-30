@@ -4659,7 +4659,7 @@ ensure_backup_auth_key() {
         [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]]
         return
     fi
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-key.XXXXXX") || return 1
     key=$(openssl rand -hex 32 2>/dev/null) || { rm -f -- "$tmp"; return 1; }
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || { rm -f -- "$tmp"; return 1; }
@@ -4751,7 +4751,7 @@ install_recovery_backup_key() {
     backup_sidecar_safe "$key_file" || return 1
     IFS= read -r key < "$key_file" || return 1
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-import.XXXXXX") || return 1
     printf '%s\n' "$key" > "$tmp" || { rm -f -- "$tmp"; return 1; }
     chown root:root "$tmp" || { rm -f -- "$tmp"; return 1; }
@@ -7458,7 +7458,7 @@ PY_RB_ENUM
     # 0711 traverse bit the non-root service users need (see
     # ensure_abox_dir_owned). Dies on failure, before the transaction
     # is committed, so a bad mode cannot be reported as restored.
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die 'Restored A-Box directory ownership verification failed; restore was not committed.'
     commit_deployment_transaction
     rm -rf "$work"
     report_restore_cron_status

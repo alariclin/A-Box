@@ -1752,7 +1752,7 @@ do_cleanup() {
     done
     remove_sni_candidate_cache || die "$(tr_msg cl_sni_clean)"
     if [[ -f "$DEPS_MARKER" && ! -L "$DEPS_MARKER" ]]; then rm -f -- "$DEPS_MARKER" || die "$(tr_msg cl_deps_clean)"; fi
-    setup_shortcut
+    setup_shortcut || die "$(tr_msg cu_shortcut)"
     commit_deployment_transaction
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _argo_rm_failed == 1 )); then

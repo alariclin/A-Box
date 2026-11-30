@@ -81123,23 +81123,35 @@ EOF_SELFTEST_IPT
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     # XHTTP+CDN generator (verification branch): render + cert validation +
-    # client round-trip with a throwaway self-signed cert for the reserved
-    # placeholder cdn.example.invalid. No network, no real domain, no Xray
-    # binary. The expired-cert refusal is covered by the E-leg fixture
-    # (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    # client round-trip with throwaway CA-signed end-entity certs for the
+    # reserved placeholder cdn.example.invalid. No network, no real domain,
+    # no Xray binary. The expired-cert refusal is covered by the E-leg
+    # fixture (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    # R4-06/R4-12 reject CA:TRUE and self-signed certificates, so the old
+    # `openssl req -x509` self-signed certs are no longer valid fixtures
+    # for the positive path.
     if selftest_has jq && selftest_has openssl; then
         local _cdn_tmp _cdn_link _cdn_listen_pid
         _cdn_tmp="$tmp/xhttp-cdn"
         mkdir -p "$_cdn_tmp" || { echo 'FAIL: CDN tmp dir'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/key.pem" -out "$_cdn_tmp/cert.pem" \
-            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
-            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/wrong-key.pem" -out "$_cdn_tmp/wrong-cert.pem" \
-            -days 2 -nodes -subj "/CN=other.example.invalid" \
-            -addext "subjectAltName=DNS:other.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/other-key.pem" -out "$_cdn_tmp/other-cert.pem" \
-            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
-            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/ca-key.pem" -out "$_cdn_tmp/ca-cert.pem" \
+            -days 3650 -nodes -subj "/CN=Test Selftest CA" \
+            -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1 || { echo 'FAIL: CDN test CA generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf() { # <cn> <cert-out> <key-out>
+            local _cn="$1" _cert="$2" _key="$3" _csr
+            _csr="$_cdn_tmp/csr.$$.tmp"
+            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" \
+                -addext "subjectAltName=DNS:$_cn" \
+                -addext "basicConstraints=critical,CA:FALSE" \
+                -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
+            openssl x509 -req -in "$_csr" -CA "$_cdn_tmp/ca-cert.pem" -CAkey "$_cdn_tmp/ca-key.pem" \
+                -CAcreateserial -out "$_cert" -days 2 -copy_extensions copy >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
+            rm -f "$_csr"
+            [[ -s "$_cert" && -s "$_key" ]]
+        }
+        _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf other.example.invalid "$_cdn_tmp/wrong-cert.pem" "$_cdn_tmp/wrong-key.pem" || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/other-cert.pem" "$_cdn_tmp/other-key.pem" || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
         ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 ABOX_CDN_LISTEN=0.0.0.0 ABOX_CDN_SKIP_PORT_CHECK=1 \
         UUID=00000000-0000-4000-8000-000000000000 \
         abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/inbound.json" \

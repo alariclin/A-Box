@@ -56857,7 +56857,14 @@ _nsni_apply() {
             return 1
         fi
     fi
-    if is_service_running "$core" 2>/dev/null; then
+    # R3-26: gate the restart on the RECORDED _was_running, not a fresh
+    # is_service_running. A service that was running at entry and died
+    # mid-flight (e.g. the permission step stopped it) must be
+    # restarted and verified before the new SNI is published; a fresh
+    # check skips the whole block and reports success with the service
+    # down and the new link published. A service stopped at entry stays
+    # stopped (no start), as before.
+    if (( _was_running == 1 )); then
         # C-3 (Gemini): restart through restart_service_soft (daemon-reload
         # + restart + is-active check + ownership record) and confirm the
         # process is actually alive with ensure_service_running_soft (PID

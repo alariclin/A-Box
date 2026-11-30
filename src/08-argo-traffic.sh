@@ -1112,22 +1112,25 @@ argo_uninstall() {
     # on (same version, no ownership recorded). Remove it only when
     # A-Box ownership is recorded AND no Wallos tunnel needs it.
     if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
-        # 05e1-M2: binary first, marker only once the binary is gone
-        # (same reason as the do_cleanup block).
-        if rm -f /usr/local/bin/cloudflared; then
-            rm -f /etc/ddr/.abox-cloudflared-owned || true
-            # Item 3: the version target belongs to the binary. It is
-            # cleared only together with the binary: while the binary
-            # survives for the Wallos tunnel, the target must survive
-            # too, or the next Wallos-triggered install would downgrade
-            # the shared binary to the pin. A failed clear fails the
-            # uninstall instead of leaving a stale target behind.
-            if ! _cf_target_clear; then
-                msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
-                return 1
+        # Q4-2: the target is cleared FIRST, under the same state-lock
+        # hold as the binary removal, and the binary is removed only
+        # after the clear succeeds. A failed clear fails the
+        # uninstall with the binary (and the marker) intact, so a
+        # later install still honours the recorded target instead of
+        # silently falling back to the pin; a failed binary removal
+        # restores the target (see _cf_remove_owned_binary).
+        # Item 3: the version target belongs to the binary. It is
+        # cleared only together with the binary: while the binary
+        # survives for the Wallos tunnel, the target must survive
+        # too, or the next Wallos-triggered install would downgrade
+        # the shared binary to the pin. A failed clear fails the
+        # uninstall instead of leaving a stale target behind.
+        if ! _cf_remove_owned_binary; then
+            msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            if [[ -n "${_CF_TARGET_RESTORE_BACKUP:-}" ]]; then
+                msg "${YELLOW}[!] The recorded target could not be restored; its backup is kept at ${_CF_TARGET_RESTORE_BACKUP}.${NC}"
             fi
-        else
-            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+            return 1
         fi
     fi
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
@@ -4449,9 +4452,13 @@ deploy_xray() {
     _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=0
     confirm_deployment_replacement xray "$MODE_IN"
     if [[ "${_XRAY_ALL_XHTTP_REMOVAL_CONFIRMED:-0}" == '1' ]]; then _xray_all_load_rebuild_port_defaults; fi
-    standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || return 1
-    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || return 1; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || return 1; fi
-    residue_takeover_clear || { deployment_transaction_rollback; return 1; }
+    # Q4-11: the rebuild wizard defaults are live from here until
+    # pre_install_setup; every failure exit in this window must clear
+    # them, like the pre_install_setup exit below does, or a later
+    # wizard in the same shell inherits the stale conversion ports.
+    standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
+    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    residue_takeover_clear || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
     save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"

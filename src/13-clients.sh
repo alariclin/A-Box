@@ -2018,7 +2018,7 @@ abox_render_xhttp_cdn_client() {
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
-    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local tmp_out='' _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json> [profile] [origin] [leaf-cert]\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
@@ -2064,7 +2064,7 @@ abox_render_xhttp_cdn_client() {
     _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
     trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
-    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    trap 'rm -f -- "${tmp_out:-}" 2>/dev/null || true; trap - RETURN EXIT; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \

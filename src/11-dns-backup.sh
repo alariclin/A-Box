@@ -1576,12 +1576,15 @@ _sni_auto_fwd_exit() {
     # action, then set $? to the original exit code. A bare
     # `(exit "$_rc")` would terminate this handler early under `set -e`
     # when the code is nonzero, before the caller cleanup runs, so
-    # errexit is suspended around it and restored before the eval.
+    # errexit is suspended around the whole handler body and restored
+    # only AFTER the eval (R4-22(c)): restoring it before the eval
+    # overwrites $? with 0 (errexit was on) or 1 (off), so a saved
+    # action inspecting $? saw 0/1 instead of the original code.
     set -- "${@:3}"
     case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
-    [[ -n "$_e" ]] && set -e
     eval "eval $_c" || true
+    [[ -n "$_e" ]] && set -e
 }
 _sni_auto_install_fwd_exit() {
     # $1 = _SNI_AUTO_EXIT_STACK index of the saved caller EXIT trap.

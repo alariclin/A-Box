@@ -13369,11 +13369,14 @@ _cdn_fwd_exit() {
     # Set $? to the original exit code for the caller's action. A bare
     # `(exit "$_rc")` would terminate this handler early under `set -e`
     # when the code is nonzero, before the caller cleanup runs, so
-    # errexit is suspended around it and restored before the eval.
+    # errexit is suspended around the whole handler body and restored
+    # only AFTER the eval (R4-22(c)): restoring it before the eval
+    # overwrites $? with 0 (errexit was on) or 1 (off), so a saved
+    # action inspecting $? saw 0/1 instead of the original code.
     case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
-    [[ -n "$_e" ]] && set -e
     eval "eval $_c" || true
+    [[ -n "$_e" ]] && set -e
 }
 _cdn_install_fwd_exit() {
     # $1 = _CDN_EXIT_STACK index of the saved caller EXIT trap.
@@ -32693,8 +32696,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
-    local cert_snap='' key_snap=''
+    local tmp_out='' _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap='' _stage=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -32719,8 +32722,14 @@ abox_render_xhttp_cdn_inbound() {
     # it early). The caller's INT/TERM traps are untouched.
     _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
-    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
-    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; rmdir -- "${_stage:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    # R4-22(a): the RETURN trap must remove the temps BEFORE it
+    # disables the EXIT trap. The old order (`trap - RETURN EXIT`
+    # first) left a window where a TERM landing in the rm ran with no
+    # EXIT cleanup: populated snapshots leaked and the caller's saved
+    # EXIT action never ran. Removing first keeps the EXIT trap
+    # installed across the rm, so a TERM there still triggers it.
+    trap 'rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; rmdir -- "${_stage:-}" 2>/dev/null || true; trap - RETURN EXIT; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
     # R4-20: bind the published inbound to the validated bytes. The
     # inbound used to publish only the cert/key PATH strings, so a
     # later swap of the files changed the served bytes without any
@@ -32738,8 +32747,22 @@ abox_render_xhttp_cdn_inbound() {
     # The files are read here, not by Xray at load time. The snapshots
     # hold private-key material: they are removed by the traps above
     # on every exit path and explicitly after a successful install.
-    cert_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
-    key_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    # R4-20 (GPT re-review): the snapshots live in a private staging
+    # directory (mktemp -d, mode 700, under /tmp where the sticky bit
+    # protects entries), NOT in dirname "$out": another principal with
+    # write access to the output directory could replace or remove a
+    # snapshot name there between creation and use. A staging dir also
+    # bounds the R4-22(a) orphan risk: an interrupted mktemp leaves at
+    # most an empty file inside a private directory, not a named entry
+    # in a shared/writable one. The inputs are checked for regularity
+    # BEFORE the copy: cp precedes validation, so a non-regular source
+    # (e.g. a FIFO) would block the copy before validation could
+    # reject it -- refuse fast instead.
+    [[ -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
+    [[ -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
+    _stage=$(mktemp -d) || { printf 'xhttp-cdn: cannot create staging directory\n' >&2; return 1; }
+    cert_snap=$(mktemp "$_stage/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$_stage/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
     cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
     [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
@@ -32773,8 +32796,18 @@ abox_render_xhttp_cdn_inbound() {
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
     # Snapshots hold private-key material: remove them now (the traps
-    # above also remove them on every other exit path).
-    rm -f -- "$cert_snap" "$key_snap" 2>/dev/null || true
+    # above also remove them on every other exit path). The removal is
+    # CHECKED, not `rm -f ... || true`: a silent success with a key
+    # snapshot still on disk would leave private-key material behind
+    # while reporting success. On failure, warn naming the paths and
+    # return 1 (the inbound is already installed, but the caller must
+    # know the material remains).
+    if ! rm -f -- "$cert_snap" "$key_snap" 2>/dev/null; then
+        printf 'xhttp-cdn: WARNING: could not remove snapshot(s): %s %s\n' "$cert_snap" "$key_snap" >&2
+        umask "$_umask"
+        return 1
+    fi
+    rmdir -- "$_stage" 2>/dev/null || true
     umask "$_umask"
     return 0
 }
@@ -63133,12 +63166,15 @@ _sni_auto_fwd_exit() {
     # action, then set $? to the original exit code. A bare
     # `(exit "$_rc")` would terminate this handler early under `set -e`
     # when the code is nonzero, before the caller cleanup runs, so
-    # errexit is suspended around it and restored before the eval.
+    # errexit is suspended around the whole handler body and restored
+    # only AFTER the eval (R4-22(c)): restoring it before the eval
+    # overwrites $? with 0 (errexit was on) or 1 (off), so a saved
+    # action inspecting $? saw 0/1 instead of the original code.
     set -- "${@:3}"
     case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
-    [[ -n "$_e" ]] && set -e
     eval "eval $_c" || true
+    [[ -n "$_e" ]] && set -e
 }
 _sni_auto_install_fwd_exit() {
     # $1 = _SNI_AUTO_EXIT_STACK index of the saved caller EXIT trap.
@@ -79252,7 +79288,7 @@ abox_render_xhttp_cdn_client() {
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
-    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local tmp_out='' _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json> [profile] [origin] [leaf-cert]\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
@@ -79298,7 +79334,7 @@ abox_render_xhttp_cdn_client() {
     _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
     trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
-    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    trap 'rm -f -- "${tmp_out:-}" 2>/dev/null || true; trap - RETURN EXIT; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \

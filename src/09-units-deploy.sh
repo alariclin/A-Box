@@ -1492,39 +1492,138 @@ do_cleanup() {
     if (( _argo_rm_failed == 1 )); then
         msg "${YELLOW}[!] Argo unit removal incomplete; cloudflared binary, token and Argo state are kept for retry.${NC}"
     else
-        # R1-10-F4: cloudflared is deleted only when A-Box ownership is recorded;
-        # a foreign binary is kept. (do_cleanup tears Wallos down below, so no
-        # remaining-consumer gate is needed here, unlike check_virgin_state.)
-        if [[ -f /etc/ddr/.abox-cloudflared-owned ]]; then
-            # 05e1-M2: remove the binary first and the ownership marker
-            # only once the binary is gone: a failed binary removal in
-            # the same rm as the marker still deletes the marker, and
-            # the leftover binary can then never be removed again (the
-            # marker is the deletion gate). Record the failure.
-            if rm -f /usr/local/bin/cloudflared; then
-                rm -f /etc/ddr/.abox-cloudflared-owned || true
-            else
-                msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
-            fi
-        fi
-        # L-07: only Argo's own state stays gated on a successful unit
-        # removal (a retry needs its token and state). Everything else
-        # is removed unconditionally below, outside the gate.
-        rm -f "$ARGO_STATE_FILE" "$ABOX_DIR/.argo-token" 2>/dev/null || true
-        # Item 3: the recorded target is Argo state too: a full cleanup
-        # resets the next deploy to the pin. It stays gated on a
-        # successful unit removal, like the token and state above, so a
-        # retry keeps its target. A failed clear is caught by the
-        # verification below (the file is still there).
-        _cf_target_clear || true
-        # R37-03: a failed token/state removal must not be swallowed --
-        # the success branches below only check _argo_rm_failed, so a
-        # leftover credential would be reported as cleaned. Verify
-        # both paths are really gone; on failure keep the assets for
-        # retry (the existing _argo_rm_failed machinery) and report.
-        if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" || -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
-            msg "${YELLOW}[!] Argo token/state/target removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+        # Q4-2/Q4-8 (round 2): the recorded target is backed up (raw
+        # bytes) and cleared FIRST, under the state lock, before the
+        # binary, token or state is touched, and the lock is held
+        # across the whole block so no concurrent install can
+        # interleave. Any later failure restores the target
+        # byte-for-byte (even a malformed one) and keeps the
+        # remaining assets for retry; the failure message says what
+        # actually remains and whether the restore succeeded. The
+        # final absence check runs INSIDE the lock hold, so a
+        # concurrent re-record cannot flip a completed cleanup to a
+        # failure report.
+        # R1-10-F4: cloudflared is deleted only when A-Box ownership
+        # is recorded; a foreign binary is kept. (do_cleanup tears
+        # Wallos down below, so no remaining-consumer gate is needed
+        # here, unlike check_virgin_state.)
+        local _cf_target_bak='' _cf_failed=0 _cf_stage='' _cf_restore='none' _cf_restore_note='' _cf_bin_removed=0
+        if ! _cf_lock_acquire; then
+            msg "${YELLOW}[!] Argo target removal failed (state lock could not be acquired); cloudflared binary, token and Argo state were kept for retry.${NC}"
             _argo_rm_failed=1
+        else
+            if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                _cf_target_bak=$(_cf_target_backup) || _cf_target_bak=''
+                if [[ -z "$_cf_target_bak" ]]; then _cf_failed=1; _cf_stage='backup'; fi
+            fi
+            if (( _cf_failed == 0 )) && ! _cf_target_clear_locked; then _cf_failed=1; _cf_stage='clear'; fi
+            # 05e1-M2: remove the binary first and the ownership
+            # marker only once the binary is gone: a failed binary
+            # removal in the same rm as the marker still deletes the
+            # marker, and the leftover binary can then never be
+            # removed again (the marker is the deletion gate). A
+            # failed marker removal is an incomplete cleanup: the
+            # binary is gone but the marker remains.
+            if (( _cf_failed == 0 )) && [[ -f /etc/ddr/.abox-cloudflared-owned ]]; then
+                if rm -f /usr/local/bin/cloudflared; then
+                    _cf_bin_removed=1
+                    rm -f /etc/ddr/.abox-cloudflared-owned 2>/dev/null || { _cf_failed=1; _cf_stage='marker'; }
+                else
+                    _cf_failed=1; _cf_stage='binary'
+                fi
+            fi
+            # L-07: only Argo's own state stays gated on a
+            # successful unit removal (a retry needs its token
+            # and state). Everything else is removed
+            # unconditionally below, outside the gate. The
+            # pending-restart record is Argo state too: a full
+            # cleanup drops it, so the next deploy starts clean.
+            if (( _cf_failed == 0 )); then
+                rm -f "$ARGO_STATE_FILE" "$ABOX_DIR/.argo-token" "$(_cf_restart_pending_path)" 2>/dev/null || true
+                # R37-03: a failed token/state removal must not
+                # be swallowed -- the success branches below only
+                # check _argo_rm_failed, so a leftover credential
+                # would be reported as cleaned.
+                if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" ]]; then
+                    _cf_failed=1; _cf_stage='token-state'
+                fi
+                # Round 4 (GPT round 3): the pending-restart record
+                # is Argo state too -- verify its removal instead of
+                # a best-effort rm with no check. A record that cannot
+                # be removed fails the cleanup as its own stage, so
+                # the next deploy does not replay work this cleanup
+                # owed.
+                if (( _cf_failed == 0 )) && [[ -e "$(_cf_restart_pending_path)" || -L "$(_cf_restart_pending_path)" ]]; then
+                    _cf_failed=1; _cf_stage='pending'
+                fi
+            fi
+            # Item 3: the recorded target is Argo state too: a full
+            # cleanup resets the next deploy to the pin. It was
+            # cleared above; verify it stayed cleared (no concurrent
+            # re-record) while the lock is still held.
+            if (( _cf_failed == 0 )) && [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                _cf_failed=1; _cf_stage='reappeared'
+            fi
+            if (( _cf_failed == 1 )); then
+                # Restore the recorded target when it was cleared
+                # above (stages after 'clear'); 'backup'/'clear'
+                # never removed it. A target that reappeared is a
+                # concurrent writer's NEW target and is left in
+                # place, never overwritten with the old backup --
+                # this is checked here for every failure stage, not
+                # only for the 'reappeared' stage itself. When the
+                # restore itself fails, the backup is KEPT (never
+                # deleted) and its path goes into the message: it
+                # is the only recovery copy of the recorded target.
+                if [[ "$_cf_stage" != 'clear' && "$_cf_stage" != 'backup' ]]; then
+                    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                        _cf_restore='reappeared'
+                    elif [[ -n "$_cf_target_bak" ]]; then
+                        if _cf_target_restore "$_cf_target_bak"; then _cf_restore='ok'; else _cf_restore='failed'; fi
+                    fi
+                fi
+                case "$_cf_restore" in
+                    ok) _cf_restore_note=' The recorded target was restored.' ;;
+                    failed) _cf_restore_note=" The recorded target was cleared and could NOT be restored; the backup is kept at ${_cf_target_bak}." ;;
+                    reappeared) _cf_restore_note=' A new target was recorded concurrently and was left in place.' ;;
+                    *) _cf_restore_note=' (No recorded target existed.)' ;;
+                esac
+                if [[ "$_cf_restore" != 'failed' ]]; then
+                    [[ -n "$_cf_target_bak" ]] && rm -f -- "$_cf_target_bak" 2>/dev/null || true
+                fi
+                _cf_lock_release
+                case "$_cf_stage" in
+                    backup)
+                        msg "${YELLOW}[!] Argo target backup failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+                        ;;
+                    clear)
+                        msg "${YELLOW}[!] Argo target removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+                        ;;
+                    binary)
+                        msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker, the token and Argo state for retry.${_cf_restore_note}${NC}"
+                        ;;
+                    marker)
+                        msg "${YELLOW}[!] Removed the cloudflared binary but failed to remove its ownership marker; keeping the token and Argo state for retry.${_cf_restore_note}${NC}"
+                        ;;
+                    token-state)
+                        if (( _cf_bin_removed == 1 )); then
+                            msg "${YELLOW}[!] Argo token/state removal failed; the leftover token/state is kept for retry. The cloudflared binary and marker were already removed.${_cf_restore_note}${NC}"
+                        else
+                            msg "${YELLOW}[!] Argo token/state removal failed; the leftover token/state is kept for retry. The cloudflared binary was kept (no ownership marker).${_cf_restore_note}${NC}"
+                        fi
+                        ;;
+                    reappeared)
+                        msg "${YELLOW}[!] Argo target file reappeared during cleanup; the cleanup is reported incomplete so the leftover state can be retried.${_cf_restore_note}${NC}"
+                        ;;
+                    pending)
+                        msg "${YELLOW}[!] Failed to remove the Argo pending-restart record; the record was kept for retry.${_cf_restore_note}${NC}"
+                        ;;
+                esac
+                _argo_rm_failed=1
+            else
+                [[ -n "$_cf_target_bak" ]] && rm -f -- "$_cf_target_bak" 2>/dev/null || true
+                _cf_lock_release
+            fi
         fi
     fi
     # L-07: the non-Argo runtime state leaves the Argo failure gate as
@@ -5722,15 +5821,16 @@ check_virgin_state() {
     # R12C11-02: cloudflared is deleted only when A-Box ownership is recorded
     # and no Wallos cftunnel consumer remains; a foreign binary is kept.
     if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
-        # 05e1-M2: binary first, marker only once the binary is gone
-        # (same reason as the do_cleanup block).
-        if rm -f /usr/local/bin/cloudflared; then
-            rm -f /etc/ddr/.abox-cloudflared-owned || true
-            # Item 3: a full reset drops the recorded target with the
-            # binary, so the next deploy starts from the pin.
-            _cf_target_clear || die 'Failed to clear the cloudflared version target; aborting the reset so the target is not left stale.'
-        else
-            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        # Q4-2: the target is cleared first, under the same lock hold
+        # as the binary removal (see _cf_remove_owned_binary); a
+        # failed clear leaves the binary intact instead of stranding
+        # a stale target, and a failed binary removal restores the
+        # target. Item 3: a full reset drops the recorded target with
+        # the binary, so the next deploy starts from the pin.
+        if ! _cf_remove_owned_binary; then
+            local _cf_die_msg='Failed to remove the cloudflared binary and its recorded target; aborting the reset so the target is not left stale.'
+            [[ -n "${_CF_TARGET_RESTORE_BACKUP:-}" ]] && _cf_die_msg+=" The recorded target backup is kept at ${_CF_TARGET_RESTORE_BACKUP}."
+            die "$_cf_die_msg"
         fi
     fi
     rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true; path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'

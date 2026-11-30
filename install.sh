@@ -10758,12 +10758,48 @@ tr_msg() {
         fa:cf_downgrade_refuse) echo 'کاهش نسخه cloudflared رد شد: نسخه نصب‌شده %s، هدف %s (منبع: %s). هیچ فایل باینری دانلود یا جایگزین نشد. برای حفظ نسخه نصب‌شده، آن را بررسی و صریح ثبت کنید؛ برای کاهش عمدی نسخه، از جریان بازگشت صریح استفاده کنید.' ;;
         zh-tw:cf_downgrade_refuse) echo '拒絕降級 cloudflared：已裝 %s，目標 %s（來源：%s）。未下載或替換二進位。若要保留已裝版本，請驗證並明確登記；若確需降級，請走明確回退流程。' ;;
         ja:cf_downgrade_refuse) echo 'cloudflared のダウングレードを拒否します：インストール済み %s、目標 %s（取得元：%s）。バイナリはダウンロードも置換もしていません。インストール済みバージョンを維持するには、検証して明示的に登録してください。意図的にダウングレードする場合は、明示的なロールバック手順を使用してください。' ;;
-        zh:cf_installed_unparsable) echo '无法判定已装 cloudflared 版本（--version 输出无法解析），将按目标版本继续安装。' ;;
-        en:cf_installed_unparsable) echo 'Cannot determine the installed cloudflared version (unparsable --version output); continuing with the target version.' ;;
-        ru:cf_installed_unparsable) echo 'Не удалось определить установленную версию cloudflared (неразбираемый вывод --version); продолжение с целевой версией.' ;;
-        fa:cf_installed_unparsable) echo 'نسخه نصب‌شده cloudflared قابل تشخیص نیست (خروجی --version قابل تجزیه نیست)؛ ادامه با نسخه هدف.' ;;
-        zh-tw:cf_installed_unparsable) echo '無法判定已裝 cloudflared 版本（--version 輸出無法解析），將按目標版本繼續安裝。' ;;
-        ja:cf_installed_unparsable) echo 'インストール済み cloudflared のバージョンを判定できません（--version 出力が解析不能）。目標バージョンで続行します。' ;;
+        zh:cf_compare_fail) echo '无法比较已装 cloudflared 版本 %s 与目标版本 %s，拒绝替换二进制。' ;;
+        en:cf_compare_fail) echo 'Cannot compare the installed cloudflared version %s with the target version %s; refusing to replace the binary.' ;;
+        ru:cf_compare_fail) echo 'Не удалось сравнить установленную версию cloudflared %s с целевой версией %s; замена бинарного файла отклонена.' ;;
+        fa:cf_compare_fail) echo 'مقایسه نسخه نصب‌شده cloudflared %s با نسخه هدف %s ممکن نیست؛ جایگزینی فایل باینری رد می‌شود.' ;;
+        zh-tw:cf_compare_fail) echo '無法比較已裝 cloudflared 版本 %s 與目標版本 %s，拒絕替換二進位。' ;;
+        ja:cf_compare_fail) echo 'インストール済み cloudflared バージョン %s と目標バージョン %s を比較できません。バイナリの置換を拒否します。' ;;
+        zh:cf_register_unknown) echo '登记拒绝：已装 cloudflared 二进制与任何可信摘要均不匹配（未知版本或已被篡改），不会将其登记为目标，也不会执行它。' ;;
+        en:cf_register_unknown) echo 'Registration refused: the installed cloudflared binary matches no trusted digest (unknown version or tampered); it will not be registered as the target and was not executed.' ;;
+        ru:cf_register_unknown) echo 'Регистрация отклонена: установленный бинарный файл cloudflared не совпадает ни с одним доверенным дайджестом (неизвестная версия или подмена); он не будет зарегистрирован как цель и не был запущен.' ;;
+        fa:cf_register_unknown) echo 'ثبت رد شد: فایل باینری نصب‌شده cloudflared با هیچ خلاصه معتبری مطابقت ندارد (نسخه ناشناخته یا دستکاری‌شده)؛ به‌عنوان هدف ثبت نمی‌شود و اجرا هم نشده است.' ;;
+        zh-tw:cf_register_unknown) echo '登記拒絕：已裝 cloudflared 二進位與任何可信摘要均不相符（未知版本或已被竄改），不會將其登記為目標，也不會執行它。' ;;
+        ja:cf_register_unknown) echo '登録を拒否します：インストール済み cloudflared バイナリが信頼できるダイジェストと一致しません（不明なバージョンまたは改ざん）。目標として登録せず、実行もしませんでした。' ;;
+        zh:cf_installed_unparsable) echo '无法判定已装 cloudflared 版本（--version 输出无法解析），拒绝替换该未经核实的二进制。请手动移除它并重新安装钉版。' ;;
+        en:cf_installed_unparsable) echo 'Cannot determine the installed cloudflared version (unparsable --version output); refusing to replace the unverified binary. Remove it manually and reinstall the pinned release.' ;;
+        ru:cf_installed_unparsable) echo 'Не удалось определить установленную версию cloudflared (неразбираемый вывод --version); замена непроверенного бинарного файла отклонена. Удалите его вручную и переустановите закреплённый релиз.' ;;
+        fa:cf_installed_unparsable) echo 'نسخه نصب‌شده cloudflared قابل تشخیص نیست (خروجی --version قابل تجزیه نیست)؛ جایگزینی فایل باینری تأییدنشده رد می‌شود. آن را به‌صورت دستی حذف و نسخه ثابت را دوباره نصب کنید.' ;;
+        zh-tw:cf_installed_unparsable) echo '無法判定已裝 cloudflared 版本（--version 輸出無法解析），拒絕替換該未經核實的二進位。請手動移除它並重新安裝釘版。' ;;
+        ja:cf_installed_unparsable) echo 'インストール済み cloudflared のバージョンを判定できません（--version 出力が解析不能）。未検証のバイナリの置換を拒否します。手動で削除し、固定版を再インストールしてください。' ;;
+        zh:cf_upa_restart_digest) echo '已装 cloudflared %s 的摘要与可信值不符，跳过隧道重启。请先验证或重新安装该二进制。' ;;
+        en:cf_upa_restart_digest) echo 'Installed cloudflared %s does not match its trusted digest; skipping the tunnel restart. Verify or reinstall the binary first.' ;;
+        ru:cf_upa_restart_digest) echo 'Установленный cloudflared %s не совпадает с доверенным дайджестом; перезапуск туннелей пропущен. Сначала проверьте или переустановите бинарный файл.' ;;
+        fa:cf_upa_restart_digest) echo 'cloudflared نصب‌شده %s با خلاصه معتبر مطابقت ندارد؛ راه‌اندازی مجدد تونل‌ها رد شد. ابتدا فایل باینری را بررسی یا دوباره نصب کنید.' ;;
+        zh-tw:cf_upa_restart_digest) echo '已裝 cloudflared %s 的摘要與可信值不符，跳過隧道重啟。請先驗證或重新安裝該二進位。' ;;
+        ja:cf_upa_restart_digest) echo 'インストール済み cloudflared %s が信頼できるダイジェストと一致しません。トンネルの再起動をスキップします。まずバイナリを検証または再インストールしてください。' ;;
+        zh:cf_upa_restart_unverified) echo '已装 cloudflared %s 无法对照可信表验证，跳过隧道重启并回报失败。请先验证或重新安装该二进制。' ;;
+        en:cf_upa_restart_unverified) echo 'Installed cloudflared %s cannot be verified against the trusted table; skipping the tunnel restart and reporting failure. Verify or reinstall the binary first.' ;;
+        ru:cf_upa_restart_unverified) echo 'Установленный cloudflared %s невозможно проверить по доверенной таблице; перезапуск туннелей пропущен, обновление завершено с ошибкой. Сначала проверьте или переустановите бинарный файл.' ;;
+        fa:cf_upa_restart_unverified) echo 'cloudflared نصب‌شده %s را نمی‌توان با جدول معتبر بررسی کرد؛ راه‌اندازی مجدد تونل‌ها رد شد و به‌روزرسانی با خطا گزارش می‌شود. ابتدا فایل باینری را بررسی یا دوباره نصب کنید.' ;;
+        zh-tw:cf_upa_restart_unverified) echo '已裝 cloudflared %s 無法對照可信表驗證，跳過隧道重啟並回報失敗。請先驗證或重新安裝該二進位。' ;;
+        ja:cf_upa_restart_unverified) echo 'インストール済み cloudflared %s を信頼できる表と照合できません。トンネルの再起動をスキップし、更新を失敗として報告します。まずバイナリを検証または再インストールしてください。' ;;
+        zh:cf_upa_restart_pending_bad) echo '待处理的 cloudflared 重启记录 %s 无效或无法读取，跳过隧道重启并回报失败。请检查或删除该记录后重试。' ;;
+        en:cf_upa_restart_pending_bad) echo 'The pending cloudflared restart record %s is invalid or unreadable; skipping the tunnel restart and reporting failure. Inspect or remove the record, then retry.' ;;
+        ru:cf_upa_restart_pending_bad) echo 'Запись об отложенном перезапуске cloudflared %s недействительна или недоступна для чтения; перезапуск туннелей пропущен, обновление завершено с ошибкой. Проверьте или удалите запись и повторите попытку.' ;;
+        fa:cf_upa_restart_pending_bad) echo 'سابقه راه‌اندازی مجدد معلق cloudflared در %s نامعتبر است یا خوانده نمی‌شود؛ راه‌اندازی مجدد تونل‌ها رد شد و به‌روزرسانی با خطا گزارش می‌شود. سابقه را بررسی یا حذف کنید و دوباره تلاش کنید.' ;;
+        zh-tw:cf_upa_restart_pending_bad) echo '待處理的 cloudflared 重啟記錄 %s 無效或無法讀取，跳過隧道重啟並回報失敗。請檢查或刪除該記錄後重試。' ;;
+        ja:cf_upa_restart_pending_bad) echo '保留中の cloudflared 再起動記録 %s が無効か読み取れません。トンネルの再起動をスキップし、更新を失敗として報告します。記録を確認または削除してから再試行してください。' ;;
+        zh:cf_upa_restart_pending_fail) echo '无法保存待处理的 cloudflared 重启记录 %s，重试状态未知，回报失败。请检查该记录后重试。' ;;
+        en:cf_upa_restart_pending_fail) echo 'The pending cloudflared restart record %s could not be saved; the retry state is unknown, reporting failure. Inspect the record, then retry.' ;;
+        ru:cf_upa_restart_pending_fail) echo 'Не удалось сохранить запись об отложенном перезапуске cloudflared %s; состояние повторной попытки неизвестно, обновление завершено с ошибкой. Проверьте запись и повторите попытку.' ;;
+        fa:cf_upa_restart_pending_fail) echo 'سابقه راه‌اندازی مجدد معلق cloudflared در %s ذخیره نشد؛ وضعیت تلاش مجدد نامشخص است و به‌روزرسانی با خطا گزارش می‌شود. سابقه را بررسی کنید و دوباره تلاش کنید.' ;;
+        zh-tw:cf_upa_restart_pending_fail) echo '無法儲存待處理的 cloudflared 重啟記錄 %s，重試狀態未知，回報失敗。請檢查該記錄後重試。' ;;
+        ja:cf_upa_restart_pending_fail) echo '保留中の cloudflared 再起動記録 %s を保存できませんでした。再試行の状態が不明なため、更新を失敗として報告します。記録を確認してから再試行してください。' ;;
         zh:cf_override_below_pin) echo '目标文件版本 %s 低于编译期钉版 %s，已忽略该目标，改用钉版。' ;;
         en:cf_override_below_pin) echo 'Target file version %s is below the compile-time pin %s; ignoring the override and using the pin.' ;;
         ru:cf_override_below_pin) echo 'Версия из файла цели %s ниже пина времени компиляции %s; переопределение проигнорировано, используется пин.' ;;
@@ -35139,6 +35175,9 @@ ABOX_CF_BIN='/usr/local/bin/cloudflared'
 ABOX_CF_OWNED_FILE='/etc/ddr/.abox-cloudflared-owned'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281'
+# Versions with a vetted digest (Q4-4): _cf_identify_by_digest matches a
+# binary's bytes against this list. Keep in sync with _cf_trusted_sha256.
+CLOUDFLARED_KNOWN_VERSIONS='2026.10.2 2026.11.2'
 
 # Trusted SHA-256 for (version, arch). Prints the digest, rc 0; rc 1 when
 # the version has no vetted entry -- callers must refuse, never proceed
@@ -35179,16 +35218,27 @@ _cf_state_lock_file() {
 }
 _cf_lock_acquire() {
     if [[ -n "${_CF_STATE_LOCK_FD:-}" ]] && [[ -e "/proc/$$/fd/${_CF_STATE_LOCK_FD}" ]]; then return 0; fi
+    # Q4-3: the lock path honours the same safety checks as the
+    # version-file read: refuse a symlinked state dir or a symlinked
+    # lock leaf, and open append-only so a leaf swapped in between the
+    # check and the open cannot be truncated before flock runs.
+    _cf_state_dir_prepare || return 1
     local _lock_file
     _lock_file=$(_cf_state_lock_file)
-    exec {_CF_STATE_LOCK_FD}>"$_lock_file" || return 1
+    [[ ! -L "$_lock_file" ]] || return 1
+    exec {_CF_STATE_LOCK_FD}>>"$_lock_file" || return 1
+    [[ ! -L "$_lock_file" ]] || { exec {_CF_STATE_LOCK_FD}>&-; _CF_STATE_LOCK_FD=''; return 1; }
     flock -n "$_CF_STATE_LOCK_FD" || { exec {_CF_STATE_LOCK_FD}>&-; _CF_STATE_LOCK_FD=''; return 1; }
     return 0
 }
 _cf_lock_release() {
     [[ -n "${_CF_STATE_LOCK_FD:-}" ]] || return 0
     flock -u "$_CF_STATE_LOCK_FD" 2>/dev/null || true
-    exec {_CF_STATE_LOCK_FD}>&- 2>/dev/null || true
+    # Q4-1: close ONLY the lock fd. A bare `exec ... >&- 2>/dev/null`
+    # redirects the whole shell's stderr to /dev/null permanently
+    # (both redirections apply to the current shell), so the
+    # `2>/dev/null` must never ride on this exec.
+    exec {_CF_STATE_LOCK_FD}>&- || true
     _CF_STATE_LOCK_FD=''
     return 0
 }
@@ -35198,6 +35248,21 @@ _cf_lock_release() {
 # malformed, multi-line, empty, unreadable, or under a symlinked dir).
 # Never coerces whitespace or joins lines: a damaged file is an error,
 # not a fallback.
+# _cf_sha256_file: print the SHA-256 of $1 on stdout, rc 0; rc 1 on
+# any failure. Unlike `got=$(sha256sum ... | awk ...)` this checks
+# the hash command's OWN exit status AND validates the output is a
+# 64-hex digest, so a failing hash that still emits a matching field
+# can never authorize a staged binary (Q4-10). All digest
+# computations in this file go through it.
+_cf_sha256_file() {
+    local _out='' _digest=''
+    _out=$(sha256sum "$1" 2>/dev/null) || return 1
+    _digest=${_out%% *}
+    [[ "$_digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$_digest"
+    return 0
+}
+
 _cf_read_target() {
     [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 1
     local _dir
@@ -35205,14 +35270,35 @@ _cf_read_target() {
     [[ ! -L "$_dir" ]] || return 2
     [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 2
     [[ -r "$ABOX_CF_VERSION_FILE" ]] || return 2
-    local _line='' _n=0 _v=''
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _n=$((_n + 1))
-        [[ "$_n" == 1 ]] || return 2
-        [[ "$_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
-        _v="$_line"
-    done < "$ABOX_CF_VERSION_FILE"
-    [[ "$_n" == 1 ]] || return 2
+    # Q4-9 (round 4, GPT round 3): ONE bounded snapshot, byte-validated
+    # AND parsed from the same bytes. The round-3 size check did NOT
+    # bound the read: wc and od are separate opens, so a file that
+    # grows (or is replaced) between them is read unbounded by od, and
+    # an over-1-KiB grammatically valid version could be returned. The
+    # bound is now enforced on the CAPTURED bytes themselves: head
+    # delivers at most 1025 bytes into the pipe, and a capture of all
+    # 1025 means the file holds more than the 1 KiB a version record
+    # may hold, so it is refused. od prints one hex pair per byte; the
+    # compacted string must segment entirely into allowed codes (3x
+    # digits, 2e '.', 0a newline) -- the ^ anchor forces the true byte
+    # alignment, so a disallowed byte (NUL, CR, high byte, ...) can
+    # never hide in a misaligned pairing. The version is then decoded
+    # from the SAME hex, so no second read can observe a different
+    # file (the old validate-then-read split checked one read and
+    # parsed another).
+    local _cf_hex='' _cf_compact='' _i=0 _pair='' _c='' _v=''
+    _cf_hex=$(head -c 1025 -- "$ABOX_CF_VERSION_FILE" 2>/dev/null | LC_ALL=C od -An -tx1 -v 2>/dev/null) || return 2
+    _cf_compact=${_cf_hex//[[:space:]]/}
+    (( ${#_cf_compact} <= 2048 )) || return 2
+    [[ "$_cf_compact" =~ ^(3[0-9])+2e(3[0-9])+2e(3[0-9])+(0a)?$ ]] || return 2
+    while (( _i < ${#_cf_compact} )); do
+        _pair=${_cf_compact:_i:2}
+        [[ "$_pair" == '0a' ]] && break
+        printf -v _c "\\x$_pair"
+        _v+="$_c"
+        _i=$((_i + 2))
+    done
+    [[ "$_v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
     printf '%s' "$_v"
 }
 
@@ -35229,7 +35315,11 @@ _cf_effective_target() {
         return 0
     fi
     if (( _rc == 2 )); then return 1; fi
+    # Q4-5: fail closed. A comparator error (or an unrecognised result)
+    # must never read as "no downgrade": only an explicit -1/0/1 may
+    # drive the decision below.
     _cmp=$(core_version_compare "$_ov" "$CLOUDFLARED_VERSION") || return 1
+    case "$_cmp" in -1|0|1) ;; *) return 1 ;; esac
     if [[ "$_cmp" == '-1' ]]; then
         msg "$(tprintf cf_override_below_pin "$_ov" "$CLOUDFLARED_VERSION")" >&2
         printf '%s %s' "$CLOUDFLARED_VERSION" 'pin'
@@ -35253,15 +35343,134 @@ _cf_target_set() { # $1=version
 }
 
 # Remove the recorded target (full uninstall / full cleanup only).
-# No-op when nothing is recorded. Acquires the state lock itself.
-# rc 0 removed-or-absent, 1 on failure (lock busy or removal unverified).
+# The lock is ALWAYS taken first -- even when no target is recorded --
+# so a concurrent first update cannot commit a target after this call
+# observed "nothing to clear" (Q4-2). Callers that also remove the
+# binary must use _cf_target_clear_locked + _cf_remove_owned_binary
+# under one lock hold instead of calling this and then deleting.
+# rc 0 removed-or-absent, 1 on failure (lock busy, unsafe dir, or
+# removal unverified).
 _cf_target_clear() {
-    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
     _cf_lock_acquire || return 1
-    rm -f -- "$ABOX_CF_VERSION_FILE" || { _cf_lock_release; return 1; }
-    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then _cf_lock_release; return 1; fi
+    _cf_target_clear_locked
+    local _rc=$?
     _cf_lock_release
+    return "$_rc"
+}
+
+# Clear the target with the state lock ALREADY held by the caller.
+# Refuses a symlinked state dir (via _cf_state_dir_prepare) and a
+# symlinked target leaf instead of unlinking through them (Q4-3).
+_cf_target_clear_locked() {
+    _cf_state_dir_prepare || return 1
+    [[ ! -L "$ABOX_CF_VERSION_FILE" ]] || return 1
+    [[ -e "$ABOX_CF_VERSION_FILE" ]] || return 0
+    rm -f -- "$ABOX_CF_VERSION_FILE" || return 1
+    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then return 1; fi
     return 0
+}
+
+# Back up the recorded target's RAW bytes (even a malformed target)
+# to a temp file, for restore-on-failure by _cf_remove_owned_binary
+# and do_cleanup. Prints the temp path, or nothing when no target
+# exists; rc 1 when a target exists but could not be copied. The
+# caller owns the temp file and removes it when done. Callers must
+# hold the state lock: the copy is only meaningful under it.
+# Round 4 (GPT round 3): the copy itself is bounded. The round-3 wc
+# precheck did not bind the copy: a file that grows between the wc and
+# the cp is copied unbounded. head now delivers at most 1025 bytes,
+# and a capture of all 1025 means the file holds more than the 1 KiB
+# a version record may hold, so the backup is refused instead of
+# copying an unbounded file. (The pre-copy type check still refuses
+# anything but a regular, non-symlink file BEFORE copying -- cp would
+# follow a symlink and a FIFO could block the copy while the lock is
+# held.)
+_cf_target_backup() {
+    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
+    [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 1
+    local _bak='' _copied=''
+    _bak=$(mktemp /tmp/A-Box-cf-target-bak.XXXXXX) || return 1
+    head -c 1025 -- "$ABOX_CF_VERSION_FILE" > "$_bak" 2>/dev/null || { rm -f -- "$_bak"; return 1; }
+    _copied=$(stat -c %s -- "$_bak" 2>/dev/null) || { rm -f -- "$_bak"; return 1; }
+    [[ "$_copied" =~ ^[0-9]+$ ]] || { rm -f -- "$_bak"; return 1; }
+    (( _copied <= 1024 )) || { rm -f -- "$_bak"; return 1; }
+    printf '%s' "$_bak"
+    return 0
+}
+
+# Path of the target backup kept when a restore failed (see
+# _cf_remove_owned_binary); empty otherwise. The file is the only
+# recovery copy of the recorded target, so it is never deleted on
+# that path -- the caller reports it to the operator.
+_CF_TARGET_RESTORE_BACKUP=''
+
+# Restore the recorded target from a backup made by
+# _cf_target_backup (raw bytes, mode 0600, atomic rename). rc 0 ok,
+# 1 on failure (missing backup, or the atomic commit refused). An
+# existing backup containing zero bytes is valid recovery data for
+# an empty target -- only a MISSING backup is a failure.
+_cf_target_restore() {
+    [[ -n "${1:-}" && -f "$1" ]] || return 1
+    install_file_atomically "$1" "$ABOX_CF_VERSION_FILE" 600
+}
+
+# Remove an A-Box-owned cloudflared binary together with its recorded
+# target, under one state-lock hold. The target is backed up (raw
+# bytes) and cleared FIRST, and the binary is removed only after the
+# clear succeeds, so a failed clear leaves the binary (and the
+# ownership marker) intact for retry (Q4-2). When the binary removal
+# itself fails, the recorded target is restored byte-for-byte -- even
+# a MALFORMED target, whose parsed version was lost before -- so the
+# next install still honours it instead of silently falling back to
+# the pin; the restore is skipped if a target reappeared meanwhile
+# (a concurrent writer's new target must never be overwritten with
+# the old backup). A failed marker removal is an incomplete removal
+# (rc 1): with the marker still present, a foreign binary later
+# placed at the same path would be mistaken for A-Box-owned. When
+# the restore itself fails, the backup is KEPT and its path is
+# recorded in _CF_TARGET_RESTORE_BACKUP for the caller to report --
+# deleting it would destroy the only recovery copy. A successful
+# removal also invalidates the pending-restart record under the same
+# lock hold, so no later install replays work this one owed. rc 0 ok, 1 on
+# failure (lock busy, backup/clear failed, binary removal failed, or
+# marker removal failed).
+_cf_remove_owned_binary() {
+    local _bak=''
+    _CF_TARGET_RESTORE_BACKUP=''
+    _cf_lock_acquire || return 1
+    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+        _bak=$(_cf_target_backup) || _bak=''
+        if [[ -z "$_bak" ]]; then _cf_lock_release; return 1; fi
+    fi
+    if ! _cf_target_clear_locked; then _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1; fi
+    if rm -f -- "$ABOX_CF_BIN"; then
+        if rm -f -- "$ABOX_CF_OWNED_FILE"; then
+            # Round 4 (GPT round 3): the installation is gone, so its
+            # pending-restart record dies with it, under the same lock
+            # hold -- a stale record would make a later reinstall
+            # replay work the old installation owed. A record that
+            # cannot be removed fails the removal visibly (rc 1)
+            # instead of certifying a clean removal with stale retry
+            # state behind; the binary, target and marker are already
+            # gone, so a retry only re-attempts this last step.
+            if rm -f -- "$(_cf_restart_pending_path)" 2>/dev/null; then
+                _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 0
+            fi
+            _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
+        fi
+        _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
+    fi
+    if [[ -n "$_bak" && ! -e "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
+        if _cf_target_restore "$_bak" 2>/dev/null; then
+            rm -f -- "$_bak" 2>/dev/null || true
+        else
+            _CF_TARGET_RESTORE_BACKUP="$_bak"
+        fi
+    elif [[ -n "$_bak" ]]; then
+        rm -f -- "$_bak" 2>/dev/null || true
+    fi
+    _cf_lock_release
+    return 1
 }
 
 # Installed binary's self-reported version. Prints it, rc 0; rc 1 when
@@ -35290,39 +35499,171 @@ _cf_staged_reports() { # $1=path $2=version
 _cf_register_current() { # $1=installed-version $2=arch
     local _want='' _got=''
     _want=$(_cf_trusted_sha256 "$1" "$2") || return 1
-    _got=$(sha256sum "$ABOX_CF_BIN" 2>/dev/null | awk '{print $1}')
+    # Q4-10: an empty digest never equals anything. With an empty
+    # trusted constant AND a failing sha256sum, both sides were empty
+    # and `[[ "$_got" == "$_want" ]]` succeeded, recording a target
+    # for unauthenticated bytes. Either side empty is a refusal; the
+    # digest itself comes from _cf_sha256_file, which also refuses a
+    # hash command that fails (even one that still emits a matching
+    # field) or returns a malformed digest.
+    [[ -n "$_want" ]] || return 1
+    _got=$(_cf_sha256_file "$ABOX_CF_BIN") || return 2
     [[ "$_got" == "$_want" ]] || return 2
     _cf_target_set "$1" || return 3
     return 0
+}
+
+# Identify the installed binary's version purely from its bytes: hash
+# it and match the digest against the vetted table. NEVER executes the
+# candidate, so an unauthenticated binary cannot run during
+# registration (Q4-4). Prints the version, rc 0; rc 1 when no trusted
+# entry matches (unknown version or tampered bytes) or the digest
+# cannot be computed.
+_cf_identify_by_digest() { # $1=arch
+    local _digest='' _ver='' _want=''
+    [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]] || return 1
+    _digest=$(_cf_sha256_file "$ABOX_CF_BIN") || return 1
+    for _ver in $CLOUDFLARED_KNOWN_VERSIONS; do
+        _want=$(_cf_trusted_sha256 "$_ver" "$1" 2>/dev/null) || continue
+        [[ -n "$_want" && "$_digest" == "$_want" ]] || continue
+        printf '%s' "$_ver"
+        return 0
+    done
+    return 1
 }
 
 # Unit path for a managed cloudflared unit. ABOX_CF_UNIT_DIR overrides
 # the init-system dirs (self-test seam); production always uses the real
 # dirs. $1=name -> prints the path.
 _cf_unit_path() { # $1=name
-    if [[ -n "${ABOX_CF_UNIT_DIR:-}" ]]; then printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+    if [[ -n "${ABOX_CF_UNIT_DIR:-}" ]]; then
+        # Q4-7 (round 3): under systemd the real unit file carries
+        # the .service suffix, so it wins when present; a bare name
+        # is used only when no .service file exists (old fixtures /
+        # OpenRC runscripts). A bare entry must never shadow the
+        # real systemd unit in production.
+        if [[ "${INIT_SYS:-}" == 'systemd' && -f "$ABOX_CF_UNIT_DIR/$1.service" ]]; then printf '%s/%s.service' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+        if [[ -e "$ABOX_CF_UNIT_DIR/$1" ]]; then printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then printf '%s/%s.service' "$ABOX_CF_UNIT_DIR" "$1"; else printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; fi
+        return 0
+    fi
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then printf '%s' "/etc/systemd/system/${1}.service"; else printf '%s' "/etc/init.d/${1}"; fi
 }
 
 # Restart every A-Box-managed cloudflared unit that is currently active,
 # so a new binary takes over. Units are NOT rewritten here (this branch
 # carries no protocol state; a binary-only upgrade changes no args) and
-# stopped units are never started. rc 0 >=1 restarted, 1 restart failed,
-# 2 nothing managed+active.
+# stopped units are never started. Q4-6: every unit is attempted even
+# when an earlier restart failed; the failures are collected and the
+# overall result is reported at the end. rc 0 >=1 restarted with no
+# failure, 1 >=1 restart failed, 2 nothing managed+active.
+# Restart eligibility for one managed unit: currently active, or
+# FAILED under systemd. A unit that died mid-restart must be retried
+# on the next upa (Q4-6: `systemctl restart` failing usually leaves
+# the unit failed, and a retry that only restarts active units would
+# skip it forever); a deliberately stopped unit -- inactive, not
+# failed -- is never started. OpenRC has no failed-state query, so
+# it stays active-only there.
+_cf_unit_restart_eligible() { # $1=name
+    argo_unit_active "$1" 2>/dev/null && return 0
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        systemctl is-failed --quiet "$1" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+# Units whose restart failed in the most recent
+# _cf_restart_managed_units call (space-separated). upa records them
+# in the pending file so a retry can finish exactly that work instead
+# of bouncing every healthy tunnel on every already-current run.
+_CF_RESTART_FAILED=''
+
+# Path of the pending-restart record, next to the version file (so
+# test harnesses that relocate the state dir get a relocated record
+# too). The record is only read/written under the state lock.
+_cf_restart_pending_path() {
+    printf '%s/.abox-cf-restart-pending' "$(dirname -- "$ABOX_CF_VERSION_FILE")"
+}
+
+# Read the pending-restart record: print the pending unit names
+# (space-separated) on stdout. The record is validated IN FULL
+# before ANY name is emitted, so a malformed record can never be
+# mistaken for a partial one. Missing reads as empty (rc 0, no
+# output): no record means no pending work. Anything else that is
+# not a readable regular file, or any content that is not a short
+# list of known managed names (at most 8 lines, each at most 64
+# bytes, no duplicates), is a refusal (rc 1, nothing printed): an
+# existing record that cannot be trusted must fail visibly, never
+# certify completion as "nothing pending".
+_cf_restart_pending_read() {
+    local _path='' _line='' _names='' _n=0
+    _path=$(_cf_restart_pending_path)
+    [[ -e "$_path" || -L "$_path" ]] || return 0
+    [[ -f "$_path" && ! -L "$_path" && -r "$_path" ]] || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _n=$((_n + 1))
+        (( _n <= 8 )) || return 1
+        (( ${#_line} <= 64 )) || return 1
+        case "$_line" in
+            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) ;;
+            *) return 1 ;;
+        esac
+        case " $_names " in
+            *" $_line "*) ;;
+            *) _names+="$_line " ;;
+        esac
+    done < "$_path"
+    printf '%s' "$_names"
+    return 0
+}
+
+# Persist the failed units from _CF_RESTART_FAILED (one name per
+# line, mode 0600, atomic rename); with no failures the record is
+# removed, so a later retry restarts nothing. Caller must hold the
+# state lock. A removal that fails is reported (rc 1), not masked:
+# a stale record would bounce an already-restarted tunnel on later
+# runs, so the caller must fail visibly instead of certifying the
+# retry state it could not persist.
+_cf_restart_pending_save() {
+    local _path='' _tmp=''
+    _path=$(_cf_restart_pending_path)
+    if [[ -z "${_CF_RESTART_FAILED// }" ]]; then
+        rm -f -- "$_path" 2>/dev/null || return 1
+        return 0
+    fi
+    _tmp=$(mktemp /tmp/A-Box-cf-restart-pending.XXXXXX) || return 1
+    printf '%s\n' $_CF_RESTART_FAILED > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$_path" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+    return 0
+}
+
 _cf_restart_managed_units() {
-    local _name='' _unit='' _restarted=0
-    for _name in argo-vmess argo-vless argo abox-wallos-cftunnel; do
+    local _name='' _unit='' _restarted=0 _failed=0
+    _CF_RESTART_FAILED=''
+    local _targets=''
+    # With arguments, restart only those units (the pending-restart
+    # retry); without, restart every managed unit. Unknown names are
+    # never attempted: the pending record is attacker-writable only
+    # to the extent the state dir is, and a tampered record must not
+    # restart an arbitrary unit.
+    if (( $# > 0 )); then _targets="$*"; else _targets='argo-vmess argo-vless argo abox-wallos-cftunnel'; fi
+    for _name in $_targets; do
+        case "$_name" in
+            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) ;;
+            *) continue ;;
+        esac
         _unit=$(_cf_unit_path "$_name")
         [[ -f "$_unit" && ! -L "$_unit" ]] || continue
         grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
-        argo_unit_active "$_name" 2>/dev/null || continue
+        _cf_unit_restart_eligible "$_name" || continue
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-            systemctl restart "$_name" >/dev/null 2>&1 || return 1
+            if systemctl restart "$_name" >/dev/null 2>&1; then _restarted=1; else _failed=1; _CF_RESTART_FAILED+="$_name "; fi
         else
-            rc-service "$_name" restart >/dev/null 2>&1 9>&- 10>&- || return 1
+            if rc-service "$_name" restart >/dev/null 2>&1 9>&- 10>&-; then _restarted=1; else _failed=1; _CF_RESTART_FAILED+="$_name "; fi
         fi
-        _restarted=1
     done
+    (( _failed == 1 )) && return 1
     (( _restarted == 1 )) && return 0
     return 2
 }
@@ -35391,8 +35732,14 @@ install_cloudflared() {
     _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
     read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
     _cf_installed=$(_cf_installed_version); _cf_installed_rc=$?
+    # Q4-5: an installed binary whose version cannot be determined is
+    # EXPLICITLY refused (fail closed), never silently replaced. The
+    # operator removes the unverifiable binary and reinstalls the
+    # pinned release. (Choice recorded per the Q4 verdict: explicit
+    # refusal, not an interactive confirmation, because this path
+    # also runs non-interactively.)
     if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" != 0 ]]; then
-        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
+        die "$(tr_msg cf_installed_unparsable)"
     fi
     if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" == 0 && "$_cf_installed" == "$_cf_want" ]]; then
         msg "$(tprintf cf_version "$_cf_installed")"
@@ -35400,15 +35747,29 @@ install_cloudflared() {
         return 0
     fi
     if [[ "$_cf_installed_rc" == 0 ]]; then
-        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || _cf_cmp=''
-        if [[ "$_cf_cmp" == '1' ]]; then
-            if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
-            die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
-        fi
+        # Q4-5: fail closed. A comparator error (or an unrecognised
+        # result) refuses the replacement: only an explicit -1 (older
+        # than target, upgrade) or 0 (equal) may proceed; 1 refuses
+        # as a downgrade. The old `|| _cf_cmp=''` read every error
+        # as "not a downgrade" and installed over the newer binary.
+        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")"
+        case "$_cf_cmp" in
+            -1|0) ;;
+            1)
+                if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
+                die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
+                ;;
+            *) die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")" ;;
+        esac
     fi
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
+    # Q4-10 (round 2): an empty trusted digest never equals anything.
+    # Without this, an empty pin digest AND a failing sha256sum left
+    # both sides empty and the final check passed, so unauthenticated
+    # staged bytes were executed and installed.
+    [[ -n "$want" ]] || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
     url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
@@ -35417,13 +35778,13 @@ install_cloudflared() {
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
     if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+        || [[ "$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)" != "$want" ]]; then
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
             rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
         fi
     fi
-    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
+    got=$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)
+    if [[ -z "$got" || "$got" != "$want" ]]; then
         rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
@@ -35456,10 +35817,12 @@ install_cloudflared() {
 argo_update_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
     _upa_installed=$(_cf_installed_version 2>/dev/null || true)
+    # Q4-5: as in install_cloudflared, an unparsable installed binary
+    # is explicitly refused, never silently replaced.
     if [[ -x "$ABOX_CF_BIN" && -z "$_upa_installed" ]]; then
-        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
+        die "$(tr_msg cf_installed_unparsable)"
     fi
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
@@ -35482,6 +35845,60 @@ argo_update_cloudflared() {
         _upa_have=$(_cf_read_target 2>/dev/null || true)
         if [[ "$_upa_have" == "$_upa_latest" ]]; then
             msg "$(tprintf cf_upa_current "$_upa_installed")"
+            # Q4-6 (round 3): a retry restarts ONLY the units a
+            # previous run recorded as failed to restart -- never
+            # every healthy tunnel on every already-current run.
+            # With nothing pending there is no work to do and no
+            # restart is attempted. A pending restart is attempted
+            # only for VETTED bytes: the installed digest must match
+            # the trusted table. An unavailable trusted digest or a
+            # mismatch skips the restarts AND fails the update (rc
+            # 1): printing "current" and returning 0 would hide an
+            # integrity failure from automation.
+            # Round 4 (GPT round 3): a record that exists but cannot
+            # be trusted (unreadable, malformed) is NOT "nothing
+            # pending" -- the update fails visibly with the record
+            # kept, instead of certifying completion. A hash-command
+            # failure is "unavailable" (the bytes were never
+            # authenticated), not a "mismatch". And a pending-record
+            # save that fails is reported (rc 1): returning 0 after
+            # losing the only retry record is not equivalent to
+            # having recorded it.
+            if ! _upa_pending=$(_cf_restart_pending_read); then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_bad "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
+            if [[ -z "${_upa_pending// }" ]]; then
+                _cf_lock_release
+                return 0
+            fi
+            _upa_want_digest=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH" 2>/dev/null || true)
+            if [[ -z "$_upa_want_digest" ]]; then
+                _upa_digest_ok=0; _upa_digest_state='unavailable'
+            else
+                _upa_got_digest=$(_cf_sha256_file "$ABOX_CF_BIN" 2>/dev/null || true)
+                if [[ -z "$_upa_got_digest" ]]; then
+                    _upa_digest_ok=0; _upa_digest_state='unavailable'
+                elif [[ "$_upa_got_digest" != "$_upa_want_digest" ]]; then
+                    _upa_digest_ok=0; _upa_digest_state='mismatch'
+                fi
+            fi
+            if (( _upa_digest_ok == 0 )); then
+                case "$_upa_digest_state" in
+                    unavailable) msg "${YELLOW}[!] $(tprintf cf_upa_restart_unverified "$_upa_latest")${NC}" ;;
+                    *) msg "${YELLOW}[!] $(tprintf cf_upa_restart_digest "$_upa_latest")${NC}" ;;
+                esac
+                _cf_lock_release
+                return 1
+            fi
+            _cf_restart_managed_units $_upa_pending; _upa_rw=$?
+            if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
+            if ! _cf_restart_pending_save; then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
             _cf_lock_release
             return 0
         fi
@@ -35494,21 +35911,29 @@ argo_update_cloudflared() {
         esac
     fi
     # Downgrade guard: upa never installs below what is already running.
+    # Q4-5: fail closed -- a comparator error (or an unrecognised
+    # result) refuses the update; only an explicit -1/0 may proceed.
     if [[ -n "$_upa_installed" ]]; then
-        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || _upa_cmp=''
-        if [[ "$_upa_cmp" == '1' ]]; then
-            die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")"
-        fi
+        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"
+        case "$_upa_cmp" in
+            -1|0) ;;
+            1) die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")" ;;
+            *) die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")" ;;
+        esac
     fi
     _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    # Q4-10 (round 2): an empty trusted digest never equals anything
+    # (see install_cloudflared above); a failing sha256sum must not
+    # read as a match either.
+    [[ -n "$_upa_want" ]] || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
     _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
     if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
         rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
     fi
-    _upa_got=$(sha256sum "$_upa_tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$_upa_got" != "$_upa_want" ]]; then
+    _upa_got=$(_cf_sha256_file "$_upa_tmp/cloudflared" 2>/dev/null || true)
+    if [[ -z "$_upa_got" || "$_upa_got" != "$_upa_want" ]]; then
         rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
@@ -35522,9 +35947,28 @@ argo_update_cloudflared() {
     ABOX_DEPLOY_TX_TMP=''
     msg "$(tprintf cf_version "$_upa_latest")"
     # rc 0 = tunnels restarted, rc 2 = none managed (nothing to restart);
-    # only rc 1 is a real restart failure.
+    # only rc 1 is a real restart failure. A partial failure is
+    # recorded in the pending-restart record so the next already-
+    # current upa retries exactly the failed units (Q4-6).
+    # Round 4 (GPT round 3): the intended work is recorded BEFORE
+    # restarting, so an interruption after the restart attempt (but
+    # before the failure record) cannot lose the retry: the next upa
+    # retries at most the pre-recorded superset. The pre-record is
+    # best-effort -- if it fails, the authoritative post-restart save
+    # below still records the failures, so no worse than round 3.
+    # The post-restart save itself is strict: a restart failure whose
+    # record cannot be saved fails the update visibly (rc 1), and a
+    # stale record left behind by a failed removal is reported
+    # instead of silently bouncing a tunnel on the next run.
+    _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
+    _cf_restart_pending_save || true
     _cf_restart_managed_units; _upa_rw=$?
     if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
+    if ! _cf_restart_pending_save; then
+        msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+        _cf_lock_release
+        return 1
+    fi
     _cf_lock_release
     return 0
 }
@@ -35533,6 +35977,17 @@ argo_update_cloudflared() {
 # administrator-selected target. State only: no download, no binary swap,
 # no unit rewrite, no restart. The installed bytes must hash to the
 # trusted digest for their version; anything else is refused.
+# Q4-4 (round 3): the candidate is NEVER executed by this path. Its
+# version is identified purely from its bytes (digest match against
+# the vetted table) -- the table IS the trusted metadata, so a
+# --version self-report adds no authentication value, and executing
+# the candidate to confirm it would re-open the hash-to-exec window
+# (the first hash identifies the bytes opened then; --version would
+# execute whatever the pathname holds later, and a final re-hash can
+# reject the registration but cannot undo the execution). The commit
+# step (_cf_register_current) still re-hashes the installed bytes
+# before writing the target, so a swap between identification and
+# commit is refused.
 argo_register_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
@@ -35540,7 +35995,7 @@ argo_register_cloudflared() {
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     [[ -x "$ABOX_CF_BIN" ]] || die "$(tr_msg cf_register_no_binary)"
-    _cf_reg_installed=$(_cf_installed_version) || die "$(tr_msg cf_register_no_binary)"
+    _cf_reg_installed=$(_cf_identify_by_digest "$SB_ARCH") || die "$(tr_msg cf_register_unknown)"
     _cf_register_current "$_cf_reg_installed" "$SB_ARCH"; _cf_reg_rc=$?
     case "$_cf_reg_rc" in
         0) msg "$(tprintf cf_register_done "$_cf_reg_installed")" ;;
@@ -36933,22 +37388,25 @@ argo_uninstall() {
     # on (same version, no ownership recorded). Remove it only when
     # A-Box ownership is recorded AND no Wallos tunnel needs it.
     if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
-        # 05e1-M2: binary first, marker only once the binary is gone
-        # (same reason as the do_cleanup block).
-        if rm -f /usr/local/bin/cloudflared; then
-            rm -f /etc/ddr/.abox-cloudflared-owned || true
-            # Item 3: the version target belongs to the binary. It is
-            # cleared only together with the binary: while the binary
-            # survives for the Wallos tunnel, the target must survive
-            # too, or the next Wallos-triggered install would downgrade
-            # the shared binary to the pin. A failed clear fails the
-            # uninstall instead of leaving a stale target behind.
-            if ! _cf_target_clear; then
-                msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
-                return 1
+        # Q4-2: the target is cleared FIRST, under the same state-lock
+        # hold as the binary removal, and the binary is removed only
+        # after the clear succeeds. A failed clear fails the
+        # uninstall with the binary (and the marker) intact, so a
+        # later install still honours the recorded target instead of
+        # silently falling back to the pin; a failed binary removal
+        # restores the target (see _cf_remove_owned_binary).
+        # Item 3: the version target belongs to the binary. It is
+        # cleared only together with the binary: while the binary
+        # survives for the Wallos tunnel, the target must survive
+        # too, or the next Wallos-triggered install would downgrade
+        # the shared binary to the pin. A failed clear fails the
+        # uninstall instead of leaving a stale target behind.
+        if ! _cf_remove_owned_binary; then
+            msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            if [[ -n "${_CF_TARGET_RESTORE_BACKUP:-}" ]]; then
+                msg "${YELLOW}[!] The recorded target could not be restored; its backup is kept at ${_CF_TARGET_RESTORE_BACKUP}.${NC}"
             fi
-        else
-            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+            return 1
         fi
     fi
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
@@ -40276,9 +40734,13 @@ deploy_xray() {
     _XRAY_ALL_XHTTP_REMOVAL_CONFIRMED=0
     confirm_deployment_replacement xray "$MODE_IN"
     if [[ "${_XRAY_ALL_XHTTP_REMOVAL_CONFIRMED:-0}" == '1' ]]; then _xray_all_load_rebuild_port_defaults; fi
-    standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || return 1
-    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || return 1; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || return 1; fi
-    residue_takeover_clear || { deployment_transaction_rollback; return 1; }
+    # Q4-11: the rebuild wizard defaults are live from here until
+    # pre_install_setup; every failure exit in this window must clear
+    # them, like the pre_install_setup exit below does, or a later
+    # wizard in the same shell inherits the stale conversion ports.
+    standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
+    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    residue_takeover_clear || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
     save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
@@ -43787,39 +44249,138 @@ do_cleanup() {
     if (( _argo_rm_failed == 1 )); then
         msg "${YELLOW}[!] Argo unit removal incomplete; cloudflared binary, token and Argo state are kept for retry.${NC}"
     else
-        # R1-10-F4: cloudflared is deleted only when A-Box ownership is recorded;
-        # a foreign binary is kept. (do_cleanup tears Wallos down below, so no
-        # remaining-consumer gate is needed here, unlike check_virgin_state.)
-        if [[ -f /etc/ddr/.abox-cloudflared-owned ]]; then
-            # 05e1-M2: remove the binary first and the ownership marker
-            # only once the binary is gone: a failed binary removal in
-            # the same rm as the marker still deletes the marker, and
-            # the leftover binary can then never be removed again (the
-            # marker is the deletion gate). Record the failure.
-            if rm -f /usr/local/bin/cloudflared; then
-                rm -f /etc/ddr/.abox-cloudflared-owned || true
-            else
-                msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
-            fi
-        fi
-        # L-07: only Argo's own state stays gated on a successful unit
-        # removal (a retry needs its token and state). Everything else
-        # is removed unconditionally below, outside the gate.
-        rm -f "$ARGO_STATE_FILE" "$ABOX_DIR/.argo-token" 2>/dev/null || true
-        # Item 3: the recorded target is Argo state too: a full cleanup
-        # resets the next deploy to the pin. It stays gated on a
-        # successful unit removal, like the token and state above, so a
-        # retry keeps its target. A failed clear is caught by the
-        # verification below (the file is still there).
-        _cf_target_clear || true
-        # R37-03: a failed token/state removal must not be swallowed --
-        # the success branches below only check _argo_rm_failed, so a
-        # leftover credential would be reported as cleaned. Verify
-        # both paths are really gone; on failure keep the assets for
-        # retry (the existing _argo_rm_failed machinery) and report.
-        if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" || -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
-            msg "${YELLOW}[!] Argo token/state/target removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+        # Q4-2/Q4-8 (round 2): the recorded target is backed up (raw
+        # bytes) and cleared FIRST, under the state lock, before the
+        # binary, token or state is touched, and the lock is held
+        # across the whole block so no concurrent install can
+        # interleave. Any later failure restores the target
+        # byte-for-byte (even a malformed one) and keeps the
+        # remaining assets for retry; the failure message says what
+        # actually remains and whether the restore succeeded. The
+        # final absence check runs INSIDE the lock hold, so a
+        # concurrent re-record cannot flip a completed cleanup to a
+        # failure report.
+        # R1-10-F4: cloudflared is deleted only when A-Box ownership
+        # is recorded; a foreign binary is kept. (do_cleanup tears
+        # Wallos down below, so no remaining-consumer gate is needed
+        # here, unlike check_virgin_state.)
+        local _cf_target_bak='' _cf_failed=0 _cf_stage='' _cf_restore='none' _cf_restore_note='' _cf_bin_removed=0
+        if ! _cf_lock_acquire; then
+            msg "${YELLOW}[!] Argo target removal failed (state lock could not be acquired); cloudflared binary, token and Argo state were kept for retry.${NC}"
             _argo_rm_failed=1
+        else
+            if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                _cf_target_bak=$(_cf_target_backup) || _cf_target_bak=''
+                if [[ -z "$_cf_target_bak" ]]; then _cf_failed=1; _cf_stage='backup'; fi
+            fi
+            if (( _cf_failed == 0 )) && ! _cf_target_clear_locked; then _cf_failed=1; _cf_stage='clear'; fi
+            # 05e1-M2: remove the binary first and the ownership
+            # marker only once the binary is gone: a failed binary
+            # removal in the same rm as the marker still deletes the
+            # marker, and the leftover binary can then never be
+            # removed again (the marker is the deletion gate). A
+            # failed marker removal is an incomplete cleanup: the
+            # binary is gone but the marker remains.
+            if (( _cf_failed == 0 )) && [[ -f /etc/ddr/.abox-cloudflared-owned ]]; then
+                if rm -f /usr/local/bin/cloudflared; then
+                    _cf_bin_removed=1
+                    rm -f /etc/ddr/.abox-cloudflared-owned 2>/dev/null || { _cf_failed=1; _cf_stage='marker'; }
+                else
+                    _cf_failed=1; _cf_stage='binary'
+                fi
+            fi
+            # L-07: only Argo's own state stays gated on a
+            # successful unit removal (a retry needs its token
+            # and state). Everything else is removed
+            # unconditionally below, outside the gate. The
+            # pending-restart record is Argo state too: a full
+            # cleanup drops it, so the next deploy starts clean.
+            if (( _cf_failed == 0 )); then
+                rm -f "$ARGO_STATE_FILE" "$ABOX_DIR/.argo-token" "$(_cf_restart_pending_path)" 2>/dev/null || true
+                # R37-03: a failed token/state removal must not
+                # be swallowed -- the success branches below only
+                # check _argo_rm_failed, so a leftover credential
+                # would be reported as cleaned.
+                if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" ]]; then
+                    _cf_failed=1; _cf_stage='token-state'
+                fi
+                # Round 4 (GPT round 3): the pending-restart record
+                # is Argo state too -- verify its removal instead of
+                # a best-effort rm with no check. A record that cannot
+                # be removed fails the cleanup as its own stage, so
+                # the next deploy does not replay work this cleanup
+                # owed.
+                if (( _cf_failed == 0 )) && [[ -e "$(_cf_restart_pending_path)" || -L "$(_cf_restart_pending_path)" ]]; then
+                    _cf_failed=1; _cf_stage='pending'
+                fi
+            fi
+            # Item 3: the recorded target is Argo state too: a full
+            # cleanup resets the next deploy to the pin. It was
+            # cleared above; verify it stayed cleared (no concurrent
+            # re-record) while the lock is still held.
+            if (( _cf_failed == 0 )) && [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                _cf_failed=1; _cf_stage='reappeared'
+            fi
+            if (( _cf_failed == 1 )); then
+                # Restore the recorded target when it was cleared
+                # above (stages after 'clear'); 'backup'/'clear'
+                # never removed it. A target that reappeared is a
+                # concurrent writer's NEW target and is left in
+                # place, never overwritten with the old backup --
+                # this is checked here for every failure stage, not
+                # only for the 'reappeared' stage itself. When the
+                # restore itself fails, the backup is KEPT (never
+                # deleted) and its path goes into the message: it
+                # is the only recovery copy of the recorded target.
+                if [[ "$_cf_stage" != 'clear' && "$_cf_stage" != 'backup' ]]; then
+                    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+                        _cf_restore='reappeared'
+                    elif [[ -n "$_cf_target_bak" ]]; then
+                        if _cf_target_restore "$_cf_target_bak"; then _cf_restore='ok'; else _cf_restore='failed'; fi
+                    fi
+                fi
+                case "$_cf_restore" in
+                    ok) _cf_restore_note=' The recorded target was restored.' ;;
+                    failed) _cf_restore_note=" The recorded target was cleared and could NOT be restored; the backup is kept at ${_cf_target_bak}." ;;
+                    reappeared) _cf_restore_note=' A new target was recorded concurrently and was left in place.' ;;
+                    *) _cf_restore_note=' (No recorded target existed.)' ;;
+                esac
+                if [[ "$_cf_restore" != 'failed' ]]; then
+                    [[ -n "$_cf_target_bak" ]] && rm -f -- "$_cf_target_bak" 2>/dev/null || true
+                fi
+                _cf_lock_release
+                case "$_cf_stage" in
+                    backup)
+                        msg "${YELLOW}[!] Argo target backup failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+                        ;;
+                    clear)
+                        msg "${YELLOW}[!] Argo target removal failed; cloudflared binary, token and Argo state were kept for retry.${NC}"
+                        ;;
+                    binary)
+                        msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker, the token and Argo state for retry.${_cf_restore_note}${NC}"
+                        ;;
+                    marker)
+                        msg "${YELLOW}[!] Removed the cloudflared binary but failed to remove its ownership marker; keeping the token and Argo state for retry.${_cf_restore_note}${NC}"
+                        ;;
+                    token-state)
+                        if (( _cf_bin_removed == 1 )); then
+                            msg "${YELLOW}[!] Argo token/state removal failed; the leftover token/state is kept for retry. The cloudflared binary and marker were already removed.${_cf_restore_note}${NC}"
+                        else
+                            msg "${YELLOW}[!] Argo token/state removal failed; the leftover token/state is kept for retry. The cloudflared binary was kept (no ownership marker).${_cf_restore_note}${NC}"
+                        fi
+                        ;;
+                    reappeared)
+                        msg "${YELLOW}[!] Argo target file reappeared during cleanup; the cleanup is reported incomplete so the leftover state can be retried.${_cf_restore_note}${NC}"
+                        ;;
+                    pending)
+                        msg "${YELLOW}[!] Failed to remove the Argo pending-restart record; the record was kept for retry.${_cf_restore_note}${NC}"
+                        ;;
+                esac
+                _argo_rm_failed=1
+            else
+                [[ -n "$_cf_target_bak" ]] && rm -f -- "$_cf_target_bak" 2>/dev/null || true
+                _cf_lock_release
+            fi
         fi
     fi
     # L-07: the non-Argo runtime state leaves the Argo failure gate as
@@ -48017,15 +48578,16 @@ check_virgin_state() {
     # R12C11-02: cloudflared is deleted only when A-Box ownership is recorded
     # and no Wallos cftunnel consumer remains; a foreign binary is kept.
     if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
-        # 05e1-M2: binary first, marker only once the binary is gone
-        # (same reason as the do_cleanup block).
-        if rm -f /usr/local/bin/cloudflared; then
-            rm -f /etc/ddr/.abox-cloudflared-owned || true
-            # Item 3: a full reset drops the recorded target with the
-            # binary, so the next deploy starts from the pin.
-            _cf_target_clear || die 'Failed to clear the cloudflared version target; aborting the reset so the target is not left stale.'
-        else
-            msg "${YELLOW}[!] Failed to remove /usr/local/bin/cloudflared; keeping the ownership marker so the leftover binary can be removed later.${NC}"
+        # Q4-2: the target is cleared first, under the same lock hold
+        # as the binary removal (see _cf_remove_owned_binary); a
+        # failed clear leaves the binary intact instead of stranding
+        # a stale target, and a failed binary removal restores the
+        # target. Item 3: a full reset drops the recorded target with
+        # the binary, so the next deploy starts from the pin.
+        if ! _cf_remove_owned_binary; then
+            local _cf_die_msg='Failed to remove the cloudflared binary and its recorded target; aborting the reset so the target is not left stale.'
+            [[ -n "${_CF_TARGET_RESTORE_BACKUP:-}" ]] && _cf_die_msg+=" The recorded target backup is kept at ${_CF_TARGET_RESTORE_BACKUP}."
+            die "$_cf_die_msg"
         fi
     fi
     rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true; path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'
@@ -78462,18 +79024,29 @@ PY_SELFTEST_TAR
         return 1
     }
     sha256sum() {
+        if [[ -n "${_CF_STUB_SHA_FAIL:-}" ]]; then return 1; fi
         if [[ -n "${_CF_STUB_SHA:-}" ]]; then
             printf '%s  %s\n' "$_CF_STUB_SHA" "${1:-}"
             return 0
         fi
         command sha256sum "$@"
     }
+    # Q4-5: a controllable comparator failure for the fail-closed tests.
+    local _cf_saved_cmp=''
+    _cf_saved_cmp=$(declare -f core_version_compare)
+    eval "$(declare -f core_version_compare | sed '1s/^core_version_compare/_core_version_compare_real/')"
+    core_version_compare() { if [[ -n "${_CF_STUB_CMP_FAIL:-}" ]]; then return 2; fi; _core_version_compare_real "$@"; }
     systemctl() {
         printf 'systemctl %s\n' "$*" >> "$_cf_restart_log"
         if [[ "$1" == 'is-active' ]]; then
             local _n="${@: -1}"
             [[ " ${_CF_STUB_ACTIVE:-} " == *" $_n "* ]] && return 0 || return 1
         fi
+        if [[ "$1" == 'is-failed' ]]; then
+            local _n="${@: -1}"
+            [[ " ${_CF_STUB_FAILED:-} " == *" $_n "* ]] && return 0 || return 1
+        fi
+        if [[ "$1" == 'restart' && " ${_CF_STUB_RESTART_FAIL:-} " == *" $2 "* ]]; then return 1; fi
         return 0
     }
     # S1: the trusted-digest lookup maps version+arch to the vetted value.
@@ -78482,6 +79055,30 @@ PY_SELFTEST_TAR
     [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
     [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" == "$_cf_112_sha" ]] || { echo 'FAIL: cf trusted sha must return the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
     { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a version with no vetted digest'; failures=$((failures + 1)); }
+    # Round 2 (Q4-4): the digest-identified version list must stay in
+    # sync with the trusted table -- every listed version needs a
+    # non-empty trusted digest for both architectures, or the next pin
+    # change silently drops a version from identification.
+    # Round 3: also check the reverse direction cannot go vacuously
+    # wrong -- the list must be non-empty, contain the pin, and every
+    # digest must be a well-formed 64-hex value.
+    [[ -n "$CLOUDFLARED_KNOWN_VERSIONS" ]] || { echo 'FAIL: cf known version list must not be empty'; failures=$((failures + 1)); }
+    [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $CLOUDFLARED_VERSION "* ]] || { echo 'FAIL: cf known version list must contain the pin'; failures=$((failures + 1)); }
+    for _cf_kv in $CLOUDFLARED_KNOWN_VERSIONS; do
+        [[ -n "$(_cf_trusted_sha256 "$_cf_kv" amd64 2>/dev/null)" ]] || { echo "FAIL: cf known version $_cf_kv must have a trusted amd64 digest"; failures=$((failures + 1)); }
+        [[ -n "$(_cf_trusted_sha256 "$_cf_kv" arm64 2>/dev/null)" ]] || { echo "FAIL: cf known version $_cf_kv must have a trusted arm64 digest"; failures=$((failures + 1)); }
+        [[ "$(_cf_trusted_sha256 "$_cf_kv" amd64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv amd64 digest must be 64 hex"; failures=$((failures + 1)); }
+        [[ "$(_cf_trusted_sha256 "$_cf_kv" arm64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv arm64 digest must be 64 hex"; failures=$((failures + 1)); }
+    done
+    # Round 4 (GPT round 3): the table is a source of truth too -- a
+    # version with a vetted digest that is missing from
+    # CLOUDFLARED_KNOWN_VERSIONS would be unidentifiable, and the
+    # list->table loop above cannot see it.
+    _cf_table_vers=$(awk '/^_cf_trusted_sha256\(\) \{/{f=1; next} f && /^}/{f=0} f' "$source_body_file" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+    [[ -n "$_cf_table_vers" ]] || { echo 'FAIL: cf trusted table must list at least one version'; failures=$((failures + 1)); }
+    for _cf_tv in $_cf_table_vers; do
+        [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $_cf_tv "* ]] || { echo "FAIL: cf trusted-table version $_cf_tv must be listed in CLOUDFLARED_KNOWN_VERSIONS"; failures=$((failures + 1)); }
+    done
     # S2: the target file is parsed strictly: one X.Y.Z line, nothing else.
     rm -f "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf read target must report absent (rc 1) with no file'; failures=$((failures + 1)); }
@@ -78498,6 +79095,19 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr/nope" "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a symlink (rc 2)'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    # Q4-9: the reader validates file bytes, not Bash's decoded string
+    # (read -r drops NULs, so a NUL-padded file used to decode clean).
+    printf '2026.11.2\0\n' > "$ABOX_CF_VERSION_FILE"
+    { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a NUL-containing file (rc 2)'; failures=$((failures + 1)); }
+    # Round 4 (GPT round 3): the 1 KiB bound is enforced on the bytes
+    # actually read, not on a separate size check -- a 1025-byte
+    # grammatically valid version is refused, a 1024-byte one reads.
+    { head -c 1020 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject an oversized valid version (rc 2)'; failures=$((failures + 1)); }
+    { head -c 1019 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    _cf_v=$(_cf_read_target 2>/dev/null); _cf_rc=$?
+    [[ "$_cf_rc" == 0 && "${#_cf_v}" == 1023 ]] || { echo 'FAIL: cf read target must accept a 1024-byte valid version'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S3: the state dir is prepared safely and the target is written atomically 0600.
     local _cf_missing_dir="$tmp/cf-no-such-dir"
@@ -78517,6 +79127,21 @@ PY_SELFTEST_TAR
     ln -s "$_cf_ddr" "$tmp/cf-ddr-link"
     ABOX_CF_VERSION_FILE="$tmp/cf-ddr-link/.abox-cloudflared-version"
     { _cf_state_dir_prepare; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf state dir prepare must refuse a symlinked dir'; failures=$((failures + 1)); }
+    ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
+    # Q4-3: the lock and clear paths honour the state-dir safety checks.
+    printf 'ORIGINAL-CONTENT' > "$tmp/cf-victim.txt"
+    rm -f "$_cf_ddr/.abox-cloudflared.lock"
+    ln -s "$tmp/cf-victim.txt" "$_cf_ddr/.abox-cloudflared.lock"
+    ( _cf_lock_acquire >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf lock acquire must refuse a symlinked lock leaf'; failures=$((failures + 1)); }
+    [[ "$(cat "$tmp/cf-victim.txt" 2>/dev/null)" == 'ORIGINAL-CONTENT' ]] || { echo 'FAIL: cf lock acquire must not truncate a symlinked victim'; failures=$((failures + 1)); }
+    ( _cf_lock_release ) >/dev/null 2>&1 || true
+    rm -f "$_cf_ddr/.abox-cloudflared.lock"
+    mkdir -p "$tmp/cf-realdir"
+    printf '%s\n' '2026.11.2' > "$tmp/cf-realdir/.abox-cloudflared-version"
+    ln -sfn "$tmp/cf-realdir" "$tmp/cf-linkdir"
+    ABOX_CF_VERSION_FILE="$tmp/cf-linkdir/.abox-cloudflared-version"
+    ( _cf_target_clear >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf target clear must refuse a symlinked state dir'; failures=$((failures + 1)); }
+    [[ -e "$tmp/cf-realdir/.abox-cloudflared-version" ]] || { echo 'FAIL: cf target clear must not unlink through a symlinked dir'; failures=$((failures + 1)); }
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
     # S4: effective-target resolution (override wins; stale override falls back to pin).
     rm -f "$ABOX_CF_VERSION_FILE"
@@ -78617,6 +79242,85 @@ PY_SELFTEST_TAR
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa already at latest must succeed'; failures=$((failures + 1)); }
     [[ "$(wc -l < "$_cf_log")" == "$_cf_n" ]] || { echo 'FAIL: cf upa already at latest must not download'; failures=$((failures + 1)); }
+    # Q4-6: a failed restart must not block the later units.
+    _CF_STUB_RESTART_FAIL='argo-vmess'
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 1 ]] || { echo 'FAIL: cf restart loop must report a partial restart failure (rc 1)'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart loop must still attempt the second unit after the first fails'; failures=$((failures + 1)); }
+    # Q4-6 (round 3): a restart failure is RECORDED; the next
+    # already-current upa retries exactly the pending units, and a
+    # retry with nothing pending restarts nothing at all.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with a failing restart must still succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa must attempt the vmess restart'; failures=$((failures + 1)); }
+    [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf upa must record the failed vmess restart as pending'; failures=$((failures + 1)); }
+    _CF_STUB_RESTART_FAIL=''
+    : > "$_cf_restart_log"; : > "$_cf_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa retry with a pending restart must succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa retry must attempt the pending vmess restart'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" && { echo 'FAIL: cf upa retry must not restart a unit with no pending restart'; failures=$((failures + 1)); } || true
+    [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf upa retry must not download'; failures=$((failures + 1)); }
+    [[ ! -e "$_cf_ddr/.abox-cf-restart-pending" ]] || { echo 'FAIL: cf upa retry must clear the pending record after success'; failures=$((failures + 1)); }
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with nothing pending must succeed'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf upa with nothing pending must not restart any tunnel'; failures=$((failures + 1)); }
+    # Q4-6 (round 3): a pending restart for a binary that cannot be
+    # verified against the trusted table is refused, not restarted,
+    # and the update fails visibly (rc 1).
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_LATEST='2026.12.1'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a pending restart it cannot verify'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf unverified pending restart must not restart any tunnel'; failures=$((failures + 1)); }
+    [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf failed verification must keep the pending restart'; failures=$((failures + 1)); }
+    rm -f "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_LATEST='2026.11.2'
+    # Q4-6 (round 4, GPT round 3): a malformed pending record (here 9
+    # lines) fails visibly -- no restarts are attempted and the record
+    # is kept, instead of silently restarting the first eight names.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a malformed pending restart record'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf malformed pending restart must not restart any tunnel'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == '9' ]] || { echo 'FAIL: cf malformed pending restart must keep the record'; failures=$((failures + 1)); }
+    rm -f "$_cf_ddr/.abox-cf-restart-pending"
+    # Q4-6 (round 2): a unit that FAILED mid-restart stays
+    # restart-eligible on retry; a deliberately stopped unit is
+    # still never started.
+    _CF_STUB_ACTIVE='argo-vless argo'
+    _CF_STUB_FAILED='argo-vmess'
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf restart must succeed when the failed unit recovers'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf restart must attempt a failed unit'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart must still attempt an active unit'; failures=$((failures + 1)); }
+    _CF_STUB_ACTIVE='argo-vmess argo-vless argo'
+    _CF_STUB_FAILED=''
+    # Q4-7: a unit-dir override holding real .service files restarts them.
+    mkdir -p "$tmp/cf-units2"
+    printf '# Managed by A-Box\n' > "$tmp/cf-units2/argo-vmess.service"
+    printf '# Managed by A-Box\n' > "$tmp/cf-units2/argo-vless.service"
+    ABOX_CF_UNIT_DIR="$tmp/cf-units2"
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf restart with .service files in the override dir must succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf restart must find argo-vmess.service in the override dir'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart must find argo-vless.service in the override dir'; failures=$((failures + 1)); }
+    ABOX_CF_UNIT_DIR="$_cf_units"
     # S7: a kept override drives reinstall; missing digest, bad digest
     # and a lying staging binary all refuse without installing.
     rm -f "$ABOX_CF_BIN"
@@ -78693,12 +79397,26 @@ PY_SELFTEST_TAR
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    # installed version unparsable: report it separately, do not mistake it for absent
+    # installed version unparsable: explicitly refused (Q4-5, fail
+    # closed), never silently replaced. The warning is kept as the
+    # refusal message; the binary is left untouched.
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must proceed'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must refuse'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'Cannot determine'* ]] || { echo 'FAIL: cf install must report an undeterminable installed version'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary after an unparsable install'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf unparsable refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    # Q4-5: a comparator error must fail closed, never install over
+    # the newer binary (the old `|| _cmp=''` read every error as
+    # "not a downgrade").
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture 2'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    _CF_STUB_CMP_FAIL=1
+    ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse when the version comparison fails'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf comparator-failure refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    _CF_STUB_CMP_FAIL=''
     # S10: explicit registration only writes state; upa registers an
     # already-current binary instead of reinstalling it.
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
@@ -78721,6 +79439,48 @@ PY_SELFTEST_TAR
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a version with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (2)'; failures=$((failures + 1)); }
+    # Q4-4: registration authenticates before executing: a candidate
+    # whose bytes match no trusted digest must never be executed, even
+    # though its --version output looks plausible.
+    : > "$tmp/cf-exec.log"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.11.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SHA=''
+    ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must not execute an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (3)'; failures=$((failures + 1)); }
+    # Q4-4 (round 3): registration NEVER executes the candidate, even
+    # when its bytes ARE authenticated -- the version comes from the
+    # digest table alone. A digest-matching binary whose --version
+    # lies is still registered, and the exec log stays empty.
+    : > "$tmp/cf-exec.log"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.10.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SHA="$_cf_112_sha"
+    ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
+    [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
+    # Q4-10: an empty trusted digest never equals anything, even when
+    # the digest computation itself fails with no output.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    case "$SB_ARCH" in
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='' ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='' ;;
+    esac
+    _CF_STUB_SHA_FAIL=1
+    ( _cf_register_current 2026.11.2 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an empty trusted digest with a failing sha256sum'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf empty-digest refusal must write no target'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_FAIL=''
+    case "$SB_ARCH" in
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_cf_112_sha" ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64="$_cf_112_sha" ;;
+    esac
     # upa, already at latest but unregistered: register in place, no download/restart
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
     _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
@@ -78753,6 +79513,9 @@ PY_SELFTEST_TAR
     wait "$_cf_holder" 2>/dev/null || true
     { _cf_lock_acquire; } || { echo 'FAIL: cf lock acquire must succeed after release'; failures=$((failures + 1)); }
     { _cf_lock_release; } || { echo 'FAIL: cf lock release must succeed'; failures=$((failures + 1)); }
+    # Q4-1: releasing the lock must not redirect the shell's stderr.
+    ( _cf_lock_acquire && _cf_lock_release; echo 'cf-stderr-mark' >&2 ) 2>"$tmp/cf-stderr.txt"
+    grep -q 'cf-stderr-mark' "$tmp/cf-stderr.txt" || { echo 'FAIL: cf lock release must not redirect the shell stderr to /dev/null'; failures=$((failures + 1)); }
     # S12: entry points and cleanup ownership (static guards).
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: cf upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'cf-register) prepare_noninteractive_service_control; argo_register_cloudflared' "$source_body_file" || { echo 'FAIL: cf register CLI dispatch missing'; failures=$((failures + 1)); }
@@ -78761,18 +79524,19 @@ PY_SELFTEST_TAR
     grep -Fq '6) argo_update_cloudflared; pause_return' "$source_body_file" || { echo 'FAIL: cf upa menu item missing'; failures=$((failures + 1)); }
     grep -Fq '_cf_target_clear' "$source_body_file" || { echo 'FAIL: cf target clear helper missing'; failures=$((failures + 1)); }
     if awk '/^argo_remove_unit\(\) \{/{f=1; next} f && /^}/{f=0} f && /ABOX_CF_VERSION_FILE/{found=1} END{exit !found}' "$source_body_file"; then echo 'FAIL: cf single-unit removal must not touch the shared target'; failures=$((failures + 1)); fi
-    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
-    if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
-    if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
+    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
+    if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
+    if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"
-    unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin
+    eval "$_cf_saved_cmp"
+    unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin _core_version_compare_real
     ABOX_CF_VERSION_FILE="$_cf_old_version_file"
     ABOX_CF_BIN="$_cf_old_bin"
     ABOX_CF_OWNED_FILE="$_cf_old_owned"
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE
+    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }

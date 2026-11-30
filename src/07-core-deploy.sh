@@ -4223,19 +4223,148 @@ EOF_SVC
 # dual-stack wildcard (v6only=0) covering IPv4 and IPv6 alike, and
 # two distinct specific addresses do not overlap. A missing listen
 # defaults to the core wildcard (xray 0.0.0.0, sing-box ::).
-# Transports follow the #226 matrix probe: xray shadowsocks (or
-# settings.network tcp,udp) serves tcp+udp, kcp/quic ride udp,
-# everything else tcp; sing-box hysteria2/tuic ride udp, shadowsocks
-# tcp+udp, an explicit .network list wins, everything else tcp.
-# Inbounds without a numeric port are skipped (nothing to judge;
-# run -test / sing-box check remains the backstop for those).
+# Ports are normalized before comparison (Q2-1): a JSON number, a
+# numeric string ("443"), a range ("440-445", at most 1024 ports), a
+# comma list ("443,8443"), or "env:VAR" resolved from the exported
+# environment (jq 1.5 has no env/$ENV builtins, so names are
+# collected with jq and looked up in bash; unexported/unset names
+# and newline values resolve to empty and are refused). An
+# unresolvable env var, an out-of-range number/range, or an
+# unparsable string is a fail-closed refusal naming the value, never
+# a silent skip. Addresses are normalized before comparison (Q2-2):
+# IPv6 is expanded to eight lowercase groups (::1 equals
+# 0:0:0:0:0:0:0:1), any spelling of ::ffff:a.b.c.d maps to plain
+# a.b.c.d, IPv4 leading zeros are stripped, and a %zone is kept
+# verbatim (case-sensitive). Q2-3: :: stays a dual-stack wildcard
+# (fail-closed) unless the inbound sets streamSettings.sockopt.v6only
+# true -- the flag is config-visible for xray, and a v6only :: binds
+# IPv6 only, so it does not overlap an IPv4 address. (Go forces
+# IPV6_V6ONLY=0 for wildcard binds when the flag is absent; see
+# wildcard_listen_address.)
+# Transports follow the #226 matrix probe, with explicit network
+# fields winning (Q2-4/Q2-5/Q2-6/Q2-7): xray dokodemo-door workers
+# come from settings.network (default tcp) and each worker is mapped
+# through the stream transport (kcp/quic ride udp, domainsocket opens
+# no IP socket), xray shadowsocks follows settings.network when set
+# (default tcp+udp, workers are transports directly), other xray
+# inbounds map their implicit TCP worker through the stream;
+# sing-box direct with an empty network serves tcp+udp,
+# hysteria2/tuic ride udp, shadowsocks tcp+udp, an explicit .network
+# (string or list) wins, everything else tcp.
+# Inbounds without a port are skipped (nothing to judge; run -test /
+# sing-box check remains the backstop for those). Rows are streamed
+# as NUL-separated fields into a temp file (Q2-8): no delimiter a
+# JSON string can hold -- |, tab, newline, U+001F -- can shift the
+# fields, and empty tags still participate. On a collision the gate
+# records the pair in _ABOX_GATE_CONFLICT_DESC (Q2-9) so the caller
+# can name the real conflicting inbounds instead of blaming the
+# Trojan port.
+_abox_addr_norm() {
+    # Print the canonical form of a listen address (Q2-2): IPv4 as
+    # four decimal octets without leading zeros; IPv6 as eight
+    # lowercase hex groups without leading zeros, so ::1 equals
+    # 0:0:0:0:0:0:0:1; any spelling of an IPv4-mapped address
+    # (::ffff:127.0.0.1, ::ffff:7f00:1, 0:0:0:0:0:ffff:127.0.0.1)
+    # maps to plain 127.0.0.1; a scoped address keeps its zone
+    # (fe80::1%eth0), with the zone case preserved -- %ETH0 and
+    # %eth0 can be different interfaces. Unparseable input passes
+    # through unchanged, so it can only ever equal itself.
+    local a="${1:-}" _orig="${1:-}" _zone='' _lo _v4 _pre _hi _lo2 _n _i _g _gv _out
+    local -a _groups _head_groups _tail_groups _norm_groups
+    # Split off a %zone first: the zone is case-sensitive and is
+    # never part of the address comparison.
+    if [[ "$a" == *%* && -n "${a%%\%*}" ]]; then
+        _zone="%${a#*%}"
+        a="${a%%\%*}"
+    fi
+    _lo=$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')
+    a="$_lo"
+    [[ "$a" == localhost ]] && { printf '127.0.0.1%s' "$_zone"; return 0; }
+    if [[ "$a" == *:* ]]; then
+        # A second :: makes the address malformed: never collapse it
+        # onto a valid address (2001::abcd::1 is not 2001::1).
+        [[ "$a" == *::*::* ]] && { printf '%s' "$_orig"; return 0; }
+        # Dotted-quad tail: fold the quad into two hex groups and
+        # continue as a plain IPv6 address; the mapped check below
+        # catches every spelling uniformly.
+        if [[ "$a" == *.* ]]; then
+            _v4="${a##*:}"
+            _pre="${a%:*}"
+            if [[ "$_v4" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+                if (( 10#${BASH_REMATCH[1]} <= 255 && 10#${BASH_REMATCH[2]} <= 255 && 10#${BASH_REMATCH[3]} <= 255 && 10#${BASH_REMATCH[4]} <= 255 )); then
+                    _hi=$(printf '%x' "$(( 10#${BASH_REMATCH[1]} * 256 + 10#${BASH_REMATCH[2]} ))")
+                    _lo2=$(printf '%x' "$(( 10#${BASH_REMATCH[3]} * 256 + 10#${BASH_REMATCH[4]} ))")
+                    a="$_pre:$_hi:$_lo2"
+                fi
+            fi
+        fi
+        # Expand :: and normalize each group.
+        if [[ "$a" == *::* ]]; then
+            _head_groups=()
+            _tail_groups=()
+            [[ -n "${a%%::*}" ]] && IFS=':' read -r -a _head_groups <<< "${a%%::*}" || true
+            [[ -n "${a##*::}" ]] && IFS=':' read -r -a _tail_groups <<< "${a##*::}" || true
+            _n=$(( ${#_head_groups[@]} + ${#_tail_groups[@]} ))
+            (( _n > 7 )) && { printf '%s' "$_orig"; return 0; }
+            _groups=()
+            for _g in "${_head_groups[@]}"; do _groups+=("$_g"); done
+            for (( _i = _n; _i < 8; _i++ )); do _groups+=("0"); done
+            for _g in "${_tail_groups[@]}"; do _groups+=("$_g"); done
+        else
+            IFS=':' read -r -a _groups <<< "$a" || true
+            (( ${#_groups[@]} == 8 )) || { printf '%s' "$_orig"; return 0; }
+        fi
+        _norm_groups=()
+        for _g in "${_groups[@]}"; do
+            [[ "$_g" =~ ^[0-9a-f]{1,4}$ ]] || { printf '%s' "$_orig"; return 0; }
+            _gv=$(printf '%x' "$((16#$_g))")
+            _norm_groups+=("$_gv")
+        done
+        # IPv4-mapped: 0:0:0:0:0:ffff:<hi>:<lo> is the IPv4 address
+        # (hi>>8).(hi&255).(lo>>8).(lo&255) -- every spelling of the
+        # mapped form lands here, dotted or hex, compressed or not.
+        if (( 16#${_norm_groups[0]} == 0 && 16#${_norm_groups[1]} == 0 && 16#${_norm_groups[2]} == 0 && 16#${_norm_groups[3]} == 0 && 16#${_norm_groups[4]} == 0 && 16#${_norm_groups[5]} == 65535 )); then
+            printf '%d.%d.%d.%d%s' "$(( (16#${_norm_groups[6]} >> 8) & 255 ))" "$(( 16#${_norm_groups[6]} & 255 ))" "$(( (16#${_norm_groups[7]} >> 8) & 255 ))" "$(( 16#${_norm_groups[7]} & 255 ))" "$_zone"
+            return 0
+        fi
+        _out=''
+        for _gv in "${_norm_groups[@]}"; do
+            _out="${_out:+$_out:}$_gv"
+        done
+        printf '%s%s' "$_out" "$_zone"
+        return 0
+    fi
+    # Plain IPv4: strip leading zeros per octet.
+    if [[ "$a" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        if (( 10#${BASH_REMATCH[1]} <= 255 && 10#${BASH_REMATCH[2]} <= 255 && 10#${BASH_REMATCH[3]} <= 255 && 10#${BASH_REMATCH[4]} <= 255 )); then
+            printf '%d.%d.%d.%d%s' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))" "$((10#${BASH_REMATCH[4]}))" "$_zone"
+            return 0
+        fi
+    fi
+    printf '%s' "$_orig"
+}
+
 _abox_listen_overlaps() {
-    local a="${1:-}" b="${2:-}" _other
-    [[ "$a" == localhost ]] && a='127.0.0.1'
-    [[ "$b" == localhost ]] && b='127.0.0.1'
+    # $3/$4: v6only flags (0/1) for $1/$2 -- xray
+    # streamSettings.sockopt.v6only. A v6only :: binds IPv6 only, so
+    # it does not overlap an IPv4 address (Q2-3, real fix: the flag
+    # is config-visible for xray).
+    local a="${1:-}" b="${2:-}" _a6="${3:-0}" _b6="${4:-0}" _other
+    a=$(_abox_addr_norm "$a")
+    b=$(_abox_addr_norm "$b")
     [[ "$a" == "$b" ]] && return 0
-    # :: is a dual-stack wildcard: overlaps every address.
-    [[ "$a" == '::' || "$b" == '::' ]] && return 0
+    # :: (normalized to all-zero groups) is a dual-stack wildcard:
+    # overlaps every address -- unless the wildcard side is v6only
+    # and the other side is IPv4.
+    if [[ "$a" == '0:0:0:0:0:0:0:0' || "$b" == '0:0:0:0:0:0:0:0' ]]; then
+        if [[ "$a" == '0:0:0:0:0:0:0:0' && "$_a6" == 1 ]]; then
+            case "$b" in *:* ) return 0 ;; * ) return 1 ;; esac
+        fi
+        if [[ "$b" == '0:0:0:0:0:0:0:0' && "$_b6" == 1 ]]; then
+            case "$a" in *:* ) return 0 ;; * ) return 1 ;; esac
+        fi
+        return 0
+    fi
     # 0.0.0.0 is the IPv4 wildcard: overlaps any IPv4 address only.
     if [[ "$a" == '0.0.0.0' || "$b" == '0.0.0.0' ]]; then
         _other="$a"
@@ -4247,58 +4376,190 @@ _abox_listen_overlaps() {
     fi
     return 1
 }
-
-# check_merged_inbounds_no_port_conflict <merged-config> <core>
-# rc 0: no two inbounds share (overlapping listen, transport, port).
-# rc 1: collision found (details on stderr) or the file is unreadable.
 check_merged_inbounds_no_port_conflict() {
-    local cfg="${1:-}" core="${2:-xray}" rows=''
-    local -a _seen=()
-    local _nseen=0 _i _tag _listen _net _port _etag _elisten _enet _eport
+    local cfg="${1:-}" core="${2:-xray}"
+    local -a _seen_tag=() _seen_listen=() _seen_net=() _seen_port=() _seen_v6=()
+    local -A _seen_idx=()
+    local _nseen=0 _i _tag _listen _net _port _v6 _key _rows_file
+    local _env_json='{}' _ev _eval _decl
+    # Reset on every call so a caller never reads a stale pair (Q2-9).
+    _ABOX_GATE_CONFLICT_DESC=''
     case "$core" in
         xray|sing-box) ;;
         *) printf 'check_merged_inbounds_no_port_conflict: unknown core %s\n' "$core" >&2; return 1 ;;
     esac
     [[ -f "$cfg" && ! -L "$cfg" ]] || { printf 'check_merged_inbounds_no_port_conflict: unreadable config %s\n' "$cfg" >&2; return 1; }
+    # Resolve "env:VAR" port references from the EXPORTED environment
+    # only. A name that is unset, unexported, or whose value holds a
+    # newline maps to "" and is reported as unresolvable by the jq
+    # side (fail-closed, Q2-1).
+    _env_json=$( (while IFS= read -r _ev; do
+        [[ -n "$_ev" ]] || continue
+        _eval=''
+        if _decl=$(declare -p "$_ev" 2>/dev/null) && [[ "$_decl" == declare\ -x* ]]; then
+            _eval="${!_ev}"
+        fi
+        [[ "$_eval" == *$'\n'* ]] && _eval=''
+        printf '%s=%s\n' "$_ev" "$_eval"
+    done < <(jq -r '.inbounds[]? | ((.port // .listen_port // empty) | strings | split(",")[] | gsub("^ +| +$"; "") | select(startswith("env:")) | .[4:] | select(test("^[A-Za-z_][A-Za-z0-9_]*$")))' "$cfg" 2>/dev/null | sort -u) | jq -R -s -c 'split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add // {}') 2>/dev/null ) || _env_json='{}'
+    [[ -n "$_env_json" ]] || _env_json='{}'
+    # The temp file holds tag names only (no secrets) and is removed
+    # on every exit path below.
+    _rows_file=$(mktemp "${TMPDIR:-/tmp}/abox-gate-rows.XXXXXX") || { printf 'check_merged_inbounds_no_port_conflict: cannot create temp file\n' >&2; return 1; }
     if [[ "$core" == xray ]]; then
-        rows=$(jq -r '.inbounds[]?
+        jq -rj --argjson _envmap "$_env_json" '
+            def _abox_port_atom:
+              # One comma-free port item (string, env already
+              # resolved): a port number 1-65535, or a
+              # PORT_INVALID:<raw> sentinel the bash side turns into
+              # a fail-closed refusal.
+              if test("^[0-9]+$") then (tonumber | if . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif test("^[0-9]+-[0-9]+$") then
+                (split("-") | map(tonumber)) as [$lo, $hi]
+                | if $lo < 1 or $hi > 65535 or $lo > $hi or ($hi - $lo) >= 1024
+                  then "PORT_INVALID:\(.)" else range($lo; $hi + 1) end
+              else "PORT_INVALID:\(.)" end;
+            def _abox_port_item:
+              # One trimmed comma item: an "env:VAR" reference is
+              # resolved from the $_envmap map the bash side built
+              # (exported variables only); an unresolvable name is
+              # an ENV_UNRESOLVED:<VAR> sentinel, a malformed name
+              # is PORT_INVALID, and a resolved value is parsed as
+              # a plain port item (a number or a range).
+              if startswith("env:") then
+                (.[4:]) as $name
+                | if ($name | test("^[A-Za-z_][A-Za-z0-9_]*$")) and ($_envmap[$name] // "") != ""
+                  then ($_envmap[$name] | gsub("^ +| +$"; "") | _abox_port_atom)
+                  elif ($name | test("^[A-Za-z_][A-Za-z0-9_]*$")) then "ENV_UNRESOLVED:\($name)"
+                  else "PORT_INVALID:\(.)" end
+              else _abox_port_atom end;
+            def _abox_port_string:
+              split(",")[] | gsub("^ +| +$"; "") | _abox_port_item;
+            def _abox_port_expand:
+              # A port value of any JSON type: numbers, or a sentinel
+              # (PORT_INVALID:<raw> / ENV_UNRESOLVED:<VAR>). A
+              # present-but-wrong-typed port (array, object, boolean)
+              # is invalid; null counts as absent. defs are ordered
+              # callee-first: jq cannot forward-reference.
+              if type == "number" then (if . == floor and . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif type == "string" then _abox_port_string
+              elif type == "null" then empty
+              else "PORT_INVALID:\(.)" end;
+            def _abox_netlist($def):
+              # A network value: a string ("tcp"/"udp"/"tcp,udp") or
+              # a list (["tcp","udp"]) -- Xray NetworkList and
+              # sing-box NetworkList both accept either form. The
+              # matching transport list, or $def when absent/empty/
+              # garbage.
+              (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
+               elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
+               else [] end) as $ns
+              | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
+                elif ($ns | index("udp")) then ["udp"]
+                elif ($ns | index("tcp")) then ["tcp"]
+                else $def end;
+            def _abox_stream:
+              # The socket transport a TCP worker opens (xray
+              # streamSettings): kcp/quic ride UDP, domainsocket
+              # opens no IP socket at all, anything else is TCP.
+              if (.streamSettings.network? // "tcp") == "kcp" or (.streamSettings.network? // "tcp") == "quic" then "udp"
+              elif (.streamSettings.network? // "tcp") == "domainsocket" then "none"
+              else "tcp" end;
+            def _abox_xray_nets:
+              # Workers first (settings.network, string or list),
+              # then map each worker to its socket transport: a UDP
+              # worker opens UDP; a TCP worker opens whatever
+              # streamSettings says. Shadowsocks workers are
+              # transports directly (its streamSettings do not select
+              # the listener transport); other protocols have a
+              # single implicit TCP worker mapped through the stream.
+              if .protocol == "dokodemo-door" then
+                (.settings.network? // "tcp" | _abox_netlist(["tcp"])) as $workers
+                | _abox_stream as $stream
+                | ([$workers[] | if . == "udp" then "udp" elif $stream == "udp" then "udp" elif $stream == "none" then empty else "tcp" end] | unique)
+              elif .protocol == "shadowsocks" then
+                (.settings.network? // "tcp,udp" | _abox_netlist(["tcp", "udp"]))
+              elif (.streamSettings.network? // "tcp") == "kcp" or (.streamSettings.network? // "tcp") == "quic" then ["udp"]
+              elif (.streamSettings.network? // "tcp") == "domainsocket" then []
+              else ["tcp"] end;
+            .inbounds[]?
             | (.tag // "?") as $tag
-            | (.listen // "0.0.0.0") as $listen
-            | (.port // empty) as $port
-            | select($port | type == "number")
-            | (if .protocol == "shadowsocks" or (.settings.network // "") == "tcp,udp" then ["tcp","udp"]
-               elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"]
-               elif (.streamSettings.network // "tcp") == "domainsocket" then []
-               else ["tcp"] end)[] as $net
-            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | ((.listen // "") | if . == "" then "0.0.0.0" else . end) as $listen
+            | (if has("port") then .port else empty end) as $port
+            | ($port | _abox_port_expand) as $p
+            | (if ($p | type) == "string" then ["__invalid__"] else _abox_xray_nets end)[] as $net
+            | ((.streamSettings.sockopt.v6only? // false) == true | if . then 1 else 0 end) as $v6
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' "$cfg" > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     else
-        rows=$(jq -r '.inbounds[]?
+        jq -rj --argjson _envmap "$_env_json" '
+            def _abox_port_expand_sb:
+              # sing-box listen_port is a JSON number only: a string
+              # (even a numeric one) is malformed here, not a port.
+              if type == "number" then (if . == floor and . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif type == "null" then empty
+              else "PORT_INVALID:\(.)" end;
+            def _abox_netlist($def):
+              (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
+               elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
+               else [] end) as $ns
+              | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
+                elif ($ns | index("udp")) then ["udp"]
+                elif ($ns | index("tcp")) then ["tcp"]
+                else $def end;
+            def _abox_sb_nets:
+              # An explicit .network (string or list) wins; an empty
+              # list or empty string counts as absent, so the
+              # type-specific default applies (direct: both).
+              (if ((.network // null) | type) == "array" then (if (.network | length) > 0 then (.network | _abox_netlist(["tcp"])) else null end)
+               elif ((.network // null) | type) == "string" then (if (.network | length) > 0 then (.network | _abox_netlist(["tcp"])) else null end)
+               else null end) as $explicit
+              | if $explicit != null then $explicit
+                elif .type == "direct" then ["tcp", "udp"]
+                elif .type == "hysteria2" or .type == "tuic" then ["udp"]
+                elif .type == "shadowsocks" then ["tcp", "udp"]
+                else ["tcp"] end;
+            .inbounds[]?
             | (.tag // "?") as $tag
-            | (.listen // "::") as $listen
-            | (.listen_port // empty) as $port
-            | select($port | type == "number")
-            | (if (.network // "") != "" then (.network | split(","))
-               elif .type == "hysteria2" or .type == "tuic" then ["udp"]
-               elif .type == "shadowsocks" then ["tcp","udp"]
-               else ["tcp"] end)[] as $net
-            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | ((.listen // "") | if . == "" then "::" else . end) as $listen
+            | (if has("listen_port") then .listen_port else empty end) as $port
+            | ($port | _abox_port_expand_sb) as $p
+            | (if ($p | type) == "string" then ["__invalid__"] else _abox_sb_nets end)[] as $net
+            | 0 as $v6
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' "$cfg" > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     fi
-    while IFS="$(printf '\t')" read -r _tag _listen _net _port; do
-        [[ -n "$_tag" && -n "$_net" && -n "$_port" ]] || continue
-        for (( _i = 0; _i < _nseen; _i++ )); do
-            IFS='|' read -r _etag _elisten _enet _eport <<< "${_seen[$_i]}"
-            [[ "$_enet" == "$_net" && "$_eport" == "$_port" ]] || continue
-            if _abox_listen_overlaps "$_listen" "$_elisten"; then
-                printf 'Port conflict: inbound "%s" (%s/%s/%s) collides with inbound "%s" (%s/%s/%s); refusing to write the merged config.\n' "$_tag" "$_listen" "$_net" "$_port" "$_etag" "$_elisten" "$_enet" "$_eport" >&2
-                return 1
+    while IFS= read -r -d '' _tag && IFS= read -r -d '' _listen && IFS= read -r -d '' _net && IFS= read -r -d '' _port && IFS= read -r -d '' _v6; do
+        [[ -n "$_net" && -n "$_port" ]] || continue
+        case "$_port" in
+            ENV_UNRESOLVED:*)
+                printf 'check_merged_inbounds_no_port_conflict: inbound "%s" uses an unresolvable env port "%s"; refusing to write the merged config.\n' "$_tag" "${_port#ENV_UNRESOLVED:}" >&2
+                rm -f -- "$_rows_file"; return 1 ;;
+            PORT_INVALID:*)
+                printf 'check_merged_inbounds_no_port_conflict: inbound "%s" has an invalid port "%s"; refusing to write the merged config.\n' "$_tag" "${_port#PORT_INVALID:}" >&2
+                rm -f -- "$_rows_file"; return 1 ;;
+        esac
+        # Indexed lookup: only earlier rows with the same (net, port)
+        # can collide, so a 1024-port range costs a lookup per port,
+        # not a scan of every earlier row.
+        _key="$_net/$_port"
+        for _i in ${_seen_idx[$_key]:-}; do
+            [[ -n "$_i" ]] || continue
+            if _abox_listen_overlaps "$_listen" "${_seen_listen[$_i]}" "$_v6" "${_seen_v6[$_i]}"; then
+                _ABOX_GATE_CONFLICT_DESC="inbound \"$_tag\" ($_listen/$_net/$_port) and inbound \"${_seen_tag[$_i]}\" (${_seen_listen[$_i]}/${_seen_net[$_i]}/${_seen_port[$_i]})"
+                printf 'Port conflict: %s collide on the same address/port; refusing to write the merged config.\n' "$_ABOX_GATE_CONFLICT_DESC" >&2
+                rm -f -- "$_rows_file"; return 1
             fi
         done
-        _seen[$_nseen]="$_tag|$_listen|$_net|$_port"
+        _seen_idx[$_key]="${_seen_idx[$_key]:+${_seen_idx[$_key]} }$_nseen"
+        _seen_tag[$_nseen]="$_tag"
+        _seen_listen[$_nseen]="$_listen"
+        _seen_net[$_nseen]="$_net"
+        _seen_port[$_nseen]="$_port"
+        _seen_v6[$_nseen]="$_v6"
         _nseen=$((_nseen + 1))
-    done <<< "$rows"
+    done < "$_rows_file"
+    rm -f -- "$_rows_file"
     return 0
 }
-
 deploy_xray_trojan_landing() {
     local port pass sni pk pbk sid cfg='/usr/local/etc/xray/config.json'
     local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
@@ -4488,7 +4749,7 @@ deploy_xray_trojan_landing() {
         # listeners, so a stopped service would otherwise let a
         # duplicate 443 through to the restart. Runs before run -test
         # (which does not bind and cannot catch this).
-        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; if [[ -n "${_ABOX_GATE_CONFLICT_DESC:-}" ]]; then die "Refusing to install a config with two inbounds on the same address/port (${_ABOX_GATE_CONFLICT_DESC}); change the port of one of the conflicting inbounds and run the deploy again."; else die 'Refusing to install a config that failed validation (see the diagnostic above); fix the merged config and run the deploy again.'; fi; fi
         if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
             msg "${RED}$(tr_msg deploy_xray_trojan_landing_config_check_failed)${NC}"
             XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
@@ -4748,7 +5009,7 @@ EOF_SVC
     # deploy (see check_merged_inbounds_no_port_conflict); runs
     # before `sing-box check`, which cannot be relied on to catch a
     # duplicate listen address/port.
-    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; if [[ -n "${_ABOX_GATE_CONFLICT_DESC:-}" ]]; then die "Refusing to install a config with two inbounds on the same address/port (${_ABOX_GATE_CONFLICT_DESC}); change the port of one of the conflicting inbounds and run the deploy again."; else die 'Refusing to install a config that failed validation (see the diagnostic above); fix the merged config and run the deploy again.'; fi; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"

@@ -10704,6 +10704,12 @@ tr_msg() {
         fa:vless_enc_enabled_with_xhttp) echo 'رمزگذاری بومی فعال شد: پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
         zh-tw:vless_enc_enabled_with_xhttp) echo '原生加密已啟用：Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
         ja:vless_enc_enabled_with_xhttp) echo 'ネイティブ暗号化を有効化しました：Vision-ENC ポート %s、XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_enabled_xhttp_only) echo '原生加密已启用：XHTTP-ENC 端口 %s（仅 Xray 客户端）。' ;;
+        en:vless_enc_enabled_xhttp_only) echo 'Native encryption enabled: XHTTP-ENC port %s (Xray clients only).' ;;
+        ru:vless_enc_enabled_xhttp_only) echo 'Нативное шифрование включено: порт XHTTP-ENC %s (только клиенты Xray).' ;;
+        fa:vless_enc_enabled_xhttp_only) echo 'رمزگذاری بومی فعال شد: پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
+        zh-tw:vless_enc_enabled_xhttp_only) echo '原生加密已啟用：XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
+        ja:vless_enc_enabled_xhttp_only) echo 'ネイティブ暗号化を有効化しました：XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -10722,6 +10728,12 @@ tr_msg() {
         fa:vless_enc_status_off) echo 'رمزگذاری بومی: غیرفعال. لینک‌های سازگار (encryption=none) مثل قبل کار می‌کنند.' ;;
         zh-tw:vless_enc_status_off) echo '原生加密：未啟用。相容連結（encryption=none）正常運作。' ;;
         ja:vless_enc_status_off) echo 'ネイティブ暗号化：無効です。互換リンク（encryption=none）はこれまで通り動作します。' ;;
+        zh:vless_enc_status_unverified) echo '注意：以上仅为配置状态（configured state only），运行时未核实——服务状态或防火墙残留与配置不一致。' ;;
+        en:vless_enc_status_unverified) echo 'Note: the above is the configured state only — the runtime was not verified (service or firewall state disagrees with the configuration).' ;;
+        ru:vless_enc_status_unverified) echo 'Примечание: выше указано только настроенное состояние (configured state only) — состояние среды выполнения не подтверждено (служба или правила брандмауэра расходятся с конфигурацией).' ;;
+        fa:vless_enc_status_unverified) echo 'توجه: موارد بالا فقط وضعیت پیکربندی‌شده است (configured state only) — وضعیت زمان اجرا تأیید نشد (وضعیت سرویس یا قوانین فایروال با پیکربندی مغایرت دارد).' ;;
+        zh-tw:vless_enc_status_unverified) echo '注意：以上僅為設定狀態（configured state only），執行時未核實——服務狀態或防火牆殘留與設定不一致。' ;;
+        ja:vless_enc_status_unverified) echo '注意：上記は設定上の状態（configured state only）です。実行時の状態は未検証です（サービスまたはファイアウォールの状態が設定と一致しません）。' ;;
         zh:vless_enc_pair_fail) echo '生成 VLESS 原生加密密钥对失败：需要已安装的 Xray 核心（xray vlessenc）。' ;;
         en:vless_enc_pair_fail) echo 'Failed to generate the VLESS native-encryption key pair: an installed Xray core is required (xray vlessenc).' ;;
         ru:vless_enc_pair_fail) echo 'Не удалось сгенерировать пару ключей нативного шифрования VLESS: требуется установленное ядро Xray (xray vlessenc).' ;;
@@ -30079,18 +30091,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A port already
-# recorded in .env is kept. Persists via env_set_value when a .env
-# already exists (best-effort: a fresh install persists through
-# write_env instead).
+# Pick (once) and persist the two ENC listening ports. A saved port is
+# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
+# not the peer, not used by a live inbound); otherwise it is reselected.
+# The live config is stripped once here and shared by both checks.
+# Persists via env_set_value when a .env already exists (best-effort: a
+# fresh install persists through write_env instead).
 vless_enc_pick_ports() {
-    local _p=''
-    if [[ -z "${VLESS_ENC_PORT:-}" || ! "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]]; then
+    local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
+            _strip_ok=1
+        else
+            _stripped=''
+        fi
+    else
+        _cfg_missing=1
+    fi
+    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
         VLESS_ENC_PORT="$_p"
         env_set_value VLESS_ENC_PORT "$_p" || true
     fi
-    if [[ -z "${VLESS_ENC_XHTTP_PORT:-}" || ! "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]]; then
+    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
         VLESS_ENC_XHTTP_PORT="$_p"
         env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
@@ -30109,20 +30132,25 @@ _vless_enc_build_inbounds() { # $1 = live config path
     local _stripped
     _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
     if [[ -n "${VLESS_ENC_PORT:-}" ]]; then
-        _ve=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
-            (.inbounds[]? | select(.tag == "vision"))
+        # R5-11: a failed extraction is indeterminate, not "no template":
+        # the jq exit code is checked (no pipeline, no `|| true`), so a
+        # parse failure fails the build instead of silently dropping the
+        # inbound. An absent template still yields empty output with
+        # rc 0 and is skipped, not an error.
+        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+            [(.inbounds[]? | select(.tag == "vision"))] | .[0] // empty
             | .tag = "vision-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "vision-enc/main"
-        ' 2>/dev/null | head -1) || true
+        ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
-        _xe=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
-            (.inbounds[]? | select(.tag == "xhttp"))
+        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+            [(.inbounds[]? | select(.tag == "xhttp"))] | .[0] // empty
             | .tag = "xhttp-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "xhttp-enc/main"
-        ' 2>/dev/null | head -1) || true
+        ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
 }
@@ -30132,7 +30160,7 @@ _vless_enc_build_inbounds() { # $1 = live config path
 # the core, and restart. $1 = config path, $2 = JSON array file.
 # rc 0 = merged+validated+restarted, rc 1 = failed (config restored).
 _vless_enc_apply_inbounds() {
-    local _cfg="$1" _arr_file="$2" _bak='' _tmp=''
+    local _cfg="$1" _arr_file="$2" _bak='' _tmp='' _strip_file=''
     [[ -f "$_cfg" && ! -L "$_cfg" && -f "$_arr_file" ]] || return 1
     _bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || return 1
     cp -a -- "$_cfg" "$_bak" || { rm -f -- "$_bak"; return 1; }
@@ -30143,9 +30171,20 @@ _vless_enc_apply_inbounds() {
     # template: BusyBox mktemp rejects a suffix after XXXXXX).
     mv -- "$_tmp" "$_tmp.json" || { rm -f -- "$_bak" "$_tmp"; return 1; }
     _tmp="$_tmp.json"
-    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --slurpfile arr "$_arr_file" '
+    # R5-12: strip JSONC to a temp file first and check its exit code,
+    # then run jq from the file. The old pipeline let a failed producer
+    # (rc 1 after emitting valid JSON) pass under pipefail-off, because
+    # the pipeline's status was jq's.
+    _strip_file=$(mktemp /tmp/A-Box-xray-enc-strip.XXXXXX) || { rm -f -- "$_bak" "$_tmp"; return 1; }
+    if ! jsonc_strip_comments "$_cfg" > "$_strip_file" 2>/dev/null; then
+        rm -f -- "$_bak" "$_tmp" "$_strip_file"; return 1
+    fi
+    if ! jq --slurpfile arr "$_arr_file" '
         .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
-    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_bak" "$_tmp"; return 1; fi
+    ' "$_strip_file" > "$_tmp" 2>/dev/null; then
+        rm -f -- "$_bak" "$_tmp" "$_strip_file"; return 1
+    fi
+    rm -f -- "$_strip_file"
     if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
         rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
     fi
@@ -30163,13 +30202,93 @@ _vless_enc_apply_inbounds() {
     return 0
 }
 
+# R5-06: is a saved ENC port usable as-is? Numeric, in range, not the
+# peer ENC port, and not already used by a non-ENC live inbound. A saved
+# port that fails any check is not an error: the picker reselects. The
+# stripped live config is passed in (stripped once by the caller, so
+# the jsonc call count stays predictable for the R5-12 fault model):
+#   $4 strip_ok=1: config read, consult it; $5 cfg_missing=1: no
+#   config to consult, keep the port; present-but-unreadable: the
+#   port is unverifiable, reselect. The shell VLESS_PORT/XHTTP_PORT/
+#   SS_PORT variables are NOT consulted here (the harness .env has
+#   none -- the live config is the authority).
+_vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_missing
+    local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc
+    [[ "$_p" =~ ^[0-9]+$ ]] || return 1
+    (( 10#$_p >= 1 && 10#$_p <= 65535 )) || return 1
+    [[ "$_p" != "$_peer" ]] || return 1
+    [[ "$_cfg_missing" == 1 ]] && return 0
+    [[ "$_strip_ok" == 1 ]] || return 1
+    # A port already used by a NON-ENC inbound collides. The ENC
+    # inbounds themselves are excluded: on a re-enable the saved ports
+    # ARE the existing vision-enc/xhttp-enc ports, and keeping them is
+    # the stable outcome (r5-01); the merge replaces them in place.
+    jq -e --argjson p "$_p" 'any(.inbounds[]?; .port == $p and .tag != "vision-enc" and .tag != "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1
+    _jrc=$?
+    case "$_jrc" in
+        0) return 1 ;;  # a live inbound already uses this port
+        1) return 0 ;;  # free
+        *) return 1 ;;  # indeterminate: reselect, do not guess
+    esac
+}
+
+# R5-10: readiness gate: each ENC port actually built must be
+# listening, owned by xray, before any firewall opening or success
+# message. A restart acknowledgement alone is not serving evidence.
+# Uses ss when available (like xray_api_available); falls back to a
+# loopback TCP connect when ss is absent (owner not verifiable there).
+_vless_enc_ready() { # $1... = ports
+    local _p
+    for _p in "$@"; do
+        [[ -n "$_p" ]] || return 1
+        if command -v ss >/dev/null 2>&1; then
+            ss -tlnp 2>/dev/null | grep -E ":${_p}[[:space:]].*\"xray\"" >/dev/null || return 1
+        else
+            (exec 3<>/dev/tcp/127.0.0.1/$_p) >/dev/null 2>&1 || return 1
+        fi
+    done
+    return 0
+}
+
+# R5-20: does an owned ACCEPT rule for an ENC port remain in the
+# firewall? iptables backend only (the rule check is an exact -C
+# match on the comment allowPort writes). rc 0 = residual found.
+_vless_enc_fw_residual() { # $1 = port
+    local _port="${1:-}" _be
+    [[ -n "$_port" ]] || return 1
+    _be=$(firewall_backend 2>/dev/null || true)
+    [[ "$_be" == iptables ]] || return 1
+    if iptables_rule_check iptables INPUT -p tcp --dport "$_port" -m comment --comment "A-Box-${_port}-tcp" -j ACCEPT 2>/dev/null; then return 0; fi
+    if iptables_rule_check ip6tables INPUT -p tcp --dport "$_port" -m comment --comment "A-Box-${_port}-tcp" -j ACCEPT 2>/dev/null; then return 0; fi
+    return 1
+}
+
 # Item2: open one ENC port, propagating failure. The subshell keeps
 # allowPort's die (exit) from killing the interactive process, while
 # the helper itself returns the subshell's exit code so the caller
 # can fail the operation instead of reporting success.
 allow_enc_tcp_if_present() {
-    [[ -n "${1:-}" ]] || return 0
-    ( allowPort "$1" tcp )       # last command: keep its exit code
+    local _port="${1:-}"
+    [[ -n "$_port" ]] || return 0
+    # R5-03: only a port that is (a) numeric, (b) one of the two ENC
+    # ports, and (c) already present as the matching ENC inbound on
+    # that port in the live config may be delegated to allowPort. A
+    # stale port (e.g. a leftover default) must never open a firewall
+    # rule for a service that was not built.
+    [[ "$_port" =~ ^[0-9]+$ ]] || return 1
+    local _tag=''
+    if [[ "$_port" == "${VLESS_ENC_PORT:-}" ]]; then
+        _tag='vision-enc'
+    elif [[ "$_port" == "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
+        _tag='xhttp-enc'
+    else
+        return 1
+    fi
+    local _stripped
+    [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || return 1
+    _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null) || return 1
+    jq -e --arg t "$_tag" --argjson p "$_port" 'any(.inbounds[]?; .tag == $t and .port == $p)' <<< "$_stripped" >/dev/null 2>&1 || return 1
+    ( allowPort "$_port" tcp )       # last command: keep its exit code
 }
 
 # Enable the opt-in: pair + ports + live-config merge + firewall +
@@ -30179,49 +30298,78 @@ allow_enc_tcp_if_present() {
 vless_enc_enable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
     [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    # R5-19: ABOX_ENV may be unset (nounset). R5-18: an existing .env
+    # that fails to load refuses the enable before any stale shell
+    # value is used.
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || return 1
+    fi
     vless_enc_ensure_pair || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     vless_enc_pick_ports || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     local _arr _arr_file
     _arr=$(_vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
-    printf '%s' "$_arr" | jq -e 'length > 0' >/dev/null 2>&1 || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    # R5-02/R5-11: which ENC inbounds were actually built, decided
+    # from the built array BEFORE the apply. jq -e gives rc 0 (present)
+    # or rc 1 (absent); any other rc is indeterminate and fails closed.
+    local _has_vision_enc=0 _has_xhttp_enc=0 _jrc=0
+    jq -e 'any(.[]; .tag == "vision-enc")' <<< "$_arr" >/dev/null 2>&1; _jrc=$?
+    case "$_jrc" in
+        0) _has_vision_enc=1 ;;
+        1) _has_vision_enc=0 ;;
+        *) msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1 ;;
+    esac
+    jq -e 'any(.[]; .tag == "xhttp-enc")' <<< "$_arr" >/dev/null 2>&1; _jrc=$?
+    case "$_jrc" in
+        0) _has_xhttp_enc=1 ;;
+        1) _has_xhttp_enc=0 ;;
+        *) msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1 ;;
+    esac
+    if (( _has_vision_enc == 0 && _has_xhttp_enc == 0 )); then
+        msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1
+    fi
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
-    # Item2: only the ENC inbounds actually built from the live config
-    # get a firewall opening and a mention in the success message. The
-    # XHTTP port variable may still hold a stale default (e.g. 47361)
-    # when no live xhttp inbound exists, so "variable non-empty" must
-    # not stand in for "xhttp-enc inbound was generated and enabled".
-    local _has_xhttp_enc=0
-    printf '%s' "$_arr" | jq -e 'any(.[]; .tag == "xhttp-enc")' >/dev/null 2>&1 && _has_xhttp_enc=1
-    # Firewall: TCP on the ENC ports actually enabled. A failure is no
+    # R5-10: readiness gate, before any firewall opening or success
+    # message: each built ENC port must be listening, owned by xray.
+    local _ready_ports=()
+    (( _has_vision_enc == 1 )) && _ready_ports+=("${VLESS_ENC_PORT:-}")
+    (( _has_xhttp_enc == 1 )) && _ready_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
+    _vless_enc_ready "${_ready_ports[@]}" || return 1
+    # Firewall: TCP on the ENC ports actually built. A failure is no
     # longer best-effort: it returns non-zero and the success message
     # below is never printed.
-    allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+    if (( _has_vision_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+    fi
     if (( _has_xhttp_enc == 1 )); then
         allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
     fi
+    # R5-18: durable state, registry and publication failures are no
+    # longer best-effort: any of them fails the enable.
     VLESS_ENC='1'
-    env_set_value VLESS_ENC '1' || true
-    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
-    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || true
+    env_set_value VLESS_ENC '1' || return 1
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || return 1
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || return 1
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
     local _t=''
     for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || return 1
     done
-    refresh_subscription_after_deploy || true
-    if (( _has_xhttp_enc == 1 )); then
+    refresh_subscription_after_deploy || return 1
+    # Success message mentions only the ENC ports actually built.
+    if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    elif (( _has_xhttp_enc == 1 )); then
+        msg "${GREEN}$(tprintf vless_enc_enabled_xhttp_only "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
     else
         msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
     fi
-    # D-leg follow-up: the two-link note is only true when the XHTTP-ENC
-    # inbound was actually built; a Vision-only enable has one ENC link.
-    if (( _has_xhttp_enc == 1 )); then
+    # D-leg follow-up: the two-link note is only true when both ENC
+    # inbounds were built; a single-template enable has one ENC link.
+    if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
     else
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
@@ -30236,26 +30384,64 @@ vless_enc_enable() {
 vless_enc_disable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
     [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    # R5-19: ABOX_ENV may be unset (nounset). R5-18: an existing .env
+    # that fails to load refuses the disable.
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || return 1
+    fi
     local _arr_file
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
     VLESS_ENC='0'
-    env_set_value VLESS_ENC '0' || true
+    # R5-18: a failed persist refuses the disable (no "disabled" message).
+    env_set_value VLESS_ENC '0' || return 1
     refresh_subscription_after_deploy || true
     msg "${GREEN}$(tr_msg vless_enc_disabled)${NC}"
     return 0
 }
 
 # Print the opt-in state. rc 0 always (state is informational).
+# R5-20: the configured flag is cross-checked against the runtime --
+# the live-config ENC tags, the xray service state, and (when the flag
+# is off) residual firewall rules for the ENC ports. A mismatch is
+# qualified, never reported as a definite operational state.
 vless_enc_status() {
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+    local _load_ok=1 _flag='' _runtime_ok=1
+    # R5-19: ABOX_ENV may be unset (nounset).
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || _load_ok=0
+    fi
+    _flag="${VLESS_ENC:-0}"
+    local _has_vision_enc=0 _has_xhttp_enc=0 _stripped=''
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null) || _stripped=''
+        if [[ -n "$_stripped" ]]; then
+            jq -e 'any(.inbounds[]?; .tag == "vision-enc")' <<< "$_stripped" >/dev/null 2>&1 && _has_vision_enc=1
+            jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1 && _has_xhttp_enc=1
+        fi
+    fi
+    if [[ "$_flag" == '1' ]]; then
+        # ON requires at least one ENC inbound in the live config and
+        # a running xray service; otherwise the "enabled" claim is
+        # not backed by the runtime.
+        (( _has_vision_enc == 1 || _has_xhttp_enc == 1 )) || _runtime_ok=0
+        is_service_running xray 2>/dev/null || _runtime_ok=0
+    else
+        # OFF requires no ENC inbound and no residual firewall rule
+        # for either ENC port.
+        (( _has_vision_enc == 0 && _has_xhttp_enc == 0 )) || _runtime_ok=0
+        _vless_enc_fw_residual "${VLESS_ENC_PORT:-}" && _runtime_ok=0
+        _vless_enc_fw_residual "${VLESS_ENC_XHTTP_PORT:-}" && _runtime_ok=0
+    fi
+    if [[ "$_flag" == '1' ]]; then
         msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
     else
         msg "$(tr_msg vless_enc_status_off)"
+    fi
+    if (( _load_ok == 0 || _runtime_ok == 0 )); then
+        msg "${YELLOW}$(tr_msg vless_enc_status_unverified)${NC}"
     fi
     return 0
 }
@@ -81219,6 +81405,18 @@ Authentication: ML-KEM-768, Post-Quantum
     _enc_ok_dual=$(tprintf vless_enc_enabled_with_xhttp 41200 41201 2>/dev/null)
     [[ "$_enc_ok_single" == *'Vision-ENC'* && "$_enc_ok_single" != *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled (Vision-only) must not mention XHTTP-ENC'; failures=$((failures + 1)); }
     [[ "$_enc_ok_dual" == *'Vision-ENC'* && "$_enc_ok_dual" == *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_with_xhttp must mention both ENC ports'; failures=$((failures + 1)); }
+    # R5-02: XHTTP-only enable mentions only the XHTTP-ENC port.
+    local _enc_ok_xhttp_only=''
+    _enc_ok_xhttp_only=$(tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
+    [[ "$_enc_ok_xhttp_only" == *'XHTTP-ENC'* && "$_enc_ok_xhttp_only" != *'Vision-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_xhttp_only must mention XHTTP-ENC only'; failures=$((failures + 1)); }
+    # R5-02/R5-20: both new keys render in all six languages.
+    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver=''
+    for _enc_new_lang in zh en ru fa zh-tw ja; do
+        _enc_new_xonly=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
+        _enc_new_unver=$(ABOX_LANG="$_enc_new_lang" tr_msg vless_enc_status_unverified 2>/dev/null)
+        [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+    done
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''

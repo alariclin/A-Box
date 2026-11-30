@@ -2809,15 +2809,18 @@ EOF_SELFTEST_IPT
             -days 3650 -nodes -subj "/CN=Test Selftest CA" \
             -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1 || { echo 'FAIL: CDN test CA generation'; failures=$((failures + 1)); }
         _cdn_mk_leaf() { # <cn> <cert-out> <key-out>
-            local _cn="$1" _cert="$2" _key="$3" _csr
+            # GPT review: `x509 -req -copy_extensions copy` is an
+            # OpenSSL 3.x option, unavailable on OpenSSL 1.1.1
+            # (Debian 10 in the 14-system matrix). Use -extfile,
+            # which 1.1.1 and 3.x both support.
+            local _cn="$1" _cert="$2" _key="$3" _csr _ext
             _csr="$_cdn_tmp/csr.$$.tmp"
-            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" \
-                -addext "subjectAltName=DNS:$_cn" \
-                -addext "basicConstraints=critical,CA:FALSE" \
-                -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
+            _ext="$_cdn_tmp/ext.$$.tmp"
+            printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$_cn" > "$_ext" || { rm -f "$_csr" "$_ext"; return 1; }
+            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
             openssl x509 -req -in "$_csr" -CA "$_cdn_tmp/ca-cert.pem" -CAkey "$_cdn_tmp/ca-key.pem" \
-                -CAcreateserial -out "$_cert" -days 2 -copy_extensions copy >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
-            rm -f "$_csr"
+                -CAcreateserial -out "$_cert" -days 2 -extfile "$_ext" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
+            rm -f "$_csr" "$_ext"
             [[ -s "$_cert" && -s "$_key" ]]
         }
         _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }

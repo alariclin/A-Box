@@ -29824,12 +29824,23 @@ _abox_cdn_cert_covers_host() {
     [[ -n "$domain" && -n "$cert" ]] || return 1
     _san_ext=$(openssl x509 -in "$cert" -noout -ext subjectAltName </dev/null 2>/dev/null) || return 1
     [[ -n "${_san_ext//[[:space:]]/}" ]] && _san_present=1
-    _san_dns=$(printf '%s' "$_san_ext" | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    # GPT review: grep -o 'DNS:[^,]*' matches DNS: text anywhere,
+    # including inside a URI GeneralName (e.g. URI:.../DNS:evil.example).
+    # A DNS entry counts only when DNS: starts the GeneralName entry
+    # (line start or after ", "): split on commas and take entries
+    # whose first token is DNS:.
+    _san_dns=$(printf '%s' "$_san_ext" | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | sed 's/[[:space:]]*$//' || true)
     _text=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null) || return 1
-    _full_dns=$(printf '%s' "$_text" | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    # OUTSAN: DNS-looking text anywhere OUTSIDE the SAN extension is
+    # SAN-mimicking evidence (e.g. an OU holding "DNS:cdn.example.test").
+    # Strip the SAN section first -- its URI / other GeneralNames may
+    # legitimately contain "DNS:" text -- then collect any remaining
+    # DNS: tokens. The _san_dns above stays entry-boundary so a URI
+    # substring never counts as a DNS entry.
+    _full_dns=$(printf '%s' "$_text" | awk '/X509v3 Subject Alternative Name:/{skip=1; next} /^[[:space:]]*X509v3 /{skip=0} !skip' | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
     while IFS= read -r _e; do
         [[ -n "$_e" ]] || continue
-        grep -qxF "$_e" <<< "$_san_dns" || return 1
+        grep -qxF -e "$_e" <<< "$_san_dns" || return 1
     done <<< "$_full_dns"
     _subj=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null) || return 1
     _cn=$(printf '%s' "$_subj" | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
@@ -30238,11 +30249,28 @@ _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_mi
 # Uses ss when available (like xray_api_available); falls back to a
 # loopback TCP connect when ss is absent (owner not verifiable there).
 _vless_enc_ready() { # $1... = ports
-    local _p
+    local _p _i _ss_out _ss_rc _found
     for _p in "$@"; do
         [[ -n "$_p" ]] || return 1
         if command -v ss >/dev/null 2>&1; then
-            ss -tlnp 2>/dev/null | grep -E ":${_p}[[:space:]].*\"xray\"" >/dev/null || return 1
+            # GPT review: a successful restart can precede socket
+            # creation, so a single immediate sample falsely fails
+            # and leaves the new ENC config installed without
+            # firewall/flag/publication. Poll for a bounded startup
+            # window instead. Also check ss's own status: with
+            # pipefail off, matching stdout from a failing ss must
+            # not pass. _found (not ss's rc) decides: ss exits 0
+            # even with an empty listing, so reusing its rc as the
+            # verdict would pass a port that never appeared.
+            _found=0
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                _ss_out=$(ss -tlnp 2>/dev/null); _ss_rc=$?
+                if (( _ss_rc == 0 )) && printf '%s' "$_ss_out" | grep -E ":${_p}[[:space:]].*\"xray\"" >/dev/null; then
+                    _found=1; break
+                fi
+                sleep 0.5 2>/dev/null || true
+            done
+            (( _found == 1 )) || return 1
         else
             (exec 3<>/dev/tcp/127.0.0.1/$_p) >/dev/null 2>&1 || return 1
         fi
@@ -30414,14 +30442,24 @@ vless_enc_status() {
         load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || _load_ok=0
     fi
     _flag="${VLESS_ENC:-0}"
-    local _has_vision_enc=0 _has_xhttp_enc=0 _stripped=''
+    local _has_vision_enc=0 _has_xhttp_enc=0 _stripped='' _tags_known=0 _jrc=0
     if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
         _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null) || _stripped=''
         if [[ -n "$_stripped" ]]; then
-            jq -e 'any(.inbounds[]?; .tag == "vision-enc")' <<< "$_stripped" >/dev/null 2>&1 && _has_vision_enc=1
-            jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1 && _has_xhttp_enc=1
+            # GPT review: an unreadable config (strip empty, jq
+            # error) left both tag flags zero, which the OFF branch
+            # read as "confirmed absent" and printed unqualified.
+            # Track whether the tags were actually determined (jq
+            # rc 0 = present, 1 = absent, anything else = unknown);
+            # unknown tags qualify the status as configured-state-only.
+            _tags_known=1
+            jq -e 'any(.inbounds[]?; .tag == "vision-enc")' <<< "$_stripped" >/dev/null 2>&1; _jrc=$?
+            case "$_jrc" in 0) _has_vision_enc=1 ;; 1) _has_vision_enc=0 ;; *) _tags_known=0 ;; esac
+            jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1; _jrc=$?
+            case "$_jrc" in 0) _has_xhttp_enc=1 ;; 1) _has_xhttp_enc=0 ;; *) _tags_known=0 ;; esac
         fi
     fi
+    (( _tags_known == 1 )) || _runtime_ok=0
     if [[ "$_flag" == '1' ]]; then
         # ON requires at least one ENC inbound in the live config and
         # a running xray service; otherwise the "enabled" claim is
@@ -31895,7 +31933,7 @@ verify_backup_restorable() {
     # ABOX_VERIFY_PINNED_WORK only after every gate succeeds. The
     # explicit key file keeps its caller-provided path (it is not a
     # shared-backup sidecar).
-    local backup="${1:-}" key_file="${2:-}" retain="${3:-0}" work root _pbc _rbs=''
+    local backup="${1:-}" key_file="${2:-}" retain="${3:-0}" work root _pbc _rbs='' _stat_mode=''
     [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
     if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
         if [[ -d "$ABOX_VERIFY_PINNED_WORK" ]]; then
@@ -31909,7 +31947,10 @@ verify_backup_restorable() {
     # that is not exactly 700, refuses rather than publishing a
     # world-readable bundle.
     chmod 700 "$work" || { rm -rf "$work"; return 1; }
-    [[ "$(stat -c %a "$work" 2>/dev/null)" == 700 ]] || { rm -rf "$work"; return 1; }
+    # GPT review: the bare [[ "$(stat ...)" == 700 ]] discards stat's
+    # status -- a stat that emitted 700 and then failed would be
+    # accepted. Capture the output only when stat itself succeeds.
+    _stat_mode=$(stat -c %a "$work" 2>/dev/null) && [[ "$_stat_mode" == 700 ]] || { rm -rf "$work"; return 1; }
     _pbc="$work/$(basename "$backup")"
     cp -- "$backup" "$_pbc" || { rm -rf "$work"; return 1; }
     chmod 600 "$_pbc" || { rm -rf "$work"; return 1; }
@@ -32316,7 +32357,10 @@ _tx_resume_establish_context() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
     local tx_id='' backup='' targets='' pinned_dir='' key_file='' snap='' retry_n=0 _rb_pid='' _srv
     [[ -f "$state" && ! -L "$state" ]] || return 1
-    grep -Fq 'rollback: complete' "$state" 2>/dev/null && return 1
+    # GPT review: 'rollback: complete' is written as a whole line, so
+    # match the whole line -- a substring match could be fooled by the
+    # text appearing inside another record (e.g. a recorded path).
+    grep -qxF 'rollback: complete' "$state" 2>/dev/null && return 1
     tx_id=$(grep '^tx-id: ' "$state" 2>/dev/null | tail -1 | sed 's/^tx-id: //')
     [[ -n "$tx_id" ]] || return 1
     if [[ -n "${ABOX_DEPLOY_TX_ID:-}" && "$ABOX_DEPLOY_TX_ID" != "$tx_id" ]]; then return 1; fi
@@ -32376,7 +32420,7 @@ _tx_resume_record_retry() {
 _tx_state_has_unresolved_rollback() {
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
     [[ -f "$_state" && ! -L "$_state" ]] || return 1
-    grep -Fq 'rollback: complete' "$_state" 2>/dev/null && return 1
+    grep -qxF 'rollback: complete' "$_state" 2>/dev/null && return 1
     grep -q '^retry: ' "$_state" 2>/dev/null || return 1
     grep -q '^tx-id: ' "$_state" 2>/dev/null || grep -q '^abort-stage: ' "$_state" 2>/dev/null
 }
@@ -53715,7 +53759,7 @@ _nsni_apply() {
     # for non-shadowtls kinds, the link file -- when present -- must
     # still carry sni=$old). Any failure refuses before publication;
     # the config and the link stay untouched.
-    local _nsni_count='' _nsni_cur=''
+    local _nsni_count='' _nsni_cur='' _nsni_link_sni=''
     _nsni_count=$(jq -r --arg t "$tag" '[.inbounds[]? | select(.tag == $t)] | length' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     [[ "$_nsni_count" == 1 ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     case "$kind" in
@@ -53731,7 +53775,11 @@ _nsni_apply() {
             _pf_stem=$(users_link_stem "$core" "$tag" 2>/dev/null || printf '%s' "$tag")
             _pf_lf="$_pf_ldir/${_pf_stem}.link"
             if [[ -f "$_pf_lf" && ! -L "$_pf_lf" ]]; then
-                grep -qF "sni=${old}" "$_pf_lf" 2>/dev/null || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+                # GPT review: grep -qF "sni=${old}" is a substring
+                # check -- a link carrying sni=<old>.evil.com passes.
+                # Extract the sni query value and compare it exactly.
+                _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_pf_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+                [[ "$_nsni_link_sni" == "$old" ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
             fi
         fi
     fi
@@ -53855,7 +53903,10 @@ _nsni_apply() {
         fi
         _shown=$(cat "$_ldir/$_lf" 2>/dev/null)
     fi
-    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" ]] && grep -qF "sni=${old}" "$_ldir/$_lf" 2>/dev/null; then
+    # GPT review: same exact-value check as the preflight -- a link
+    # carrying sni=<old>.evil.com must not be treated as carrying sni=$old.
+    _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_ldir/$_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" && "$_nsni_link_sni" == "$old" ]]; then
         _esc_old=$(printf '%s' "$old" | sed 's/[][\\.|*^$]/\\&/g')
         _esc_new=$(printf '%s' "$new" | sed 's/[\\|&]/\\&/g')
         _lbak=$(mktemp /tmp/A-Box-nsni-linkbak.XXXXXX 2>/dev/null || true)
@@ -59603,7 +59654,13 @@ sni_auto_select_default() {
     # wrapper and double-eval the quoted command, the same pattern as
     # deployment_transaction_exit_abort. The RETURN trap's main-shell
     # reinstall and the INT/TERM traps are unchanged.
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    # GPT review: preserve the incoming exit status for the saved
+    # action -- the cleanup commands above clobber $? to 0, so an
+    # owner trap that decides on $? (deployment_transaction_exit_abort
+    # captures `local code=$?` at entry) would see success on a
+    # failed exit. Capture $? first and restore it with (exit "$rc"),
+    # the same idiom deployment_transaction_exit_abort uses.
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
 
@@ -81138,15 +81195,18 @@ EOF_SELFTEST_IPT
             -days 3650 -nodes -subj "/CN=Test Selftest CA" \
             -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1 || { echo 'FAIL: CDN test CA generation'; failures=$((failures + 1)); }
         _cdn_mk_leaf() { # <cn> <cert-out> <key-out>
-            local _cn="$1" _cert="$2" _key="$3" _csr
+            # GPT review: `x509 -req -copy_extensions copy` is an
+            # OpenSSL 3.x option, unavailable on OpenSSL 1.1.1
+            # (Debian 10 in the 14-system matrix). Use -extfile,
+            # which 1.1.1 and 3.x both support.
+            local _cn="$1" _cert="$2" _key="$3" _csr _ext
             _csr="$_cdn_tmp/csr.$$.tmp"
-            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" \
-                -addext "subjectAltName=DNS:$_cn" \
-                -addext "basicConstraints=critical,CA:FALSE" \
-                -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
+            _ext="$_cdn_tmp/ext.$$.tmp"
+            printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$_cn" > "$_ext" || { rm -f "$_csr" "$_ext"; return 1; }
+            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
             openssl x509 -req -in "$_csr" -CA "$_cdn_tmp/ca-cert.pem" -CAkey "$_cdn_tmp/ca-key.pem" \
-                -CAcreateserial -out "$_cert" -days 2 -copy_extensions copy >/dev/null 2>&1 || { rm -f "$_csr"; return 1; }
-            rm -f "$_csr"
+                -CAcreateserial -out "$_cert" -days 2 -extfile "$_ext" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
+            rm -f "$_csr" "$_ext"
             [[ -s "$_cert" && -s "$_key" ]]
         }
         _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }

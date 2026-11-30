@@ -12565,7 +12565,7 @@ detect_lang() {
 }
 
 save_lang() {
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     write_file_atomically_from_stdin "$LANG_FILE" 600 <<< "${ABOX_LANG:-zh}" || die "$(tr_msg tp_lang_write)"
 }
 
@@ -13648,7 +13648,7 @@ get_public_ip_fresh() {
 cache_public_ip() {
     local ip="$1"
     [[ -n "$ip" && "$ip" != 'N/A' ]] || return 0
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     write_file_atomically_from_stdin "$PUBLIC_IP_CACHE" 600 <<< "$ip" || return 1
 }
 
@@ -13977,7 +13977,7 @@ init_system_environment() {
         else
             "${install_cmd[@]}" "${deps[@]}" >/dev/null 2>&1 || die "$(tr_msg ie_deps)"
         fi
-        ensure_abox_dir_owned "$ABOX_DIR"
+        ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
         install -m 600 /dev/null "$DEPS_MARKER" || die "$(tr_msg ie_deps_marker)"
     fi
 
@@ -14516,7 +14516,7 @@ record_core_family_ownership() {
     local srv="$1" tmp
     local -a owned_roots=()
     abox_owns_service "$srv" || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     if [[ -e "$ABOX_CORE_OWNERSHIP" || -L "$ABOX_CORE_OWNERSHIP" ]]; then
         [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
         [[ "$(stat -c %u:%g "$ABOX_CORE_OWNERSHIP" 2>/dev/null || true)" == 0:0 ]] || return 1
@@ -25388,7 +25388,7 @@ commit_traffic_pair_state() {
     if [[ -n "$period" ]]; then
         traffic_period_valid "$period" || return 1
     fi
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # Snapshot all three files for full transactional rollback.
     # S45 (argon P1-4): a symlink is damaged, not a file to snapshot
     # (-f alone is true for a link to a regular file, so require ! -L).
@@ -25576,12 +25576,12 @@ update_traffic_state_atomically() {
     # Fresh boxes may have no .env yet (no deployment); create it securely
     # so a traffic limit can be set standalone.
     if [[ ! -e "$ABOX_ENV" && ! -L "$ABOX_ENV" ]]; then
-        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
         install -m 600 /dev/null "$ABOX_ENV" || return 1
         if [[ $EUID -eq 0 ]]; then chown root:root "$ABOX_ENV" || { rm -f -- "$ABOX_ENV"; return 1; }; fi
     fi
     validate_abox_env_file_for_write || return 1
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # H-05 (Carbon): a standalone quota must not leave INGRESS_IF unset —
     # the per-minute monitor fail-closes to TRAFFIC_BLOCKED on a missing
     # interface before any traffic query. When a non-empty limit is set
@@ -43491,7 +43491,7 @@ do_cleanup() {
     done
     remove_sni_candidate_cache || die "$(tr_msg cl_sni_clean)"
     if [[ -f "$DEPS_MARKER" && ! -L "$DEPS_MARKER" ]]; then rm -f -- "$DEPS_MARKER" || die "$(tr_msg cl_deps_clean)"; fi
-    setup_shortcut
+    setup_shortcut || die "$(tr_msg cu_shortcut)"
     commit_deployment_transaction
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _argo_rm_failed == 1 )); then
@@ -61113,7 +61113,7 @@ ensure_backup_auth_key() {
         [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]]
         return
     fi
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-key.XXXXXX") || return 1
     key=$(openssl rand -hex 32 2>/dev/null) || { rm -f -- "$tmp"; return 1; }
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || { rm -f -- "$tmp"; return 1; }
@@ -61205,7 +61205,7 @@ install_recovery_backup_key() {
     backup_sidecar_safe "$key_file" || return 1
     IFS= read -r key < "$key_file" || return 1
     [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || return 1
     tmp=$(umask 077; mktemp "$ABOX_DIR/.backup-hmac-import.XXXXXX") || return 1
     printf '%s\n' "$key" > "$tmp" || { rm -f -- "$tmp"; return 1; }
     chown root:root "$tmp" || { rm -f -- "$tmp"; return 1; }
@@ -63912,7 +63912,7 @@ PY_RB_ENUM
     # 0711 traverse bit the non-root service users need (see
     # ensure_abox_dir_owned). Dies on failure, before the transaction
     # is committed, so a bad mode cannot be reported as restored.
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die 'Restored A-Box directory ownership verification failed; restore was not committed.'
     commit_deployment_transaction
     rm -rf "$work"
     report_restore_cron_status
@@ -76333,7 +76333,7 @@ enter_runtime() {
     detect_lang
     need_interactive_tty
     mkdir -p /var/run || die "$(tr_msg enter_runtime_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     # Registry rewrites (default-name normalization) must run under
     # the runtime lock, not before it.
@@ -76399,14 +76399,14 @@ prepare_noninteractive_file_operation() {
     detect_lang
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_file_operation_root_required)"
     mkdir -p /run || die "$(tr_msg prepare_noninteractive_file_operation_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
 }
 
 prepare_noninteractive_service_control() {
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_service_control_root_required)"
     mkdir -p /var/run || die "$(tr_msg prepare_noninteractive_service_control_var_run_failed)"
-    ensure_abox_dir_owned "$ABOX_DIR"
+    ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
     if systemd_available; then INIT_SYS='systemd'; elif command -v rc-service >/dev/null 2>&1; then INIT_SYS='openrc'; else die "$(tr_msg prepare_noninteractive_service_control_no_init)"; fi
 }
@@ -77456,6 +77456,21 @@ PY_SELFTEST_TAR
     grep -Fq 'restore_shortcut_from_restored_script || return 1' "$source_body_file" || { echo 'FAIL: d-7/item1 regenerate must call the restore-only shortcut repair'; failures=$((failures + 1)); }
     ! sed -n '/^regenerate_runtime_assets_after_restore() {/,/^}$/p' "$source_body_file" | grep -q 'setup_shortcut' || { echo 'FAIL: d-7/item1 regenerate must not call setup_shortcut on the restore path'; failures=$((failures + 1)); }
     ! sed -n '/^restore_shortcut_from_restored_script() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)|install_binary_atomically|\$0' || { echo 'FAIL: d-7/item1 restore shortcut repair must be return-based and never read the invoker or persist it'; failures=$((failures + 1)); }
+    # §8/A: ensure_abox_dir_owned and its two helpers are return-based;
+    # every call site must carry a guard (|| die / || return 1 / || {),
+    # or a failure is silently ignored. The snapshot excludes the
+    # run_self_tests region, so the self-test call site itself is
+    # checked against $0 with a needle built from parts: the full
+    # literal never appears on one line here, so this assertion cannot
+    # match itself.
+    local _ensure_unguarded=''
+    _ensure_unguarded=$(grep -F 'ensure_abox_dir_owned "' "$source_body_file" | grep -vE '\|\| (die|return 1|\{)' || true)
+    [[ -z "$_ensure_unguarded" ]] || { echo 'FAIL: ensure_abox_dir_owned call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
+    ! sed -n '/^ensure_abox_dir_owned() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: ensure_abox_dir_owned must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^assert_default_abox_parent_chain_trusted() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: assert_default_abox_parent_chain_trusted must be return-based and never die'; failures=$((failures + 1)); }
+    ! sed -n '/^abox_dir_tighten_secrets() {/,/^}$/p' "$source_body_file" | grep -qE '(^|[^[:alnum:]_])die([^[:alnum:]_]|$)' || { echo 'FAIL: abox_dir_tighten_secrets must be return-based and never die'; failures=$((failures + 1)); }
+    local _ensure_selftest_needle='ensure_abox_dir_owned "$clash_dir" ||'
+    grep -Fq "${_ensure_selftest_needle} {" "$0" || { echo 'FAIL: ensure_abox_dir_owned self-test call site lacks a guard (|| die / || return 1 / || {)'; failures=$((failures + 1)); }
     declare -F install_remote_abox_script_guarded >/dev/null 2>&1 || { echo 'FAIL: guarded remote shortcut installer missing'; failures=$((failures + 1)); }
     declare -F validate_fail2ban_config >/dev/null 2>&1 || { echo 'FAIL: fail2ban validation gate missing'; failures=$((failures + 1)); }
     declare -F ensure_vnstat_runtime >/dev/null 2>&1 || { echo 'FAIL: vnStat runtime gate missing'; failures=$((failures + 1)); }

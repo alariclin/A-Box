@@ -4751,7 +4751,7 @@ commit_traffic_pair_state() {
     if [[ -n "$period" ]]; then
         traffic_period_valid "$period" || return 1
     fi
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # Snapshot all three files for full transactional rollback.
     # S45 (argon P1-4): a symlink is damaged, not a file to snapshot
     # (-f alone is true for a link to a regular file, so require ! -L).
@@ -4939,12 +4939,12 @@ update_traffic_state_atomically() {
     # Fresh boxes may have no .env yet (no deployment); create it securely
     # so a traffic limit can be set standalone.
     if [[ ! -e "$ABOX_ENV" && ! -L "$ABOX_ENV" ]]; then
-        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+        ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
         install -m 600 /dev/null "$ABOX_ENV" || return 1
         if [[ $EUID -eq 0 ]]; then chown root:root "$ABOX_ENV" || { rm -f -- "$ABOX_ENV"; return 1; }; fi
     fi
     validate_abox_env_file_for_write || return 1
-    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null 2>&1 || return 1
+    ensure_abox_dir_owned "$ABOX_DIR" >/dev/null || return 1
     # H-05 (Carbon): a standalone quota must not leave INGRESS_IF unset —
     # the per-minute monitor fail-closes to TRAFFIC_BLOCKED on a missing
     # interface before any traffic query. When a non-empty limit is set

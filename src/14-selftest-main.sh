@@ -2790,7 +2790,7 @@ Authentication: ML-KEM-768, Post-Quantum
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _enc_vision_only=$(_vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
+    _enc_vision_only=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT='' _vless_enc_build_inbounds "$tmp/xray/config-vision-only.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a Vision-only live config'; failures=$((failures + 1)); }
     [[ "$(printf '%s' "$_enc_vision_only" | jq -e 'length == 1' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: Vision-only live config must build exactly one ENC inbound'; failures=$((failures + 1)); }
     printf '%s' "$_enc_vision_only" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200' >/dev/null 2>&1 || { echo 'FAIL: Vision-only build must be the vision-enc inbound on its own port'; failures=$((failures + 1)); }
     if (( _enc_users_had == 1 )); then ABOX_USERS_DIR="$_enc_users_old"; else unset ABOX_USERS_DIR; fi

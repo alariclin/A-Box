@@ -1499,12 +1499,12 @@ assert_default_abox_parent_chain_trusted() {
     local dir="$1" parent uid gid mode
     [[ "$dir" == '/etc/ddr' ]] || return 0
     for parent in / /etc; do
-        [[ -d "$parent" && ! -L "$parent" ]] || die "$(tprintf pc_untrusted "$parent")"
-        uid=$(stat -c %u "$parent" 2>/dev/null) || die "$(tprintf pc_owner_read "$parent")"
-        gid=$(stat -c %g "$parent" 2>/dev/null) || die "$(tprintf pc_group_read "$parent")"
-        mode=$(stat -c %a "$parent" 2>/dev/null) || die "$(tprintf pc_mode_read "$parent")"
-        [[ "$uid" == 0 && "$gid" == 0 ]] || die "$(tprintf pc_not_root "$parent")"
-        [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || die "$(tprintf pc_writable "$parent")"
+        [[ -d "$parent" && ! -L "$parent" ]] || { msg "${RED}[!] $(tprintf pc_untrusted "$parent")${NC}" >&2; return 1; }
+        uid=$(stat -c %u "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_owner_read "$parent")${NC}" >&2; return 1; }
+        gid=$(stat -c %g "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_group_read "$parent")${NC}" >&2; return 1; }
+        mode=$(stat -c %a "$parent" 2>/dev/null) || { msg "${RED}[!] $(tprintf pc_mode_read "$parent")${NC}" >&2; return 1; }
+        [[ "$uid" == 0 && "$gid" == 0 ]] || { msg "${RED}[!] $(tprintf pc_not_root "$parent")${NC}" >&2; return 1; }
+        [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || { msg "${RED}[!] $(tprintf pc_writable "$parent")${NC}" >&2; return 1; }
     done
 }
 
@@ -1524,10 +1524,10 @@ abox_dir_tighten_secrets() {
     local dir="$1" f
     for f in "$dir/.env" "$dir/.env".* "$dir/.backup-hmac.key" "$dir/.argo-token" "$dir/.routing-state" "$dir/.wallos-cf-token" "$dir/.shortcut" "$dir/.shortcut-migrate" "$dir"/*.tar.gz; do
         [[ -e "$f" || -L "$f" ]] || continue
-        [[ ! -L "$f" ]] || die "$(tprintf do_secret_symlink "$f")"
+        [[ ! -L "$f" ]] || { msg "${RED}[!] $(tprintf do_secret_symlink "$f")${NC}" >&2; return 1; }
         [[ -f "$f" ]] || continue
-        chown root:root "$f" || die "$(tprintf do_secret_chown "$f")"
-        chmod 600 "$f" || die "$(tprintf do_secret_chmod "$f")"
+        chown root:root "$f" || { msg "${RED}[!] $(tprintf do_secret_chown "$f")${NC}" >&2; return 1; }
+        chmod 600 "$f" || { msg "${RED}[!] $(tprintf do_secret_chmod "$f")${NC}" >&2; return 1; }
     done
     if [[ -d "$dir/backups" && ! -L "$dir/backups" ]]; then
         # R02-01: the per-file [[ ! -L ]] check below is only sound
@@ -1535,14 +1535,14 @@ abox_dir_tighten_secrets() {
         # The parent $dir is pinned by ensure_abox_dir_owned, but the
         # backups subdir itself was never asserted: refuse an
         # untrusted one instead of chown/chmod-ing through it.
-        path_owned_by_root "$dir/backups" || die "$(tprintf do_not_root "$dir/backups")"
-        path_mode_has_no_group_other_write "$dir/backups" || die "$(tprintf do_writable "$dir/backups")"
+        path_owned_by_root "$dir/backups" || { msg "${RED}[!] $(tprintf do_not_root "$dir/backups")${NC}" >&2; return 1; }
+        path_mode_has_no_group_other_write "$dir/backups" || { msg "${RED}[!] $(tprintf do_writable "$dir/backups")${NC}" >&2; return 1; }
         for f in "$dir/backups"/*.tar.gz; do
             [[ -e "$f" || -L "$f" ]] || continue
-            [[ ! -L "$f" ]] || die "$(tprintf do_secret_symlink "$f")"
+            [[ ! -L "$f" ]] || { msg "${RED}[!] $(tprintf do_secret_symlink "$f")${NC}" >&2; return 1; }
             [[ -f "$f" ]] || continue
-            chown root:root "$f" || die "$(tprintf do_secret_chown "$f")"
-            chmod 600 "$f" || die "$(tprintf do_secret_chmod "$f")"
+            chown root:root "$f" || { msg "${RED}[!] $(tprintf do_secret_chown "$f")${NC}" >&2; return 1; }
+            chmod 600 "$f" || { msg "${RED}[!] $(tprintf do_secret_chmod "$f")${NC}" >&2; return 1; }
         done
     fi
 }
@@ -1554,37 +1554,37 @@ ensure_abox_dir_owned() {
     # so the abox-xray service user can traverse config directories.
     local dir="${1:-$ABOX_DIR}" owner tmp uid gid mode
     owner="$dir/.A-Box-owner"
-    assert_default_abox_parent_chain_trusted "$dir"
-    [[ ! -L "$dir" ]] || die "$(tprintf do_symlink "$dir")"
+    assert_default_abox_parent_chain_trusted "$dir" || return 1
+    [[ ! -L "$dir" ]] || { msg "${RED}[!] $(tprintf do_symlink "$dir")${NC}" >&2; return 1; }
     if [[ -e "$dir" && ! -d "$dir" ]]; then
-        die "$(tprintf do_notdir "$dir")"
+        msg "${RED}[!] $(tprintf do_notdir "$dir")${NC}" >&2; return 1
     fi
     if [[ -d "$dir" ]]; then
-        path_owned_by_root "$dir" || die "$(tprintf do_not_root "$dir")"
-        path_mode_has_no_group_other_write "$dir" || die "$(tprintf do_writable "$dir")"
+        path_owned_by_root "$dir" || { msg "${RED}[!] $(tprintf do_not_root "$dir")${NC}" >&2; return 1; }
+        path_mode_has_no_group_other_write "$dir" || { msg "${RED}[!] $(tprintf do_writable "$dir")${NC}" >&2; return 1; }
         if [[ -f "$owner" && ! -L "$owner" ]] && grep -Fxq 'A-Box managed directory v1' "$owner" 2>/dev/null; then
-            path_owned_by_root "$owner" || die "$(tprintf do_mark_not_root "$owner")"
-            mode=$(stat -c %a "$owner" 2>/dev/null) || die "$(tprintf do_mark_mode_read "$owner")"
-            [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || die "$(tprintf do_mark_mode_unsafe "$owner")"
-            abox_dir_tighten_secrets "$dir"
-            chmod 711 "$dir" || die "$(tprintf do_tighten_dir "$dir")"
-            chmod 600 "$owner" || die "$(tprintf do_tighten_mark "$owner")"
+            path_owned_by_root "$owner" || { msg "${RED}[!] $(tprintf do_mark_not_root "$owner")${NC}" >&2; return 1; }
+            mode=$(stat -c %a "$owner" 2>/dev/null) || { msg "${RED}[!] $(tprintf do_mark_mode_read "$owner")${NC}" >&2; return 1; }
+            [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || { msg "${RED}[!] $(tprintf do_mark_mode_unsafe "$owner")${NC}" >&2; return 1; }
+            abox_dir_tighten_secrets "$dir" || return 1
+            chmod 711 "$dir" || { msg "${RED}[!] $(tprintf do_tighten_dir "$dir")${NC}" >&2; return 1; }
+            chmod 600 "$owner" || { msg "${RED}[!] $(tprintf do_tighten_mark "$owner")${NC}" >&2; return 1; }
             return 0
         fi
-        abox_dir_has_legacy_fingerprint "$dir" || die "$(tprintf do_legacy "$dir")"
+        abox_dir_has_legacy_fingerprint "$dir" || { msg "${RED}[!] $(tprintf do_legacy "$dir")${NC}" >&2; return 1; }
     else
-        mkdir -p "$dir" || die "$(tprintf do_mkdir "$dir")"
+        mkdir -p "$dir" || { msg "${RED}[!] $(tprintf do_mkdir "$dir")${NC}" >&2; return 1; }
     fi
-    chown root:root "$dir" || die "$(tprintf do_chown "$dir")"
-    abox_dir_tighten_secrets "$dir"
-    chmod 711 "$dir" || die "$(tprintf do_chmod "$dir")"
-    tmp=$(umask 077; mktemp "$dir/.A-Box-owner.XXXXXX") || die "$(tr_msg do_mark_tmp)"
-    printf '%s\n' 'A-Box managed directory v1' > "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_write)"; }
-    chown root:root "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_chown)"; }
-    chmod 600 "$tmp" || { rm -f "$tmp"; die "$(tr_msg do_mark_chmod)"; }
-    [[ ! -d "$owner" && ! -L "$owner" ]] || { rm -f "$tmp"; die "$(tr_msg do_mark_commit)"; }
-    mv -f "$tmp" "$owner" || { rm -f "$tmp"; die "$(tr_msg do_mark_commit)"; }
-    path_owned_by_root "$owner" || die "$(tr_msg do_mark_verify)"
+    chown root:root "$dir" || { msg "${RED}[!] $(tprintf do_chown "$dir")${NC}" >&2; return 1; }
+    abox_dir_tighten_secrets "$dir" || return 1
+    chmod 711 "$dir" || { msg "${RED}[!] $(tprintf do_chmod "$dir")${NC}" >&2; return 1; }
+    tmp=$(umask 077; mktemp "$dir/.A-Box-owner.XXXXXX") || { msg "${RED}[!] $(tr_msg do_mark_tmp)${NC}" >&2; return 1; }
+    printf '%s\n' 'A-Box managed directory v1' > "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_write)${NC}" >&2; return 1; }
+    chown root:root "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_chown)${NC}" >&2; return 1; }
+    chmod 600 "$tmp" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_chmod)${NC}" >&2; return 1; }
+    [[ ! -d "$owner" && ! -L "$owner" ]] || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_commit)${NC}" >&2; return 1; }
+    mv -f "$tmp" "$owner" || { rm -f "$tmp"; msg "${RED}[!] $(tr_msg do_mark_commit)${NC}" >&2; return 1; }
+    path_owned_by_root "$owner" || { msg "${RED}[!] $(tr_msg do_mark_verify)${NC}" >&2; return 1; }
 }
 
 normalize_lang() {

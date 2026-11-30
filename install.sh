@@ -16124,9 +16124,13 @@ auxiliary_content_is_abox_managed() {
     [[ -f "$file" && ! -L "$file" ]] || return 1
     if [[ "$logical_path" == /usr/local/bin/sb ]]; then
         grep -Fxq '# Managed by A-Box' "$file" 2>/dev/null && return 0
-        grep -Fq 'exec bash /etc/ddr/A-Box.sh "$@"' "$file" 2>/dev/null || return 1
-        grep -Fq 'exec sudo bash /etc/ddr/A-Box.sh "$@"' "$file" 2>/dev/null || return 1
-        return 0
+        # M3-F2 (20261130): the legacy fingerprint must be a real
+        # command line, not a comment mentioning it, and either
+        # spelling alone proves a genuine direct-exec wrapper (the
+        # old code required BOTH spellings, so a genuine one-spelling
+        # wrapper was foreign while a comment-only file was managed).
+        grep -Eq '^[[:space:]]*exec (sudo )?bash /etc/ddr/A-Box\.sh([[:space:]]|$)' "$file" 2>/dev/null && return 0
+        return 1
     fi
     # R4-06: the three runtime helpers need marker AND content. The old
     # early return made their content checks dead code; the self-test
@@ -16193,6 +16197,10 @@ remove_owned_auxiliary_path() {
     local path="$1"
     [[ ! -e "$path" && ! -L "$path" ]] && return 0
     auxiliary_path_is_abox_managed "$path" || return 0
+    # M3-F3 (20261130): a linked parent must not be traversed -- the
+    # leaf ! -L test cannot see it (same guard as
+    # users_registries_remove_core).
+    path_parent_chain_safe "$path" || return 1
     path_tree_has_mountpoint "$path" && return 1
     rm -rf -- "$path" || return 1
     [[ ! -e "$path" && ! -L "$path" ]]
@@ -16280,20 +16288,25 @@ _standalone_link_tag_survivor() {
 # Per-core -N stems (trojan-landing-N-sb/-xray, socks5-landing-N-sb/-xray)
 # belong to one core: only that core's config is consulted; the legacy
 # ambiguous stem keeps the both-gone rule above.
-# Always returns 0.
+# Returns 1 when a confirmed deletion fails to unlink (M3-F12); the
+# caller must not treat that as a successful prune.
 _prune_standalone_link_file() {
-    local srv="$1" stem="$2" link="$3" _key='' _rc=0 _all_gone=1 _tag='' _cfg=''
+    local srv="$1" stem="$2" link="$3" _key='' _rc=0 _all_gone=1 _tag='' _cfg='' _repl='' _title=''
     local -a _keys=() _cfgs=()
     # R15b-M1: [0-9]* in the case below matches a digit followed by
     # anything, so a user-kept backup such as trojan-xray-2-backup.link
     # would be treated as instance 2 and deleted. Any stem carrying
-    # a -<digit> segment must be exactly <family>-<digits> (after
-    # stripping an optional -sb/-xray core suffix); anything else is
-    # not a numbered instance and is left alone (fail-closed).
-    local _m1_base="$stem"
-    case "$_m1_base" in *-sb) _m1_base="${_m1_base%-sb}" ;; *-xray) _m1_base="${_m1_base%-xray}" ;; esac
-    if [[ "$_m1_base" =~ -[0-9] ]]; then
-        [[ "$_m1_base" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|snell-in|mixed-in|socks-in)-[0-9]+$ ]] || return 0
+    # a -<digit> segment must be exactly <family>-<digits> (or, for
+    # the landing stems only, <family>-<digits>-sb/-xray); anything
+    # else is not a numbered instance and is left alone (fail-closed).
+    # M3-F11 (20261130): validate the ORIGINAL stem, not the string
+    # after stripping -sb/-xray: the dispatcher below matches the
+    # original, so stripping let tuic-in-2-xray pass as tuic-in-2 and
+    # then match tuic-in-[0-9]*. A core suffix is only meaningful on
+    # the landing stems that have explicit suffixed cases.
+    if [[ "$stem" =~ -[0-9] ]]; then
+        [[ "$stem" =~ ^(trojan-landing|socks5-landing|trojan-xray|trojan-sb|socks5-xray|socks5-sb|tuic-in|anytls-in|shadowtls-in|snell-in|mixed-in|socks-in)-[0-9]+$ ]] ||
+        [[ "$stem" =~ ^(trojan-landing|socks5-landing)-[0-9]+-(sb|xray)$ ]] || return 0
     fi
     case "$stem" in
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
@@ -16363,10 +16376,22 @@ _prune_standalone_link_file() {
             # must never be pruned by the broad M-02 pattern below.
             ;;
         trojan-landing-[0-9]*|socks5-landing-[0-9]*)
-            if { [[ "$srv" == xray ]] && grep -Fq '(Xray)' "$link" 2>/dev/null; } ||
-               { [[ "$srv" == sing-box ]] && grep -Fq '(sing-box)' "$link" 2>/dev/null; }; then
-                rm -f -- "$link" 2>/dev/null || true
-                return 0
+            # M3-F4 (20261130): the one-time migration must not delete
+            # the only carrier of a live link. Two gates: the core tag
+            # must be on the title line (line 1 -- a bare grep also
+            # matches the URI lines), and the per-core replacement
+            # link must already exist in the same directory.
+            _title=$(head -n 1 -- "$link" 2>/dev/null || true)
+            if { [[ "$srv" == xray ]] && [[ "$_title" == *'(Xray)'* ]]; } ||
+               { [[ "$srv" == sing-box ]] && [[ "$_title" == *'(sing-box)'* ]]; }; then
+                case "$srv" in
+                    xray) _repl="${link%/*}/${stem}-xray.link" ;;
+                    sing-box) _repl="${link%/*}/${stem}-sb.link" ;;
+                esac
+                if [[ -n "$_repl" && -f "$_repl" ]]; then
+                    rm -f -- "$link" 2>/dev/null || return 1
+                    return 0
+                fi
             fi ;;
     esac
     if [[ -n "$_tag" ]]; then
@@ -16384,13 +16409,27 @@ _prune_standalone_link_file() {
             [[ "$_rc" == 1 ]] || _all_gone=0
         done
     fi
-    if [[ "$_all_gone" == 1 ]]; then rm -f -- "$link" 2>/dev/null || true; fi
+    if [[ "$_all_gone" == 1 ]]; then
+        # M3-F12 (20261130): a failed unlink must not look like a
+        # successful prune -- report it and return 1.
+        if ! rm -f -- "$link" 2>/dev/null; then
+            msg "${RED}[!] Failed to remove pruned standalone link: ${link}${NC}"
+            return 1
+        fi
+    fi
     return 0
 }
 
 _prune_standalone_links() {
-    local srv="$1" dir="${ABOX_DIR:-/etc/ddr}/standalone-links.d" link='' stem='' _ws_out='' _stripped=''
+    local srv="$1" dir="${ABOX_DIR:-/etc/ddr}/standalone-links.d" link='' stem='' _ws_out='' _stripped='' _failed=0
     [[ -d "$dir" ]] || return 0
+    # M3-F3 (20261130): -d follows a directory symlink; refuse a
+    # linked inventory dir (and any linked ancestor) before the glob
+    # can walk out of it into another directory's entries.
+    if [[ -L "$dir" ]] || ! path_parent_chain_safe "$dir"; then
+        msg "${YELLOW}[!] Refusing to prune standalone links under a linked directory: ${dir}${NC}"
+        return 0
+    fi
     # H-26(3): sweep the links actually on disk (base stems AND -N
     # variants such as tuic-in-2.link, whose stem is the raw tag) and
     # delete only on confirmed rc 1 via _prune_standalone_link_file.
@@ -16411,10 +16450,12 @@ _prune_standalone_links() {
                 # for a dangling link); only a fully missing config
                 # deletes the link.
                 if [[ ! -e /etc/hysteria/config.yaml && ! -L /etc/hysteria/config.yaml ]]; then
-                    rm -f -- "$link" 2>/dev/null || true
+                    # M3-F12 (20261130): a failed unlink must be
+                    # reported, not swallowed.
+                    rm -f -- "$link" 2>/dev/null || _failed=1
                 fi
                 ;;
-            *) _prune_standalone_link_file "$srv" "$stem" "$link" ;;
+            *) _prune_standalone_link_file "$srv" "$stem" "$link" || _failed=1 ;;
         esac
     done
     if [[ "$srv" == sing-box ]]; then
@@ -16425,7 +16466,7 @@ _prune_standalone_links() {
         if [[ -L /etc/sing-box/config.json ]]; then
             :
         elif [[ ! -e /etc/sing-box/config.json ]]; then
-            rm -f -- "$dir/argo.link" 2>/dev/null || true
+            rm -f -- "$dir/argo.link" 2>/dev/null || _failed=1
         elif [[ ! -f /etc/sing-box/config.json ]]; then
             :
         else
@@ -16438,14 +16479,22 @@ _prune_standalone_links() {
             _stripped=$(jsonc_strip_comments /etc/sing-box/config.json 2>/dev/null) || _stripped=''
             if [[ -z "${_stripped//[[:space:]]/}" ]]; then
                 :
+            elif ! printf '%s' "$_stripped" | jq -s -e 'if length != 1 then error("config is not a single JSON document") elif (.[0] | type) != "object" then error("config top level is not an object") elif (.[0] | has("inbounds")) and ((.[0].inbounds | type) != "array") then error("config inbounds is not an array") else true end' >/dev/null 2>&1; then
+                # M3-F5 (20261130): a structurally invalid config
+                # (e.g. {"inbounds":false}) is unverifiable, not proof
+                # of "no ws inbound" -- .inbounds[]? would silently
+                # yield nothing and delete argo.link. Keep the link.
+                :
             elif ! _ws_out=$(printf '%s' "$_stripped" | jq -r '.inbounds[]? | select(.tag == "vmess-ws-in" or .tag == "vless-ws-in")' 2>/dev/null); then
                 :
             elif [[ -z "$_ws_out" ]]; then
-                rm -f -- "$dir/argo.link" 2>/dev/null || true
+                rm -f -- "$dir/argo.link" 2>/dev/null || _failed=1
             fi
         fi
     fi
-    return 0
+    # M3-F12 (20261130): report a failed unlink instead of returning
+    # a blanket success over a link that is still on disk.
+    (( _failed == 0 ))
 }
 
 prune_owned_core_families_except() {
@@ -16824,8 +16873,14 @@ core_binary_managed_registered() {
     [[ "$(stat -c %u:%g "$_mf" 2>/dev/null || true)" == 0:0 ]] || return 1
     [[ "$(stat -c %a "$_mf" 2>/dev/null || true)" =~ ^0?600$ ]] || return 1
     [[ -f "$path" && ! -L "$path" ]] || return 1
-    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p {print $4; exit}' "$_mf" 2>/dev/null || true)
+    # M3-F7 (20261130): the FIRST matching row must not win when a
+    # second row for the same service/path contradicts it -- an
+    # ambiguous registration proves nothing. All F digests for this
+    # row must agree (case-insensitively) before the hash is compared.
+    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p {print $4}' "$_mf" 2>/dev/null || true)
     [[ -n "$_want" ]] || return 1
+    _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]' | sort -u)
+    [[ "$(printf '%s\n' "$_want" | wc -l)" == 1 ]] || return 1
     _have=$(sha256sum -- "$path" 2>/dev/null | awk '{print $1}') || return 1
     [[ -n "$_have" && "${_have,,}" == "${_want,,}" ]]
 }
@@ -16872,6 +16927,13 @@ assert_no_foreign_core_conflicts() {
             msg "${YELLOW}$(tprintf af_managed_orphan_warn "$conflicts")${NC}"
             while IFS='|' read -r _srv _path; do
                 [[ -n "$_path" ]] || continue
+                # M3-F7 (20261130): re-verify orphan shape AND the
+                # registered hash immediately before deleting -- the
+                # classification above predates this loop, and a
+                # same-name unit (or a changed binary) appearing in
+                # between must abort, not delete.
+                core_family_binary_orphaned "$_srv" || die "$(tr_msg af_migrate)"
+                core_binary_managed_registered "$_srv" "$_path" || die "$(tr_msg af_migrate)"
                 # R16-F05-02: refuse mounted trees before rm; a bind
                 # mount on the file, below it, or on any ancestor
                 # would delete shared foreign data (same rule as
@@ -16893,6 +16955,13 @@ assert_no_foreign_core_conflicts() {
         if is_yes "$_ans"; then
             while IFS='|' read -r _srv _path; do
                 [[ -n "$_path" ]] || continue
+                # M3-F7 (20261130): re-verify the orphan shape
+                # immediately before deleting -- the classification
+                # predates the user think-time, and a same-name unit
+                # appearing in between must abort, not delete. (The
+                # registered hash is NOT re-required here: this branch
+                # exists precisely for unregistered orphans.)
+                core_family_binary_orphaned "$_srv" || die "$(tr_msg af_migrate)"
                 # R16-F05-02: same ancestor-aware mount guard as the
                 # no-confirm loop: confirming the orphan identity does
                 # not authorise deleting shared backend data (the
@@ -17103,7 +17172,7 @@ _remove_owned_core_family_after_reregister() {
 remove_owned_core_family() {
     # $2 force_heal: only explicit callers (menu 17 / full uninstall) may pass 1.
     # Ambient ABOX_HEAL_MISSING_MANIFEST from the environment is never consulted.
-    local srv="$1" force_heal="${2:-0}" path rc core_paths=''
+    local srv="$1" force_heal="${2:-0}" path rc core_paths='' _bin=''
     if ! abox_owns_service "$srv"; then
         if abox_owns_config_only_core_dir "$srv"; then
             # R8-F04-3 (hardening): a config-only residue is not proof of
@@ -17153,8 +17222,16 @@ remove_owned_core_family() {
             esac
         fi
         if [[ "$force_heal" == 1 ]] && core_family_binary_orphaned "$srv"; then
+            # M3-F8 (20261130): proof about ONE orphan binary must not
+            # authorise a whole-family force removal (which also takes
+            # the shared data dir, e.g. /usr/local/share/xray). Delete
+            # only the re-verified binary itself.
             msg "${YELLOW}[!] $(tprintf remove_owned_core_family_orphan_binary "${srv}")${NC}"
-            remove_core_family_force "$srv" || return 1
+            _bin=$(core_family_binary_of "$srv" 2>/dev/null || true)
+            [[ -n "$_bin" ]] || return 1
+            core_family_binary_orphaned "$srv" || return 1
+            path_tree_or_ancestors_mounted "$_bin" && return 1
+            rm -f -- "$_bin" || return 1
             return 0
         fi
         core_paths=$(core_family_paths "$srv") || return 1
@@ -17275,6 +17352,12 @@ shortcut_is_abox_managed() {
     _mode=$(stat -c %a "$path" 2>/dev/null) || return 1
     [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$_mode & 8#100) != 0 )) || return 1
+    # M3-F1 (20261130): the marker alone does not prove wrapper
+    # identity -- a non-wrapper helper carrying the marker (e.g.
+    # /usr/local/bin/abox-hy2-xtables-lock-grant) must not be usable
+    # as a shortcut. A wrapper delegates to the installer script:
+    # require an anchored, non-comment exec line (either spelling).
+    grep -Eq '^[[:space:]]*exec (sudo )?bash [^[:space:]]*/A-Box\.sh([[:space:]]|$)' "$path" 2>/dev/null || return 1
     auxiliary_content_is_abox_managed "$path" "$path"
 }
 

@@ -9360,6 +9360,211 @@ tr_msg() {
         ru:gd_commit) echo 'Не удалось атомарно зафиксировать файл данных Geo %s.' ;;
         fa:gd_commit) echo 'ثبت اتمی فایل داده Geo ‏%s ناموفق بود.' ;;
         ja:gd_commit) echo 'Geo データファイル %s のアトミックコミットに失敗しました。' ;;
+        # M3-B2 batch 8: ports / download / watchdog / geo keys.
+        zh:pt_enum_fail) echo '端口枚举失败；拒绝在端口集合未知的情况下继续。' ;;
+        zh-tw:pt_enum_fail) echo '連接埠列舉失敗；拒絕在連接埠集合未知的情況下繼續。' ;;
+        en:pt_enum_fail) echo 'Port enumeration failed; refusing to continue with an unknown port set.' ;;
+        ru:pt_enum_fail) echo 'Не удалось перечислить порты; продолжение с неизвестным набором портов отклонено.' ;;
+        fa:pt_enum_fail) echo 'شمارش پورت‌ها ناموفق بود؛ ادامه با مجموعه پورت نامشخص رد می‌شود.' ;;
+        ja:pt_enum_fail) echo 'ポートの列挙に失敗しました。不明なポート集合のまま続行しません。' ;;
+        zh:ss2_epoch_read) echo '无法读取已安装脚本的构建版本；拒绝覆盖无法验证的构建。' ;;
+        zh-tw:ss2_epoch_read) echo '無法讀取已安裝指令碼的建置版本；拒絕覆蓋無法驗證的建置。' ;;
+        en:ss2_epoch_read) echo 'Could not read the installed script build epoch; refusing to install over an unverifiable build.' ;;
+        ru:ss2_epoch_read) echo 'Не удалось прочитать эпоху сборки установленного скрипта; установка поверх непроверяемой сборки отклонена.' ;;
+        fa:ss2_epoch_read) echo 'خواندن نسخه ساخت اسکریپت نصب‌شده ممکن نشد؛ نصب روی نسخه‌ای که قابل بررسی نیست رد می‌شود.' ;;
+        ja:ss2_epoch_read) echo 'インストール済みスクリプトのビルドエポックを読み取れません。検証できないビルドへの上書きを拒否します。' ;;
+        zh:ir_hash) echo '无法计算下载脚本的 SHA256；拒绝安装。' ;;
+        zh-tw:ir_hash) echo '無法計算下載指令碼的 SHA256；拒絕安裝。' ;;
+        en:ir_hash) echo 'Failed to compute the SHA256 of the downloaded script; refusing to install.' ;;
+        ru:ir_hash) echo 'Не удалось вычислить SHA256 скачанного скрипта; установка отклонена.' ;;
+        fa:ir_hash) echo 'محاسبه SHA256 اسکریپت دانلودشده ناموفق بود؛ نصب رد می‌شود.' ;;
+        ja:ir_hash) echo 'ダウンロードしたスクリプトの SHA256 を計算できませんでした。インストールしません。' ;;
+        zh:rc_unknown_policy) echo '未知更新策略“%s”（%s）；拒绝猜测。请设置受支持的策略（auto-stable 或 pinned）。' ;;
+        zh-tw:rc_unknown_policy) echo '未知更新策略「%s」（%s）；拒絕猜測。請設定受支援的策略（auto-stable 或 pinned）。' ;;
+        en:rc_unknown_policy) echo 'Unknown update policy "%s" for %s; refusing to guess. Set a supported policy (auto-stable or pinned).' ;;
+        ru:rc_unknown_policy) echo 'Неизвестная политика обновления «%s» для %s; угадывать не будем. Задайте поддерживаемую политику (auto-stable или pinned).' ;;
+        fa:rc_unknown_policy) echo 'سیاست به‌روزرسانی ناشناخته «%s» برای %s؛ از حدس زدن خودداری می‌شود. یک سیاست پشتیبانی‌شده تنظیم کنید (auto-stable یا pinned).' ;;
+        ja:rc_unknown_policy) echo '不明な更新ポリシー「%s」（%s）です。推測しません。対応するポリシー（auto-stable または pinned）を設定してください。' ;;
+        zh:fb_watchdog_unavailable) echo '获取看门狗对 %s 不可用；拒绝在没有超时保护的情况下启动获取段。' ;;
+        zh-tw:fb_watchdog_unavailable) echo '擷取看門狗對 %s 不可用；拒絕在沒有逾時保護的情況下啟動擷取段。' ;;
+        en:fb_watchdog_unavailable) echo 'Fetch watchdog unavailable for %s; refusing to start the fetch segment without timeout protection.' ;;
+        ru:fb_watchdog_unavailable) echo 'Сторожевой таймер загрузки недоступен для %s; запуск сегмента загрузки без защиты от тайм-аута отклонён.' ;;
+        fa:fb_watchdog_unavailable) echo 'نگهبان واکشی برای %s در دسترس نیست؛ شروع بخش واکشی بدون محافظت از مهلت زمانی رد می‌شود.' ;;
+        ja:fb_watchdog_unavailable) echo 'フェッチウォッチドッグが %s で利用できません。タイムアウト保護なしでフェッチセグメントを開始しません。' ;;
+        zh:ir_sha256) echo '远程脚本 SHA256：%s' ;;
+        zh-tw:ir_sha256) echo '遠端指令碼 SHA256：%s' ;;
+        en:ir_sha256) echo 'Remote script SHA256: %s' ;;
+        ru:ir_sha256) echo 'SHA256 удалённого скрипта: %s' ;;
+        fa:ir_sha256) echo 'SHA256 اسکریپت راه دور: %s' ;;
+        ja:ir_sha256) echo 'リモートスクリプトの SHA256: %s' ;;
+        zh:ir_guard_refresh) echo '脚本更新后用户守卫运行器未刷新；请打开一次多用户菜单以重建。' ;;
+        zh-tw:ir_guard_refresh) echo '指令碼更新後使用者守衛執行器未重新整理；請開啟一次多使用者選單以重建。' ;;
+        en:ir_guard_refresh) echo 'User-guard runner was not refreshed after the script update; open the multi-user menu once to rebuild it.' ;;
+        ru:ir_guard_refresh) echo 'После обновления скрипта исполнитель user-guard не обновлён; откройте один раз меню нескольких пользователей для перестройки.' ;;
+        fa:ir_guard_refresh) echo 'پس از به‌روزرسانی اسکریپت، اجراکننده user-guard به‌روز نشد؛ برای بازسازی یک بار منوی چندکاربره را باز کنید.' ;;
+        ja:ir_guard_refresh) echo 'スクリプト更新後にユーザーガードランナーが更新されませんでした。マルチユーザーメニューを一度開いて再生成してください。' ;;
+        zh:va_version_mismatch) echo '核心二进制版本与所选 Release 标签 %s 不匹配：%s' ;;
+        zh-tw:va_version_mismatch) echo '核心二進位版本與所選 Release 標籤 %s 不符：%s' ;;
+        en:va_version_mismatch) echo 'Core binary version does not match selected Release tag %s: %s' ;;
+        ru:va_version_mismatch) echo 'Версия бинарного файла ядра не соответствует выбранному тегу Release %s: %s' ;;
+        fa:va_version_mismatch) echo 'نسخه باینری هسته با برچسب Release انتخاب‌شده %s مطابقت ندارد: %s' ;;
+        ja:va_version_mismatch) echo 'コアバイナリのバージョンが選択した Release タグ %s と一致しません: %s' ;;
+        zh:fb_budget_expired) echo '获取总预算 %s 秒在 %s 期间耗尽；正在中止以便部署事务回滚。' ;;
+        zh-tw:fb_budget_expired) echo '擷取總預算 %s 秒在 %s 期間耗盡；正在中止以便部署交易復原。' ;;
+        en:fb_budget_expired) echo 'Total fetch budget of %s seconds expired during %s; aborting so the deployment transaction rolls back.' ;;
+        ru:fb_budget_expired) echo 'Общий бюджет загрузки (%s с) истёк во время %s; прерывание для отката транзакции развёртывания.' ;;
+        fa:fb_budget_expired) echo 'بودجه کل واکشی %s ثانیه در طول %s به پایان رسید؛ برای بازگشت تراکنش استقرار لغو می‌شود.' ;;
+        ja:fb_budget_expired) echo '合計フェッチ予算 %s 秒が %s の途中で期限切れになりました。デプロイトランザクションをロールバックするため中止します。' ;;
+        zh:fb_budget_invalid) echo '%s 的获取预算无效；拒绝在预算不可用的情况下继续。' ;;
+        zh-tw:fb_budget_invalid) echo '%s 的擷取預算無效；拒絕在預算不可用的情況下繼續。' ;;
+        en:fb_budget_invalid) echo 'Fetch budget for %s is invalid; refusing to continue with an unusable budget.' ;;
+        ru:fb_budget_invalid) echo 'Бюджет загрузки для %s недействителен; продолжение с непригодным бюджетом отклонено.' ;;
+        fa:fb_budget_invalid) echo 'بودجه واکشی برای %s نامعتبر است؛ ادامه با بودجه غیرقابل استفاده رد می‌شود.' ;;
+        ja:fb_budget_invalid) echo '%s のフェッチ予算が無効です。使用できない予算のまま続行しません。' ;;
+        zh:fb_segment_started) echo '%s：获取段开始于 %s（总预算 %s 秒；超时时部署回滚）' ;;
+        zh-tw:fb_segment_started) echo '%s：擷取段開始於 %s（總預算 %s 秒；逾時時部署復原）' ;;
+        en:fb_segment_started) echo '%s: fetch segment started at %s (total budget %s seconds; on timeout the deployment rolls back)' ;;
+        ru:fb_segment_started) echo '%s: сегмент загрузки начался в %s (общий бюджет %s с; по тайм-ауту развёртывание откатывается)' ;;
+        fa:fb_segment_started) echo '%s: بخش واکشی در %s آغاز شد (بودجه کل %s ثانیه؛ در صورت مهلت زمانی، استقرار بازمی‌گردد)' ;;
+        ja:fb_segment_started) echo '%s: フェッチセグメントを %s に開始しました（合計予算 %s 秒。タイムアウト時はデプロイをロールバックします）' ;;
+        zh:fb_segment_finished) echo '%s：获取段在 %s 秒内完成' ;;
+        zh-tw:fb_segment_finished) echo '%s：擷取段在 %s 秒內完成' ;;
+        en:fb_segment_finished) echo '%s: fetch segment finished in %s seconds' ;;
+        ru:fb_segment_finished) echo '%s: сегмент загрузки завершён за %s с' ;;
+        fa:fb_segment_finished) echo '%s: بخش واکشی در %s ثانیه تمام شد' ;;
+        ja:fb_segment_finished) echo '%s: フェッチセグメントが %s 秒で完了しました' ;;
+        zh:gh_403_anon) echo 'GitHub API 返回 403；共享匿名 API 速率限制可能已耗尽。' ;;
+        zh-tw:gh_403_anon) echo 'GitHub API 傳回 403；共用匿名 API 速率限制可能已耗盡。' ;;
+        en:gh_403_anon) echo 'GitHub API returned 403; shared anonymous API rate limits may be exhausted.' ;;
+        ru:gh_403_anon) echo 'GitHub API вернул 403; общий анонимный лимит запросов API может быть исчерпан.' ;;
+        fa:gh_403_anon) echo 'GitHub API کد 403 برگرداند؛ ممکن است محدودیت نرخ API ناشناس مشترک تمام شده باشد.' ;;
+        ja:gh_403_anon) echo 'GitHub API から 403 が返されました。共有の匿名 API レート制限が使い果たされた可能性があります。' ;;
+        zh:gh_rate_limit_token) echo '检测到 GitHub API 速率限制；请设置 GITHUB_TOKEN 以获得更高的认证限额。' ;;
+        zh-tw:gh_rate_limit_token) echo '偵測到 GitHub API 速率限制；請設定 GITHUB_TOKEN 以獲得更高的認證限額。' ;;
+        en:gh_rate_limit_token) echo 'GitHub API rate limit detected; set GITHUB_TOKEN for a higher authenticated limit.' ;;
+        ru:gh_rate_limit_token) echo 'Обнаружен лимит запросов GitHub API; задайте GITHUB_TOKEN для более высокого лимита с аутентификацией.' ;;
+        fa:gh_rate_limit_token) echo 'محدودیت نرخ GitHub API شناسایی شد؛ برای حد بالاتر احراز هویت‌شده، GITHUB_TOKEN را تنظیم کنید.' ;;
+        ja:gh_rate_limit_token) echo 'GitHub API のレート制限を検出しました。認証済みの上限を引き上げるには GITHUB_TOKEN を設定してください。' ;;
+        zh:sg_missing_sig) echo '%s 缺少签名（未找到 %s）' ;;
+        zh-tw:sg_missing_sig) echo '%s 缺少簽章（找不到 %s）' ;;
+        en:sg_missing_sig) echo 'missing signature for %s (%s not found)' ;;
+        ru:sg_missing_sig) echo 'отсутствует подпись для %s (%s не найден)' ;;
+        fa:sg_missing_sig) echo 'امضا برای %s وجود ندارد (%s یافت نشد)' ;;
+        ja:sg_missing_sig) echo '%s の署名がありません（%s が見つかりません）' ;;
+        zh:sg_invalid_sig) echo '%s 的 Ed25519 签名无效' ;;
+        zh-tw:sg_invalid_sig) echo '%s 的 Ed25519 簽章無效' ;;
+        en:sg_invalid_sig) echo 'invalid Ed25519 signature for %s' ;;
+        ru:sg_invalid_sig) echo 'недействительная подпись Ed25519 для %s' ;;
+        fa:sg_invalid_sig) echo 'امضای Ed25519 برای %s نامعتبر است' ;;
+        ja:sg_invalid_sig) echo '%s の Ed25519 署名が無効です' ;;
+        zh:sg_probe_failed) echo 'Ed25519 能力探测失败（临时基础设施错误）；没有可用于 %s 的 ctypes 验证器。' ;;
+        zh-tw:sg_probe_failed) echo 'Ed25519 能力探測失敗（暫時性基礎設施錯誤）；沒有可用於 %s 的 ctypes 驗證器。' ;;
+        en:sg_probe_failed) echo 'Ed25519 capability probe failed (transient infrastructure error); no ctypes verifier available for %s.' ;;
+        ru:sg_probe_failed) echo 'Проверка возможностей Ed25519 не удалась (временная ошибка инфраструктуры); для %s нет доступного верификатора ctypes.' ;;
+        fa:sg_probe_failed) echo 'بررسی قابلیت Ed25519 ناموفق بود (خطای موقت زیرساخت)؛ هیچ اعتبارسنج ctypes برای %s در دسترس نیست.' ;;
+        ja:sg_probe_failed) echo 'Ed25519 機能プローブに失敗しました（一時的なインフラエラー）。%s 用の ctypes 検証ツールがありません。' ;;
+        zh:sg_no_ctypes) echo 'OpenSSL 缺少 Ed25519/rawin 支持；没有可用于 %s 的 ctypes 验证器。' ;;
+        zh-tw:sg_no_ctypes) echo 'OpenSSL 缺少 Ed25519/rawin 支援；沒有可用於 %s 的 ctypes 驗證器。' ;;
+        en:sg_no_ctypes) echo 'OpenSSL lacks Ed25519/rawin support; no ctypes verifier available for %s.' ;;
+        ru:sg_no_ctypes) echo 'В OpenSSL нет поддержки Ed25519/rawin; для %s нет доступного верификатора ctypes.' ;;
+        fa:sg_no_ctypes) echo 'OpenSSL از Ed25519/rawin پشتیبانی نمی‌کند؛ هیچ اعتبارسنج ctypes برای %s در دسترس نیست.' ;;
+        ja:sg_no_ctypes) echo 'OpenSSL に Ed25519/rawin サポートがありません。%s 用の ctypes 検証ツールがありません。' ;;
+        zh:sg_enforce_reject) echo '签名强制已开启；拒绝 %s' ;;
+        zh-tw:sg_enforce_reject) echo '簽章強制已開啟；拒絕 %s' ;;
+        en:sg_enforce_reject) echo 'signature enforcement is ON; rejecting %s' ;;
+        ru:sg_enforce_reject) echo 'принудительная проверка подписи включена; %s отклоняется' ;;
+        fa:sg_enforce_reject) echo 'اجبار امضا فعال است؛ %s رد می‌شود' ;;
+        ja:sg_enforce_reject) echo '署名強制がオンです。%s を拒否します' ;;
+        zh:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE 必须使用 https://；拒绝明文镜像（完整性绕过）。' ;;
+        zh-tw:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE 必須使用 https://；拒絕明文鏡像（完整性繞過）。' ;;
+        en:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE must use https://; refusing plaintext mirror (integrity bypass).' ;;
+        ru:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE должен использовать https://; зеркало без шифрования отклонено (обход целостности).' ;;
+        fa:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE باید از https:// استفاده کند؛ آینه بدون رمزنگاری رد می‌شود (دور زدن یکپارچگی).' ;;
+        ja:cm_plain_mirror) echo 'ABOX_CORE_MIRROR_BASE は https:// を使う必要があります。平文ミラーは拒否します（整合性バイパス）。' ;;
+        zh:rc_mirror_fallback) echo '%s 没有可用的上游候选；使用当前镜像版本 %s。' ;;
+        zh-tw:rc_mirror_fallback) echo '%s 沒有可用的上游候選；使用目前鏡像版本 %s。' ;;
+        en:rc_mirror_fallback) echo 'No usable upstream candidate for %s; using current mirror version %s.' ;;
+        ru:rc_mirror_fallback) echo 'Для %s нет подходящего кандидата из апстрима; используется текущая версия зеркала %s.' ;;
+        fa:rc_mirror_fallback) echo 'برای %s هیچ نامزد بالادستی قابل استفاده‌ای نیست؛ از نسخه فعلی آینه %s استفاده می‌شود.' ;;
+        ja:rc_mirror_fallback) echo '%s に使用可能な上流候補がありません。現在のミラーバージョン %s を使います。' ;;
+        zh:cm_ts_missing_fatal) echo 'CORE-VERSIONS 缺少 updated_at_utc（需要防重放时间戳）' ;;
+        zh-tw:cm_ts_missing_fatal) echo 'CORE-VERSIONS 缺少 updated_at_utc（需要防重放時間戳）' ;;
+        en:cm_ts_missing_fatal) echo 'CORE-VERSIONS missing updated_at_utc (anti-replay timestamp required)' ;;
+        ru:cm_ts_missing_fatal) echo 'В CORE-VERSIONS отсутствует updated_at_utc (требуется метка времени против повтора)' ;;
+        fa:cm_ts_missing_fatal) echo 'CORE-VERSIONS فاقد updated_at_utc است (برچسب زمانی ضدتکرار لازم است)' ;;
+        ja:cm_ts_missing_fatal) echo 'CORE-VERSIONS に updated_at_utc がありません（リプレイ防止タイムスタンプが必要です）' ;;
+        zh:cm_ts_missing_warn) echo 'CORE-VERSIONS 缺少 updated_at_utc（已跳过防重放检查，强制已关闭）' ;;
+        zh-tw:cm_ts_missing_warn) echo 'CORE-VERSIONS 缺少 updated_at_utc（已跳過防重放檢查，強制已關閉）' ;;
+        en:cm_ts_missing_warn) echo 'CORE-VERSIONS missing updated_at_utc (anti-replay check skipped, enforcement off)' ;;
+        ru:cm_ts_missing_warn) echo 'В CORE-VERSIONS отсутствует updated_at_utc (проверка против повтора пропущена, принудительная проверка выключена)' ;;
+        fa:cm_ts_missing_warn) echo 'CORE-VERSIONS فاقد updated_at_utc است (بررسی ضدتکرار رد شد، اجبار خاموش است)' ;;
+        ja:cm_ts_missing_warn) echo 'CORE-VERSIONS に updated_at_utc がありません（リプレイ防止チェックをスキップしました。強制はオフです）' ;;
+        zh:cm_ts_old_fatal) echo 'CORE-VERSIONS 时间戳 %s 早于信任下限 %s' ;;
+        zh-tw:cm_ts_old_fatal) echo 'CORE-VERSIONS 時間戳 %s 早於信任下限 %s' ;;
+        en:cm_ts_old_fatal) echo 'CORE-VERSIONS timestamp %s is older than trust floor %s' ;;
+        ru:cm_ts_old_fatal) echo 'Метка времени CORE-VERSIONS %s старше доверенного минимума %s' ;;
+        fa:cm_ts_old_fatal) echo 'برچسب زمانی CORE-VERSIONS %s قدیمی‌تر از کف اعتماد %s است' ;;
+        ja:cm_ts_old_fatal) echo 'CORE-VERSIONS のタイムスタンプ %s は信頼下限 %s より古いです' ;;
+        zh:cm_ts_old_warn) echo 'CORE-VERSIONS 时间戳 %s 早于信任下限 %s（强制已关闭）' ;;
+        zh-tw:cm_ts_old_warn) echo 'CORE-VERSIONS 時間戳 %s 早於信任下限 %s（強制已關閉）' ;;
+        en:cm_ts_old_warn) echo 'CORE-VERSIONS timestamp %s is older than trust floor %s (enforcement off)' ;;
+        ru:cm_ts_old_warn) echo 'Метка времени CORE-VERSIONS %s старше доверенного минимума %s (принудительная проверка выключена)' ;;
+        fa:cm_ts_old_warn) echo 'برچسب زمانی CORE-VERSIONS %s قدیمی‌تر از کف اعتماد %s است (اجبار خاموش است)' ;;
+        ja:cm_ts_old_warn) echo 'CORE-VERSIONS のタイムスタンプ %s は信頼下限 %s より古いです（強制はオフです）' ;;
+        zh:gd_started) echo '下载开始于 %s' ;;
+        zh-tw:gd_started) echo '下載開始於 %s' ;;
+        en:gd_started) echo 'download started at %s' ;;
+        ru:gd_started) echo 'загрузка началась в %s' ;;
+        fa:gd_started) echo 'دانلود در %s آغاز شد' ;;
+        ja:gd_started) echo 'ダウンロードを %s に開始しました' ;;
+        zh:gd_finished) echo '在 %s 秒内完成' ;;
+        zh-tw:gd_finished) echo '在 %s 秒內完成' ;;
+        en:gd_finished) echo 'finished in %s seconds' ;;
+        ru:gd_finished) echo 'завершено за %s с' ;;
+        fa:gd_finished) echo 'در %s ثانیه تمام شد' ;;
+        ja:gd_finished) echo '%s 秒で完了しました' ;;
+        zh:gd_upstream_invalid) echo '上游载荷验证失败（大小或 HTML）；正在尝试签名镜像。' ;;
+        zh-tw:gd_upstream_invalid) echo '上游承載驗證失敗（大小或 HTML）；正在嘗試簽章鏡像。' ;;
+        en:gd_upstream_invalid) echo 'Upstream payload failed validation (size or HTML); trying the signed mirror.' ;;
+        ru:gd_upstream_invalid) echo 'Полезная нагрузка апстрима не прошла проверку (размер или HTML); пробуем подписанное зеркало.' ;;
+        fa:gd_upstream_invalid) echo 'بار بالادستی اعتبارسنجی را رد کرد (اندازه یا HTML)؛ آینه امضاشده امتحان می‌شود.' ;;
+        ja:gd_upstream_invalid) echo 'アップストリームのペイロードは検証に失敗しました（サイズまたは HTML）。署名付きミラーを試します。' ;;
+        zh:gd_mirror_invalid) echo '镜像载荷验证失败（大小或 HTML）。' ;;
+        zh-tw:gd_mirror_invalid) echo '鏡像承載驗證失敗（大小或 HTML）。' ;;
+        en:gd_mirror_invalid) echo 'Mirror payload failed validation (size or HTML).' ;;
+        ru:gd_mirror_invalid) echo 'Полезная нагрузка зеркала не прошла проверку (размер или HTML).' ;;
+        fa:gd_mirror_invalid) echo 'بار آینه اعتبارسنجی را رد کرد (اندازه یا HTML).' ;;
+        ja:gd_mirror_invalid) echo 'ミラーのペイロードは検証に失敗しました（サイズまたは HTML）。' ;;
+        zh:gd_mirror_recovered) echo '已从 A-Box 签名镜像恢复（%s）' ;;
+        zh-tw:gd_mirror_recovered) echo '已從 A-Box 簽章鏡像恢復（%s）' ;;
+        en:gd_mirror_recovered) echo 'recovered from A-Box signed mirror (%s)' ;;
+        ru:gd_mirror_recovered) echo 'восстановлено из подписанного зеркала A-Box (%s)' ;;
+        fa:gd_mirror_recovered) echo 'از آینه امضاشده A-Box بازیابی شد (%s)' ;;
+        ja:gd_mirror_recovered) echo 'A-Box 署名ミラーから復旧しました（%s）' ;;
+        zh:gd_mirror_base_plain) echo 'geo 镜像基础必须使用 https://；拒绝明文镜像。' ;;
+        zh-tw:gd_mirror_base_plain) echo 'geo 鏡像基礎必須使用 https://；拒絕明文鏡像。' ;;
+        en:gd_mirror_base_plain) echo 'geo mirror base must use https://; refusing plaintext mirror.' ;;
+        ru:gd_mirror_base_plain) echo 'база geo-зеркала должна использовать https://; зеркало без шифрования отклонено.' ;;
+        fa:gd_mirror_base_plain) echo 'پایه آینه geo باید از https:// استفاده کند؛ آینه بدون رمزنگاری رد می‌شود.' ;;
+        ja:gd_mirror_base_plain) echo 'geo ミラーのベースは https:// を使う必要があります。平文ミラーは拒否します。' ;;
+        zh:gd_meta_missing) echo 'Geo Release 元数据缺少资产名或标签。' ;;
+        zh-tw:gd_meta_missing) echo 'Geo Release 中繼資料缺少資產名稱或標籤。' ;;
+        en:gd_meta_missing) echo 'Geo Release metadata missing asset name or tag.' ;;
+        ru:gd_meta_missing) echo 'В метаданных Geo Release отсутствуют имя ассета или тег.' ;;
+        fa:gd_meta_missing) echo 'فراداده Geo Release نام دارایی یا برچسب ندارد.' ;;
+        ja:gd_meta_missing) echo 'Geo リリースのメタデータにアセット名またはタグがありません。' ;;
+        zh:gd_mirror_sig_fail) echo 'geo 镜像 SHA256SUMS 签名验证失败；拒绝镜像 %s。' ;;
+        zh-tw:gd_mirror_sig_fail) echo 'geo 鏡像 SHA256SUMS 簽章驗證失敗；拒絕鏡像 %s。' ;;
+        en:gd_mirror_sig_fail) echo 'geo mirror SHA256SUMS signature verification failed; refusing mirror %s.' ;;
+        ru:gd_mirror_sig_fail) echo 'Проверка подписи SHA256SUMS geo-зеркала не удалась; зеркало %s отклонено.' ;;
+        fa:gd_mirror_sig_fail) echo 'اعتبارسنجی امضای SHA256SUMS آینه geo ناموفق بود؛ آینه %s رد می‌شود.' ;;
+        ja:gd_mirror_sig_fail) echo 'geo ミラーの SHA256SUMS 署名検証に失敗しました。ミラー %s を拒否します。' ;;
+        zh:gd_mirror_sha_mismatch) echo 'geo 镜像 %s 的 SHA-256 不匹配；拒绝。' ;;
+        zh-tw:gd_mirror_sha_mismatch) echo 'geo 鏡像 %s 的 SHA-256 不符；拒絕。' ;;
+        en:gd_mirror_sha_mismatch) echo 'geo mirror SHA-256 mismatch for %s; refusing.' ;;
+        ru:gd_mirror_sha_mismatch) echo 'Несовпадение SHA-256 geo-зеркала для %s; отклонено.' ;;
+        fa:gd_mirror_sha_mismatch) echo 'عدم تطابق SHA-256 آینه geo برای %s؛ رد می‌شود.' ;;
+        ja:gd_mirror_sha_mismatch) echo 'geo ミラー %s の SHA-256 が一致しません。拒否します。' ;;
         zh:ts_rollback_incomplete) echo '流量状态回滚不完整，需要手动检查。' ;;
         zh-tw:ts_rollback_incomplete) echo '流量狀態回滾不完整，需要手動檢查。' ;;
         en:ts_rollback_incomplete) echo 'Traffic state rollback incomplete; manual check required.' ;;
@@ -23765,24 +23970,43 @@ hy2_http01_enabled() {
        ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) ) ]]
 }
 
+# M3-B2 (P1-1/P1-4): canonicalize an enumerated proto/port list read on
+# stdin: numeric ports are reduced through 10# (tcp/0443 becomes tcp/443),
+# so a non-canonical enumerator spelling cannot hide a duplicate or an
+# occupied port. Blank lines and lines without '/' are skipped;
+# non-numeric ports pass through unchanged.
+_normalize_port_pairs() {
+    local line proto port
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" == */* ]] || continue
+        proto="${line%/*}"; port="${line#*/}"
+        if [[ "$port" =~ ^[0-9]+$ ]]; then
+            port=$((10#$port))
+        fi
+        printf '%s/%s\n' "$proto" "$port"
+    done
+    return 0
+}
+
 selected_port_pairs() {
     local pairs=''
-    add_port_pair pairs tcp "${VLESS_PORT:-}"
-    add_port_pair pairs tcp "${XHTTP_PORT:-}"
-    add_port_pair pairs tcp "${SS_PORT:-}"
-    add_port_pair pairs udp "${SS_PORT:-}"
+    add_port_pair pairs tcp "${VLESS_PORT:-}" || return 1
+    add_port_pair pairs tcp "${XHTTP_PORT:-}" || return 1
+    add_port_pair pairs tcp "${SS_PORT:-}" || return 1
+    add_port_pair pairs udp "${SS_PORT:-}" || return 1
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
     # occupancy all uncaught). TCP+UDP, matching deploy + fail2ban.
-    add_port_pair pairs tcp "${SOCKS_PORT:-}"
-    add_port_pair pairs udp "${SOCKS_PORT:-}"
+    add_port_pair pairs tcp "${SOCKS_PORT:-}" || return 1
+    add_port_pair pairs udp "${SOCKS_PORT:-}" || return 1
     if hy2_http01_enabled; then
-        add_port_pair pairs tcp 80
+        add_port_pair pairs tcp 80 || return 1
     fi
     # Native Hysteria official range mode listens on the first range port; the
     # separate base port is only real for non-hopping/manual redirect modes.
     if [[ "${HY2_HOP:-}" != true || "${HY2_HOP_IMPL:-none}" != official ]]; then
-        add_port_pair pairs udp "${HY2_BASE_PORT:-}"
+        add_port_pair pairs udp "${HY2_BASE_PORT:-}" || return 1
     fi
     printf '%s' "$pairs"
 }
@@ -23986,8 +24210,10 @@ _preserve_port_conflict() {
 
 check_selected_ports_free() {
     msg "${YELLOW}[*] $(tr_msg check_selected_ports_free_checking)${NC}"
-    local pairs pair proto p holder dup line _foreign_holder
-    pairs=$(selected_port_pairs | awk 'NF')
+    local pairs pair proto p holder dup line _foreign_holder _hy2_p
+    pairs=$(selected_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s' "$pairs" | _normalize_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | awk 'NF') || die "$(tr_msg pt_enum_fail)"
     dup=$(printf '%s\n' "$pairs" | awk 'NF { seen[$0]++ } END { for (k in seen) if (seen[k] > 1) { print k; break } }')
     [[ -n "$dup" ]] && die "$(tprintf pt_dup "$dup")"
 
@@ -24022,7 +24248,7 @@ check_selected_ports_free() {
                 if (local_addr ~ ("[:.]" p "$"))
                     print
             }
-        ' <<< "$holder" || true)
+        ' <<< "$holder") || die "$(tprintf pt_ss_fail "${p}/${proto}")"
         [[ -z "$holder" ]] && continue
         # SYD-B E2: an A-Box-owned holder is the old deployment itself
         # (still listening until release_ports runs after the wizard);
@@ -24070,7 +24296,8 @@ check_selected_ports_free() {
                 # Peer; with Netid, $4 is Send-Q and $5 is Local. Select
                 # the Local column once by layout; never fall back to
                 # Peer when port extraction fails.
-                p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
+                p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line") || die "$(tr_msg pt_hy2_ss_fail)"
+                p=$(printf '%s' "$p" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
                 [[ "$p" =~ ^[0-9]+$ ]] || continue
                 if (( 10#$p >= 10#$HY2_RANGE_START && 10#$p <= 10#$HY2_RANGE_END )); then
                     holder+="$line"$'\n'
@@ -24084,7 +24311,24 @@ check_selected_ports_free() {
             _foreign_holder=''
             while IFS= read -r line || [[ -n "$line" ]]; do
                 [[ -n "$line" ]] || continue
-                ss_holder_is_abox_owned "$line" || _foreign_holder+="$line"$'\n'
+                if ss_holder_is_abox_owned "$line"; then
+                    # M3-B2 (P1-4b): in preserve mode an A-Box-owned
+                    # in-range socket is not automatically harmless: if
+                    # the preserve snapshot holds an inbound bound to
+                    # this port, it is a hard conflict (mirror of the
+                    # main loop's H-26(2b) logic).
+                    if [[ "${ABOX_PRESERVE_STANDALONE:-0}" == '1' ]]; then
+                        _hy2_p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
+                        [[ "$_hy2_p" =~ ^[0-9]+$ ]] || die "$(tr_msg pt_hy2_ss_fail)"
+                        _preserve_snapshot_binds_port udp "$_hy2_p"
+                        case "$?" in
+                            1) ;;
+                            *) _preserve_port_conflict udp "$_hy2_p" || return 1 ;;
+                        esac
+                    fi
+                else
+                    _foreign_holder+="$line"$'\n'
+                fi
             done <<< "$holder"
             holder="$_foreign_holder"
         fi
@@ -24121,7 +24365,10 @@ release_ports() {
     fi
     sleep 1
     local pairs pair proto p holder
-    pairs=$(selected_port_pairs | awk 'NF' | sort -u)
+    pairs=$(selected_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s' "$pairs" | _normalize_port_pairs) || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | awk 'NF') || die "$(tr_msg pt_enum_fail)"
+    pairs=$(printf '%s\n' "$pairs" | sort -u) || die "$(tr_msg pt_enum_fail)"
     if [[ -z "$pairs" ]]; then
         # Fresh install / empty .env: ports are chosen in the wizard after this
         # step. Occupancy for the newly selected ports is enforced by
@@ -24133,7 +24380,14 @@ release_ports() {
     command -v ss >/dev/null 2>&1 || die "$(tr_msg pt_no_ss)"
     for pair in $pairs; do
         proto=${pair%/*}; p=${pair#*/}
-        if ! holder=$(ss -H -n -l -p -A "$proto" 2>/dev/null); then
+        # R4C7-02: ss -l omits connected UDP sockets, whose local port is
+        # still bound (a new listener gets EADDRINUSE). Enumerate all UDP
+        # sockets; TCP keeps -l (only listeners block a new listener).
+        if [[ "$proto" == 'udp' ]]; then
+            if ! holder=$(ss -H -n -a -p -A udp 2>/dev/null); then
+                die "$(tprintf pt_ss_fail "${p}/${proto}")"
+            fi
+        elif ! holder=$(ss -H -n -l -p -A "$proto" 2>/dev/null); then
             die "$(tprintf pt_ss_fail "${p}/${proto}")"
         fi
         holder=$(awk -v p="$p" '
@@ -24145,7 +24399,7 @@ release_ports() {
                 if (local_addr ~ ("[:.]" p "$"))
                     print
             }
-        ' <<< "$holder" || true)
+        ' <<< "$holder") || die "$(tprintf pt_ss_fail "${p}/${proto}")"
         [[ -z "$holder" ]] && continue
         msg "${YELLOW}[!] $(tprintf release_ports_old_port_occupied "${p}" "${proto}")${NC}"
     done
@@ -24206,7 +24460,8 @@ install_remote_abox_script_guarded() {
         die "$(tr_msg ir_verify)"
     fi
     sha=$(sha256sum "$tmp" | awk '{print $1}')
-    msg "${YELLOW}[*] Remote script SHA256: ${sha}${NC}"
+    [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || { rm -f -- "$tmp"; die "$(tr_msg ir_hash)"; }
+    msg "${YELLOW}[*] $(tprintf ir_sha256 "$sha")${NC}"
     confirm_ota_script_hash "$sha" "$url" || { rm -f -- "$tmp"; die "$(tr_msg ir_cancelled)"; }
     write_if_changed "$dest" "$tmp" 700 || { rm -f -- "$tmp"; die "$(tr_msg ir_persist)"; }
     rm -f -- "$tmp"
@@ -24217,7 +24472,7 @@ install_remote_abox_script_guarded() {
     local _ota_zero_base
     _ota_zero_base=$(basename -- "$0" 2>/dev/null || printf '%s' "$0")
     if [[ "$_ota_zero_base" != 'bash' && "$_ota_zero_base" != '-bash' ]]; then
-        setup_user_guard >/dev/null 2>&1 || msg "${YELLOW}[!] User-guard runner was not refreshed after the script update; open the multi-user menu once to rebuild it.${NC}" >&2
+        setup_user_guard >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg ir_guard_refresh)${NC}" >&2
     fi
 }
 
@@ -24237,8 +24492,8 @@ setup_shortcut() {
         validate_abox_script_file "$0" "$(tr_msg ss2_ctx_current)" || die "$(tr_msg ss2_self_verify)"
         if [[ -f "$ABOX_DIR/A-Box.sh" ]]; then
             local current_build_epoch remote_build_epoch
-            current_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null || true)
-            remote_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$0" 2>/dev/null || true)
+            current_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
+            remote_build_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$0" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
             if [[ "$current_build_epoch" =~ ^[0-9]+$ && "$remote_build_epoch" =~ ^[0-9]+$ ]] && (( 10#$remote_build_epoch < 10#$current_build_epoch )); then
                 confirm_yes_no "$(tr_msg ss2_downgrade_prompt)" || die "$(tr_msg ss2_refuse_downgrade)"
             fi
@@ -24250,7 +24505,7 @@ setup_shortcut() {
         # A piped invocation has no readable $0 file to persist.
         if [[ -f "$ABOX_DIR/A-Box.sh" && ! -L "$ABOX_DIR/A-Box.sh" ]]; then
             local installed_epoch=''
-            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null || true)
+            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
             if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
                 msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
             else
@@ -24434,14 +24689,19 @@ validate_core_asset_binary_version() {
             # R6-06: a bare $f with no '/' would resolve through PATH
             # instead of the downloaded file; pin it to this directory.
             [[ "$f" == */* ]] || f="./$f"
-            chmod 700 "$f" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
-            output=$("$f" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # M3-B2 (P1-7): never execute the downloaded file in place:
+            # the download directory may be mounted noexec (or hostile).
+            # Copy it into the exec-probed workdir and run the copy.
+            binary="$workdir/hysteria"
+            cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
+            chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
+            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
     esac
     if ! core_binary_matches_release_ref "$expected_ref" "$output"; then
-        printf 'Core binary version does not match selected Release tag %s: %s\n' "$expected_ref" "$output" >&2
+        printf '%s\n' "$(tprintf va_version_mismatch "$expected_ref" "$output")" >&2
         rm -rf -- "$workdir"
         return 1
     fi
@@ -24588,31 +24848,42 @@ ABOX_FETCH_WATCHDOG_PID=''
 ABOX_DEPLOY_ROLLBACK_STATE_FILE='/run/A-Box-deploy-rollback-state'
 ABOX_DEPLOY_WATCHDOG_STALL_FILE='/run/A-Box-deploy-watchdog-stall.log'
 
+# Return codes: 0 = remaining seconds printed; 1 = no deadline armed;
+# 2 = deadline armed but malformed, or the clock is unreadable.
 abox_fetch_deadline_remaining() {
     local _now
     [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]] || return 1
-    [[ "$ABOX_FETCH_DEADLINE_EPOCH" =~ ^[0-9]+$ ]] || return 1
-    _now=$(date +%s 2>/dev/null || printf '0')
-    [[ "$_now" =~ ^[0-9]+$ ]] || return 1
+    [[ "$ABOX_FETCH_DEADLINE_EPOCH" =~ ^[0-9]+$ ]] || return 2
+    _now=$(date +%s 2>/dev/null) || return 2
+    [[ "$_now" =~ ^[0-9]+$ ]] || return 2
     printf '%s\n' "$(( ABOX_FETCH_DEADLINE_EPOCH - _now ))"
     return 0
 }
 
-# Returns 0 when no budget is armed or budget remains; 1 when expired.
+# Returns 0 when no budget is armed or budget remains; 1 when expired or
+# the armed budget is malformed (a malformed budget must never look
+# unarmed: callers would then run uncapped).
 abox_fetch_deadline_check() {
-    local _label="${1:-fetch}" _remaining
-    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || return 0
+    local _label="${1:-fetch}" _remaining _rrc=0
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 1 )); then return 0; fi
+    if (( _rrc == 2 )); then
+        printf '%s\n' "[A-Box][fetch-budget] $(tprintf fb_budget_invalid "$_label")" >&2
+        return 1
+    fi
     (( _remaining > 0 )) && return 0
-    printf '%s\n' "[A-Box][fetch-budget] total fetch budget (${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}s) expired during ${_label}; aborting so the deployment transaction rolls back." >&2
+    printf '%s\n' "[A-Box][fetch-budget] $(tprintf fb_budget_expired "${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}" "$_label")" >&2
     return 1
 }
 
 # Prints the curl -m cap for one call: min(default, remaining budget).
 # Returns 1 when the budget is already spent (caller must not start).
 abox_fetch_curl_max_time() {
-    local _def="${1:-60}" _remaining
+    local _def="${1:-60}" _remaining _rrc=0
     [[ "$_def" =~ ^[0-9]+$ ]] || _def=60
-    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || { printf '%s\n' "$_def"; return 0; }
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 1 )); then printf '%s\n' "$_def"; return 0; fi
+    if (( _rrc == 2 )); then return 1; fi
     (( _remaining <= 0 )) && return 1
     (( _remaining < _def )) && printf '%s\n' "$_remaining" || printf '%s\n' "$_def"
     return 0
@@ -24625,7 +24896,7 @@ abox_fetch_heartbeat() {
 }
 
 abox_fetch_guard_start() {
-    local _label="${1:-deploy}" _seconds="${2:-${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}}" _now _srv
+    local _label="${1:-deploy}" _seconds="${2:-${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}}" _now _srv _snap_ok=1
     [[ "$_seconds" =~ ^[0-9]+$ ]] || _seconds=300
     # R22-01: normalize to decimal -- a leading zero (08/010) would
     # otherwise be read as octal by $((...)) (08 errors and aborts
@@ -24637,20 +24908,31 @@ abox_fetch_guard_start() {
     ABOX_FETCH_SEGMENT_START="$_now"
     ABOX_FETCH_SEGMENT_LABEL="$_label"
     ABOX_FETCH_WATCHDOG_DIR=$(mktemp -d /tmp/A-Box-fetch-watchdog.XXXXXX 2>/dev/null) || ABOX_FETCH_WATCHDOG_DIR=''
-    if [[ -n "$ABOX_FETCH_WATCHDOG_DIR" ]]; then
-        : > "$ABOX_FETCH_WATCHDOG_DIR/heartbeat" 2>/dev/null || true
-        # Snapshot of the services running right now (pre-stop): if the
-        # foreground stalls past the budget, the watchdog restarts exactly
-        # these with their still-untouched configs.
-        : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || true
-        for _srv in xray sing-box hysteria; do
-            if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
-                printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || true
-            fi
-        done
-        ( trap - EXIT INT TERM HUP; ABOX_DIE_HOOK=''; ABOX_DEPLOY_TX_ACTIVE=0; abox_deploy_watchdog_loop "$ABOX_FETCH_WATCHDOG_DIR" "$$" "$ABOX_FETCH_DEADLINE_EPOCH" "$_label" ) & ABOX_FETCH_WATCHDOG_PID=$!
+    # M3-B2 (P1-19): a watchdog that could not be set up must fail the
+    # guard instead of arming a deadline with no timeout protection.
+    # The deadline stays armed; only the "started" message is withheld.
+    if [[ -z "$ABOX_FETCH_WATCHDOG_DIR" ]]; then
+        msg "${YELLOW}[!] $(tprintf fb_watchdog_unavailable "$_label")${NC}" >&2
+        return 1
     fi
-    msg "[fetch] ${_label}: fetch segment started at $(now_iso) (total budget ${_seconds}s; on timeout the deployment rolls back)"
+    : > "$ABOX_FETCH_WATCHDOG_DIR/heartbeat" 2>/dev/null || true
+    # Snapshot of the services running right now (pre-stop): if the
+    # foreground stalls past the budget, the watchdog restarts exactly
+    # these with their still-untouched configs.
+    : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
+    for _srv in xray sing-box hysteria; do
+        if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
+            printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
+        fi
+    done
+    if (( _snap_ok == 0 )); then
+        rm -rf -- "$ABOX_FETCH_WATCHDOG_DIR" 2>/dev/null || true
+        ABOX_FETCH_WATCHDOG_DIR=''
+        msg "${YELLOW}[!] $(tprintf fb_watchdog_unavailable "$_label")${NC}" >&2
+        return 1
+    fi
+    ( trap - EXIT INT TERM HUP; ABOX_DIE_HOOK=''; ABOX_DEPLOY_TX_ACTIVE=0; abox_deploy_watchdog_loop "$ABOX_FETCH_WATCHDOG_DIR" "$$" "$ABOX_FETCH_DEADLINE_EPOCH" "$_label" ) & ABOX_FETCH_WATCHDOG_PID=$!
+    msg "[fetch] $(tprintf fb_segment_started "$_label" "$(now_iso)" "$_seconds")"
     return 0
 }
 
@@ -24672,7 +24954,7 @@ abox_fetch_guard_stop() {
         _now=$(date +%s 2>/dev/null || printf '0')
         if [[ "$_now" =~ ^[0-9]+$ && "$ABOX_FETCH_SEGMENT_START" =~ ^[0-9]+$ ]]; then
             _elapsed=$(( _now - ABOX_FETCH_SEGMENT_START ))
-            msg "[fetch] ${ABOX_FETCH_SEGMENT_LABEL:-deploy}: fetch segment finished in ${_elapsed}s"
+            msg "[fetch] $(tprintf fb_segment_finished "${ABOX_FETCH_SEGMENT_LABEL:-deploy}" "$_elapsed")"
         fi
     fi
     ABOX_FETCH_DEADLINE_EPOCH=''
@@ -24694,7 +24976,7 @@ abox_deploy_watchdog_loop() {
     ABOX_DIE_HOOK=''
     ABOX_DEPLOY_TX_ACTIVE=0
     local _dir="$1" _parent="$2" _deadline="$3" _label="$4"
-    local _grace _now _stall _last_hb _srv _rc _rs_mtime _rollback_state
+    local _grace _now _stall _last_hb _srv _rc _rs_mtime _rollback_state _rs_pid _budget
     _grace="${ABOX_FETCH_WATCHDOG_GRACE_SECONDS:-60}"
     [[ "$_grace" =~ ^[0-9]+$ ]] || _grace=60
     # R22-01: normalize to decimal (see abox_fetch_guard_start) --
@@ -24710,10 +24992,27 @@ abox_deploy_watchdog_loop() {
         _now=$(date +%s 2>/dev/null || printf '0')
         [[ "$_now" =~ ^[0-9]+$ ]] || continue
         (( _now < _deadline + _grace )) && continue
-        # A rollback already in progress owns recovery now; stand down.
+        # M3-B2 (P1-20): a rollback owns recovery only while it is
+        # actually active. Decide by state, not by mtime alone:
+        #  (1) a completed rollback ("rollback: complete") is done:
+        #      the watchdog must proceed (fire);
+        #  (2) a rollback whose recorded pid is still alive is live:
+        #      stand down whatever its mtime is;
+        #  (3) a fresh state file (mtime within the fetch budget) is a
+        #      rollback that just started: stand down;
+        #  (4) anything older is stale: proceed (fire).
+        # A missing or unreadable state file has mtime 0 and proceeds.
         if [[ -f "$_rollback_state" ]]; then
-            _rs_mtime=$(stat -c %Y "$_rollback_state" 2>/dev/null || printf '0')
-            if [[ "$_rs_mtime" =~ ^[0-9]+$ ]] && (( _rs_mtime >= _deadline )); then exit 0; fi
+            if grep -q '^rollback: complete' "$_rollback_state" 2>/dev/null; then
+                :
+            else
+                _rs_pid=$(grep -oE 'pid: [0-9]+' "$_rollback_state" 2>/dev/null | tail -n 1 | sed 's/^pid: //' 2>/dev/null || true)
+                if [[ "$_rs_pid" =~ ^[0-9]+$ ]] && kill -0 "$_rs_pid" 2>/dev/null; then exit 0; fi
+                _rs_mtime=$(stat -c %Y "$_rollback_state" 2>/dev/null || printf '0')
+                _budget="${ABOX_FETCH_TOTAL_BUDGET_SECONDS:-300}"
+                [[ "$_budget" =~ ^[0-9]+$ ]] || _budget=300
+                if [[ "$_rs_mtime" =~ ^[0-9]+$ ]] && (( _rs_mtime >= _now - 10#$_budget )); then exit 0; fi
+            fi
         fi
         _last_hb='unknown'
         [[ -f "$_dir/heartbeat" ]] && _last_hb=$(stat -c %y "$_dir/heartbeat" 2>/dev/null || printf 'unknown')
@@ -24801,12 +25100,12 @@ github_api_get() {
                     delay=$((10#$reset_epoch - now))
                 fi
             fi
-            [[ -n "${GITHUB_TOKEN:-}" ]] || printf '%s\n' 'GitHub API rate limit detected; set GITHUB_TOKEN for a higher authenticated limit.' >&2
+            [[ -n "${GITHUB_TOKEN:-}" ]] || printf '%s\n' "$(tr_msg gh_rate_limit_token)" >&2
         elif (( rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 35 || rc == 52 || rc == 56 )); then
             :
         else
             if [[ "$http_code" == 403 && -z "${GITHUB_TOKEN:-}" ]]; then
-                printf '%s\n' 'GitHub API returned 403; shared anonymous API rate limits may be exhausted.' >&2
+                printf '%s\n' "$(tr_msg gh_403_anon)" >&2
             fi
             rm -f -- "$tmp" "$headers"
             return 1
@@ -25008,23 +25307,51 @@ open(sys.argv[2], 'w').write(pem)
 # F-05 anti-replay: metadata timestamp (ISO UTC, e.g. 2026-10-15T02:30:00Z
 # or already-compact YYYYMMDDHHMMSS) must not be older than
 # ABOX_SIGNING_MIN_TIMESTAMP_UTC. Returns 0 iff acceptable.
+# M3-B2 (P1-8): a timestamp is a real calendar date, not just 14 digits.
+# Validates YYYY MM DD hh mm ss with month lengths and the leap-year rule.
+# Returns 0 iff $1 is exactly 14 digits forming a valid calendar instant
+# (a leap second of 60 is rejected: it is never a valid wall-clock second
+# here).
+_abox_timestamp_components_valid() {
+    local ts="${1:-}" y mo d h mi s dim
+    [[ "$ts" =~ ^[0-9]{14}$ ]] || return 1
+    y=$((10#${ts:0:4})); mo=$((10#${ts:4:2})); d=$((10#${ts:6:2}))
+    h=$((10#${ts:8:2})); mi=$((10#${ts:10:2})); s=$((10#${ts:12:2}))
+    (( mo >= 1 && mo <= 12 )) || return 1
+    case "$mo" in
+        1|3|5|7|8|10|12) dim=31 ;;
+        4|6|9|11) dim=30 ;;
+        2)
+            if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; else dim=28; fi
+            ;;
+    esac
+    (( d >= 1 && d <= dim )) || return 1
+    (( h <= 23 && mi <= 59 && s <= 59 )) || return 1
+    return 0
+}
+
 abox_signing_timestamp_ok() {
     local ts compact min_ts min_compact
     ts="${1:-}"
     # Normalize: strip everything except digits.
     compact=$(printf '%s' "$ts" | tr -cd '0-9')
-    [[ "$compact" =~ ^[0-9]{14}$ ]] || return 1
+    _abox_timestamp_components_valid "$compact" || return 1
     # S46 (argon P1-6a): normalize the floor the same way. A raw floor
     # must never reach the lexicographic comparison: an ISO floor such
     # as 2026-10-15T00:00:00Z compares SMALLER than any same-year stamp
     # (character 5: '-'=45 < '0'=48), letting an earlier stamp slip past
-    # the anti-replay floor. The :-0 default stays its own valid case
-    # ("0" = no floor); any other non-14-digit normalized floor fails
-    # closed (including fractional-second ISO floors, which strip to
-    # more than 14 digits).
+    # the anti-replay floor.
     min_ts="${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}"
-    min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
-    [[ "$min_compact" == "0" || "$min_compact" =~ ^[0-9]{14}$ ]] || return 1
+    # M3-B2 (P1-8): only the exact raw value "0" means "no floor"; any
+    # other string whose digits strip to "0" (e.g. "floor0") is malformed.
+    # A floor must also be a real calendar date (fractional-second ISO
+    # floors strip to more than 14 digits and fail closed).
+    if [[ "$min_ts" == '0' ]]; then
+        min_compact='0'
+    else
+        min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
+        _abox_timestamp_components_valid "$min_compact" || return 1
+    fi
     [[ "$compact" > "$min_compact" || "$compact" == "$min_compact" ]] || return 1
     return 0
 }
@@ -25200,16 +25527,16 @@ abox_verify_sig_gate() {
             fi
         fi
         if [[ ! -f "$sigfile" ]]; then
-            printf '[A-Box][F-05] WARNING: missing signature for %s (%s not found)\n' "$desc" "$sigfile" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_missing_sig "$desc" "$sigfile")" >&2
         elif [[ "$_ct_rc" == "1" ]]; then
-            printf '[A-Box][F-05] WARNING: invalid Ed25519 signature for %s\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_invalid_sig "$desc")" >&2
         elif [[ "${_OPENSSL_ED25519_PROBE_FAILED:-0}" == '1' ]]; then
-            printf '[A-Box][F-05] WARNING: Ed25519 capability probe failed (transient infrastructure error); no ctypes verifier available for %s.\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_probe_failed "$desc")" >&2
         else
-            printf '[A-Box][F-05] WARNING: OpenSSL lacks Ed25519/rawin support; no ctypes verifier available for %s.\n' "$desc" >&2
+            printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_no_ctypes "$desc")" >&2
         fi
         if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
-            printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf sg_enforce_reject "$desc")" >&2
             return 1
         fi
         return 0
@@ -25218,12 +25545,12 @@ abox_verify_sig_gate() {
         if verify_ed25519_detached "$file" "$sigfile"; then
             return 0
         fi
-        printf '[A-Box][F-05] WARNING: invalid Ed25519 signature for %s\n' "$desc" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_invalid_sig "$desc")" >&2
     else
-        printf '[A-Box][F-05] WARNING: missing signature for %s (%s not found)\n' "$desc" "$sigfile" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf sg_missing_sig "$desc" "$sigfile")" >&2
     fi
     if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
-        printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
+        printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf sg_enforce_reject "$desc")" >&2
         return 1
     fi
     return 0
@@ -25248,6 +25575,15 @@ except ValueError:
     raise SystemExit(1)
 if u.scheme != 'https' or u.hostname != 'github.com' or u.username or u.password or u.query or u.fragment:
     raise SystemExit(1)
+# M3-B2 (P1-11): only the default HTTPS port is allowed; an explicit
+# :443 is fine, any other port is rejected. .port raises ValueError for
+# an out-of-range port, which is also a rejection.
+try:
+    _port = u.port
+except ValueError:
+    raise SystemExit(1)
+if _port is not None and _port != 443:
+    raise SystemExit(1)
 # R6C7-01: normalize percent-encoding before comparison:
 # a namespaced tag URL may carry %2F where the expected
 # ref has a literal slash. Single unquote + exact match
@@ -25264,7 +25600,7 @@ PY_GITHUB_URL
         [[ -n "$tail" && "$tail" != */* && "$tail" != *'?'* && "$tail" != *'#'* && "$tail" != *'..'* && "$tail" != *'\\'* ]] || return 1
     else
         [[ "$url_lower" == "https://github.com/${repo_lower}/releases/download/"* ]] || return 1
-        local tail="${url#https://github.com/${repo_lower}/releases/download/}"
+        local tail="${url_lower#https://github.com/${repo_lower}/releases/download/}"
         [[ -n "$tail" && "$tail" != *'?'* && "$tail" != *'#'* && "$tail" != *'..'* && "$tail" != *'\\'* ]] || return 1
     fi
 }
@@ -25324,8 +25660,9 @@ xray_version_compare() {
 
 # Extract a semantic version from the first-line output of a core binary.
 core_version_from_output() {
-    local output="${1:-}"
-    if [[ "$output" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?) ]]; then
+    local output="${1:-}" first
+    first="${output%%$'\n'*}"
+    if [[ "$first" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)([^[:alnum:]]|$) ]]; then
         printf '%s\n' "${BASH_REMATCH[2]}"
     else
         return 1
@@ -25472,22 +25809,37 @@ core_latest_stable_release_ref() {
     # 2 = upstream API request failed; 3 = API worked but the release list
     # has no qualified stable candidate; 4 = API returned a response that
     # is not a valid release list. Callers must not collapse these codes.
-    local repo="${1:-}" json tag
+    local repo="${1:-}" json tag page=1 count
     case "$repo" in
         XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;;
         *) return 1 ;;
     esac
-    json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100") || return 2
-    # A successful request with a corrupt response must not be
-    # misreported as "no stable candidate".
-    jq -e '
-        if type == "array"
-        then all(.[]; type == "object")
-        else false
-        end
-    ' <<< "$json" >/dev/null 2>&1 || return 4
-    tag=$(core_latest_stable_tag_from_json "$repo" "$json") || return 3
-    printf '%s\n' "$tag"
+    # M3-B2 (P1-13): the release list is paginated (100 per page): a repo
+    # whose first page holds only prereleases still has a stable tag on a
+    # later page. Walk pages 1..10 in publication order and stop at the
+    # first page holding a qualified stable tag; a short page (<100
+    # records) ends the walk early.
+    while (( page <= 10 )); do
+        json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100&page=$page") || return 2
+        # A successful request with a corrupt response must not be
+        # misreported as "no stable candidate": every record must be an
+        # object carrying a string tag_name.
+        jq -e '
+            if type == "array"
+            then all(.[]; type == "object" and (((.tag_name // null) | type) == "string"))
+            else false
+            end
+        ' <<< "$json" >/dev/null 2>&1 || return 4
+        if tag=$(core_latest_stable_tag_from_json "$repo" "$json" 2>/dev/null); then
+            printf '%s\n' "$tag"
+            return 0
+        fi
+        count=$(jq -r 'length' <<< "$json" 2>/dev/null) || return 4
+        [[ "$count" =~ ^[0-9]+$ ]] || return 4
+        (( count < 100 )) && return 3
+        page=$((page + 1))
+    done
+    return 3
 }
 
 core_release_mirror_version() {
@@ -25510,21 +25862,35 @@ core_latest_mirror_tag_from_text() {
 }
 
 core_latest_mirror_release_ref() {
-    local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts=''
+    local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts='' _m_max_time=15
     case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;; *) return 1 ;; esac
     base="${ABOX_CORE_MIRROR_BASE:-$ABOX_CORE_MIRROR_BASE_DEFAULT}"
     [[ -n "$base" ]] || return 1
     case "$base" in
         https://*) ;;
-        *) msg "${RED}[!] ABOX_CORE_MIRROR_BASE must use https://; refusing plaintext mirror (integrity bypass).${NC}" >&2; return 1 ;;
+        *) msg "${RED}[!] $(tr_msg cm_plain_mirror)${NC}" >&2; return 1 ;;
     esac
     workdir=$(mktemp -d /tmp/A-Box-core-mirror-meta.XXXXXX) || return 1
-    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/CORE-VERSIONS" -o "$workdir/CORE-VERSIONS" || ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/SHA256SUMS" -o "$workdir/SHA256SUMS"; then
+    # M3-B2 (P1-10): the mirror fetch honours the fetch budget: an expired
+    # deadline fails before any network call, and each curl call is capped
+    # at the remaining budget (recomputed before the manifest fetch).
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/CORE-VERSIONS" -o "$workdir/CORE-VERSIONS"; then
+        rm -rf -- "$workdir"; return 1
+    fi
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/SHA256SUMS" -o "$workdir/SHA256SUMS"; then
         rm -rf -- "$workdir"; return 1
     fi
     # F-05: fetch detached signatures (best-effort); gate enforces when on.
-    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/CORE-VERSIONS.sig" -o "$workdir/CORE-VERSIONS.sig" 2>/dev/null || true
-    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m 15 "${base%/}/SHA256SUMS.sig" -o "$workdir/SHA256SUMS.sig" 2>/dev/null || true
+    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/CORE-VERSIONS.sig" -o "$workdir/CORE-VERSIONS.sig" 2>/dev/null || true
+    curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$workdir/SHA256SUMS.sig" 2>/dev/null || true
     if ! abox_verify_sig_gate "$workdir/CORE-VERSIONS" "$workdir/CORE-VERSIONS.sig" "core mirror CORE-VERSIONS"; then
         rm -rf -- "$workdir"; return 1
     fi
@@ -25535,16 +25901,16 @@ core_latest_mirror_release_ref() {
     _f05_ts=$(awk -F= '$1=="updated_at_utc" {print $2; exit}' "$workdir/CORE-VERSIONS" 2>/dev/null || true)
     if [[ -z "$_f05_ts" ]]; then
         if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
-            printf '[A-Box][F-05] FATAL: CORE-VERSIONS missing updated_at_utc (anti-replay timestamp required)\n' >&2
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tr_msg cm_ts_missing_fatal)" >&2
             rm -rf -- "$workdir"; return 1
         fi
-        printf '[A-Box][F-05] WARNING: CORE-VERSIONS missing updated_at_utc (anti-replay check skipped, enforcement off)\n' >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tr_msg cm_ts_missing_warn)" >&2
     elif ! abox_signing_timestamp_ok "$_f05_ts"; then
         if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
-            printf '[A-Box][F-05] FATAL: CORE-VERSIONS timestamp %s is older than trust floor %s\n' "$_f05_ts" "$ABOX_SIGNING_MIN_TIMESTAMP_UTC" >&2
+            printf '[A-Box][F-05] FATAL: %s\n' "$(tprintf cm_ts_old_fatal "$_f05_ts" "${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}")" >&2
             rm -rf -- "$workdir"; return 1
         fi
-        printf '[A-Box][F-05] WARNING: CORE-VERSIONS timestamp %s is older than trust floor %s (enforcement off)\n' "$_f05_ts" "$ABOX_SIGNING_MIN_TIMESTAMP_UTC" >&2
+        printf '[A-Box][F-05] WARNING: %s\n' "$(tprintf cm_ts_old_warn "$_f05_ts" "${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}")" >&2
     fi
     expected=$(awk '$2 == "CORE-VERSIONS" {print $1; exit}' "$workdir/SHA256SUMS")
     actual=$(sha256sum "$workdir/CORE-VERSIONS" 2>/dev/null | awk '{print $1}') || actual=''
@@ -25639,7 +26005,7 @@ core_update_policy() {
 }
 
 resolve_core_release_target() {
-    local repo="${1:-}" override='' latest='' target='' source='' resolved='' resolved_source='' default_ref='' latest_rc=0
+    local repo="${1:-}" override='' latest='' target='' source='' resolved='' resolved_source='' default_ref='' latest_rc=0 _policy=''
     case "$repo" in
         XTLS/Xray-core) override="${ABOX_XRAY_VERSION:-}"; default_ref="$ABOX_XRAY_DEFAULT_VERSION" ;;
         SagerNet/sing-box) override="${ABOX_SINGBOX_VERSION:-}"; default_ref="$ABOX_SINGBOX_DEFAULT_VERSION" ;;
@@ -25652,9 +26018,10 @@ resolve_core_release_target() {
     else
         resolved=$(core_resolved_version "$repo" 2>/dev/null || true)
         resolved_source=$(core_resolved_source "$repo" 2>/dev/null || true)
+        _policy=$(core_update_policy "$repo" 2>/dev/null || true)
         if core_release_ref_valid "$repo" "$resolved" && [[ "$resolved_source" == 'upstream' || "$resolved_source" == 'mirror' || "$resolved_source" == 'mirror-latest' || "$resolved_source" == 'mirror-exact' || "$resolved_source" == 'pinned' ]]; then
             target="$resolved"; source="$resolved_source"
-        elif [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || [[ "$(core_update_policy "$repo" 2>/dev/null || true)" == 'auto-stable' ]]; then
+        elif [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || [[ "$_policy" == 'auto-stable' ]]; then
             if latest=$(core_latest_stable_release_ref "$repo" 2>/dev/null); then
                 latest_rc=0
             else
@@ -25680,15 +26047,19 @@ resolve_core_release_target() {
                     *) msg "${RED}[!] $(tprintf fg_resolve "$repo")${NC}" >&2; return 1 ;;
                 esac
                 # No usable upstream candidate: try mirror-latest.
-                latest=$(core_latest_mirror_release_ref "$repo" 2>/dev/null || true)
+                latest=$(core_latest_mirror_release_ref "$repo" || true)
                 if core_release_ref_valid "$repo" "$latest" && [[ "$latest" != *-* ]]; then
                     # No local cooling check (2026-11-10 policy): the current
                     # verified mirror version is adopted immediately.
                     target="$latest"; source='mirror-latest'
-                    msg "${YELLOW}[!] No usable upstream candidate for $repo; using current mirror version ${target}.${NC}" >&2
+                    msg "${YELLOW}[!] $(tprintf rc_mirror_fallback "$repo" "$target")${NC}" >&2
                 else msg "${RED}[!] $(tr_msg resolve_core_release_target_metadata_unavailable)${NC}" >&2; return 1; fi
             fi
-        else core_release_ref_valid "$repo" "$default_ref" || return 1; target="$default_ref"; source='pinned'
+        elif [[ "$_policy" == 'pinned' ]]; then
+            core_release_ref_valid "$repo" "$default_ref" || return 1; target="$default_ref"; source='pinned'
+        else
+            msg "${RED}[!] $(tprintf rc_unknown_policy "$_policy" "$repo")${NC}" >&2
+            return 1
         fi
     fi
     core_set_resolved_target "$repo" "$target" "$source"
@@ -25699,14 +26070,18 @@ effective_xray_version() {
     # Explicit operator override (ABOX_XRAY_VERSION) always wins first;
     # otherwise prefer the actual installed binary version over intent-based values.
     # ABOX_XRAY_VERSION_PROBE_SKIP=1 disables the binary probe (self-test).
-    local actual
+    local actual _probe_rc=0
     if [[ -n "${ABOX_XRAY_VERSION:-}" ]]; then
         printf '%s\n' "$ABOX_XRAY_VERSION"
         return 0
     fi
     if [[ "${ABOX_XRAY_VERSION_PROBE_SKIP:-0}" != '1' && -x /usr/local/bin/xray ]]; then
-        actual=$(/usr/local/bin/xray version 2>/dev/null | head -n 1 || true)
-        actual=$(core_version_from_output "$actual" 2>/dev/null || true)
+        actual=$(/usr/local/bin/xray version 2>/dev/null) || _probe_rc=$?
+        if (( _probe_rc == 0 )); then
+            actual=$(core_version_from_output "$actual" 2>/dev/null || true)
+        else
+            actual=''
+        fi
         if [[ -n "$actual" ]]; then
             # Normalize to v-prefixed tag for downstream comparisons.
             [[ "$actual" == v* ]] || actual="v$actual"
@@ -25957,7 +26332,7 @@ fetch_github_release() {
     # failed target was already tried as the same-tag mirror above, as was
     # the fixed-name asset where it applies (R9 F06-4).
     if [[ "$target_source" == 'upstream' || "$target_source" == 'mirror-latest' ]]; then
-        mirror_ref=$(core_latest_mirror_release_ref "$repo" 2>/dev/null || true)
+        mirror_ref=$(core_latest_mirror_release_ref "$repo" || true)
         if core_release_ref_valid "$repo" "$mirror_ref" && [[ "$mirror_ref" != *-* ]] && [[ "$mirror_ref" != "$target_ref" ]] && fetch_abox_mirror_asset "$repo" "$output_file" "$dest_file" "$mirror_ref"; then
             core_set_resolved_target "$repo" "$mirror_ref" mirror || die "$(tr_msg fg_record_pin)"
             ABOX_LAST_CORE_RELEASE_REF="$mirror_ref"; ABOX_LAST_CORE_SOURCE='mirror'
@@ -25994,7 +26369,7 @@ fetch_geo_upstream_data() {
     release_ref=$(jq -r '.tag_name // ""' <<< "$release_json")
     download_url=$(jq -r '.url' <<< "$asset_json")
     digest=$(jq -r '.digest // ""' <<< "$asset_json")
-    [[ -n "$asset_name" && -n "$release_ref" ]] || { printf '%s\n' 'Geo Release metadata missing asset name or tag.' >&2; return 1; }
+    [[ -n "$asset_name" && -n "$release_ref" ]] || { printf '%s\n' "$(tr_msg gd_meta_missing)" >&2; return 1; }
     valid_github_download_url "$repo" "$download_url" "$release_ref" "$asset_name" || { printf '%s\n' "$(tr_msg gd_url_mismatch)" >&2; return 1; }
     _geo_max_time=90
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
@@ -26029,7 +26404,7 @@ fetch_geo_mirror_data() {
     [[ -n "$base" ]] || return 1
     case "$base" in
         https://*) ;;
-        *) printf '%s\n' '[fetch] geo mirror base must use https://; refusing plaintext mirror.' >&2; return 1 ;;
+        *) printf '%s\n' "[fetch] $(tr_msg gd_mirror_base_plain)" >&2; return 1 ;;
     esac
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
         abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS)" || return 1
@@ -26053,7 +26428,7 @@ fetch_geo_mirror_data() {
     curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$sums_sig" 2>/dev/null || true
     if [[ -L "$sums" || ( -e "$sums_sig" && -L "$sums_sig" ) ]]; then rm -rf -- "$sum_dir"; return 1; fi
     if ! verify_ed25519_detached "$sums" "$sums_sig" >/dev/null 2>&1; then
-        printf '%s\n' "[fetch] geo mirror SHA256SUMS signature verification failed; refusing mirror ${file_name}." >&2
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_sig_fail "$file_name")" >&2
         rm -rf -- "$sum_dir"; return 1
     fi
     expected=$(awk -v f="$file_name" '$2==f || $2==("*" f) {print $1; exit}' "$sums") || expected=''
@@ -26068,7 +26443,7 @@ fetch_geo_mirror_data() {
     rm -rf -- "$sum_dir"
     actual=$(sha256sum < "$tmp_out" 2>/dev/null | awk '{print $1}') || actual=''
     if [[ "${actual,,}" != "${expected,,}" ]]; then
-        printf '%s\n' "[fetch] geo mirror SHA-256 mismatch for ${file_name}; refusing." >&2
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_sha_mismatch "$file_name")" >&2
         return 1
     fi
 }
@@ -26108,7 +26483,7 @@ fetch_geo_data() {
     [[ ! -L "$out" && ! -d "$out" ]] || die "$(tprintf gd_out_notfile "$out")"
     mkdir -p "$(dirname "$out")" || die "$(tr_msg gd_out_dir)"
     _geo_t0=$(date +%s 2>/dev/null || printf '0')
-    msg "[fetch] geo ${file_name}: download started at $(now_iso)"
+    msg "[fetch] geo ${file_name}: $(tprintf gd_started "$(now_iso)")"
     tmp_out=$(umask 077; mktemp "${out}.download.XXXXXX") || { (( out_created == 1 )) && rm -f -- "$out"; die "$(tr_msg gd_tmp)"; }
 
     if [[ "$official_url" =~ ^https://github.com/([^/]+/[^/]+)/releases/latest/download/([^/?#]+)$ ]]; then
@@ -26123,15 +26498,15 @@ fetch_geo_data() {
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
             else
-                msg "[fetch] geo ${file_name}: upstream payload failed validation (size or HTML); trying the signed mirror."
+                msg "[fetch] geo ${file_name}: $(tr_msg gd_upstream_invalid)"
             fi
         fi
         if (( _geo_leg_ok == 0 )) && fetch_geo_mirror_data "$file_name" "$tmp_out"; then
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
-                msg "[fetch] geo ${file_name}: recovered from A-Box signed mirror (${ABOX_GEO_MIRROR_RELEASE:-geo-mirror})"
+                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror}")"
             else
-                msg "[fetch] geo ${file_name}: mirror payload failed validation (size or HTML)."
+                msg "[fetch] geo ${file_name}: $(tr_msg gd_mirror_invalid)"
             fi
         fi
         if (( _geo_leg_ok == 0 )); then
@@ -26157,7 +26532,7 @@ fetch_geo_data() {
     fi
     _geo_now=$(date +%s 2>/dev/null || printf '0')
     if [[ "$_geo_t0" =~ ^[0-9]+$ && "$_geo_now" =~ ^[0-9]+$ ]]; then
-        msg "[fetch] geo ${file_name}: finished in $(( _geo_now - _geo_t0 ))s"
+        msg "[fetch] geo ${file_name}: $(tprintf gd_finished "$(( _geo_now - _geo_t0 ))")"
     fi
 }
 
@@ -83387,6 +83762,10 @@ EOF_SVC_TEST_RCUPDATE
     # Also exercises the enforcement gate and anti-replay timestamp check.
     if selftest_has openssl && selftest_has python3; then
         _f05_tdir=$(umask 077; mktemp -d "$tmp/f05.XXXXXX") || { echo 'FAIL: F-05 mktemp'; failures=$((failures + 1)); }
+        # M3-B2 (P2-4): the sig-gate messages below are asserted in English;
+        # force English for this section (gate messages are translated per ABOX_LANG).
+        _f05_saved_lang="${ABOX_LANG:-}"
+        export ABOX_LANG='en'
         if [[ -n "${_f05_tdir:-}" && -d "$_f05_tdir" ]]; then
             # Throwaway keypair (never the production key).
             if openssl genpkey -algorithm ed25519 -out "$_f05_tdir/priv.pem" 2>/dev/null && \
@@ -83582,6 +83961,7 @@ PY_F05_TPUB
             fi
             rm -rf -- "$_f05_tdir"
         fi
+        ABOX_LANG="$_f05_saved_lang"
     else
         selftest_note 'F-05 Ed25519 tests skipped (openssl/python3 missing)'
     fi

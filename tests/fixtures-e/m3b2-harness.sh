@@ -127,6 +127,7 @@ awk() {
         if [[ -n "${AWK_FAIL_CLEAN:-}" && "$_a" == *'sub(/^-A /,"-D ")'* ]]; then return 2; fi
         if [[ -n "${AWK_FAIL_INGRESS:-}" && "$_a" == *'substr($0'* ]]; then return 1; fi
         if [[ -n "${AWK_FAIL_HOLDER:-}" && "$_a" == p=[0-9]* ]]; then return 1; fi
+        if [[ -n "${AWK_FAIL_NF:-}" && "$_a" == 'NF' ]]; then return 2; fi
         if [[ -n "${AWK_FAIL_EPOCH_FILE:-}" && "$_a" == "$AWK_FAIL_EPOCH_FILE" ]]; then return 1; fi
         if [[ -n "${AWK_FAIL_HOP:-}" && "$_a" == *'print ($4'* ]]; then return 1; fi
     done

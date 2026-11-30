@@ -2247,7 +2247,9 @@ _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
     if [[ -z "${!cache_var+x}" ]]; then
-        if "$cmd" -w --version >/dev/null 2>&1; then
+        # stdin is /dev/null: a probe must never block on (or consume)
+        # the caller's stdin, and restore commands read stdin.
+        if "$cmd" -w --version </dev/null >/dev/null 2>&1; then
             printf -v "$cache_var" '%s' '-w'
         else
             printf -v "$cache_var" '%s' ''

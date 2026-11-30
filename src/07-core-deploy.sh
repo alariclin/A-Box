@@ -3409,9 +3409,12 @@ _tx_family_unit_path() {
 }
 
 # R1-19: does the pinned archive carry this member (either spelling)?
+# Three-way: 0 = present, 1 = absent after a successful listing,
+# 2 = the listing itself failed. Callers must not treat 2 as absence:
+# a failed listing proves nothing about the member (GPT re-review).
 _tx_archive_has_member() {
     local _list
-    _list=$(tar -tzf "$1" 2>/dev/null) || return 1
+    _list=$(tar -tzf "$1" 2>/dev/null) || return 2
     grep -Fxq "$2" <<< "$_list" || grep -Fxq "./$2" <<< "$_list"
 }
 
@@ -3421,13 +3424,16 @@ _tx_archive_has_member() {
 # writes configs but leaves the unit absent must not be reported
 # complete. rc 0 = unit restored (or the archive carries no unit
 # member for this family -- a backup may predate it), 1 = not
-# restored, 2 = unknown family/init.
+# restored, 2 = unknown family/init, or the archive listing failed
+# (a failed listing is not proof of absence -- GPT re-review).
 _tx_family_unit_matches_backup() {
-    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0
+    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0 _mrc=0
     unit=$(_tx_family_unit_path "$srv") || return 2
     member="root${unit}"
     [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
-    _tx_archive_has_member "$pinned_archive" "$member" || return 0
+    _tx_archive_has_member "$pinned_archive" "$member"; _mrc=$?
+    if (( _mrc == 1 )); then return 0; fi
+    if (( _mrc != 0 )); then return 2; fi
     [[ -f "$unit" && ! -L "$unit" ]] || return 1
     work=$(mktemp -d /tmp/A-Box-tx-compare.XXXXXX) || return 1
     tar -xzf "$pinned_archive" -C "$work" 2>/dev/null
@@ -3565,7 +3571,7 @@ _tx_resume_cleanup_only() {
     local _pinned_dir="$1" _pinned_archive="$2"
     local _tx_tmp="${ABOX_DEPLOY_TX_TMP:-}" _eph="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local _srv _mrc _member=''
+    local _srv _mrc _member='' _hmrc=0
     # R1-19: this is the choke point for the 'rollback: complete'
     # verdict, reached both from the config-match dispatch and from
     # the `last_stage == restored` dispatch (which skips that check).
@@ -3587,7 +3593,15 @@ _tx_resume_cleanup_only() {
             :
         elif (( _mrc == 1 )); then
             _member=$(_tx_family_config_archive_member "$_srv" 2>/dev/null || true)
-            if [[ -n "$_member" ]] && _tx_archive_has_member "$_pinned_archive" "$_member"; then
+            # GPT re-review: only a CONFIRMED absence excuses a config
+            # mismatch (the backup predates the family). A failed
+            # listing (rc 2) proves nothing and must refuse, like a
+            # positive membership result.
+            _hmrc=1
+            if [[ -n "$_member" ]]; then
+                _tx_archive_has_member "$_pinned_archive" "$_member"; _hmrc=$?
+            fi
+            if (( _hmrc != 1 )); then
                 msg "${RED}[!] Rollback resume refused: ${_srv} config not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
                 _rollback_record_abort 'resume-verify' 1
                 return 1
@@ -3745,6 +3759,20 @@ _tx_resume_run() {
     # file, not in memory).
     if ! grep -q '^retry: ' "$state" 2>/dev/null; then
         msg "${RED}[!] Rollback resume refused: no retry record in the rollback state file.${NC}" >&2
+        ABOX_DEPLOY_TX_RESUMING=0
+        return 1
+    fi
+    # GPT re-review (R1-21d gap): the cleanup-only dispatches below
+    # compare live files against the REUSED pin without consulting its
+    # sidecars, so a pin rebuilt since the first attempt (flipped bytes,
+    # original sidecars) could complete against tampered bytes. Re-verify
+    # the pin BEFORE either dispatch is chosen or any live file is
+    # compared to it -- the same gates the full retry runs before its
+    # destructive steps. A failure refuses the resume with the bundle
+    # retained, exactly like the inner retry's pinned-verify abort.
+    if ! _tx_reverify_pinned_archive "$pinned_archive" "${ABOX_DEPLOY_TX_KEY_FILE:-}"; then
+        msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $pinned_archive${NC}" >&2
+        _rollback_record_abort 'pinned-verify' 1
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi

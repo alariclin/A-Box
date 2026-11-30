@@ -38,7 +38,7 @@ _trap_cleanup() { command rm -rf -- "$T"; true; }
 trap '_trap_cleanup' EXIT
 
 # ---- extract the REAL functions from the built install.sh ----
-for _fn in save_firewall_rules _iptables_save_complete _snapshot_has_header extract_abox_iptables_rules apply_native_firewall_rules_from_state ufw_owned_rule_exists ufw_rule_exists ufw_rule_state ufw_global_rule_numbers _ufw_matching_rules _ufw_matching_rules_retry _ufw_owned_families_complete _ufw_missing_family_has_foreign ufw_delete_owned_rules ufw_ipv6_enabled normalize_port_spec valid_port valid_port_range valid_decimal_upto validate_native_firewall_state_file firewall_state_file_safe native_firewall_record_valid firewalld_port_state port_spec_for_firewalld firewalld_cmd_zone firewalld_zone_for_abox host_has_usable_ipv6; do
+for _fn in save_firewall_rules _iptables_save_complete _snapshot_has_header extract_abox_iptables_rules apply_native_firewall_rules_from_state _ufw_rollback_first_creation _ufw_owned_family_counts ufw_owned_rule_exists ufw_rule_exists ufw_rule_state ufw_global_rule_numbers _ufw_matching_rules _ufw_matching_rules_retry _ufw_owned_families_complete _ufw_missing_family_has_foreign ufw_delete_owned_rules ufw_ipv6_enabled normalize_port_spec valid_port valid_port_range valid_decimal_upto validate_native_firewall_state_file firewall_state_file_safe native_firewall_record_valid firewalld_port_state port_spec_for_firewalld firewalld_cmd_zone firewalld_zone_for_abox host_has_usable_ipv6; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"
@@ -55,7 +55,13 @@ msg() { printf '%s\n' "$*" >> "$MSGLOG"; }
 tr_msg() { printf '%s' "$1"; }
 remove_abox_firewall_persistence() { printf 'remove-persistence\n' >> "$SPY"; return "${REMOVE_RC:-0}"; }
 install_abox_firewall_persistence_service() { printf 'install-persistence\n' >> "$SPY"; return 0; }
-firewall_backend() { printf '%s\n' "$BACKEND_OUT"; return "${BACKEND_RC:-0}"; }
+firewall_backend() {
+    # B3-T2-R2b hook: swap the live state file for a different valid file
+    # (one record for another port) between validation and the replay
+    # loop; the pre-probe file is saved for the swap-back hook.
+    if [[ "${SWAP_ON_PROBE:-0}" == 1 ]]; then cp "$ABOX_FW_STATE" "$T/fw-state.A"; printf 'ufw|9444|tcp|rule\n' > "$ABOX_FW_STATE"; fi
+    printf '%s\n' "$BACKEND_OUT"; return "${BACKEND_RC:-0}";
+}
 
 # ---- fake iptables-save / ip6tables-save (complete dumps) ----
 cat > "$T/fakebin/iptables-save" <<'FAKE_EOF'
@@ -99,9 +105,15 @@ case "$1" in
     _proto="$3"; _spec="$9"; _comment="# ${11}"
     printf 'v4|%s/%s|%s\n' "$_spec" "$_proto" "$_comment" >> "$M"
     if [[ "${ALLOW_V4_ONLY:-0}" != 1 ]]; then printf 'v6|%s/%s|%s\n' "$_spec" "$_proto" "$_comment" >> "$M"; fi
+    # B3-T2-R2b hooks: a concurrent writer's duplicate owned rule, and a
+    # state-file swap-back (restore the pre-probe file after the allow).
+    if [[ "${ALLOW_WRITER_DUP:-0}" == 1 ]]; then printf 'v4|%s/%s|%s\n' "$_spec" "$_proto" "$_comment" >> "$M"; fi
+    if [[ "${SWAPBACK_ON_ALLOW:-0}" == 1 && -f "${T:?}/fw-state.A" ]]; then cat "${T:?}/fw-state.A" > "${ABOX_FW_STATE:?}"; fi
+    if [[ "${ALLOW_FAIL_PARTIAL:-0}" == 1 ]]; then exit 1; fi
     exit 0;;
   --force)
     # --force delete <number>
+    if [[ "${DELETE_FAIL:-0}" == 1 ]]; then exit 1; fi
     _num="${3}"
     _tmp="$M.tmp"; : > "$_tmp"; _n=0; _done=0
     while IFS='|' read -r _fam _spec _comment || [[ -n "$_fam" ]]; do
@@ -255,7 +267,10 @@ check 'R2-34 dirswap -> apply rc 1 (clean failure, no crash)' test "$_rc" != 0
 check 'R2-34 dirswap -> clean refusal message' grep -q 'no longer a regular file' "$T/r234a.err"
 check 'R2-34 dirswap -> no firewall-cmd add attempted' test "$(grep -c 'firewall-cmd.*--add-port' "$SPY" || true)" == 0
 rm -rf "$ABOX_FW_STATE"
-firewall_backend() { printf '%s\n' "$BACKEND_OUT"; return "${BACKEND_RC:-0}"; }
+firewall_backend() {
+    if [[ "${SWAP_ON_PROBE:-0}" == 1 ]]; then cp "$ABOX_FW_STATE" "$T/fw-state.A"; printf 'ufw|9444|tcp|rule\n' > "$ABOX_FW_STATE"; fi
+    printf '%s\n' "$BACKEND_OUT"; return "${BACKEND_RC:-0}";
+}
 # (b) truncate: the first --add-port truncates the state file mid-loop.
 write_fw_state 'firewalld|8443|tcp|runtime|public' 'firewalld|8443|tcp|permanent|public'
 : > "$T/model/fw.runtime"; : > "$T/model/fw.permanent"; rm -f "$T/model/.truncated"; : > "$SPY"
@@ -273,6 +288,56 @@ apply_native_firewall_rules_from_state > "$T/r234c.err" 2>&1; _rc=$?
 check 'R2-34 control: normal replay -> apply rc 0' test "$_rc" == 0
 check 'R2-34 control: runtime applied' fw_has runtime '8443/tcp'
 check 'R2-34 control: permanent applied' fw_has permanent '8443/tcp'
+
+# ================= R2-32 (GPT re-review): allow failure + rollback reporting =================
+# (runs after the R2-34 section, so re-select the ufw backend here)
+BACKEND_OUT='ufw'; BACKEND_RC=0
+# (f) allow fails after adding v4 -> rc 1 AND the partial add reversed.
+ufw_model_reset; write_ufw_state; : > "$SPY"
+export ALLOW_V4_ONLY=1 ALLOW_FAIL_PARTIAL=1
+apply_native_firewall_rules_from_state > "$T/r232f.err" 2>&1; _rc=$?
+unset ALLOW_V4_ONLY ALLOW_FAIL_PARTIAL
+check 'R2-32 allow fails after v4 add -> apply rc 1' test "$_rc" != 0
+check 'R2-32 allow fails after v4 add -> partial v4 add reversed (model empty)' test "$(ufw_model_sha)" == "$EMPTY_SHA"
+check 'R2-32 allow fails after v4 add -> a delete was attempted' grep -q '^ufw --force delete' "$SPY"
+# (g) v4-only allow + rollback delete fails -> rc 1 AND the failure is reported loudly.
+ufw_model_reset; write_ufw_state; : > "$SPY"
+export ALLOW_V4_ONLY=1 DELETE_FAIL=1
+apply_native_firewall_rules_from_state > "$T/r232g.err" 2>&1; _rc=$?
+unset ALLOW_V4_ONLY DELETE_FAIL
+check 'R2-32 rollback delete fails -> apply rc 1' test "$_rc" != 0
+check 'R2-32 rollback delete fails -> failure reported' grep -q 'rollback removal failed' "$T/r232g.err"
+check 'R2-32 rollback delete fails -> partial v4 add still live (loud residue)' grep -q '^v4|8443/tcp|# A-Box-8443-tcp$' "$T/model/ufw.rules"
+# (h) concurrent writer adds a duplicate owned rule -> blanket delete refused.
+ufw_model_reset; write_ufw_state; : > "$SPY"
+export ALLOW_V4_ONLY=1 ALLOW_WRITER_DUP=1
+apply_native_firewall_rules_from_state > "$T/r232h.err" 2>&1; _rc=$?
+unset ALLOW_V4_ONLY ALLOW_WRITER_DUP
+check 'R2-32 writer duplicate -> apply rc 1' test "$_rc" != 0
+check 'R2-32 writer duplicate -> no blanket delete attempted' test "$(grep -c '^ufw --force delete' "$SPY" || true)" == 0
+check 'R2-32 writer duplicate -> both v4 rules survive' test "$(grep -c '^v4|8443/tcp|# A-Box-8443-tcp$' "$T/model/ufw.rules" || true)" == 2
+check 'R2-32 writer duplicate -> provenance refusal reported' grep -q 'concurrent writer' "$T/r232h.err"
+
+# ================= R2-34 (GPT re-review): swap + fingerprinting =================
+# (d) swap: the probe swaps the state file for another valid file; the
+# first allow swaps it back. The swapped record must never be applied
+# and the run must refuse loudly (before the loop, so the validated
+# record is not applied either).
+BACKEND_OUT='ufw'; BACKEND_RC=0
+ufw_model_reset; write_ufw_state; : > "$SPY"; rm -f "$T/fw-state.A"
+export SWAP_ON_PROBE=1 SWAPBACK_ON_ALLOW=1
+apply_native_firewall_rules_from_state > "$T/r234d.err" 2>&1; _rc=$?
+unset SWAP_ON_PROBE SWAPBACK_ON_ALLOW
+check 'R2-34 swap -> apply rc 1' test "$_rc" != 0
+check 'R2-34 swap -> swapped record NOT applied (no 9444 rule)' test "$(grep -c '^v[46]|9444/tcp|' "$T/model/ufw.rules" || true)" == 0
+check 'R2-34 swap -> validated record NOT applied either (refused before the loop)' test "$(grep -c '^v[46]|8443/tcp|' "$T/model/ufw.rules" || true)" == 0
+check 'R2-34 swap -> change reported' grep -q 'changed during replay' "$T/r234d.err"
+# (e) empty state file: valid input, zero records -> rc 0, no arithmetic error.
+: > "$ABOX_FW_STATE"; chmod 600 "$ABOX_FW_STATE"
+ufw_model_reset; : > "$SPY"
+apply_native_firewall_rules_from_state > "$T/r234e.err" 2>&1; _rc=$?
+check 'R2-34 empty state -> apply rc 0' test "$_rc" == 0
+check 'R2-34 empty state -> no arithmetic syntax error' test "$(grep -c 'syntax error' "$T/r234e.err" || true)" == 0
 
 if (( failures == 0 )); then printf 'ALL B3-R2-T2B CHECKS PASS\n'; exit 0; fi
 printf '%s check(s) FAILED\n' "$failures" >&2

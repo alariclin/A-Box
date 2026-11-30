@@ -32633,6 +32633,38 @@ _abox_cdn_cert_covers_host() {
     _abox_cdn_host_covered "$domain" "$_san_dns" "$_cn" "$_san_present"
 }
 
+_abox_openssl_date_to_epoch() { # $1 = openssl date string -> epoch on stdout
+    # openssl x509 -startdate prints "Nov 30 20:17:10 2026 GMT" (day
+    # space-padded: "Dec  2 ..."). GNU date parses that; BusyBox date
+    # (Alpine) only accepts "YYYY-MM-DD hh:mm:ss" / "@epoch" and
+    # rejects it (L0: Alpine 3.18/3.19). So: try date -d first, then
+    # rewrite the month name to ISO and parse as UTC. -u keeps both
+    # implementations on GMT regardless of the host TZ. Anything
+    # unparseable fails; no fallback epoch is ever invented.
+    local _d="${1:-}" _e='' _m='' _iso=''
+    [[ -n "$_d" ]] || return 1
+    _e=$(date -d "$_d" +%s 2>/dev/null) || _e=''
+    if [[ "$_e" =~ ^-?[0-9]+$ ]]; then printf '%s' "$_e"; return 0; fi
+    if [[ "$_d" =~ ^([A-Z][a-z]{2})[[:space:]]+([0-9]{1,2})[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})[[:space:]]+([0-9]{4})[[:space:]]+(GMT|UTC)$ ]]; then
+        case "${BASH_REMATCH[1]}" in
+            Jan) _m=01;; Feb) _m=02;; Mar) _m=03;; Apr) _m=04;;
+            May) _m=05;; Jun) _m=06;; Jul) _m=07;; Aug) _m=08;;
+            Sep) _m=09;; Oct) _m=10;; Nov) _m=11;; Dec) _m=12;;
+            *) return 1;;
+        esac
+        (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 31 )) || return 1
+        (( 10#${BASH_REMATCH[3]} <= 23 && 10#${BASH_REMATCH[4]} <= 59 && 10#${BASH_REMATCH[5]} <= 59 )) || return 1
+        printf -v _iso '%s-%s-%02d %s:%s:%s' "${BASH_REMATCH[6]}" "$_m" "$((10#${BASH_REMATCH[2]}))" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+        # BusyBox mktime() returns (time_t)-1 for exactly this instant
+        # and its date rejects -1 as "invalid date"; short-circuit it.
+        if [[ "$_iso" == '1969-12-31 23:59:59' ]]; then printf '%s' '-1'; return 0; fi
+        _e=$(date -u -d "$_iso" +%s 2>/dev/null) || return 1
+        [[ "$_e" =~ ^-?[0-9]+$ ]] || return 1
+        printf '%s' "$_e"; return 0
+    fi
+    return 1
+}
+
 abox_validate_xhttp_cdn_cert() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}"
     local cert_pub key_pub _cpt='' _kpt=''
@@ -32652,7 +32684,8 @@ abox_validate_xhttp_cdn_cert() {
     _nb=$(openssl x509 -in "$cert" -noout -startdate </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
     _nb="${_nb#notBefore=}"
     [[ -n "$_nb" ]] || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
-    _nb_s=$(date -d "$_nb" +%s 2>/dev/null) || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
+    _nb_s=$(_abox_openssl_date_to_epoch "$_nb" 2>/dev/null) || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
+    [[ "$_nb_s" =~ ^-?[0-9]+$ ]] || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
     _now_s=$(date +%s 2>/dev/null) || { printf 'xhttp-cdn: cannot read current time\n' >&2; return 1; }
     (( _nb_s <= _now_s )) || { printf 'xhttp-cdn: certificate is not yet valid: %s\n' "$cert" >&2; return 1; }
     _purpose=$(openssl x509 -in "$cert" -noout -purpose </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate purpose: %s\n' "$cert" >&2; return 1; }
@@ -37079,11 +37112,11 @@ check_merged_inbounds_no_port_conflict() {
               elif type == "string" then _abox_port_string
               elif type == "null" then empty
               else "PORT_INVALID:\(.)" end;
-            def _abox_netlist($def):
+            def _abox_netlist($dflt):
               # A network value: a string ("tcp"/"udp"/"tcp,udp") or
               # a list (["tcp","udp"]) -- Xray NetworkList and
               # sing-box NetworkList both accept either form. The
-              # matching transport list, or $def when absent/empty/
+              # matching transport list, or $dflt when absent/empty/
               # garbage.
               (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
                elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
@@ -37091,7 +37124,7 @@ check_merged_inbounds_no_port_conflict() {
               | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
                 elif ($ns | index("udp")) then ["udp"]
                 elif ($ns | index("tcp")) then ["tcp"]
-                else $def end;
+                else $dflt end;
             def _abox_stream:
               # The socket transport a TCP worker opens (xray
               # streamSettings): kcp/quic ride UDP, domainsocket
@@ -37132,14 +37165,14 @@ check_merged_inbounds_no_port_conflict() {
               if type == "number" then (if . == floor and . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
               elif type == "null" then empty
               else "PORT_INVALID:\(.)" end;
-            def _abox_netlist($def):
+            def _abox_netlist($dflt):
               (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
                elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
                else [] end) as $ns
               | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
                 elif ($ns | index("udp")) then ["udp"]
                 elif ($ns | index("tcp")) then ["tcp"]
-                else $def end;
+                else $dflt end;
             def _abox_sb_nets:
               # An explicit .network (string or list) wins; an empty
               # list or empty string counts as absent, so the
@@ -40112,8 +40145,9 @@ argo_unit_stopped_confirmed() { # $1 = unit name -> 0 iff confirmed stopped
 # must be a zone-qualified RFC3339 stamp (cloudflared's log format);
 # a line without one is stale, never fresh: an undated line can never
 # prove the current tunnel is up, and accepting it reopens the
-# stale-log false-ready. date -d parses RFC3339 on GNU and BusyBox
-# date; python3 is the fallback for runtimes whose date cannot.
+# stale-log false-ready. date -d parses RFC3339 on GNU date only:
+# BusyBox date (Alpine, 1.36.1 verified) rejects the T-form, so
+# python3 is the fallback there, not an afterthought.
 # Both failing is stale (fail closed).
 _argo_line_fresh() { # $1 = log line, $2 = earliest acceptable epoch -> 0 iff fresh
     local _ts _ep

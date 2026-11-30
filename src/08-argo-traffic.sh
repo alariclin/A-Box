@@ -219,8 +219,9 @@ argo_unit_stopped_confirmed() { # $1 = unit name -> 0 iff confirmed stopped
 # must be a zone-qualified RFC3339 stamp (cloudflared's log format);
 # a line without one is stale, never fresh: an undated line can never
 # prove the current tunnel is up, and accepting it reopens the
-# stale-log false-ready. date -d parses RFC3339 on GNU and BusyBox
-# date; python3 is the fallback for runtimes whose date cannot.
+# stale-log false-ready. date -d parses RFC3339 on GNU date only:
+# BusyBox date (Alpine, 1.36.1 verified) rejects the T-form, so
+# python3 is the fallback there, not an afterthought.
 # Both failing is stale (fail closed).
 _argo_line_fresh() { # $1 = log line, $2 = earliest acceptable epoch -> 0 iff fresh
     local _ts _ep

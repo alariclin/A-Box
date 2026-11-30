@@ -32,7 +32,13 @@ auxiliary_content_is_abox_managed() {
         # spelling alone proves a genuine direct-exec wrapper (the
         # old code required BOTH spellings, so a genuine one-spelling
         # wrapper was foreign while a comment-only file was managed).
-        grep -Eq '^[[:space:]]*exec (sudo )?bash /etc/ddr/A-Box\.sh([[:space:]]|$)' "$file" 2>/dev/null && return 0
+        # M3-F2 (GPT arbitration, 20261130): the legacy fingerprint
+        # must require argument forwarding ("$@") -- the baseline
+        # required it, and the batch-1 regex dropped it, so a
+        # fixed-purpose maintenance command (exec ... A-Box.sh status)
+        # counted as the legacy shortcut. Either spelling (sudo or
+        # direct) still counts; anything else does not.
+        grep -Eq '^[[:space:]]*exec (sudo )?bash /etc/ddr/A-Box\.sh[[:space:]]+"\$@"([[:space:]]|$)' "$file" 2>/dev/null && return 0
         return 1
     fi
     # R4-06: the three runtime helpers need marker AND content. The old
@@ -90,6 +96,12 @@ auxiliary_path_is_abox_managed() {
 assert_abox_auxiliary_safe() {
     local path="$1"
     [[ ! -e "$path" && ! -L "$path" ]] && return 0
+    # M3-F3 (GPT arbitration, 20261130): a linked parent must not be
+    # traversed even to READ the content -- the check-then-act gap
+    # lets the parent change between the content check and the
+    # caller's write. (Missing parents pass the guard, so a fresh
+    # install is unaffected.)
+    path_parent_chain_safe "$path" || return 1
     auxiliary_path_is_abox_managed "$path" && return 0
     # B2-01: return 1 (not die) so callers with cleanup handlers
     # (e.g. tx_dir removal) actually run; bare callers must add || die.
@@ -99,11 +111,13 @@ assert_abox_auxiliary_safe() {
 remove_owned_auxiliary_path() {
     local path="$1"
     [[ ! -e "$path" && ! -L "$path" ]] && return 0
-    auxiliary_path_is_abox_managed "$path" || return 0
-    # M3-F3 (20261130): a linked parent must not be traversed -- the
-    # leaf ! -L test cannot see it (same guard as
-    # users_registries_remove_core).
+    # M3-F3 (GPT arbitration, 20261130): the parent-chain guard must
+    # run BEFORE the content check, not after it -- the old order
+    # read the file through a linked parent (and, for a foreign file,
+    # returned 0 without ever running the guard). A path under a
+    # linked parent is refused outright, whatever its content.
     path_parent_chain_safe "$path" || return 1
+    auxiliary_path_is_abox_managed "$path" || return 0
     path_tree_has_mountpoint "$path" && return 1
     rm -rf -- "$path" || return 1
     [[ ! -e "$path" && ! -L "$path" ]]
@@ -172,7 +186,11 @@ _standalone_link_tag_survivor() {
     # (.inbounds[]? silently yields nothing for false/null, which
     # used to return rc 1.) An absent or empty inbounds is still
     # "confirmed absent" (rc 1) via the query below.
-    printf '%s' "$_stripped" | jq -s -e 'if length != 1 then error("config is not a single JSON document") elif (.[0] | type) != "object" then error("config top level is not an object") elif (.[0] | has("inbounds")) and ((.[0].inbounds | type) != "array") then error("config inbounds is not an array") else true end' >/dev/null 2>&1 || return 2
+    # M3-F5 (GPT arbitration, 20261130): the type of inbounds is not
+    # enough -- an array containing null (or any non-object) still
+    # made .inbounds[]? yield nothing and the tag "confirmed absent".
+    # Every element must be an object, or the config is unverifiable.
+    printf '%s' "$_stripped" | jq -s -e 'if length != 1 then error("config is not a single JSON document") elif (.[0] | type) != "object" then error("config top level is not an object") elif (.[0] | has("inbounds")) and ((.[0].inbounds | type) != "array") then error("config inbounds is not an array") elif (.[0] | has("inbounds")) and ((.[0].inbounds | map(type) | any(. != "object"))) then error("config inbounds element is not an object") else true end' >/dev/null 2>&1 || return 2
     printf '%s' "$_stripped" | jq -s -e --arg tag "$_tag" '([.[] | (.inbounds[]? | select((.tag // "") == $tag))] | length) > 0' >/dev/null 2>&1 || _jq_rc=$?
     case "$_jq_rc" in
         0) return 0 ;;
@@ -291,7 +309,12 @@ _prune_standalone_link_file() {
                     xray) _repl="${link%/*}/${stem}-xray.link" ;;
                     sing-box) _repl="${link%/*}/${stem}-sb.link" ;;
                 esac
-                if [[ -n "$_repl" && -f "$_repl" ]]; then
+                # M3-F4 (GPT arbitration, 20261130): -f follows
+                # symlinks -- a replacement symlink pointing at the
+                # legacy link itself used to pass, and the rm below
+                # then left the replacement dangling. The replacement
+                # must be a real file.
+                if [[ -n "$_repl" && -f "$_repl" && ! -L "$_repl" ]]; then
                     rm -f -- "$link" 2>/dev/null || return 1
                     return 0
                 fi
@@ -382,7 +405,7 @@ _prune_standalone_links() {
             _stripped=$(jsonc_strip_comments /etc/sing-box/config.json 2>/dev/null) || _stripped=''
             if [[ -z "${_stripped//[[:space:]]/}" ]]; then
                 :
-            elif ! printf '%s' "$_stripped" | jq -s -e 'if length != 1 then error("config is not a single JSON document") elif (.[0] | type) != "object" then error("config top level is not an object") elif (.[0] | has("inbounds")) and ((.[0].inbounds | type) != "array") then error("config inbounds is not an array") else true end' >/dev/null 2>&1; then
+            elif ! printf '%s' "$_stripped" | jq -s -e 'if length != 1 then error("config is not a single JSON document") elif (.[0] | type) != "object" then error("config top level is not an object") elif (.[0] | has("inbounds")) and ((.[0].inbounds | type) != "array") then error("config inbounds is not an array") elif (.[0] | has("inbounds")) and ((.[0].inbounds | map(type) | any(. != "object"))) then error("config inbounds element is not an object") else true end' >/dev/null 2>&1; then
                 # M3-F5 (20261130): a structurally invalid config
                 # (e.g. {"inbounds":false}) is unverifiable, not proof
                 # of "no ws inbound" -- .inbounds[]? would silently
@@ -832,7 +855,11 @@ core_binary_managed_registered() {
     # second row for the same service/path contradicts it -- an
     # ambiguous registration proves nothing. All F digests for this
     # row must agree (case-insensitively) before the hash is compared.
-    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p {print $4}' "$_mf" 2>/dev/null || true)
+    # GPT arbitration: a malformed digest (e.g. an empty $4) prints
+    # an empty line, and $() strips trailing newlines, so a good row
+    # plus a trailing empty-digest row collapsed into one digest and
+    # passed. Emit a sentinel for any non-64-hex digest instead.
+    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p { if ($4 ~ /^[0-9a-fA-F]{64}$/) print $4; else print "INVALID-DIGEST" }' "$_mf" 2>/dev/null || true)
     [[ -n "$_want" ]] || return 1
     _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]' | sort -u)
     [[ "$(printf '%s\n' "$_want" | wc -l)" == 1 ]] || return 1
@@ -3647,10 +3674,17 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             # all-zero spelling) is the unspecified address and
             # normalises to eight zeros. jq has no hex tonumber, so
             # the normal form is a string array, not numbers.
+            # GPT arbitration: is_pure_v6 deliberately excludes the
+            # all-zero address, so a COMPRESSED all-zero spelling
+            # other than the literal "::" ("0::", "0:0::", ...) fell
+            # through every branch and stayed a string instead of
+            # the eight-zero wildcard value. Catch any spelling
+            # whose expansion is eight zero groups first.
             def v6_hex($g):
               ((($g | ascii_downcase) | sub("^0+"; "")) | if . == "" then "0" else . end);
             def v6_norm($s):
               if ($s == "::") then ["0","0","0","0","0","0","0","0"]
+              elif (($s | test("^[0-9a-fA-F:]+$")) and ((v6_groups($s) | length) == 8) and ((v6_groups($s) | map(test("^(0+)$")) | all))) then ["0","0","0","0","0","0","0","0"]
               elif is_pure_v6($s) then (v6_groups($s) | map(v6_hex(.)))
               elif (($s | test("^[0-9a-fA-F:]+$")) and (($s | split(":") | length) == 8) and (($s | split(":") | map(test("^[0-9a-fA-F]{1,4}$")) | all))) then ($s | split(":") | map(v6_hex(.)))
               else $s end;

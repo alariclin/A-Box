@@ -3575,6 +3575,12 @@ tr_msg() {
         fa:dp_ports_none) echo '(پورتی در حال استفاده یافت نشد)' ;;
         zh-tw:dp_ports_none) echo '（未偵測到占用中的連接埠）' ;;
         ja:dp_ports_none) echo '(使用中のポートは検出されませんでした)' ;;
+        zh:dp_ports_ss_fail) echo '无法读取监听端口（ss 失败），端口占用信息不完整。' ;;
+        en:dp_ports_ss_fail) echo 'Could not read listening ports (ss failed); port occupancy is incomplete.' ;;
+        ru:dp_ports_ss_fail) echo 'Не удалось прочитать прослушиваемые порты (ss завершился с ошибкой); сведения о занятости портов неполны.' ;;
+        fa:dp_ports_ss_fail) echo 'خواندن پورت‌های در حال گوش دادن ممکن نشد (ss ناموفق بود)؛ اطلاعات اشغال پورت ناقص است.' ;;
+        zh-tw:dp_ports_ss_fail) echo '無法讀取監聽連接埠（ss 失敗），連接埠占用資訊不完整。' ;;
+        ja:dp_ports_ss_fail) echo 'リッスンポートを読み取れませんでした（ss が失敗）。ポート占有情報は不完全です。' ;;
         zh:dp_ports_external) echo '外部进程/未知' ;;
         en:dp_ports_external) echo 'external/unknown process' ;;
         ru:dp_ports_external) echo 'внешний/неизвестный процесс' ;;
@@ -3701,6 +3707,12 @@ tr_msg() {
         fa:dp_preserve_fail) echo 'حفظ پروتکل‌های مستقلِ هم‌هسته ناموفق بود (%s)؛ فقط با پیکربندی جدید ادامه داده می‌شود. پروتکل‌ها را می‌توان از «پروتکل‌های بیشتر» دوباره افزود.' ;;
         zh-tw:dp_preserve_fail) echo '同核心獨立協定保留失敗（%s），已回退為僅新設定；獨立協定可透過「更多協定」重新加入。' ;;
         ja:dp_preserve_fail) echo '同じコアの独立プロトコルの保持に失敗しました（%s）。新設定のみで続行します。独立プロトコルは「追加のプロトコル」から再追加できます。' ;;
+        zh:dp_preserve_fw_undo) echo '防火墙恢复义务：以下端口已打开但配置已回退，请手动关闭：%s' ;;
+        en:dp_preserve_fw_undo) echo 'Firewall recovery required: these ports were opened but the config was rolled back; close them manually: %s' ;;
+        ru:dp_preserve_fw_undo) echo 'Требуется восстановление брандмауэра: эти порты были открыты, но конфигурация откачена; закройте их вручную: %s' ;;
+        fa:dp_preserve_fw_undo) echo 'نیاز به بازیابی دیوار آتش: این پورت‌ها باز شدند اما پیکربندی برگردانده شد؛ آن‌ها را به‌صورت دستی ببندید: %s' ;;
+        zh-tw:dp_preserve_fw_undo) echo '防火牆恢復義務：以下連接埠已開啟但設定已回退，請手動關閉：%s' ;;
+        ja:dp_preserve_fw_undo) echo 'ファイアウォールの復旧が必要です。次のポートは開かれましたが設定はロールバックされました。手動で閉じてください: %s' ;;
         zh:dp_preserve_snapshot_fail) echo '独立入站快照失败，保留未生效。' ;;
         en:dp_preserve_snapshot_fail) echo 'Standalone inbound snapshot failed; preservation is not in effect.' ;;
         ru:dp_preserve_snapshot_fail) echo 'Не удалось создать снимок отдельных входящих; сохранение не действует.' ;;

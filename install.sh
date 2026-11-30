@@ -5172,6 +5172,12 @@ tr_msg() {
         fa:dp_ports_none) echo '(پورتی در حال استفاده یافت نشد)' ;;
         zh-tw:dp_ports_none) echo '（未偵測到占用中的連接埠）' ;;
         ja:dp_ports_none) echo '(使用中のポートは検出されませんでした)' ;;
+        zh:dp_ports_ss_fail) echo '无法读取监听端口（ss 失败），端口占用信息不完整。' ;;
+        en:dp_ports_ss_fail) echo 'Could not read listening ports (ss failed); port occupancy is incomplete.' ;;
+        ru:dp_ports_ss_fail) echo 'Не удалось прочитать прослушиваемые порты (ss завершился с ошибкой); сведения о занятости портов неполны.' ;;
+        fa:dp_ports_ss_fail) echo 'خواندن پورت‌های در حال گوش دادن ممکن نشد (ss ناموفق بود)؛ اطلاعات اشغال پورت ناقص است.' ;;
+        zh-tw:dp_ports_ss_fail) echo '無法讀取監聽連接埠（ss 失敗），連接埠占用資訊不完整。' ;;
+        ja:dp_ports_ss_fail) echo 'リッスンポートを読み取れませんでした（ss が失敗）。ポート占有情報は不完全です。' ;;
         zh:dp_ports_external) echo '外部进程/未知' ;;
         en:dp_ports_external) echo 'external/unknown process' ;;
         ru:dp_ports_external) echo 'внешний/неизвестный процесс' ;;
@@ -5298,6 +5304,12 @@ tr_msg() {
         fa:dp_preserve_fail) echo 'حفظ پروتکل‌های مستقلِ هم‌هسته ناموفق بود (%s)؛ فقط با پیکربندی جدید ادامه داده می‌شود. پروتکل‌ها را می‌توان از «پروتکل‌های بیشتر» دوباره افزود.' ;;
         zh-tw:dp_preserve_fail) echo '同核心獨立協定保留失敗（%s），已回退為僅新設定；獨立協定可透過「更多協定」重新加入。' ;;
         ja:dp_preserve_fail) echo '同じコアの独立プロトコルの保持に失敗しました（%s）。新設定のみで続行します。独立プロトコルは「追加のプロトコル」から再追加できます。' ;;
+        zh:dp_preserve_fw_undo) echo '防火墙恢复义务：以下端口已打开但配置已回退，请手动关闭：%s' ;;
+        en:dp_preserve_fw_undo) echo 'Firewall recovery required: these ports were opened but the config was rolled back; close them manually: %s' ;;
+        ru:dp_preserve_fw_undo) echo 'Требуется восстановление брандмауэра: эти порты были открыты, но конфигурация откачена; закройте их вручную: %s' ;;
+        fa:dp_preserve_fw_undo) echo 'نیاز به بازیابی دیوار آتش: این پورت‌ها باز شدند اما پیکربندی برگردانده شد؛ آن‌ها را به‌صورت دستی ببندید: %s' ;;
+        zh-tw:dp_preserve_fw_undo) echo '防火牆恢復義務：以下連接埠已開啟但設定已回退，請手動關閉：%s' ;;
+        ja:dp_preserve_fw_undo) echo 'ファイアウォールの復旧が必要です。次のポートは開かれましたが設定はロールバックされました。手動で閉じてください: %s' ;;
         zh:dp_preserve_snapshot_fail) echo '独立入站快照失败，保留未生效。' ;;
         en:dp_preserve_snapshot_fail) echo 'Standalone inbound snapshot failed; preservation is not in effect.' ;;
         ru:dp_preserve_snapshot_fail) echo 'Не удалось создать снимок отдельных входящих; сохранение не действует.' ;;
@@ -19228,7 +19240,7 @@ print_port_occupancy() { # read-only: port -> protocol/owner map
         cfg='/etc/sing-box/config.json'
         if [[ -f "$cfg" ]]; then
             local -a _rows=()
-            mapfile -t _rows < <(_port_occupancy_config_rows "$cfg" '.inbounds[]? | select(.listen_port != null) | [(.listen_port|tostring), (.type // "?"), (.tag // "-"), ((.type // "?") | if . == "tuic" or . == "hysteria2" or . == "quic" then "udp" elif . == "shadowsocks" then "tcp+udp" else "tcp" end)] | @tsv')
+            mapfile -t _rows < <(_port_occupancy_config_rows "$cfg" '.inbounds[]? | select(.listen_port != null) | [(.listen_port|tostring), (.type // "?"), (.tag // "-"), (if .type == "tuic" or .type == "hysteria2" or .type == "quic" then "udp" elif .type == "shadowsocks" then (if .network == "tcp" then "tcp" elif .network == "udp" then "udp" else "tcp+udp" end) else "tcp" end)] | @tsv')
             local _row='' _rest=''
             for _row in "${_rows[@]}"; do
                 port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
@@ -19241,7 +19253,7 @@ print_port_occupancy() { # read-only: port -> protocol/owner map
         cfg='/usr/local/etc/xray/config.json'
         if [[ -f "$cfg" ]]; then
             local -a _rows2=()
-            mapfile -t _rows2 < <(_port_occupancy_config_rows "$cfg" '.inbounds[]? | select(.port != null) | [(.port|tostring), (.protocol // "?"), (.tag // "-"), ((.protocol // "?") | if . == "tuic" or . == "hysteria2" or . == "quic" then "udp" elif . == "shadowsocks" then "tcp+udp" else "tcp" end)] | @tsv')
+            mapfile -t _rows2 < <(_port_occupancy_config_rows "$cfg" '.inbounds[]? | select(.port != null) | [(.port|tostring), (.protocol // "?"), (.tag // "-"), (if .protocol == "tuic" or .protocol == "hysteria2" or .protocol == "quic" then "udp" elif .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then "tcp" elif (.settings.network // "tcp") == "udp" then "udp" else "tcp+udp" end) elif .protocol == "socks" then (if .settings.udp == true then "tcp+udp" else "tcp" end) else "tcp" end)] | @tsv')
             local _row='' _rest=''
             for _row in "${_rows2[@]}"; do
                 port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
@@ -19258,7 +19270,16 @@ print_port_occupancy() { # read-only: port -> protocol/owner map
     fi
     if command -v ss >/dev/null 2>&1; then
         local -a _srows=()
-        mapfile -t _srows < <(ss -tulnH 2>/dev/null | awk '{print $1, $5}')
+        local _ss_out='' _ss_rc=0
+        # P1-12: an ss failure is not an empty observation: capture
+        # its exit status (a process substitution would hide it) and
+        # report the failure instead of printing dp_ports_none.
+        _ss_out=$(ss -tulnH 2>/dev/null); _ss_rc=$?
+        if (( _ss_rc != 0 )); then
+            msg "  $(tr_msg dp_ports_ss_fail)"
+            return 1
+        fi
+        mapfile -t _srows < <(printf '%s\n' "$_ss_out" | awk '{print $1, $5}')
         local _srow=''
         for _srow in "${_srows[@]}"; do
             _netid="${_srow%% *}"
@@ -19344,6 +19365,11 @@ _preserve_apply_drop_ports() { # $1 = in file (JSON array), $2 = out file
 }
 
 standalone_preserve_snapshot() { # $1 = core, $2 = config path
+    # P1-5: capture the incoming drop set BEFORE the leading
+    # cleanup clears ABOX_PRESERVE_DROP_PORTS (the cleanup is
+    # unconditional); the drop filter below reads the global, so the
+    # saved value is handed back after the cleanup.
+    local _snapshot_drops="${ABOX_PRESERVE_DROP_PORTS:-}"
     # Carbon H-11(4): a previous snapshot's /tmp dir is orphaned once
     # this function overwrites ABOX_PRESERVE_DIR below. Reap it first
     # (diagnostics copy, then remove) so a failed earlier deploy cannot
@@ -19351,6 +19377,12 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
     standalone_preserve_cleanup
     ABOX_PRESERVE_FILE=''
     [[ "${ABOX_PRESERVE_STANDALONE:-0}" == '1' ]] || return 0
+    # P1-5 (cont): hand the saved drops back to the global, so the
+    # drop filter below (and the later restore) see the current
+    # deploy's value. The restore clears them once consumed, so a
+    # stale value cannot leak into the next deploy.
+    ABOX_PRESERVE_DROP_PORTS="$_snapshot_drops"
+    export ABOX_PRESERVE_DROP_PORTS
     local cfg="$2" pat='' out='' n=0 tmpd=''
     [[ -f "$cfg" ]] || return 0
     if ! command -v jq >/dev/null 2>&1; then
@@ -19470,13 +19502,41 @@ _preserve_sync_env_ports() {
 # in /tmp is not. Only paths under /tmp/A-Box-preserve.* are ever
 # touched. ABOX_PRESERVE_DIAG_DIR overrides the diagnostics dir
 # (test seam). Sets ABOX_PRESERVE_DIAG_SAVED to the saved copy path.
+# P0-4: a preserve dir is genuine only when it is exactly the
+# mktemp-created directory this flow creates: a direct child of /tmp
+# named A-Box-preserve.XXXXXX (six random alphanumerics), a real
+# directory (never a symlink), owned by root, mode 0700 (mktemp -d).
+# Anything else is refused, never deleted: ABOX_PRESERVE_DIR is a
+# path variable, not proof of mktemp identity.
+_preserve_dir_is_genuine() {
+    local _d="${1:-}" _uid='' _mode=''
+    [[ -n "$_d" ]] || return 1
+    [[ "$_d" =~ ^/tmp/A-Box-preserve\.[A-Za-z0-9]{6}$ ]] || return 1
+    [[ -d "$_d" && ! -L "$_d" ]] || return 1
+    _uid=$(stat -c %u "$_d" 2>/dev/null) || return 1
+    _mode=$(stat -c %a "$_d" 2>/dev/null) || return 1
+    [[ "$_uid" == 0 && "$_mode" == 700 ]] || return 1
+    return 0
+}
+
 standalone_preserve_cleanup() {
     local _diag_dir="${ABOX_PRESERVE_DIAG_DIR:-/etc/ddr/diagnostics}" _ts=''
     ABOX_PRESERVE_DIAG_SAVED=''
-    if [[ -n "${ABOX_PRESERVE_DIR:-}" && "${ABOX_PRESERVE_DIR}" == /tmp/A-Box-preserve.* ]]; then
+    if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
+        if ! _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
+            # P0-4: not a genuine mktemp preserve dir: refuse to
+            # delete it and keep the path variables, so the
+            # suspicious path is not silently forgotten.
+            msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+            return 1
+        fi
         if [[ -f "${ABOX_PRESERVE_DIR}/preserve.json" && ! -L "${ABOX_PRESERVE_DIR}/preserve.json" ]]; then
             mkdir -p -- "$_diag_dir" 2>/dev/null || true
-            _ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || printf 'unknown')-$$
+            # P1-10: a per-process counter, so two cleanups in the
+            # same second (same pid) no longer overwrite each
+            # other's diagnostics copy.
+            _abox_preserve_diag_seq=$(( ${_abox_preserve_diag_seq:-0} + 1 ))
+            _ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || printf 'unknown')-$$-${_abox_preserve_diag_seq}
             if cp -a -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_dir/preserve-${_ts}.json" 2>/dev/null && chmod 600 -- "$_diag_dir/preserve-${_ts}.json" 2>/dev/null; then
                 ABOX_PRESERVE_DIAG_SAVED="$_diag_dir/preserve-${_ts}.json"
             else
@@ -19484,7 +19544,12 @@ standalone_preserve_cleanup() {
                 msg "${YELLOW}[!] preserve diagnostics copy failed; removing plaintext preserve dir without a saved copy.${NC}" >&2 || true
             fi
         fi
-        rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || true
+        # P1-9: a failed removal is a failure, not a success: warn,
+        # keep the path variables for retry, return 1.
+        if ! rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null; then
+            msg "${YELLOW}[!] preserve dir removal failed; path retained for retry: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+            return 1
+        fi
     fi
     ABOX_PRESERVE_FILE=''
     ABOX_PRESERVE_DIR=''
@@ -19492,11 +19557,34 @@ standalone_preserve_cleanup() {
     # survive into the next snapshot/restore in this process.
     ABOX_PRESERVE_DROP_PORTS=''
     export ABOX_PRESERVE_DROP_PORTS
+    return 0
 }
 
 standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     [[ "${ABOX_PRESERVE_STANDALONE:-0}" == '1' ]] || return 0
-    [[ -n "${ABOX_PRESERVE_FILE:-}" && -f "${ABOX_PRESERVE_FILE:-}" ]] || return 0
+    # P1-8: reject an unrecognized core before publishing anything:
+    # neither validator runs for it, so a merged config would be
+    # installed unchecked. Only xray and sing-box have a tag set
+    # (standalone_tag_set) and a validator.
+    case "$1" in
+        xray|sing-box) ;;
+        *)
+            msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'core')${NC}"
+            standalone_preserve_cleanup
+            return 1
+            ;;
+    esac
+    # P1-6: a named snapshot that has disappeared is a failure, not
+    # a success: only an unrecorded snapshot (no FILE at all) is a
+    # silent no-op.
+    if [[ -z "${ABOX_PRESERVE_FILE:-}" ]]; then
+        return 0
+    fi
+    if [[ ! -f "${ABOX_PRESERVE_FILE:-}" ]]; then
+        msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'snapshot')${NC}"
+        standalone_preserve_cleanup
+        return 1
+    fi
     local cfg="$2" bak='' merged='' keepf='' stripped='' attempt='' ok=0 added=0 dropped='' conflict='' before=0 after=0 tmpd=''
     if ! command -v jq >/dev/null 2>&1; then
         msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'jq')${NC}"
@@ -19608,12 +19696,26 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
                    and ($g | map(test("^[0-9a-fA-F]{1,4}$")) | all)
                    and (($g | map(test("^(0+)$")) | all) | not)
                    and ((($g[0:5] | map(test("^(0+)$")) | all) and (($g[5] | ascii_downcase) == "ffff")) | not));
+            # P1-7: compare IPv6 addresses by value, not spelling.
+            # v6_groups expands :: into 8 hex groups; normalise each
+            # group (lowercase, strip leading zeros) so ::1 and
+            # 0:0:0:0:0:0:0:1 compare equal. "::" (and its expanded
+            # all-zero spelling) is the unspecified address and
+            # normalises to eight zeros. jq has no hex tonumber, so
+            # the normal form is a string array, not numbers.
+            def v6_hex($g):
+              ((($g | ascii_downcase) | sub("^0+"; "")) | if . == "" then "0" else . end);
+            def v6_norm($s):
+              if ($s == "::") then ["0","0","0","0","0","0","0","0"]
+              elif is_pure_v6($s) then (v6_groups($s) | map(v6_hex(.)))
+              elif (($s | test("^[0-9a-fA-F:]+$")) and (($s | split(":") | length) == 8) and (($s | split(":") | map(test("^[0-9a-fA-F]{1,4}$")) | all))) then ($s | split(":") | map(v6_hex(.)))
+              else $s end;
             def addr_overlap($a; $b):
-              ($a == $b)
-              or ($a == "0.0.0.0")
-              or ($b == "0.0.0.0")
-              or ($a == "::")
-              or ($b == "::");
+              ((v6_norm($a) == v6_norm($b))
+               or (v6_norm($a) == "0.0.0.0")
+               or (v6_norm($b) == "0.0.0.0")
+               or (v6_norm($a) == ["0","0","0","0","0","0","0","0"])
+               or (v6_norm($b) == ["0","0","0","0","0","0","0","0"]));
             def range_overlap($r1; $r2):
               ($r1[0] <= $r2[1]) and ($r2[0] <= $r1[1]);
             def bindings_conflict($x; $y):
@@ -19676,7 +19778,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         # socks is tcp+udp exactly when settings.udp is true, SS
         # follows settings.network, the rest follow transport_set.
         if (( added > 0 )); then
-            local _fw_ports='' _fw_failed=0 _fw_spec='' _fw_proto='' _fw_port=''
+            local _fw_ports='' _fw_failed=0 _fw_spec='' _fw_proto='' _fw_port='' _fw_opened=''
             _fw_ports=$(jq -r --slurpfile bak "$stripped" '
             # 03b-M1: same shared transport rule as snapshot/restore
             # above (renamed from `transports` so the three defs
@@ -19713,13 +19815,30 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
                 while IFS= read -r _fw_spec; do
                     [[ -n "$_fw_spec" ]] || continue
                     _fw_proto="${_fw_spec%%/*}"; _fw_port="${_fw_spec#*/}"
-                    ( allowPort "$_fw_port" "$_fw_proto" ) || _fw_failed=1
+                    # P0-5: stop at the first failure (do not keep
+                    # opening ports after one failed), and record
+                    # every port that did open, so the failure below
+                    # can report the firewall recovery obligation.
+                    if ( allowPort "$_fw_port" "$_fw_proto" ); then
+                        _fw_opened+=" ${_fw_spec}"
+                    else
+                        _fw_failed=1
+                        break
+                    fi
                 done <<< "$_fw_ports"
             fi
             if (( _fw_failed == 0 )); then
                 ( save_firewall_rules ) || _fw_failed=1
             fi
             if (( _fw_failed == 1 )); then
+                # P0-5: the config rolls back below, but the ports
+                # in _fw_opened were already opened and are NOT
+                # rolled back: report them as an explicit firewall
+                # recovery obligation (same when save_firewall_rules
+                # failed after all allowances succeeded).
+                if [[ -n "${_fw_opened}" ]]; then
+                    msg "${YELLOW}[!] $(tprintf dp_preserve_fw_undo "${_fw_opened# }")${NC}"
+                fi
                 if cp -- "$bak" "$cfg" 2>/dev/null && chmod 600 "$cfg" 2>/dev/null; then
                     msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'check')${NC}"
                     rm -f -- "$bak" "$merged" "$keepf" "$stripped"; rm -rf -- "$tmpd"
@@ -19754,11 +19873,30 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             return 1
         fi
     fi
-    rm -f -- "$bak" "$merged" "$keepf" "$stripped" "$ABOX_PRESERVE_FILE"
+    # P0-4: the snapshot file/dir are only unlinked when they are the
+    # genuine mktemp-created preserve pair; a tampered path variable
+    # must never turn this into an arbitrary delete. The restore
+    # itself already succeeded, so a refusal warns and keeps rc 0.
+    if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_genuine "${ABOX_PRESERVE_DIR:-}"; then
+        rm -f -- "$ABOX_PRESERVE_FILE"
+    elif [[ -n "${ABOX_PRESERVE_FILE:-}" ]]; then
+        msg "${YELLOW}[!] Refusing to remove non-preserve snapshot file: ${ABOX_PRESERVE_FILE}${NC}" >&2 || true
+    fi
+    rm -f -- "$bak" "$merged" "$keepf" "$stripped"
     rm -rf -- "$tmpd"
-    [[ -n "${ABOX_PRESERVE_DIR:-}" ]] && rm -rf -- "$ABOX_PRESERVE_DIR"
+    if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
+        if _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
+            rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || msg "${YELLOW}[!] preserve dir removal failed; path retained: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+        else
+            msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+        fi
+    fi
     ABOX_PRESERVE_FILE=''
     ABOX_PRESERVE_DIR=''
+    # P1-5: the drops were consumed by this restore; clear them so a
+    # stale value cannot leak into the next deploy's snapshot.
+    ABOX_PRESERVE_DROP_PORTS=''
+    export ABOX_PRESERVE_DROP_PORTS
     return 0
 }
 
@@ -19844,14 +19982,24 @@ firewall_snapshot_is_abox_managed() {
     grep -q '^\*' "$file" || return 1
     grep -q '^COMMIT$' "$file" || return 1
     awk '
-      /^\*[^ \t\r]+$/ {table=$0; next}
-      /^COMMIT$/ {table=""; next}
+      /^\*[^ \t\r]+$/ {if (table != "") exit 1; table=$0; next}
+      /^COMMIT$/ {if (table == "") exit 1; table=""; next}
       /^:INPUT[ \t]+(ACCEPT|DROP)([ \t]+\[[0-9]+:[0-9]+\])?[ \t]*$/ {
         if (table!="*filter" || ++input_seen > 1) exit 1
         next
       }
-      /^-A[ \t\r]/ && /--comment[ \t\r]+"?A-Box-/ {next}
+      /^-A[ \t\r]/ {
+        # P0-6: a rule must sit inside an open table, and its
+        # comment must match the owned grammar clean_chain uses
+        # (not just contain "A-Box-" anywhere): a bare
+        # "A-Box-maintenance-note" or a rule before any *table is
+        # not a managed snapshot.
+        if (table == "") exit 1
+        if ($0 ~ /--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/) next
+        exit 1
+      }
       {exit 1}
+      END {if (table != "") exit 1}
     ' "$file"
 }
 

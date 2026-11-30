@@ -21193,6 +21193,10 @@ firewall_backend() {
 
 native_firewall_record_valid() {
     local line="$1" backend spec proto scope zone extra normalized
+    # M3-B2 (P1-13): a trailing '|' is a 5th empty field, not a 4-field
+    # record: IFS read silently drops it, so the old check on $extra
+    # could not see it. Reject any line ending in a pipe outright.
+    [[ "$line" != *'|' ]] || return 1
     IFS='|' read -r backend spec proto scope zone extra <<< "$line"
     [[ -z "$extra" ]] || return 1
     normalized=$(normalize_port_spec "$spec") || return 1
@@ -21232,6 +21236,57 @@ validate_native_firewall_state_file() {
     done < "$file"
 }
 
+# M3-B2 (P1-14): $ABOX_FW_STATE is written by three functions
+# (record_native_firewall_rule, forget_native_firewall_rule,
+# remove_native_firewall_rules) via read-modify-write + rename. Two
+# concurrent writers both read the old state and the later rename
+# silently drops the earlier update. Serialize all three with an
+# exclusive flock on a dedicated lock file; the lock is held for the
+# whole read-modify-write, including the final rename. Callers take
+# it right before first touching the state file and release it via a
+# RETURN trap, so every exit path unlocks. The lock file itself is
+# created root-only (umask 077 + noclobber) and never unlinked (a
+# waiter may already have it open). Blocking wait (30s): a writer
+# must queue, not fail, or a parallel operation would spuriously
+# error while the other one is mid-rename. Lock state lives in the
+# global ABOX_FW_STATE_LOCK_FD (no nesting: the three writers never
+# call each other while holding it; remove_abox_* delegates to
+# forget and takes no lock of its own).
+_abox_fw_state_lock() {
+    local lock_file lock_mode _tries=0
+    command -v flock >/dev/null 2>&1 || return 1
+    [[ -n "${ABOX_DIR:-}" ]] || return 1
+    lock_file="$ABOX_DIR/.firewall-native.lock"
+    while :; do
+        if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+            [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+            [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+            lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || return 1
+            else
+                return 1
+            fi
+            break
+        fi
+        if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            break
+        fi
+        _tries=$((_tries + 1))
+        (( _tries < 3 )) || return 1
+    done
+    exec {ABOX_FW_STATE_LOCK_FD}>>"$lock_file" || return 1
+    flock -w 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
+    return 0
+}
+_abox_fw_state_unlock() {
+    [[ -n "${ABOX_FW_STATE_LOCK_FD:-}" ]] || return 0
+    [[ "${ABOX_FW_STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]] || return 0
+    eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"
+    unset ABOX_FW_STATE_LOCK_FD
+    return 0
+}
+
 record_native_firewall_rule() {
     local backend="$1" spec proto="$3" scope="${4:-}" record tmp zone='' zone_override="${5:-}"
     spec=$(normalize_port_spec "$2") || return 1
@@ -21254,6 +21309,10 @@ record_native_firewall_rule() {
     fi
     native_firewall_record_valid "$record" || return 1
     install -d -o root -g root -m 711 "$ABOX_DIR" || return 1
+    # M3-B2 (P1-14): hold the state lock for the whole read-modify-write
+    # below; the RETURN trap releases it on every exit path.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
         validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     fi
@@ -21771,6 +21830,9 @@ _allowport_firewalld_rollback_permanent() {
 
 remove_native_firewall_rules() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # M3-B2 (P1-14): see record_native_firewall_rule.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp _rzone='' _unc=''
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.remaining.XXXXXX") || return 1
@@ -21844,7 +21906,7 @@ remove_native_firewall_rules() {
 }
 
 forget_native_firewall_rule() {
-    local raw_spec="$1" proto="$2" target_backend="$3" target_zone target_scope spec tmp kept=0 rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra zone_given=0 scope_given=0
+    local raw_spec="$1" proto="$2" target_backend="$3" target_zone target_scope spec tmp kept=0 rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra zone_given=0 scope_given=0 _raw
     # R3C6-07: a 4th/5th argument, when provided (even empty), restricts
     # the match to that exact zone/scope; when omitted, that dimension
     # matches all. A caller that rolled back one record must pass that
@@ -21855,13 +21917,23 @@ forget_native_firewall_rule() {
     [[ "$proto" == tcp || "$proto" == udp ]] || return 1
     [[ "$target_backend" == ufw || "$target_backend" == firewalld || "$target_backend" == iptables ]] || return 1
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # M3-B2 (P1-14): see record_native_firewall_rule.
+    _abox_fw_state_lock || return 1
+    trap '_abox_fw_state_unlock' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.forget.XXXXXX") || return 1
-    while IFS='|' read -r rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra || [[ -n "$rec_backend$rec_spec$rec_proto$rec_scope$rec_zone$_rec_extra" ]]; do
+    # M3-B2 (P1-13): survivors are written back VERBATIM. The old loop
+    # re-printed each survivor from its parsed fields, so a trailing-pipe
+    # line ('ufw|443|tcp|rule|') was rewritten as the canonical
+    # 'ufw|443|tcp|rule' -- identical to the line already there -- and
+    # the next validation rejected the file as duplicate. Parsing is
+    # still used for the match decision; only the output is verbatim.
+    while IFS= read -r _raw || [[ -n "$_raw" ]]; do
         # Empty lines are legal in the state file (the validator skips
-        # them); without this skip they would be rewritten as '|||'
-        # records and poison the whole file on the next validation.
-        [[ -n "$rec_backend$rec_spec$rec_proto$rec_scope$rec_zone$_rec_extra" ]] || continue
+        # them); forget drops them rather than copying them through,
+        # as before.
+        [[ -n "$_raw" ]] || continue
+        IFS='|' read -r rec_backend rec_spec rec_proto rec_scope rec_zone _rec_extra <<< "$_raw"
         if [[ "$rec_backend" == "$target_backend" && "$rec_spec" == "$spec" && "$rec_proto" == "$proto" ]]; then
             if (( zone_given == 0 )) || [[ "$rec_zone" == "$target_zone" ]]; then
                 if (( scope_given == 0 )) || [[ "$rec_scope" == "$target_scope" ]]; then
@@ -21869,11 +21941,7 @@ forget_native_firewall_rule() {
                 fi
             fi
         fi
-        if [[ -n "$rec_zone" ]]; then
-            printf '%s|%s|%s|%s|%s\n' "$rec_backend" "$rec_spec" "$rec_proto" "$rec_scope" "$rec_zone" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-        else
-            printf '%s|%s|%s|%s\n' "$rec_backend" "$rec_spec" "$rec_proto" "$rec_scope" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
-        fi
+        printf '%s\n' "$_raw" >> "$tmp" || { rm -f -- "$tmp"; return 1; }
         kept=1
     done < "$ABOX_FW_STATE"
     chown root:root "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
@@ -21934,15 +22002,27 @@ remove_abox_native_firewall_rule() {
     case "$backend" in
         ufw)
             (( _scope_given == 0 && _zone_given == 0 )) || return 1
+            local _did_delete=0 _rlo _rhi
             if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
                 validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
                 while IFS='|' read -r _backend _spec _proto _scope _zone _extra || [[ -n "$_backend$_spec$_proto$_scope$_zone$_extra" ]]; do
                     [[ "$_spec" == "$spec" && "$_proto" == "$proto" && "$_backend" == ufw ]] || continue
                     [[ "$_scope" == rule && -z "$_zone" && -z "$_extra" ]] || return 1
+                    # M3-B2 (P1-8): the Hy2 HTTP-01 protection is about
+                    # the port, not the spelling: a '79:81' record
+                    # contains the shared 80/tcp opening just as much
+                    # as scalar 80. Skip it; the forget below must not
+                    # run either, or the record would be dropped while
+                    # its rule stays live.
+                    _rlo=${_spec%%:*}; _rhi=${_spec##*:}
+                    if [[ "$proto" == tcp ]] && (( 10#$_rlo <= 80 && 80 <= 10#$_rhi )) && hy2_http01_port_still_needed; then
+                        continue
+                    fi
                     ufw_delete_owned_rules "$spec" "$proto" || return 1
+                    _did_delete=1
                     break
                 done < "$ABOX_FW_STATE"
-                forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1
+                (( _did_delete == 1 )) && { forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1; }
             fi
             return 0
             ;;
@@ -21979,7 +22059,11 @@ remove_abox_native_firewall_rule() {
                 # catches an exact-80 request). Skip just the protected
                 # record; the rest of the range is still deleted, and the
                 # skipped record stays registered (its rule stays live).
-                if [[ "$proto" == tcp && "$_spec" == 80 ]] && hy2_http01_port_still_needed; then
+                # M3-B2 (P1-8): the check is about the RECORD's range
+                # containing 80, not the record spelling '80': a
+                # '79:81' record IS the shared 80/tcp opening, and the
+                # old '$_spec == 80' test let it be deleted.
+                if [[ "$proto" == tcp ]] && (( _lo <= 80 && 80 <= _hi )) && hy2_http01_port_still_needed; then
                     continue
                 fi
                 _selected+=("$_spec|$_scope|$_zone")

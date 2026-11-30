@@ -1269,14 +1269,35 @@ _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_mi
     local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc
     [[ "$_p" =~ ^[0-9]+$ ]] || return 1
     (( 10#$_p >= 1 && 10#$_p <= 65535 )) || return 1
-    [[ "$_p" != "$_peer" ]] || return 1
+    # R5-06: the peer comparison must be NUMERIC, not a string
+    # comparison: a saved "0443" and a peer "443" are the same port,
+    # and a string check would keep the pair identical. An empty peer
+    # (only one ENC port saved) has nothing to collide with, so it
+    # skips the check; a non-empty non-numeric peer is corrupt and
+    # forces a reselect.
+    if [[ -n "$_peer" ]]; then
+        [[ "$_peer" =~ ^[0-9]+$ ]] || return 1
+        (( 10#$_p != 10#$_peer )) || return 1
+    fi
     [[ "$_cfg_missing" == 1 ]] && return 0
     [[ "$_strip_ok" == 1 ]] || return 1
     # A port already used by a NON-ENC inbound collides. The ENC
     # inbounds themselves are excluded: on a re-enable the saved ports
     # ARE the existing vision-enc/xhttp-enc ports, and keeping them is
     # the stable outcome (r5-01); the merge replaces them in place.
-    jq -e --argjson p "$_p" 'any(.inbounds[]?; .port == $p and .tag != "vision-enc" and .tag != "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1
+    # R5-06: a live .port is not always a JSON number. Xray also
+    # accepts a string port ("8443") and a range string ("8443-8445");
+    # a plain `.port == $p` never equals either, so both collisions
+    # were missed. Compare numerically across all three shapes.
+    jq -e --argjson p "$_p" '
+        any(.inbounds[]?;
+            .tag != "vision-enc" and .tag != "xhttp-enc" and (
+                (.port | type == "number" and . == $p) or
+                (.port | type == "string" and test("^[0-9]+$") and tonumber == $p) or
+                (.port | type == "string" and test("^[0-9]+-[0-9]+$") and
+                    ((split("-") | map(tonumber)) as [$a, $b] |
+                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max)))
+            ))' <<< "$_stripped" >/dev/null 2>&1
     _jrc=$?
     case "$_jrc" in
         0) return 1 ;;  # a live inbound already uses this port

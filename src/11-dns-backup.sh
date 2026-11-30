@@ -1993,11 +1993,20 @@ run_builtin_sni_radar() {
     # clears the traps first so cleanup fires exactly once, then
     # re-installs the caller's EXIT trap so a caller cleanup still
     # runs on exit; INT/TERM exit 130/143 after cleanup.
+    # R3-15同形 (follow-up check 1, 20261130): the EXIT trap below used
+    # to re-install the caller's EXIT trap with eval -- but a trap
+    # re-installed DURING exit never re-fires, so a die() mid-radar
+    # lost the caller's EXIT cleanup (fixture fx-b3-radar-exit.sh
+    # reproduces: caller marker 0 times). The EXIT trap now pushes the
+    # saved caller trap onto _SNI_AUTO_EXIT_STACK and EXECUTES it
+    # through _sni_auto_fwd_exit (R3-15 double-eval), like
+    # sni_auto_select_default. INT/TERM are unaffected: they reinstall
+    # before calling exit, so the reinstalled trap fires at exit.
     local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_job_pids=''
     _sni_radar_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_radar_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_radar_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
-    trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi' EXIT
+    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc"; fi' EXIT
     trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 130' INT
     trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 143' TERM
     candidates="$workdir/candidates.txt"

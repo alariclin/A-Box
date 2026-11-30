@@ -1352,7 +1352,15 @@ sni_verify_raw_report() {
         # Do not perform a second DNS lookup or invoke OpenSSL with an unset IP.
         target_ip="${c8#ip=}"
         if valid_public_ip "$target_ip"; then
-            check=$(sni_openssl_check "$domain" "$timeout_s" "$target_ip")
+            # R3-13: a failed TLS helper must not leave a passing-looking
+            # check string behind. On any non-zero exit the row is forced
+            # to unknown grades, so it lands in tier U and is skipped by
+            # auto-select instead of being consumed as verified.
+            if check=$(sni_openssl_check "$domain" "$timeout_s" "$target_ip"); then
+                :
+            else
+                check=$'tls13=unknown\talpn=unknown\tsan=unknown'
+            fi
             tls13=$(awk -F'\t|=' '{for(i=1;i<=NF;i++) if($i=="tls13"){print $(i+1); exit}}' <<< "$check")
             alpn=$(awk -F'\t|=' '{for(i=1;i<=NF;i++) if($i=="alpn"){print $(i+1); exit}}' <<< "$check")
             san=$(awk -F'\t|=' '{for(i=1;i<=NF;i++) if($i=="san"){print $(i+1); exit}}' <<< "$check")
@@ -1589,7 +1597,15 @@ sni_auto_select_default() {
     # trap-agnostic main-shell check, since any stdout-printing caller
     # EXIT trap would pollute the capture the same way.
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; if [[ "$BASHPID" == "$$" && -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi' EXIT
+    # R3-15 (confirmed part): the EXIT trap must EXECUTE the saved caller
+    # EXIT action, not merely reinstall it. A trap reinstalled during
+    # exit never re-fires, so on die()/exit inside a callee (e.g. the
+    # ASN-cache mktemp failure in sni_verify_raw_report) the owner's
+    # rollback never ran (journal=0). Strip the `trap -- '...' EXIT`
+    # wrapper and double-eval the quoted command, the same pattern as
+    # deployment_transaction_exit_abort. The RETURN trap's main-shell
+    # reinstall and the INT/TERM traps are unchanged.
+    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
 

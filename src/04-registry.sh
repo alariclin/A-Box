@@ -5248,6 +5248,12 @@ _fw_restore_leg() {
     local _clamp_i=0 _clamp_left='' _clamp_first=''
     local _leg_input='' _leg_nat='' _leg_nat_err=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
+    # GPT re-review (R2-20): the clamp is identified by its exact
+    # comment token, quoted or unquoted -- a substring match also
+    # matches a foreign rule whose comment merely contains
+    # 'A-Box-restore-clamp' (e.g. '...-stale'), which proves nothing
+    # about OUR clamp.
+    local _clamp_re='--comment "?A-Box-restore-clamp"?([[:space:]]|$)'
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     "$save_cmd" > "$backup" 2>/dev/null || {
@@ -5317,7 +5323,7 @@ _fw_restore_leg() {
             rm -f -- "$tmp"
             return 1
         }
-    elif [[ -s "$snapshot" ]]; then
+    else
         # R2-15: the snapshot file is present but this leg's view of
         # it is no longer valid (it passed the outer validation, or
         # the view changed mid-run). The tmp='' clean-only path below
@@ -5326,6 +5332,11 @@ _fw_restore_leg() {
         # (mirroring the outer D1 gate, for both chains this leg
         # cleans); proceed clean-only only when there is nothing live
         # to lose. A failed live query is itself a refusal.
+        # GPT re-review: the old `[[ -s ... ]]` guard is a scope
+        # limit, not an existence test -- a snapshot truncated to
+        # zero (or missing) skipped this check entirely and entered
+        # clean-only with no live check at all. The check now runs
+        # whenever snapshot_valid fails, whatever the file's size.
         _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
             echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
             return 1
@@ -5375,8 +5386,17 @@ _fw_restore_leg() {
         return 1
     fi
 
-    if clean_chain "$cmd" filter INPUT &&
-       clean_chain "$cmd" nat PREROUTING &&
+    # GPT re-review (R2-15 race): the live check above proved there
+    # were no owned rules at check time, and tmp='' means this leg is
+    # on the clean-only path. clean_chain re-lists, so a rule added
+    # by a concurrent writer (deploy/reorder do not take the restore
+    # lock) after the check would be deleted here with nothing to
+    # restore it from. In the clean-only path there is nothing
+    # check-time to delete, so skip both cleans -- the clamp,
+    # reorder and policy steps still run. With a valid snapshot
+    # (tmp set) the cleans run as before.
+    if { [[ -z "$tmp" ]] || clean_chain "$cmd" filter INPUT; } &&
+       { [[ -z "$tmp" ]] || clean_chain "$cmd" nat PREROUTING; } &&
        { [[ -z "$tmp" ]] || restore_one "$tmp" "$restore_cmd"; } &&
        reorder_policy "$cmd" "$wl_tag" "$drop_tag" &&
        _iptables_do "$cmd" -P INPUT "$final_policy" >/dev/null 2>&1; then
@@ -5394,17 +5414,28 @@ _fw_restore_leg() {
         # DROP-clamped backup) instead. A clamp the query PROVES is
         # still present keeps the old behaviour (return 1, clamp kept,
         # loud message) -- the control variant depends on it.
+        # GPT re-review: a grep ERROR (rc 2) is not a verified
+        # absence either -- it falls through to the failure path
+        # like a query failure, instead of reporting success with
+        # the clamp possibly still present. Only rc 1 (no match)
+        # proves the clamp is gone.
+        local _clamp_grep_rc=0
         if ! _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null); then
             echo "A-Box firewall restore: $cmd could not verify the temporary clamp rule is gone; check manually." >&2
-        elif grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
-            echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
-            return 1
         else
-            if [[ -n "$tmp" ]]; then
-                rm -f -- "$tmp" || return 1
+            grep -qE -- "$_clamp_re" <<< "$_clamp_left"; _clamp_grep_rc=$?
+            if (( _clamp_grep_rc == 0 )); then
+                echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
+                return 1
+            elif (( _clamp_grep_rc == 1 )); then
+                if [[ -n "$tmp" ]]; then
+                    rm -f -- "$tmp" || return 1
+                fi
+                rm -f -- "$backup" || return 1
+                return 0
+            else
+                echo "A-Box firewall restore: $cmd could not verify the temporary clamp rule is gone; check manually." >&2
             fi
-            rm -f -- "$backup" || return 1
-            return 0
         fi
     fi
 
@@ -5482,7 +5513,7 @@ _fw_restore_leg() {
         for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
             _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
         done
-        if _iptables_q "$cmd" -S INPUT 2>/dev/null | grep -q 'A-Box-restore-clamp'; then
+        if _iptables_q "$cmd" -S INPUT 2>/dev/null | grep -qE -- "$_clamp_re"; then
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
         fi
     else
@@ -5495,11 +5526,11 @@ _fw_restore_leg() {
         # re-insert it and verify again, and report the truthful
         # outcome (KEPT / re-inserted / no protection).
         _clamp_first=$(_iptables_q "$cmd" -S INPUT 2>/dev/null | awk '/^-A INPUT/ {print; exit}')
-        if [[ "$_clamp_first" == *'A-Box-restore-clamp'* ]]; then
+        if printf '%s' "$_clamp_first" | grep -qE -- "$_clamp_re"; then
             echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule KEPT as the only head protection (remove it manually only after restoring the firewall rules)." >&2
         elif _iptables_q "$cmd" -I INPUT 1 "${_clamp_argv[@]}" >/dev/null 2>&1; then
             _clamp_first=$(_iptables_q "$cmd" -S INPUT 2>/dev/null | awk '/^-A INPUT/ {print; exit}')
-            if [[ "$_clamp_first" == *'A-Box-restore-clamp'* ]]; then
+            if printf '%s' "$_clamp_first" | grep -qE -- "$_clamp_re"; then
                 echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule was re-inserted as the only head protection (remove it manually only after restoring the firewall rules)." >&2
             else
                 echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule could NOT be re-inserted -- there is no head protection (recovery backup: $backup)." >&2

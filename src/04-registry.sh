@@ -1562,6 +1562,22 @@ shortcut_write_state() {
     } > "$_tmp" || { rm -f -- "$_tmp"; SHORTCUT_ERR='write'; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chmod'; return 1; }
     chown root:root -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chown'; return 1; }
+    # R1-10: a no-op rewrite must not touch the live state file. The
+    # mv below replaces the inode even when the bytes are identical,
+    # so a restore of an old backup (which has no .shortcut member)
+    # would unlink and recreate the live file -- and an ensure whose
+    # desired set already matches would do the same on every run.
+    # When the existing file already holds exactly these bytes with
+    # the required owner/mode, leave it alone.
+    if [[ -f "$_file" && ! -L "$_file" ]] && cmp -s -- "$_tmp" "$_file" 2>/dev/null; then
+        local _cur_mode='' _cur_owner=''
+        _cur_mode=$(stat -c %a "$_file" 2>/dev/null || true)
+        _cur_owner=$(stat -c %U:%G "$_file" 2>/dev/null || true)
+        if [[ "$_cur_mode" == 600 && "$_cur_owner" == root:root ]]; then
+            rm -f -- "$_tmp"
+            return 0
+        fi
+    fi
     # R14-F05-03: refuse a directory target: `mv tmp dir` succeeds
     # by moving the temp file inside the directory and returns 0,
     # while the state path itself stays a (still corrupt) directory.

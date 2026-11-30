@@ -22992,7 +22992,11 @@ record_native_firewall_rule() {
     # M3-B2 (P1-14): hold the state lock for the whole read-modify-write
     # below; the RETURN trap releases it on every exit path.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
         validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     fi
@@ -23512,7 +23516,11 @@ remove_native_firewall_rules() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     # M3-B2 (P1-14): see record_native_firewall_rule.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp _rzone='' _unc=''
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.remaining.XXXXXX") || return 1
@@ -23599,7 +23607,11 @@ forget_native_firewall_rule() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     # M3-B2 (P1-14): see record_native_firewall_rule.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.forget.XXXXXX") || return 1
     # M3-B2 (P1-13): survivors are written back VERBATIM. The old loop
@@ -86850,6 +86862,15 @@ PY_F05_TPUB
     g2_func_contains users_xray_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_xray_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags '_jq_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 users_sb_ensure_tags must save the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_sb_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    # C-2 (CI fix, PR #233): the three firewall-state lock holders must
+    # save/restore the caller's RETURN trap too -- a bare unlock trap
+    # lingers and refires on ancestor returns (fatal under set -u).
+    g2_func_contains record_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 record_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains record_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 record_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 remove_native_firewall_rules must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 remove_native_firewall_rules must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 forget_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 forget_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
     # 8. W2-FAIL-1 (2026-11-26 matrix): §5.1 deleting the xray Vision
     # inbound while Hysteria 2 still listened on UDP 443 left
     # VLESS_PORT=443 in .env (the old pooled keep-rule), so the

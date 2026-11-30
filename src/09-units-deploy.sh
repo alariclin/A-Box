@@ -1547,6 +1547,15 @@ do_cleanup() {
                 if [[ -e "$ARGO_STATE_FILE" || -L "$ARGO_STATE_FILE" || -e "$ABOX_DIR/.argo-token" || -L "$ABOX_DIR/.argo-token" ]]; then
                     _cf_failed=1; _cf_stage='token-state'
                 fi
+                # Round 4 (GPT round 3): the pending-restart record
+                # is Argo state too -- verify its removal instead of
+                # a best-effort rm with no check. A record that cannot
+                # be removed fails the cleanup as its own stage, so
+                # the next deploy does not replay work this cleanup
+                # owed.
+                if (( _cf_failed == 0 )) && [[ -e "$(_cf_restart_pending_path)" || -L "$(_cf_restart_pending_path)" ]]; then
+                    _cf_failed=1; _cf_stage='pending'
+                fi
             fi
             # Item 3: the recorded target is Argo state too: a full
             # cleanup resets the next deploy to the pin. It was
@@ -1556,7 +1565,6 @@ do_cleanup() {
                 _cf_failed=1; _cf_stage='reappeared'
             fi
             if (( _cf_failed == 1 )); then
-                # Restore the recorded target when it was cleared
                 # Restore the recorded target when it was cleared
                 # above (stages after 'clear'); 'backup'/'clear'
                 # never removed it. A target that reappeared is a
@@ -1605,7 +1613,10 @@ do_cleanup() {
                         fi
                         ;;
                     reappeared)
-                        msg "${YELLOW}[!] Argo target file reappeared during cleanup; the cleanup is reported incomplete so the leftover state can be retried.${NC}"
+                        msg "${YELLOW}[!] Argo target file reappeared during cleanup; the cleanup is reported incomplete so the leftover state can be retried.${_cf_restore_note}${NC}"
+                        ;;
+                    pending)
+                        msg "${YELLOW}[!] Failed to remove the Argo pending-restart record; the record was kept for retry.${_cf_restore_note}${NC}"
                         ;;
                 esac
                 _argo_rm_failed=1

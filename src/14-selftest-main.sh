@@ -1169,6 +1169,15 @@ PY_SELFTEST_TAR
         [[ "$(_cf_trusted_sha256 "$_cf_kv" amd64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv amd64 digest must be 64 hex"; failures=$((failures + 1)); }
         [[ "$(_cf_trusted_sha256 "$_cf_kv" arm64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv arm64 digest must be 64 hex"; failures=$((failures + 1)); }
     done
+    # Round 4 (GPT round 3): the table is a source of truth too -- a
+    # version with a vetted digest that is missing from
+    # CLOUDFLARED_KNOWN_VERSIONS would be unidentifiable, and the
+    # list->table loop above cannot see it.
+    _cf_table_vers=$(awk '/^_cf_trusted_sha256\(\) \{/{f=1; next} f && /^}/{f=0} f' "$source_body_file" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+    [[ -n "$_cf_table_vers" ]] || { echo 'FAIL: cf trusted table must list at least one version'; failures=$((failures + 1)); }
+    for _cf_tv in $_cf_table_vers; do
+        [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $_cf_tv "* ]] || { echo "FAIL: cf trusted-table version $_cf_tv must be listed in CLOUDFLARED_KNOWN_VERSIONS"; failures=$((failures + 1)); }
+    done
     # S2: the target file is parsed strictly: one X.Y.Z line, nothing else.
     rm -f "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf read target must report absent (rc 1) with no file'; failures=$((failures + 1)); }
@@ -1190,6 +1199,14 @@ PY_SELFTEST_TAR
     # (read -r drops NULs, so a NUL-padded file used to decode clean).
     printf '2026.11.2\0\n' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a NUL-containing file (rc 2)'; failures=$((failures + 1)); }
+    # Round 4 (GPT round 3): the 1 KiB bound is enforced on the bytes
+    # actually read, not on a separate size check -- a 1025-byte
+    # grammatically valid version is refused, a 1024-byte one reads.
+    { head -c 1020 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject an oversized valid version (rc 2)'; failures=$((failures + 1)); }
+    { head -c 1019 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    _cf_v=$(_cf_read_target 2>/dev/null); _cf_rc=$?
+    [[ "$_cf_rc" == 0 && "${#_cf_v}" == 1023 ]] || { echo 'FAIL: cf read target must accept a 1024-byte valid version'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S3: the state dir is prepared safely and the target is written atomically 0600.
     local _cf_missing_dir="$tmp/cf-no-such-dir"
@@ -1330,6 +1347,19 @@ PY_SELFTEST_TAR
     [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf failed verification must keep the pending restart'; failures=$((failures + 1)); }
     rm -f "$_cf_ddr/.abox-cf-restart-pending"
     _CF_STUB_LATEST='2026.11.2'
+    # Q4-6 (round 4, GPT round 3): a malformed pending record (here 9
+    # lines) fails visibly -- no restarts are attempted and the record
+    # is kept, instead of silently restarting the first eight names.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a malformed pending restart record'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf malformed pending restart must not restart any tunnel'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == '9' ]] || { echo 'FAIL: cf malformed pending restart must keep the record'; failures=$((failures + 1)); }
+    rm -f "$_cf_ddr/.abox-cf-restart-pending"
     # Q4-6 (round 2): a unit that FAILED mid-restart stays
     # restart-eligible on retry; a deliberately stopped unit is
     # still never started.

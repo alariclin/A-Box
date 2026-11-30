@@ -100,6 +100,12 @@ sha256sum() {
 systemctl() {
     printf 'systemctl %s\n' "$*" >> "$RESTART_LOG"
     if [[ "$1" == 'restart' ]]; then
+        # r3g capture hook: on the FIRST restart call, snapshot the
+        # pending record (proves whether the fresh upa pre-recorded
+        # the intended work before restarting).
+        if [[ -n "${_CF_CAPTURE_PENDING:-}" && ! -e "$_CF_CAPTURE_PENDING" ]]; then
+            cat "$(_cf_restart_pending_path)" > "$_CF_CAPTURE_PENDING" 2>/dev/null || true
+        fi
         [[ " ${_CF_FAIL_RESTART:-} " == *" $2 "* ]] && return 1
         return 0
     fi
@@ -619,6 +625,222 @@ export _CF_SHA_MODE='lie-rc1' _CF_SHA_VALUE='35fbdd2beb378436c7da377d7358cea8e33
 export _CF_SHA_MODE='real' _CF_STUB_SERVE=''
 if [[ "$_rc" != 0 && ! -e "$ABOX_CF_BIN" && ! -s "$TMP/exec10c.log" ]]; then ok "Q4-10r3 install with a lying sha256sum (matching digest, rc 1) refuses, staged binary never executed";
 else bad "Q4-10r3 install lying sha: rc=$_rc bin=$([ -e "$ABOX_CF_BIN" ] && echo present || echo absent) staged-executed=$([ -s "$TMP/exec10c.log" ] && echo yes || echo no)"; fi
+
+# ================= Round-3 GPT (r3g) additions =================
+# Each check asserts the round-4 fix for a GPT round-3 objection, so it
+# FAILS on the round-3 build (the arbitration) and PASSES once fixed.
+# Flag-gated wrappers (defined here, after all earlier checks ran):
+# - install_file_atomically fails while _CF_FAIL_INSTALL_ATOMIC=1.
+# - wc lies (prints 10) while _CF_WC_LIE=1: simulates the file having
+#   grown between the size check and the later read/copy.
+eval "$(declare -f install_file_atomically | sed '1s/^install_file_atomically/_install_file_atomically_real/')"
+# Fail ONLY atomic publishes of the pending-restart record while the flag
+# is set -- the target commit uses the same helper and must not fail.
+install_file_atomically() { if [[ -n "${_CF_FAIL_INSTALL_ATOMIC:-}" && "${2:-}" == *'.abox-cf-restart-pending' ]]; then return 1; fi; _install_file_atomically_real "$@"; }
+wc() { if [[ -n "${_CF_WC_LIE:-}" ]]; then printf '10\n'; return 0; fi; command wc "$@"; }
+# Q4-9f: an over-1-KiB but GRAMMATICALLY VALID version must be refused.
+# The wc lie makes the size check observe a small file while od reads
+# the real 2005-byte record -- exactly the grow-between-opens race.
+{ head -c 2000 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+export _CF_WC_LIE=1
+_v=$( ( _cf_read_target 2>/dev/null ); echo "rc=$?" )
+export _CF_WC_LIE=''
+if [[ "$_v" == 'rc=2' ]]; then ok "Q4-9f oversized-but-valid version is refused (rc 2) even when the size check saw a small file";
+else bad "Q4-9f oversized-but-valid version: out=[$_v] (must be rc 2; bound not enforced on the read)"; fi
+# Q4-9g/Q4-9h: the 1 KiB boundary itself -- 1024 bytes read, 1025 refused.
+{ head -c 1019 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+_v=$(_cf_read_target 2>/dev/null); _rc=$?
+if [[ "$_rc" == 0 && "${#_v}" == 1023 ]]; then ok "Q4-9g exactly-1024-byte valid version still reads";
+else bad "Q4-9g exactly-1024-byte version: rc=$_rc len=${#_v}"; fi
+{ head -c 1020 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+_v=$( ( _cf_read_target 2>/dev/null ); echo "rc=$?" )
+if [[ "$_v" == 'rc=2' ]]; then ok "Q4-9h exactly-1025-byte valid version is refused (rc 2)";
+else bad "Q4-9h exactly-1025-byte version: out=[$_v] (must be rc 2)"; fi
+rm -f "$ABOX_CF_VERSION_FILE"
+# Q4-2r7: the backup copy itself must be bounded -- with the wc lie the
+# size precheck passes, so the old cp copies all 2005 bytes; the fix
+# refuses once the bounded capture reaches 1025 bytes.
+{ head -c 2000 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+export _CF_WC_LIE=1
+_bak_out=$( ( _cf_target_backup 2>/dev/null ); echo "rc=$?" )
+export _CF_WC_LIE=''
+_bak_rc="${_bak_out##*rc=}"
+_bak_path="${_bak_out%%rc=*}"
+_bak_size='none'; [[ -n "$_bak_path" && -e "$_bak_path" ]] && _bak_size=$(command wc -c < "$_bak_path" 2>/dev/null)
+[[ -n "$_bak_path" ]] && rm -f -- "$_bak_path" 2>/dev/null
+if [[ "$_bak_rc" == '1' ]]; then ok "Q4-2r7 oversized target backup is refused (rc 1) even when the size check saw a small file";
+else bad "Q4-2r7 oversized target backup: rc=$_bak_rc copied-size=$_bak_size (must refuse; copy unbounded)"; fi
+rm -f "$ABOX_CF_VERSION_FILE"
+# Q4-6r4: a 9-line pending record is malformed -- it must fail visibly,
+# not silently restart the first eight names and certify completion.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+: > "$RESTART_LOG"; : > "$MSG_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+_r4_lines='gone'; [[ -e "$(_cf_restart_pending_path)" ]] && _r4_lines=$(command wc -l < "$(_cf_restart_pending_path)" 2>/dev/null)
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" && "$_r4_lines" == '9' ]]; then ok "Q4-6r4 9-line pending record is refused (rc 1), no restarts, record kept";
+else bad "Q4-6r4 9-line pending record: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") lines=$_r4_lines"; fi
+rm -f "$(_cf_restart_pending_path)"
+# Q4-6r5: duplicate names must restart a unit once, not once per line.
+printf '%s\n' 'argo-vmess' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+_n_vmess=$(grep -c "restart argo-vmess" "$RESTART_LOG")
+if [[ "$_rc" == 0 && "$_n_vmess" == 1 && ! -e "$(_cf_restart_pending_path)" ]]; then ok "Q4-6r5 duplicate pending names restart the unit exactly once";
+else bad "Q4-6r5 duplicate pending names: rc=$_rc vmess-restarts=$_n_vmess pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo cleared)"; fi
+# Q4-6r6: a non-file at the pending path (here a directory) is malformed
+# -- it must fail visibly, not read as "nothing pending" and return 0.
+mkdir -p "$(_cf_restart_pending_path)"
+export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" && -d "$(_cf_restart_pending_path)" ]]; then ok "Q4-6r6 non-file pending record is refused (rc 1), no restarts, record kept";
+else bad "Q4-6r6 non-file pending record: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG")"; fi
+rm -rf "$(_cf_restart_pending_path)"
+# Q4-6r7: an unknown name in the record is malformed -- the whole record
+# is refused, not silently filtered to the known names.
+printf '%s\n' 'argo-vmess' 'not-a-unit' > "$(_cf_restart_pending_path)"
+export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+_r7_rec='gone'; [[ -e "$(_cf_restart_pending_path)" ]] && _r7_rec=$(cat "$(_cf_restart_pending_path)" 2>/dev/null | tr '\n' ';')
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" && "$_r7_rec" == 'argo-vmess;not-a-unit;' ]]; then ok "Q4-6r7 unknown name in the pending record is refused (rc 1), no restarts, record kept";
+else bad "Q4-6r7 unknown pending name: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") record=[$_r7_rec]"; fi
+rm -f "$(_cf_restart_pending_path)"
+# Q4-6r8: a fresh upa whose restart fails AND whose pending save fails
+# must fail visibly (rc 1) -- losing the only retry record while
+# returning 0 is not equivalent to recording it.
+make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
+make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
+rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
+export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' _CF_FAIL_INSTALL_ATOMIC=1
+: > "$RESTART_LOG"; : > "$MSG_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real' _CF_STUB_SERVE='' _CF_FAIL_INSTALL_ATOMIC=''
+if [[ "$_rc" == 1 ]] && grep -q "restart argo-vmess" "$RESTART_LOG"; then ok "Q4-6r8 fresh upa with a failed restart and a failed pending save fails visibly (rc 1)";
+else bad "Q4-6r8 fresh upa save failure: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG")"; fi
+rm -f "$(_cf_restart_pending_path)"
+export _CF_FAIL_RESTART=''
+# Q4-6r9: same, on the retry branch -- a failing restart whose save
+# fails must fail visibly instead of returning 0 with the record lost.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' _CF_FAIL_INSTALL_ATOMIC=1
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real' _CF_FAIL_RESTART='' _CF_FAIL_INSTALL_ATOMIC=''
+if [[ "$_rc" == 1 ]] && grep -q "restart argo-vmess" "$RESTART_LOG" && [[ -e "$(_cf_restart_pending_path)" ]]; then ok "Q4-6r9 retry upa with a failed restart and a failed pending save fails visibly (rc 1), record kept";
+else bad "Q4-6r9 retry upa save failure: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone)"; fi
+rm -f "$(_cf_restart_pending_path)"
+# Q4-6r10: a successful owned-binary removal invalidates the pending
+# record under the lock, so a later install cannot replay old work.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+touch "$ABOX_CF_OWNED_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+( _cf_remove_owned_binary; echo $? > "$TMP/rc" ) 2>/dev/null
+_rc=$(cat "$TMP/rc")
+if [[ "$_rc" == 0 && ! -e "$ABOX_CF_BIN" && ! -e "$ABOX_CF_VERSION_FILE" && ! -e "$(_cf_restart_pending_path)" ]]; then ok "Q4-6r10 owned-binary removal clears the pending-restart record";
+else bad "Q4-6r10 owned-binary removal: rc=$_rc pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo cleared)"; fi
+# Q4-6r11 (guard): when the binary removal FAILS, the record is kept --
+# the installation was not removed, so the retry is still owed.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+touch "$ABOX_CF_OWNED_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _RM_FAIL_PATHS="$ABOX_CF_BIN"
+( _cf_remove_owned_binary; echo $? > "$TMP/rc" ) 2>/dev/null
+_rc=$(cat "$TMP/rc")
+export _RM_FAIL_PATHS=''
+if [[ "$_rc" == 1 && -x "$ABOX_CF_BIN" && "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6r11 failed owned-binary removal keeps the pending-restart record";
+else bad "Q4-6r11 failed owned-binary removal: rc=$_rc pending=[$(cat "$(_cf_restart_pending_path)" 2>/dev/null)]"; fi
+rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_BIN" "$ABOX_CF_OWNED_FILE" "$(_cf_restart_pending_path)"
+# Q4-6r12: a hash-command failure in the pending gate is "cannot be
+# verified", not "mismatch" -- the bytes were never authenticated.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='fail'
+: > "$RESTART_LOG"; : > "$MSG_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6r12 hash failure in the pending gate reports unverified (rc 1), no restarts, record kept";
+else bad "Q4-6r12 hash failure in the pending gate: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") unverified=$(grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && echo yes || echo no) mismatch=$(grep -q 'does not match its trusted digest' "$MSG_LOG" && echo yes || echo no)"; fi
+rm -f "$(_cf_restart_pending_path)"
+# Q4-6r13: the fresh upa pre-records the intended restarts BEFORE
+# restarting -- the record must already list every managed unit when
+# the first restart is attempted, so an interruption mid-restart
+# cannot lose the retry.
+make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
+make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
+rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)" "$TMP/pending-at-restart.txt"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
+export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' _CF_CAPTURE_PENDING="$TMP/pending-at-restart.txt"
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real' _CF_STUB_SERVE='' _CF_FAIL_RESTART='' _CF_CAPTURE_PENDING=''
+_cap=$(cat "$TMP/pending-at-restart.txt" 2>/dev/null | tr '\n' ' ')
+if [[ "$_rc" == 0 ]] && [[ "$_cap" == *'argo-vmess'* && "$_cap" == *'argo-vless'* && "$_cap" == *'argo '* && "$_cap" == *'abox-wallos-cftunnel'* ]]; then ok "Q4-6r13 fresh upa pre-records all managed units before the first restart";
+else bad "Q4-6r13 pre-record at first restart: rc=$_rc captured=[$_cap]"; fi
+rm -f "$(_cf_restart_pending_path)" "$TMP/pending-at-restart.txt"
+# Q4-6r14: when the pending record itself cannot be removed, the
+# owned-binary removal fails visibly instead of certifying a clean
+# removal with stale retry state behind.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+touch "$ABOX_CF_OWNED_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+export _RM_FAIL_PATHS="$(_cf_restart_pending_path)"
+( _cf_remove_owned_binary; echo $? > "$TMP/rc" ) 2>/dev/null
+_rc=$(cat "$TMP/rc")
+export _RM_FAIL_PATHS=''
+if [[ "$_rc" == 1 && ! -e "$ABOX_CF_BIN" && ! -e "$ABOX_CF_VERSION_FILE" && -e "$(_cf_restart_pending_path)" ]]; then ok "Q4-6r14 owned-binary removal fails visibly when the pending record cannot be removed";
+else bad "Q4-6r14 pending-rm failure: rc=$_rc bin=$([ -e "$ABOX_CF_BIN" ] && echo present || echo gone) pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo cleared)"; fi
+rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_BIN" "$ABOX_CF_OWNED_FILE" "$(_cf_restart_pending_path)"
+# Q4-6r15: uninstall followed by reinstall does not replay old work --
+# after the helper cleared the record, an already-current upa
+# restarts nothing.
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+touch "$ABOX_CF_OWNED_FILE"
+printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
+( _cf_remove_owned_binary ) 2>/dev/null
+make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
+printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real'
+if [[ "$_rc" == 0 && ! -s "$RESTART_LOG" ]]; then ok "Q4-6r15 reinstall after uninstall replays no stale pending restart";
+else bad "Q4-6r15 reinstall after uninstall: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG")"; fi
+rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_BIN" "$ABOX_CF_OWNED_FILE"
+# Q4-8r1 (structural): the 'reappeared' message must carry the restore
+# note -- on the race path where the target vanished again and the
+# restore failed, the note holds the only recovery-copy location.
+if printf '%s' "$_dc_body" | grep -q "reappeared during cleanup.*\${_cf_restore_note}"; then ok "Q4-8r1 reappeared message carries the restore note";
+else bad "Q4-8r1 reappeared message does not print the restore note (recovery copy unreported on that path)"; fi
+# Q4-8r2 (structural): do_cleanup must verify the pending-record removal
+# instead of best-effort rm with no check -- a dedicated 'pending' stage.
+if printf '%s' "$_dc_body" | grep -q "_cf_stage='pending'"; then ok "Q4-8r2 do_cleanup verifies the pending-record removal (pending stage)";
+else bad "Q4-8r2 do_cleanup has no verified pending-record removal"; fi
+# Q4-11r1: every version in the trusted table must be listed -- the
+# list->table loop cannot see a table version omitted from the list.
+_table_vers=$(awk '/^_cf_trusted_sha256\(\) \{/{f=1; next} f && /^}/{f=0} f' "$INSTALL_SH" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+_q11r1_fail=0
+for _tv in $_table_vers; do
+    [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $_tv "* ]] || _q11r1_fail=1
+done
+if [[ "$_q11r1_fail" == 0 && -n "$_table_vers" ]]; then ok "Q4-11r1 every trusted-table version is listed (table->list: $_table_vers)";
+else bad "Q4-11r1 trusted-table version missing from the list (table: $_table_vers list: $CLOUDFLARED_KNOWN_VERSIONS)"; fi
 
 if (( failures == 0 )); then fx_pass 'Q4 finaldef: all checks pass'; exit 0; fi
 fx_fail "Q4 finaldef: $failures check(s) failed"; exit 1

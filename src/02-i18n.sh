@@ -9101,6 +9101,18 @@ tr_msg() {
         fa:cf_upa_restart_unverified) echo 'cloudflared نصب‌شده %s را نمی‌توان با جدول معتبر بررسی کرد؛ راه‌اندازی مجدد تونل‌ها رد شد و به‌روزرسانی با خطا گزارش می‌شود. ابتدا فایل باینری را بررسی یا دوباره نصب کنید.' ;;
         zh-tw:cf_upa_restart_unverified) echo '已裝 cloudflared %s 無法對照可信表驗證，跳過隧道重啟並回報失敗。請先驗證或重新安裝該二進位。' ;;
         ja:cf_upa_restart_unverified) echo 'インストール済み cloudflared %s を信頼できる表と照合できません。トンネルの再起動をスキップし、更新を失敗として報告します。まずバイナリを検証または再インストールしてください。' ;;
+        zh:cf_upa_restart_pending_bad) echo '待处理的 cloudflared 重启记录 %s 无效或无法读取，跳过隧道重启并回报失败。请检查或删除该记录后重试。' ;;
+        en:cf_upa_restart_pending_bad) echo 'The pending cloudflared restart record %s is invalid or unreadable; skipping the tunnel restart and reporting failure. Inspect or remove the record, then retry.' ;;
+        ru:cf_upa_restart_pending_bad) echo 'Запись об отложенном перезапуске cloudflared %s недействительна или недоступна для чтения; перезапуск туннелей пропущен, обновление завершено с ошибкой. Проверьте или удалите запись и повторите попытку.' ;;
+        fa:cf_upa_restart_pending_bad) echo 'سابقه راه‌اندازی مجدد معلق cloudflared در %s نامعتبر است یا خوانده نمی‌شود؛ راه‌اندازی مجدد تونل‌ها رد شد و به‌روزرسانی با خطا گزارش می‌شود. سابقه را بررسی یا حذف کنید و دوباره تلاش کنید.' ;;
+        zh-tw:cf_upa_restart_pending_bad) echo '待處理的 cloudflared 重啟記錄 %s 無效或無法讀取，跳過隧道重啟並回報失敗。請檢查或刪除該記錄後重試。' ;;
+        ja:cf_upa_restart_pending_bad) echo '保留中の cloudflared 再起動記録 %s が無効か読み取れません。トンネルの再起動をスキップし、更新を失敗として報告します。記録を確認または削除してから再試行してください。' ;;
+        zh:cf_upa_restart_pending_fail) echo '无法保存待处理的 cloudflared 重启记录 %s，重试状态未知，回报失败。请检查该记录后重试。' ;;
+        en:cf_upa_restart_pending_fail) echo 'The pending cloudflared restart record %s could not be saved; the retry state is unknown, reporting failure. Inspect the record, then retry.' ;;
+        ru:cf_upa_restart_pending_fail) echo 'Не удалось сохранить запись об отложенном перезапуске cloudflared %s; состояние повторной попытки неизвестно, обновление завершено с ошибкой. Проверьте запись и повторите попытку.' ;;
+        fa:cf_upa_restart_pending_fail) echo 'سابقه راه‌اندازی مجدد معلق cloudflared در %s ذخیره نشد؛ وضعیت تلاش مجدد نامشخص است و به‌روزرسانی با خطا گزارش می‌شود. سابقه را بررسی کنید و دوباره تلاش کنید.' ;;
+        zh-tw:cf_upa_restart_pending_fail) echo '無法儲存待處理的 cloudflared 重啟記錄 %s，重試狀態未知，回報失敗。請檢查該記錄後重試。' ;;
+        ja:cf_upa_restart_pending_fail) echo '保留中の cloudflared 再起動記録 %s を保存できませんでした。再試行の状態が不明なため、更新を失敗として報告します。記録を確認してから再試行してください。' ;;
         zh:cf_override_below_pin) echo '目标文件版本 %s 低于编译期钉版 %s，已忽略该目标，改用钉版。' ;;
         en:cf_override_below_pin) echo 'Target file version %s is below the compile-time pin %s; ignoring the override and using the pin.' ;;
         ru:cf_override_below_pin) echo 'Версия из файла цели %s ниже пина времени компиляции %s; переопределение проигнорировано, используется пин.' ;;

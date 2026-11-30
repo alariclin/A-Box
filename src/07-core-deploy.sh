@@ -5876,24 +5876,26 @@ _cf_read_target() {
     [[ ! -L "$_dir" ]] || return 2
     [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 2
     [[ -r "$ABOX_CF_VERSION_FILE" ]] || return 2
-    # Q4-9 (round 3): ONE bounded snapshot, byte-validated AND parsed
-    # from the same bytes. A version record is a handful of bytes;
-    # anything over 1 KiB is refused before it is read, so the check
-    # cannot be made to materialize an unbounded file. od prints one
-    # hex pair per byte; the compacted string must segment entirely
-    # into allowed codes (3x digits, 2e '.', 0a newline) -- the ^
-    # anchor forces the true byte alignment, so a disallowed byte
-    # (NUL, CR, high byte, ...) can never hide in a misaligned
-    # pairing. The version is then decoded from the SAME hex, so no
-    # second read can observe a different file (the old validate-then-
-    # read split checked one read and parsed another).
-    local _size=''
-    _size=$(wc -c < "$ABOX_CF_VERSION_FILE" 2>/dev/null) || return 2
-    [[ -n "$_size" ]] || return 2
-    (( _size <= 1024 )) || return 2
+    # Q4-9 (round 4, GPT round 3): ONE bounded snapshot, byte-validated
+    # AND parsed from the same bytes. The round-3 size check did NOT
+    # bound the read: wc and od are separate opens, so a file that
+    # grows (or is replaced) between them is read unbounded by od, and
+    # an over-1-KiB grammatically valid version could be returned. The
+    # bound is now enforced on the CAPTURED bytes themselves: head
+    # delivers at most 1025 bytes into the pipe, and a capture of all
+    # 1025 means the file holds more than the 1 KiB a version record
+    # may hold, so it is refused. od prints one hex pair per byte; the
+    # compacted string must segment entirely into allowed codes (3x
+    # digits, 2e '.', 0a newline) -- the ^ anchor forces the true byte
+    # alignment, so a disallowed byte (NUL, CR, high byte, ...) can
+    # never hide in a misaligned pairing. The version is then decoded
+    # from the SAME hex, so no second read can observe a different
+    # file (the old validate-then-read split checked one read and
+    # parsed another).
     local _cf_hex='' _cf_compact='' _i=0 _pair='' _c='' _v=''
-    _cf_hex=$(LC_ALL=C od -An -tx1 -v "$ABOX_CF_VERSION_FILE" 2>/dev/null) || return 2
+    _cf_hex=$(head -c 1025 -- "$ABOX_CF_VERSION_FILE" 2>/dev/null | LC_ALL=C od -An -tx1 -v 2>/dev/null) || return 2
     _cf_compact=${_cf_hex//[[:space:]]/}
+    (( ${#_cf_compact} <= 2048 )) || return 2
     [[ "$_cf_compact" =~ ^(3[0-9])+2e(3[0-9])+2e(3[0-9])+(0a)?$ ]] || return 2
     while (( _i < ${#_cf_compact} )); do
         _pair=${_cf_compact:_i:2}
@@ -5980,21 +5982,24 @@ _cf_target_clear_locked() {
 # exists; rc 1 when a target exists but could not be copied. The
 # caller owns the temp file and removes it when done. Callers must
 # hold the state lock: the copy is only meaningful under it.
-# Round 3: refuse anything but a small regular, non-symlink file
-# BEFORE copying -- cp would follow a symlink (and a FIFO could
-# block the copy while the lock is held). A version record is a
-# handful of bytes; anything over 1 KiB is refused (fail closed --
-# the removal aborts with the target intact).
+# Round 4 (GPT round 3): the copy itself is bounded. The round-3 wc
+# precheck did not bind the copy: a file that grows between the wc and
+# the cp is copied unbounded. head now delivers at most 1025 bytes,
+# and a capture of all 1025 means the file holds more than the 1 KiB
+# a version record may hold, so the backup is refused instead of
+# copying an unbounded file. (The pre-copy type check still refuses
+# anything but a regular, non-symlink file BEFORE copying -- cp would
+# follow a symlink and a FIFO could block the copy while the lock is
+# held.)
 _cf_target_backup() {
     [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
     [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 1
-    local _size=''
-    _size=$(wc -c < "$ABOX_CF_VERSION_FILE" 2>/dev/null) || return 1
-    [[ -n "$_size" ]] || return 1
-    (( _size <= 1024 )) || return 1
-    local _bak=''
+    local _bak='' _copied=''
     _bak=$(mktemp /tmp/A-Box-cf-target-bak.XXXXXX) || return 1
-    cp -- "$ABOX_CF_VERSION_FILE" "$_bak" 2>/dev/null || { rm -f -- "$_bak"; return 1; }
+    head -c 1025 -- "$ABOX_CF_VERSION_FILE" > "$_bak" 2>/dev/null || { rm -f -- "$_bak"; return 1; }
+    _copied=$(stat -c %s -- "$_bak" 2>/dev/null) || { rm -f -- "$_bak"; return 1; }
+    [[ "$_copied" =~ ^[0-9]+$ ]] || { rm -f -- "$_bak"; return 1; }
+    (( _copied <= 1024 )) || { rm -f -- "$_bak"; return 1; }
     printf '%s' "$_bak"
     return 0
 }
@@ -6007,7 +6012,9 @@ _CF_TARGET_RESTORE_BACKUP=''
 
 # Restore the recorded target from a backup made by
 # _cf_target_backup (raw bytes, mode 0600, atomic rename). rc 0 ok,
-# 1 on failure (missing/empty backup, or the atomic commit refused).
+# 1 on failure (missing backup, or the atomic commit refused). An
+# existing backup containing zero bytes is valid recovery data for
+# an empty target -- only a MISSING backup is a failure.
 _cf_target_restore() {
     [[ -n "${1:-}" && -f "$1" ]] || return 1
     install_file_atomically "$1" "$ABOX_CF_VERSION_FILE" 600
@@ -6028,7 +6035,9 @@ _cf_target_restore() {
 # placed at the same path would be mistaken for A-Box-owned. When
 # the restore itself fails, the backup is KEPT and its path is
 # recorded in _CF_TARGET_RESTORE_BACKUP for the caller to report --
-# deleting it would destroy the only recovery copy. rc 0 ok, 1 on
+# deleting it would destroy the only recovery copy. A successful
+# removal also invalidates the pending-restart record under the same
+# lock hold, so no later install replays work this one owed. rc 0 ok, 1 on
 # failure (lock busy, backup/clear failed, binary removal failed, or
 # marker removal failed).
 _cf_remove_owned_binary() {
@@ -6042,7 +6051,18 @@ _cf_remove_owned_binary() {
     if ! _cf_target_clear_locked; then _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1; fi
     if rm -f -- "$ABOX_CF_BIN"; then
         if rm -f -- "$ABOX_CF_OWNED_FILE"; then
-            _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 0
+            # Round 4 (GPT round 3): the installation is gone, so its
+            # pending-restart record dies with it, under the same lock
+            # hold -- a stale record would make a later reinstall
+            # replay work the old installation owed. A record that
+            # cannot be removed fails the removal visibly (rc 1)
+            # instead of certifying a clean removal with stale retry
+            # state behind; the binary, target and marker are already
+            # gone, so a retry only re-attempts this last step.
+            if rm -f -- "$(_cf_restart_pending_path)" 2>/dev/null; then
+                _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 0
+            fi
+            _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
         fi
         _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
     fi
@@ -6172,31 +6192,49 @@ _cf_restart_pending_path() {
 }
 
 # Read the pending-restart record: print the pending unit names
-# (space-separated) on stdout. Only known managed names are returned;
-# a missing, symlinked, or oversized record reads as empty.
+# (space-separated) on stdout. The record is validated IN FULL
+# before ANY name is emitted, so a malformed record can never be
+# mistaken for a partial one. Missing reads as empty (rc 0, no
+# output): no record means no pending work. Anything else that is
+# not a readable regular file, or any content that is not a short
+# list of known managed names (at most 8 lines, each at most 64
+# bytes, no duplicates), is a refusal (rc 1, nothing printed): an
+# existing record that cannot be trusted must fail visibly, never
+# certify completion as "nothing pending".
 _cf_restart_pending_read() {
-    local _path='' _line='' _n=0
+    local _path='' _line='' _names='' _n=0
     _path=$(_cf_restart_pending_path)
-    [[ -f "$_path" && ! -L "$_path" ]] || return 0
+    [[ -e "$_path" || -L "$_path" ]] || return 0
+    [[ -f "$_path" && ! -L "$_path" && -r "$_path" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         _n=$((_n + 1))
-        (( _n <= 8 )) || return 0
+        (( _n <= 8 )) || return 1
+        (( ${#_line} <= 64 )) || return 1
         case "$_line" in
-            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) printf '%s ' "$_line" ;;
+            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) ;;
+            *) return 1 ;;
+        esac
+        case " $_names " in
+            *" $_line "*) ;;
+            *) _names+="$_line " ;;
         esac
     done < "$_path"
+    printf '%s' "$_names"
     return 0
 }
 
 # Persist the failed units from _CF_RESTART_FAILED (one name per
 # line, mode 0600, atomic rename); with no failures the record is
 # removed, so a later retry restarts nothing. Caller must hold the
-# state lock.
+# state lock. A removal that fails is reported (rc 1), not masked:
+# a stale record would bounce an already-restarted tunnel on later
+# runs, so the caller must fail visibly instead of certifying the
+# retry state it could not persist.
 _cf_restart_pending_save() {
     local _path='' _tmp=''
     _path=$(_cf_restart_pending_path)
     if [[ -z "${_CF_RESTART_FAILED// }" ]]; then
-        rm -f -- "$_path" 2>/dev/null || true
+        rm -f -- "$_path" 2>/dev/null || return 1
         return 0
     fi
     _tmp=$(mktemp /tmp/A-Box-cf-restart-pending.XXXXXX) || return 1
@@ -6423,7 +6461,20 @@ argo_update_cloudflared() {
             # mismatch skips the restarts AND fails the update (rc
             # 1): printing "current" and returning 0 would hide an
             # integrity failure from automation.
-            _upa_pending=$(_cf_restart_pending_read)
+            # Round 4 (GPT round 3): a record that exists but cannot
+            # be trusted (unreadable, malformed) is NOT "nothing
+            # pending" -- the update fails visibly with the record
+            # kept, instead of certifying completion. A hash-command
+            # failure is "unavailable" (the bytes were never
+            # authenticated), not a "mismatch". And a pending-record
+            # save that fails is reported (rc 1): returning 0 after
+            # losing the only retry record is not equivalent to
+            # having recorded it.
+            if ! _upa_pending=$(_cf_restart_pending_read); then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_bad "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
             if [[ -z "${_upa_pending// }" ]]; then
                 _cf_lock_release
                 return 0
@@ -6433,7 +6484,9 @@ argo_update_cloudflared() {
                 _upa_digest_ok=0; _upa_digest_state='unavailable'
             else
                 _upa_got_digest=$(_cf_sha256_file "$ABOX_CF_BIN" 2>/dev/null || true)
-                if [[ -z "$_upa_got_digest" || "$_upa_got_digest" != "$_upa_want_digest" ]]; then
+                if [[ -z "$_upa_got_digest" ]]; then
+                    _upa_digest_ok=0; _upa_digest_state='unavailable'
+                elif [[ "$_upa_got_digest" != "$_upa_want_digest" ]]; then
                     _upa_digest_ok=0; _upa_digest_state='mismatch'
                 fi
             fi
@@ -6447,7 +6500,11 @@ argo_update_cloudflared() {
             fi
             _cf_restart_managed_units $_upa_pending; _upa_rw=$?
             if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
-            _cf_restart_pending_save || true
+            if ! _cf_restart_pending_save; then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
             _cf_lock_release
             return 0
         fi
@@ -6499,9 +6556,25 @@ argo_update_cloudflared() {
     # only rc 1 is a real restart failure. A partial failure is
     # recorded in the pending-restart record so the next already-
     # current upa retries exactly the failed units (Q4-6).
+    # Round 4 (GPT round 3): the intended work is recorded BEFORE
+    # restarting, so an interruption after the restart attempt (but
+    # before the failure record) cannot lose the retry: the next upa
+    # retries at most the pre-recorded superset. The pre-record is
+    # best-effort -- if it fails, the authoritative post-restart save
+    # below still records the failures, so no worse than round 3.
+    # The post-restart save itself is strict: a restart failure whose
+    # record cannot be saved fails the update visibly (rc 1), and a
+    # stale record left behind by a failed removal is reported
+    # instead of silently bouncing a tunnel on the next run.
+    _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
+    _cf_restart_pending_save || true
     _cf_restart_managed_units; _upa_rw=$?
     if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
-    _cf_restart_pending_save || true
+    if ! _cf_restart_pending_save; then
+        msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+        _cf_lock_release
+        return 1
+    fi
     _cf_lock_release
     return 0
 }

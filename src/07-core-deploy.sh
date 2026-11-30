@@ -1187,19 +1187,24 @@ _vless_enc_build_inbounds() { # $1 = live config path
 # Restore the pre-apply live config from a backup file (R5-07/R5-09).
 # On copy failure the backup is KEPT and an explicit rollback-failed
 # message names its path, so the caller never silently discards the only
-# byte-correct recovery copy. Returns 0 when the live config is restored
-# (backup removed), 1 otherwise.
+# byte-correct recovery copy. A missing backup is reported with a
+# different message that does not claim a copy was kept (GPT re-review).
+# Returns 0 when the live config is restored (backup removed), 1 otherwise
+# (including when the copy succeeded but the backup could not be removed).
 _vless_enc_restore_bak() { # $1=bak $2=cfg
     local _bak="$1" _cfg="$2"
     if [[ ! -f "$_bak" || -L "$_bak" ]]; then
-        msg "${RED}$(tprintf vless_enc_rollback_failed "${_bak:-unknown}")${NC}"
+        msg "${RED}$(tprintf vless_enc_rollback_no_backup "${_bak:-unknown}")${NC}"
         return 1
     fi
     if ! cp -a -- "$_bak" "$_cfg"; then
         msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
         return 1
     fi
-    rm -f -- "$_bak"
+    if ! rm -f -- "$_bak"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
     return 0
 }
 
@@ -1249,7 +1254,13 @@ _vless_enc_apply_inbounds() {
     # The old code deleted it before restarting, so a restart failure
     # left the new config on disk with no recovery copy.
     if ! restart_service_soft xray >/dev/null 2>&1; then
-        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true
+        # GPT re-review: the failed restart stopped the service, so the
+        # restored (old, valid) config must be restarted too -- otherwise
+        # a failed apply leaves a previously running Xray down. Best
+        # effort; the apply still reports failure.
+        restart_service_soft xray >/dev/null 2>&1 || true
+        return 1
     fi
     rm -f -- "$_bak"
     return 0
@@ -1389,15 +1400,45 @@ allow_enc_tcp_if_present() {
 # original failure code is preserved by the caller, and a failed undo
 # must not mask it. A snapshot whose restore fails is kept by
 # _vless_enc_restore_bak with an explicit rollback-failed message.
+# GPT re-review: a failed undo step is no longer swallowed silently --
+# each one is named in a single rollback-incomplete message (rule still
+# present / config not restored / restart failed / snapshot missing).
+# The .env flag and the shell variable are also reset to match the
+# RESTORED config (not the failed attempt): a first-enable failure that
+# already wrote VLESS_ENC='1' must not leave the flag enabled while the
+# config is rolled back, and a re-enable failure must not clear a flag
+# whose ENC inbounds were restored.
 _vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
     local _bak="$1"; shift
-    local _p
+    local _p _failed='' _enc_flag='0' _stripped=''
     for _p in "$@"; do
-        [[ -n "$_p" ]] && remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1 || true
+        if [[ -n "$_p" ]] && ! remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1; then
+            _failed="${_failed:+$_failed, }firewall rule for port $_p remains"
+        fi
     done
     if [[ -n "$_bak" && -f "$_bak" ]]; then
-        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || true
-        restart_service_soft xray >/dev/null 2>&1 || true
+        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || _failed="${_failed:+$_failed, }config not restored"
+        restart_service_soft xray >/dev/null 2>&1 || _failed="${_failed:+$_failed, }service restart failed"
+    else
+        _failed="${_failed:+$_failed, }no recovery snapshot found"
+    fi
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null || true)
+        if [[ -n "$_stripped" ]] && jq -e 'any(.inbounds[]?; .tag == "vision-enc" or .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1; then
+            _enc_flag='1'
+        fi
+    fi
+    # Do not invent state: when the flag is 0 and .env never carried the
+    # key, leave .env alone (absent means disabled); likewise leave an
+    # unset shell variable unset when the derived flag is 0.
+    if [[ "$_enc_flag" == 1 ]] || [[ -n "${VLESS_ENC:-}" ]]; then
+        VLESS_ENC="$_enc_flag"
+    fi
+    if [[ "$_enc_flag" == 1 ]] || grep -q '^VLESS_ENC=' "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null; then
+        env_set_value VLESS_ENC "$_enc_flag" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$_failed" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_partial "$_failed")${NC}"
     fi
     return 0
 }
@@ -1516,20 +1557,57 @@ vless_enc_disable() {
     local _arr_file
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    rm -f -- "$_arr_file"
     # R5-04/R5-16(A)/R5-17: disable must revoke the firewall rules the
     # enable added for the saved ENC ports. Only numeric in-range ports
     # are attempted (a stale non-numeric saved port names no rule the
-    # allow path could have opened); a failed removal refuses the
-    # disable instead of claiming it.
-    local _dp=''
-    for _dp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
-        [[ -n "$_dp" ]] || continue
-        [[ "$_dp" =~ ^[0-9]+$ ]] || continue
-        (( 10#$_dp >= 1 && 10#$_dp <= 65535 )) || continue
-        remove_abox_native_firewall_rule "$_dp" tcp || return 1
+    # allow path could have opened).
+    # GPT re-review: revoke the rules BEFORE removing the inbounds, so a
+    # failed removal refuses the disable with the service untouched (the
+    # old order removed the inbounds first and left a partial disable:
+    # inbounds gone, one rule possibly remaining, flag still enabled).
+    # Removal is idempotent on every backend, so a retry after a refused
+    # disable reaches the remaining rule.
+    local -a _rm_ports=() _revoked=()
+    local _dp='' _lp='' _seen=0 _stripped=''
+    for _lp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
+        [[ -n "$_lp" ]] || continue
+        [[ "$_lp" =~ ^[0-9]+$ ]] || continue
+        (( 10#$_lp >= 1 && 10#$_lp <= 65535 )) || continue
+        _rm_ports+=("$_lp")
     done
+    # GPT re-review: saved ports can drift from the live config (an
+    # edited .env); also revoke rules for the ports the live ENC
+    # inbounds actually listen on, or a drifted disable reports success
+    # while a rule remains.
+    if [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null || true)
+        if [[ -n "$_stripped" ]]; then
+            while IFS= read -r _lp; do
+                [[ -n "$_lp" ]] || continue
+                _seen=0
+                if (( ${#_rm_ports[@]} > 0 )); then
+                    for _dp in "${_rm_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
+                fi
+                (( _seen == 0 )) && _rm_ports+=("$_lp")
+            done < <(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null || true)
+        fi
+    fi
+    if (( ${#_rm_ports[@]} > 0 )); then
+        for _dp in "${_rm_ports[@]}"; do
+            remove_abox_native_firewall_rule "$_dp" tcp || { rm -f -- "$_arr_file"; return 1; }
+            _revoked+=("$_dp")
+        done
+    fi
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || {
+        # Best effort: re-open the rules just revoked so a failed
+        # disable leaves the ENC service reachable as before. Saved
+        # ports re-open through the ENC guard; a live-only (drifted)
+        # port cannot be re-opened through it and stays closed.
+        if (( ${#_revoked[@]} > 0 )); then
+            for _dp in "${_revoked[@]}"; do allow_enc_tcp_if_present "$_dp" >/dev/null 2>&1 || true; done
+        fi
+        rm -f -- "$_arr_file"; return 1; }
+    rm -f -- "$_arr_file"
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1

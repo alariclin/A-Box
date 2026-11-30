@@ -20950,7 +20950,12 @@ clean_chain() {
             fi
             return 1
         fi
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        # R2-21: an awk failure (nonzero exit, empty stdout) is NOT a
+        # verified "no owned rules": it must fail the clean, never
+        # break out of the loop as a fake success.
+        if ! rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output"); then
+            return 1
+        fi
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -21852,6 +21857,7 @@ _fw_restore_leg() {
     local _rb_ok=0 _rb_clamped='' _rb_src=''
     local _live_now='' _rb_foreign_ok=0
     local _clamp_i=0 _clamp_left='' _clamp_first=''
+    local _leg_input='' _leg_nat='' _leg_nat_err=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
@@ -21922,6 +21928,36 @@ _fw_restore_leg() {
             rm -f -- "$tmp"
             return 1
         }
+    elif [[ -s "$snapshot" ]]; then
+        # R2-15: the snapshot file is present but this leg's view of
+        # it is no longer valid (it passed the outer validation, or
+        # the view changed mid-run). The tmp='' clean-only path below
+        # would delete live A-Box rules with nothing to restore them
+        # from and report success. Refuse when live A-Box rules exist
+        # (mirroring the outer D1 gate, for both chains this leg
+        # cleans); proceed clean-only only when there is nothing live
+        # to lose. A failed live query is itself a refusal.
+        _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+            echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
+            return 1
+        }
+        if [[ "$_leg_input" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box rules exist; refusing to delete." >&2
+            return 1
+        fi
+        _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
+            _leg_nat_err=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>&1 >/dev/null || true)
+            if printf '%s' "$_leg_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+                _leg_nat=''
+            else
+                echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
+                return 1
+            fi
+        }
+        if [[ "$_leg_nat" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box NAT rules exist; refusing to delete." >&2
+            return 1
+        fi
     fi
 
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
@@ -21962,19 +21998,25 @@ _fw_restore_leg() {
         for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
             _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
         done
-        _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+        # R2-20: the verification query failing must NOT return here:
+        # the final policy is already in place but unverified, and a
+        # bare return would leave an unverified final ACCEPT. Fall
+        # through to the failure path below (rollback to the
+        # DROP-clamped backup) instead. A clamp the query PROVES is
+        # still present keeps the old behaviour (return 1, clamp kept,
+        # loud message) -- the control variant depends on it.
+        if ! _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null); then
             echo "A-Box firewall restore: $cmd could not verify the temporary clamp rule is gone; check manually." >&2
-            return 1
-        }
-        if grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
+        elif grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
             return 1
+        else
+            if [[ -n "$tmp" ]]; then
+                rm -f -- "$tmp" || return 1
+            fi
+            rm -f -- "$backup" || return 1
+            return 0
         fi
-        if [[ -n "$tmp" ]]; then
-            rm -f -- "$tmp" || return 1
-        fi
-        rm -f -- "$backup" || return 1
-        return 0
     fi
 
     # R16-F06-01: the clean above may already have deleted the A-Box

@@ -1966,17 +1966,17 @@ EOF_V2N
 # Prints the 64-char lowercase hex SHA-256 of the DER encoding of the
 # FIRST certificate in the file (PEM/fullchain: openssl x509 reads the
 # first cert). The first cert must be the target leaf: it must parse, be
-# unexpired, and cover the domain (SAN/CN, same rule as the inbound
-# validator). A CA certificate that does not carry the domain SAN is
-# therefore refused by the coverage check; a BasicConstraints check is
-# deliberately NOT added, because self-signed test/acceptance leaves
-# (openssl req -x509) legitimately carry CA:TRUE.
+# unexpired, be an end-entity certificate (BasicConstraints CA:FALSE or
+# absent; R4-12 -- a CA:TRUE first certificate is a CA, not a leaf, and
+# must never be emitted as the purported leaf pin), and cover the domain
+# (SAN/CN, same rule as the inbound validator). A CA certificate that does
+# not carry the domain SAN is therefore refused twice over.
 # The path must be a local file path — not a URL and not inline PEM text.
 # Only the pin is printed to stdout (never key material); errors go to
 # stderr and return 1. No fallback to an unpinned client on pin failure.
 abox_cdn_leaf_pin() {
     local domain="${1:-}" leaf="${2:-}"
-    local san_list cn_entry tmp_der pin
+    local tmp_der pin _bc=''
     command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for leaf pin\n' >&2; return 1; }
     command -v sha256sum >/dev/null 2>&1 || { printf 'xhttp-cdn: sha256sum is required for leaf pin\n' >&2; return 1; }
     [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
@@ -1988,9 +1988,12 @@ abox_cdn_leaf_pin() {
     case "$leaf" in *$'\n'*) printf 'xhttp-cdn: leaf cert path must be a single local file path\n' >&2; return 1 ;; esac
     [[ -n "$leaf" && -f "$leaf" && -r "$leaf" ]] || { printf 'xhttp-cdn: leaf cert file is not a readable regular file: %s\n' "$leaf" >&2; return 1; }
     openssl x509 -in "$leaf" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: leaf certificate is expired or unreadable: %s\n' "$leaf" >&2; return 1; }
-    san_list=$(openssl x509 -in "$leaf" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
-    cn_entry=$(openssl x509 -in "$leaf" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
-    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+    # R4-12: reject a CA certificate as the purported leaf pin. An absent
+    # basicConstraints extension is an end-entity certificate.
+    _bc=$(openssl x509 -in "$leaf" -noout -ext basicConstraints </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read leaf certificate basic constraints: %s\n' "$leaf" >&2; return 1; }
+    printf '%s' "$_bc" | grep -q 'CA:TRUE' && { printf 'xhttp-cdn: leaf certificate is a CA certificate, not an end-entity certificate: %s\n' "$leaf" >&2; return 1; }
+    # R4-07: coverage via the SAN extension only (see _abox_cdn_cert_covers_host).
+    if ! _abox_cdn_cert_covers_host "$domain" "$leaf"; then
         printf 'xhttp-cdn: leaf certificate does not cover hostname: %s\n' "$domain" >&2
         return 1
     fi
@@ -1999,10 +2002,15 @@ abox_cdn_leaf_pin() {
         rm -f "$tmp_der"; printf 'xhttp-cdn: cannot DER-encode leaf certificate: %s\n' "$leaf" >&2; return 1
     fi
     [[ -s "$tmp_der" ]] || { rm -f "$tmp_der"; printf 'xhttp-cdn: empty DER encoding for leaf certificate: %s\n' "$leaf" >&2; return 1; }
-    pin=$(sha256sum "$tmp_der" | awk '{print $1}')
+    # R4-16(c): the digest producer's exit status is evidence, not just
+    # its stdout. The old pipeline's status was awk's, so a failing
+    # sha256sum that still printed 64 hex was accepted as a pin.
+    pin=$(sha256sum "$tmp_der" 2>/dev/null) || { rm -f "$tmp_der"; printf 'xhttp-cdn: cannot hash leaf certificate: %s\n' "$leaf" >&2; return 1; }
     rm -f "$tmp_der"
+    pin="${pin%% *}"
     [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: leaf pin is not 64 hex chars\n' >&2; return 1; }
-    printf '%s\n' "$pin"
+    # R4-23(c): a failed final stdout write must propagate, not report success.
+    printf '%s\n' "$pin" || return 1
     return 0
 }
 abox_render_xhttp_cdn_client() {
@@ -2033,6 +2041,11 @@ abox_render_xhttp_cdn_client() {
                 printf 'xhttp-cdn: invalid origin dial target: %s\n' "$origin" >&2; return 1
             fi
             pin=$(abox_cdn_leaf_pin "$domain" "$leaf") || return 1
+            # R4-16(d): the pin helper's exit status is not the whole
+            # contract -- the returned VALUE must be a 64-hex pin. A
+            # helper that returns 0 with empty stdout must not yield a
+            # pin-less client with rc 0 (R4-23(b) by reference).
+            [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: leaf pin is not 64 hex chars\n' >&2; return 1; }
             address="$origin"
             tag='direct-origin-test'
             fragment='XHTTP-CDN-DIRECT-ORIGIN-TEST'
@@ -2065,14 +2078,19 @@ abox_render_xhttp_cdn_client() {
             }
           }]
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    # R4-23(a): a jq that exits 0 while emitting nothing must not publish
+    # an empty file as a successful client config.
+    [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
     umask "$_umask"
     # The link path segment is the URL-encoded path (only "/" is encoded;
     # the path validator above already excludes query/fragment characters).
     link_path="${path//\//%2F}"
+    # R4-23(c): a failed final stdout write must propagate, not report
+    # success with an undelivered link.
     printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#%s\n' \
-        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$fragment"
+        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$fragment" || return 1
     return 0
 }
 

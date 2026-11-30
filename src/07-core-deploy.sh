@@ -763,7 +763,7 @@ build_xray_config() {
 # refused, never silently switched. Private-key material is never printed
 # or logged (only file paths are named).
 _abox_cdn_host_covered() {
-    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" entry rest
+    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" san_present="${4:-0}" entry rest
     [[ -n "$domain" ]] || return 1
     while IFS= read -r entry; do
         [[ -n "$entry" ]] || continue
@@ -775,31 +775,96 @@ _abox_cdn_host_covered() {
     done <<< "$san_list"
     # No SAN at all: fall back to the CN (legacy certificates). When SANs
     # exist they take precedence and the CN cannot rescue a mismatch.
-    if [[ -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
+    # R4-07: the fallback needs ESTABLISHED absence of the SAN extension
+    # (san_present=0). A present-but-DNS-empty SAN (e.g. iPAddress-only)
+    # takes precedence and blocks the CN, even though the DNS list is empty.
+    if [[ "$san_present" != 1 && -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
         [[ "$cn" == "$domain" ]] && return 0
     fi
     return 1
 }
 
+# _abox_cdn_cert_covers_host <domain> <cert>
+# Coverage decision for one certificate. DNS entries come ONLY from the
+# SAN extension (openssl -ext subjectAltName), never from a grep over the
+# whole -text dump: a DNS-looking token anywhere else (e.g. an OU holding
+# "DNS:cdn.example.test") is SAN-mimicking evidence and rejects (R4-07
+# OUTSAN). The legacy CN fallback applies only when the SAN extension is
+# established absent. Any openssl extraction failure rejects (fail closed);
+# an empty extraction result is never treated as established absence.
+_abox_cdn_cert_covers_host() {
+    local domain="${1:-}" cert="${2:-}"
+    local _san_ext='' _san_dns='' _text='' _full_dns='' _subj='' _cn='' _san_present=0 _e=''
+    [[ -n "$domain" && -n "$cert" ]] || return 1
+    _san_ext=$(openssl x509 -in "$cert" -noout -ext subjectAltName </dev/null 2>/dev/null) || return 1
+    [[ -n "${_san_ext//[[:space:]]/}" ]] && _san_present=1
+    _san_dns=$(printf '%s' "$_san_ext" | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    _text=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null) || return 1
+    _full_dns=$(printf '%s' "$_text" | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    while IFS= read -r _e; do
+        [[ -n "$_e" ]] || continue
+        grep -qxF "$_e" <<< "$_san_dns" || return 1
+    done <<< "$_full_dns"
+    _subj=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null) || return 1
+    _cn=$(printf '%s' "$_subj" | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
+    _abox_cdn_host_covered "$domain" "$_san_dns" "$_cn" "$_san_present"
+}
+
 abox_validate_xhttp_cdn_cert() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}"
-    local san_list cn_entry cert_pub key_pub
+    local cert_pub key_pub _cpt='' _kpt=''
+    local _nb='' _nb_s='' _now_s='' _purpose='' _bc='' _issuer='' _subject=''
     command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for certificate validation\n' >&2; return 1; }
     [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
     [[ -n "$cert" && -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
     [[ -n "$key" && -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
     openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: certificate is expired or unreadable: %s\n' "$cert" >&2; return 1; }
-    san_list=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
-    cn_entry=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
-    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+    # R4-06: the advertised certificate must be currently valid, usable
+    # for TLS server authentication, an end-entity certificate, and not
+    # self-signed. -checkend above only proves notAfter. There is no
+    # system-store chain verification here (the fixture CA is not in the
+    # system store, and this function takes no CA-bundle parameter);
+    # issuer trust beyond self-signed rejection is documented as such.
+    _nb=$(openssl x509 -in "$cert" -noout -startdate </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
+    _nb="${_nb#notBefore=}"
+    [[ -n "$_nb" ]] || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
+    _nb_s=$(date -d "$_nb" +%s 2>/dev/null) || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
+    _now_s=$(date +%s 2>/dev/null) || { printf 'xhttp-cdn: cannot read current time\n' >&2; return 1; }
+    (( _nb_s <= _now_s )) || { printf 'xhttp-cdn: certificate is not yet valid: %s\n' "$cert" >&2; return 1; }
+    _purpose=$(openssl x509 -in "$cert" -noout -purpose </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate purpose: %s\n' "$cert" >&2; return 1; }
+    printf '%s' "$_purpose" | grep -q '^SSL server *: Yes$' || { printf 'xhttp-cdn: certificate is not valid for TLS server authentication: %s\n' "$cert" >&2; return 1; }
+    _bc=$(openssl x509 -in "$cert" -noout -ext basicConstraints </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate basic constraints: %s\n' "$cert" >&2; return 1; }
+    printf '%s' "$_bc" | grep -q 'CA:TRUE' && { printf 'xhttp-cdn: certificate is a CA certificate, not an end-entity certificate: %s\n' "$cert" >&2; return 1; }
+    _issuer=$(openssl x509 -in "$cert" -noout -issuer </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate issuer: %s\n' "$cert" >&2; return 1; }
+    _subject=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate subject: %s\n' "$cert" >&2; return 1; }
+    _issuer="${_issuer#issuer=}"; _subject="${_subject#subject=}"
+    [[ -n "$_issuer" && -n "$_subject" ]] || { printf 'xhttp-cdn: cannot read certificate issuer/subject: %s\n' "$cert" >&2; return 1; }
+    [[ "$_issuer" != "$_subject" ]] || { printf 'xhttp-cdn: self-signed certificate is not trusted: %s\n' "$cert" >&2; return 1; }
+    # R4-07: coverage via the SAN extension only (see _abox_cdn_cert_covers_host).
+    if ! _abox_cdn_cert_covers_host "$domain" "$cert"; then
         printf 'xhttp-cdn: certificate does not cover hostname: %s\n' "$domain" >&2
         return 1
     fi
-    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ -n "$cert_pub" ]] || { printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
-    key_pub=$(openssl pkey -in "$key" -pubout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ -n "$key_pub" ]] || { printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    # R4-08: the public-key digests must come from SUCCESSFUL extractions.
+    # The old pipeline hashed the producer stdout and only tested the
+    # digest for non-emptiness; a failed producer yields the SHA-256 of
+    # empty input (e3b0c442...) on both sides, which compares EQUAL. Each
+    # producer is now captured to a file with its exit status checked and
+    # the file required non-empty; each digest is checked for status and
+    # for the 64-hex shape before the comparison.
+    _cpt=$(mktemp) || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _kpt=$(mktemp) || { rm -f "$_cpt"; printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    if ! openssl x509 -in "$cert" -pubkey -noout </dev/null >"$_cpt" 2>/dev/null; then rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; fi
+    [[ -s "$_cpt" ]] || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
+    if ! openssl pkey -in "$key" -pubout </dev/null >"$_kpt" 2>/dev/null; then rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; fi
+    [[ -s "$_kpt" ]] || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    cert_pub=$(sha256sum "$_cpt" 2>/dev/null) || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot hash certificate public key: %s\n' "$cert" >&2; return 1; }
+    cert_pub="${cert_pub%% *}"
+    key_pub=$(sha256sum "$_kpt" 2>/dev/null) || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot hash key public key: %s\n' "$key" >&2; return 1; }
+    key_pub="${key_pub%% *}"
+    rm -f "$_cpt" "$_kpt"
+    [[ "$cert_pub" =~ ^[0-9a-f]{64}$ && "$key_pub" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: cannot read public keys for comparison\n' >&2; return 1; }
     [[ "$cert_pub" == "$key_pub" ]] || { printf 'xhttp-cdn: certificate and key do not match\n' >&2; return 1; }
     return 0
 }
@@ -841,6 +906,9 @@ abox_render_xhttp_cdn_inbound() {
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    # R4-23(a): a jq that exits 0 while emitting nothing must not publish
+    # an empty file as a successful inbound.
+    [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
     umask "$_umask"

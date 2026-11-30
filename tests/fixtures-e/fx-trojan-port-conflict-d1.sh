@@ -13,9 +13,12 @@ trap 'rm -rf -- "$TMP"' EXIT
 fx_extract_func "$INSTALL_SH" _abox_addr_norm "$TMP/norm.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _abox_listen_overlaps "$TMP/overlap.sh" || exit 1
 fx_extract_func "$INSTALL_SH" check_merged_inbounds_no_port_conflict "$TMP/check.sh" || exit 1
+# AP-01 (CI fix): the gate reads live JSONC through jsonc_strip_comments;
+# extract the real helper too, or every accept-case fails as cannot-parse.
+fx_extract_func "$INSTALL_SH" jsonc_strip_comments "$TMP/strip.sh" || exit 1
 # The helper calls _abox_listen_overlaps, which calls _abox_addr_norm;
-# keep all three in one file.
-cat "$TMP/norm.sh" "$TMP/overlap.sh" "$TMP/check.sh" > "$TMP/fns.sh"
+# keep all four in one file.
+cat "$TMP/norm.sh" "$TMP/overlap.sh" "$TMP/check.sh" "$TMP/strip.sh" > "$TMP/fns.sh"
 # Stub surroundings used by the extracted code (none call msg/die, but
 # keep the standard stubs so sourcing matches other fixtures).
 fx_msg_stub > "$TMP/stubs.sh"

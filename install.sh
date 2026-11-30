@@ -37060,6 +37060,9 @@ check_merged_inbounds_no_port_conflict() {
     # only. A name that is unset, unexported, or whose value holds a
     # newline maps to "" and is reported as unresolvable by the jq
     # side (fail-closed, Q2-1).
+    # AP-01 (M-6): $cfg is a live JSONC config -- strip comments before
+    # every jq read in this function, or a commented config fails to
+    # parse (under the global pipefail the strip failure fails closed).
     _env_json=$( (while IFS= read -r _ev; do
         [[ -n "$_ev" ]] || continue
         _eval=''
@@ -37068,13 +37071,13 @@ check_merged_inbounds_no_port_conflict() {
         fi
         [[ "$_eval" == *$'\n'* ]] && _eval=''
         printf '%s=%s\n' "$_ev" "$_eval"
-    done < <(jq -r '.inbounds[]? | ((.port // .listen_port // empty) | strings | split(",")[] | gsub("^ +| +$"; "") | select(startswith("env:")) | .[4:] | select(test("^[A-Za-z_][A-Za-z0-9_]*$")))' "$cfg" 2>/dev/null | sort -u) | jq -R -s -c 'split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add // {}') 2>/dev/null ) || _env_json='{}'
+    done < <(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | ((.port // .listen_port // empty) | strings | split(",")[] | gsub("^ +| +$"; "") | select(startswith("env:")) | .[4:] | select(test("^[A-Za-z_][A-Za-z0-9_]*$")))' 2>/dev/null | sort -u) | jq -R -s -c 'split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add // {}') 2>/dev/null ) || _env_json='{}'
     [[ -n "$_env_json" ]] || _env_json='{}'
     # The temp file holds tag names only (no secrets) and is removed
     # on every exit path below.
     _rows_file=$(mktemp "${TMPDIR:-/tmp}/abox-gate-rows.XXXXXX") || { printf 'check_merged_inbounds_no_port_conflict: cannot create temp file\n' >&2; return 1; }
     if [[ "$core" == xray ]]; then
-        jq -rj --argjson _envmap "$_env_json" '
+        jsonc_strip_comments "$cfg" 2>/dev/null | jq -rj --argjson _envmap "$_env_json" '
             def _abox_port_atom:
               # One comma-free port item (string, env already
               # resolved): a port number 1-65535, or a
@@ -37156,9 +37159,9 @@ check_merged_inbounds_no_port_conflict() {
             | ($port | _abox_port_expand) as $p
             | (if ($p | type) == "string" then ["__invalid__"] else _abox_xray_nets end)[] as $net
             | ((.streamSettings.sockopt.v6only? // false) == true | if . then 1 else 0 end) as $v6
-            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' "$cfg" > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     else
-        jq -rj --argjson _envmap "$_env_json" '
+        jsonc_strip_comments "$cfg" 2>/dev/null | jq -rj --argjson _envmap "$_env_json" '
             def _abox_port_expand_sb:
               # sing-box listen_port is a JSON number only: a string
               # (even a numeric one) is malformed here, not a port.
@@ -37192,7 +37195,7 @@ check_merged_inbounds_no_port_conflict() {
             | ($port | _abox_port_expand_sb) as $p
             | (if ($p | type) == "string" then ["__invalid__"] else _abox_sb_nets end)[] as $net
             | 0 as $v6
-            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' "$cfg" > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     fi
     while IFS= read -r -d '' _tag && IFS= read -r -d '' _listen && IFS= read -r -d '' _net && IFS= read -r -d '' _port && IFS= read -r -d '' _v6; do
         [[ -n "$_net" && -n "$_port" ]] || continue

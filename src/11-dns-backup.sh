@@ -1605,7 +1605,13 @@ sni_auto_select_default() {
     # wrapper and double-eval the quoted command, the same pattern as
     # deployment_transaction_exit_abort. The RETURN trap's main-shell
     # reinstall and the INT/TERM traps are unchanged.
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    # GPT review: preserve the incoming exit status for the saved
+    # action -- the cleanup commands above clobber $? to 0, so an
+    # owner trap that decides on $? (deployment_transaction_exit_abort
+    # captures `local code=$?` at entry) would see success on a
+    # failed exit. Capture $? first and restore it with (exit "$rc"),
+    # the same idiom deployment_transaction_exit_abort uses.
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
     trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
 

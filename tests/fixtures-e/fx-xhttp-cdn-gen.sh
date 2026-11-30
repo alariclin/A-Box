@@ -75,15 +75,18 @@ fx_mk_ca() { # shared test CA for fx_mk_cert
 }
 fx_mk_cert() { # <cn> <cert-out> <key-out> [days]
     fx_mk_ca || return 1
-    local cn="$1" cert="$2" key="$3" days="${4:-2}" ca="$TMP/fx-ca" csr
+    # GPT review: `x509 -req -copy_extensions copy` is an OpenSSL 3.x
+    # option, unavailable on OpenSSL 1.1.1 (Debian 10 in the 14-system
+    # matrix). Use -extfile, which 1.1.1 and 3.x both support, and keep
+    # the CSR extension-free so nothing depends on req -addext either.
+    local cn="$1" cert="$2" key="$3" days="${4:-2}" ca="$TMP/fx-ca" csr ext
     csr=$(mktemp "$TMP/fx-csr.XXXXXX") || return 1
-    openssl req -newkey rsa:2048 -keyout "$key" -out "$csr" -nodes -subj "/CN=$cn" \
-        -addext "subjectAltName=DNS:$cn" \
-        -addext "basicConstraints=critical,CA:FALSE" \
-        -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1 || { rm -f "$csr"; return 1; }
+    ext=$(mktemp "$TMP/fx-ext.XXXXXX") || { rm -f "$csr"; return 1; }
+    printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$cn" > "$ext" || { rm -f "$csr" "$ext"; return 1; }
+    openssl req -newkey rsa:2048 -keyout "$key" -out "$csr" -nodes -subj "/CN=$cn" >/dev/null 2>&1 || { rm -f "$csr" "$ext"; return 1; }
     openssl x509 -req -in "$csr" -CA "$ca/ca-cert.pem" -CAkey "$ca/ca-key.pem" \
-        -CAcreateserial -out "$cert" -days "$days" -copy_extensions copy >/dev/null 2>&1 || { rm -f "$csr"; return 1; }
-    rm -f "$csr"
+        -CAcreateserial -out "$cert" -days "$days" -extfile "$ext" >/dev/null 2>&1 || { rm -f "$csr" "$ext"; return 1; }
+    rm -f "$csr" "$ext"
     [[ -s "$cert" && -s "$key" ]]
 }
 fx_mk_expired_cert() { # <cn> <cert-out> <key-out> (via minimal openssl ca)

@@ -4251,7 +4251,7 @@ _nsni_apply() {
     # for non-shadowtls kinds, the link file -- when present -- must
     # still carry sni=$old). Any failure refuses before publication;
     # the config and the link stay untouched.
-    local _nsni_count='' _nsni_cur=''
+    local _nsni_count='' _nsni_cur='' _nsni_link_sni=''
     _nsni_count=$(jq -r --arg t "$tag" '[.inbounds[]? | select(.tag == $t)] | length' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     [[ "$_nsni_count" == 1 ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     case "$kind" in
@@ -4267,7 +4267,11 @@ _nsni_apply() {
             _pf_stem=$(users_link_stem "$core" "$tag" 2>/dev/null || printf '%s' "$tag")
             _pf_lf="$_pf_ldir/${_pf_stem}.link"
             if [[ -f "$_pf_lf" && ! -L "$_pf_lf" ]]; then
-                grep -qF "sni=${old}" "$_pf_lf" 2>/dev/null || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
+                # GPT review: grep -qF "sni=${old}" is a substring
+                # check -- a link carrying sni=<old>.evil.com passes.
+                # Extract the sni query value and compare it exactly.
+                _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_pf_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+                [[ "$_nsni_link_sni" == "$old" ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
             fi
         fi
     fi
@@ -4391,7 +4395,10 @@ _nsni_apply() {
         fi
         _shown=$(cat "$_ldir/$_lf" 2>/dev/null)
     fi
-    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" ]] && grep -qF "sni=${old}" "$_ldir/$_lf" 2>/dev/null; then
+    # GPT review: same exact-value check as the preflight -- a link
+    # carrying sni=<old>.evil.com must not be treated as carrying sni=$old.
+    _nsni_link_sni=$(grep -o 'sni=[^&]*' "$_ldir/$_lf" 2>/dev/null | head -n 1 | sed 's/^sni=//' || true)
+    if [[ "$kind" != shadowtls && -f "$_ldir/$_lf" && ! -L "$_ldir/$_lf" && "$_nsni_link_sni" == "$old" ]]; then
         _esc_old=$(printf '%s' "$old" | sed 's/[][\\.|*^$]/\\&/g')
         _esc_new=$(printf '%s' "$new" | sed 's/[\\|&]/\\&/g')
         _lbak=$(mktemp /tmp/A-Box-nsni-linkbak.XXXXXX 2>/dev/null || true)

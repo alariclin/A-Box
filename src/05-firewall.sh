@@ -19,7 +19,7 @@ save_firewall_rules() {
     backend=$(firewall_backend) || return 1
     case "$backend" in
         nftables-unsupported)
-            msg "${RED}Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.${NC}"
+            msg "${RED}$(tr_msg sfr_nft_unsupported)${NC}"
             return 1
             ;;
         ufw|firewalld)
@@ -1130,7 +1130,7 @@ remove_abox_native_firewall_rule() {
     # HTTP-01 renewal still needs it; report success (the port stays
     # open, which is what the renewal wants).
     if [[ "$spec" == 80 && "$proto" == tcp ]] && hy2_http01_port_still_needed; then
-        msg "${YELLOW}[!] Keeping 80/tcp: still needed by Hy2 HTTP-01 certificate renewal.${NC}" >&2
+        msg "${YELLOW}[!] $(tr_msg rnfr_keep_80)${NC}" >&2
         return 0
     fi
     backend=$(firewall_backend) || return 1
@@ -1974,15 +1974,15 @@ reorder_ss_whitelist_rules_one() {
         [[ -n "$recovery_snapshot" && -s "$recovery_snapshot" ]] || return 1
         capture_firewall_views || return 1
         [[ "$(printf '%s\n' "${current_target_lines[@]}")" == "$(printf '%s\n' "${expected_target_lines[@]}")" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: target rules changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_target "$recovery_snapshot")" >&2
             return 2
         }
         [[ "$(printf '%s\n' "${current_foreign_lines[@]}")" == "$(printf '%s\n' "${original_foreign_rules[@]}")" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: non-A-Box INPUT rules changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_foreign "$recovery_snapshot")" >&2
             return 2
         }
         [[ "$current_interleave" == "$expected_interleave" ]] || {
-            printf '%s\n' "A-Box firewall rollback conflict: INPUT rule order changed outside this transaction; recovery snapshot preserved at $recovery_snapshot" >&2
+            printf '%s\n' "$(tprintf rb_conflict_order "$recovery_snapshot")" >&2
             return 2
         }
         rollback_lines=("${current_target_lines[@]}")
@@ -2004,7 +2004,7 @@ reorder_ss_whitelist_rules_one() {
         # missing restore binary, refuse and keep the recovery snapshot
         # (never fall back to sequential delete+reinsert).
         if ! command -v "$_restore_bin" >/dev/null 2>&1; then
-            printf '%s\n' 'A-Box firewall rollback: iptables-restore not found; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_no_restore)" >&2
             return 1
         fi
         _cmd_ver="$("$cmd" --version 2>/dev/null || true)"
@@ -2020,11 +2020,11 @@ reorder_ss_whitelist_rules_one() {
         # restore would write to the parallel ruleset, which the
         # post-verify cannot undo. Refuse and keep the snapshot.
         if [[ -z "$_cmd_ver" || -z "$_restore_ver" ]]; then
-            printf '%s\n' 'A-Box firewall rollback: could not determine iptables backend (version probe failed); inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_no_backend)" >&2
             return 1
         fi
         if [[ "$_cmd_ver" == *'nf_tables'* && "$_restore_ver" != *'nf_tables'* ]] || [[ "$_cmd_ver" != *'nf_tables'* && "$_restore_ver" == *'nf_tables'* ]]; then
-            printf '%s\n' 'A-Box firewall rollback: iptables-restore backend mismatch; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_backend_mismatch)" >&2
             return 1
         fi
         for _rl in "${rollback_lines[@]}"; do
@@ -2055,14 +2055,14 @@ reorder_ss_whitelist_rules_one() {
                 }
             }
         ' <<< "$_restore_input" || [[ "${_restore_input//$'\n'/}" == *[[:cntrl:]]* ]]; then
-            printf '%s\n' 'A-Box firewall rollback: internal error: restore payload failed strict line guard; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_line_guard)" >&2
             return 1
         fi
         local _restore_rc=0 _w_probe_err=''
         if "$_restore_bin" --help 2>&1 | grep -q -- '--test'; then
             if ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush -w 5 --test >/dev/null 2>&1 &&
                ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush --test >/dev/null 2>&1; then
-                printf '%s\n' 'A-Box firewall rollback: restore payload failed --test pre-check; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_test_fail)" >&2
                 return 1
             fi
         fi
@@ -2076,12 +2076,12 @@ reorder_ss_whitelist_rules_one() {
             printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
-            printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2
+            printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
             printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         fi
         if (( _restore_rc != 0 )); then
-            printf '%s\n' 'A-Box firewall rollback: restore transaction failed; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_tx_fail)" >&2
             return 1
         fi
         capture_firewall_views || return 1
@@ -2112,20 +2112,20 @@ reorder_ss_whitelist_rules_one() {
             if _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
                 _clamped=1
             else
-                printf '%s\n' 'A-Box firewall rollback: could not clamp INPUT policy to DROP; inner rollback not started; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_clamp_fail)" >&2
                 return 1
             fi
         elif [[ -z "$_saved_policy" ]]; then
-            printf '%s\n' 'A-Box firewall rollback: could not read INPUT policy; inner rollback not started; recovery snapshot retained.' >&2
+            printf '%s\n' "$(tr_msg rb_policy_read_fail)" >&2
             return 1
         fi
         firewall_rollback_inner
         _inner_rc=$?
         if (( _clamped )); then
             if (( _inner_rc != 0 )); then
-                printf '%s\n' "A-Box firewall rollback: inner rollback failed; leaving INPUT policy at DROP (fail-closed). Recovery snapshot retained at $recovery_snapshot; restore it manually with: ${cmd}-restore < $recovery_snapshot" >&2
+                printf '%s\n' "$(tprintf rb_inner_fail "$recovery_snapshot" "${cmd}-restore < $recovery_snapshot")" >&2
             elif ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
-                printf '%s\n' 'A-Box firewall rollback: could not restore INPUT policy; recovery snapshot retained.' >&2
+                printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
                 _inner_rc=1
             fi
         fi
@@ -2235,15 +2235,15 @@ reorder_ss_whitelist_rules_one() {
         # line: the marker is what lets the delete phase tell this copy
         # apart from an identical pre-existing one. expected_line stays
         # the marked line until P5' swaps in the canonical rules.
-        _marked_line=$(_marked_line_for "${rules[i]}") || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _marked_line=$(_marked_line_for "${rules[i]}") || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         expected_line="$_marked_line"
         line=${_marked_line//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { firewall_rollback >/dev/null 2>&1 || printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         firewall_state_matches_expected || {
             if (( mutated )); then
                 if ! firewall_rollback; then
-                    printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2
+                    printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2
                 fi
             else
                 rm -f -- "$recovery_snapshot" || true
@@ -2252,7 +2252,7 @@ reorder_ss_whitelist_rules_one() {
             return 1
         }
         if ! _iptables_do "$cmd" -I INPUT 1 "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
@@ -2273,13 +2273,13 @@ reorder_ss_whitelist_rules_one() {
     # R9 (F06-2, 加固) P2': the DROP is a duplicated spec too (old and new
     # DROP are textually identical), so it is marked exactly like the WL
     # copies. The marked DROP is recorded in _tmp_lines at position n.
-    _marked_drop_line=$(_marked_line_for "$expected_drop_line") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    _marked_drop_line=$(_marked_line_for "$expected_drop_line") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     line=${_marked_drop_line//\"/}
     read -r -a argv <<< "$line"
-    [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     if ! _iptables_do "$cmd" -I INPUT "$((n + 1))" "${argv[@]:2}" >/dev/null 2>&1; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -2287,7 +2287,7 @@ reorder_ss_whitelist_rules_one() {
     expected_target_lines=("${expected_target_lines[@]:0:n}" "$_marked_drop_line" "${expected_target_lines[@]:n}")
     expected_interleave="${expected_interleave:0:n}T${expected_interleave:n}"
 
-    rules_output=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    rules_output=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     current_lines=(); mapfile -t current_lines <<< "$rules_output"
     delete_lines=(); delete_target_indices=(); target_idx=0; rule_no=0
     for i in "${!current_lines[@]}"; do
@@ -2304,7 +2304,7 @@ reorder_ss_whitelist_rules_one() {
         fi
     done
     for ((j=${#delete_lines[@]}-1; j>=0; j--)); do
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         # R9 (F06-2, 加固) P4': delete by content spec, not by number, and
         # verify the result. The pre-delete state check above already
         # failed closed on any external change; a numbered delete would
@@ -2321,18 +2321,18 @@ reorder_ss_whitelist_rules_one() {
         # silently.
         line=${delete_lines[j]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        _delete_norm=$(__abox_normalize_managed_rule_line "${delete_lines[j]}") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _delete_norm=$(__abox_normalize_managed_rule_line "${delete_lines[j]}") || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -D INPUT "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
         # R11-A (R9-2): only after the -D succeeds -- updating expected
         # first would make a failed delete look like an external change
         # and self-lock the rollback (live==expected mismatch, rc 2).
-        _expected_remove_first "$_delete_norm" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _expected_remove_first "$_delete_norm" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     done
     # R9 (F06-2, 加固) P5': swap the temporary marked copies for the
     # canonical rules at the same positions, then delete the marked
@@ -2341,10 +2341,10 @@ reorder_ss_whitelist_rules_one() {
     for ((i=n-1; i>=0; i--)); do
         line=${rules[i]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -I INPUT 1 "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
@@ -2352,9 +2352,9 @@ reorder_ss_whitelist_rules_one() {
         expected_target_lines=("${rules[i]}" "${expected_target_lines[@]}")
         expected_interleave="T$expected_interleave"
     done
-    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+    firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     if ! _iptables_do "$cmd" -I INPUT "$((n + 1))" -p "$proto" -m "$proto" --dport "$port" -m comment --comment "$drop_comment" -j DROP >/dev/null 2>&1; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -2364,21 +2364,21 @@ reorder_ss_whitelist_rules_one() {
     # unique to this transaction (marker), so the delete can only remove
     # this transaction's own copies, never an old or foreign rule.
     for ((i=0; i<${#_tmp_lines[@]}; i++)); do
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         line=${_tmp_lines[i]//\"/}
         read -r -a argv <<< "$line"
-        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        [[ "${argv[0]:-}" == -A && "${argv[1]:-}" == INPUT ]] || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
         if ! _iptables_do "$cmd" -D INPUT "${argv[@]:2}" >/dev/null 2>&1; then
-            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+            if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
             __abox_firewall_unlock "$lock_fd"; lock_fd=''
             return 1
         fi
         # R11-A (R9-2): expected state only after the -D succeeds (see P4').
-        _expected_remove_first "${_tmp_lines[i]}" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
-        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        _expected_remove_first "${_tmp_lines[i]}" || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
+        firewall_state_matches_expected || { if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi; __abox_firewall_unlock "$lock_fd"; lock_fd=''; return 1; }
     done
     if ! firewall_state_matches_expected; then
-        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "A-Box firewall rollback incomplete; recovery snapshot: $recovery_snapshot" >&2; fi
+        if ! firewall_rollback >/dev/null 2>&1; then printf '%s\n' "$(tprintf rb_incomplete "$recovery_snapshot")" >&2; fi
         __abox_firewall_unlock "$lock_fd"; lock_fd=''
         return 1
     fi
@@ -2612,14 +2612,14 @@ _ss_wl_rollback_to_snapshot() {
                 }
             }
         ' <<< "$restore_input" || [[ "${restore_input//$'\n'/}" == *[[:cntrl:]]* ]]; then
-            printf '%s\n' 'ERROR: internal error: restore payload failed strict line guard' >&2
+            printf '%s\n' "$(tr_msg ss_rb_line_guard)" >&2
             failed=1
             continue
         fi
         if "$restore_bin" --help 2>&1 | grep -q -- "--test"; then
             if ! printf '%s\n' "$restore_input" | "$restore_bin" --noflush -w 5 --test >/dev/null 2>&1 &&
                ! printf '%s\n' "$restore_input" | "$restore_bin" --noflush --test >/dev/null 2>&1; then
-                printf '%s\n' 'ERROR: restore payload failed --test pre-check' >&2
+                printf '%s\n' "$(tr_msg ss_rb_test_fail)" >&2
                 failed=1
                 continue
             fi
@@ -2640,7 +2640,7 @@ _ss_wl_rollback_to_snapshot() {
         else
             # Pre-1.6.2 (e.g. 1.4.x): no -w support and no file lock.
             # 1.4.x restore never locked natively, so run unlocked best-effort.
-            printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2
+            printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
             printf '%s\n' "$restore_input" | "$restore_bin" --noflush >/dev/null 2>&1
             restore_rc=$?
         fi
@@ -2705,8 +2705,8 @@ _ss_wl_rollback_to_snapshot() {
         local fail_fams=""
         (( v4_ok == 0 )) && fail_fams="IPv4"
         (( v6_needed == 1 && v6_ok == 0 )) && fail_fams="${fail_fams:+$fail_fams,}IPv6"
-        printf '%s\n' "ERROR: firewall rollback incomplete (${fail_fams:-unknown}); manual recovery required." >&2
-        printf '%s\n' "Check: iptables -S INPUT / ip6tables -S INPUT against snapshot." >&2
+        printf '%s\n' "$(tprintf ss_rb_incomplete "${fail_fams:-unknown}")" >&2
+        printf '%s\n' "$(tr_msg ss_rb_check_hint)" >&2
         return 1
     fi
     _SS_WL_SNAP_TAKEN=0
@@ -2757,7 +2757,7 @@ clean_nat_rules() {
     backend=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend" ]] || return 1
     [[ "$backend" != 'nftables-unsupported' ]] || {
-        msg "${RED}Native nftables rules detected; refusing to mutate a parallel iptables ruleset.${NC}"
+        msg "${RED}$(tr_msg clean_nft_unsupported)${NC}"
         return 1
     }
     local output rule failed=0 owned_re ipv6_nat_error
@@ -2823,7 +2823,7 @@ clean_input_rules() {
     backend=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend" ]] || return 1
     [[ "$backend" != 'nftables-unsupported' ]] || {
-        msg "${RED}Native nftables rules detected; refusing to mutate a parallel iptables ruleset.${NC}"
+        msg "${RED}$(tr_msg clean_nft_unsupported)${NC}"
         return 1
     }
     local output rule failed=0 owned_re
@@ -4700,7 +4700,7 @@ core_latest_stable_tag_from_json() {
           | sort_by(
               .tag_name
               | capture("^(?:app/)?v(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)$")
-              | [(.major | tonumber), (.minor | tonumber), (.patch | tonumber)]
+              | [(.major | length), .major, (.minor | length), .minor, (.patch | length), .patch]
             )
           | last
           | .tag_name // empty

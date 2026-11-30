@@ -42,10 +42,13 @@ check "P1-18-cap unarmed prints the default 15" test "$_out" = 15
 export ABOX_FETCH_DEADLINE_EPOCH=abc
 _out=$(abox_fetch_curl_max_time 15 2>/dev/null); rc=$?
 check_rc "P1-18-cap malformed returns 1" 1 "$rc"
+_now=$(date +%s)  # refresh: the 5s assertion below is wall-clock sensitive
 export ABOX_FETCH_DEADLINE_EPOCH=$((_now + 5))
 _out=$(abox_fetch_curl_max_time 15); rc=$?
 check_rc "P1-18-cap 5s remaining returns 0" 0 "$rc"
-check "P1-18-cap 5s remaining prints 5" test "$_out" = 5
+# 5 at setup time, 4 if a second boundary crossed before the call; both
+# are the correct remaining time, so accept either.
+check "P1-18-cap 5s remaining prints 4 or 5" test "$_out" = 5 -o "$_out" = 4
 export ABOX_FETCH_DEADLINE_EPOCH=$((_now + 600))
 _out=$(abox_fetch_curl_max_time 15); rc=$?
 check "P1-18-cap 600s remaining caps at 15" test "$_out" = 15

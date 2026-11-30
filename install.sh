@@ -9672,6 +9672,12 @@ tr_msg() {
         ru:fw2_ufw_record_rb) echo 'Правило UFW добавлено, но не удалось записать состояние принадлежности; была предпринята попытка точного отката: %s' ;;
         fa:fw2_ufw_record_rb) echo 'قانون UFW افزوده شد، اما ثبت وضعیت مالکیت آن ناموفق بود؛ تلاش برای بازگشت دقیق انجام شد: %s' ;;
         ja:fw2_ufw_record_rb) echo 'UFW ルールは追加されましたが所有状態の記録に失敗し、正確なロールバックを試みました： %s' ;;
+        zh:fw2_ufw_rb_fail) echo 'UFW 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ufw_rb_fail) echo 'UFW 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ufw_rb_fail) echo 'UFW rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ufw_rb_fail) echo 'Не удалось откатить удаление в UFW; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ufw_rb_fail) echo 'حذف بازگشتی UFW ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ufw_rb_fail) echo 'UFW のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
         zh:fw2_ufw_verify) echo 'UFW 规则后置归属验证失败: %s' ;;
         zh-tw:fw2_ufw_verify) echo 'UFW 規則後置歸屬驗證失敗: %s' ;;
         en:fw2_ufw_verify) echo 'The post-add UFW rule ownership verification failed: %s' ;;
@@ -21221,7 +21227,7 @@ record_native_firewall_rule() {
 # missing ufw binary, failed query, or a first line other than
 # `Status: active`): callers must never treat that as "absent".
 _ufw_matching_rules() {
-    local spec proto target expected_comment output line number body rest is6 owned
+    local spec proto target expected_comment output line number body rest is6 owned _comment
     spec=$(normalize_port_spec "$1") || return 2
     [[ "$2" == tcp || "$2" == udp ]] || return 2
     proto="$2"
@@ -21252,7 +21258,14 @@ _ufw_matching_rules() {
         rest="${rest#"${rest%%[![:space:]]*}"}"
         [[ "$rest" =~ ^Anywhere([[:space:]]+\(v6\))?([[:space:]]+#.*)?$ ]] || continue
         owned=0
-        if [[ "$rest" == *"$expected_comment" && "${rest##*# }" == "A-Box-${spec}-${proto}" ]]; then owned=1; fi
+        # M3-B2 (P0-2): ownership requires the comment to be EXACTLY the
+        # A-Box comment. A foreign rule whose comment merely ends with
+        # (or contains) it -- e.g. "# operations note # A-Box-443-tcp"
+        # -- must not be adopted as owned and deleted.
+        if [[ "$rest" == *'#'* ]]; then
+            _comment="#${rest#*#}"
+            [[ "$_comment" == "$expected_comment" ]] && owned=1
+        fi
         printf '%s\t%s\t%s\n' "$number" "$is6" "$owned"
     done <<< "$output"
 }
@@ -21415,6 +21428,81 @@ ufw_delete_owned_rules() {
     # pair, mismatches retry via the loop, and the 50-round guard bounds
     # churn; any failure returns 1.
     (( _verify_rc == 1 ))
+}
+
+# M3-B2 (P0-1/P1-2A/P1-2C): re-query UFW matching rules, retrying a failed
+# query twice. A single transient `ufw status numbered` failure must not
+# become an empty before-image (P1-2A) or an empty after-image (P1-2C).
+_ufw_matching_rules_retry() {
+    local _try=0 _out _rc
+    while (( _try < 3 )); do
+        _out=$(_ufw_matching_rules "$1" "$2" 2>/dev/null); _rc=$?
+        if (( _rc == 0 )); then printf '%s\n' "$_out"; return 0; fi
+        _try=$(( _try + 1 ))
+    done
+    return 2
+}
+
+# M3-B2 (P0-1): owned-rule counts per family ("<v4-count> <v6-count>").
+# One query only, so a caller can snapshot both families before mutating.
+_ufw_owned_family_counts() {
+    local spec proto records rc number is6 owned c4=0 c6=0
+    spec=$(normalize_port_spec "$1") || return 2
+    proto="$2"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    records=$(_ufw_matching_rules_retry "$spec" "$proto") || return 2
+    while IFS=$'\t' read -r number is6 owned || [[ -n "$number" ]]; do
+        [[ -n "$number" ]] || continue
+        [[ "$owned" == 1 ]] || continue
+        if (( is6 )); then c6=$(( c6 + 1 )); else c4=$(( c4 + 1 )); fi
+    done <<< "$records"
+    printf '%s %s\n' "$c4" "$c6"
+}
+
+# M3-B2 (P0-1): largest owned rule number of one family, or nothing.
+_ufw_owned_family_max() {
+    local spec proto want6 records rc number is6 owned _max=''
+    spec=$(normalize_port_spec "$1") || return 2
+    proto="$2"; want6="$3"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    [[ "$want6" == 0 || "$want6" == 1 ]] || return 2
+    records=$(_ufw_matching_rules_retry "$spec" "$proto") || return 2
+    while IFS=$'\t' read -r number is6 owned || [[ -n "$number" ]]; do
+        [[ -n "$number" ]] || continue
+        [[ "$owned" == 1 ]] || continue
+        (( is6 == want6 )) || continue
+        if [[ -z "$_max" || "$number" -gt "$_max" ]]; then _max="$number"; fi
+    done <<< "$records"
+    [[ -n "$_max" ]] && printf '%s\n' "$_max"
+    return 0
+}
+
+# M3-B2 (P0-1/P1-2B1/P1-2C): delete exactly the owned rules this call added
+# in one family: keep deleting the largest owned number of that family
+# (re-queried before each delete) until the count is back to
+# _before_count. Counting per family is immune to the number shift an
+# insert causes, which a number-difference rollback is not: deleting by
+# "after minus before" numbers removed the pre-existing v6 rule and left
+# the new v4 rule (P0-1).
+_ufw_rollback_added_family() {
+    local spec proto want6 before_count _cur _max _verify _guard=0
+    spec=$(normalize_port_spec "$1") || return 1
+    proto="$2"; want6="$3"; before_count="$4"
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+    [[ "$want6" == 0 || "$want6" == 1 ]] || return 1
+    [[ "$before_count" =~ ^[0-9]+$ ]] || return 1
+    while :; do
+        _cur=$(_ufw_owned_family_counts "$spec" "$proto" 2>/dev/null) || return 1
+        if (( want6 )); then _cur="${_cur#* }"; else _cur="${_cur%% *}"; fi
+        [[ "$_cur" =~ ^[0-9]+$ ]] || return 1
+        (( _cur <= before_count )) && return 0
+        ((_guard++ < 50)) || return 1
+        _max=$(_ufw_owned_family_max "$spec" "$proto" "$want6" 2>/dev/null) || return 1
+        [[ -n "$_max" ]] || return 1
+        _verify=$(_ufw_matching_rules_retry "$spec" "$proto" 2>/dev/null) || return 1
+        printf '%s\n' "$_verify" | awk -F'\t' -v n="$_max" -v w="$want6" '$1==n && $2==w && $3==1 {found=1} END {exit !found}' || continue
+        ufw --force delete "$_max" >/dev/null 2>&1 || return 1
+    done
 }
 
 firewalld_zone_for_abox() {
@@ -21905,7 +21993,7 @@ iptables_rule_check() {
 
 allowPort() {
     local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
-    local _before_numbers='' _after_numbers='' _rb_num=''
+    local _before_counts='' _before_c4=0 _before_c6=0
     local -a _uncovered_runtime=() _uncovered_permanent=()
     spec=$(normalize_port_spec "$raw_port") || die "$(tprintf fw2_bad_port "$raw_port")"
     [[ "$type" == tcp || "$type" == udp ]] || die "$(tprintf fw2_bad_proto "$type")"
@@ -21932,15 +22020,29 @@ allowPort() {
                     fi
                     case "$_foreign_rc" in
                         1)
-                            # R20b-M02: snapshot the owned rule numbers
-                            # before completing the missing family, so a
-                            # later record failure can roll back ONLY the
-                            # rule this call added (the pre-existing
-                            # family's rule must survive: a blanket
-                            # ufw_delete_owned_rules would delete it too).
-                            _before_numbers=$(ufw_global_rule_numbers "$spec" "$type" 1 2>/dev/null || true)
+                            # M3-B2 (P0-1/P1-2A): snapshot owned-rule
+                            # counts per family BEFORE completing the
+                            # missing family. A failed snapshot dies
+                            # here, before any mutation: a failed query
+                            # must never become an empty before-image
+                            # whose rollback deletes the pre-existing
+                            # family's rule.
+                            _before_counts=$(_ufw_owned_family_counts "$spec" "$type" 2>/dev/null) || die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
+                            read -r _before_c4 _before_c6 <<< "$_before_counts"
                             ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
-                            _ufw_owned_families_complete "$spec" "$type" || die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                            if ! _ufw_owned_families_complete "$spec" "$type"; then
+                                # M3-B2 (P1-2B1): verify failure rolls
+                                # back ONLY the families this call
+                                # added; a failed rollback is reported,
+                                # not swallowed.
+                                _rb_failed=0
+                                _ufw_rollback_added_family "$spec" "$type" 0 "$_before_c4" >/dev/null 2>&1 || _rb_failed=1
+                                _ufw_rollback_added_family "$spec" "$type" 1 "$_before_c6" >/dev/null 2>&1 || _rb_failed=1
+                                if (( _rb_failed == 1 )); then
+                                    msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                                fi
+                                die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                            fi
                             ;;
                         0)
                             die "$(tprintf fw2_ufw_partial_foreign "${spec}/${type}")"
@@ -21951,19 +22053,18 @@ allowPort() {
                     esac
                 fi
                 if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
-                    # R20b-M02: the record failed after this call added
-                    # the missing family: roll back ONLY the newly added
-                    # rule(s) (owned numbers not present before the
-                    # completion), largest-first so lower numbers do not
-                    # shift. When no completion happened (_before_numbers
-                    # empty) there is nothing to roll back. A failed
-                    # rollback still dies below; the record failure is
-                    # reported either way.
-                    if [[ -n "$_before_numbers" ]]; then
-                        _after_numbers=$(ufw_global_rule_numbers "$spec" "$type" 1 2>/dev/null || true)
-                        for _rb_num in $(printf '%s\n' $_after_numbers | LC_ALL=C sort -rn); do
-                            printf '%s\n' "$_before_numbers" | grep -qx "$_rb_num" || ufw --force delete "$_rb_num" >/dev/null 2>&1 || true
-                        done
+                    # M3-B2 (P0-1/P1-2C): roll back ONLY the families
+                    # this call added (count-based, immune to the
+                    # number shift an insert causes). When no
+                    # completion happened the counts are unset and
+                    # there is nothing to roll back.
+                    if [[ -n "$_before_counts" ]]; then
+                        _rb_failed=0
+                        _ufw_rollback_added_family "$spec" "$type" 0 "$_before_c4" >/dev/null 2>&1 || _rb_failed=1
+                        _ufw_rollback_added_family "$spec" "$type" 1 "$_before_c6" >/dev/null 2>&1 || _rb_failed=1
+                        if (( _rb_failed == 1 )); then
+                            msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                        fi
                     fi
                     die "$(tr_msg fw2_ufw_record)"
                 fi
@@ -21972,23 +22073,35 @@ allowPort() {
             else
                 ufw_rule_exists "$spec" "$type"; _rrc=$?
                 if (( _rrc == 0 )); then
+                    # M3-B2 (P1-3): a foreign same-spec rule (or a
+                    # LIMIT rule, which does not even allow) does not
+                    # satisfy the call: the port is not A-Box-owned
+                    # and no record exists. Warn, then fall through
+                    # and add the owned rules below.
                     msg "${YELLOW}[!] $(tprintf allowport_ufw_global_rule "${spec}" "${type}")${NC}"
                 elif (( _rrc == 2 )); then
                     die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
-                else
-                    ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
-                    # 03d-M02: first creation must verify ALL
-                    # families, not just any: a single surviving
-                    # family is a failed install, compensated by
-                    # deleting the partial rule, never recorded.
-                    if ! _ufw_owned_families_complete "$spec" "$type"; then
-                        ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1 || true
-                        die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                fi
+                ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                # 03d-M02: first creation must verify ALL
+                # families, not just any: a single surviving
+                # family is a failed install, compensated by
+                # deleting the partial rule, never recorded.
+                if ! _ufw_owned_families_complete "$spec" "$type"; then
+                    # M3-B2 (P1-2B1/B2): first creation had no owned
+                    # rules before, so a blanket delete removes only
+                    # what this call added; a failed rollback is
+                    # reported, not swallowed.
+                    if ! ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1; then
+                        msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
                     fi
-                    if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
-                        ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1 || true
-                        die "$(tprintf fw2_ufw_record_rb "${spec}/${type}")"
+                    die "$(tprintf fw2_ufw_verify "${spec}/${type}")"
+                fi
+                if ! record_native_firewall_rule ufw "$spec" "$type" rule; then
+                    if ! ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1; then
+                        msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
                     fi
+                    die "$(tprintf fw2_ufw_record_rb "${spec}/${type}")"
                 fi
             fi
             return 0

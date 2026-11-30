@@ -1,0 +1,67 @@
+#!/bin/bash
+# Mock firewall-cmd binary. State: $FW_DIR.
+#   default-zone file, <zone>.runtime / <zone>.permanent (space-separated
+#   firewalld port tokens, e.g. "4501/tcp" "4500-4502/tcp").
+# Env: FW_DEFAULT_ZONE (default public), FW_ZONE_RC, FW_STATE_TEXT (running),
+#   FW_STATE_RC, FW_IFACE_ZONE (default "no zone"),
+#   FW_ZONE_SEQ_FILE (pop one zone per --get-default-zone call),
+#   FW_QUERY_RC (force query rc), FW_ADD_FAIL, FW_REMOVE_FAIL_ZONES (space list).
+set -u
+D="${FW_DIR:?FW_DIR unset}"
+printf 'FWCMD:%s\n' "$*" >> "$D/calls.log"
+zone=''; permanent=0; cmd=''; arg=''
+for a in "$@"; do
+    case "$a" in
+        --zone=*) zone="${a#--zone=}" ;;
+        --permanent) permanent=1 ;;
+        --state|--get-default-zone|--list-ports) cmd="$a" ;;
+        --get-zone-of-interface=*) cmd=--get-zone-of-interface; arg="${a#--get-zone-of-interface=}" ;;
+        --query-port=*) cmd=--query-port; arg="${a#--query-port=}" ;;
+        --add-port=*) cmd=--add-port; arg="${a#--add-port=}" ;;
+        --remove-port=*) cmd=--remove-port; arg="${a#--remove-port=}" ;;
+    esac
+done
+[[ -n "$zone" ]] || zone="${FW_DEFAULT_ZONE:-public}"
+scope=runtime; (( permanent == 1 )) && scope=permanent
+state_file="$D/${zone}.${scope}"
+[[ -f "$state_file" ]] || : > "$state_file"
+has_token() { local _t; for _t in $(cat -- "$state_file"); do [[ "$_t" == "$1" ]] && return 0; done; return 1; }
+case "$cmd" in
+    --state)
+        printf '%s\n' "${FW_STATE_TEXT:-running}"
+        exit "${FW_STATE_RC:-0}" ;;
+    --get-default-zone)
+        if [[ -n "${FW_ZONE_SEQ_FILE:-}" && -s "$FW_ZONE_SEQ_FILE" ]]; then
+            _z=$(head -n 1 "$FW_ZONE_SEQ_FILE"); tail -n +2 "$FW_ZONE_SEQ_FILE" > "$FW_ZONE_SEQ_FILE.tmp" && mv "$FW_ZONE_SEQ_FILE.tmp" "$FW_ZONE_SEQ_FILE"
+            printf '%s\n' "$_z"; exit 0
+        fi
+        printf '%s\n' "${FW_DEFAULT_ZONE:-public}"
+        exit "${FW_ZONE_RC:-0}" ;;
+    --get-zone-of-interface)
+        printf '%s\n' "${FW_IFACE_ZONE:-no zone}"
+        [[ "${FW_IFACE_ZONE:-no zone}" == 'no zone' ]] && exit 2 || exit 0 ;;
+    --list-ports)
+        if (( permanent == 1 )) && [[ -n "${FW_LIST_FAIL_PERM:-}" ]]; then exit 1; fi
+        cat -- "$state_file"; printf '\n'
+        exit 0 ;;
+    --query-port)
+        _qc=$(cat "$D/query-count" 2>/dev/null || echo 0); _qc=$(( _qc + 1 )); printf '%s\n' "$_qc" > "$D/query-count"
+        case ",${FW_QUERY_FAIL_CALLS:-}," in *",$_qc,"*) exit 2 ;; esac
+        [[ -n "${FW_QUERY_RC:-}" ]] && exit "$FW_QUERY_RC"
+        has_token "$arg" ;;
+    --add-port)
+        [[ -n "${FW_ADD_FAIL:-}" ]] && exit 1
+        if ! has_token "$arg"; then
+            if [[ -s "$state_file" ]]; then printf ' %s' "$arg" >> "$state_file"; else printf '%s' "$arg" >> "$state_file"; fi
+        fi
+        exit 0 ;;
+    --remove-port)
+        case " ${FW_REMOVE_FAIL_ZONES:-} " in *" $zone "*) exit 1 ;; esac
+        if has_token "$arg"; then
+            _new=''; for _t in $(cat -- "$state_file"); do [[ "$_t" == "$arg" ]] || _new="${_new:+$_new }$_t"; done
+            printf '%s' "$_new" > "$state_file"
+            exit 0
+        fi
+        exit 1 ;;
+    *) exit 0 ;;
+esac

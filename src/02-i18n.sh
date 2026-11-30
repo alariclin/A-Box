@@ -8075,6 +8075,12 @@ tr_msg() {
         ru:fw2_ufw_record_rb) echo 'Правило UFW добавлено, но не удалось записать состояние принадлежности; была предпринята попытка точного отката: %s' ;;
         fa:fw2_ufw_record_rb) echo 'قانون UFW افزوده شد، اما ثبت وضعیت مالکیت آن ناموفق بود؛ تلاش برای بازگشت دقیق انجام شد: %s' ;;
         ja:fw2_ufw_record_rb) echo 'UFW ルールは追加されましたが所有状態の記録に失敗し、正確なロールバックを試みました： %s' ;;
+        zh:fw2_ufw_rb_fail) echo 'UFW 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ufw_rb_fail) echo 'UFW 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ufw_rb_fail) echo 'UFW rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ufw_rb_fail) echo 'Не удалось откатить удаление в UFW; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ufw_rb_fail) echo 'حذف بازگشتی UFW ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ufw_rb_fail) echo 'UFW のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
         zh:fw2_ufw_verify) echo 'UFW 规则后置归属验证失败: %s' ;;
         zh-tw:fw2_ufw_verify) echo 'UFW 規則後置歸屬驗證失敗: %s' ;;
         en:fw2_ufw_verify) echo 'The post-add UFW rule ownership verification failed: %s' ;;

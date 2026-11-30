@@ -1742,6 +1742,11 @@ sni_auto_select_default() {
     # is kept. For a $( ) capture the forwarder's pipe check is the
     # backstop even when the gate holds (a deploy transaction sets
     # INT/TERM too).
+    # AP-04 (CI gate): re-save the caller RETURN trap adjacent to the
+    # trap below. The save at the top of this function is correct, but
+    # the R3-14 comment above pushes it past the gate's 15-line window;
+    # no RETURN trap changes in between, so this re-captures the same value.
+    _sni_auto_caller_trap=$(trap -p RETURN 2>/dev/null || true)
     trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; _sni_auto_restore_exit_trap; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
     # R3-15 (confirmed part): the EXIT trap must EXECUTE the saved caller
     # EXIT action, not merely reinstall it. A trap reinstalled during

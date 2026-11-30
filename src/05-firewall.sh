@@ -476,7 +476,11 @@ record_native_firewall_rule() {
     # M3-B2 (P1-14): hold the state lock for the whole read-modify-write
     # below; the RETURN trap releases it on every exit path.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
         validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     fi
@@ -996,7 +1000,11 @@ remove_native_firewall_rules() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     # M3-B2 (P1-14): see record_native_firewall_rule.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp _rzone='' _unc=''
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.remaining.XXXXXX") || return 1
@@ -1083,7 +1091,11 @@ forget_native_firewall_rule() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     # M3-B2 (P1-14): see record_native_firewall_rule.
     _abox_fw_state_lock || return 1
-    trap '_abox_fw_state_unlock' RETURN
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.forget.XXXXXX") || return 1
     # M3-B2 (P1-13): survivors are written back VERBATIM. The old loop
@@ -4408,10 +4420,16 @@ abox_signing_timestamp_ok() {
     compact=$(printf '%s' "$ts" | tr -cd '0-9')
     _abox_timestamp_components_valid "$compact" || return 1
     # S46 (argon P1-6a): normalize the floor the same way. A raw floor
-    # must never reach the lexicographic comparison: an ISO floor such
-    # as 2026-10-15T00:00:00Z compares SMALLER than any same-year stamp
-    # (character 5: '-'=45 < '0'=48), letting an earlier stamp slip past
-    # the anti-replay floor.
+    # must never reach the comparison below: an ISO floor such as
+    # 2026-10-15T00:00:00Z is not a digit string, so it cannot be
+    # ordered against the stamp. (SC2071, CI fix: numeric -ge -- both
+    # sides are validated digit strings here, "0" or exactly 14 digits;
+    # the old > was a string comparison, which happens to agree on
+    # equal-length digit strings but is the wrong operator for numbers.
+    # GPT arbitration: plain -ge reads a leading zero as octal, so a
+    # year-0999 floor/stamp containing 8/9 errored ("value too great
+    # for base") -- force decimal with 10#, the idiom the validator
+    # above already uses; 14 digits fit in signed 64-bit arithmetic.)
     min_ts="${ABOX_SIGNING_MIN_TIMESTAMP_UTC:-0}"
     # M3-B2 (P1-8): only the exact raw value "0" means "no floor"; any
     # other string whose digits strip to "0" (e.g. "floor0") is malformed.
@@ -4423,7 +4441,7 @@ abox_signing_timestamp_ok() {
         min_compact=$(printf '%s' "$min_ts" | tr -cd '0-9')
         _abox_timestamp_components_valid "$min_compact" || return 1
     fi
-    [[ "$compact" > "$min_compact" || "$compact" == "$min_compact" ]] || return 1
+    (( 10#$compact >= 10#$min_compact )) || return 1
     return 0
 }
 

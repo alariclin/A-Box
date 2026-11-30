@@ -4346,6 +4346,15 @@ PY_F05_TPUB
     g2_func_contains users_xray_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_xray_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags '_jq_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 users_sb_ensure_tags must save the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_sb_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    # C-2 (CI fix, PR #233): the three firewall-state lock holders must
+    # save/restore the caller's RETURN trap too -- a bare unlock trap
+    # lingers and refires on ancestor returns (fatal under set -u).
+    g2_func_contains record_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 record_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains record_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 record_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 remove_native_firewall_rules must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 remove_native_firewall_rules must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 forget_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 forget_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
     # 8. W2-FAIL-1 (2026-11-26 matrix): §5.1 deleting the xray Vision
     # inbound while Hysteria 2 still listened on UDP 443 left
     # VLESS_PORT=443 in .env (the old pooled keep-rule), so the

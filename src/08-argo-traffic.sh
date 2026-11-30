@@ -3759,6 +3759,12 @@ EOF_SVC
         # H-07: enforce the loopback guard on the merged config before
         # validation; refuse to install an unguarded config.
         xray_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+        # D1 (gate extension): refuse a merged config with two inbounds
+        # on the same (listen, transport, port) -- the prompt only sees
+        # live listeners, so a stopped service would otherwise let a
+        # duplicate port through to the restart. Runs before run -test
+        # (which does not bind and cannot catch this).
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.'; fi
         XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1 \
             || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die "$(tr_msg dp_xray_check)"; }
         install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die "$(tr_msg dp_xray_cfg)"; }

@@ -30169,6 +30169,13 @@ PY_HOT_BIND
     # H-07: enforce the loopback guard on the merged config before
     # validation; refuse to install an unguarded config.
     xray_apply_loopback_guard "$tmp" || { rm -f "$tmp"; rm -rf "$tmpd"; return 1; }
+    # D1 (gate extension): refuse a merged config with two inbounds on
+    # the same (listen, transport, port) -- the prompt only sees live
+    # listeners, so a stopped service would otherwise let a duplicate
+    # port through to the restart. Runs before run -test (which does
+    # not bind and cannot catch this); the probe-bind above is TCP-only
+    # and passes when nothing is listening.
+    if ! check_merged_inbounds_no_port_conflict "$tmp" xray; then printf '%s\n' 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.' >&2; rm -f "$tmp"; rm -rf "$tmpd"; return 1; fi
     if [[ -x /usr/local/bin/xray ]]; then
         XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf "$tmpd"; return 1; }
     fi
@@ -32767,6 +32774,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -33757,6 +33769,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different TUIC port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || { restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_tmpfile)"; }
@@ -33998,6 +34015,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Snell port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -34249,6 +34271,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different AnyTLS port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -34523,6 +34550,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different ShadowTLS port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     if [[ -f "$cfg" && ! -L "$cfg" ]]; then
@@ -39030,6 +39062,12 @@ EOF_SVC
         # H-07: enforce the loopback guard on the merged config before
         # validation; refuse to install an unguarded config.
         xray_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+        # D1 (gate extension): refuse a merged config with two inbounds
+        # on the same (listen, transport, port) -- the prompt only sees
+        # live listeners, so a stopped service would otherwise let a
+        # duplicate port through to the restart. Runs before run -test
+        # (which does not bind and cannot catch this).
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.'; fi
         XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1 \
             || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die "$(tr_msg dp_xray_check)"; }
         install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_scfg_d"; die "$(tr_msg dp_xray_cfg)"; }
@@ -79462,8 +79500,8 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
     # P22 (xhttp-enc only): live port wins over the env value; with
     # neither level holding a valid port the xhttp-enc link is skipped
-    # while the other links stay. Vision-enc is deliberately not
-    # covered here (its skip case belongs to the B variant leg).
+    # while the other links stay. Vision-enc is covered by the mirror
+    # block below (B variant leg).
     printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41299'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio.env"
     ABOX_ENV="$tmp/enc-prio.env"
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link with a live port present'; failures=$((failures + 1)); }
@@ -79493,6 +79531,41 @@ Authentication: ML-KEM-768, Post-Quantum
     XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
     _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: vision-enc link must still be emitted when xhttp-enc is skipped'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must keep the live port 41200 when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    # P22 (vision-enc, B variant): mirror of the xhttp-enc skip cases
+    # above -- live port wins over the env value; with neither level
+    # holding a valid port the vision-enc link is skipped while the
+    # other links stay.
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41299'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio-vision.env"
+    ABOX_ENV="$tmp/enc-prio-vision.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link with a live port present'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the live port 41200, not the env port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" != *':41299?encryption='* ]] || { echo 'FAIL: vision-enc link must not fall back to the env port when a live port exists'; failures=$((failures + 1)); }
+    jq 'del(.inbounds[] | select(.tag == "vision-enc"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-no-vision.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config without vision-enc'; failures=$((failures + 1)); }
+    # The no-port env file carries neither VLESS_ENC_PORT nor
+    # VLESS_ENC_XHTTP_PORT: same absence-not-zero rule as above (the
+    # env loader rejects a non-canonical value and drops the file).
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-noport-vision.env"
+    ABOX_ENV="$tmp/enc-noport-vision.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-vision.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: vision-enc link must be skipped when neither live nor env holds a valid port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped vision-enc link must print nothing'; failures=$((failures + 1)); }
+    # An invalid live port is skipped the same way, with no env value.
+    jq '(.inbounds[] | select(.tag == "vision-enc") | .port) = 0' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-badport-vision.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config with a bad vision-enc port'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-badport-vision.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: vision-enc link must be skipped when the live port is invalid and env holds no port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped vision-enc link with a bad live port must print nothing'; failures=$((failures + 1)); }
+    # The other link stays: with vision-enc gone, xhttp-enc still emits
+    # on its live port.
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-vision.json"
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: xhttp-enc link must still be emitted when vision-enc is skipped'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41201?encryption='* ]] || { echo 'FAIL: xhttp-enc link must keep the live port 41201 when vision-enc is skipped'; failures=$((failures + 1)); }
     ABOX_ENV="$tmp/enc.env"
     XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
     # D-leg: users_link must route vision-enc to the combo builder (the
@@ -80704,6 +80777,18 @@ PY_F05_TPUB
     # run after the merge and before run -test / sing-box check.
     g2_ordered_in_func deploy_xray_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 xray trojan deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 sing-box trojan deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    # 6c. D1 gate extension (finaldef-gate): the same merged-config
+    # port-collision gate must guard the six independent landing
+    # deploys (plus the xray socks5 hot-add helper, that path's second
+    # merged-write site), running after the merge and before run -test /
+    # sing-box check in each.
+    g2_ordered_in_func deploy_singbox_socks5_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: sing-box SOCKS5 deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_tuic 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: TUIC deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_snell 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: Snell deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_anytls 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: AnyTLS deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_shadowtls 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: ShadowTLS deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_socks5_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: xray SOCKS5 deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
+    g2_ordered_in_func xray_hot_add_inbound 'check_merged_inbounds_no_port_conflict "$tmp" xray' 'xray run -test -config "$tmp"' || { echo 'FAIL: D1 gate extension: xray hot-add must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
     printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":443,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-dup.json"
     assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-dup.json" xray
     printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":8444,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-ok.json"

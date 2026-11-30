@@ -1540,11 +1540,20 @@ sni_build_diverse_candidate_pool() {
 # body) so sequential calls in one shell nest correctly: a forwarder
 # whose saved text is itself an earlier forwarder chains by index.
 _sni_auto_fwd_exit() {
-    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    # $1 = stack index, $2 = rc, $3+ = the exiting shell's "$@" at
+    # fire time. The saved action runs with the shell's own positional
+    # parameters restored (R3-14 (7a)): before the eval, `set --`
+    # replaces this forwarder's params with the shell's, so an action
+    # reading "$1" sees the shell's $1, not the stack index. A nested
+    # forwarder (saved text is itself an earlier forwarder) gets the
+    # rc plus the shell's params, %q-quoted. The consumed stack entry
+    # is popped (R3-14 (7d)) so repeated calls cannot replay it.
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e='' _p=''
     trap - EXIT
     [[ -n "$_idx" ]] || return 0
     _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
     [[ -n "$_t" ]] || return 0
+    unset "_SNI_AUTO_EXIT_STACK[$_idx]"
     # A command-substitution subshell exits with stdout a pipe: the
     # caller's EXIT action must not run there (its output would pollute
     # the capture, and a cleanup action would delete the caller's temp
@@ -1558,12 +1567,17 @@ _sni_auto_fwd_exit() {
     # `trap -- '_sni_auto_fwd_exit 1' EXIT`), so the case must match
     # the quoted form too.
     case "$_c" in
-        _sni_auto_fwd_exit\ *|"'_sni_auto_fwd_exit"\ *) _c="$_c $_rc" ;;
+        _sni_auto_fwd_exit\ *|"'_sni_auto_fwd_exit"\ *)
+            _c="$_c $_rc"
+            for _p in "${@:3}"; do _c="$_c $(printf '%q' "$_p")"; done
+            ;;
     esac
-    # Set $? to the original exit code for the caller's action. A bare
+    # Restore the exiting shell's positional parameters for the saved
+    # action, then set $? to the original exit code. A bare
     # `(exit "$_rc")` would terminate this handler early under `set -e`
     # when the code is nonzero, before the caller cleanup runs, so
     # errexit is suspended around it and restored before the eval.
+    set -- "${@:3}"
     case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
     [[ -n "$_e" ]] && set -e
@@ -1571,7 +1585,47 @@ _sni_auto_fwd_exit() {
 }
 _sni_auto_install_fwd_exit() {
     # $1 = _SNI_AUTO_EXIT_STACK index of the saved caller EXIT trap.
-    trap "_sni_auto_fwd_exit $1" EXIT
+    # $? and "$@" stay literal until fire time, so the forwarder
+    # receives the exiting shell's own exit code and parameters.
+    trap "_sni_auto_fwd_exit $1 \"\$?\" \"\$@\"" EXIT
+}
+# _sni_auto_restore_exit_trap (R3-14 (8)): reinstall the selector's
+# saved caller EXIT trap, or defer it through the forwarder when the
+# caller cannot be reinstalled directly. No locals: it reads the
+# selector's locals via dynamic scoping, so it must be called only
+# from inside sni_auto_select_default (RETURN/INT/TERM handlers).
+# Main shell (BASHPID == $$): eval the saved trap directly. Subshell
+# with a RETURN/INT/TERM trap of its own: push the saved text onto
+# the exit stack and install the forwarder, which decides at shell
+# exit (pipe check) whether the action may run. Any other context:
+# leave EXIT cleared -- the action belongs to a caller that is not
+# this shell, and running it here (e.g. inside a command
+# substitution) would pollute the capture.
+_sni_auto_restore_exit_trap() {
+    [[ -n "${_sni_auto_caller_exit_trap:-}" ]] || return 0
+    if [[ "$BASHPID" == "$$" ]]; then
+        eval "$_sni_auto_caller_exit_trap"
+    elif [[ -n "${_sni_auto_caller_trap:-}" || -n "${_sni_auto_caller_int_trap:-}" || -n "${_sni_auto_caller_term_trap:-}" ]]; then
+        _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
+        _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1))
+        _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_auto_caller_exit_trap"
+        _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"
+    fi
+}
+# _sni_radar_restore_exit_trap (R3-14 (8), radar twin): same logic
+# with the radar's saved traps. The radar saves no RETURN trap, so
+# the gate is INT/TERM only. Called from the radar's INT/TERM
+# handlers; reads the radar's locals via dynamic scoping.
+_sni_radar_restore_exit_trap() {
+    [[ -n "${_sni_radar_caller_exit_trap:-}" ]] || return 0
+    if [[ "$BASHPID" == "$$" ]]; then
+        eval "$_sni_radar_caller_exit_trap"
+    elif [[ -n "${_sni_radar_caller_int_trap:-}" || -n "${_sni_radar_caller_term_trap:-}" ]]; then
+        _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
+        _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1))
+        _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"
+        _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"
+    fi
 }
 sni_auto_select_default() {
     local workdir seed pool candidates raw raw_sorted verified rotated
@@ -1629,7 +1683,8 @@ sni_auto_select_default() {
     # taken before the explicit cleanup, and restores the caller's
     # traps so nothing persists after this function returns. The EXIT
     # trap covers die()/exit inside a callee (e.g. sni_verify_raw_report).
-    local _sni_auto_caller_trap='' _sni_auto_caller_exit_trap='' _sni_auto_caller_int_trap='' _sni_auto_caller_term_trap='' _sni_auto_job_pids=''
+    local _sni_auto_caller_trap='' _sni_auto_caller_exit_trap='' _sni_auto_caller_int_trap='' _sni_auto_caller_term_trap='' _sni_auto_term_trap='' _sni_auto_int_trap=''
+    local -a _sni_auto_pids=()
     _sni_auto_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_auto_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_auto_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
@@ -1684,7 +1739,7 @@ sni_auto_select_default() {
     # is kept. For a $( ) capture the forwarder's pipe check is the
     # backstop even when the gate holds (a deploy transaction sets
     # INT/TERM too).
-    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then if [[ "$BASHPID" == "$$" ]]; then eval "$_sni_auto_caller_exit_trap"; else if [[ -n "${_sni_auto_caller_trap:-}" || -n "${_sni_auto_caller_int_trap:-}" || -n "${_sni_auto_caller_term_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_auto_caller_exit_trap"; _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"; fi; fi; fi; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; _sni_auto_restore_exit_trap; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
     # R3-15 (confirmed part): the EXIT trap must EXECUTE the saved caller
     # EXIT action, not merely reinstall it. A trap reinstalled during
     # exit never re-fires, so on die()/exit inside a callee (e.g. the
@@ -1699,9 +1754,14 @@ sni_auto_select_default() {
     # captures `local code=$?` at entry) would see success on a
     # failed exit. Capture $? first and restore it with (exit "$rc"),
     # the same idiom deployment_transaction_exit_abort uses.
-    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
-    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
-    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 130' INT
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 143' TERM
+    # R3-14 (3): save the TERM/INT trap text now (our own handlers,
+    # installed above) so the probe loop can block TERM/INT across
+    # fork+register and restore them right after the append.
+    _sni_auto_term_trap=$(trap -p TERM 2>/dev/null || true)
+    _sni_auto_int_trap=$(trap -p INT 2>/dev/null || true)
 
     seed="$workdir/seed.txt"
     pool="$workdir/pool.txt"
@@ -1771,15 +1831,26 @@ sni_auto_select_default() {
                     # latch job the caller started before calling us),
                     # which hangs the selector until the latch finishes
                     # and lets our cleanup kill the caller's job.
+                    # R3-14 (3): block TERM/INT across fork+register so
+                    # a signal in that window cannot leave the
+                    # just-started probe unregistered (orphan). The
+                    # saved trap text is restored right after the
+                    # append; a signal arriving in the window is
+                    # ignored, not deferred.
+                    trap '' TERM INT
                     sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
-                    _sni_auto_job_pids="${_sni_auto_job_pids:+$_sni_auto_job_pids }$!"
+                    _sni_auto_pids+=("$!")
+                    [[ -n "$_sni_auto_term_trap" ]] && eval "$_sni_auto_term_trap"
+                    [[ -n "$_sni_auto_int_trap" ]] && eval "$_sni_auto_int_trap"
                     running=$((running + 1))
                     if (( running >= 8 )); then
-                        wait ${_sni_auto_job_pids:-} 2>/dev/null || true
+                        (( ${#_sni_auto_pids[@]} )) && wait "${_sni_auto_pids[@]}" 2>/dev/null || true
+                        _sni_auto_pids=()
                         running=0
                     fi
                 done < "$candidates"
-                wait ${_sni_auto_job_pids:-} 2>/dev/null || true
+                (( ${#_sni_auto_pids[@]} )) && wait "${_sni_auto_pids[@]}" 2>/dev/null || true
+                _sni_auto_pids=()
                 if [[ -s "$raw" ]]; then
                     LC_ALL=C sort -t $'\t' -k1,1n -k2,2 "$raw" > "$raw_sorted" || { batch=$((batch + 1)); continue; }
                     # Deep verification is intentionally bounded to keep the install wizard usable.
@@ -2002,13 +2073,19 @@ run_builtin_sni_radar() {
     # through _sni_auto_fwd_exit (R3-15 double-eval), like
     # sni_auto_select_default. INT/TERM are unaffected: they reinstall
     # before calling exit, so the reinstalled trap fires at exit.
-    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_job_pids=''
+    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_term_trap='' _sni_radar_int_trap='' _sni_radar_exit_rc=0
+    local -a _sni_radar_pids=()
     _sni_radar_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_radar_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_radar_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
-    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc"; fi' EXIT
-    trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 130' INT
-    trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 143' TERM
+    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc" "$@"; fi' EXIT
+    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 130' INT
+    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 143' TERM
+    # R3-14 (3): save the TERM/INT trap text now (our own handlers,
+    # installed above) so the probe loop can block TERM/INT across
+    # fork+register and restore them right after the append.
+    _sni_radar_term_trap=$(trap -p TERM 2>/dev/null || true)
+    _sni_radar_int_trap=$(trap -p INT 2>/dev/null || true)
     candidates="$workdir/candidates.txt"
     raw="$workdir/results.raw.tsv"
     raw_sorted="$workdir/results.raw.sorted.tsv"
@@ -2067,8 +2144,15 @@ run_builtin_sni_radar() {
     msg "${YELLOW}$(tr_msg sn_progress_line)${NC}"
     : > "$raw"
     while IFS= read -r domain; do
+        # R3-14 (3): block TERM/INT across fork+register (see the
+        # selector loop). `wait -n` below is scoped to our own array:
+        # with no PID arguments it would wait for ANY background job,
+        # including a caller-owned latch.
+        trap '' TERM INT
         sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
-        _sni_radar_job_pids="${_sni_radar_job_pids:+$_sni_radar_job_pids }$!"
+        _sni_radar_pids+=("$!")
+        [[ -n "$_sni_radar_term_trap" ]] && eval "$_sni_radar_term_trap"
+        [[ -n "$_sni_radar_int_trap" ]] && eval "$_sni_radar_int_trap"
         running=$((running + 1))
         processed=$((processed + 1))
         if (( running >= concurrency )); then
@@ -2079,7 +2163,18 @@ run_builtin_sni_radar() {
             # next domain at once, keeping all slots busy. Bounded
             # concurrency is unchanged (mini 32 / full 36 defaults);
             # `wait -n` needs bash 4.3+ and the script requires 4.4+.
-            wait -n || true
+            # Prune the reaped PID afterwards: a reaped PID can be
+            # reused by an unrelated process, and the RETURN/EXIT trap
+            # must not signal it (R3-14 (2)).
+            if (( ${#_sni_radar_pids[@]} )); then
+                wait -n "${_sni_radar_pids[@]}" || true
+                local -a _sni_radar_alive=()
+                local _rp=''
+                for _rp in "${_sni_radar_pids[@]}"; do
+                    command kill -0 "$_rp" 2>/dev/null && _sni_radar_alive+=("$_rp")
+                done
+                _sni_radar_pids=("${_sni_radar_alive[@]}")
+            fi
             running=$((running - 1))
             valid_count=$(wc -l < "$raw" 2>/dev/null | tr -d ' ')
             printf '\r[*] Stage 1 progress: %d/%d tested | valid=%s' "$(( processed - running ))" "$total" "${valid_count:-0}" >&2
@@ -2088,7 +2183,8 @@ run_builtin_sni_radar() {
             printf '\r[*] Stage 1 progress: %d/%d queued | valid=%s' "$processed" "$total" "${valid_count:-0}" >&2
         fi
     done < "$candidates"
-    wait ${_sni_radar_job_pids:-} 2>/dev/null || true
+    (( ${#_sni_radar_pids[@]} )) && wait "${_sni_radar_pids[@]}" 2>/dev/null || true
+    _sni_radar_pids=()
     valid_count=$(wc -l < "$raw" 2>/dev/null | tr -d ' ')
     printf '\r[*] Stage 1 progress: %d/%d tested | valid=%s\n' "$processed" "$total" "${valid_count:-0}" >&2
     if [[ ! -s "$raw" ]]; then

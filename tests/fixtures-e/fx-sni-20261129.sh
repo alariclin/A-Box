@@ -37,7 +37,7 @@ for fn in valid_domain valid_sni valid_public_ip valid_ip_address valid_ipv4_cid
     sni_org_cdn_penalty sni_report_fit_tier sni_raw_score sni_adjust_score \
     sni_probe_domain sni_openssl_check sni_verify_raw_report _sni_pad_unverified_rows \
     sni_resolve_public_ip sni_san_matches_domain sni_probe_candidate_tier \
-    sni_auto_select_default sni_verified_amazon_fallback \
+    sni_auto_select_default sni_verified_amazon_fallback _sni_auto_restore_exit_trap \
     sni_save_last_successful sni_load_last_successful sni_seed_freshness_warning \
     sni_mainland_verify_guide sni_record_mainland_result sni_mainland_status \
     asn_lookup_ip; do

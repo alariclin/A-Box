@@ -1568,12 +1568,17 @@ shortcut_write_state() {
     # would unlink and recreate the live file -- and an ensure whose
     # desired set already matches would do the same on every run.
     # When the existing file already holds exactly these bytes with
-    # the required owner/mode, leave it alone.
+    # the required owner/mode, leave it alone. The owner/mode check
+    # is numeric (%a:%u:%g against the literal 600:0:0): %U:%G can
+    # report a noncanonical name for a UID-0/GID-0 owner (a
+    # name-service mapping where root resolves to another UID-0
+    # name), which would force a spurious rewrite. The temp file is
+    # always 0600 root:root at this point (chmod/chown above return
+    # 1 on failure), so the literal is exactly the temp's state.
     if [[ -f "$_file" && ! -L "$_file" ]] && cmp -s -- "$_tmp" "$_file" 2>/dev/null; then
-        local _cur_mode='' _cur_owner=''
-        _cur_mode=$(stat -c %a "$_file" 2>/dev/null || true)
-        _cur_owner=$(stat -c %U:%G "$_file" 2>/dev/null || true)
-        if [[ "$_cur_mode" == 600 && "$_cur_owner" == root:root ]]; then
+        local _cur=''
+        _cur=$(stat -c '%a:%u:%g' "$_file" 2>/dev/null || true)
+        if [[ "$_cur" == '600:0:0' ]]; then
             rm -f -- "$_tmp"
             return 0
         fi

@@ -32655,6 +32655,9 @@ _abox_openssl_date_to_epoch() { # $1 = openssl date string -> epoch on stdout
         (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 31 )) || return 1
         (( 10#${BASH_REMATCH[3]} <= 23 && 10#${BASH_REMATCH[4]} <= 59 && 10#${BASH_REMATCH[5]} <= 59 )) || return 1
         printf -v _iso '%s-%s-%02d %s:%s:%s' "${BASH_REMATCH[6]}" "$_m" "$((10#${BASH_REMATCH[2]}))" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+        # BusyBox mktime() returns (time_t)-1 for exactly this instant
+        # and its date rejects -1 as "invalid date"; short-circuit it.
+        if [[ "$_iso" == '1969-12-31 23:59:59' ]]; then printf '%s' '-1'; return 0; fi
         _e=$(date -u -d "$_iso" +%s 2>/dev/null) || return 1
         [[ "$_e" =~ ^-?[0-9]+$ ]] || return 1
         printf '%s' "$_e"; return 0

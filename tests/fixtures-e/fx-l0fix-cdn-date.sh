@@ -70,6 +70,8 @@ for pathdesc in "GNU:/usr/bin:/bin" "BusyBox-shim:$TMP/shim-date:/usr/bin:/bin";
         [[ \"\$got\" == '$(ref 'Dec  2 20:20:17 2026 GMT')' ]] || { echo \"got=\$got\" >&2; exit 14; }
         got=\$(_abox_openssl_date_to_epoch 'Jan  5 00:00:00 2030 GMT' 2>/dev/null) || exit 15
         [[ \"\$got\" == '$(ref 'Jan  5 00:00:00 2030 GMT')' ]] || { echo \"got=\$got\" >&2; exit 16; }
+        got=\$(_abox_openssl_date_to_epoch 'Dec 31 23:59:59 1969 GMT' 2>/dev/null) || exit 20
+        [[ \"\$got\" == '-1' ]] || { echo \"got=\$got\" >&2; exit 21; }
         _abox_openssl_date_to_epoch 'not a date' >/dev/null 2>&1 && exit 17
         _abox_openssl_date_to_epoch '' >/dev/null 2>&1 && exit 18
         TZ=America/Los_Angeles _abox_openssl_date_to_epoch 'Nov 30 20:17:10 2026 GMT' 2>/dev/null | grep -qx '1796069830' || exit 19

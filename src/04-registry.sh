@@ -3861,7 +3861,9 @@ _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
     if [[ -z "${!cache_var+x}" ]]; then
-        if "$cmd" -w --version >/dev/null 2>&1; then
+        # stdin is /dev/null: a probe must never block on (or consume)
+        # the caller's stdin, and restore commands read stdin.
+        if "$cmd" -w --version </dev/null >/dev/null 2>&1; then
             printf -v "$cache_var" '%s' '-w'
         else
             printf -v "$cache_var" '%s' ''
@@ -3929,7 +3931,18 @@ restore_one() {
     [[ -s "$file" ]] || return 1
     command -v "$cmd" >/dev/null 2>&1 || return 1
     grep -q '^\*' "$file" || return 1
-    "$cmd" -w --noflush < "$file" >/dev/null 2>&1 || "$cmd" --noflush < "$file" >/dev/null 2>&1
+    # P1-15: probe -w support separately from applying the real
+    # payload. The old `... -w ... || ... (no -w) ...` retried EVERY
+    # apply failure as though -w were unsupported, replaying a
+    # partially applied --noflush payload (committed appends recorded
+    # twice) and reporting success. Apply exactly once, with or
+    # without -w as the probe says, and propagate its failure.
+    _iptables_probe_w "$cmd"
+    if [[ -n "$_IPT_W_CUR" ]]; then
+        "$cmd" -w --noflush < "$file" >/dev/null 2>&1
+    else
+        "$cmd" --noflush < "$file" >/dev/null 2>&1
+    fi
 }
 iptables_rule_check() {
     local cmd="$1" rc; shift
@@ -4527,6 +4540,15 @@ reorder_plain_accepts() {
             [[ "$line" =~ ^-A[[:space:]]+INPUT[[:space:]] ]] || continue
             rule_no=$((rule_no + 1))
             if [[ "$line" =~ ^-A[[:space:]]+INPUT[[:space:]]+(-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?[^\"]+\"?[[:space:]]+)?-j[[:space:]]+(DROP|REJECT)([[:space:]]|$) ]]; then
+                # P0-1: the temporary restore clamp is NOT a terminal
+                # rule. It sits at the head only while the restore
+                # runs; treating it as the terminal index would move
+                # a plain ACCEPT ahead of a foreign deny that the
+                # clamp was (temporarily) shadowing, and after the
+                # clamp is removed the ACCEPT would precede and
+                # shadow that deny. Only a real terminal rule below
+                # the clamp counts.
+                [[ "$line" == *'A-Box-restore-clamp'* ]] && continue
                 [[ "$terminal_idx" == 0 ]] && terminal_idx=$rule_no
                 continue
             fi
@@ -4607,8 +4629,13 @@ reorder_policy() {
     command -v "$cmd" >/dev/null 2>&1 || return 0
     rules_output=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || return 1
     while IFS= read -r line; do
-        if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-([0-9]{1,5})-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$) ]]; then
-            port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[2]}"; key="${port}|${proto}"
+        # P1-16: the DROP-pair scan must recognise port ranges too
+        # (A-Box-8000:8010-tcp-DROP), like clean_chain and
+        # reorder_plain_accepts already do. The old
+        # `A-Box-([0-9]{1,5})-...` pattern missed range pairs, so a
+        # -WL/-DROP range pair was never dispatched to reorder_one.
+        if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$) ]]; then
+            port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[3]}"; key="${port}|${proto}"
             [[ -n "${seen[$key]:-}" ]] && continue
             seen[$key]=1
             reorder_one "$cmd" "$port" "$proto" "$wl_suffix" "$drop_suffix" || return 1
@@ -4633,9 +4660,24 @@ fi
 exec {restore_lock_fd}>>"$restore_lock_file" || exit 1
 flock -n "$restore_lock_fd" || { eval "exec ${restore_lock_fd}>&-" 2>/dev/null || true; exit 1; }
 trap 'flock -u "${restore_lock_fd:-}" 2>/dev/null || true; eval "exec ${restore_lock_fd:-}>&-" 2>/dev/null || true' EXIT
-# D1: snapshot validity (exists + non-empty + table header).
+# P0-7: snapshot ownership preflight. The snapshot must be A-Box's
+# own file: a regular file (a symlink at the snapshot path can point
+# at a foreign file), and every -A rule in it must carry an A-Box
+# owned comment (save_firewall_rules extracts only owned rules, so a
+# foreign -A line proves the file is not ours). --test only checks
+# parseability and must not substitute for this. An empty file has no
+# rules to object to and is vacuously owned; snapshot_valid still
+# rejects it via -s.
+snapshot_owned() {
+    local _owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    awk -v re="$_owned_re" '
+        /^-A / { if ($0 !~ re) exit 1 }
+    ' "$1"
+}
+# D1: snapshot validity (exists + non-empty + table header + owned).
 snapshot_valid() {
-    [[ -s "$1" ]] && grep -q '^\*' "$1"
+    [[ -s "$1" ]] && grep -q '^\*' "$1" && snapshot_owned "$1"
 }
 # C02: full validation before any deletion. --test parses the
 # snapshot against the kernel without committing; a rule-invalid
@@ -4676,6 +4718,30 @@ _fw_nat_guard() {
     fi
     return 0
 }
+# P0-3: foreign-rule comparison for the outer rollback. A rule is
+# foreign if it is not an A-Box owned rule (clean_chain's grammar)
+# and not the temporary restore clamp. Policy lines and table
+# headers are not rules. The comparison is order-sensitive: the leg
+# itself never reorders foreign rules, so any difference (a foreign
+# rule added, removed, or reordered since the backup) is a
+# concurrent change by another firewall manager.
+_fw_foreign_rules() {
+    local _f="$1"
+    local _owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    awk -v re="$_owned_re" '
+        /^-A / && $0 !~ re && $0 !~ /A-Box-restore-clamp/ { print }
+    ' "$_f" 2>/dev/null
+}
+_fw_foreign_rules_match() {
+    local _a="$1" _b="$2" _fa='' _fb='' _rc=1
+    _fa=$(mktemp /run/A-Box-firewall-restore-cmp.XXXXXX) || return 1
+    _fb=$(mktemp /run/A-Box-firewall-restore-cmp.XXXXXX) || { rm -f -- "$_fa"; return 1; }
+    _fw_foreign_rules "$_a" > "$_fa" 2>/dev/null
+    _fw_foreign_rules "$_b" > "$_fb" 2>/dev/null
+    cmp -s -- "$_fa" "$_fb" && _rc=0
+    rm -f -- "$_fa" "$_fb"
+    return "$_rc"
+}
 # R5-10: one restore leg (v4 or v6) with a default-deny window. The
 # live policy is clamped to DROP before any delete; the snapshot is
 # restored from a CLAMPED temp copy (its filter :INPUT policy rewritten
@@ -4689,6 +4755,7 @@ _fw_restore_leg() {
     local snapshot="$4" wl_tag="$5" drop_tag="$6"
     local backup tmp='' src='' final_policy=''
     local _rb_ok=0 _rb_clamped='' _rb_src=''
+    local _live_now='' _rb_foreign_ok=0
     local _clamp_i=0 _clamp_left=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
 
@@ -4775,12 +4842,12 @@ _fw_restore_leg() {
     # default-deny holds through the clean/restore/reorder window. A
     # stale clamp rule left by a crashed earlier run is removed first
     # (best effort). The comment is outside clean_chain's owned_re, so
-    # the clean does not remove it. It is removed on every exit path
-    # below; a failed install refuses to delete anything.
-    # Note: the clamp is also the first terminal rule while present,
-    # so reorder_plain_accepts may move an A-Box ACCEPT above it during
-    # the reorder; the final order is unchanged (the ACCEPT still lands
-    # before the A-Box DROP) and the window stays closed.
+    # the clean does not remove it. It is removed on the success path
+    # and (P0-2) on the failure path only when the rollback succeeded;
+    # a failed install refuses to delete anything.
+    # Note: the clamp is NOT a terminal rule for reorder_plain_accepts
+    # (P0-1): treating it as one would move a plain ACCEPT ahead of a
+    # foreign deny the clamp was temporarily shadowing.
     _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || true
     if ! _iptables_do "$cmd" -I INPUT 1 "${_clamp_argv[@]}" >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd temporary clamp rule failed; refusing to delete." >&2
@@ -4824,26 +4891,47 @@ _fw_restore_leg() {
     # still reports failure and keeps the backup for manual recovery; the
     # leg still returns 1 (its goal was not achieved).
     if [[ -s "$backup" ]]; then
-        _rb_clamped=$(mktemp /run/A-Box-firewall-restore-rollback.XXXXXX 2>/dev/null) || _rb_clamped=''
-        if [[ -n "$_rb_clamped" ]] && awk '
-            /^\*/ { f=($0 ~ /^\*filter[ \t]*$/) }
-            /^COMMIT[ \t]*$/ { f=0 }
-            f && $1 == ":INPUT" { sub(/ACCEPT|DROP/, "DROP") }
-            { print }
-        ' "$backup" > "$_rb_clamped" 2>/dev/null && [[ -s "$_rb_clamped" ]]; then
-            _rb_src="$_rb_clamped"
+        # P0-3: never flush-restore the backup over a live chain whose
+        # foreign rules moved since the backup was taken. Another
+        # firewall manager may have added rules after the save; a
+        # flush-restore would silently discard them, and it would
+        # defeat the inner reorder rollback's deliberate refusal to
+        # overwrite a concurrently changed chain. Compare the foreign
+        # rules between the backup and a fresh save; on any
+        # difference (or if the fresh save or the comparison itself
+        # fails), report a recovery conflict and keep the backup for
+        # manual recovery instead of replacing the table.
+        _rb_foreign_ok=0
+        _live_now=$(mktemp /run/A-Box-firewall-restore-live.XXXXXX 2>/dev/null) || _live_now=''
+        if [[ -n "$_live_now" ]] && "$save_cmd" > "$_live_now" 2>/dev/null && _fw_foreign_rules_match "$backup" "$_live_now"; then
+            _rb_foreign_ok=1
+        fi
+        if [[ -n "$_live_now" ]]; then rm -f -- "$_live_now"; fi
+        if (( _rb_foreign_ok == 1 )); then
+            _rb_clamped=$(mktemp /run/A-Box-firewall-restore-rollback.XXXXXX 2>/dev/null) || _rb_clamped=''
+            if [[ -n "$_rb_clamped" ]] && awk '
+                /^\*/ { f=($0 ~ /^\*filter[ \t]*$/) }
+                /^COMMIT[ \t]*$/ { f=0 }
+                f && $1 == ":INPUT" { sub(/ACCEPT|DROP/, "DROP") }
+                { print }
+            ' "$backup" > "$_rb_clamped" 2>/dev/null && [[ -s "$_rb_clamped" ]]; then
+                _rb_src="$_rb_clamped"
+            else
+                # R16-F06-01: never flush-restore the raw backup. Its INPUT
+                # policy may be ACCEPT, and restoring it re-opens the host
+                # (a fail-open window until the re-clamp below, permanent
+                # if the re-clamp fails). Keep the backup for manual
+                # recovery and report failure instead.
+                _rb_src=''
+            fi
+            if [[ -n "$_rb_src" ]] && { "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1 || "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; }; then
+                _rb_ok=1
+            fi
+            if [[ -n "$_rb_clamped" ]]; then rm -f -- "$_rb_clamped"; fi
         else
-            # R16-F06-01: never flush-restore the raw backup. Its INPUT
-            # policy may be ACCEPT, and restoring it re-opens the host
-            # (a fail-open window until the re-clamp below, permanent
-            # if the re-clamp fails). Keep the backup for manual
-            # recovery and report failure instead.
+            echo "A-Box firewall restore: $cmd live rules changed since the backup was taken; refusing flush-restore (recovery conflict). Pre-delete backup preserved: $backup (restore manually)" >&2
             _rb_src=''
         fi
-        if [[ -n "$_rb_src" ]] && { "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1 || "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; }; then
-            _rb_ok=1
-        fi
-        if [[ -n "$_rb_clamped" ]]; then rm -f -- "$_rb_clamped"; fi
     fi
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd failed to enforce DROP; manual recovery required." >&2
@@ -4854,54 +4942,87 @@ _fw_restore_leg() {
         echo "A-Box firewall restore FAILED; pre-delete backup preserved: $backup (restore manually)" >&2
     fi
     if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
-    # R19b-H-P1: remove the temporary clamp rule on the failure path
-    # too (best effort; the flush-restore above already removes it
-    # when it ran, since the backup predates the clamp). If the delete
-    # fails here the rule stays and new INPUT traffic stays dropped:
-    # say so loudly so the operator removes it by hand.
-    for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
-        _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
-    done
-    if _iptables_q "$cmd" -S INPUT 2>/dev/null | grep -q 'A-Box-restore-clamp'; then
-        echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
+    # P0-2: remove the temporary clamp rule on the failure path ONLY
+    # when the rollback succeeded. A successful flush-restore already
+    # replaced the chain (the backup predates the clamp), so the
+    # delete below is just a safety net for a stale clamp from a
+    # crashed run. When the rollback FAILED, the managed DROP is gone
+    # and the clamp is the only head protection left: deleting it
+    # would make a foreign ACCEPT below it effective at once (the
+    # DROP policy does not stop an explicit ACCEPT). Keep the clamp
+    # and say so loudly; the operator removes it only after
+    # restoring protection.
+    if (( _rb_ok == 1 )); then
+        for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
+            _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
+        done
+        if _iptables_q "$cmd" -S INPUT 2>/dev/null | grep -q 'A-Box-restore-clamp'; then
+            echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
+        fi
+    else
+        echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule KEPT as the only head protection (remove it manually only after restoring the firewall rules)." >&2
     fi
     return 1
 }
 
+# P1-17: snapshots live beside this script (the writer publishes it
+# to $ABOX_DIR/firewall_restore.sh); never hardcode /etc/ddr. The
+# .ip-pref file is already resolved via dirname "$0".
+SNAP_V4="$(dirname "$0")/iptables.v4"
+SNAP_V6="$(dirname "$0")/iptables.v6"
+# P0-7: a snapshot file that exists but is not A-Box owned (a symlink
+# at the snapshot path, or foreign rules) is refused loudly here,
+# before any live mutation. The old code only asked whether the
+# backend could parse it (--test), so a foreign snapshot was applied
+# at boot. A missing or empty snapshot is still the fresh-boot case
+# and takes the invalid path below.
+if [[ -e "$SNAP_V4" || -L "$SNAP_V4" ]] && [[ -s "$SNAP_V4" ]] && ! snapshot_owned "$SNAP_V4"; then
+    echo 'A-Box firewall restore: IPv4 snapshot is not A-Box owned; refusing to restore.' >&2
+    exit 1
+fi
 # D1: validate before deleting (fail before clean when live A-Box rules
 # exist but the snapshot cannot restore them; proceed when nothing live
 # to lose, e.g. fresh boot or IPv4-only host with no live v6 rules).
-if ! snapshot_valid /etc/ddr/iptables.v4; then
+if ! snapshot_valid "$SNAP_V4"; then
     _fw_input_v4=$(_iptables_q iptables -S INPUT 2>/dev/null) || { echo 'A-Box firewall restore: IPv4 INPUT query failed; refusing to delete.' >&2; exit 1; }
     if [[ "$_fw_input_v4" == *'A-Box-'* ]]; then
         echo 'A-Box firewall restore: IPv4 snapshot invalid but live A-Box rules exist; refusing to delete.' >&2
         exit 1
     fi
     _fw_nat_guard iptables IPv4
-elif ! snapshot_test_valid /etc/ddr/iptables.v4 iptables-restore; then
+elif ! snapshot_test_valid "$SNAP_V4" iptables-restore; then
     echo 'A-Box firewall restore: IPv4 snapshot failed full validation (--test); refusing to delete live rules.' >&2
     exit 1
 fi
 # R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
-_fw_restore_leg iptables iptables-save iptables-restore /etc/ddr/iptables.v4 WL DROP || exit 1
+_fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1
 if command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -S INPUT >/dev/null 2>&1; then
-    if ! snapshot_valid /etc/ddr/iptables.v6; then
+    if [[ -e "$SNAP_V6" || -L "$SNAP_V6" ]] && [[ -s "$SNAP_V6" ]] && ! snapshot_owned "$SNAP_V6"; then
+        echo 'A-Box firewall restore: IPv6 snapshot is not A-Box owned; refusing to restore.' >&2
+        exit 1
+    fi
+    if ! snapshot_valid "$SNAP_V6"; then
         _fw_input_v6=$(_iptables_q ip6tables -S INPUT 2>/dev/null) || { echo 'A-Box firewall restore: IPv6 INPUT query failed; refusing to delete.' >&2; exit 1; }
         if [[ "$_fw_input_v6" == *'A-Box-'* ]]; then
             echo 'A-Box firewall restore: IPv6 snapshot invalid but live A-Box rules exist; refusing to delete.' >&2
             exit 1
         fi
         _fw_nat_guard ip6tables IPv6
-    elif ! snapshot_test_valid /etc/ddr/iptables.v6 ip6tables-restore; then
+    elif ! snapshot_test_valid "$SNAP_V6" ip6tables-restore; then
         echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
         exit 1
     fi
     # R5-10: v6 leg via _fw_restore_leg (pre-checks above are unchanged).
-    _fw_restore_leg ip6tables ip6tables-save ip6tables-restore /etc/ddr/iptables.v6 WL6 DROP6 || exit 1
-elif [[ -s /etc/ddr/iptables.v6 ]]; then
-    # A v6 snapshot exists but ip6tables is unusable right now:
-    # fail loudly instead of silently booting without v6 rules.
-    echo 'A-Box firewall restore: IPv6 snapshot exists but ip6tables is unusable; IPv6 rules were NOT restored.' >&2
+    _fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP_V6" WL6 DROP6 || exit 1
+elif [[ -s "$SNAP_V6" ]] || host_has_usable_ipv6; then
+    # P1-18: an unusable IPv6 query used to fail loudly only when the
+    # v6 snapshot was non-empty. With an empty snapshot the script
+    # fell through to exit 0 without ever verifying the live v6
+    # state, although the host may have usable IPv6 (and live v6
+    # rules). Fail loudly whenever the v6 state could not be verified
+    # and there is something to verify: a non-empty snapshot, or a
+    # host with usable IPv6 addresses.
+    echo 'A-Box firewall restore: IPv6 state could not be verified (ip6tables unusable); IPv6 rules were NOT restored.' >&2
     exit 1
 fi
 exit 0

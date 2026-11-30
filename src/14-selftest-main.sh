@@ -1084,7 +1084,7 @@ PY_SELFTEST_TAR
     # failure cannot kill the self-test process.
     local _cf_old_version_file="${ABOX_CF_VERSION_FILE:-}" _cf_old_bin="${ABOX_CF_BIN:-}" _cf_old_owned="${ABOX_CF_OWNED_FILE:-}" _cf_old_arch="${SB_ARCH:-}" _cf_old_xray_arch="${XRAY_ARCH:-}" _cf_old_hy2_arch="${HY2_ARCH:-}" _cf_old_unit_dir="${ABOX_CF_UNIT_DIR:-}" _cf_old_init="${INIT_SYS:-}"
     local _cf_ddr="$tmp/cf-ddr" _cf_bin_dir="$tmp/cf-bin" _cf_units="$tmp/cf-units" _cf_log="$tmp/cf-curl.log" _cf_restart_log="$tmp/cf-restarts.log"
-    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch=''
+    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch='' _cf_fixture_a_sha='' _cf_saved_trusted=''
     mkdir -p "$_cf_ddr" "$_cf_bin_dir" "$_cf_units" || { echo 'FAIL: cf test dirs'; failures=$((failures + 1)); }
     : > "$_cf_log"; : > "$_cf_restart_log"
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
@@ -1208,9 +1208,21 @@ PY_SELFTEST_TAR
     { _cf_effective_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf effective target must fail on a malformed file'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S5: no override -> install the pin; a plain install never self-records.
+    # Q6-S5: the install must prove byte integrity, not just plumbing.
+    # The trust entry is fixture A's REAL digest (computed with the real
+    # sha256sum), the sha stub is unset so the real sha256sum runs, and a
+    # second fixture B printing the same version must then fail at cf_sha
+    # without touching the installed binary or target.
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
     _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_MIRROR_SERVE=''
+    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
+    eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
+    _cf_trusted_sha256() {
+        if [[ "${1:-}:${2:-}" == "2026.10.2:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
+        _cf_trusted_sha256_prod "$1" "$2"
+    }
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA=''; _CF_STUB_MIRROR_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install of the pin must succeed'; failures=$((failures + 1)); }
@@ -1222,6 +1234,27 @@ PY_SELFTEST_TAR
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall at the pin must succeed'; failures=$((failures + 1)); }
     [[ "$(wc -l < "$_cf_log")" == "$_cf_n" ]] || { echo 'FAIL: cf reinstall at the pin must not download'; failures=$((failures + 1)); }
+    # S5c: a different fixture printing the same version must fail at
+    # cf_sha and leave the installed binary and target untouched: the
+    # gate compares REAL bytes against the trust entry, not a stub.
+    # (An older binary is staged first so the install actually
+    # downloads B: with the pin already installed, install_cloudflared
+    # early-returns and B would never reach the sha gate.)
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2-B" '2026.10.2' || { echo 'FAIL: cf fixture B 2026.10.2'; failures=$((failures + 1)); }
+    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
+    _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'SHA256'* ]] || { echo 'FAIL: cf fixture B refusal must name the SHA256 check (cf_sha)'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
+    # Restore the production trust table before the mirror/upgrade tests
+    # below, which rely on the vetted pin/112 digests.
+    eval "$_cf_saved_trusted"
+    unset -f _cf_trusted_sha256_prod
+    _CF_STUB_SHA="$_cf_pin_sha"
     # S5b: a mirror asset that passes the SHA gate is used without a direct download.
     rm -f "$ABOX_CF_BIN"
     _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SERVE=''

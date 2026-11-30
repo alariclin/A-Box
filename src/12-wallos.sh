@@ -6702,7 +6702,7 @@ other_protocols_menu() {
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
-    local op_choice select_prompt _xhttp_choice
+    local op_choice select_prompt _xhttp_choice _xhttp_needs_pause
     case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
@@ -6720,6 +6720,11 @@ other_protocols_menu() {
            # (Reality SNI flow, network xhttp, security reality,
            # mode auto, path /xhttp); CDN Full-strict is a structural
            # entry only and never deploys (no CF-managed domain).
+           # Q5-4: the trailing pause below must run only when a deploy
+           # actually produced a result to acknowledge. A failed deploy
+           # already pauses on the failure branch, and Back / empty
+           # input / EOF have no result, so they must not pause.
+           _xhttp_needs_pause=0
            while true; do
            clear
            msg "${CYAN}======================================================================${NC}"
@@ -6730,13 +6735,13 @@ other_protocols_menu() {
            read -r -p "$(tr_msg xhttp_menu_prompt)" _xhttp_choice || break
            _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
            case "$_xhttp_choice" in
-               1) deploy_xray XHTTP || pause_return; break ;;
-               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return ;;
+               1) if deploy_xray XHTTP; then _xhttp_needs_pause=1; else pause_return; fi; break ;;
+               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return; _xhttp_needs_pause=0 ;;
                0|"") break ;;
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac
            done
-           pause_return ;;
+           [[ "$_xhttp_needs_pause" == 1 ]] && pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac

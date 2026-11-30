@@ -694,6 +694,9 @@ firewalld_port_state() {
     local spec proto="$2" scope="${3:-runtime}" zone="${4:-}" fw_spec rc
     spec=$(normalize_port_spec "$1") || return 2
     [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    # M3-B2 (P1-15): an unknown scope is an error (rc 2), never the
+    # runtime branch: a bad scope used to return the runtime answer.
+    [[ "$scope" == runtime || "$scope" == permanent ]] || return 2
     fw_spec=$(port_spec_for_firewalld "$spec") || return 2
     command -v firewall-cmd >/dev/null 2>&1 || return 2
     firewall-cmd --state >/dev/null 2>&1 || return 2
@@ -717,7 +720,7 @@ firewalld_port_state() {
 # whole spec is already allowed. Returns 2 when the current port list
 # cannot be determined, so callers die instead of recording blindly.
 firewalld_uncovered_port_specs() {
-    local spec proto="$2" scope="$3" zone="${4:-}" lo hi out item pfx a b line
+    local spec proto="$2" scope="$3" zone="${4:-}" lo hi out item pfx a b line _sorted=''
     local -a covered=() merged=()
     local cur_lo cur_hi m_lo m_hi c_lo c_hi cursor u_hi
     spec=$(normalize_port_spec "$1") || return 2
@@ -746,6 +749,11 @@ firewalld_uncovered_port_specs() {
         (( 10#$a <= 10#$b )) || return 2
         covered+=("$a $b")
     done
+    # M3-B2 (P0-3): a failed sort must fail the query, never silently
+    # yield an empty merge that reports the whole spec uncovered (and
+    # gets it added a second time). Capture the sort output and its rc
+    # instead of consuming it through a process substitution.
+    _sorted=$(printf '%s\n' "${covered[@]}" | LC_ALL=C sort -t' ' -k1,1n -k2,2n) || return 2
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         read -r m_lo m_hi <<< "$line"
@@ -755,7 +763,7 @@ firewalld_uncovered_port_specs() {
         else
             merged+=("$cur_lo $cur_hi"); cur_lo="$m_lo"; cur_hi="$m_hi"
         fi
-    done < <(printf '%s\n' "${covered[@]}" | sort -t' ' -k1,1n -k2,2n)
+    done <<< "$_sorted"
     [[ -n "${cur_lo:-}" ]] && merged+=("$cur_lo $cur_hi")
     cursor="$lo"
     for line in "${merged[@]}"; do
@@ -772,10 +780,83 @@ firewalld_uncovered_port_specs() {
         if (( 10#$cursor == 10#$hi )); then printf '%s\n' "$cursor"; else printf '%s:%s\n' "$cursor" "$hi"; fi
     fi
 }
+# M3-B2 (P0-4): remove every live firewalld port token fully contained
+# in $1/$2 (scope $3, zone $4, exact-token removal). firewalld coalesces
+# ranges, so removing only the record's exact token can leave a live
+# subrange behind while the caller believes the spec is gone. A live
+# token that merely overlaps the spec but extends beyond it is NOT
+# removed (it may carry foreign allowances) -- the caller must fail
+# and keep the record instead. Returns 1 when the port list cannot be
+# determined or a contained token cannot be removed.
+_firewalld_remove_overlapping_ports() {
+    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args
+    spec=$(normalize_port_spec "$1") || return 1
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 1
+    [[ "$scope" == runtime || "$scope" == permanent ]] || return 1
+    [[ -n "$zone" ]] || return 1
+    if [[ "$spec" == *:* ]]; then lo="${spec%%:*}"; hi="${spec##*:}"; else lo="$spec"; hi="$spec"; fi
+    if [[ "$scope" == permanent ]]; then
+        out=$(firewalld_cmd_zone "$zone" --permanent --list-ports 2>/dev/null) || return 1
+    else
+        out=$(firewalld_cmd_zone "$zone" --list-ports 2>/dev/null) || return 1
+    fi
+    for item in $out; do
+        [[ "$item" == */"$proto" ]] || continue
+        pfx="${item%/*}"
+        if [[ "$pfx" == *-* ]]; then a="${pfx%%-*}"; b="${pfx##*-}"; else a="$pfx"; b="$pfx"; fi
+        [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 1
+        (( 10#$b < 10#$lo || 10#$a > 10#$hi )) && continue
+        # Partial overlap beyond the record: refuse, do not delete
+        # foreign allowance.
+        (( 10#$a >= 10#$lo && 10#$b <= 10#$hi )) || return 1
+        _args=(--remove-port="${item}")
+        [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
+        command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+# M3-B2 (P1-4): roll back firewalld runtime additions made by allowPort:
+# remove each recorded runtime subrange and forget its record only after
+# removal succeeded AND absence is confirmed. Returns 1 when any
+# subrange could not be rolled back (caller reports it, never swallows).
+_allowport_firewalld_rollback_runtime() {
+    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
+    shift 2
+    for _sub in "$@"; do
+        _rrc=0
+        firewalld_cmd_zone "$zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
+        firewalld_port_state "$_sub" "$type" runtime "$zone"; _sirc=$?
+        if (( _rrc == 0 && _sirc == 1 )); then
+            forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" runtime >/dev/null 2>&1 || _rb_failed=1
+        else
+            _rb_failed=1
+        fi
+    done
+    return "$_rb_failed"
+}
+
+# M3-B2 (P1-4): permanent counterpart of the runtime rollback above.
+_allowport_firewalld_rollback_permanent() {
+    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
+    shift 2
+    for _sub in "$@"; do
+        _rrc=0
+        firewalld_cmd_zone "$zone" --permanent --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
+        firewalld_port_state "$_sub" "$type" permanent "$zone"; _sirc=$?
+        if (( _rrc == 0 && _sirc == 1 )); then
+            forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" permanent >/dev/null 2>&1 || _rb_failed=1
+        else
+            _rb_failed=1
+        fi
+    done
+    return "$_rb_failed"
+}
+
 remove_native_firewall_rules() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
-    local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp
+    local backend spec proto scope zone extra fw_spec any_failed=0 record_failed tmp _rzone='' _unc=''
     tmp=$(mktemp "$ABOX_DIR/.firewall-native.remaining.XXXXXX") || return 1
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
@@ -792,14 +873,35 @@ remove_native_firewall_rules() {
                 fw_spec=$(port_spec_for_firewalld "$spec" 2>/dev/null || true)
                 if [[ -z "$fw_spec" ]] || ! command -v firewall-cmd >/dev/null 2>&1 || ! firewall-cmd --state >/dev/null 2>&1; then
                     record_failed=1
-                elif [[ "$scope" == runtime ]]; then
-                    if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; else firewalld_cmd --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; fi
-                    firewalld_port_state "$spec" "$proto" runtime "$zone"
-                    [[ $? == 1 ]] || record_failed=1
-                elif [[ "$scope" == permanent ]]; then
-                    if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --permanent --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; else firewalld_cmd --permanent --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true; fi
-                    firewalld_port_state "$spec" "$proto" permanent "$zone"
-                    [[ $? == 1 ]] || record_failed=1
+                elif [[ "$scope" == runtime || "$scope" == permanent ]]; then
+                    # M3-B2 (P0-5): pin the zone ONCE for this record.
+                    # Resolving it separately for removal and
+                    # verification lets a mid-operation default-zone
+                    # change verify a different zone than the one
+                    # mutated (removal fails in A, verification
+                    # passes in B, record forgotten, A still open).
+                    _rzone="$zone"
+                    if [[ -z "$_rzone" ]]; then
+                        _rzone=$(firewalld_zone_for_abox 2>/dev/null) || _rzone=''
+                    fi
+                    if [[ -z "$_rzone" ]]; then
+                        record_failed=1
+                    else
+                        # M3-B2 (P0-4): remove every live token fully
+                        # contained in the record (firewalld coalesces
+                        # ranges, so the exact token may not exist
+                        # while a subrange is still allowed), then
+                        # verify the WHOLE spec is uncovered -- an
+                        # exact-token query can report absent while a
+                        # subrange is still live.
+                        _firewalld_remove_overlapping_ports "$spec" "$proto" "$scope" "$_rzone" || record_failed=1
+                        if [[ "$record_failed" == 0 ]]; then
+                            _unc=$(firewalld_uncovered_port_specs "$spec" "$proto" "$scope" "$_rzone" 2>/dev/null) || record_failed=1
+                            if [[ "$record_failed" == 0 ]]; then
+                                [[ "$_unc" == "$spec" ]] || record_failed=1
+                            fi
+                        fi
+                    fi
                 else
                     record_failed=1
                 fi
@@ -936,8 +1038,8 @@ remove_abox_native_firewall_rule() {
             # is rejected BEFORE anything is deleted; pass 2 then
             # deletes, verifies and forgets each selected record by
             # its own spec/zone/scope. No overlap -> idempotent success.
-            local _req_lo _req_hi _lo _hi _rec _sirc _record_fw_spec
-            local -a _selected=() _args=()
+            local _req_lo _req_hi _lo _hi _rec _sirc _rzone2='' _unc2=''
+            local -a _selected=()
             _req_lo=${spec%%:*}; _req_hi=${spec##*:}
             _req_lo=$((10#$_req_lo)); _req_hi=$((10#$_req_hi))
             while IFS='|' read -r _backend _spec _proto _scope _zone _extra || [[ -n "$_backend$_spec$_proto$_scope$_zone$_extra" ]]; do
@@ -969,23 +1071,29 @@ remove_abox_native_firewall_rule() {
             for _rec in "${_selected[@]}"; do
                 IFS='|' read -r _spec _scope _zone <<< "$_rec"
                 firewall-cmd --state >/dev/null 2>&1 || return 1
-                _record_fw_spec=$(port_spec_for_firewalld "$_spec") || return 1
-                _args=("--remove-port=${_record_fw_spec}/${proto}")
-                if [[ "$_scope" == permanent ]]; then
-                    _args=(--permanent "${_args[@]}")
+                # M3-B2 (P0-4/P0-5): pin the zone once and remove every
+                # live token fully contained in the record, then verify
+                # the whole record spec is uncovered (an exact-token
+                # query can report absent while a subrange is live).
+                _rzone2="$_zone"
+                if [[ -z "$_rzone2" ]]; then
+                    _rzone2=$(firewalld_zone_for_abox 2>/dev/null) || _rzone2=''
                 fi
-                if [[ -n "$_zone" ]]; then
-                    firewall-cmd --zone="$_zone" "${_args[@]}" >/dev/null 2>&1 || true
-                else
-                    firewalld_cmd "${_args[@]}" >/dev/null 2>&1 || true
+                if [[ -z "$_rzone2" ]]; then
+                    failed=1
+                    continue
                 fi
-                if firewalld_port_state "$_spec" "$proto" "$_scope" "$_zone"; then
-                    _sirc=0
-                else
-                    _sirc=$?
+                if ! _firewalld_remove_overlapping_ports "$_spec" "$proto" "$_scope" "$_rzone2"; then
+                    failed=1
+                    continue
                 fi
-                if (( _sirc == 1 )); then
-                    forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                _unc2=''
+                if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
+                    if [[ "$_unc2" == "$_spec" ]]; then
+                        forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                    else
+                        failed=1
+                    fi
                 else
                     failed=1
                 fi
@@ -1042,6 +1150,11 @@ apply_native_firewall_rules_from_state() {
     [[ -n "$backend_out" && "$backend_out" != 'nftables-unsupported' ]] || return 1
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
+        # M3-B2 (P1-7): a record belongs to exactly one backend. Restoring
+        # a firewalld record while ufw is selected (or vice versa) would
+        # apply the rule to another manager and still report success.
+        # Refuse foreign-backend records instead of applying them.
+        if [[ "$backend" != "$backend_out" ]]; then failed=1; continue; fi
         case "$backend" in
             ufw)
                 if ! command -v ufw >/dev/null 2>&1; then failed=1; continue; fi
@@ -1139,7 +1252,7 @@ iptables_rule_check() {
 # F12: removed zero-call restore_iptables_saved_snapshot (duplicate dead code)
 
 allowPort() {
-    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
+    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 added_permanent=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
     local _before_counts='' _before_c4=0 _before_c6=0
     local -a _uncovered_runtime=() _uncovered_permanent=()
     spec=$(normalize_port_spec "$raw_port") || die "$(tprintf fw2_bad_port "$raw_port")"
@@ -1307,7 +1420,17 @@ allowPort() {
                 fi
             fi
             if [[ "$permanent" == 0 ]]; then
-                _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone") || die "$(tr_msg fw2_fwd_perm_q)"
+                # M3-B2 (P1-4a): a permanent-planning failure must roll
+                # back the runtime opening (and its record) added above
+                # before dying -- the old `|| die` left both behind.
+                if ! _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone"); then
+                    if [[ "$added_runtime" == 1 ]]; then
+                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}"; then
+                            msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                        fi
+                    fi
+                    die "$(tr_msg fw2_fwd_perm_q)"
+                fi
                 _uncovered_permanent=()
                 while IFS= read -r _sub; do [[ -n "$_sub" ]] && _uncovered_permanent+=("$_sub"); done <<< "$_uncovered_out"
                 if (( ${#_uncovered_permanent[@]} == 0 )); then die "$(tr_msg fw2_fwd_perm_q)"; fi
@@ -1334,6 +1457,7 @@ allowPort() {
                     fi
                     die "$(tprintf fw2_fwd_perm_add "${fw_spec}/${type}")"
                 fi
+                added_permanent=1
                 _rec_failed=0
                 for _sub in "${_uncovered_permanent[@]}"; do
                     record_native_firewall_rule firewalld "$_sub" "$type" permanent "$_zone" || { _rec_failed=1; break; }
@@ -1382,8 +1506,36 @@ allowPort() {
                     die "$(tr_msg fw2_fwd_perm_record)"
                 fi
             fi
-            firewalld_port_state "$spec" "$type" runtime "$_zone" || die "$(tr_msg fw2_fwd_runtime_verify)"
-            firewalld_port_state "$spec" "$type" permanent "$_zone" || die "$(tr_msg fw2_fwd_perm_verify)"
+            # M3-B2 (P1-4b): a final-verification failure must roll back
+            # BOTH openings (and their records) added by this call before
+            # dying -- the old `|| die` left live openings and records
+            # behind while reporting failure.
+            if ! firewalld_port_state "$spec" "$type" runtime "$_zone"; then
+                _rb_failed=0
+                if [[ "$added_runtime" == 1 ]]; then
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                fi
+                if [[ "$added_permanent" == 1 ]]; then
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                fi
+                if (( _rb_failed == 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                fi
+                die "$(tr_msg fw2_fwd_runtime_verify)"
+            fi
+            if ! firewalld_port_state "$spec" "$type" permanent "$_zone"; then
+                _rb_failed=0
+                if [[ "$added_runtime" == 1 ]]; then
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                fi
+                if [[ "$added_permanent" == 1 ]]; then
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                fi
+                if (( _rb_failed == 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
+                fi
+                die "$(tr_msg fw2_fwd_perm_verify)"
+            fi
             return 0
             ;;
     esac

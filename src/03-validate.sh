@@ -173,6 +173,59 @@ valid_port() {
     (( 10#$normalized >= 1 ))
 }
 
+# R4-22: generic EXIT-trap forwarder (same pattern as the SNI
+# _sni_auto_fwd_exit in src/11, but shared by any renderer that must
+# restore a caller's EXIT trap). A renderer cannot reinstall the
+# caller's EXIT trap directly in its RETURN trap: in a $( ) capture
+# subshell the restored trap would fire at subshell exit and run the
+# caller's cleanup while the caller is still using it (the L11
+# failure that once deleted the self-test tmp mid-run). The RETURN
+# trap therefore pushes the saved trap text onto _CDN_EXIT_STACK and
+# installs _cdn_fwd_exit, which decides at SHELL-EXIT time, when the
+# redirection is undone and stdout is the capture pipe again for $( )
+# but still a file/terminal for a plain subshell. The index is baked
+# into the installed trap body so sequential calls nest correctly: a
+# forwarder whose saved text is itself an earlier forwarder chains by
+# index (the case in _cdn_fwd_exit).
+_CDN_EXIT_STACK=()
+_CDN_EXIT_STACK_N=0
+_cdn_fwd_exit() {
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    trap - EXIT
+    [[ -n "$_idx" ]] || return 0
+    _t="${_CDN_EXIT_STACK[$_idx]:-}"
+    [[ -n "$_t" ]] || return 0
+    # A command-substitution subshell exits with stdout a pipe: the
+    # caller's EXIT action must not run there (its output would pollute
+    # the capture, and a cleanup action would delete the caller's temp
+    # state while the caller is still using it).
+    [[ ! -p /dev/stdout ]] || return 0
+    _c="${_t#trap -- }"
+    _c="${_c% *}"
+    # Chain explicitly through a nested forwarder with the rc preserved;
+    # other actions run exactly as saved (R3-15 double-eval pattern: a
+    # trap reinstalled during exit never re-fires, so execute it).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_cdn_fwd_exit 1' EXIT`), so the case must match the
+    # quoted form too; appending the rc after the closing quote still
+    # chains correctly through the double-eval below.
+    case "$_c" in
+        _cdn_fwd_exit\ *|"'_cdn_fwd_exit"\ *) _c="$_c $_rc" ;;
+    esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
+    (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
+    eval "eval $_c" || true
+}
+_cdn_install_fwd_exit() {
+    # $1 = _CDN_EXIT_STACK index of the saved caller EXIT trap.
+    trap "_cdn_fwd_exit $1" EXIT
+}
+
 valid_canonical_port() {
     local input="${1:-}"
     valid_port "$input" || return 1

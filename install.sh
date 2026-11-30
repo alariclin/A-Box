@@ -13315,6 +13315,59 @@ valid_port() {
     (( 10#$normalized >= 1 ))
 }
 
+# R4-22: generic EXIT-trap forwarder (same pattern as the SNI
+# _sni_auto_fwd_exit in src/11, but shared by any renderer that must
+# restore a caller's EXIT trap). A renderer cannot reinstall the
+# caller's EXIT trap directly in its RETURN trap: in a $( ) capture
+# subshell the restored trap would fire at subshell exit and run the
+# caller's cleanup while the caller is still using it (the L11
+# failure that once deleted the self-test tmp mid-run). The RETURN
+# trap therefore pushes the saved trap text onto _CDN_EXIT_STACK and
+# installs _cdn_fwd_exit, which decides at SHELL-EXIT time, when the
+# redirection is undone and stdout is the capture pipe again for $( )
+# but still a file/terminal for a plain subshell. The index is baked
+# into the installed trap body so sequential calls nest correctly: a
+# forwarder whose saved text is itself an earlier forwarder chains by
+# index (the case in _cdn_fwd_exit).
+_CDN_EXIT_STACK=()
+_CDN_EXIT_STACK_N=0
+_cdn_fwd_exit() {
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    trap - EXIT
+    [[ -n "$_idx" ]] || return 0
+    _t="${_CDN_EXIT_STACK[$_idx]:-}"
+    [[ -n "$_t" ]] || return 0
+    # A command-substitution subshell exits with stdout a pipe: the
+    # caller's EXIT action must not run there (its output would pollute
+    # the capture, and a cleanup action would delete the caller's temp
+    # state while the caller is still using it).
+    [[ ! -p /dev/stdout ]] || return 0
+    _c="${_t#trap -- }"
+    _c="${_c% *}"
+    # Chain explicitly through a nested forwarder with the rc preserved;
+    # other actions run exactly as saved (R3-15 double-eval pattern: a
+    # trap reinstalled during exit never re-fires, so execute it).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_cdn_fwd_exit 1' EXIT`), so the case must match the
+    # quoted form too; appending the rc after the closing quote still
+    # chains correctly through the double-eval below.
+    case "$_c" in
+        _cdn_fwd_exit\ *|"'_cdn_fwd_exit"\ *) _c="$_c $_rc" ;;
+    esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
+    (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
+    eval "eval $_c" || true
+}
+_cdn_install_fwd_exit() {
+    # $1 = _CDN_EXIT_STACK index of the saved caller EXIT trap.
+    trap "_cdn_fwd_exit $1" EXIT
+}
+
 valid_canonical_port() {
     local input="${1:-}"
     valid_port "$input" || return 1
@@ -32524,7 +32577,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask
+    local tmp_out _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -32535,16 +32589,56 @@ abox_render_xhttp_cdn_inbound() {
     if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
         port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
     fi
-    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: install the interruption traps BEFORE creating any temp
+    # file, so a TERM landing in the creation window cannot leak one.
+    # The trap bodies use ${var:-} guards, so they are safe before
+    # tmp_out / the snapshots exist. The EXIT trap removes the temps
+    # and runs the caller's saved EXIT action through the _cdn_fwd_exit
+    # forwarder (src/03: it skips in a $( ) capture subshell, where
+    # stdout is a pipe, and executes at a real shell exit); the RETURN
+    # trap clears the EXIT trap, installs the forwarder for normal
+    # return, and reinstalls the caller's RETURN trap (a RETURN trap
+    # only fires on a function return, so restoring it here cannot fire
+    # it early). The caller's INT/TERM traps are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    # R4-20: bind the published inbound to the validated bytes. The
+    # inbound used to publish only the cert/key PATH strings, so a
+    # later swap of the files changed the served bytes without any
+    # re-validation (the check and the use held no shared content
+    # identity). Snapshot FIRST: copy the files to protected (0600)
+    # temp files, validate the SNAPSHOT pair, and render from the
+    # snapshots with jq --rawfile. That closes three gaps at once:
+    # (1) a swap between validation and the read can no longer publish
+    # unvalidated content -- the validated bytes and the rendered
+    # bytes are the same snapshot; (2) the private key never appears
+    # in jq's argv (process inspection / tracing); (3) --rawfile
+    # preserves the exact bytes (a $(cat) read would strip trailing
+    # newlines). The published artifact then carries the validated
+    # generation and no later path swap can change what is served.
+    # The files are read here, not by Xray at load time. The snapshots
+    # hold private-key material: they are removed by the traps above
+    # on every exit path and explicitly after a successful install.
+    cert_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
+    cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
+    [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_snap" "$key_snap"; then
+        printf 'xhttp-cdn: certificate validation failed for %s / %s\n' "$cert" "$key" >&2
+        return 1
+    fi
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
         --arg listen "$listen" \
         --argjson port "$((10#$port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
-        --arg cert "$cert" \
-        --arg key "$key" \
+        --rawfile cert_pem "$cert_snap" \
+        --rawfile key_pem "$key_snap" \
         --arg path "$path" \
         --arg alpn "$alpn" \
         '{
@@ -32553,7 +32647,7 @@ abox_render_xhttp_cdn_inbound() {
           streamSettings:{
             network:"xhttp", security:"tls",
             xhttpSettings:{mode:"packet-up", path:$path},
-            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+            tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
@@ -32562,6 +32656,9 @@ abox_render_xhttp_cdn_inbound() {
     [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    # Snapshots hold private-key material: remove them now (the traps
+    # above also remove them on every other exit path).
+    rm -f -- "$cert_snap" "$key_snap" 2>/dev/null || true
     umask "$_umask"
     return 0
 }
@@ -62740,7 +62837,7 @@ sni_build_diverse_candidate_pool() {
 # body) so sequential calls in one shell nest correctly: a forwarder
 # whose saved text is itself an earlier forwarder chains by index.
 _sni_auto_fwd_exit() {
-    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c=''
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
     trap - EXIT
     [[ -n "$_idx" ]] || return 0
     _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
@@ -62754,10 +62851,19 @@ _sni_auto_fwd_exit() {
     _c="${_c% *}"
     # Chain explicitly through a nested forwarder with the rc preserved;
     # other actions run exactly as saved (R3-15 double-eval pattern).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_sni_auto_fwd_exit 1' EXIT`), so the case must match
+    # the quoted form too.
     case "$_c" in
-        _sni_auto_fwd_exit\ *) _c="$_c $_rc" ;;
+        _sni_auto_fwd_exit\ *|"'_sni_auto_fwd_exit"\ *) _c="$_c $_rc" ;;
     esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
     eval "eval $_c" || true
 }
 _sni_auto_install_fwd_exit() {
@@ -78781,7 +78887,7 @@ abox_render_xhttp_cdn_client() {
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
-    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN'
+    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json> [profile] [origin] [leaf-cert]\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
@@ -78816,6 +78922,18 @@ abox_render_xhttp_cdn_client() {
         *) printf 'xhttp-cdn: unknown profile: %s\n' "$profile" >&2; return 1 ;;
     esac
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: interruption cleanup -- same pattern as
+    # abox_render_xhttp_cdn_inbound, installed BEFORE the temp file is
+    # created so a TERM in the creation window cannot leak it. The EXIT
+    # trap removes the temp and runs the caller's saved EXIT action
+    # through the _cdn_fwd_exit forwarder (src/03); the RETURN trap
+    # clears it, installs the forwarder for normal return, and
+    # reinstalls the caller's RETURN trap. The caller's INT/TERM traps
+    # are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
@@ -78850,10 +78968,19 @@ abox_render_xhttp_cdn_client() {
     # The link path segment is the URL-encoded path (only "/" is encoded;
     # the path validator above already excludes query/fragment characters).
     link_path="${path//\//%2F}"
+    # R4-17: the JSON pins the leaf (pinnedPeerCertSha256) but the
+    # standalone URI printed below carried no pin, so importing the
+    # URI alone silently dropped the pin requirement (fail-open
+    # export). Carry the same pin in the URI as pinSHA256 -- the
+    # codebase's established pin parameter (cf. the Hy2 share links)
+    # -- so the URI and the JSON enforce the same leaf. When there is
+    # no pin (cdn profile) no parameter is emitted.
+    local pin_param=''
+    [[ -n "$pin" ]] && pin_param="&pinSHA256=$pin"
     # R4-23(c): a failed final stdout write must propagate, not report
     # success with an undelivered link.
-    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#%s\n' \
-        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$fragment" || return 1
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up%s#%s\n' \
+        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
     return 0
 }
 
@@ -84787,10 +84914,10 @@ EOF_SELFTEST_IPT
             || { echo 'FAIL: CDN direct pin must be 64 hex chars'; failures=$((failures + 1)); }
         jq -e '.outbounds[0].streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN direct client must carry no insecure fields'; failures=$((failures + 1)); }
-        case "$_cdn_direct_link" in
-            'vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN-DIRECT-ORIGIN-TEST') ;;
-            *) echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); ;;
-        esac
+        # R4-17: the direct link must carry the same pin as the JSON
+        # (pinSHA256, equal to the independently computed DER hash).
+        _cdn_direct_expected="vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up&pinSHA256=${_cdn_pin}#XHTTP-CDN-DIRECT-ORIGIN-TEST"
+        [[ "$_cdn_direct_link" == "$_cdn_direct_expected" ]] || { echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); }
         # Fail closed: cdn + pin request conflicts, unknown profile refused,
         # direct with a missing leaf file refused — none may publish a file.
         rm -f "$_cdn_tmp/refused.json"

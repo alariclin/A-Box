@@ -884,7 +884,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask
+    local tmp_out _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -895,16 +896,56 @@ abox_render_xhttp_cdn_inbound() {
     if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
         port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
     fi
-    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: install the interruption traps BEFORE creating any temp
+    # file, so a TERM landing in the creation window cannot leak one.
+    # The trap bodies use ${var:-} guards, so they are safe before
+    # tmp_out / the snapshots exist. The EXIT trap removes the temps
+    # and runs the caller's saved EXIT action through the _cdn_fwd_exit
+    # forwarder (src/03: it skips in a $( ) capture subshell, where
+    # stdout is a pipe, and executes at a real shell exit); the RETURN
+    # trap clears the EXIT trap, installs the forwarder for normal
+    # return, and reinstalls the caller's RETURN trap (a RETURN trap
+    # only fires on a function return, so restoring it here cannot fire
+    # it early). The caller's INT/TERM traps are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    # R4-20: bind the published inbound to the validated bytes. The
+    # inbound used to publish only the cert/key PATH strings, so a
+    # later swap of the files changed the served bytes without any
+    # re-validation (the check and the use held no shared content
+    # identity). Snapshot FIRST: copy the files to protected (0600)
+    # temp files, validate the SNAPSHOT pair, and render from the
+    # snapshots with jq --rawfile. That closes three gaps at once:
+    # (1) a swap between validation and the read can no longer publish
+    # unvalidated content -- the validated bytes and the rendered
+    # bytes are the same snapshot; (2) the private key never appears
+    # in jq's argv (process inspection / tracing); (3) --rawfile
+    # preserves the exact bytes (a $(cat) read would strip trailing
+    # newlines). The published artifact then carries the validated
+    # generation and no later path swap can change what is served.
+    # The files are read here, not by Xray at load time. The snapshots
+    # hold private-key material: they are removed by the traps above
+    # on every exit path and explicitly after a successful install.
+    cert_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
+    cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
+    [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_snap" "$key_snap"; then
+        printf 'xhttp-cdn: certificate validation failed for %s / %s\n' "$cert" "$key" >&2
+        return 1
+    fi
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
         --arg listen "$listen" \
         --argjson port "$((10#$port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
-        --arg cert "$cert" \
-        --arg key "$key" \
+        --rawfile cert_pem "$cert_snap" \
+        --rawfile key_pem "$key_snap" \
         --arg path "$path" \
         --arg alpn "$alpn" \
         '{
@@ -913,7 +954,7 @@ abox_render_xhttp_cdn_inbound() {
           streamSettings:{
             network:"xhttp", security:"tls",
             xhttpSettings:{mode:"packet-up", path:$path},
-            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+            tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
@@ -922,6 +963,9 @@ abox_render_xhttp_cdn_inbound() {
     [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    # Snapshots hold private-key material: remove them now (the traps
+    # above also remove them on every other exit path).
+    rm -f -- "$cert_snap" "$key_snap" 2>/dev/null || true
     umask "$_umask"
     return 0
 }

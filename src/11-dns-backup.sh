@@ -1540,7 +1540,7 @@ sni_build_diverse_candidate_pool() {
 # body) so sequential calls in one shell nest correctly: a forwarder
 # whose saved text is itself an earlier forwarder chains by index.
 _sni_auto_fwd_exit() {
-    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c=''
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
     trap - EXIT
     [[ -n "$_idx" ]] || return 0
     _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
@@ -1554,10 +1554,19 @@ _sni_auto_fwd_exit() {
     _c="${_c% *}"
     # Chain explicitly through a nested forwarder with the rc preserved;
     # other actions run exactly as saved (R3-15 double-eval pattern).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_sni_auto_fwd_exit 1' EXIT`), so the case must match
+    # the quoted form too.
     case "$_c" in
-        _sni_auto_fwd_exit\ *) _c="$_c $_rc" ;;
+        _sni_auto_fwd_exit\ *|"'_sni_auto_fwd_exit"\ *) _c="$_c $_rc" ;;
     esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
     (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
     eval "eval $_c" || true
 }
 _sni_auto_install_fwd_exit() {

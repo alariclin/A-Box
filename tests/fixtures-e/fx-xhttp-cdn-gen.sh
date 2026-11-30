@@ -127,6 +127,8 @@ fx_mk_expired_cert "$DOMAIN_FX" "$TMP/exp-cert.pem" "$TMP/exp-key.pem" || { prin
 openssl x509 -in "$TMP/exp-cert.pem" -noout -checkend 0 >/dev/null 2>&1 && { printf 'SETUP: expired cert is not expired\n' >&2; exit 2; }
 
 # --- Extract the REAL functions from the built install.sh.
+fx_extract_func "$INSTALL_SH" _cdn_fwd_exit "$TMP/cdnfwd.sh" || exit 1
+fx_extract_func "$INSTALL_SH" _cdn_install_fwd_exit "$TMP/cdninstallfwd.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_inbound "$TMP/gen.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_client "$TMP/client.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_cdn_leaf_pin "$TMP/leafpin.sh" || exit 1
@@ -148,6 +150,13 @@ fx_extract_colors "$TMP/colors.sh" || exit 1
 {
     fx_msg_stub
     cat "$TMP/colors.sh" "$TMP/i18n.sh"
+    # R4-22 forwarder helpers + stack globals (top-level assignments
+    # in src/03, not extracted by fx_extract_func): the renderers'
+    # RETURN/EXIT traps call them. Without these, the RETURN trap
+    # clears this fixture's EXIT cleanup trap and never reinstalls
+    # the forwarder, so Xray leaks and the next run finds 2083 busy.
+    printf '%s\n' '_CDN_EXIT_STACK=()' '_CDN_EXIT_STACK_N=0'
+    cat "$TMP/cdnfwd.sh" "$TMP/cdninstallfwd.sh"
     cat "$TMP/valid_domain.sh" "$TMP/valid_decimal_upto.sh" "$TMP/valid_port.sh" "$TMP/is_reserved.sh" "$TMP/port_is_free.sh"
     cat "$TMP/valid_ip.sh" "$TMP/valid_ipv4.sh" "$TMP/valid_ipv6.sh"
     cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/covershost.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh"
@@ -182,8 +191,16 @@ else
     jq -e '.streamSettings.xhttpSettings.mode == "packet-up"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) xhttp mode must be packet-up'
     jq -e '.streamSettings.xhttpSettings.path == "/xhttp-cdn"' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) xhttp path must be /xhttp-cdn'
     jq -e '.streamSettings.tlsSettings.alpn == ["h2"]' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) ALPN must be [h2]'
-    jq -e --arg c "$TMP/ok-cert.pem" '.streamSettings.tlsSettings.certificates[0].certificateFile == $c' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) certificateFile must be the cert path'
-    jq -e --arg k "$TMP/ok-key.pem" '.streamSettings.tlsSettings.certificates[0].keyFile == $k' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) keyFile must be the key path'
+    # R4-20: the inbound must embed the validated bytes inline, not
+    # publish the mutable cert/key paths (a later swap of the files
+    # must not change the served bytes). The embedded content must
+    # equal the validated input files byte for byte.
+    # Byte-exact (jq -j adds no newline, so cmp proves the snapshot
+    # bytes are identical; a $(cat) expectation would strip trailing
+    # newlines and hide a difference).
+    jq -j '.streamSettings.tlsSettings.certificates[0].certificate[0]' "$TMP/cdn-inbound.json" | cmp -s - "$TMP/ok-cert.pem" || bad '(1) certificate must embed the validated cert bytes'
+    jq -j '.streamSettings.tlsSettings.certificates[0].key[0]' "$TMP/cdn-inbound.json" | cmp -s - "$TMP/ok-key.pem" || bad '(1) key must embed the validated key bytes'
+    jq -e '.streamSettings.tlsSettings.certificates[0] | (has("certificateFile") | not) and (has("keyFile") | not)' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) inbound must not publish mutable cert/key paths'
     jq -e '.sniffing.enabled == true' "$TMP/cdn-inbound.json" >/dev/null 2>&1 || bad '(1) sniffing must be enabled'
     [[ "$(stat -c %a "$TMP/cdn-inbound.json" 2>/dev/null)" == '600' ]] || bad '(1) inbound file must be 0600'
 fi

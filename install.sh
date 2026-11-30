@@ -11226,6 +11226,12 @@ tr_msg() {
         fa:vless_enc_enabled_xhttp_only) echo 'رمزگذاری بومی فعال شد: پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
         zh-tw:vless_enc_enabled_xhttp_only) echo '原生加密已啟用：XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
         ja:vless_enc_enabled_xhttp_only) echo 'ネイティブ暗号化を有効化しました：XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_rollback_failed) echo '原生加密回滚失败 (rollback failed)；恢复副本保留在：%s' ;;
+        en:vless_enc_rollback_failed) echo 'Native-encryption rollback failed; recovery backup kept at: %s' ;;
+        ru:vless_enc_rollback_failed) echo 'Откат нативного шифрования не выполнен (rollback failed); резервная копия для восстановления сохранена: %s' ;;
+        fa:vless_enc_rollback_failed) echo 'بازگشت رمزگذاری بومی ناموفق بود (rollback failed)؛ نسخه پشتیبان بازیابی در اینجا نگه داشته شد: %s' ;;
+        zh-tw:vless_enc_rollback_failed) echo '原生加密回滾失敗 (rollback failed)；恢復副本保留在：%s' ;;
+        ja:vless_enc_rollback_failed) echo 'ネイティブ暗号化のロールバックに失敗しました (rollback failed)。回復用バックアップを保持しています：%s' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -32552,6 +32558,25 @@ _vless_enc_build_inbounds() { # $1 = live config path
     jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
 }
 
+# Restore the pre-apply live config from a backup file (R5-07/R5-09).
+# On copy failure the backup is KEPT and an explicit rollback-failed
+# message names its path, so the caller never silently discards the only
+# byte-correct recovery copy. Returns 0 when the live config is restored
+# (backup removed), 1 otherwise.
+_vless_enc_restore_bak() { # $1=bak $2=cfg
+    local _bak="$1" _cfg="$2"
+    if [[ ! -f "$_bak" || -L "$_bak" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "${_bak:-unknown}")${NC}"
+        return 1
+    fi
+    if ! cp -a -- "$_bak" "$_cfg"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
+    rm -f -- "$_bak"
+    return 0
+}
+
 # Merge a JSON array of ENC inbounds into the live Xray config
 # (replacing any existing vision-enc/xhttp-enc entries), validate with
 # the core, and restart. $1 = config path, $2 = JSON array file.
@@ -32583,19 +32608,24 @@ _vless_enc_apply_inbounds() {
     fi
     rm -f -- "$_strip_file"
     if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
-        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
-    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1; }
     rm -f -- "$_tmp"
     # The service runs as abox-xray: a root:root 600 config is
     # unreadable to it (permission denied on start). Restore the
     # runtime read permission the deploy step sets; on failure put
     # the old (readable) config back.
     if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
-        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+    fi
+    # R5-07: the backup must survive until the restart is known good.
+    # The old code deleted it before restarting, so a restart failure
+    # left the new config on disk with no recovery copy.
+    if ! restart_service_soft xray >/dev/null 2>&1; then
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
     rm -f -- "$_bak"
-    restart_service_soft xray >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -32705,6 +32735,26 @@ allow_enc_tcp_if_present() {
     ( allowPort "$_port" tcp )       # last command: keep its exit code
 }
 
+# Roll back a partially applied enable (R5-13/R5-14/R5-17): undo the
+# firewall rules already added for the given ports, restore the
+# pre-apply live config from the snapshot, and restart so the running
+# service matches the restored file. Always returns 0: the caller's
+# original failure code is preserved by the caller, and a failed undo
+# must not mask it. A snapshot whose restore fails is kept by
+# _vless_enc_restore_bak with an explicit rollback-failed message.
+_vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
+    local _bak="$1"; shift
+    local _p
+    for _p in "$@"; do
+        [[ -n "$_p" ]] && remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1 || true
+    done
+    if [[ -n "$_bak" && -f "$_bak" ]]; then
+        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || true
+        restart_service_soft xray >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
 # .env flag + registries + subscription refresh. Prints the enabled
 # ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
@@ -32743,36 +32793,48 @@ vless_enc_enable() {
     fi
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    # R5-13/R5-14/R5-17: snapshot the live config BEFORE the apply, so
+    # any failure after the apply (readiness, firewall, finalization)
+    # can roll the applied config back. The apply keeps its own
+    # internal backup for failures inside the apply itself.
+    local _enc_bak='' _enc_rc=0
+    local -a _allowed_ports=()
+    _enc_bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || { rm -f -- "$_arr_file"; return 1; }
+    cp -a -- "$XRAY_SLOT_CFG" "$_enc_bak" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
     rm -f -- "$_arr_file"
     # R5-10: readiness gate, before any firewall opening or success
     # message: each built ENC port must be listening, owned by xray.
     local _ready_ports=()
     (( _has_vision_enc == 1 )) && _ready_ports+=("${VLESS_ENC_PORT:-}")
     (( _has_xhttp_enc == 1 )) && _ready_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
-    _vless_enc_ready "${_ready_ports[@]}" || return 1
+    _vless_enc_ready "${_ready_ports[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Firewall: TCP on the ENC ports actually built. A failure is no
     # longer best-effort: it returns non-zero and the success message
-    # below is never printed.
+    # below is never printed. A failure after the first port was
+    # allowed rolls that port's rule back too (R5-13 keeps the
+    # caller's exit code, e.g. 37).
     if (( _has_vision_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_PORT:-}")
     fi
     if (( _has_xhttp_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
     fi
     # R5-18: durable state, registry and publication failures are no
     # longer best-effort: any of them fails the enable.
     VLESS_ENC='1'
-    env_set_value VLESS_ENC '1' || return 1
-    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || return 1
-    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    env_set_value VLESS_ENC '1' || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
     local _t=''
     for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || return 1
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     done
-    refresh_subscription_after_deploy || return 1
+    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -32788,6 +32850,7 @@ vless_enc_enable() {
     else
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
+    rm -f -- "$_enc_bak"
     return 0
 }
 
@@ -32808,6 +32871,18 @@ vless_enc_disable() {
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
+    # R5-04/R5-16(A)/R5-17: disable must revoke the firewall rules the
+    # enable added for the saved ENC ports. Only numeric in-range ports
+    # are attempted (a stale non-numeric saved port names no rule the
+    # allow path could have opened); a failed removal refuses the
+    # disable instead of claiming it.
+    local _dp=''
+    for _dp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
+        [[ -n "$_dp" ]] || continue
+        [[ "$_dp" =~ ^[0-9]+$ ]] || continue
+        (( 10#$_dp >= 1 && 10#$_dp <= 65535 )) || continue
+        remove_abox_native_firewall_rule "$_dp" tcp || return 1
+    done
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
@@ -84494,12 +84569,14 @@ Authentication: ML-KEM-768, Post-Quantum
     _enc_ok_xhttp_only=$(tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
     [[ "$_enc_ok_xhttp_only" == *'XHTTP-ENC'* && "$_enc_ok_xhttp_only" != *'Vision-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_xhttp_only must mention XHTTP-ENC only'; failures=$((failures + 1)); }
     # R5-02/R5-20: both new keys render in all six languages.
-    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver=''
+    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver='' _enc_new_rb=''
     for _enc_new_lang in zh en ru fa zh-tw ja; do
         _enc_new_xonly=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
         _enc_new_unver=$(ABOX_LANG="$_enc_new_lang" tr_msg vless_enc_status_unverified 2>/dev/null)
+        _enc_new_rb=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_failed /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
         [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_rb" && "$_enc_new_rb" == *'/tmp/A-Box-xray-enc-bak.TEST'* ]] || { echo "FAIL: vless_enc_rollback_failed must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }

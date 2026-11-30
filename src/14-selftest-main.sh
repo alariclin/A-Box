@@ -2667,17 +2667,43 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
     # Opt-in build: both ENC inbounds appear with the pair descriptor
     # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
+    # Case one: both plain templates present -> two ENC inbounds. The
+    # plain xhttp template comes from an independent XHTTP-mode build
+    # (ALL is a 3-in-1 with no plain xhttp); no *-enc product goes
+    # into this fixture.
+    ( unset VLESS_ENC_DECRYPTION VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT
+      build_xray_config XHTTP "$tmp/xray/config-plain-xhttp.json"
+    ) || { echo 'FAIL: build plain XHTTP template fixture'; failures=$((failures + 1)); }
+
+    jq --slurpfile x "$tmp/xray/config-plain-xhttp.json" '
+        .inbounds = ([.inbounds[] | select(.tag == "vision")] +
+                     [$x[0].inbounds[] | select(.tag == "xhttp")])
+    ' "$tmp/xray/config-enc.json" > "$tmp/xray/config-live-both.json" ||
+        { echo 'FAIL: assemble live vision+xhttp template fixture'; failures=$((failures + 1)); }
+
     local _enc_arr=''
-    VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _enc_arr=$(_vless_enc_build_inbounds "$tmp/xray/config-enc.json") || { echo 'FAIL: _vless_enc_build_inbounds must build from a live config'; failures=$((failures + 1)); }
-    [[ "$(printf '%s' "$_enc_arr" | jq -e 'length == 2' 2>/dev/null)" == 'true' ]] || { echo 'FAIL: _vless_enc_build_inbounds must return both ENC inbounds'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].email == "vision-enc/main"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
-    printf '%s' "$_enc_arr" | jq -e '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.path == "/xhttp"' >/dev/null 2>&1 || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+    _enc_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-live-both.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from live vision+xhttp templates'; failures=$((failures + 1)); }
+
+    jq -e 'length == 2' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: two live templates must yield two ENC inbounds'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == $dec and .settings.clients[0].email == "vision-enc/main"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds vision-enc copy'; failures=$((failures + 1)); }
+    jq -e --arg dec "$_enc_dec" '.[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == $dec and .settings.clients[0].email == "xhttp-enc/main" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' <<<"$_enc_arr" >/dev/null || { echo 'FAIL: _vless_enc_build_inbounds xhttp-enc copy'; failures=$((failures + 1)); }
+
+    # Case two: the new 3-in-1 ALL has no plain xhttp, so even with
+    # both ENC ports set only vision-enc may come back. config-enc.json
+    # is reused deliberately: it also proves an existing xhttp-enc is
+    # not mistaken for a template.
+    local _enc_all_arr=''
+    _enc_all_arr=$(VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 _vless_enc_build_inbounds "$tmp/xray/config-enc.json") ||
+        { echo 'FAIL: _vless_enc_build_inbounds must build from the 3-in-1 ALL config'; failures=$((failures + 1)); }
+
+    jq -e 'map(.tag) == ["vision-enc"]' <<<"$_enc_all_arr" >/dev/null || { echo 'FAIL: ALL without plain xhttp must yield exactly vision-enc even with both ENC ports set'; failures=$((failures + 1)); }
     # ENC link round-trip: the combo builder emits the client
     # descriptor (urlencoded) on the ENC port with the enc fragment.
     ABOX_ENV="$tmp/enc.env"

@@ -2064,9 +2064,11 @@ run_builtin_sni_radar() {
     # M-7: save/restore EXIT/INT/TERM traps (L10-fix pattern). die()
     # exits mid-function and background probes survive Ctrl-C unless
     # the probe jobs are killed and the workdir reaped here. Each body
-    # clears the traps first so cleanup fires exactly once, then
-    # re-installs the caller's EXIT trap so a caller cleanup still
-    # runs on exit; INT/TERM exit 130/143 after cleanup.
+    # clears the traps first so cleanup fires exactly once, then the
+    # EXIT body dispatches the caller's EXIT action through
+    # _sni_auto_fwd_exit (EXECUTE, not reinstall -- a trap reinstalled
+    # during exit never re-fires, so reinstallation would lose the
+    # caller cleanup); INT/TERM exit 130/143 after cleanup.
     # R3-15同形 (follow-up check 1, 20261130): the EXIT trap below used
     # to re-install the caller's EXIT trap with eval -- but a trap
     # re-installed DURING exit never re-fires, so a die() mid-radar

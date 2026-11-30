@@ -29,11 +29,18 @@ trap '_trap_cleanup' EXIT
 fx_extract_func "$INSTALL_SH" "_vless_enc_saved_port_ok" "$T/fn-ok.sh" || exit 1
 # shellcheck disable=SC1091
 source "$T/fn-ok.sh"
+# _vless_enc_saved_port_ok now validates via valid_port (src/03).
+fx_extract_func "$INSTALL_SH" "valid_port" "$T/fn-valid-port.sh" || exit 1
+# shellcheck disable=SC1091
+source "$T/fn-valid-port.sh"
+fx_extract_func "$INSTALL_SH" "valid_decimal_upto" "$T/fn-valid-decimal.sh" || exit 1
+# shellcheck disable=SC1091
+source "$T/fn-valid-decimal.sh"
 
 PASS=0; FAIL=0
 _ok() {
-    local label="$1" port="$2" peer="$3" stripped="$4" expect="$5" rc
-    _vless_enc_saved_port_ok "$port" "$peer" "$stripped" 1 0
+    local label="$1" port="$2" peer="$3" stripped="$4" expect="$5" missing="${6:-0}" rc
+    _vless_enc_saved_port_ok "$port" "$peer" "$stripped" 1 "$missing"
     rc=$?
     if [[ "$rc" == "$expect" ]]; then
         PASS=$((PASS + 1)); printf 'PASS: %s (rc=%s)\n' "$label" "$rc"
@@ -64,6 +71,31 @@ _ok 'live range port contains saved port (start)' 8443 9443 '{"inbounds":[{"port
 _ok 'live range port contains saved port (middle)' 8444 9443 '{"inbounds":[{"port":"8443-8445","tag":"vless"}]}' 1
 _ok 'live range port contains saved port (end)' 8445 9443 '{"inbounds":[{"port":"8443-8445","tag":"vless"}]}' 1
 _ok 'live range port does not contain saved port' 8446 9443 '{"inbounds":[{"port":"8443-8445","tag":"vless"}]}' 0
+
+# Follow-up (a): a padded candidate must cross into jq as a canonical
+# decimal. Old code passed "0443" as --argjson (invalid JSON number
+# syntax) so jq errored and every padded candidate was reselected.
+_ok 'padded candidate, empty peer, no collision: kept' 0443 '' '{"inbounds":[]}' 0
+_ok 'padded candidate, empty peer, live 443 (number): rejected' 0443 '' '{"inbounds":[{"port":443,"tag":"vless"}]}' 1
+_ok 'padded candidate, empty peer, live "443" (string): rejected' 0443 '' '{"inbounds":[{"port":"443","tag":"vless"}]}' 1
+_ok 'padded candidate, distinct peer, no collision: kept' 0443 9443 '{"inbounds":[]}' 0
+_ok 'heavily padded candidate kept (canonical form)' 000443 '' '{"inbounds":[]}' 0
+
+# Follow-up (b): the Bash range check must not overflow. Old code
+# wrapped a 20-digit candidate to 1 in 64-bit arithmetic and accepted
+# it (with an empty peer and a missing config, GPT's exact case).
+_ok '20-digit candidate rejected (overflow)' 18446744073709551617 '' '{"inbounds":[]}' 1
+_ok '20-digit candidate rejected (missing config)' 18446744073709551617 '' '' 1 1
+_ok '65536 rejected (out of range)' 65536 '' '{"inbounds":[]}' 1
+_ok '0 rejected (out of range)' 0 '' '{"inbounds":[]}' 1
+_ok 'huge peer does not equal candidate (peer validated separately)' 443 18446744073709551617 '{"inbounds":[]}' 0
+
+# Follow-up (c): an unrecognized live port shape means "unknown",
+# not "no collision" -- fail closed (reselect).
+_ok 'live "env:PORT" string rejected (unresolved spec)' 8443 '' '{"inbounds":[{"port":"env:PORT","tag":"vless"}]}' 1
+_ok 'live boolean port rejected (unrecognized type)' 8443 '' '{"inbounds":[{"port":true,"tag":"vless"}]}' 1
+_ok 'live null/missing port is not a collision' 8443 '' '{"inbounds":[{"tag":"vless"}]}' 0
+_ok 'live "env:PORT" on ENC tag excluded' 8443 '' '{"inbounds":[{"port":"env:PORT","tag":"vision-enc"}]}' 0
 
 printf 'fx-b3-r506: %s PASS, %s FAIL\n' "$PASS" "$FAIL"
 [[ "$FAIL" == 0 ]]

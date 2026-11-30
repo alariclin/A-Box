@@ -33119,18 +33119,33 @@ _vless_enc_apply_inbounds() {
 #   SS_PORT variables are NOT consulted here (the harness .env has
 #   none -- the live config is the authority).
 _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_missing
-    local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc
-    [[ "$_p" =~ ^[0-9]+$ ]] || return 1
-    (( 10#$_p >= 1 && 10#$_p <= 65535 )) || return 1
+    local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc _canon='' _peer_canon=''
+    # Follow-up (R5-06 boundaries): validate with valid_port, not a
+    # bare digit regex + 10# arithmetic. The regex imposes no length
+    # bound, so a 20-digit candidate wraps in 64-bit arithmetic
+    # (18446744073709551617 -> 1) and could be accepted. valid_port
+    # strips leading zeros, rejects >5 remaining digits, and checks
+    # 1..65535, so it is overflow-proof. The canonical decimal (no
+    # leading zeros) is what crosses into jq as --argjson: a padded
+    # "0443" is not valid JSON number syntax.
+    valid_port "$_p" || return 1
+    _canon="${_p#"${_p%%[!0]*}"}"
+    [[ -n "$_canon" ]] || _canon='0'
     # R5-06: the peer comparison must be NUMERIC, not a string
     # comparison: a saved "0443" and a peer "443" are the same port,
-    # and a string check would keep the pair identical. An empty peer
-    # (only one ENC port saved) has nothing to collide with, so it
-    # skips the check; a non-empty non-numeric peer is corrupt and
+    # and a string check would keep the pair identical. Compare the
+    # canonical digit strings (no arithmetic, so no overflow). A
+    # numeric but out-of-range peer does not force reselection here --
+    # the peer is validated separately as a candidate by the other
+    # _vless_enc_saved_port_ok call in vless_enc_pick_ports. An empty
+    # peer (only one ENC port saved) has nothing to collide with, so
+    # it skips the check; a non-empty non-numeric peer is corrupt and
     # forces a reselect.
     if [[ -n "$_peer" ]]; then
         [[ "$_peer" =~ ^[0-9]+$ ]] || return 1
-        (( 10#$_p != 10#$_peer )) || return 1
+        _peer_canon="${_peer#"${_peer%%[!0]*}"}"
+        [[ -n "$_peer_canon" ]] || _peer_canon='0'
+        [[ "$_canon" != "$_peer_canon" ]] || return 1
     fi
     [[ "$_cfg_missing" == 1 ]] && return 0
     [[ "$_strip_ok" == 1 ]] || return 1
@@ -33142,14 +33157,23 @@ _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_mi
     # accepts a string port ("8443") and a range string ("8443-8445");
     # a plain `.port == $p` never equals either, so both collisions
     # were missed. Compare numerically across all three shapes.
-    jq -e --argjson p "$_p" '
+    # Follow-up (R5-06(c)): an unrecognized live port shape means
+    # "unknown", not "no collision". A string port that is neither a
+    # pure number nor a range (e.g. "env:PORT") and a port of any other
+    # non-number/string/null type are treated as a collision
+    # (fail-closed: reselect rather than risk publishing onto a port
+    # that resolves to the candidate). A null/missing .port cannot
+    # bind, so it is not a collision.
+    jq -e --argjson p "$_canon" '
         any(.inbounds[]?;
             .tag != "vision-enc" and .tag != "xhttp-enc" and (
                 (.port | type == "number" and . == $p) or
                 (.port | type == "string" and test("^[0-9]+$") and tonumber == $p) or
                 (.port | type == "string" and test("^[0-9]+-[0-9]+$") and
                     ((split("-") | map(tonumber)) as [$a, $b] |
-                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max)))
+                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max))) or
+                (.port | type == "string" and ((test("^[0-9]+$") or test("^[0-9]+-[0-9]+$")) | not)) or
+                (.port | type != "number" and type != "string" and type != "null")
             ))' <<< "$_stripped" >/dev/null 2>&1
     _jrc=$?
     case "$_jrc" in
@@ -63654,9 +63678,11 @@ run_builtin_sni_radar() {
     # M-7: save/restore EXIT/INT/TERM traps (L10-fix pattern). die()
     # exits mid-function and background probes survive Ctrl-C unless
     # the probe jobs are killed and the workdir reaped here. Each body
-    # clears the traps first so cleanup fires exactly once, then
-    # re-installs the caller's EXIT trap so a caller cleanup still
-    # runs on exit; INT/TERM exit 130/143 after cleanup.
+    # clears the traps first so cleanup fires exactly once, then the
+    # EXIT body dispatches the caller's EXIT action through
+    # _sni_auto_fwd_exit (EXECUTE, not reinstall -- a trap reinstalled
+    # during exit never re-fires, so reinstallation would lose the
+    # caller cleanup); INT/TERM exit 130/143 after cleanup.
     # R3-15同形 (follow-up check 1, 20261130): the EXIT trap below used
     # to re-install the caller's EXIT trap with eval -- but a trap
     # re-installed DURING exit never re-fires, so a die() mid-radar

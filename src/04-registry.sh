@@ -1278,7 +1278,9 @@ remove_all_owned_core_families() {
 # from the backup entirely keeps the old blanket-delete behavior.
 remove_owned_core_families_for_restore() {
     local root="$1" srv failed=0 _latest_in_backup_rc=0
-    for srv in xray sing-box hysteria; do
+    # M3-F26 (20261130): the restore loop omitted xray-latest -- a
+    # leftover latest family survived a restore that removed the rest.
+    for srv in xray sing-box hysteria xray-latest; do
         if backup_root_contains_service "$root" "$srv" && backup_root_service_is_config_only "$root" "$srv"; then
             continue
         fi
@@ -1777,7 +1779,8 @@ _shortcut_lock_remove_if_pid_still() {
         local _guard="${_lock}.guard" _gfd=''
         ( exec {_gfd}>>"$_guard" 2>/dev/null || exit 1
           flock -n "$_gfd" 2>/dev/null || exit 1
-          _cur=$(cat "$_lock/pid" 2>/dev/null || true)
+          _cur=''
+          if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
           [[ "$_cur" == "$_expect" ]] || exit 1
           if [[ "$_expect" =~ ^[0-9]+$ ]]; then
               kill -0 "$_expect" 2>/dev/null && exit 1
@@ -1787,7 +1790,8 @@ _shortcut_lock_remove_if_pid_still() {
           exit 0 )
         return $?
     fi
-    _cur=$(cat "$_lock/pid" 2>/dev/null || true)
+    _cur=''
+    if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
     [[ "$_cur" == "$_expect" ]] || return 1
     if [[ "$_expect" =~ ^[0-9]+$ ]]; then
         kill -0 "$_expect" 2>/dev/null && return 1
@@ -1817,7 +1821,11 @@ shortcut_lock_acquire() {
             return 1
         fi
         # Lock exists: stale?
-        _pid=$(cat "$_lock/pid" 2>/dev/null || true)
+        # M3-F19 (20261130): never cat a non-regular pid file -- a
+        # FIFO would block the acquire forever. An unreadable pid
+        # reads as '' (holder crashed mid-write, or a planted FIFO).
+        _pid=''
+        if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _pid=$(cat "$_lock/pid" 2>/dev/null || true); fi
         _now=$(date +%s 2>/dev/null || echo 0)
         if [[ "$_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$_pid" 2>/dev/null; then
             _shortcut_lock_remove_if_pid_still "$_lock" "$_pid" || true
@@ -1841,8 +1849,21 @@ shortcut_lock_release() {
     local _lock _pid
     _lock=$(shortcut_lock_path)
     if [[ "${SHORTCUT_LOCK_HELD:-0}" == 1 ]]; then
-        _pid=$(cat "$_lock/pid" 2>/dev/null || true)
-        if [[ "$_pid" == "$$" ]]; then rm -rf -- "$_lock" 2>/dev/null || true; fi
+        # M3-F19 (20261130): never cat a non-regular pid file (a FIFO
+        # would block forever); an unreadable pid is a mismatch, not
+        # a silent release.
+        _pid=''
+        if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _pid=$(cat "$_lock/pid" 2>/dev/null || true); fi
+        if [[ "$_pid" != "$$" ]]; then
+            SHORTCUT_ERR='release_pid_mismatch'; return 1
+        fi
+        # A failed rm must be reported and the held flag kept: the
+        # lock still exists, and claiming success would let a second
+        # transaction take it.
+        if ! rm -rf -- "$_lock" 2>/dev/null; then
+            SHORTCUT_ERR='release_failed'; return 1
+        fi
+        [[ ! -e "$_lock" && ! -L "$_lock" ]] || { SHORTCUT_ERR='release_failed'; return 1; }
         SHORTCUT_LOCK_HELD=0
     fi
     return 0
@@ -1878,8 +1899,14 @@ shortcut_migrate_write() {
 }
 
 shortcut_migrate_clear() {
-    rm -f -- "$(shortcut_migrate_path)" 2>/dev/null || true
-    return 0
+    local _file
+    _file=$(shortcut_migrate_path)
+    # M3-F20 (20261130): a failed clear must be reported, not silently
+    # claimed -- the old `|| true` + `return 0` hid a directory (or an
+    # undeletable file) at the record path.
+    [[ ! -e "$_file" && ! -L "$_file" ]] && return 0
+    rm -f -- "$_file" 2>/dev/null || return 1
+    [[ ! -e "$_file" && ! -L "$_file" ]]
 }
 
 # shortcut_build_wrapper <tmpfile>
@@ -1931,6 +1958,22 @@ shortcut_change_transaction() {
     for _n in "${_arr[@]}"; do
         shortcut_validate_name "$_n" || { SHORTCUT_ERR="bad_name:$_n"; return 1; }
     done
+    # M3-F21 (20261130): reject a duplicated name BEFORE any side
+    # effect -- the old code only failed at the state commit, after
+    # the wrapper was already installed.
+    local _seen=' '
+    for _n in "${_arr[@]}"; do
+        case "$_seen" in *" $_n "*) SHORTCUT_ERR="dup_name:$_n"; return 1 ;; esac
+        _seen="$_seen$_n "
+    done
+    # M3-F21 (20261130): canonicalise the desired set to single-space
+    # separation before any side effect -- a tab-separated set broke
+    # the literal-space membership tests below and deleted
+    # still-desired names as pending cleanup.
+    local _saved_ifs="$IFS"
+    IFS=' '
+    _new_names="${_arr[*]}"
+    IFS="$_saved_ifs"
     # C2 (D5): migrate the retired xray-latest name before the strict read.
     shortcut_migrate_legacy_xray_latest || true
     # 1. Read old state (corrupt -> fail closed, never guess).
@@ -2047,7 +2090,20 @@ shortcut_change_transaction() {
     # be executable, be a managed regular file, and match the wrapper we
     # just built. R9 (F05-4): the -x check closes the 0644 commit hole.
     local _vtmp
-    _vtmp=$(umask 077; mktemp /tmp/A-Box-shortcut.XXXXXX 2>/dev/null) || { shortcut_lock_release; SHORTCUT_ERR='mktemp'; return 1; }
+    _vtmp=$(umask 077; mktemp /tmp/A-Box-shortcut.XXXXXX 2>/dev/null) || {
+        # M3-F23 (20261130): same rollback as the adjacent
+        # verification-build failure -- a mktemp failure here must
+        # not leave installed wrappers and an 'installing' record
+        # behind.
+        local _c _cp
+        for _c in $_created; do
+            _cp="/usr/local/bin/$_c"
+            if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
+        done
+        rm -f -- "$_tmp"
+        shortcut_migrate_write "$_old_names" "$_new_names" 'rolled-back' "$_pending" 2>/dev/null || true
+        shortcut_lock_release; SHORTCUT_ERR='mktemp'; return 1
+    }
     if ! shortcut_build_wrapper "$_vtmp"; then
         # M-13(2): pre-commit failure must roll back like the
         # install-failure exit above: remove only files this
@@ -2113,7 +2169,11 @@ shortcut_change_transaction() {
         SHORTCUT_ERR="$_blocked"; return 2
     fi
     # 10. Clear the migration record.
-    shortcut_migrate_clear
+    # M3-F20 (20261130): a failed clear is an explicit failure, not
+    # full success -- the record is retained and the caller is told.
+    if ! shortcut_migrate_clear; then
+        shortcut_lock_release; SHORTCUT_ERR='migrate_clear'; return 1
+    fi
     shortcut_lock_release
     return 0
 }
@@ -2414,6 +2474,21 @@ shortcut_ensure() {
             return 1
         fi
     fi
+    # M3-F24 (20261130): the resolve above read the state at entry; a
+    # repair landing between the resolve and the transaction below
+    # would be overwritten by the stale resolved set (lost update).
+    # Re-read just before committing: if the live state moved,
+    # re-resolve from it. (A corrupt state is left for the
+    # transaction, which fails closed on its own re-read.)
+    shortcut_read_state
+    _rc=$?
+    if (( _rc == 0 )) && [[ "$SHORTCUT_NAMES" != "$_desired" ]]; then
+        _desired="$SHORTCUT_NAMES"
+        if ! shortcut_resolve_desired $_desired; then
+            printf '%s\n' "$(tr_msg sc_none_installed)" >&2
+            return 1
+        fi
+    fi
     shortcut_change_transaction $SHORTCUT_RESOLVED
     _rc=$?
     if (( _rc == 0 )); then
@@ -2435,21 +2510,29 @@ shortcut_ensure() {
 # one must remain). All changes go through shortcut_change_transaction.
 # Returns 0 when the user exits normally (0 / EOF).
 shortcut_custom_menu() {
-    local _names _choice _custom _rc _n _p _i _sel _new
+    local _names _choice _custom _rc _n _p _i _sel _new _found
     while true; do
-        _names=$(shortcut_primary_names) || true
+        _names=$(shortcut_primary_names); _rc=$?
         printf '%s\n' "$(tr_msg sc_tb_title)" >&2
-        printf '%s\n' "$(tprintf sc_tb_current "$_names")" >&2
-        for _n in $_names; do
-            _p="/usr/local/bin/$_n"
-            if [[ -f "$_p" ]] && shortcut_is_abox_managed "$_p"; then
-                printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_managed)" >&2
-            elif [[ -e "$_p" || -L "$_p" ]]; then
-                printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_foreign)" >&2
-            else
-                printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_missing)" >&2
-            fi
-        done
+        if (( _rc == 1 )); then
+            # M3-F28 (20261130): a corrupt state must not be displayed
+            # as the current set -- show the corrupt notice instead of
+            # the defaults, and skip the per-name status loop (it would
+            # report on the defaults, not the live set).
+            printf '%s\n' "$(tprintf sc_state_corrupt "$SHORTCUT_ERR")" >&2
+        else
+            printf '%s\n' "$(tprintf sc_tb_current "$_names")" >&2
+            for _n in $_names; do
+                _p="/usr/local/bin/$_n"
+                if [[ -f "$_p" ]] && shortcut_is_abox_managed "$_p"; then
+                    printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_managed)" >&2
+                elif [[ -e "$_p" || -L "$_p" ]]; then
+                    printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_foreign)" >&2
+                else
+                    printf '  %s = %s\n' "$_p" "$(tr_msg sc_st_missing)" >&2
+                fi
+            done
+        fi
         printf '%s\n' "$(tr_msg sc_tb_opt1)" >&2
         printf '%s\n' "$(tr_msg sc_tb_opt2)" >&2
         printf '%s\n' "$(tr_msg sc_tb_opt3)" >&2
@@ -2502,7 +2585,32 @@ shortcut_custom_menu() {
                             _sc_all_managed=0; break
                         fi
                     done
-                    if (( _sc_all_managed == 1 )); then
+                    # M3-F25 (20261130): the noop must not fire while
+                    # migration cleanup debt is outstanding -- only
+                    # the transaction retires pending names. Debt is
+                    # pending= plus new= (unless rolled-back) that
+                    # are not part of the resolved default set; a
+                    # record that exists but cannot be parsed counts
+                    # as debt (fail closed -- the transaction will
+                    # report it).
+                    local _sc_has_debt=0 _sc_debt='' _sc_mfile _sc_dn
+                    _sc_mfile=$(shortcut_migrate_path)
+                    if [[ -e "$_sc_mfile" || -L "$_sc_mfile" ]]; then
+                        if shortcut_parse_migrate_file "$_sc_mfile" 2>/dev/null; then
+                            _sc_debt="$SHORTCUT_MIGRATE_PENDING"
+                            if [[ "$SHORTCUT_MIGRATE_STAGE" != 'rolled-back' ]]; then
+                                _sc_debt="$_sc_debt $SHORTCUT_MIGRATE_NEW"
+                            fi
+                            for _sc_dn in $_sc_debt; do
+                                shortcut_validate_name "$_sc_dn" 2>/dev/null || continue
+                                case " $SHORTCUT_RESOLVED " in *" $_sc_dn "*) continue ;; esac
+                                _sc_has_debt=1; break
+                            done
+                        else
+                            _sc_has_debt=1
+                        fi
+                    fi
+                    if (( _sc_all_managed == 1 && _sc_has_debt == 0 )); then
                         printf '%s\n' "$(tr_msg sc_tb_noop)" >&2; continue
                     fi
                 fi
@@ -2538,13 +2646,18 @@ shortcut_custom_menu() {
                 fi
                 printf '%s' "$(tr_msg sc_tb_remove_prompt)" >&2
                 IFS= read -r _sel || continue
+                # M3-F28 (20261130): a token-membership test, not a
+                # string comparison -- a double-spaced state rebuilt
+                # the same string and reported success for a name
+                # that was never there.
+                _found=0
                 _new=''
                 for _n in $_names; do
-                    [[ "$_n" == "$_sel" ]] && continue
+                    if [[ "$_n" == "$_sel" ]]; then _found=1; continue; fi
                     _new="$_new$_n "
                 done
                 _new="${_new% }"
-                if [[ "$_new" == "$_names" ]]; then
+                if (( _found == 0 )); then
                     printf '%s\n' "$(tprintf sc_tb_notfound "$_sel")" >&2; continue
                 fi
                 shortcut_change_transaction $_new

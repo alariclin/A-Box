@@ -72,46 +72,91 @@ _apply_ss_whitelist_txn() {
 
 # D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
 # its LIVE value. Reads only the deploying core's own live config: xray
-# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
-# falls back to its stream network, the same classification as
-# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
-# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
-# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
-# not a single port, so it never maps to HY2_BASE_PORT). A live value
-# is used only when it is a valid, non-reserved port and the mapping is
-# unambiguous (exactly one distinct port per protocol). Anything else
-# falls through to the recorded .env value, then to the stock default,
-# with an explicit warning whenever live evidence for a port was
-# present but rejected (invalid / reserved / ambiguous / hop range).
-# Never dies and never calls die(): every failure leaves that
+# JSON inbounds by protocol first, tag/flow second (a vless inbound is
+# XHTTP when its tag carries xhttp or its stream network is xhttp, VLESS
+# otherwise unless its tag is an -enc leg; shadowsocks is SS whatever
+# its tag says), sing-box JSON inbounds by type first (a vless inbound
+# is VLESS only on vision evidence -- a vision flow in its users or a
+# vision tag -- plus shadowsocks/hysteria2 by type), and the top-level
+# hysteria YAML listen line for the Hy2 leg (xray ALL runs Hy2 as the
+# hysteria service; a hop range is not a single port, so it never maps
+# to HY2_BASE_PORT; quoted keys -- "listen": / 'listen': -- count).
+# A live value is used only when it is a valid, non-reserved port and
+# the mapping is unambiguous (exactly one distinct port per protocol).
+# Anything else falls through to the recorded .env value, then to the
+# stock default, with an explicit warning whenever live evidence for a
+# port was present but rejected (invalid / reserved / ambiguous / hop
+# range). Never dies and never calls die(): every failure leaves that
 # ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
 # recomputes ABOX_REBUILD_* from the current .env wherever live gave
 # nothing (the callers' conversion / orphan values come from the same
 # .env, so recomputing them is identical, and no stale value can leak
-# into a later menu choice). Called from pre_install_setup
-# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
-# stock. Retained ports are claimed first (live, then .env); the
-# fallback is always the fixed stock default, never an auto-picked
-# free port -- a stock default that collides with a retained port is
-# caught by the whole-group check_selected_ports_free, which dies
-# explicitly instead of silently moving a service.
+# into a later menu choice); when ABOX_ENV is unset there is no
+# recorded deployment to carry, so every ABOX_REBUILD_* is cleared
+# instead of surviving from an earlier wizard in the same process.
+# Called from pre_install_setup before the DEF lines, with the target
+# mode ($2); the DEF lines prefer LIVE over REBUILD over stock. The
+# kept report lists only the ports the target mode actually deploys
+# (an ALL rebuild never lists XHTTP: menu 5 is a 3-in-1, XHTTP is a
+# standalone-only mode). Retained ports are claimed first (live, then
+# .env); the fallback is always the fixed stock default, never an
+# auto-picked free port -- a stock default that collides with a retained
+# port is caught by the whole-group check_selected_ports_free, which
+# dies explicitly instead of silently moving a service.
+# Q1-5 (finaldef-q1-20261130): a config file is trusted as live
+# evidence unless its service is verifiably stopped. A stopped
+# service's file is a leftover from an older deployment and must not
+# outrank the recorded .env (the deployment identity): its ports are
+# skipped here, so the .env fill below supplies them. An unqueryable
+# service state is NOT "stopped" (same doctrine as
+# service_report_state): unknown is trusted by policy, not "verifiably
+# running", and the historical live-carry is kept instead of silently
+# demoting live evidence. The trust check is inline (not a helper) so
+# the loader stays self-contained for fixtures that extract this
+# function alone.
 _rebuild_load_live_port_defaults() {
-    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local core="${1:-}" _mode="${2:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept='' _svc='' _stopped_joined='' _st=''
     local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
-    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
-    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff='' _hy2_key_re=''
+    local _trust_json=1 _trust_hy2=1 _keep_it=0
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=() _stopped=()
     unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     # --- live JSON configs (xray / sing-box) ---
     case "$core" in
         xray|singbox)
-            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
-            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); _svc='xray'; else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); _svc='sing-box'; fi
+            if declare -F service_active_state_value >/dev/null 2>&1; then
+                _st=$(service_active_state_value "$_svc" 2>/dev/null) || _st='unknown'
+                [[ "$_st" == '0' ]] && _trust_json=0
+            fi
+            if (( _trust_json == 0 )); then
+                [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=("$_svc")
+            elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
                 _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
                 if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
                     if [[ "$core" == 'xray' ]]; then
-                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                        # Q1-3: protocol first. The old tag-first order
+                        # ran test("vision") before the protocol check,
+                        # so an SS inbound tagged "provisioning"
+                        # (pro-VISION-ing) read as VLESS 16443, and the
+                        # final .protocol == "vless" catch-all pulled a
+                        # "vless-enc" leg into VLESS -- together they
+                        # made Vision ambiguous/lost. An -enc leg is a
+                        # second Vision leg, never the primary Vision
+                        # port, so it yields no VLESS evidence; a plain
+                        # vless (untagged tcp, no enc tag) still maps
+                        # to VLESS, as before.
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
-                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                        # Q1-4: protocol + flow first, tag auxiliary.
+                        # The old test required "vision" in the tag, so
+                        # a VLESS vision-flow inbound tagged "edge"
+                        # yielded no VLESS evidence at all. A plain
+                        # vless with no vision flow and no vision tag
+                        # still yields nothing (it is not a Vision
+                        # inbound); the bounded tag test keeps
+                        # "provisioning"-style substrings out.
+                        _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
                     fi
                     _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
                     while read -r _cv _cp; do
@@ -131,9 +176,24 @@ _rebuild_load_live_port_defaults() {
     # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
     if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
         _cfg=$(users_cfg_of hy2 2>/dev/null || true)
-        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+        if declare -F service_active_state_value >/dev/null 2>&1; then
+            _st=$(service_active_state_value hysteria 2>/dev/null) || _st='unknown'
+            [[ "$_st" == '0' ]] && _trust_hy2=0
+        fi
+        if (( _trust_hy2 == 0 )); then
+            [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=('hysteria')
+        elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
             while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
-                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                # Q1-6: a quoted YAML key ("listen": / 'listen':) is
+                # the same top-level key; the old ^listen: match lost
+                # the port silently. A space before the colon is
+                # allowed too; an indented (nested) listen still does
+                # not count, and mismatched quotes (listen":) do not
+                # count either: exactly listen, "listen" or 'listen'.
+                # (The pattern lives in a variable: a bare ["'] inside
+                # [[ =~ ]] would unbalance the quotes.)
+                _hy2_key_re="^(listen|\"listen\"|'listen')[[:space:]]*:"
+                [[ "$_hy2_line" =~ $_hy2_key_re ]] || continue
                 _hy2_val="${_hy2_line#*:}"
                 _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
                 _hy2_q="${_hy2_val:0:1}"
@@ -173,7 +233,19 @@ _rebuild_load_live_port_defaults() {
                     HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
                     SS) ABOX_LIVE_SS_PORT="$_want" ;;
                 esac
-                _kept+="${_kept:+, }${_class} ${_want}"
+                # Q1-7: report only the ports the target mode deploys.
+                # An empty mode (direct call, no target known) behaves
+                # like ALL without XHTTP: XHTTP is a standalone-only
+                # mode and always passes its mode explicitly, so an
+                # unknown target never claims an XHTTP port.
+                _keep_it=0
+                case "$_class" in
+                    VLESS) [[ -z "$_mode" || "$_mode" == *VISION* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                    XHTTP) [[ "$_mode" == *XHTTP* ]] && _keep_it=1 ;;
+                    HY2) [[ -z "$_mode" || "$_mode" == *HY2* || "$_mode" == *ALL* ]] && _keep_it=1 ;;
+                    SS) [[ -z "$_mode" || "$_mode" == *SS* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                esac
+                (( _keep_it == 1 )) && _kept+="${_kept:+, }${_class} ${_want}"
             else
                 _bad+=("$_class")
             fi
@@ -194,9 +266,22 @@ _rebuild_load_live_port_defaults() {
         if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    else
+        # Q1-8: ABOX_ENV unset means there is no recorded deployment
+        # to carry. Clear every ABOX_REBUILD_* instead of letting a
+        # value from an earlier wizard in the same process survive
+        # into this call (the old code only recomputed inside the
+        # ABOX_ENV-non-empty branch above).
+        unset ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_XHTTP_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT
     fi
     export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    # Q1-5: say so when a stopped service's config file was skipped so
+    # the operator knows those ports came from .env, not live state.
+    if (( ${#_stopped[@]} > 0 )); then
+        _stopped_joined=$(printf '%s, ' "${_stopped[@]}")
+        msg "$(tprintf d6_live_stopped "${_stopped_joined%, }")"
+    fi
     if (( ${#_bad[@]} > 0 )); then
         for _b in "${_bad[@]}"; do
             case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
@@ -218,7 +303,9 @@ pre_install_setup() {
     reset_protocol_vars
     # D-6 (fix-menu-port-20261128): load live port defaults for any
     # rebuild before the DEF lines below; never fails the wizard.
-    _rebuild_load_live_port_defaults "$CORE_IN"
+    # Pass the target mode so the kept report (Q1-7) lists only the
+    # ports this rebuild actually deploys.
+    _rebuild_load_live_port_defaults "$CORE_IN" "$MODE_IN"
     local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
     # D-6: rebuild defaults prefer the LIVE port, then the recorded
     # .env value (ABOX_REBUILD_*), then the stock default. Each value

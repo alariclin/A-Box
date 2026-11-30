@@ -5190,18 +5190,36 @@ tr_msg() {
         fa:mp_all_xhttp_remove_warn) echo 'نمونهٔ موجود «۴ در ۱» هنوز ورودی XHTTP را اجرا می‌کند؛ بازسازی آن به‌صورت «۳ در ۱» آن ورودی را حذف خواهد کرد.' ;;
         zh-tw:mp_all_xhttp_remove_warn) echo '偵測到舊四合一實例仍在執行 XHTTP 入站；本次重建為三合一後，該入站將被移除。' ;;
         ja:mp_all_xhttp_remove_warn) echo '既存の 4-in-1 インスタンスは現在も XHTTP インバウンドを実行しています。これを 3-in-1 として再構築すると、そのインバウンドは削除されます。' ;;
-        zh:mp_all_xhttp_remove_detail) echo '将移除的入站：xhttp（VLESS-XHTTP-Reality），实际端口 %s，path %s，SNI %s。' ;;
-        en:mp_all_xhttp_remove_detail) echo 'Inbound to be removed: xhttp (VLESS-XHTTP-Reality), live port %s, path %s, SNI %s.' ;;
-        ru:mp_all_xhttp_remove_detail) echo 'Удаляемое входящее подключение: xhttp (VLESS-XHTTP-Reality), действующий порт %s, путь %s, SNI %s.' ;;
-        fa:mp_all_xhttp_remove_detail) echo 'ورودی حذف‌شونده: xhttp (VLESS-XHTTP-Reality)، درگاه فعال %s، مسیر %s، SNI برابر %s.' ;;
-        zh-tw:mp_all_xhttp_remove_detail) echo '將移除的入站：xhttp（VLESS-XHTTP-Reality），實際連接埠 %s，path %s，SNI %s。' ;;
-        ja:mp_all_xhttp_remove_detail) echo '削除されるインバウンド: xhttp（VLESS-XHTTP-Reality）、実際のポート %s、path %s、SNI %s。' ;;
-        zh:mp_all_xhttp_remove_link) echo '失效的客户端链接：VLESS-XHTTP-Reality 节点（端口 %s，type=xhttp，path %s）；重建后该节点在订阅与菜单 12 导出中不再出现，旧链接无法连接。' ;;
-        en:mp_all_xhttp_remove_link) echo 'Client link that will stop working: the VLESS-XHTTP-Reality node (port %s, type=xhttp, path %s); after the rebuild it no longer appears in the subscription or menu 12 export, and the old link cannot connect.' ;;
-        ru:mp_all_xhttp_remove_link) echo 'Ссылка клиента, которая перестанет работать: узел VLESS-XHTTP-Reality (порт %s, type=xhttp, путь %s); после перестройки он больше не появится в подписке и экспорте меню 12, а старая ссылка не подключится.' ;;
-        fa:mp_all_xhttp_remove_link) echo 'لینک کلاینتی که از کار می‌افتد: نود VLESS-XHTTP-Reality (درگاه %s، type=xhttp، مسیر %s)؛ پس از بازسازی دیگر در اشتراک و خروجی منوی ۱۲ ظاهر نمی‌شود و لینک قدیمی وصل نمی‌شود.' ;;
-        zh-tw:mp_all_xhttp_remove_link) echo '失效的用戶端連結：VLESS-XHTTP-Reality 節點（連接埠 %s，type=xhttp，path %s）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
-        ja:mp_all_xhttp_remove_link) echo '無効になるクライアントリンク: VLESS-XHTTP-Reality ノード（ポート %s、type=xhttp、path %s）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
+        zh:mp_all_xhttp_remove_unverifiable) echo '无法确认是否存在需移除的 XHTTP 入站（配置读取失败），已中止本次重建以防误删。' ;;
+        en:mp_all_xhttp_remove_unverifiable) echo 'Could not verify whether a live XHTTP inbound exists (config read failed); aborting this rebuild to avoid removing it silently.' ;;
+        ru:mp_all_xhttp_remove_unverifiable) echo 'Не удалось проверить, существует ли действующее XHTTP-входящее подключение (ошибка чтения конфигурации); перестройка прервана, чтобы не удалить его молча.' ;;
+        fa:mp_all_xhttp_remove_unverifiable) echo 'نتوانستیم بررسی کنیم آیا ورودی XHTTP فعالی وجود دارد یا خیر (خطا در خواندن پیکربندی)؛ بازسازی متوقف شد تا ورودی به‌صورت خاموش حذف نشود.' ;;
+        zh-tw:mp_all_xhttp_remove_unverifiable) echo '無法確認是否存在需移除的 XHTTP 入站（設定讀取失敗），已中止本次重建以防誤刪。' ;;
+        ja:mp_all_xhttp_remove_unverifiable) echo '削除対象の XHTTP インバウンドが存在するか確認できませんでした（設定の読み取りに失敗）。誤って削除しないよう、再構築を中止しました。' ;;
+        zh:mp_all_xhttp_remove_detail) echo '将移除的入站：xhttp（VLESS-XHTTP），实际端口 %s，path %s，SNI %s。' ;;
+        en:mp_all_xhttp_remove_detail) echo 'Inbound to be removed: xhttp (VLESS-XHTTP), live port %s, path %s, SNI %s.' ;;
+        ru:mp_all_xhttp_remove_detail) echo 'Удаляемое входящее подключение: xhttp (VLESS-XHTTP), действующий порт %s, путь %s, SNI %s.' ;;
+        fa:mp_all_xhttp_remove_detail) echo 'ورودی حذف‌شونده: xhttp (VLESS-XHTTP)، درگاه فعال %s، مسیر %s، SNI برابر %s.' ;;
+        zh-tw:mp_all_xhttp_remove_detail) echo '將移除的入站：xhttp（VLESS-XHTTP），實際連接埠 %s，path %s，SNI %s。' ;;
+        ja:mp_all_xhttp_remove_detail) echo '削除されるインバウンド: xhttp（VLESS-XHTTP）、実際のポート %s、path %s、SNI %s。' ;;
+        zh:mp_all_xhttp_remove_detail_nopath) echo '将移除的入站：xhttp（VLESS-XHTTP），实际端口 %s，path 为 Xray 默认路径，SNI %s。' ;;
+        en:mp_all_xhttp_remove_detail_nopath) echo 'Inbound to be removed: xhttp (VLESS-XHTTP), live port %s, path is the Xray default path, SNI %s.' ;;
+        ru:mp_all_xhttp_remove_detail_nopath) echo 'Удаляемое входящее подключение: xhttp (VLESS-XHTTP), действующий порт %s, путь — путь Xray по умолчанию, SNI %s.' ;;
+        fa:mp_all_xhttp_remove_detail_nopath) echo 'ورودی حذف‌شونده: xhttp (VLESS-XHTTP)، درگاه فعال %s، مسیر همان مسیر پیش‌فرض Xray است، SNI برابر %s.' ;;
+        zh-tw:mp_all_xhttp_remove_detail_nopath) echo '將移除的入站：xhttp（VLESS-XHTTP），實際連接埠 %s，path 為 Xray 預設路徑，SNI %s。' ;;
+        ja:mp_all_xhttp_remove_detail_nopath) echo '削除されるインバウンド: xhttp（VLESS-XHTTP）、実際のポート %s、path は Xray の既定パス、SNI %s。' ;;
+        zh:mp_all_xhttp_remove_link) echo '失效的客户端链接：VLESS-XHTTP 节点（端口 %s，type=xhttp，path %s）；重建后该节点在订阅与菜单 12 导出中不再出现，旧链接无法连接。' ;;
+        en:mp_all_xhttp_remove_link) echo 'Client link that will stop working: the VLESS-XHTTP node (port %s, type=xhttp, path %s); after the rebuild it no longer appears in the subscription or menu 12 export, and the old link cannot connect.' ;;
+        ru:mp_all_xhttp_remove_link) echo 'Ссылка клиента, которая перестанет работать: узел VLESS-XHTTP (порт %s, type=xhttp, путь %s); после перестройки он больше не появится в подписке и экспорте меню 12, а старая ссылка не подключится.' ;;
+        fa:mp_all_xhttp_remove_link) echo 'لینک کلاینتی که از کار می‌افتد: نود VLESS-XHTTP (درگاه %s، type=xhttp، مسیر %s)؛ پس از بازسازی دیگر در اشتراک و خروجی منوی ۱۲ ظاهر نمی‌شود و لینک قدیمی وصل نمی‌شود.' ;;
+        zh-tw:mp_all_xhttp_remove_link) echo '失效的用戶端連結：VLESS-XHTTP 節點（連接埠 %s，type=xhttp，path %s）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
+        ja:mp_all_xhttp_remove_link) echo '無効になるクライアントリンク: VLESS-XHTTP ノード（ポート %s、type=xhttp、path %s）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
+        zh:mp_all_xhttp_remove_link_nopath) echo '失效的客户端链接：VLESS-XHTTP 节点（端口 %s，type=xhttp，path 为默认路径）；重建后该节点在订阅与菜单 12 导出中不再出现，旧链接无法连接。' ;;
+        en:mp_all_xhttp_remove_link_nopath) echo 'Client link that will stop working: the VLESS-XHTTP node (port %s, type=xhttp, default path); after the rebuild it no longer appears in the subscription or menu 12 export, and the old link cannot connect.' ;;
+        ru:mp_all_xhttp_remove_link_nopath) echo 'Ссылка клиента, которая перестанет работать: узел VLESS-XHTTP (порт %s, type=xhttp, путь по умолчанию); после перестройки он больше не появится в подписке и экспорте меню 12, а старая ссылка не подключится.' ;;
+        fa:mp_all_xhttp_remove_link_nopath) echo 'لینک کلاینتی که از کار می‌افتد: نود VLESS-XHTTP (درگاه %s، type=xhttp، مسیر پیش‌فرض)؛ پس از بازسازی دیگر در اشتراک و خروجی منوی ۱۲ ظاهر نمی‌شود و لینک قدیمی وصل نمی‌شود.' ;;
+        zh-tw:mp_all_xhttp_remove_link_nopath) echo '失效的用戶端連結：VLESS-XHTTP 節點（連接埠 %s，type=xhttp，path 為預設路徑）；重建後該節點不再出現在訂閱與選單 12 匯出中，舊連結無法連線。' ;;
+        ja:mp_all_xhttp_remove_link_nopath) echo '無効になるクライアントリンク: VLESS-XHTTP ノード（ポート %s、type=xhttp、既定パス）。再構築後はサブスクリプションとメニュー 12 のエクスポートに表示されず、古いリンクでは接続できません。' ;;
         zh:mp_all_xhttp_remove_confirm) echo '确认移除 XHTTP 入站并继续重建吗？取消后旧配置、旧链接、旧通路保持可用；确认后先备份再重建，失败可回滚。 [y/N] ' ;;
         en:mp_all_xhttp_remove_confirm) echo 'Remove the XHTTP inbound and continue rebuilding? Cancelling keeps the old config, links and paths working; confirming backs up first, then rebuilds, and a failure rolls back. [y/N] ' ;;
         ru:mp_all_xhttp_remove_confirm) echo 'Удалить XHTTP-входящее подключение и продолжить перестройку? Отмена сохранит старую конфигурацию, ссылки и маршруты; подтверждение сначала создаст резервную копию, затем перестроит, а при сбое выполнит откат. [y/N] ' ;;
@@ -5220,6 +5238,12 @@ tr_msg() {
         fa:d6_live_kept) echo 'درگاه‌های پیش‌فرض بازسازی از پیکربندی فعال گرفته شد: %s.' ;;
         zh-tw:d6_live_kept) echo '重建預設連接埠取自目前執行設定：%s。' ;;
         ja:d6_live_kept) echo '再構築の既定ポートは現在の実行中設定から取得しました：%s。' ;;
+        zh:d6_live_stopped) echo '以下服务的运行配置未被采纳（服务未运行，配置文件可能是旧部署残留）：%s；相关端口优先取已记录部署（.env）的值，无有效记录时用默认端口。' ;;
+        en:d6_live_stopped) echo 'Live config was not used for these services (service not running; the config file may be a leftover from an older deployment): %s; those ports prefer the recorded deployment (.env) values when usable, and fall back to stock defaults otherwise.' ;;
+        ru:d6_live_stopped) echo 'Действующая конфигурация этих служб не использована (служба не запущена; файл конфигурации может остаться от старого развёртывания): %s; для этих портов предпочтительны значения записанного развёртывания (.env), а при их отсутствии используются значения по умолчанию.' ;;
+        fa:d6_live_stopped) echo 'پیکربندی فعال این سرویس‌ها استفاده نشد (سرویس در حال اجرا نیست؛ ممکن است فایل پیکربندی از استقرار قدیمی باقی مانده باشد): %s؛ برای آن درگاه‌ها در صورت امکان از مقادیر استقرار ثبت‌شده (.env) استفاده می‌شود و در غیر این صورت مقادیر پیش‌فرض به کار می‌روند.' ;;
+        zh-tw:d6_live_stopped) echo '以下服務的執行中設定未被採用（服務未執行，設定檔可能是舊部署殘留）：%s；相關連接埠優先取已記錄部署（.env）的值，無有效記錄時用預設連接埠。' ;;
+        ja:d6_live_stopped) echo '次のサービスの運用中設定は採用しませんでした（サービスが実行されていません。設定ファイルは古いデプロイの残りかもしれません）: %s。該当ポートは可能な場合に記録済みデプロイ（.env）の値を使い、なければ既定ポートを使います。' ;;
         zh:d6_live_fallback) echo '无法从当前运行配置确定 %s 端口，默认使用 %s；如需保留原端口，请手动输入。' ;;
         en:d6_live_fallback) echo 'Could not determine the live %s port; defaulting to %s. Type the old port to keep it.' ;;
         ru:d6_live_fallback) echo 'Не удалось определить действующий порт %s; используется значение по умолчанию %s. Чтобы сохранить прежний порт, введите его вручную.' ;;
@@ -18511,24 +18535,74 @@ xray_all_xhttp_removal_confirm() {
     case "$_next_mode" in *XHTTP*) return 0 ;; esac
     [[ "${CORE:-}" == 'xray' ]] || return 0
     case "${MODE:-}" in *ALL*) : ;; *) return 0 ;; esac
-    command -v jq >/dev/null 2>&1 || return 0
-    declare -F list_xhttp_live_uuids >/dev/null 2>&1 || return 0
-    list_xhttp_live_uuids >/dev/null 2>&1 || return 0
-    local _cfg='' _port='' _path='' _sni='' _jq_cfg=''
+    # Q1-2 (finaldef-q1-20261130): this guard decides whether a live
+    # XHTTP inbound is about to be deleted. Any failure to read the
+    # live state is fail-closed: warn on stderr and abort the rebuild
+    # (return 1) instead of silently passing a removal we could not
+    # verify. A missing live config is not a read failure (no
+    # deployment to protect) and stays a no-op below.
+    local _cfg='' _jq_cfg='' _recs='' _rec='' _port='' _path='' _sni='' _xhttp_sel=''
     _cfg=$(users_cfg_of xray 2>/dev/null) || return 0
-    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
-    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || return 0
-    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; return 0; fi
-    _port=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .port // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
-    _path=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.xhttpSettings.path // "/xhttp"' "$_jq_cfg" 2>/dev/null | head -n 1)
-    _sni=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.realitySettings.serverNames[0] // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    # Path first, jq only when there is something to inspect: a missing
+    # live config is not a read failure (no deployment to protect) and
+    # stays a no-op, even when jq is absent. A symlinked or non-regular
+    # config may still serve XHTTP through its target: unverifiable,
+    # fail closed.
+    [[ -e "$_cfg" ]] || return 0
+    if [[ -L "$_cfg" || ! -f "$_cfg" ]]; then
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
+    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || { msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2; return 1; }
+    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2; return 1; fi
+    # Q1-1: an XHTTP inbound is a VLESS inbound on the xhttp network
+    # or carrying an xhttp tag (xhttp, xhttp-cdn, xhttp-enc). The old
+    # exact-tag select(.tag == "xhttp") silently passed both a live
+    # xhttp-cdn inbound and an untagged xhttp-network inbound, while
+    # the D-6 loader classified xhttp-cdn as XHTTP. The protocol gate
+    # matters too: a Shadowsocks inbound tagged "xhttp-cdn" is SS to
+    # the loader and must not trigger a VLESS-XHTTP warning. A missing
+    # protocol defaults to vless here (the old tag-first guard matched
+    # a protocol-less xhttp inbound, and the menu-port fixture still
+    # encodes that); only a KNOWN other protocol is excluded.
+    # One checked jq invocation produces one record per matching
+    # inbound: only a successfully read document with zero matches
+    # establishes absence (a jq failure, e.g. malformed JSON, is
+    # fail-closed, not "no XHTTP"). Each record is rendered on its
+    # own so port/path/SNI can never be mixed across inbounds, and a
+    # match missing a display field still earns confirmation.
+    _xhttp_sel='select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")))'
+    if ! _recs=$(jq -c ".inbounds[]? | $_xhttp_sel | {port: (.port // null), path: (.streamSettings.xhttpSettings.path // null), sni: (.streamSettings.realitySettings.serverNames[0] // null)}" "$_jq_cfg" 2>/dev/null); then
+        rm -f -- "$_jq_cfg"
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
     rm -f -- "$_jq_cfg"
-    [[ -n "$_port" ]] || return 0
-    [[ -n "$_path" ]] || _path='/xhttp'
-    [[ -n "$_sni" ]] || _sni='-'
+    [[ -n "$_recs" ]] || return 0
     msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_warn)${NC}"
-    msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
-    msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+    while IFS= read -r _rec; do
+        _port=$(printf '%s' "$_rec" | jq -r '.port // empty' 2>/dev/null)
+        _path=$(printf '%s' "$_rec" | jq -r '.path // empty' 2>/dev/null)
+        _sni=$(printf '%s' "$_rec" | jq -r '.sni // empty' 2>/dev/null)
+        [[ -n "$_port" ]] || _port='-'
+        [[ -n "$_sni" ]] || _sni='-'
+        # Q1-9: cite the path only when the live inbound really sets
+        # one. An omitted xhttpSettings.path is the Xray default, not
+        # "/xhttp" (the builder always writes /xhttp, so only
+        # hand-edited configs reach the no-path branch); never print a
+        # fabricated path.
+        if [[ -n "$_path" ]]; then
+            msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
+            msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+        else
+            msg "$(tprintf mp_all_xhttp_remove_detail_nopath "$_port" "$_sni")"
+            msg "$(tprintf mp_all_xhttp_remove_link_nopath "$_port")"
+        fi
+    done <<< "$_recs"
     if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
         # MENU-PORT fix1 (20261128): the operator confirmed converting an
         # old xray 4-in-1 to the new 3-in-1. Record it so deploy_xray can
@@ -28880,46 +28954,91 @@ _apply_ss_whitelist_txn() {
 
 # D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
 # its LIVE value. Reads only the deploying core's own live config: xray
-# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
-# falls back to its stream network, the same classification as
-# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
-# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
-# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
-# not a single port, so it never maps to HY2_BASE_PORT). A live value
-# is used only when it is a valid, non-reserved port and the mapping is
-# unambiguous (exactly one distinct port per protocol). Anything else
-# falls through to the recorded .env value, then to the stock default,
-# with an explicit warning whenever live evidence for a port was
-# present but rejected (invalid / reserved / ambiguous / hop range).
-# Never dies and never calls die(): every failure leaves that
+# JSON inbounds by protocol first, tag/flow second (a vless inbound is
+# XHTTP when its tag carries xhttp or its stream network is xhttp, VLESS
+# otherwise unless its tag is an -enc leg; shadowsocks is SS whatever
+# its tag says), sing-box JSON inbounds by type first (a vless inbound
+# is VLESS only on vision evidence -- a vision flow in its users or a
+# vision tag -- plus shadowsocks/hysteria2 by type), and the top-level
+# hysteria YAML listen line for the Hy2 leg (xray ALL runs Hy2 as the
+# hysteria service; a hop range is not a single port, so it never maps
+# to HY2_BASE_PORT; quoted keys -- "listen": / 'listen': -- count).
+# A live value is used only when it is a valid, non-reserved port and
+# the mapping is unambiguous (exactly one distinct port per protocol).
+# Anything else falls through to the recorded .env value, then to the
+# stock default, with an explicit warning whenever live evidence for a
+# port was present but rejected (invalid / reserved / ambiguous / hop
+# range). Never dies and never calls die(): every failure leaves that
 # ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
 # recomputes ABOX_REBUILD_* from the current .env wherever live gave
 # nothing (the callers' conversion / orphan values come from the same
 # .env, so recomputing them is identical, and no stale value can leak
-# into a later menu choice). Called from pre_install_setup
-# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
-# stock. Retained ports are claimed first (live, then .env); the
-# fallback is always the fixed stock default, never an auto-picked
-# free port -- a stock default that collides with a retained port is
-# caught by the whole-group check_selected_ports_free, which dies
-# explicitly instead of silently moving a service.
+# into a later menu choice); when ABOX_ENV is unset there is no
+# recorded deployment to carry, so every ABOX_REBUILD_* is cleared
+# instead of surviving from an earlier wizard in the same process.
+# Called from pre_install_setup before the DEF lines, with the target
+# mode ($2); the DEF lines prefer LIVE over REBUILD over stock. The
+# kept report lists only the ports the target mode actually deploys
+# (an ALL rebuild never lists XHTTP: menu 5 is a 3-in-1, XHTTP is a
+# standalone-only mode). Retained ports are claimed first (live, then
+# .env); the fallback is always the fixed stock default, never an
+# auto-picked free port -- a stock default that collides with a retained
+# port is caught by the whole-group check_selected_ports_free, which
+# dies explicitly instead of silently moving a service.
+# Q1-5 (finaldef-q1-20261130): a config file is trusted as live
+# evidence unless its service is verifiably stopped. A stopped
+# service's file is a leftover from an older deployment and must not
+# outrank the recorded .env (the deployment identity): its ports are
+# skipped here, so the .env fill below supplies them. An unqueryable
+# service state is NOT "stopped" (same doctrine as
+# service_report_state): unknown is trusted by policy, not "verifiably
+# running", and the historical live-carry is kept instead of silently
+# demoting live evidence. The trust check is inline (not a helper) so
+# the loader stays self-contained for fixtures that extract this
+# function alone.
 _rebuild_load_live_port_defaults() {
-    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local core="${1:-}" _mode="${2:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept='' _svc='' _stopped_joined='' _st=''
     local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
-    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
-    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff='' _hy2_key_re=''
+    local _trust_json=1 _trust_hy2=1 _keep_it=0
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=() _stopped=()
     unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     # --- live JSON configs (xray / sing-box) ---
     case "$core" in
         xray|singbox)
-            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
-            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); _svc='xray'; else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); _svc='sing-box'; fi
+            if declare -F service_active_state_value >/dev/null 2>&1; then
+                _st=$(service_active_state_value "$_svc" 2>/dev/null) || _st='unknown'
+                [[ "$_st" == '0' ]] && _trust_json=0
+            fi
+            if (( _trust_json == 0 )); then
+                [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=("$_svc")
+            elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
                 _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
                 if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
                     if [[ "$core" == 'xray' ]]; then
-                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                        # Q1-3: protocol first. The old tag-first order
+                        # ran test("vision") before the protocol check,
+                        # so an SS inbound tagged "provisioning"
+                        # (pro-VISION-ing) read as VLESS 16443, and the
+                        # final .protocol == "vless" catch-all pulled a
+                        # "vless-enc" leg into VLESS -- together they
+                        # made Vision ambiguous/lost. An -enc leg is a
+                        # second Vision leg, never the primary Vision
+                        # port, so it yields no VLESS evidence; a plain
+                        # vless (untagged tcp, no enc tag) still maps
+                        # to VLESS, as before.
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
-                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                        # Q1-4: protocol + flow first, tag auxiliary.
+                        # The old test required "vision" in the tag, so
+                        # a VLESS vision-flow inbound tagged "edge"
+                        # yielded no VLESS evidence at all. A plain
+                        # vless with no vision flow and no vision tag
+                        # still yields nothing (it is not a Vision
+                        # inbound); the bounded tag test keeps
+                        # "provisioning"-style substrings out.
+                        _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
                     fi
                     _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
                     while read -r _cv _cp; do
@@ -28939,9 +29058,24 @@ _rebuild_load_live_port_defaults() {
     # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
     if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
         _cfg=$(users_cfg_of hy2 2>/dev/null || true)
-        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+        if declare -F service_active_state_value >/dev/null 2>&1; then
+            _st=$(service_active_state_value hysteria 2>/dev/null) || _st='unknown'
+            [[ "$_st" == '0' ]] && _trust_hy2=0
+        fi
+        if (( _trust_hy2 == 0 )); then
+            [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=('hysteria')
+        elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
             while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
-                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                # Q1-6: a quoted YAML key ("listen": / 'listen':) is
+                # the same top-level key; the old ^listen: match lost
+                # the port silently. A space before the colon is
+                # allowed too; an indented (nested) listen still does
+                # not count, and mismatched quotes (listen":) do not
+                # count either: exactly listen, "listen" or 'listen'.
+                # (The pattern lives in a variable: a bare ["'] inside
+                # [[ =~ ]] would unbalance the quotes.)
+                _hy2_key_re="^(listen|\"listen\"|'listen')[[:space:]]*:"
+                [[ "$_hy2_line" =~ $_hy2_key_re ]] || continue
                 _hy2_val="${_hy2_line#*:}"
                 _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
                 _hy2_q="${_hy2_val:0:1}"
@@ -28981,7 +29115,19 @@ _rebuild_load_live_port_defaults() {
                     HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
                     SS) ABOX_LIVE_SS_PORT="$_want" ;;
                 esac
-                _kept+="${_kept:+, }${_class} ${_want}"
+                # Q1-7: report only the ports the target mode deploys.
+                # An empty mode (direct call, no target known) behaves
+                # like ALL without XHTTP: XHTTP is a standalone-only
+                # mode and always passes its mode explicitly, so an
+                # unknown target never claims an XHTTP port.
+                _keep_it=0
+                case "$_class" in
+                    VLESS) [[ -z "$_mode" || "$_mode" == *VISION* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                    XHTTP) [[ "$_mode" == *XHTTP* ]] && _keep_it=1 ;;
+                    HY2) [[ -z "$_mode" || "$_mode" == *HY2* || "$_mode" == *ALL* ]] && _keep_it=1 ;;
+                    SS) [[ -z "$_mode" || "$_mode" == *SS* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                esac
+                (( _keep_it == 1 )) && _kept+="${_kept:+, }${_class} ${_want}"
             else
                 _bad+=("$_class")
             fi
@@ -29002,9 +29148,22 @@ _rebuild_load_live_port_defaults() {
         if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    else
+        # Q1-8: ABOX_ENV unset means there is no recorded deployment
+        # to carry. Clear every ABOX_REBUILD_* instead of letting a
+        # value from an earlier wizard in the same process survive
+        # into this call (the old code only recomputed inside the
+        # ABOX_ENV-non-empty branch above).
+        unset ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_XHTTP_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT
     fi
     export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    # Q1-5: say so when a stopped service's config file was skipped so
+    # the operator knows those ports came from .env, not live state.
+    if (( ${#_stopped[@]} > 0 )); then
+        _stopped_joined=$(printf '%s, ' "${_stopped[@]}")
+        msg "$(tprintf d6_live_stopped "${_stopped_joined%, }")"
+    fi
     if (( ${#_bad[@]} > 0 )); then
         for _b in "${_bad[@]}"; do
             case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
@@ -29026,7 +29185,9 @@ pre_install_setup() {
     reset_protocol_vars
     # D-6 (fix-menu-port-20261128): load live port defaults for any
     # rebuild before the DEF lines below; never fails the wizard.
-    _rebuild_load_live_port_defaults "$CORE_IN"
+    # Pass the target mode so the kept report (Q1-7) lists only the
+    # ports this rebuild actually deploys.
+    _rebuild_load_live_port_defaults "$CORE_IN" "$MODE_IN"
     local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
     # D-6: rebuild defaults prefer the LIVE port, then the recorded
     # .env value (ABOX_REBUILD_*), then the stock default. Each value
@@ -43566,11 +43727,12 @@ protocol_label() { # $1 = config tag, $2 = protocol/type (fallback display)
 # One line per deployed inbound: core<TAB>tag<TAB>protocol<TAB>port
 # (the internal "api" inbound is infrastructure, never listed).
 # Moved out of the deleted xray-latest block (2026-11-09): reads the
-# Hysteria listen port for protocol_inventory.
+# Hysteria listen port for protocol_inventory. A quoted key
+# ("listen": / 'listen':) counts too (Q1-6, finaldef-q1-20261130).
 xl_hy2_port() {
     local cfg='/etc/hysteria/config.yaml' line val q
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 0
-    line=$(grep -E '^[[:space:]]*listen:' "$cfg" 2>/dev/null | head -1) || return 0
+    line=$(grep -E "^(listen|\"listen\"|'listen')[[:space:]]*:" "$cfg" 2>/dev/null | head -1) || return 0
     [[ -n "$line" ]] || return 0
     val="${line#*:}"
     val="${val#"${val%%[![:space:]]*}"}"
@@ -43879,15 +44041,18 @@ sync_env_ports_after_removal() {
         _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { _read_failed=1; continue; }
         [[ "$_stripped" =~ [^[:space:]] ]] || { _read_failed=1; continue; }
         # Classify each live inbound by the protocol that owns its
-        # .env var (tag first, protocol/type second). The untagged
-        # xray vless fallback keys on the stream network: xhttp
-        # network is XHTTP, anything else vless is Vision. Argo
-        # vless-ws-in carries no "vision" tag and never lands in
+        # .env var (protocol/type first, tag/flow second -- Q1-3/Q1-4,
+        # finaldef-q1-20261130: tag-first misread an SS inbound tagged
+        # "provisioning" as VLESS and an -enc VLESS leg as the primary
+        # Vision port, and missed a vision-flow VLESS tagged "edge").
+        # The untagged xray vless fallback keys on the stream network:
+        # xhttp network is XHTTP, anything else vless is Vision. Argo
+        # vless-ws-in carries no vision flow/tag and never lands in
         # VLESS_PORT.
         if [[ "$core" == 'xray' ]]; then
-            _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
-            _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+            _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
         _ports=$(jq -r "$_jq_prog" <<< "$_stripped" 2>/dev/null) || { _read_failed=1; continue; }
         # No IFS= here: the "VAR port" line must word-split into
@@ -44145,12 +44310,19 @@ _clear_stale_nonport_env_vars() {
     local _core='' _cfg=''
     local -a _clear_keys=()
     for _core in xray sing-box; do
+        # Same protocol-first classification as the port clearer
+        # above (Q1-3/Q1-4, finaldef-q1-20261130), but this is a
+        # PRESENCE check, not port selection: a surviving -enc leg
+        # is a live Vision inbound and still needs UUID / VLESS_SNI
+        # / VISION_SNI, so it counts as VLESS here. Only port
+        # selection (loader + port clearer) excludes it, because
+        # the -enc port is never the primary Vision port.
         if [[ "$_core" == 'xray' ]]; then
             _cfg="$_xcfg"
-            _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS" elif ((.tag // "") | test("xhttp")) then "XHTTP" elif .protocol == "shadowsocks" then "SS" elif .protocol == "socks" then "SOCKS" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP" else "VLESS" end) else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP" else "VLESS" end) elif .protocol == "shadowsocks" then "SS" elif .protocol == "socks" then "SOCKS" else empty end'
         else
             _cfg="$_sbcfg"
-            _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS" elif .type == "shadowsocks" and has("listen_port") then "SS" elif .type == "socks" or .type == "mixed" then "SOCKS" else empty end'
+            _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS" else empty end) elif .type == "shadowsocks" and has("listen_port") then "SS" elif .type == "socks" or .type == "mixed" then "SOCKS" else empty end'
         fi
         # A symlinked config may still serve the protocol through its
         # target: unverifiable, keep the keys. A missing config means
@@ -44676,10 +44848,12 @@ _hy2hop_parse_listen() {
 # 2 = config present but no (parseable) top-level listen line.
 # Only a column-0 `listen:` counts: a nested listen (e.g. under
 # trafficStats) is a different listener, not the UDP hop listen.
+# A quoted key ("listen": / 'listen':) counts too (Q1-6,
+# finaldef-q1-20261130: the old ^listen: match lost the port).
 _hy2hop_read_config_listen() {
     local _cfg="${ABOX_HY2_CFG:-/etc/hysteria/config.yaml}" _line='' _val='' _q=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
-    _line=$(grep -E '^listen:' "$_cfg" 2>/dev/null | head -1) || return 2
+    _line=$(grep -E "^(listen|\"listen\"|'listen')[[:space:]]*:" "$_cfg" 2>/dev/null | head -1) || return 2
     [[ -n "$_line" ]] || return 2
     _val="${_line#*:}"
     _val="${_val#"${_val%%[![:space:]]*}"}"
@@ -48204,8 +48378,16 @@ list_xhttp_live_uuids() {
     command -v jq >/dev/null 2>&1 || return 1
     _jq_cfg=$(mktemp /tmp/A-Box-xhttp-live.XXXXXX) || return 1
     jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
-    jq -e --arg t xhttp '[.inbounds[]? | select(.tag == $t)] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
-    jq -r --arg t xhttp '.inbounds[]? | select(.tag == $t) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    # Q1-1 (finaldef-q1-20261130): an XHTTP inbound is a VLESS inbound
+    # on the xhttp network or carrying an xhttp tag (xhttp, xhttp-cdn,
+    # xhttp-enc). The old exact-tag select(.tag == "xhttp") missed a
+    # live xhttp-cdn inbound and an untagged xhttp-network inbound,
+    # so their client UUIDs were never listed as XHTTP-accepted. The
+    # protocol gate matters too: a Shadowsocks inbound tagged
+    # "xhttp-cdn" is SS to the loader and must not count here. A
+    # missing protocol defaults to vless (same as the guard).
+    jq -e '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -r '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp"))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
     rm -f -- "$_jq_cfg"
     return 0
 }

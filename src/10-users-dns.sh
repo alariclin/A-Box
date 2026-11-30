@@ -227,8 +227,16 @@ list_xhttp_live_uuids() {
     command -v jq >/dev/null 2>&1 || return 1
     _jq_cfg=$(mktemp /tmp/A-Box-xhttp-live.XXXXXX) || return 1
     jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
-    jq -e --arg t xhttp '[.inbounds[]? | select(.tag == $t)] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
-    jq -r --arg t xhttp '.inbounds[]? | select(.tag == $t) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    # Q1-1 (finaldef-q1-20261130): an XHTTP inbound is a VLESS inbound
+    # on the xhttp network or carrying an xhttp tag (xhttp, xhttp-cdn,
+    # xhttp-enc). The old exact-tag select(.tag == "xhttp") missed a
+    # live xhttp-cdn inbound and an untagged xhttp-network inbound,
+    # so their client UUIDs were never listed as XHTTP-accepted. The
+    # protocol gate matters too: a Shadowsocks inbound tagged
+    # "xhttp-cdn" is SS to the loader and must not count here. A
+    # missing protocol defaults to vless (same as the guard).
+    jq -e '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -r '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp"))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
     rm -f -- "$_jq_cfg"
     return 0
 }

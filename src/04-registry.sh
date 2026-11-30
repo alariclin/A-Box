@@ -2570,24 +2570,74 @@ xray_all_xhttp_removal_confirm() {
     case "$_next_mode" in *XHTTP*) return 0 ;; esac
     [[ "${CORE:-}" == 'xray' ]] || return 0
     case "${MODE:-}" in *ALL*) : ;; *) return 0 ;; esac
-    command -v jq >/dev/null 2>&1 || return 0
-    declare -F list_xhttp_live_uuids >/dev/null 2>&1 || return 0
-    list_xhttp_live_uuids >/dev/null 2>&1 || return 0
-    local _cfg='' _port='' _path='' _sni='' _jq_cfg=''
+    # Q1-2 (finaldef-q1-20261130): this guard decides whether a live
+    # XHTTP inbound is about to be deleted. Any failure to read the
+    # live state is fail-closed: warn on stderr and abort the rebuild
+    # (return 1) instead of silently passing a removal we could not
+    # verify. A missing live config is not a read failure (no
+    # deployment to protect) and stays a no-op below.
+    local _cfg='' _jq_cfg='' _recs='' _rec='' _port='' _path='' _sni='' _xhttp_sel=''
     _cfg=$(users_cfg_of xray 2>/dev/null) || return 0
-    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
-    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || return 0
-    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; return 0; fi
-    _port=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .port // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
-    _path=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.xhttpSettings.path // "/xhttp"' "$_jq_cfg" 2>/dev/null | head -n 1)
-    _sni=$(jq -r '.inbounds[]? | select(.tag == "xhttp") | .streamSettings.realitySettings.serverNames[0] // empty' "$_jq_cfg" 2>/dev/null | head -n 1)
+    # Path first, jq only when there is something to inspect: a missing
+    # live config is not a read failure (no deployment to protect) and
+    # stays a no-op, even when jq is absent. A symlinked or non-regular
+    # config may still serve XHTTP through its target: unverifiable,
+    # fail closed.
+    [[ -e "$_cfg" ]] || return 0
+    if [[ -L "$_cfg" || ! -f "$_cfg" ]]; then
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
+    _jq_cfg=$(mktemp /tmp/A-Box-xhttp-remove.XXXXXX) || { msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2; return 1; }
+    if ! jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then rm -f -- "$_jq_cfg"; msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2; return 1; fi
+    # Q1-1: an XHTTP inbound is a VLESS inbound on the xhttp network
+    # or carrying an xhttp tag (xhttp, xhttp-cdn, xhttp-enc). The old
+    # exact-tag select(.tag == "xhttp") silently passed both a live
+    # xhttp-cdn inbound and an untagged xhttp-network inbound, while
+    # the D-6 loader classified xhttp-cdn as XHTTP. The protocol gate
+    # matters too: a Shadowsocks inbound tagged "xhttp-cdn" is SS to
+    # the loader and must not trigger a VLESS-XHTTP warning. A missing
+    # protocol defaults to vless here (the old tag-first guard matched
+    # a protocol-less xhttp inbound, and the menu-port fixture still
+    # encodes that); only a KNOWN other protocol is excluded.
+    # One checked jq invocation produces one record per matching
+    # inbound: only a successfully read document with zero matches
+    # establishes absence (a jq failure, e.g. malformed JSON, is
+    # fail-closed, not "no XHTTP"). Each record is rendered on its
+    # own so port/path/SNI can never be mixed across inbounds, and a
+    # match missing a display field still earns confirmation.
+    _xhttp_sel='select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")))'
+    if ! _recs=$(jq -c ".inbounds[]? | $_xhttp_sel | {port: (.port // null), path: (.streamSettings.xhttpSettings.path // null), sni: (.streamSettings.realitySettings.serverNames[0] // null)}" "$_jq_cfg" 2>/dev/null); then
+        rm -f -- "$_jq_cfg"
+        msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_unverifiable)${NC}" >&2
+        return 1
+    fi
     rm -f -- "$_jq_cfg"
-    [[ -n "$_port" ]] || return 0
-    [[ -n "$_path" ]] || _path='/xhttp'
-    [[ -n "$_sni" ]] || _sni='-'
+    [[ -n "$_recs" ]] || return 0
     msg "${YELLOW}[!] $(tr_msg mp_all_xhttp_remove_warn)${NC}"
-    msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
-    msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+    while IFS= read -r _rec; do
+        _port=$(printf '%s' "$_rec" | jq -r '.port // empty' 2>/dev/null)
+        _path=$(printf '%s' "$_rec" | jq -r '.path // empty' 2>/dev/null)
+        _sni=$(printf '%s' "$_rec" | jq -r '.sni // empty' 2>/dev/null)
+        [[ -n "$_port" ]] || _port='-'
+        [[ -n "$_sni" ]] || _sni='-'
+        # Q1-9: cite the path only when the live inbound really sets
+        # one. An omitted xhttpSettings.path is the Xray default, not
+        # "/xhttp" (the builder always writes /xhttp, so only
+        # hand-edited configs reach the no-path branch); never print a
+        # fabricated path.
+        if [[ -n "$_path" ]]; then
+            msg "$(tprintf mp_all_xhttp_remove_detail "$_port" "$_path" "$_sni")"
+            msg "$(tprintf mp_all_xhttp_remove_link "$_port" "$_path")"
+        else
+            msg "$(tprintf mp_all_xhttp_remove_detail_nopath "$_port" "$_sni")"
+            msg "$(tprintf mp_all_xhttp_remove_link_nopath "$_port")"
+        fi
+    done <<< "$_recs"
     if confirm_yes_no "$(tr_msg mp_all_xhttp_remove_confirm)"; then
         # MENU-PORT fix1 (20261128): the operator confirmed converting an
         # old xray 4-in-1 to the new 3-in-1. Record it so deploy_xray can

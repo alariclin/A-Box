@@ -20867,9 +20867,20 @@ EOF_ABOX_FW_OPENRC
     return 0
 }
 
+# M3-B2 (P0-11): classify a snapshot file by its header. A grep ERROR
+# (rc 2: unreadable file, I/O error) is not "no header": treating it
+# as no-header deletes a live old snapshot or removes persistence.
+# Returns 0 = has a "*table" header, 1 = no header, 2 = unreadable.
+_snapshot_has_header() {
+    local _f="$1" _rc
+    grep -q '^\*' "$_f" 2>/dev/null; _rc=$?
+    (( _rc <= 1 )) || return 2
+    return "$_rc"
+}
+
 save_firewall_rules() {
     local tmp4 tmp6 backend target target4="$ABOX_DIR/iptables.v4" target6="$ABOX_DIR/iptables.v6"
-    local backup4='' backup6='' restore_failed=0
+    local backup4='' backup6='' restore_failed=0 _hrc=0 _h4=0 _h6=0
     backend=$(firewall_backend) || return 1
     case "$backend" in
         nftables-unsupported)
@@ -20924,7 +20935,8 @@ save_firewall_rules() {
             # existing IPv6 snapshot holds rules, a failed save must
             # fail the whole save and keep the old file, not silently
             # downgrade it to an empty snapshot and delete it below.
-            if grep -q '^\*' "$target6" 2>/dev/null; then
+            _snapshot_has_header "$target6"; _hrc=$?
+            if (( _hrc == 0 || _hrc == 2 )); then
                 rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"
                 return 1
             fi
@@ -20942,7 +20954,8 @@ save_firewall_rules() {
         # R19b-M1: same guard as the failed-save branch above: a
         # missing ip6tables-save binary does not prove the persisted
         # IPv6 snapshot is worthless.
-        if grep -q '^\*' "$target6" 2>/dev/null; then
+        _snapshot_has_header "$target6"; _hrc=$?
+        if (( _hrc == 0 || _hrc == 2 )); then
             rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
             return 1
         fi
@@ -20953,13 +20966,24 @@ save_firewall_rules() {
     # `sudo -g <non-root>` the published files would be 0:<non-root>
     # and firewall_state_file_safe (0:0) would refuse them later.
     chown root:root "$tmp4" "$tmp6" || { rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
-    if ! grep -q '^\*' "$tmp4" && ! grep -q '^\*' "$tmp6"; then
+    _snapshot_has_header "$tmp4"; _h4=$?
+    _snapshot_has_header "$tmp6"; _h6=$?
+    if (( _h4 == 2 || _h6 == 2 )); then
+        rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
+        return 1
+    fi
+    if (( _h4 == 1 && _h6 == 1 )); then
         rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
         remove_abox_firewall_persistence || return 1
         return 0
     fi
 
-    if grep -q '^\*' "$tmp4"; then
+    _snapshot_has_header "$tmp4"; _h4=$?
+    if (( _h4 == 2 )); then
+        rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
+        return 1
+    fi
+    if (( _h4 == 0 )); then
         if ! mv -f -- "$tmp4" "$target4"; then
             rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
             return 1
@@ -20968,7 +20992,15 @@ save_firewall_rules() {
         rm -f -- "$target4" || { rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
         rm -f -- "$tmp4"
     fi
-    if grep -q '^\*' "$tmp6"; then
+    _snapshot_has_header "$tmp6"; _h6=$?
+    if (( _h6 == 2 )); then
+        if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
+        rm -f -- "$tmp6"
+        if (( restore_failed == 0 )); then rm -f -- "$backup4" "$backup6"; else printf '%s\n' "A-Box firewall restore FAILED; pre-change backup(s) preserved: ${backup4:-none} ${backup6:-none} (restore iptables.v4/v6 from them manually)" >&2; fi
+        (( restore_failed == 0 )) || return 1
+        return 1
+    fi
+    if (( _h6 == 0 )); then
         if ! mv -f -- "$tmp6" "$target6"; then
             if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
             rm -f -- "$tmp6"
@@ -21028,20 +21060,28 @@ nftables_native_rules_present() {
     # firewall_backend: without this exclusion the classifier saw
     # our own hysteria tables as native nftables and refused with
     # nftables-unsupported, rolling the deploy back -- a self-made
-    # deadlock. Drop a table only when BOTH hold: (a) the name
+    # deadlock. Drop a table only when ALL THREE hold: (a) the name
     # matches the hysteria-generated pattern ^hysteria_[0-9a-fA-F]+$
     # (same pattern as the F-leg hop checker in src/06), and
     # (b) every chain in it is one of hysteria's own
     # (prerouting/output -- the exact shape in the 2026-11-27
-    # InstaBox real ruleset, ip/ip6 and inet alike). A table that
+    # InstaBox real ruleset, ip/ip6 and inet alike), and (c) no chain
+    # in it carries a base-chain header with a FOREIGN hook -- one
+    # outside hysteria's own {prerouting, output}. Hysteria's own
+    # chains DO carry base headers (type nat hook prerouting/output),
+    # so "has a base chain" alone proves nothing.
+    # M3-B2 (P0-10a): a chain merely NAMED output that is really an
+    # input-hook base chain is genuine native evidence, not a hysteria
+    # redirect; the old name-only check dropped exactly such a table.
+    # A table that
     # merely squats the name but carries any other chain (e.g. an
     # input base chain with real rules) is kept, so a genuine
     # native ruleset can never be masked by this exclusion; the
     # stage-2 classifier below still sees it. f2b logic untouched.
     ruleset=$(printf '%s\n' "$ruleset" | awk '
         function flush() {
-            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only))) printf "%s", buf
-            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1
+            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook))) printf "%s", buf
+            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0
         }
         /^[ \t\r]*table[ \t\r]+/ {
             flush()
@@ -21049,7 +21089,7 @@ nftables_native_rules_present() {
             f2b_table = (nm == "f2b" || nm ~ /^f2b[-_]/)
             f2b_only = 1
             hy_table = (nm ~ /^hysteria_[0-9a-fA-F]+$/)
-            hy_only = 1
+            hy_only = 1; hy_has_foreign_hook = 0
             buf = buf $0 "\n"
             in_table = 1
             next
@@ -21058,6 +21098,7 @@ nftables_native_rules_present() {
             cn=$2; gsub(/\{/, "", cn)
             if (!(cn == "f2b" || cn ~ /^f2b[-_]/)) f2b_only = 0
             if (!(cn == "prerouting" || cn == "output")) hy_only = 0
+            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1
             buf = buf $0 "\n"
             next
         }
@@ -21067,9 +21108,9 @@ nftables_native_rules_present() {
             in_table = 0
             next
         }
-        { if (in_table) buf = buf $0 "\n"; else print }
+        { if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1; if (in_table) buf = buf $0 "\n"; else print }
         END { flush() }
-    ')
+    ') || return 2
     printf '%s\n' "$ruleset" | awk '
         # U24/U25 (2026-10-24): a chain name alone never proves native
         # nftables. Only a BASE chain (its declaration block carries a
@@ -22590,7 +22631,7 @@ __abox_normalize_managed_rule_line() {
     line=${line//\"/}
     # H-12: no backreferences in ERE (musl treats \3 as literal '3');
     # one plain -e per protocol instead of a shared \3 group.
-    line=$(printf '%s\n' "$line" | sed -E -e 's/(^|[[:space:]])-p[[:space:]]+tcp[[:space:]]+-m[[:space:]]+tcp([[:space:]]|$)/\1-p tcp\2/' -e 's/(^|[[:space:]])-p[[:space:]]+udp[[:space:]]+-m[[:space:]]+udp([[:space:]]|$)/\1-p udp\2/')
+    line=$(printf '%s\n' "$line" | sed -E -e 's/(^|[[:space:]])-p[[:space:]]+tcp[[:space:]]+-m[[:space:]]+tcp([[:space:]]|$)/\1-p tcp\2/' -e 's/(^|[[:space:]])-p[[:space:]]+udp[[:space:]]+-m[[:space:]]+udp([[:space:]]|$)/\1-p udp\2/') || return 1
     printf '%s\n' "$line"
 }
 
@@ -23516,7 +23557,7 @@ clean_nat_rules() {
             fi
             failed=1; break
         }
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -23526,7 +23567,7 @@ clean_nat_rules() {
         if _iptables_q "$IPT6" -t nat -S PREROUTING >/dev/null 2>&1; then
             while :; do
                 output=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>/dev/null) || { failed=1; break; }
-                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
                 [[ -n "$rule" ]] || break
                 rule=${rule//\"/}
                 read -r -a argv <<< "$rule"
@@ -23534,11 +23575,19 @@ clean_nat_rules() {
             done
         else
             ipv6_nat_error=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>&1 >/dev/null || true)
+            # M3-B2 (P1-12a, arbitrated NOT fixed): "incompatible" stays
+            # whitelisted by design -- the self-test requires
+            # clean_nat_rules to tolerate an nft-incompatible v6
+            # NAT table, and F2 G4.5 asserts the same. Unlike
+            # "permission denied" (state may exist unseen), an
+            # incompatible table was not created by the iptables
+            # API, so no iptables-managed v6 NAT rules can be in
+            # it; v4 has no such exemption (F2 G4.6).
             if ! grep -Eiq "table ['\"]?nat['\"]? does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool" <<< "$ipv6_nat_error"; then
                 failed=1
             fi
         fi
-    elif has_ipv6; then
+    elif host_has_usable_ipv6; then
         # Without the binary, previously managed IPv6 rules cannot be inspected.
         failed=1
     fi
@@ -23564,7 +23613,7 @@ clean_input_rules() {
     remove_native_firewall_rules 2>/dev/null || failed=1
     while :; do
         output=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || { failed=1; break; }
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -23577,7 +23626,7 @@ clean_input_rules() {
         if _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
             while :; do
                 output=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || { failed=1; break; }
-                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+                rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output") || { failed=1; break; }
                 [[ -n "$rule" ]] || break
                 rule=${rule//\"/}
                 read -r -a argv <<< "$rule"

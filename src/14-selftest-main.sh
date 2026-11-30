@@ -2821,6 +2821,12 @@ Authentication: ML-KEM-768, Post-Quantum
     ( unset VLESS_PORT SS_PORT HY2_BASE_PORT
       UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_singbox_config ALL "$tmp/menu-port-sb.json" ) || { echo 'FAIL: MENU-PORT build_singbox_config ALL with unset ports'; failures=$((failures + 1)); }
     jq -e '.inbounds[] | select(.type=="shadowsocks" and .listen_port==8443)' "$tmp/menu-port-sb.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT sing-box SS-2022 default port must be 8443'; failures=$((failures + 1)); }
+    # P22: plain-port defaults with no live values and no env ports.
+    # Plain XHTTP takes the menu 18 path (independent XHTTP mode, not
+    # ALL); SS 8443 is already pinned by the two ALL builds above.
+    ( unset VLESS_PORT XHTTP_PORT SS_PORT HY2_BASE_PORT
+      UUID=00000000-0000-4000-8000-000000000000 VLESS_SNI=www.example.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config XHTTP "$tmp/menu-port-xhttp.json" ) || { echo 'FAIL: MENU-PORT build_xray_config XHTTP with unset ports'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag=="xhttp" and .port==2053 and .streamSettings.network=="xhttp")' "$tmp/menu-port-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: MENU-PORT plain XHTTP default port must be 2053 via the menu 18 path'; failures=$((failures + 1)); }
     # MENU-PORT Q1 baseline pin (fix-menu-port-20261128, leg 0): xray
     # VLESS_SS must build exactly Vision + SS2022 — no XHTTP inbound.
     # Explicit ports here (not defaults) so the pin tests composition

@@ -25,7 +25,27 @@ export ABOX_DIR T
 MSGLOG="$T/msg.log"; : > "$MSGLOG"; SPY="$T/spy.log"; : > "$SPY"
 export MSGLOG SPY
 export ABOX_USERS_DIR="$T/users.d"; mkdir -p "$ABOX_USERS_DIR"
-trap 'command rm -rf -- "$T" /usr/local/bin/xray /usr/local/bin/m3core16 /usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/fixtureAlias /usr/local/bin/aa /usr/local/bin/bb /usr/local/etc/xray /usr/local/share/xray 2>/dev/null; true' EXIT
+# M3 trap hardening (GPT arbitration, 20261130): the trap must only
+# delete paths this run created. Snapshot the trap paths that already
+# exist at startup; the cleanup skips those, so an early exit can
+# never delete a real install.
+_trap_paths='/usr/local/bin/xray /usr/local/bin/m3core16 /usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/fixtureAlias /usr/local/bin/aa /usr/local/bin/bb /usr/local/etc/xray /usr/local/share/xray'
+_trap_preexisting=''
+for _tp in $_trap_paths; do
+    [[ -e "$_tp" || -L "$_tp" ]] && _trap_preexisting="$_trap_preexisting $_tp"
+done
+_trap_cleanup() {
+    local _p _q _skip
+    for _p in "$T" $_trap_paths; do
+        _skip=0
+        for _q in $_trap_preexisting; do
+            [[ "$_p" == "$_q" ]] && _skip=1
+        done
+        (( _skip == 0 )) && command rm -rf -- "$_p" 2>/dev/null
+    done
+    true
+}
+trap '_trap_cleanup' EXIT
 
 # ---- extract the real 04 module from the built install.sh ----
 S=$(grep -n '^managed_auxiliary_paths() {' "$INSTALL_SH" | head -1 | cut -d: -f1)
@@ -224,7 +244,12 @@ command rm -f -- /usr/local/bin/xray
 # ================= F16: malformed digest + contradictory F/D rows are refused =================
 CF=/usr/local/bin/m3core16; printf 'hello\n' > "$CF"; chmod 755 "$CF"
 MF16="$T/manifest16.tsv"
-printf 'F\txray\t%s\tnot-a-digest\nD\txray\t%s\t-\n' "$CF" "$CF" > "$MF16"
+# M3-F16 (GPT arbitration, 20261130): the malformed-digest case
+# must be a SOLE F row. With a D row for the same path, the
+# duplicate-key check alone rejects it, so the test never isolates
+# the malformed-digest check. (The duplicate case below keeps its
+# F+D pair with a valid-but-wrong digest.)
+printf 'F\txray\t%s\tnot-a-digest\n' "$CF" > "$MF16"
 chmod 600 "$MF16"; chown root:root "$MF16"
 export ABOX_CORE_OWNERSHIP="$MF16"
 ok_rc 'F16 malformed digest is refused (rc 1)' 1 core_family_reregister_changed xray

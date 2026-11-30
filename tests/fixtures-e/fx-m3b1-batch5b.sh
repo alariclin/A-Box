@@ -105,7 +105,11 @@ rc-service() { printf 'RC-SERVICE:%s\n' "$*" >> "$SPY"; return "${RCSERVICE_RC:-
 rc-update() {
     printf 'RC-UPDATE:%s\n' "$*" >> "$SPY"
     case "$1" in
-        show) grep "^${2:-}:" "$RC_STATE" 2>/dev/null | cut -d: -f2- ; return "${RCUPDATE_RC:-0}" ;;
+        # M3-P1-14 (20261130): `rc-update show` with no runlevel
+        # lists every service as "service | runlevel" (real OpenRC
+        # format); the code enumerates runlevels from it instead of
+        # assuming four hardcoded ones.
+        show) if [[ -z "${2:-}" ]]; then awk -F: '{print $2" | "$1}' "$RC_STATE" 2>/dev/null; else grep "^${2:-}:" "$RC_STATE" 2>/dev/null | cut -d: -f2-; fi; return "${RCUPDATE_RC:-0}" ;;
         del) grep -v "^${3:-}:${2:-}$" "$RC_STATE" > "$RC_STATE.tmp" 2>/dev/null || true; mv "$RC_STATE.tmp" "$RC_STATE"; return 0 ;;
         add) printf '%s:%s\n' "${3:-}" "${2:-}" >> "$RC_STATE"; return 0 ;;
         *) return 0 ;;
@@ -318,6 +322,18 @@ if grep -q '^default:A-Box-firewall$' "$RC_STATE"; then FAIL=$((FAIL+1)); echo '
 else PASS=$((PASS+1)); echo 'PASS: P1-14 control default entry was removed'; fi
 if grep -q '^boot:other-service$' "$RC_STATE"; then PASS=$((PASS+1)); echo 'PASS: P1-14 control unrelated boot entry untouched';
 else FAIL=$((FAIL+1)); echo 'FAIL: P1-14 control unrelated boot entry was disturbed'; fi
+# M3-P1-14 (GPT arbitration, 20261130): a custom runlevel must be
+# enumerated too -- the old code only checked boot/default/sysinit/
+# shutdown, so a custom entry survived the unlink (dangling).
+printf '%s\n' '#!/sbin/openrc-run' '# Managed by A-Box' 'command="/bin/true"' > /etc/init.d/A-Box-firewall
+printf '%s\n' 'custom:A-Box-firewall' 'boot:other-service' > "$RC_STATE"
+: > "$SPY"
+remove_abox_firewall_persistence > "$T/p114x.out" 2>&1; _rc=$?
+ok_rc 'P1-14 custom runlevel rc (0=success)' 0 "$_rc"
+if grep -q '^custom:A-Box-firewall$' "$RC_STATE"; then FAIL=$((FAIL+1)); echo 'FAIL: P1-14 custom entry still lists the deleted service (dangling)';
+else PASS=$((PASS+1)); echo 'PASS: P1-14 custom runlevel entry was removed'; fi
+if grep -q '^boot:other-service$' "$RC_STATE"; then PASS=$((PASS+1)); echo 'PASS: P1-14 custom unrelated boot entry untouched';
+else FAIL=$((FAIL+1)); echo 'FAIL: P1-14 custom unrelated boot entry was disturbed'; fi
 : > "$RC_STATE"
 
 echo '=== P1-19: show_status_report leaves the caller fd 8 alone ==='
@@ -338,6 +354,12 @@ if { true >&8; } 2>/dev/null; then PASS=$((PASS+1)); echo 'PASS: P1-19 caller fd
 else FAIL=$((FAIL+1)); echo 'FAIL: P1-19 caller fd 8 was closed by the call'; fi
 if [[ -s "$T/sentinel8" ]]; then FAIL=$((FAIL+1)); echo 'FAIL: P1-19 sentinel file got data';
 else PASS=$((PASS+1)); echo 'PASS: P1-19 sentinel file stayed empty'; fi
+# M3-P1-19 (GPT arbitration, 20261130): `true >&8` only proves fd 8
+# is open to SOMETHING writable -- the call could have reopened it
+# onto another file. Write a token through fd 8 and require it to
+# land in the ORIGINAL sentinel.
+if printf 'P119-TOKEN\n' >&8 2>/dev/null && grep -Fq 'P119-TOKEN' "$T/sentinel8" 2>/dev/null; then PASS=$((PASS+1)); echo 'PASS: P1-19 fd 8 still points at the original sentinel (token landed)';
+else FAIL=$((FAIL+1)); echo 'FAIL: P1-19 fd 8 no longer points at the original sentinel'; fi
 exec 8>&-
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

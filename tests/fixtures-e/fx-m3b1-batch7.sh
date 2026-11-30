@@ -498,6 +498,49 @@ backup_root_contains_service() { return "${BACKUP_HAS_SVC:-1}"; }
 backup_root_service_is_config_only() { return "${BACKUP_CFGONLY:-1}"; }
 remove_owned_core_family() { printf 'RM-FAMILY:%s\n' "$*" >> "$SPY"; return 0; }
 
+# ================= P1-3: a NUL byte in the pidfile must not concatenate to a live PID =================
+# `$(cat pidfile)` drops NUL bytes, so "12<NUL>34" would read as 1234
+# and reach pid_exe_matches. The fix rejects a NUL-containing
+# pidfile first. Discriminating case: a live process whose exe is
+# /usr/local/bin/xray, with a pidfile of first-two-digits + NUL +
+# rest-of-pid (NUL-stripping yields the real pid). Old code returns
+# the pid (rc 0); fixed code returns 1.
+INIT_SYS=openrc
+# The fixture stub at /usr/local/bin/xray (a shell script) cannot be
+# a process exe, so swap in a real /bin/sleep copy for this section
+# and restore the stub afterwards.
+cp -- /bin/sleep /usr/local/bin/xray
+/usr/local/bin/xray 300 & _p13_pid=$!
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+    [[ "$(readlink /proc/$_p13_pid/exe 2>/dev/null)" == '/usr/local/bin/xray' ]] && break
+    sleep 0.1
+done
+_p13_head=${_p13_pid:0:2}; _p13_rest=${_p13_pid:2}
+{ printf '%s' "$_p13_head"; printf '\0'; printf '%s' "$_p13_rest"; } > /run/xray.pid
+chmod 644 /run/xray.pid
+managed_service_pid xray > "$T/p13.out" 2>&1; _rc=$?
+ok_rc 'P1-3 NUL pidfile is rejected (rc 1)' 1 "$_rc"
+if [[ -s "$T/p13.out" ]]; then FAIL=$((FAIL+1)); echo 'FAIL: P1-3 NUL pidfile printed a pid'; else PASS=$((PASS+1)); echo 'PASS: P1-3 NUL pidfile printed nothing'; fi
+# Control: the same live pid without the NUL is accepted.
+printf '%s' "$_p13_pid" > /run/xray.pid
+managed_service_pid xray > "$T/p13c.out" 2>&1; _rc=$?
+ok_rc 'P1-3 control clean pidfile rc (0)' 0 "$_rc"
+ok_str 'P1-3 control clean pidfile prints the live pid' "$T/p13c.out" "$_p13_pid"
+# Cleanup: kill the sleep, remove the pidfile, restore the stub.
+kill "$_p13_pid" 2>/dev/null; wait "$_p13_pid" 2>/dev/null
+rm -f -- /run/xray.pid
+cat > /usr/local/bin/xray <<'EOF_XRAY'
+#!/bin/bash
+# Stub xray: only `run -test -config <file>` is used by the restore;
+# it validates the config as JSON via jq, like the real binary would.
+if [[ "${1:-}" == run && "${2:-}" == -test && "${3:-}" == -config && -n "${4:-}" ]]; then
+    jq empty -- "$4" >/dev/null 2>&1
+else
+    exit 0
+fi
+EOF_XRAY
+chmod 755 /usr/local/bin/xray
+
 # ---- fixture-created host paths ----
 command rm -f -- /usr/local/bin/m3tx1 /usr/local/bin/m3tx2 /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/bb /usr/local/bin/cc /usr/local/bin/aa /usr/local/bin/m3core7 /usr/local/bin/m3core7x /usr/local/bin/m3new1 /usr/local/bin/fixtureOld 2>/dev/null
 

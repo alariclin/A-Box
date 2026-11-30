@@ -3707,12 +3707,17 @@ tr_msg() {
         fa:dp_preserve_fail) echo 'حفظ پروتکل‌های مستقلِ هم‌هسته ناموفق بود (%s)؛ فقط با پیکربندی جدید ادامه داده می‌شود. پروتکل‌ها را می‌توان از «پروتکل‌های بیشتر» دوباره افزود.' ;;
         zh-tw:dp_preserve_fail) echo '同核心獨立協定保留失敗（%s），已回退為僅新設定；獨立協定可透過「更多協定」重新加入。' ;;
         ja:dp_preserve_fail) echo '同じコアの独立プロトコルの保持に失敗しました（%s）。新設定のみで続行します。独立プロトコルは「追加のプロトコル」から再追加できます。' ;;
-        zh:dp_preserve_fw_undo) echo '防火墙恢复义务：以下端口已打开但配置已回退，请手动关闭：%s' ;;
-        en:dp_preserve_fw_undo) echo 'Firewall recovery required: these ports were opened but the config was rolled back; close them manually: %s' ;;
-        ru:dp_preserve_fw_undo) echo 'Требуется восстановление брандмауэра: эти порты были открыты, но конфигурация откачена; закройте их вручную: %s' ;;
-        fa:dp_preserve_fw_undo) echo 'نیاز به بازیابی دیوار آتش: این پورت‌ها باز شدند اما پیکربندی برگردانده شد؛ آن‌ها را به‌صورت دستی ببندید: %s' ;;
-        zh-tw:dp_preserve_fw_undo) echo '防火牆恢復義務：以下連接埠已開啟但設定已回退，請手動關閉：%s' ;;
-        ja:dp_preserve_fw_undo) echo 'ファイアウォールの復旧が必要です。次のポートは開かれましたが設定はロールバックされました。手動で閉じてください: %s' ;;
+        # M3-P0-5 (GPT arbitration, 20261130): this message is
+        # printed BEFORE the config rollback copy runs, so it must
+        # not assert the rollback happened -- if the copy fails the
+        # claim is false. It only says the restore failed and the
+        # ports may have been opened.
+        zh:dp_preserve_fw_undo) echo '防火墙恢复义务：恢复失败，以下端口可能已被打开，如不应保留请手动关闭：%s' ;;
+        en:dp_preserve_fw_undo) echo 'Firewall recovery required: the restore failed; these ports may have been opened — close them manually if they should not stay open: %s' ;;
+        ru:dp_preserve_fw_undo) echo 'Требуется восстановление брандмауэра: восстановление не удалось; эти порты могли быть открыты — закройте их вручную, если они не должны оставаться открытыми: %s' ;;
+        fa:dp_preserve_fw_undo) echo 'نیاز به بازیابی دیوار آتش: بازیابی ناموفق بود؛ ممکن است این پورت‌ها باز شده باشند — اگر نباید باز بمانند، آن‌ها را به‌صورت دستی ببندید: %s' ;;
+        zh-tw:dp_preserve_fw_undo) echo '防火牆恢復義務：還原失敗，以下連接埠可能已被開啟，如不應保留請手動關閉：%s' ;;
+        ja:dp_preserve_fw_undo) echo 'ファイアウォールの復旧が必要です。復元に失敗しました。次のポートは開かれた可能性があります。開いたままにすべきでない場合は手動で閉じてください: %s' ;;
         zh:dp_refuse_overwrite_foreign) echo '拒绝覆盖非 A-Box 托管的核心文件/服务：' ;;
         en:dp_refuse_overwrite_foreign) echo 'Refusing to overwrite non-A-Box core files/services:' ;;
         ru:dp_refuse_overwrite_foreign) echo 'Отказ от перезаписи файлов/служб ядра, не принадлежащих A-Box:' ;;

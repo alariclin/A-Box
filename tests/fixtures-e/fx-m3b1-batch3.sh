@@ -22,7 +22,29 @@ ABOX_DIR="$T/ddr"; mkdir -p "$ABOX_DIR"; chmod 755 "$ABOX_DIR" "$T"
 export ABOX_DIR T
 MSGLOG="$T/msg.log"; : > "$MSGLOG"; SPY="$T/spy.log"; : > "$SPY"
 export MSGLOG SPY
-trap 'command rm -rf -- "$T" /usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/aa /usr/local/bin/bb /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/cc /tmp/A-Box-shortcut.* 2>/dev/null; true' EXIT
+# M3 trap hardening (GPT arbitration, 20261130): the trap must only
+# delete paths this run created. Snapshot the trap paths that already
+# exist at startup; the cleanup skips those, so an early exit can
+# never delete a real install. (The /tmp/A-Box-shortcut.* glob
+# expands at both snapshot and cleanup time, so only matches created
+# during the run are removed.)
+_trap_paths='/usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/aa /usr/local/bin/bb /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/cc /tmp/A-Box-shortcut.*'
+_trap_preexisting=''
+for _tp in $_trap_paths; do
+    [[ -e "$_tp" || -L "$_tp" ]] && _trap_preexisting="$_trap_preexisting $_tp"
+done
+_trap_cleanup() {
+    local _p _q _skip
+    for _p in "$T" $_trap_paths; do
+        _skip=0
+        for _q in $_trap_preexisting; do
+            [[ "$_p" == "$_q" ]] && _skip=1
+        done
+        (( _skip == 0 )) && command rm -rf -- "$_p" 2>/dev/null
+    done
+    true
+}
+trap '_trap_cleanup' EXIT
 
 # ---- extract the real 04 module from the built install.sh ----
 S=$(grep -n '^managed_auxiliary_paths() {' "$INSTALL_SH" | head -1 | cut -d: -f1)

@@ -233,6 +233,16 @@ iptables-restore() {
             (( _has_test == 1 )) && return 0
             (( _has_noflush == 1 )) && return 1
             _mock_restore_apply "$_in" replace; return 0 ;;
+        rollback-partial)
+            # M3-P0-2 (20261130): a failed flush-restore that already
+            # committed the tables (iptables-restore is not atomic
+            # across tables): apply, then report failure, so the
+            # clamp is gone while _rb_ok stays 0. --noflush applies
+            # (the main leg) fail without applying, as in
+            # restore-fail.
+            (( _has_test == 1 )) && return 0
+            (( _has_noflush == 1 )) && return 1
+            _mock_restore_apply "$_in" replace; return 1 ;;
         *) # happy: --test ok; --noflush appends; flush replaces
             (( _has_test == 1 )) && return 0
             if (( _has_noflush == 1 )); then _mock_restore_apply "$_in" append; else _mock_restore_apply "$_in" replace; fi
@@ -244,6 +254,10 @@ ip6tables() {
     [[ "${1:-}" == "-w" ]] && shift
     case "${1:-}" in
         --version) printf 'ip6tables v1.8.7 (legacy)\n'; return 0 ;;
+        # M3-P0-7b/P1-18 (20261130): IP6T_S_OK=1 makes -S answer, so a
+        # test can drive the v6 preflight that needs a usable query.
+        # Default 0 keeps the historical "unusable" behaviour.
+        -S) [[ "${IP6T_S_OK:-0}" == 1 ]] && return 0; return 1 ;;
         *) return 1 ;; # unusable: every query/apply fails
     esac
 }
@@ -390,30 +404,35 @@ fi
 ok_str 'P0-1b control: insert at terminal_idx=2 (the real DROP, not the clamp)' "$MOCK_DIR/calls.log" '-I INPUT 2 -p tcp -m tcp --dport 443'
 
 echo '=== P1-16: reorder_policy DROP-pair scan recognises only plain ports, not ranges ==='
-reorder_one() { printf 'REORDER-ONE:%s\n' "$*" >> "$SPY"; return 0; }
-reorder_plain_accepts() { printf 'REORDER-PLAIN:%s\n' "$*" >> "$SPY"; return 0; }
+# M3-P1-16 (GPT arbitration, 20261130): the old test seeded an
+# already-ordered WL-before-DROP pair and stubbed reorder_one, so it
+# proved dispatch, not ordering. Seed a MISORDERED pair (DROP before
+# WL) and run the REAL reorder, then read the resulting mock chain.
 : > "$SPY"
 cat > "$MOCK_DIR/filter.txt" <<'EOF'
 -P INPUT ACCEPT
--A INPUT -p tcp -m tcp --dport 8000:8010 -m comment --comment "A-Box-8000:8010-tcp-WL" -j ACCEPT
 -A INPUT -p tcp -m tcp --dport 8000:8010 -m comment --comment "A-Box-8000:8010-tcp-DROP" -j DROP
+-A INPUT -p tcp -m tcp --dport 8000:8010 -m comment --comment "A-Box-8000:8010-tcp-WL" -j ACCEPT
 EOF
 reorder_policy iptables WL DROP > "$T/p116a.out" 2>&1; _rc=$?
 ok_rc 'P1-16a range pair reorder_policy rc' 0 "$_rc"
-ok_str 'P1-16a range DROP dispatched to reorder_one' "$SPY" 'REORDER-ONE:iptables 8000:8010 tcp WL DROP'
-ok_str 'P1-16a plain pass still ran' "$SPY" 'REORDER-PLAIN:iptables'
+_wl_ln=$(grep -n 'A-Box-8000:8010-tcp-WL' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+_dr_ln=$(grep -n 'A-Box-8000:8010-tcp-DROP' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+if [[ -n "$_wl_ln" && -n "$_dr_ln" && "$_wl_ln" -lt "$_dr_ln" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-16a range WL moved before DROP in the live chain';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-16a range pair still misordered (WL=$_wl_ln DROP=$_dr_ln)"; fi
 : > "$SPY"
 cat > "$MOCK_DIR/filter.txt" <<'EOF'
 -P INPUT ACCEPT
--A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT
 -A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT
 EOF
 reorder_policy iptables WL DROP > "$T/p116b.out" 2>&1; _rc=$?
 ok_rc 'P1-16b control plain-port reorder_policy rc' 0 "$_rc"
-ok_str 'P1-16b control plain-port DROP dispatched to reorder_one' "$SPY" 'REORDER-ONE:iptables 443 tcp WL DROP'
-# Restore the real reorder_plain_accepts for the sections below.
-# shellcheck disable=SC1090
-source "$FW_FUNCS_FILE"
+_wl_ln=$(grep -n 'A-Box-443-tcp-WL' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+_dr_ln=$(grep -n 'A-Box-443-tcp-DROP' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+if [[ -n "$_wl_ln" && -n "$_dr_ln" && "$_wl_ln" -lt "$_dr_ln" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-16b control plain-port WL moved before DROP in the live chain';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-16b control plain-port pair still misordered (WL=$_wl_ln DROP=$_dr_ln)"; fi
+command rm -f -- /run/A-Box-firewall-reorder.lock 2>/dev/null
 
 echo '=== P0-7 (function level): snapshot_valid / snapshot_owned ==='
 cat > "$T/snap-owned.v4" <<'EOF'
@@ -646,6 +665,187 @@ mock_ipt_init "$T/mock07"
 _rc=$(run_gen "$GEN07/firewall_restore.sh")
 echo "P0-7 control run rc=$_rc (fixed build: 1 via the P1-18 v6 refusal; baseline: 0)"
 ok_str 'P0-7 control: the owned snapshot rule is applied' "$MOCK_DIR/filter.txt" 'A-Box-443-tcp'
+ABOX_DIR="$T/ddr"
+
+echo '=== P0-3 (function level): _fw_foreign_rules_match ==='
+# (a) an extraction failure must fail closed: A has only owned rules
+# (empty foreign extraction, success); B is unreadable (extraction
+# fails, also empty). Old code compared two empty outputs as equal.
+cat > "$T/fm-a.txt" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+COMMIT
+EOF
+_fw_foreign_rules_match "$T/fm-a.txt" "$T/fm-missing.txt" > "$T/p03a.out" 2>&1; _rc=$?
+ok_rc 'P0-3a unreadable file fails closed (rc 1)' 1 "$_rc"
+_fw_foreign_rules_match "$T/fm-a.txt" "$T/fm-a.txt" > "$T/p03a2.out" 2>&1; _rc=$?
+ok_rc 'P0-3a2 control: identical files match (rc 0)' 0 "$_rc"
+# (b) a foreign policy change is visible: :FORWARD ACCEPT -> DROP.
+cat > "$T/fm-b1.txt" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+COMMIT
+EOF
+sed 's/^:FORWARD ACCEPT/:FORWARD DROP/' "$T/fm-b1.txt" > "$T/fm-b2.txt"
+_fw_foreign_rules_match "$T/fm-b1.txt" "$T/fm-b2.txt" > "$T/p03b.out" 2>&1; _rc=$?
+ok_rc 'P0-3b foreign :FORWARD policy change is a mismatch (rc 1)' 1 "$_rc"
+# (b) counters must not false-positive: only [n:n] differs.
+sed 's/\[0:0\]/[123:4567]/g' "$T/fm-b1.txt" > "$T/fm-b3.txt"
+_fw_foreign_rules_match "$T/fm-b1.txt" "$T/fm-b3.txt" > "$T/p03b2.out" 2>&1; _rc=$?
+ok_rc 'P0-3b2 control: counter-only difference still matches (rc 0)' 0 "$_rc"
+# (b) the filter :INPUT policy is OURS (the leg sets DROP itself), so
+# it must not force a conflict: ACCEPT vs DROP still matches.
+sed 's/^:INPUT ACCEPT/:INPUT DROP/' "$T/fm-b1.txt" > "$T/fm-b4.txt"
+_fw_foreign_rules_match "$T/fm-b1.txt" "$T/fm-b4.txt" > "$T/p03b3.out" 2>&1; _rc=$?
+ok_rc 'P0-3b3 control: :INPUT policy change is not a foreign change (rc 0)' 0 "$_rc"
+# (b) a new table is visible.
+cp -- "$T/fm-b1.txt" "$T/fm-b5.txt"
+printf '*mangle\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n' >> "$T/fm-b5.txt"
+_fw_foreign_rules_match "$T/fm-b1.txt" "$T/fm-b5.txt" > "$T/p03b4.out" 2>&1; _rc=$?
+ok_rc 'P0-3b4 an added table is a mismatch (rc 1)' 1 "$_rc"
+
+echo '=== P0-6 (function level): the snapshot regex needs the closing quote right after the tag ==='
+cat > "$T/snap-note.v4" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp maintenance note" -j ACCEPT
+COMMIT
+EOF
+snapshot_owned "$T/snap-note.v4" > "$T/p06n.out" 2>&1; _rc=$?
+ok_rc 'P0-6h snapshot_owned refuses "A-Box-443-tcp maintenance note" (rc 1)' 1 "$_rc"
+if _fw_foreign_rules "$T/snap-note.v4" 2>/dev/null | grep -Fq 'maintenance note'; then PASS=$((PASS+1)); echo 'PASS: P0-6i the maintenance-note rule is foreign to _fw_foreign_rules';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-6i the maintenance-note rule was treated as owned'; fi
+cat > "$T/snap-note-uq.v4" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+COMMIT
+EOF
+snapshot_owned "$T/snap-note-uq.v4" > "$T/p06n2.out" 2>&1; _rc=$?
+ok_rc 'P0-6j control: quoted owned comment still accepted (rc 0)' 0 "$_rc"
+sed 's/--comment "A-Box-443-tcp"/--comment A-Box-443-tcp/' "$T/snap-note-uq.v4" > "$T/snap-note-uq2.v4"
+snapshot_owned "$T/snap-note-uq2.v4" > "$T/p06n3.out" 2>&1; _rc=$?
+ok_rc 'P0-6k control: unquoted owned comment still accepted (rc 0)' 0 "$_rc"
+
+echo '=== P0-7a (function level): generated snapshot_owned checks structure, not just -A lines ==='
+cat > "$T/snap-fwd.v4" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+COMMIT
+EOF
+snapshot_owned "$T/snap-fwd.v4" > "$T/p07a1.out" 2>&1; _rc=$?
+ok_rc 'P0-7a1 snapshot_owned refuses a foreign :FORWARD declaration (rc 1)' 1 "$_rc"
+cat > "$T/snap-nohdr.v4" <<'EOF'
+:INPUT ACCEPT [0:0]
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+COMMIT
+EOF
+snapshot_owned "$T/snap-nohdr.v4" > "$T/p07a2.out" 2>&1; _rc=$?
+ok_rc 'P0-7a2 snapshot_owned refuses a snapshot with no *table header (rc 1)' 1 "$_rc"
+
+echo '=== P0-2b: a failed rollback that already replaced the filter table must re-insert the clamp ==='
+GEN02B="$T/gen02b"; ABOX_DIR="$GEN02B"
+write_abox_firewall_restore_script > "$T/p02b-render.out" 2>&1 || { fx_fail 'P0-2b render failed'; exit 1; }
+seed_owned_v4 "$GEN02B"
+rm -f "$T/mock02b/save-fixed.txt" 2>/dev/null; : > "$T/save-count"
+mock_ipt_init "$T/mock02b"
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP
+-A INPUT -s 10.0.0.0/8 -p tcp -m tcp --dport 443 -j ACCEPT
+EOF
+MOCK_MODE=rollback-partial; SAVE_COUNT_MODE=0; INJECT_F2=0
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2
+_rc=$(run_gen "$GEN02B/firewall_restore.sh")
+ok_rc 'P0-2b generated script rc (1=leg failed)' 1 "$_rc"
+ok_str 'P0-2b the head clamp was re-inserted after the failed rollback' "$MOCK_DIR/filter.txt" 'A-Box-restore-clamp'
+if grep -m1 '^-A INPUT' "$MOCK_DIR/filter.txt" | grep -Fq 'A-Box-restore-clamp'; then PASS=$((PASS+1)); echo 'PASS: P0-2b the clamp is the first INPUT rule (head protection)';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-2b the clamp is not the first INPUT rule'; fi
+ok_str 'P0-2b failure says the clamp was re-inserted' "$T/gen-out.txt" 're-inserted'
+ok_not_str 'P0-2b failure does not claim the clamp was KEPT' "$T/gen-out.txt" 'KEPT as the only head protection'
+ABOX_DIR="$T/ddr"
+
+echo '=== P0-7b (full script): a foreign IPv6 snapshot is refused BEFORE the v4 leg mutates ==='
+GEN07B="$T/gen07b"; ABOX_DIR="$GEN07B"
+write_abox_firewall_restore_script > "$T/p07b-render.out" 2>&1 || { fx_fail 'P0-7b render failed'; exit 1; }
+seed_owned_v4 "$GEN07B"
+cat > "$GEN07B/iptables.v6" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -s 203.0.113.0/24 -j ACCEPT -m comment --comment "FOREIGN-RULE"
+COMMIT
+EOF
+cp -- "$GEN07B/iptables.v6" /etc/ddr/iptables.v6
+rm -f "$T/mock07b/save-fixed.txt" 2>/dev/null; : > "$T/save-count"
+mock_ipt_init "$T/mock07b"
+MOCK_MODE=happy; SAVE_COUNT_MODE=0; INJECT_F2=0; IP6T_S_OK=1
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2 IP6T_S_OK
+_rc=$(run_gen "$GEN07B/firewall_restore.sh")
+ok_rc 'P0-7b full script refuses the foreign v6 snapshot (rc 1)' 1 "$_rc"
+ok_str 'P0-7b failure says the IPv6 snapshot is not A-Box owned' "$T/gen-out.txt" 'IPv6 snapshot is not A-Box owned'
+ok_not_str 'P0-7b the v4 snapshot was NOT applied before the refusal' "$MOCK_DIR/filter.txt" 'A-Box-443-tcp'
+IP6T_S_OK=0; export IP6T_S_OK
+ABOX_DIR="$T/ddr"
+
+echo '=== P1-18a: no ip6tables binary at all is a verified IPv4-only host (exit 0) ==='
+GEN18A="$T/gen18a"; ABOX_DIR="$GEN18A"
+write_abox_firewall_restore_script > "$T/p118a-render.out" 2>&1 || { fx_fail 'P1-18a render failed'; exit 1; }
+seed_owned_v4 "$GEN18A"
+rm -f "$T/mock18a/save-fixed.txt" 2>/dev/null; : > "$T/save-count"
+mock_ipt_init "$T/mock18a"
+MOCK_MODE=happy; SAVE_COUNT_MODE=0; INJECT_F2=0
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2
+# Hide /usr/sbin (the real ip6tables binary) behind a tmpfs in a user
+# + mount namespace, so `command -v ip6tables` fails in the child.
+# The mock backends are exported shell functions and do not need it,
+# but the mock ip6tables function itself must also be unset -- a
+# tmpfs over /usr/sbin only hides the real binary, not the exported
+# function (verified 20261130: tmpfs alone leaves `command -v
+# ip6tables` finding the function; tmpfs + `unset -f ip6tables`
+# makes it rc=1).
+if unshare -rm true 2>/dev/null; then
+    unshare -rm bash -c 'mount -t tmpfs tmpfs /usr/sbin 2>/dev/null && unset -f ip6tables && bash "$0" > "$1" 2>&1; echo $? > "$2"' "$GEN18A/firewall_restore.sh" "$T/gen-out.txt" "$T/gen18a-rc" 2>/dev/null
+    _rc=$(cat "$T/gen18a-rc" 2>/dev/null || echo 99)
+    ok_rc 'P1-18a no ip6tables binary: exit 0 (IPv4-only, exempt)' 0 "$_rc"
+    ok_str 'P1-18a the v4 snapshot was still applied' "$MOCK_DIR/filter.txt" 'A-Box-443-tcp'
+    ok_not_str 'P1-18a no unverifiable-v6 failure is reported' "$T/gen-out.txt" 'could not be verified'
+else
+    FAIL=$((FAIL+1)); echo 'FAIL: P1-18a unshare unavailable (cannot hide /usr/sbin/ip6tables in this environment)'
+fi
+ABOX_DIR="$T/ddr"
+
+echo '=== P1-18b: binary present but query failed, no usable IPv6 address (exit 1) ==='
+GEN18B="$T/gen18b"; ABOX_DIR="$GEN18B"
+write_abox_firewall_restore_script > "$T/p118b-render.out" 2>&1 || { fx_fail 'P1-18b render failed'; exit 1; }
+seed_owned_v4 "$GEN18B"
+rm -f "$T/mock18b/save-fixed.txt" 2>/dev/null; : > "$T/save-count"
+mock_ipt_init "$T/mock18b"
+MOCK_MODE=happy; SAVE_COUNT_MODE=0; INJECT_F2=0
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2
+# Make host_has_usable_ipv6 answer "no usable IPv6": the mock `ip`
+# already fails, and this grep shim hides /proc/net/if_inet6 (whose
+# real content would otherwise count as address evidence). The shim
+# is scoped to this one run and delegates every other grep.
+grep() {
+    case "$*" in
+        *"/proc/net/if_inet6"*) return 1 ;;
+    esac
+    command grep "$@"
+}
+export -f grep
+_rc=$(run_gen "$GEN18B/firewall_restore.sh")
+unset -f grep
+ok_rc 'P1-18b binary present, query failed, no usable IPv6: exit 1' 1 "$_rc"
+ok_str 'P1-18b failure says the v6 state could not be verified' "$T/gen-out.txt" 'could not be verified'
 ABOX_DIR="$T/ddr"
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

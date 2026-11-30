@@ -2849,6 +2849,12 @@ managed_service_pid() {
         # `$(< file)` optimisation: an extra redirection such as
         # `2>/dev/null` disables that optimisation and reads
         # nothing -- verified 20261130.)
+        # M3-P1-3 (GPT arbitration, 20261130): command
+        # substitution also drops NUL bytes, so a corrupt pidfile
+        # "12<NUL>34" would concatenate to 1234 and reach
+        # pid_exe_matches. Reject a NUL-containing pidfile first
+        # (_file_contains_nul: byte-count vs NUL-stripped count).
+        _file_contains_nul "$pidfile" && return 1
         pid=$(cat -- "$pidfile" 2>/dev/null) || return 1
         [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" -gt 1 ]] || return 1
         pid_exe_matches "$pid" "$exe" || return 1
@@ -3421,7 +3427,10 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
     # this function overwrites ABOX_PRESERVE_DIR below. Reap it first
     # (diagnostics copy, then remove) so a failed earlier deploy cannot
     # leave a plaintext preserve.json behind.
-    standalone_preserve_cleanup
+    # P1-9 (GPT arbitration, 20261130): the cleanup's refusal is a
+    # failure, not a success -- proceeding would overwrite the
+    # reference and orphan the refused dir.
+    standalone_preserve_cleanup || return 1
     ABOX_PRESERVE_FILE=''
     [[ "${ABOX_PRESERVE_STANDALONE:-0}" == '1' ]] || return 0
     # P1-5 (cont): hand the saved drops back to the global, so the
@@ -3567,7 +3576,7 @@ _preserve_dir_is_genuine() {
 }
 
 standalone_preserve_cleanup() {
-    local _diag_dir="${ABOX_PRESERVE_DIAG_DIR:-/etc/ddr/diagnostics}" _ts=''
+    local _diag_dir="${ABOX_PRESERVE_DIAG_DIR:-/etc/ddr/diagnostics}" _diag_tmp=''
     ABOX_PRESERVE_DIAG_SAVED=''
     if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
         if ! _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
@@ -3579,15 +3588,19 @@ standalone_preserve_cleanup() {
         fi
         if [[ -f "${ABOX_PRESERVE_DIR}/preserve.json" && ! -L "${ABOX_PRESERVE_DIR}/preserve.json" ]]; then
             mkdir -p -- "$_diag_dir" 2>/dev/null || true
-            # P1-10: a per-process counter, so two cleanups in the
-            # same second (same pid) no longer overwrite each
-            # other's diagnostics copy.
-            _abox_preserve_diag_seq=$(( ${_abox_preserve_diag_seq:-0} + 1 ))
-            _ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || printf 'unknown')-$$-${_abox_preserve_diag_seq}
-            if cp -a -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_dir/preserve-${_ts}.json" 2>/dev/null && chmod 600 -- "$_diag_dir/preserve-${_ts}.json" 2>/dev/null; then
-                ABOX_PRESERVE_DIAG_SAVED="$_diag_dir/preserve-${_ts}.json"
+            # P1-10 (GPT arbitration, 20261130): $$ plus a
+            # shell-local counter is not unique across sibling
+            # subshells (same $$, same inherited counter copy), so
+            # two cleanups in the same second could select the same
+            # name and cp -a would overwrite. Create the
+            # destination exclusively with mktemp, then copy into
+            # it (cp overwrites only the file mktemp just created
+            # for this caller).
+            _diag_tmp=$(mktemp "$_diag_dir/preserve-XXXXXX.json" 2>/dev/null) || _diag_tmp=''
+            if [[ -n "$_diag_tmp" ]] && cp -a -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_tmp" 2>/dev/null && chmod 600 -- "$_diag_tmp" 2>/dev/null; then
+                ABOX_PRESERVE_DIAG_SAVED="$_diag_tmp"
             else
-                rm -f -- "$_diag_dir/preserve-${_ts}.json" 2>/dev/null || true
+                [[ -n "$_diag_tmp" ]] && rm -f -- "$_diag_tmp" 2>/dev/null
                 msg "${YELLOW}[!] $(tr_msg dp_preserve_diag_copy_fail)${NC}" >&2 || true
             fi
         fi
@@ -3625,6 +3638,11 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     # a success: only an unrecorded snapshot (no FILE at all) is a
     # silent no-op.
     if [[ -z "${ABOX_PRESERVE_FILE:-}" ]]; then
+        # P1-5 (GPT arbitration, 20261130): no snapshot to restore,
+        # but the drops still belong to this deploy only -- clear
+        # them here, or the next snapshot inherits them.
+        ABOX_PRESERVE_DROP_PORTS=''
+        export ABOX_PRESERVE_DROP_PORTS
         return 0
     fi
     if [[ ! -f "${ABOX_PRESERVE_FILE:-}" ]]; then
@@ -3931,22 +3949,35 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     # genuine mktemp-created preserve pair; a tampered path variable
     # must never turn this into an arbitrary delete. The restore
     # itself already succeeded, so a refusal warns and keeps rc 0.
+    # P0-4 (second half, GPT arbitration, 20261130): a refused file
+    # pair must also block the dir deletion -- the rm -rf below would
+    # otherwise delete a foreign file inside the "genuine" dir as a
+    # side effect of the file refusal.
+    # P1-9 (GPT arbitration, 20261130): only clear each global when
+    # its own removal succeeded; a retained path keeps its handle
+    # for retry instead of being silently forgotten.
+    local _file_refused=0 _dir_kept=0
     if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_genuine "${ABOX_PRESERVE_DIR:-}"; then
         rm -f -- "$ABOX_PRESERVE_FILE"
     elif [[ -n "${ABOX_PRESERVE_FILE:-}" ]]; then
         msg "${YELLOW}[!] Refusing to remove non-preserve snapshot file: ${ABOX_PRESERVE_FILE}${NC}" >&2 || true
+        _file_refused=1
     fi
     rm -f -- "$bak" "$merged" "$keepf" "$stripped"
     rm -rf -- "$tmpd"
     if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
-        if _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
-            rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || msg "${YELLOW}[!] preserve dir removal failed; path retained: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+        if (( _file_refused == 1 )); then
+            msg "${YELLOW}[!] preserve dir retained: the snapshot file was refused, so the directory is not removed: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+            _dir_kept=1
+        elif _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
+            rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || { msg "${YELLOW}[!] preserve dir removal failed; path retained: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true; _dir_kept=1; }
         else
             msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
+            _dir_kept=1
         fi
     fi
-    ABOX_PRESERVE_FILE=''
-    ABOX_PRESERVE_DIR=''
+    if (( _file_refused == 0 )); then ABOX_PRESERVE_FILE=''; fi
+    if (( _dir_kept == 0 )); then ABOX_PRESERVE_DIR=''; fi
     # P1-5: the drops were consumed by this restore; clear them so a
     # stale value cannot leak into the next deploy's snapshot.
     ABOX_PRESERVE_DROP_PORTS=''
@@ -4062,8 +4093,15 @@ firewall_snapshot_is_abox_managed() {
         # (not just contain "A-Box-" anywhere): a bare
         # "A-Box-maintenance-note" or a rule before any *table is
         # not a managed snapshot.
+        # M3-P0-6 (GPT arbitration, 20261130): the tag must be
+        # followed by its closing quote (quoted form) or whitespace
+        # (unquoted form) -- the old `"?([ \t\r]|$)` tail let the
+        # space after the tag satisfy the terminator, so
+        # "A-Box-443-tcp maintenance note" passed as owned. The tag
+        # is duplicated (awk ERE has no backreferences); the two
+        # alternatives anchor at the same position after --comment.
         if (table == "") exit 1
-        if ($0 ~ /--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/) next
+        if ($0 ~ /--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
         exit 1
       }
       {exit 1}
@@ -4110,19 +4148,26 @@ remove_abox_firewall_persistence() {
         command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 || return 1
         rc-service A-Box-firewall stop >/dev/null 2>&1 || true
         [[ "$(service_active_state_value A-Box-firewall 2>/dev/null || printf '%s' unknown)" == 0 ]] || return 1
-        # P1-14 (20261130): the service may be enabled in runlevels
-        # other than default (e.g. boot). Remove it from every
-        # standard runlevel it is in, and verify it is gone from
-        # all of them before unlinking the script, or a dangling
-        # entry is left behind. (Custom runlevels are not
-        # enumerated; the standard four cover the reported case.)
-        local _rl
-        for _rl in boot default sysinit shutdown; do
+        # M3-P1-14 (GPT arbitration, 20261130): enumerate the
+        # actual runlevels from `rc-update show` instead of
+        # assuming four hardcoded ones -- an enabled custom
+        # runlevel would otherwise stay linked after the init
+        # script is deleted, and the unconditional verification
+        # queries fail on a system lacking one of the assumed
+        # runlevels. `rc-update show` lists each service as
+        # "service | runlevel"; the runlevel is the field after
+        # the last '|'. Remove the service from every runlevel it
+        # is in, and verify it is gone from all of them before
+        # unlinking the script, or a dangling entry is left behind.
+        local _rl _rls _rc_show
+        _rc_show=$(rc-update show 2>/dev/null) || return 1
+        _rls=$(printf '%s\n' "$_rc_show" | awk -F'|' 'NF>1 {gsub(/[[:space:]]/,"",$2); if ($2 != "") print $2}' | sort -u)
+        for _rl in $_rls; do
             if rc-update show "$_rl" 2>/dev/null | grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)'; then
                 rc-update del A-Box-firewall "$_rl" >/dev/null 2>&1 || return 1
             fi
         done
-        for _rl in boot default sysinit shutdown; do
+        for _rl in $_rls; do
             rc_update=$(rc-update show "$_rl" 2>/dev/null) || return 1
             grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)' <<< "$rc_update" && return 1
         done
@@ -4572,7 +4617,13 @@ reorder_one() {
         [[ "$_in" == *' -j '* ]] || return 1
         [[ "$_in" == *'-m comment'* ]] || return 1
         [[ "$_in" == *'-m comment'*'-m comment'* ]] && return 1
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.-]+)(\"?)(.*) ]]; then
+        # M3-P1-16 (GPT arbitration, 20261130): the comment-value
+        # class must include ':' -- a range port (8000:8010) broke
+        # the match at the first colon, so the marker was inserted
+        # mid-value (A-Box-8000:<marker>:8010-tcp-WL), which no
+        # longer matches the owned grammar and the reorder then
+        # failed its own verification and rolled back.
+        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -5004,10 +5055,35 @@ trap 'flock -u "${restore_lock_fd:-}" 2>/dev/null || true; eval "exec ${restore_
 # rules to object to and is vacuously owned; snapshot_valid still
 # rejects it via -s.
 snapshot_owned() {
-    local _owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    # M3-P0-6 (GPT arbitration, 20261130): quoted-or-unquoted
+    # alternatives -- the old `"?([ \t\r]|$)` tail let the space
+    # after the tag satisfy the terminator, so "A-Box-443-tcp
+    # maintenance note" passed as owned. The tag is duplicated
+    # (awk ERE has no backreferences).
+    # M3-P0-7(a) (GPT arbitration, 20261130): checking only -A
+    # lines lets a foreign :INPUT policy or chain declaration
+    # pass. Port the structural check from
+    # firewall_snapshot_is_abox_managed: exactly one *filter
+    # table, at most one :INPUT policy line, all -A lines owned,
+    # nothing else. Real snapshots contain only *table / :INPUT /
+    # owned -A lines / COMMIT (written by
+    # extract_abox_iptables_rules), so the strict shape is safe.
+    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
     [[ -f "$1" && ! -L "$1" ]] || return 1
     awk -v re="$_owned_re" '
-        /^-A / { if ($0 !~ re) exit 1 }
+      /^\*[^ \t\r]+$/ {if (table != "") exit 1; table=$0; next}
+      /^COMMIT$/ {if (table == "") exit 1; table=""; next}
+      /^:INPUT[ \t]+(ACCEPT|DROP)([ \t]+\[[0-9]+:[0-9]+\])?[ \t]*$/ {
+        if (table!="*filter" || ++input_seen > 1) exit 1
+        next
+      }
+      /^-A[ \t\r]/ {
+        if (table == "") exit 1
+        if ($0 ~ re) next
+        exit 1
+      }
+      {exit 1}
+      END {if (table != "") exit 1}
     ' "$1"
 }
 # D1: snapshot validity (exists + non-empty + table header + owned).
@@ -5062,17 +5138,46 @@ _fw_nat_guard() {
 # concurrent change by another firewall manager.
 _fw_foreign_rules() {
     local _f="$1"
-    local _owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    # M3-P0-6 (GPT arbitration, 20261130): quoted-or-unquoted
+    # alternatives (same tightening as snapshot_owned) -- the old
+    # `"?([ \t\r]|$)` tail let the space after the tag satisfy the
+    # terminator, so "A-Box-443-tcp maintenance note" counted as
+    # owned instead of foreign.
+    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # M3-P0-3(b) (GPT arbitration, 20261130): the comparison must
+    # also cover the table structure -- a foreign policy or chain
+    # change is invisible if only -A lines are compared. Counters
+    # ([n:n]) change between saves, so they are stripped; the
+    # filter :INPUT policy is normalised to a bare :INPUT because
+    # the leg itself sets it to DROP (its value cannot distinguish
+    # a foreign change from our own clamp step).
     awk -v re="$_owned_re" '
+        /^\*/ { print; next }
+        /^COMMIT[ \t\r]*$/ { print "COMMIT"; next }
+        /^:INPUT[ \t]/ { print ":INPUT"; next }
+        /^:/ {
+            sub(/[ \t]+\[[0-9]+:[0-9]+\][ \t\r]*$/, "")
+            sub(/[ \t\r]+$/, "")
+            print
+            next
+        }
         /^-A / && $0 !~ re && $0 !~ /A-Box-restore-clamp/ { print }
     ' "$_f" 2>/dev/null
 }
 _fw_foreign_rules_match() {
-    local _a="$1" _b="$2" _fa='' _fb='' _rc=1
+    local _a="$1" _b="$2" _fa='' _fb='' _rc=1 _ea=0 _eb=0
     _fa=$(mktemp /run/A-Box-firewall-restore-cmp.XXXXXX) || return 1
     _fb=$(mktemp /run/A-Box-firewall-restore-cmp.XXXXXX) || { rm -f -- "$_fa"; return 1; }
-    _fw_foreign_rules "$_a" > "$_fa" 2>/dev/null
-    _fw_foreign_rules "$_b" > "$_fb" 2>/dev/null
+    # M3-P0-3(a) (GPT arbitration, 20261130): an extraction failure
+    # must fail closed -- two empty outputs compare equal after an
+    # error, and the old code then authorised the flush-restore
+    # over an unverified chain.
+    _fw_foreign_rules "$_a" > "$_fa" 2>/dev/null || _ea=$?
+    _fw_foreign_rules "$_b" > "$_fb" 2>/dev/null || _eb=$?
+    if (( _ea != 0 || _eb != 0 )); then
+        rm -f -- "$_fa" "$_fb"
+        return 1
+    fi
     cmp -s -- "$_fa" "$_fb" && _rc=0
     rm -f -- "$_fa" "$_fb"
     return "$_rc"
@@ -5091,7 +5196,7 @@ _fw_restore_leg() {
     local backup tmp='' src='' final_policy=''
     local _rb_ok=0 _rb_clamped='' _rb_src=''
     local _live_now='' _rb_foreign_ok=0
-    local _clamp_i=0 _clamp_left=''
+    local _clamp_i=0 _clamp_left='' _clamp_first=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
@@ -5295,7 +5400,27 @@ _fw_restore_leg() {
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
         fi
     else
-        echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule KEPT as the only head protection (remove it manually only after restoring the firewall rules)." >&2
+        # M3-P0-2 (GPT arbitration, 20261130): a multi-table
+        # flush-restore is not atomic -- it can replace filter
+        # with the pre-clamp backup (which removes the clamp,
+        # since the backup predates it) and then fail on a later
+        # table, so _rb_ok==0 does not prove the clamp survived.
+        # Verify it is the first INPUT rule; if it is absent,
+        # re-insert it and verify again, and report the truthful
+        # outcome (KEPT / re-inserted / no protection).
+        _clamp_first=$(_iptables_q "$cmd" -S INPUT 2>/dev/null | awk '/^-A INPUT/ {print; exit}')
+        if [[ "$_clamp_first" == *'A-Box-restore-clamp'* ]]; then
+            echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule KEPT as the only head protection (remove it manually only after restoring the firewall rules)." >&2
+        elif _iptables_q "$cmd" -I INPUT 1 "${_clamp_argv[@]}" >/dev/null 2>&1; then
+            _clamp_first=$(_iptables_q "$cmd" -S INPUT 2>/dev/null | awk '/^-A INPUT/ {print; exit}')
+            if [[ "$_clamp_first" == *'A-Box-restore-clamp'* ]]; then
+                echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule was re-inserted as the only head protection (remove it manually only after restoring the firewall rules)." >&2
+            else
+                echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule could NOT be re-inserted -- there is no head protection (recovery backup: $backup)." >&2
+            fi
+        else
+            echo "A-Box firewall restore: $cmd rollback failed; temporary clamp rule could NOT be re-inserted -- there is no head protection (recovery backup: $backup)." >&2
+        fi
     fi
     return 1
 }
@@ -5329,36 +5454,48 @@ elif ! snapshot_test_valid "$SNAP_V4" iptables-restore; then
     echo 'A-Box firewall restore: IPv4 snapshot failed full validation (--test); refusing to delete live rules.' >&2
     exit 1
 fi
-# R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
-_fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1
+# P0-7(b) (GPT arbitration, 20261130): refuse a foreign IPv6
+# snapshot BEFORE the v4 leg runs -- the v4 leg mutates live state,
+# so a refusal after it is not "before any live mutation". The
+# check below (in the v6 block) is kept as a second gate for a
+# transient query failure between the two.
 if command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -S INPUT >/dev/null 2>&1; then
     if [[ -e "$SNAP_V6" || -L "$SNAP_V6" ]] && [[ -s "$SNAP_V6" ]] && ! snapshot_owned "$SNAP_V6"; then
         echo 'A-Box firewall restore: IPv6 snapshot is not A-Box owned; refusing to restore.' >&2
         exit 1
     fi
-    if ! snapshot_valid "$SNAP_V6"; then
-        _fw_input_v6=$(_iptables_q ip6tables -S INPUT 2>/dev/null) || { echo 'A-Box firewall restore: IPv6 INPUT query failed; refusing to delete.' >&2; exit 1; }
-        if [[ "$_fw_input_v6" == *'A-Box-'* ]]; then
-            echo 'A-Box firewall restore: IPv6 snapshot invalid but live A-Box rules exist; refusing to delete.' >&2
+fi
+# R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
+_fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1
+if command -v ip6tables >/dev/null 2>&1; then
+    if _iptables_q ip6tables -S INPUT >/dev/null 2>&1; then
+        if [[ -e "$SNAP_V6" || -L "$SNAP_V6" ]] && [[ -s "$SNAP_V6" ]] && ! snapshot_owned "$SNAP_V6"; then
+            echo 'A-Box firewall restore: IPv6 snapshot is not A-Box owned; refusing to restore.' >&2
             exit 1
         fi
-        _fw_nat_guard ip6tables IPv6
-    elif ! snapshot_test_valid "$SNAP_V6" ip6tables-restore; then
-        echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
+        if ! snapshot_valid "$SNAP_V6"; then
+            _fw_input_v6=$(_iptables_q ip6tables -S INPUT 2>/dev/null) || { echo 'A-Box firewall restore: IPv6 INPUT query failed; refusing to delete.' >&2; exit 1; }
+            if [[ "$_fw_input_v6" == *'A-Box-'* ]]; then
+                echo 'A-Box firewall restore: IPv6 snapshot invalid but live A-Box rules exist; refusing to delete.' >&2
+                exit 1
+            fi
+            _fw_nat_guard ip6tables IPv6
+        elif ! snapshot_test_valid "$SNAP_V6" ip6tables-restore; then
+            echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
+            exit 1
+        fi
+        # R5-10: v6 leg via _fw_restore_leg (pre-checks above are unchanged).
+        _fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP_V6" WL6 DROP6 || exit 1
+    else
+        # M3-P1-18 (GPT arbitration, 20261130): the binary exists
+        # but the query is unusable -- live v6 state cannot be
+        # verified. Refuse rather than silently exiting 0: an empty
+        # snapshot and no usable IPv6 address are not proof of
+        # having no IPv6 firewall rules. (No binary at all falls
+        # through to exit 0 below: a verified IPv4-only host.)
+        echo 'A-Box firewall restore: IPv6 state could not be verified (ip6tables query failed); IPv6 rules were NOT restored.' >&2
         exit 1
     fi
-    # R5-10: v6 leg via _fw_restore_leg (pre-checks above are unchanged).
-    _fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP_V6" WL6 DROP6 || exit 1
-elif [[ -s "$SNAP_V6" ]] || host_has_usable_ipv6; then
-    # P1-18: an unusable IPv6 query used to fail loudly only when the
-    # v6 snapshot was non-empty. With an empty snapshot the script
-    # fell through to exit 0 without ever verifying the live v6
-    # state, although the host may have usable IPv6 (and live v6
-    # rules). Fail loudly whenever the v6 state could not be verified
-    # and there is something to verify: a non-empty snapshot, or a
-    # host with usable IPv6 addresses.
-    echo 'A-Box firewall restore: IPv6 state could not be verified (ip6tables unusable); IPv6 rules were NOT restored.' >&2
-    exit 1
 fi
 exit 0
 EOF_ABOX_FW_RESTORE

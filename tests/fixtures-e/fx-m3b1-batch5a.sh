@@ -268,10 +268,15 @@ P10A=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 P10B=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 printf 'SECRET-ONE' > "$P10A/preserve.json"
 printf 'SECRET-TWO' > "$P10B/preserve.json"
-ABOX_PRESERVE_DIR="$P10A"; ABOX_PRESERVE_FILE="$P10A/preserve.json"
-standalone_preserve_cleanup >/dev/null 2>&1
-ABOX_PRESERVE_DIR="$P10B"; ABOX_PRESERVE_FILE="$P10B/preserve.json"
-standalone_preserve_cleanup >/dev/null 2>&1
+# M3-P1-10 (GPT arbitration, 20261130): the collision needs sibling
+# subshells -- they share $$ and inherit the same counter copy -- plus
+# a frozen timestamp, or the old code passes whenever the two calls
+# straddle a second boundary. The date stub is scoped to this section.
+date() { printf '20261130-120000\n'; }
+( ABOX_PRESERVE_DIR="$P10A"; ABOX_PRESERVE_FILE="$P10A/preserve.json"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
+( ABOX_PRESERVE_DIR="$P10B"; ABOX_PRESERVE_FILE="$P10B/preserve.json"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
+wait
+unset -f date
 _n10=$(ls "$T/diag10" 2>/dev/null | wc -l | tr -d '[:space:]')
 ok_rc 'P1-10 two diagnostics files (no overwrite)' 2 "$_n10"
 if grep -rq 'SECRET-ONE' "$T/diag10" 2>/dev/null && grep -rq 'SECRET-TWO' "$T/diag10" 2>/dev/null; then
@@ -386,6 +391,66 @@ ok_rc 'P0-6f rule before any *table rejected (rc 1)' 1 "$_rc"
 printf '%s\n' '*filter' ':INPUT ACCEPT [0:0]' '-A INPUT -m comment --comment "A-Box-8443-tcp-WL" -j ACCEPT' '-A INPUT -m comment --comment "A-Box-HY2-HOP" -j ACCEPT' 'COMMIT' > "$T/snapG.txt"
 firewall_snapshot_is_abox_managed "$T/snapG.txt" > "$T/p06g.out" 2>&1; _rc=$?
 ok_rc 'P0-6g WL and HY2-HOP owned comments accepted (rc 0)' 0 "$_rc"
+# M3-P0-6 (GPT arbitration, 20261130): a valid tag followed by extra
+# words inside the quotes must NOT pass -- the loose `"?([ \t\r]|$)`
+# tail let the space after the tag satisfy the terminator.
+printf '%s\n' '*filter' ':INPUT ACCEPT [0:0]' '-A INPUT -m comment --comment "A-Box-443-tcp maintenance note" -j ACCEPT' 'COMMIT' > "$T/snapH.txt"
+firewall_snapshot_is_abox_managed "$T/snapH.txt" > "$T/p06h.out" 2>&1; _rc=$?
+ok_rc 'P0-6h "A-Box-443-tcp maintenance note" rejected (rc 1)' 1 "$_rc"
+
+echo '=== P1-5b: a no-file restore clears the drop ports ==='
+ABOX_PRESERVE_STANDALONE=1
+ABOX_PRESERVE_DROP_PORTS='tcp:8443'
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+printf '%s' '{"inbounds":[]}' > "$T/cfg15b.json"
+standalone_preserve_restore sing-box "$T/cfg15b.json" > "$T/p15b.out" 2>&1; _rc=$?
+ok_rc 'P1-5b no-file restore rc 0' 0 "$_rc"
+if [[ -z "${ABOX_PRESERVE_DROP_PORTS:-}" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-5b drop ports cleared on the no-file path';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-5b drop ports leaked into the next deploy: [${ABOX_PRESERVE_DROP_PORTS:-}]"; fi
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_DROP_PORTS=''
+
+echo '=== P0-4b: a refused file pair must not delete the genuine dir ==='
+ABOX_PRESERVE_STANDALONE=1
+P04D=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+printf 'FOREIGN-CONTENT' > "$P04D/foreign-planted.txt"
+# Valid snapshot, but OUTSIDE the genuine dir: the file/dir pair is
+# mismatched, so the tail must refuse the file AND keep the dir.
+printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"0:0:0:0:0:0:0:1","port":8443}]' > "$T/preserve04.json"
+ABOX_PRESERVE_FILE="$T/preserve04.json"
+ABOX_PRESERVE_DIR="$P04D"
+printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"::1","port":8443}]}' > "$T/cfg04.json"
+: > "$MSGLOG"
+standalone_preserve_restore xray "$T/cfg04.json" > "$T/p04b.out" 2>&1; _rc=$?
+ok_rc 'P0-4b restore rc (success path, rc 0)' 0 "$_rc"
+ok_str 'P0-4b the file refusal was reported' "$MSGLOG" 'Refusing to remove non-preserve snapshot file'
+if [[ -f "$P04D/foreign-planted.txt" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4b foreign file inside the genuine dir survived';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4b foreign file was deleted as a side effect of the dir removal'; fi
+if [[ -d "$P04D" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4b genuine dir survived the refused pair';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4b genuine dir was removed after the file refusal'; fi
+# P1-9 (restore tail): a retained path keeps its handle for retry.
+if [[ "${ABOX_PRESERVE_DIR:-}" == "$P04D" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9b dir variable retained for retry';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-9b dir variable was cleared (forgotten): [${ABOX_PRESERVE_DIR:-}]"; fi
+if [[ "${ABOX_PRESERVE_FILE:-}" == "$T/preserve04.json" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9b file variable retained for retry';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-9b file variable was cleared (forgotten): [${ABOX_PRESERVE_FILE:-}]"; fi
+command rm -rf -- "$P04D"
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+
+echo '=== P1-9c: snapshot returns 1 when the leading cleanup fails ==='
+ABOX_PRESERVE_STANDALONE=1
+mkdir -p /tmp/A-Box-preserve.evil9
+printf 'EVIL-CONTENT' > /tmp/A-Box-preserve.evil9/preserve.json
+ABOX_PRESERVE_DIR=/tmp/A-Box-preserve.evil9
+ABOX_PRESERVE_FILE=/tmp/A-Box-preserve.evil9/preserve.json
+printf '%s' '{"inbounds":[{"tag":"trojan-landing","type":"trojan","listen_port":8443}]}' > "$T/cfg19c.json"
+: > "$MSGLOG"
+standalone_preserve_snapshot sing-box "$T/cfg19c.json" > "$T/p19c.out" 2>&1; _rc=$?
+ok_rc 'P1-9c snapshot rc is 1 (leading cleanup refused)' 1 "$_rc"
+if [[ -e /tmp/A-Box-preserve.evil9 ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9c refused dir survived (not orphaned)';
+else FAIL=$((FAIL+1)); echo 'FAIL: P1-9c refused dir was deleted'; fi
+if [[ "${ABOX_PRESERVE_DIR:-}" == /tmp/A-Box-preserve.evil9 ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9c dir reference kept for retry';
+else FAIL=$((FAIL+1)); echo "FAIL: P1-9c dir reference was overwritten (orphaned): [${ABOX_PRESERVE_DIR:-}]"; fi
+command rm -rf -- /tmp/A-Box-preserve.evil9
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
 
 echo '=== i18n: the two new keys resolve in the real tables ==='
 fx_extract_i18n "$T/i18n.sh"

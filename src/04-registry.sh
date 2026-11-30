@@ -3617,7 +3617,18 @@ standalone_preserve_cleanup() {
             # destination exclusively with mktemp, then copy into
             # it (cp overwrites only the file mktemp just created
             # for this caller).
-            _diag_tmp=$(mktemp "$_diag_dir/preserve-XXXXXX.json" 2>/dev/null) || _diag_tmp=''
+            # AP-05 (H-6): BusyBox mktemp requires the template to end
+            # with XXXXXX, so create the file suffix-less and rename it
+            # to .json afterwards (mktemp + mv, the idiom
+            # _vless_enc_apply_inbounds already uses; the mktemp-random
+            # base stays unique, so the rename cannot collide).
+            _diag_tmp=$(mktemp "$_diag_dir/preserve-XXXXXX" 2>/dev/null) || _diag_tmp=''
+            if [[ -n "$_diag_tmp" ]] && mv -- "$_diag_tmp" "${_diag_tmp}.json" 2>/dev/null; then
+                _diag_tmp="${_diag_tmp}.json"
+            else
+                [[ -n "$_diag_tmp" ]] && rm -f -- "$_diag_tmp" "${_diag_tmp}.json" 2>/dev/null
+                _diag_tmp=''
+            fi
             if [[ -n "$_diag_tmp" ]] && cp -a -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_tmp" 2>/dev/null && chmod 600 -- "$_diag_tmp" 2>/dev/null; then
                 ABOX_PRESERVE_DIAG_SAVED="$_diag_tmp"
             else

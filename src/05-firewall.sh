@@ -2886,6 +2886,10 @@ _normalize_port_pairs() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -n "$line" ]] || continue
         [[ "$line" == */* ]] || continue
+        # GPT-review G3: exactly one separator -- ${line%/*} splits at the
+        # last slash while ${line#*/} splits at the first, so tcp/a/b would
+        # come out as the malformed pair tcp/a/a/b. Drop such lines.
+        [[ "${line//[^\/]}" == "/" ]] || continue
         proto="${line%/*}"; port="${line#*/}"
         if [[ "$port" =~ ^[0-9]+$ ]]; then
             port=$((10#$port))
@@ -3203,7 +3207,9 @@ check_selected_ports_free() {
                 # the Local column once by layout; never fall back to
                 # Peer when port extraction fails.
                 p=$(awk '{ print ($4 ~ /:/ ? $4 : $5) }' <<< "$line") || die "$(tr_msg pt_hy2_ss_fail)"
-                p=$(printf '%s' "$p" | sed -nE 's/.*[:.]([0-9]+)$/\1/p')
+                # GPT-review G4: a failed sed used to leave p empty and
+                # the next line silently skipped the row; fail closed instead.
+                p=$(printf '%s' "$p" | sed -nE 's/.*[:.]([0-9]+)$/\1/p') || die "$(tr_msg pt_hy2_ss_fail)"
                 [[ "$p" =~ ^[0-9]+$ ]] || continue
                 if (( 10#$p >= 10#$HY2_RANGE_START && 10#$p <= 10#$HY2_RANGE_END )); then
                     holder+="$line"$'\n'
@@ -3762,7 +3768,10 @@ abox_fetch_deadline_remaining() {
     [[ "$ABOX_FETCH_DEADLINE_EPOCH" =~ ^[0-9]+$ ]] || return 2
     _now=$(date +%s 2>/dev/null) || return 2
     [[ "$_now" =~ ^[0-9]+$ ]] || return 2
-    printf '%s\n' "$(( ABOX_FETCH_DEADLINE_EPOCH - _now ))"
+    # GPT-review G1: force decimal -- a leading-zero epoch (08/09) is
+    # invalid octal in $(( )), which used to make the deadline silently
+    # vanish (arithmetic error -> remaining rc 1 -> callers read "unarmed").
+    printf '%s\n' "$(( 10#$ABOX_FETCH_DEADLINE_EPOCH - 10#$_now ))"
     return 0
 }
 
@@ -4566,13 +4575,29 @@ xray_version_compare() {
 
 # Extract a semantic version from the first-line output of a core binary.
 core_version_from_output() {
-    local output="${1:-}" first
+    local output="${1:-}" first line
     first="${output%%$'\n'*}"
     if [[ "$first" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)([^[:alnum:]]|$) ]]; then
         printf '%s\n' "${BASH_REMATCH[2]}"
-    else
-        return 1
+        return 0
     fi
+    # GPT-review G6: a real `hysteria version` banner carries the version
+    # in a labelled `Version:` field, not on line 1 (logo, description,
+    # authors, blank line, then Version:/BuildDate:/...). Fall back to
+    # that field only; other lines are never scanned, so a later-line
+    # decoy (e.g. a library version) still cannot be picked up. A
+    # `Version:` field that holds no parseable version fails closed.
+    [[ "$output" == *$'\n'* ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^Version:[[:space:]]*(.*)$ ]] || continue
+        line="${BASH_REMATCH[1]}"
+        if [[ "$line" =~ (^|[^[:alnum:]])(v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)([^[:alnum:]]|$) ]]; then
+            printf '%s\n' "${BASH_REMATCH[2]}"
+            return 0
+        fi
+        return 1
+    done <<< "${output#*$'\n'}"
+    return 1
 }
 
 # Compare SemVer tags, including prerelease tags and release refs such as app/v2.13.0.
@@ -4722,11 +4747,17 @@ core_latest_stable_release_ref() {
     esac
     # M3-B2 (P1-13): the release list is paginated (100 per page): a repo
     # whose first page holds only prereleases still has a stable tag on a
-    # later page. Walk pages 1..10 in publication order and stop at the
-    # first page holding a qualified stable tag; a short page (<100
-    # records) ends the walk early.
+    # later page. Walk pages 1..10 in publication order.
+    # GPT-review G7: GitHub orders by publication time, not version, so the
+    # first page holding a candidate is not necessarily the maximum: a
+    # maintenance release published later can sit on page 1 while a higher
+    # stable major sits on page 2. Keep the best tag across all pages and
+    # return the global maximum; a short page (<100 records) ends the walk
+    # early. A later-page failure never discards an already-validated
+    # candidate: the best tag found so far is returned instead.
+    local best='' _cmp=0 _rc=3
     while (( page <= 10 )); do
-        json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100&page=$page") || return 2
+        json=$(github_api_get "https://api.github.com/repos/$repo/releases?per_page=100&page=$page") || { _rc=2; break; }
         # A successful request with a corrupt response must not be
         # misreported as "no stable candidate": every record must be an
         # object carrying a string tag_name.
@@ -4735,17 +4766,25 @@ core_latest_stable_release_ref() {
             then all(.[]; type == "object" and (((.tag_name // null) | type) == "string"))
             else false
             end
-        ' <<< "$json" >/dev/null 2>&1 || return 4
+        ' <<< "$json" >/dev/null 2>&1 || { _rc=4; break; }
         if tag=$(core_latest_stable_tag_from_json "$repo" "$json" 2>/dev/null); then
-            printf '%s\n' "$tag"
-            return 0
+            if [[ -z "$best" ]]; then
+                best="$tag"
+            else
+                _cmp=$(core_version_compare "$tag" "$best" 2>/dev/null) || _cmp=0
+                (( _cmp > 0 )) && best="$tag"
+            fi
         fi
-        count=$(jq -r 'length' <<< "$json" 2>/dev/null) || return 4
-        [[ "$count" =~ ^[0-9]+$ ]] || return 4
-        (( count < 100 )) && return 3
+        count=$(jq -r 'length' <<< "$json" 2>/dev/null) || { _rc=4; break; }
+        [[ "$count" =~ ^[0-9]+$ ]] || { _rc=4; break; }
+        (( count < 100 )) && break
         page=$((page + 1))
     done
-    return 3
+    if [[ -n "$best" ]]; then
+        printf '%s\n' "$best"
+        return 0
+    fi
+    return "$_rc"
 }
 
 core_release_mirror_version() {
@@ -4795,6 +4834,13 @@ core_latest_mirror_release_ref() {
         rm -rf -- "$workdir"; return 1
     fi
     # F-05: fetch detached signatures (best-effort); gate enforces when on.
+    # GPT-review G2: recompute the cap here too -- the manifest fetch may
+    # have consumed the remaining budget, and a .sig fetch must not start
+    # after the deadline (nor with a stale, now-too-large cap).
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "core mirror metadata $repo" || { rm -rf -- "$workdir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 15) || { rm -rf -- "$workdir"; return 1; }
+    fi
     curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/CORE-VERSIONS.sig" -o "$workdir/CORE-VERSIONS.sig" 2>/dev/null || true
     curl -fLsS --proto =https --proto-redir =https --connect-timeout 5 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$workdir/SHA256SUMS.sig" 2>/dev/null || true
     if ! abox_verify_sig_gate "$workdir/CORE-VERSIONS" "$workdir/CORE-VERSIONS.sig" "core mirror CORE-VERSIONS"; then

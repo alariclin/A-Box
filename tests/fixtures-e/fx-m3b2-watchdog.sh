@@ -49,6 +49,21 @@ check_rc "P1-18-cap 5s remaining returns 0" 0 "$rc"
 # 5 at setup time, 4 if a second boundary crossed before the call; both
 # are the correct remaining time, so accept either.
 check "P1-18-cap 5s remaining prints 4 or 5" test "$_out" = 5 -o "$_out" = 4
+# GPT-review G1: a leading-zero epoch (08/09) is decimal, not octal.
+# $(( 08 - now )) is an invalid-octal arithmetic error, which used to
+# make the deadline silently vanish (remaining rc 1 -> "unarmed").
+_out=$(ABOX_FETCH_DEADLINE_EPOCH=08999999999 abox_fetch_deadline_remaining 2>/dev/null); rc=$?
+check_rc "G1 a leading-zero epoch parses (rc 0)" 0 "$rc"
+check "G1 a leading-zero epoch prints a huge positive remainder" test "$_out" -gt 1000000000
+_now=$(date +%s)
+export ABOX_FETCH_DEADLINE_EPOCH="0$((_now + 5))"
+_out=$(abox_fetch_deadline_remaining 2>/dev/null); rc=$?
+check_rc "G1 leading-zero near-future epoch parses (rc 0)" 0 "$rc"
+check "G1 leading-zero near-future epoch prints 4 or 5" test "$_out" = 5 -o "$_out" = 4
+_out=$(abox_fetch_curl_max_time 15 2>/dev/null); rc=$?
+check_rc "G1 leading-zero cap returns 0" 0 "$rc"
+check "G1 leading-zero cap prints 4 or 5, not the default 15" test "$_out" = 5 -o "$_out" = 4
+unset ABOX_FETCH_DEADLINE_EPOCH
 export ABOX_FETCH_DEADLINE_EPOCH=$((_now + 600))
 _out=$(abox_fetch_curl_max_time 15); rc=$?
 check "P1-18-cap 600s remaining caps at 15" test "$_out" = 15

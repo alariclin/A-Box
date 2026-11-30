@@ -83,7 +83,12 @@ unset -f abox_run_wait curl validate_ota_version_direction confirm_ota_script_ha
 echo "=== P1-7: Hysteria must run from the exec-probed workdir, not the download path ==="
 mkdir -p "$T/noexec" "$T/execbase"
 if mount -t tmpfs -o noexec tmpfs "$T/noexec" 2>/dev/null; then
-    printf '#!/bin/sh\necho "$0" > "%s/hy-record.txt"\necho "Hysteria version 2.0.0"\n' "$T" > "$T/noexec/hysteria"
+    cat > "$T/noexec/hysteria" <<HY_FAKE_EOF
+#!/bin/sh
+echo "\$0" > "$T/hy-record.txt"
+printf '%b\n' 'LOGO-LINE-1' 'LOGO-LINE-2' 'LOGO-LINE-3' 'a powerful, lightning fast and censorship resistant proxy' 'Aperture Internet Laboratory <https://github.com/apernet>' '' 'Version:\t2.0.0' 'BuildDate:\tUnknown' 'BuildType:\tUnknown' 'Toolchain:\tUnknown' 'CommitHash:\tUnknown' 'Platform:\tUnknown' 'Architecture:\tUnknown' 'Libraries:\tquic-go=Unknown'
+HY_FAKE_EOF
+
     chmod 700 "$T/noexec/hysteria"
     export TMPDIR="$T/execbase"
     rm -f -- "$T/hy-record.txt"
@@ -91,7 +96,12 @@ if mount -t tmpfs -o noexec tmpfs "$T/noexec" 2>/dev/null; then
     check_rc "P1-7 validation succeeds from an exec workdir (rc 0)" 0 "$rc"
     check "P1-7 the binary ran from the workdir, not the download path" grep -Fq "$T/execbase" "$T/hy-record.txt"
     check_not_str "P1-7 the binary did NOT run from the noexec download path" "$T/hy-record.txt" "$T/noexec/hysteria"
-    printf '#!/bin/sh\necho "$0" > "%s/hy-record2.txt"\necho "Hysteria version 2.0.0"\n' "$T" > "$T/execbase/hysteria"
+    cat > "$T/execbase/hysteria" <<HY_FAKE2_EOF
+#!/bin/sh
+echo "\$0" > "$T/hy-record2.txt"
+printf '%b\n' 'LOGO-LINE-1' 'LOGO-LINE-2' 'LOGO-LINE-3' 'a powerful, lightning fast and censorship resistant proxy' 'Aperture Internet Laboratory <https://github.com/apernet>' '' 'Version:\t2.0.0' 'BuildDate:\tUnknown' 'BuildType:\tUnknown' 'Toolchain:\tUnknown' 'CommitHash:\tUnknown' 'Platform:\tUnknown' 'Architecture:\tUnknown' 'Libraries:\tquic-go=Unknown'
+HY_FAKE2_EOF
+
     chmod 700 "$T/execbase/hysteria"
     rm -f -- "$T/hy-record2.txt"
     ( validate_core_asset_binary_version hysteria_core "$T/execbase/hysteria" 'app/v2.0.0' ) 2>/dev/null; rc=$?
@@ -106,7 +116,12 @@ if mount -t tmpfs -o noexec tmpfs "$T/noexec" 2>/dev/null; then
     unset TMPDIR
 else
     echo "SKIP: P1-7 noexec mount unavailable in this environment (workdir-path proof below still runs)"
-    printf '#!/bin/sh\necho "$0" > "%s/hy-record.txt"\necho "Hysteria version 2.0.0"\n' "$T" > "$T/execbase/hysteria"
+    cat > "$T/execbase/hysteria" <<HY_FAKE3_EOF
+#!/bin/sh
+echo "\$0" > "$T/hy-record.txt"
+printf '%b\n' 'LOGO-LINE-1' 'LOGO-LINE-2' 'LOGO-LINE-3' 'a powerful, lightning fast and censorship resistant proxy' 'Aperture Internet Laboratory <https://github.com/apernet>' '' 'Version:\t2.0.0' 'BuildDate:\tUnknown' 'BuildType:\tUnknown' 'Toolchain:\tUnknown' 'CommitHash:\tUnknown' 'Platform:\tUnknown' 'Architecture:\tUnknown' 'Libraries:\tquic-go=Unknown'
+HY_FAKE3_EOF
+
     chmod 700 "$T/execbase/hysteria"
     export TMPDIR="$T/execbase"
     rm -f -- "$T/hy-record.txt"
@@ -204,6 +219,30 @@ check "P1-10 the mirror sig-gate WARNING reached stderr" grep -qi 'WARNING' "$T/
 unset -f curl github_api_get core_update_policy
 unset ABOX_CORE_MIRROR_BASE ABOX_SIGNING_ENFORCE ABOX_SIGNING_MIN_TIMESTAMP_UTC ABOX_UPDATE_TRY_LATEST
 
+echo "--- GPT-review G2: the .sig fetches must use a freshly recomputed cap ---"
+: > "$SPY"
+curl() {
+    printf 'CURL:%s\n' "$*" >> "$SPY"
+    local _o='' _prev=''
+    for _a in "$@"; do [[ "$_prev" == -o ]] && _o="$_a"; _prev="$_a"; done
+    case "$_o" in
+        *CORE-VERSIONS) printf 'Xray=v1.2.3\nupdated_at_utc=2026-01-01T00:00:00Z\n' > "$_o" ;;
+        *SHA256SUMS) sleep 2; ( cd "$(dirname "$_o")" && sha256sum CORE-VERSIONS > "$_o" ) ;;
+        *.sig) return 1 ;;
+    esac
+    return 0
+}
+export ABOX_CORE_MIRROR_BASE='https://mirror.example.com' ABOX_SIGNING_ENFORCE=0 ABOX_SIGNING_MIN_TIMESTAMP_UTC=0
+# Deadline 1s out; the stubbed SHA256SUMS fetch sleeps 2s, so the
+# deadline expires mid-fetch. The .sig fetches must not start after it.
+export ABOX_FETCH_DEADLINE_EPOCH=$(( $(date +%s) + 1 ))
+( core_latest_mirror_release_ref XTLS/Xray-core ) > /dev/null 2>&1; rc=$?
+check_rc "G2 the mirror fetch fails once the deadline expires mid-fetch (rc 1)" 1 "$rc"
+check "G2 only the two manifest fetches ran (no .sig)" test "$(grep -c '^CURL:' "$SPY")" = 2
+check "G2 no .sig fetch started after the deadline expired" test "$(grep -c '\.sig' "$SPY")" = 0
+unset ABOX_FETCH_DEADLINE_EPOCH
+unset -f curl
+
 echo "=== P1-11: GitHub download URLs must reject non-default ports / bad tails ==="
 ( valid_github_download_url XTLS/Xray-core 'https://github.com:8443/XTLS/Xray-core/releases/download/v1/a' v1 a ); rc=$?
 check_rc "P1-11 a :8443 port is rejected" 1 "$rc"
@@ -235,6 +274,18 @@ _v=$(core_version_from_output 'Xray 1.2.3-rc1' 2>/dev/null); rc=$?
 check "P1-12 a prerelease suffix extracts 1.2.3-rc1" test "$_v" = '1.2.3-rc1'
 _v=$(core_version_from_output 'sing-box version 1.2.3' 2>/dev/null); rc=$?
 check "P1-12 sing-box format extracts 1.2.3" test "$_v" = '1.2.3'
+# GPT-review G6: the REAL `hysteria version` output is a banner (logo,
+# description, authors, blank line, then a `Version:` field); the version
+# is NOT on line 1. The first-line-only rule must fall back to the field.
+_hy_banner=$(printf 'LOGO-LINE-1\nLOGO-LINE-2\nLOGO-LINE-3\na powerful, lightning fast and censorship resistant proxy\nAperture Internet Laboratory <https://github.com/apernet>\n\nVersion:\t2.0.0\nBuildDate:\tUnknown\nBuildType:\tUnknown\nToolchain:\tUnknown\nCommitHash:\tUnknown\nPlatform:\tUnknown\nArchitecture:\tUnknown\nLibraries:\tquic-go=Unknown')
+_v=$(core_version_from_output "$_hy_banner" 2>/dev/null); rc=$?
+check_rc "G6 a real hysteria banner extracts from the Version: field" 0 "$rc"
+check "G6 the extracted value is 2.0.0" test "$_v" = '2.0.0'
+_v=$(core_version_from_output "$(printf 'Xray 1.2.3\nVersion:\t9.9.9\n')" 2>/dev/null); rc=$?
+check_rc "G6-control the first line still wins over a later Version: field" 0 "$rc"
+check "G6-control the extracted value is the first-line 1.2.3" test "$_v" = '1.2.3'
+_v=$(core_version_from_output "$(printf 'Version:\tbad\n')" 2>/dev/null); rc=$?
+check_rc "G6 an unparseable Version: field extracts nothing" 1 "$rc"
 
 echo "=== P1-13: the stable-tag search must paginate ==="
 python3 -c "import json; print(json.dumps([{'tag_name':'v0.0.0-pre','prerelease':True,'draft':False}]*100))" > "$T/prereleases.json"
@@ -276,6 +327,35 @@ check_rc "P1-13 a non-array response is rc 4" 4 "$rc"
 github_api_get() { return 1; }
 ( core_latest_stable_release_ref XTLS/Xray-core ) > /dev/null 2>/dev/null; rc=$?
 check_rc "P1-13 an API failure is rc 2" 2 "$rc"
+echo "--- GPT-review G7: the search must return the GLOBAL maximum ---"
+# Page 1 is FULL (100 records) with a stable v1.9.9; page 2 holds v2.0.0.
+# The first-qualifying-page rule returns v1.9.9 and misses the update.
+python3 -c "import json; print(json.dumps([{'tag_name':'v1.9.9','prerelease':False,'draft':False}] + [{'tag_name':'v0.0.0-pre','prerelease':True,'draft':False}]*99))" > "$T/p1full.json"
+github_api_get() {
+    printf 'CALL:%s\n' "$1" >> "$SPY"
+    case "$1" in
+        *'page=2'*) printf '%s' '[{"tag_name":"v2.0.0","prerelease":false,"draft":false}]' ;;
+        *) printf '%s' "$(cat "$T/p1full.json")" ;;
+    esac
+    return 0
+}
+: > "$SPY"
+( core_latest_stable_release_ref XTLS/Xray-core ) > "$T/p113g-out.txt" 2>/dev/null; rc=$?
+check_rc "G7 a higher stable tag on page 2 is returned (rc 0)" 0 "$rc"
+check "G7 the returned tag is v2.0.0 (global max, not page-1 v1.9.9)" grep -q '^v2.0.0$' "$T/p113g-out.txt"
+check "G7 both pages were fetched" test "$(grep -c '^CALL:' "$SPY")" = 2
+echo "--- GPT-review G7b: a later-page API failure keeps the best candidate found ---"
+github_api_get() {
+    printf 'CALL:%s\n' "$1" >> "$SPY"
+    case "$1" in
+        *'page=2'*) return 1 ;;
+        *) printf '%s' "$(cat "$T/p1full.json")" ;;
+    esac
+}
+: > "$SPY"
+( core_latest_stable_release_ref XTLS/Xray-core ) > "$T/p113h-out.txt" 2>/dev/null; rc=$?
+check_rc "G7b a page-2 API failure still returns the page-1 candidate (rc 0)" 0 "$rc"
+check "G7b the returned tag is v1.9.9 (best so far)" grep -q '^v1.9.9$' "$T/p113h-out.txt"
 unset -f github_api_get
 
 echo "=== P1-15: an unknown update policy must fail, not silently pin ==="
@@ -340,7 +420,11 @@ setup_user_guard() { return 1; }
 check_rc "P2-1 runner-warning install returns 0" 0 "$rc"
 check "P2-1 the runner-refresh warning is translated (Japanese)" grep -q 'ユーザーガードランナー' "$MSGLOG"
 setup_user_guard() { return 0; }
-printf '#!/bin/sh\necho "Hysteria version 9.9.9"\n' > "$T/execbase/hysteria-bad"
+    cat > "$T/execbase/hysteria-bad" <<HY_BAD_EOF
+#!/bin/sh
+printf '%b\n' 'LOGO-LINE-1' 'LOGO-LINE-2' 'LOGO-LINE-3' 'a powerful, lightning fast and censorship resistant proxy' 'Aperture Internet Laboratory <https://github.com/apernet>' '' 'Version:\t9.9.9' 'BuildDate:\tUnknown' 'BuildType:\tUnknown' 'Toolchain:\tUnknown' 'CommitHash:\tUnknown' 'Platform:\tUnknown' 'Architecture:\tUnknown' 'Libraries:\tquic-go=Unknown'
+HY_BAD_EOF
+
 chmod 700 "$T/execbase/hysteria-bad"
 export TMPDIR="$T/execbase"
 ( validate_core_asset_binary_version hysteria_core "$T/execbase/hysteria-bad" 'app/v2.0.0' ) > /dev/null 2> "$T/va-err.txt"; rc=$?

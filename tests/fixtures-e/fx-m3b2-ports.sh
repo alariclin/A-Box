@@ -79,6 +79,21 @@ unset AWK_FAIL_HOP
 echo "--- control: working extraction dies on the in-range socket ---"
 ( check_selected_ports_free ); rc=$?
 check_rc "P1-2b-control check dies on the in-range socket (rc 1)" 1 "$rc"
+echo "=== G4: a failed hop-range extraction sed must fail closed ==="
+# Stub sed to fail only for the hop-range extraction (the only sed -nE
+# in this path); everything else delegates to the real sed.
+_orig_sed_g4=$(declare -f sed)
+sed() {
+    if [[ -n "${SED_FAIL_HY2:-}" ]]; then
+        for _a in "$@"; do [[ "$_a" == '-nE' ]] && return 2; done
+    fi
+    command sed "$@"
+}
+export SED_FAIL_HY2=1
+( check_selected_ports_free ) 2>/dev/null; rc=$?
+check_rc "G4 check dies when the hop extraction sed fails" 1 "$rc"
+unset SED_FAIL_HY2
+eval "$_orig_sed_g4"
 unset HY2_HOP HY2_RANGE_START HY2_RANGE_END
 unset -f selected_port_pairs
 eval "$(declare -f selected_port_pairs_real | sed '1s/selected_port_pairs_real/selected_port_pairs/')"
@@ -112,6 +127,11 @@ selected_port_pairs() { printf 'tcp/443\ntcp/0443\n'; }
 export SS_TCP_OUT='' SS_UDP_OUT=''
 ( check_selected_ports_free ); rc=$?
 check_rc "P1-4a-dup check dies on tcp/443 + tcp/0443" 1 "$rc"
+echo "--- GPT-review G3: a line with more than one slash is not a port pair ---"
+_out=$(printf 'tcp/a/b\ntcp/0443\nudp/53\n' | _normalize_port_pairs)
+printf '%s\n' "$_out" > "$T/g3-out.txt"
+check "G3 tcp/a/b is dropped and tcp/0443 normalizes to tcp/443" test "$_out" = "$(printf 'tcp/443\nudp/53')"
+check_not_str "G3 no malformed tcp/a/a/b pair is emitted" "$T/g3-out.txt" 'tcp/a/a/b'
 unset -f selected_port_pairs
 eval "$(declare -f selected_port_pairs_real | sed '1s/selected_port_pairs_real/selected_port_pairs/')"
 

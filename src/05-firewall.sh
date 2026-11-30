@@ -2849,27 +2849,53 @@ setup_shortcut() {
 # ensured earlier in the same restore, so a broken directory here is
 # a failure, not something to repair mid-restore.
 restore_shortcut_from_restored_script() {
-    local _persisted="${ABOX_DIR}/A-Box.sh" _uid
-    if [[ ! -d "$ABOX_DIR" || -L "$ABOX_DIR" ]]; then
-        printf '%s\n' 'restore shortcut: A-Box directory is not a safe regular directory.' >&2
+    local _abox_dir="${ABOX_DIR:-}" _persisted='' _uid='' _mode=''
+    if [[ -z "$_abox_dir" ]]; then
+        printf '%s\n' "restore shortcut: $(tr_msg rs_dir_unset)" >&2
         return 1
     fi
-    path_owned_by_root "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory is not root-owned.' >&2; return 1; }
-    path_mode_has_no_group_other_write "$ABOX_DIR" || { printf '%s\n' 'restore shortcut: A-Box directory permissions are unsafe.' >&2; return 1; }
+    _persisted="$_abox_dir/A-Box.sh"
+    if [[ ! -d "$_abox_dir" || -L "$_abox_dir" ]]; then
+        printf '%s\n' "restore shortcut: $(tr_msg rs_dir_not_safe)" >&2
+        return 1
+    fi
+    path_owned_by_root "$_abox_dir" || { printf '%s\n' "restore shortcut: $(tr_msg rs_dir_not_root)" >&2; return 1; }
+    path_mode_has_no_group_other_write "$_abox_dir" || { printf '%s\n' "restore shortcut: $(tr_msg rs_dir_perms_unsafe)" >&2; return 1; }
     if [[ ! -f "$_persisted" || -L "$_persisted" ]]; then
-        printf '%s\n' 'restore shortcut: no persisted A-Box script to restore from (a backup carries none).' >&2
+        printf '%s\n' "restore shortcut: $(tr_msg rs_no_persisted)" >&2
         return 1
     fi
-    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' 'restore shortcut: persisted A-Box script failed validation; refusing to persist the invoking script.' >&2; return 1; }
-    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' 'restore shortcut: persisted A-Box script owner lookup failed.' >&2; return 1; }
+    validate_abox_script_file "$_persisted" "$(tr_msg ss2_ctx_persisted)" || { printf '%s\n' "restore shortcut: $(tr_msg rs_persisted_invalid)" >&2; return 1; }
+    _uid=$(stat -c %u "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_owner_lookup_failed)" >&2; return 1; }
+    # Q5-7 (fail-closed): a validator-accepted file with untrusted
+    # metadata is refused, never silently repaired. Content checks
+    # (banner + entry + bash -n) cannot prove the bytes were
+    # trustworthy before a metadata repair, so a non-root owner or a
+    # group/other-writable mode fails the restore instead of being
+    # normalized with chown/chmod. The operator must inspect the
+    # file and fix it by hand.
     if [[ "$_uid" != 0 ]]; then
-        chown 0:0 -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script owner repair failed.' >&2; return 1; }
+        printf '%s\n' "restore shortcut: $(tr_msg rs_owner_refused)" >&2
+        return 1
     fi
     if ! path_mode_has_no_group_other_write "$_persisted"; then
-        chmod go-w -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script permission repair failed.' >&2; return 1; }
+        printf '%s\n' "restore shortcut: $(tr_msg rs_perms_refused)" >&2
+        return 1
     fi
-    chmod +x -- "$_persisted" || { printf '%s\n' 'restore shortcut: persisted A-Box script executable-bit repair failed.' >&2; return 1; }
-    shortcut_ensure || true
+    # Q5-2: chmod +x with no who is filtered by the umask (under
+    # umask 0177 a mode-0600 script stays 0600). Use an explicit
+    # who (u+x, umask-proof) and then verify the owner execute bit
+    # from the mode itself: test -x checks executable access, not
+    # u+x -- for root, an execute bit in any class suffices (a
+    # mode-0010 file passes test -x while u+x is missing). Keep the
+    # repair minimal (owner bit only): like the go-w strip above,
+    # never add group/other bits a 0700/0750 file did not have.
+    chmod u+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    _mode=$(stat -c %a "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    [[ "$((8#$_mode & 0100))" != 0 ]] || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    # Q5-1: a shortcut failure must fail the restore, so the call
+    # site's `|| return 1` can record abort-stage: restore.
+    shortcut_ensure || { printf '%s\n' "restore shortcut: $(tr_msg rs_shortcut_failed)" >&2; return 1; }
     return 0
 }
 validate_downloaded_asset() {

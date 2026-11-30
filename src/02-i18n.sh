@@ -8222,7 +8222,7 @@ tr_msg() {
         zh:rs_persisted_invalid) echo '持久化 A-Box 脚本校验失败；拒绝使用调用脚本代替。' ;;
         en:rs_persisted_invalid) echo 'The persisted A-Box script failed validation; refusing to use the invoking script instead.' ;;
         ru:rs_persisted_invalid) echo 'Сохранённый скрипт A-Box не прошёл проверку; использовать вызывающий скрипт вместо него запрещено.' ;;
-        fa:rs_persisted_invalid) echo 'اسکریپت ذخیره‌شده A-Box اعتبارسنجی را رد کرد؛ استفاده از اسکریپت فراخواننده به‌جای آن رد می‌شود.' ;;
+        fa:rs_persisted_invalid) echo 'اعتبارسنجی اسکریپت ذخیره‌شدهٔ A-Box ناموفق بود؛ استفاده از اسکریپت فراخواننده به‌جای آن رد می‌شود.' ;;
         zh-tw:rs_persisted_invalid) echo '持久化 A-Box 腳本驗證失敗；拒絕使用呼叫腳本代替。' ;;
         ja:rs_persisted_invalid) echo '永続化された A-Box スクリプトの検証に失敗しました。呼び出し元のスクリプトでの代替は行いません。' ;;
         zh:rs_owner_lookup_failed) echo '持久化 A-Box 脚本属主查询失败。' ;;
@@ -8242,7 +8242,7 @@ tr_msg() {
         ru:rs_perms_refused) echo 'Сохранённый скрипт A-Box доступен для записи группе или остальным; исправление отклонено. Сначала проверьте файл вручную.' ;;
         fa:rs_perms_refused) echo 'اسکریپت ذخیره‌شده A-Box برای گروه یا دیگران قابل‌نوشتن است؛ تعمیر آن رد می‌شود. ابتدا فایل را دستی بررسی کنید.' ;;
         zh-tw:rs_perms_refused) echo '持久化 A-Box 腳本可被群組或其他使用者寫入，拒絕修復；請先手動檢查該檔案。' ;;
-        ja:rs_perms_refused) echo '永続化された A-Box スクリプトがグループまたはその他のユーザーに書き込み可能です。修復を拒否します。まず手動でファイルを確認してください。' ;;
+        ja:rs_perms_refused) echo 'グループまたはその他のユーザーがこのファイルに書き込めるため、修復を拒否します。まず手動でファイルを確認してください。' ;;
         zh:rs_exec_repair_failed) echo '持久化 A-Box 脚本可执行位修复失败。' ;;
         en:rs_exec_repair_failed) echo 'The persisted A-Box script executable-bit repair failed.' ;;
         ru:rs_exec_repair_failed) echo 'Не удалось восстановить бит исполняемости сохранённого скрипта A-Box.' ;;

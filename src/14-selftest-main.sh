@@ -1216,6 +1216,7 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
     _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
     _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
     eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
     _cf_trusted_sha256() {
@@ -1244,10 +1245,13 @@ PY_SELFTEST_TAR
     printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    : > "$_cf_log"
     _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'SHA256'* ]] || { echo 'FAIL: cf fixture B refusal must name the SHA256 check (cf_sha)'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
     # Restore the production trust table before the mirror/upgrade tests

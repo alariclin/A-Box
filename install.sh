@@ -9819,7 +9819,7 @@ tr_msg() {
         zh:rs_persisted_invalid) echo '持久化 A-Box 脚本校验失败；拒绝使用调用脚本代替。' ;;
         en:rs_persisted_invalid) echo 'The persisted A-Box script failed validation; refusing to use the invoking script instead.' ;;
         ru:rs_persisted_invalid) echo 'Сохранённый скрипт A-Box не прошёл проверку; использовать вызывающий скрипт вместо него запрещено.' ;;
-        fa:rs_persisted_invalid) echo 'اسکریپت ذخیره‌شده A-Box اعتبارسنجی را رد کرد؛ استفاده از اسکریپت فراخواننده به‌جای آن رد می‌شود.' ;;
+        fa:rs_persisted_invalid) echo 'اعتبارسنجی اسکریپت ذخیره‌شدهٔ A-Box ناموفق بود؛ استفاده از اسکریپت فراخواننده به‌جای آن رد می‌شود.' ;;
         zh-tw:rs_persisted_invalid) echo '持久化 A-Box 腳本驗證失敗；拒絕使用呼叫腳本代替。' ;;
         ja:rs_persisted_invalid) echo '永続化された A-Box スクリプトの検証に失敗しました。呼び出し元のスクリプトでの代替は行いません。' ;;
         zh:rs_owner_lookup_failed) echo '持久化 A-Box 脚本属主查询失败。' ;;
@@ -9839,7 +9839,7 @@ tr_msg() {
         ru:rs_perms_refused) echo 'Сохранённый скрипт A-Box доступен для записи группе или остальным; исправление отклонено. Сначала проверьте файл вручную.' ;;
         fa:rs_perms_refused) echo 'اسکریپت ذخیره‌شده A-Box برای گروه یا دیگران قابل‌نوشتن است؛ تعمیر آن رد می‌شود. ابتدا فایل را دستی بررسی کنید.' ;;
         zh-tw:rs_perms_refused) echo '持久化 A-Box 腳本可被群組或其他使用者寫入，拒絕修復；請先手動檢查該檔案。' ;;
-        ja:rs_perms_refused) echo '永続化された A-Box スクリプトがグループまたはその他のユーザーに書き込み可能です。修復を拒否します。まず手動でファイルを確認してください。' ;;
+        ja:rs_perms_refused) echo 'グループまたはその他のユーザーがこのファイルに書き込めるため、修復を拒否します。まず手動でファイルを確認してください。' ;;
         zh:rs_exec_repair_failed) echo '持久化 A-Box 脚本可执行位修复失败。' ;;
         en:rs_exec_repair_failed) echo 'The persisted A-Box script executable-bit repair failed.' ;;
         ru:rs_exec_repair_failed) echo 'Не удалось восстановить бит исполняемости сохранённого скрипта A-Box.' ;;
@@ -18569,9 +18569,11 @@ deployment_evidence_exists() {
 # config, links and paths stay usable. Confirming only lets the normal
 # deploy proceed: it still snapshots first, verifies the new config
 # (xray run -test), starts the service, and only then prunes rules and
-# exports; a failure attempts a rollback, which can itself abort and
-# leave the recovery bundle for manual handling (see
-# deployment_transaction_rollback_inner). The old inbound is never auto-moved
+# exports; failures during an active transaction may trigger a
+# rollback attempt, which can itself abort and leave the recovery
+# bundle for manual handling (see deployment_transaction_rollback_inner).
+# Failures before the transaction begins or after it commits are
+# outside that window. The old inbound is never auto-moved
 # to the menu 18 standalone XHTTP entry (coexistence unproven).
 xray_all_xhttp_removal_confirm() {
     local _next_core="$1" _next_mode="$2"
@@ -23589,10 +23591,13 @@ restore_shortcut_from_restored_script() {
     fi
     # Q5-2: chmod +x with no who is filtered by the umask (under
     # umask 0177 a mode-0600 script stays 0600). Use an explicit
-    # who (a+x, umask-proof) and then verify the owner execute bit
-    # from the mode itself -- test -x would pass for root even with
-    # no execute bit set.
-    chmod a+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    # who (u+x, umask-proof) and then verify the owner execute bit
+    # from the mode itself: test -x checks executable access, not
+    # u+x -- for root, an execute bit in any class suffices (a
+    # mode-0010 file passes test -x while u+x is missing). Keep the
+    # repair minimal (owner bit only): like the go-w strip above,
+    # never add group/other bits a 0700/0750 file did not have.
+    chmod u+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     _mode=$(stat -c %a "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     [[ "$((8#$_mode & 0100))" != 0 ]] || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     # Q5-1: a shortcut failure must fail the restore, so the call
@@ -71195,7 +71200,7 @@ other_protocols_menu() {
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac
            done
-           [[ "$_xhttp_needs_pause" == 1 ]] && pause_return ;;
+           if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -78054,6 +78059,7 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
     _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
     _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
     eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
     _cf_trusted_sha256() {
@@ -78082,10 +78088,13 @@ PY_SELFTEST_TAR
     printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    : > "$_cf_log"
     _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'SHA256'* ]] || { echo 'FAIL: cf fixture B refusal must name the SHA256 check (cf_sha)'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
     # Restore the production trust table before the mirror/upgrade tests

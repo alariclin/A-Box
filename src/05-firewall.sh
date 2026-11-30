@@ -2884,10 +2884,13 @@ restore_shortcut_from_restored_script() {
     fi
     # Q5-2: chmod +x with no who is filtered by the umask (under
     # umask 0177 a mode-0600 script stays 0600). Use an explicit
-    # who (a+x, umask-proof) and then verify the owner execute bit
-    # from the mode itself -- test -x would pass for root even with
-    # no execute bit set.
-    chmod a+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
+    # who (u+x, umask-proof) and then verify the owner execute bit
+    # from the mode itself: test -x checks executable access, not
+    # u+x -- for root, an execute bit in any class suffices (a
+    # mode-0010 file passes test -x while u+x is missing). Keep the
+    # repair minimal (owner bit only): like the go-w strip above,
+    # never add group/other bits a 0700/0750 file did not have.
+    chmod u+x -- "$_persisted" || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     _mode=$(stat -c %a "$_persisted" 2>/dev/null) || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     [[ "$((8#$_mode & 0100))" != 0 ]] || { printf '%s\n' "restore shortcut: $(tr_msg rs_exec_repair_failed)" >&2; return 1; }
     # Q5-1: a shortcut failure must fail the restore, so the call

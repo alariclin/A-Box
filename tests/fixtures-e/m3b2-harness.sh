@@ -41,6 +41,11 @@ export RED GREEN YELLOW CYAN NC
 msg() { printf '%s\n' "$*" >> "$MSGLOG"; }
 tprintf() { printf 'tprintf:%s' "$*"; }
 tr_msg() { printf 'tr_msg:%s' "$*"; }
+# M3-B2 (P2-6): use the REAL tr_msg table -- src/02-i18n.sh defines
+# only tr_msg() and has no top-level side effects, so sourcing it
+# here lets fixtures assert the actual translated message text
+# instead of the key-echo stub above. No fixture depends on the stub.
+source "$REPO_ROOT/src/02-i18n.sh"
 # Real die() exits the script: callers that must observe the failure run
 # the call in a subshell and capture its rc.
 die() { printf 'DIE:%s\n' "$*" >> "$MSGLOG"; exit 1; }

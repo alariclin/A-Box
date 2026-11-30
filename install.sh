@@ -9360,6 +9360,30 @@ tr_msg() {
         ru:gd_commit) echo 'Не удалось атомарно зафиксировать файл данных Geo %s.' ;;
         fa:gd_commit) echo 'ثبت اتمی فایل داده Geo ‏%s ناموفق بود.' ;;
         ja:gd_commit) echo 'Geo データファイル %s のアトミックコミットに失敗しました。' ;;
+        zh:ts_rollback_incomplete) echo '流量状态回滚不完整，需要手动检查。' ;;
+        zh-tw:ts_rollback_incomplete) echo '流量狀態回滾不完整，需要手動檢查。' ;;
+        en:ts_rollback_incomplete) echo 'Traffic state rollback incomplete; manual check required.' ;;
+        ru:ts_rollback_incomplete) echo 'Откат состояния трафика не завершён; требуется ручная проверка.' ;;
+        fa:ts_rollback_incomplete) echo 'بازگشت وضعیت ترافیک ناقص است؛ بررسی دستی لازم است.' ;;
+        ja:ts_rollback_incomplete) echo 'トラフィック状態のロールバックが不完全です。手動で確認してください。' ;;
+        zh:ts_pair_corrupt) echo '流量配对状态存在但不可读或已损坏；拒绝覆盖。需要手动修复。' ;;
+        zh-tw:ts_pair_corrupt) echo '流量配對狀態存在但不可讀或已損壞；拒絕覆寫。需要手動修復。' ;;
+        en:ts_pair_corrupt) echo 'Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.' ;;
+        ru:ts_pair_corrupt) echo 'Состояние пары трафика существует, но нечитаемо или повреждено; перезапись отклонена. Требуется ручное исправление.' ;;
+        fa:ts_pair_corrupt) echo 'وضعیت جفت ترافیک وجود دارد اما خوانا نیست یا خراب شده است؛ از بازنویسی خودداری می‌شود. تعمیر دستی لازم است.' ;;
+        ja:ts_pair_corrupt) echo 'トラフィックペア状態が存在しますが、読み取れないか破損しています。上書きを拒否します。手動での修復が必要です。' ;;
+        zh:ts_block_corrupt) echo '流量封禁状态存在但其周期不可读；拒绝覆盖。需要手动修复。' ;;
+        zh-tw:ts_block_corrupt) echo '流量封禁狀態存在但其週期不可讀；拒絕覆寫。需要手動修復。' ;;
+        en:ts_block_corrupt) echo 'Traffic block state exists but its period is unreadable; refusing to overwrite. Manual repair required.' ;;
+        ru:ts_block_corrupt) echo 'Состояние блокировки трафика существует, но его период нечитаем; перезапись отклонена. Требуется ручное исправление.' ;;
+        fa:ts_block_corrupt) echo 'وضعیت مسدودی ترافیک وجود دارد اما دوره آن خوانا نیست؛ از بازنویسی خودداری می‌شود. تعمیر دستی لازم است.' ;;
+        ja:ts_block_corrupt) echo 'トラフィックブロック状態が存在しますが、その期間が読み取れません。上書きを拒否します。手動での修復が必要です。' ;;
+        zh:ts_pair_not_clean) echo '流量配对状态不可读或已损坏；拒绝视为干净。' ;;
+        zh-tw:ts_pair_not_clean) echo '流量配對狀態不可讀或已損壞；拒絕視為乾淨。' ;;
+        en:ts_pair_not_clean) echo 'Traffic pair state is unreadable or corrupt; refusing to treat as clean.' ;;
+        ru:ts_pair_not_clean) echo 'Состояние пары трафика нечитаемо или повреждено; считать его чистым нельзя.' ;;
+        fa:ts_pair_not_clean) echo 'وضعیت جفت ترافیک خوانا نیست یا خراب شده است؛ نمی‌توان آن را تمیز دانست.' ;;
+        ja:ts_pair_not_clean) echo 'トラフィックペア状態が読み取れないか破損しています。クリーンとして扱うことを拒否します。' ;;
         zh:gd_digest) echo 'Geo 数据文件 %s 官方 digest 校验失败。' ;;
         zh-tw:gd_digest) echo 'Geo 資料檔案 %s 官方 digest 校驗失敗。' ;;
         en:gd_digest) echo 'The official digest verification of the Geo data file %s failed.' ;;
@@ -24358,11 +24382,18 @@ validate_downloaded_asset() {
 # candidate can both hold and execute a file, so callers keep their
 # fail-closed behaviour.
 abox_mktemp_exec_dir() {
-    local prefix="$1" base='' dir='' probe=''
+    local prefix="$1" base='' dir='' probe='' _mode=''
     local -a _bases=()
     _bases=("${TMPDIR:-/tmp}" /var/tmp /etc/ddr /tmp)
     for base in "${_bases[@]}"; do
         [[ "$base" == /* && -d "$base" ]] || continue
+        # M3-B2 (P0-5): a world-writable base without the sticky bit
+        # lets any local user replace/rename the created dir (the
+        # probe below only proves the dir is usable, not that it stays
+        # ours). Skip such bases -- and skip on stat failure too
+        # (fail-closed: an unprovable base is not trusted).
+        _mode=$(stat -c %a -- "$base" 2>/dev/null) || continue
+        (( (8#$_mode & 8#002) == 0 || (8#$_mode & 8#1000) != 0 )) || continue
         dir=$(mktemp -d "$base/$prefix.XXXXXX" 2>/dev/null) || continue
         probe="$dir/.abox-exec-probe"
         if printf '#!/bin/sh\nexit 0\n' > "$probe" 2>/dev/null && chmod 700 "$probe" 2>/dev/null && "$probe" >/dev/null 2>&1; then
@@ -25152,7 +25183,9 @@ print(hashlib.sha256(raw).hexdigest())
 # F-05 enforcement gate for a downloaded metadata file + its .sig.
 #   $1 = metadata file path, $2 = .sig file path, $3 = description
 # Returns 0 if signature verifies (CLI or ctypes), or if enforcement is off (warns).
-# Returns 1 (fail-closed) iff ABOX_SIGNING_ENFORCE=1 and sig missing/invalid/unverifiable.
+# Returns 1 (fail-closed) iff ABOX_SIGNING_ENFORCE is not explicitly 0
+# and sig missing/invalid/unverifiable (M3-B2 P0-4: only an explicit 0
+# disables enforcement; unset, 1, or any other value enforces).
 abox_verify_sig_gate() {
     local file="$1" sigfile="$2" desc="${3:-metadata}"
     # V-C: CLI path unavailable; try the ctypes libcrypto verifier first.
@@ -25175,7 +25208,7 @@ abox_verify_sig_gate() {
         else
             printf '[A-Box][F-05] WARNING: OpenSSL lacks Ed25519/rawin support; no ctypes verifier available for %s.\n' "$desc" >&2
         fi
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
             return 1
         fi
@@ -25189,7 +25222,7 @@ abox_verify_sig_gate() {
     else
         printf '[A-Box][F-05] WARNING: missing signature for %s (%s not found)\n' "$desc" "$sigfile" >&2
     fi
-    if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+    if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
         printf '[A-Box][F-05] FATAL: signature enforcement is ON; rejecting %s\n' "$desc" >&2
         return 1
     fi
@@ -25501,13 +25534,13 @@ core_latest_mirror_release_ref() {
     # F-05 anti-replay: CORE-VERSIONS timestamp must not predate trust floor.
     _f05_ts=$(awk -F= '$1=="updated_at_utc" {print $2; exit}' "$workdir/CORE-VERSIONS" 2>/dev/null || true)
     if [[ -z "$_f05_ts" ]]; then
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             printf '[A-Box][F-05] FATAL: CORE-VERSIONS missing updated_at_utc (anti-replay timestamp required)\n' >&2
             rm -rf -- "$workdir"; return 1
         fi
         printf '[A-Box][F-05] WARNING: CORE-VERSIONS missing updated_at_utc (anti-replay check skipped, enforcement off)\n' >&2
     elif ! abox_signing_timestamp_ok "$_f05_ts"; then
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             printf '[A-Box][F-05] FATAL: CORE-VERSIONS timestamp %s is older than trust floor %s\n' "$_f05_ts" "$ABOX_SIGNING_MIN_TIMESTAMP_UTC" >&2
             rm -rf -- "$workdir"; return 1
         fi
@@ -26046,11 +26079,15 @@ fetch_geo_mirror_data() {
 # the other leg. A failed validation is a leg failure, not a local
 # error -- only the atomic commit below still dies.
 validate_geo_payload() {
-    local _f="${1:-}" _size
+    local _f="${1:-}" _size _head_out
     [[ -n "$_f" && -f "$_f" && ! -L "$_f" ]] || return 1
     _size=$(wc -c < "$_f" 2>/dev/null | tr -d ' ')
     [[ -n "$_size" && "$_size" -gt 500000 ]] || return 1
-    if head -c 256 "$_f" 2>/dev/null | grep -Eiq '<(html|!doctype)'; then
+    # M3-B2 (P1-17): head's failure must fail closed. A pipeline
+    # cannot tell "head failed" from "no HTML found" (grep returns 1
+    # either way), so capture head's output and check its rc first.
+    _head_out=$(head -c 256 "$_f" 2>/dev/null) || return 1
+    if grep -Eiq '<(html|!doctype)' <<< "$_head_out"; then
         return 1
     fi
     return 0
@@ -26110,7 +26147,7 @@ fetch_geo_data() {
     # plain mv would silently move the validated file INTO it and report
     # success while the expected file path never materializes.
     [[ ! -L "$out" && ! -d "$out" ]] || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
-    mv -f -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
+    mv -fT -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
     # Post-commit verification: even a final-microsecond swap must not
     # pass silently. If $out is now a directory, the file landed inside
     # it; remove the misplaced file and fail loudly.
@@ -26131,14 +26168,22 @@ traffic_period_valid() { [[ "${1:-}" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; }
 # Legacy .desired_state / .traffic-block-state are derived ONLY after pair publish
 # succeeds, for older helper readers that have not yet migrated.
 read_traffic_pair_fields() {
-    local line desired period uid gid mode
+    local line _second_line desired period uid gid mode
     [[ -r "$ABOX_TRAFFIC_PAIR_STATE" && -f "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]] || return 1
     uid=$(stat -c %u "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     gid=$(stat -c %g "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     mode=$(stat -c %a "$ABOX_TRAFFIC_PAIR_STATE" 2>/dev/null) || return 1
     [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 8#077) == 0 )) || return 1
-    IFS= read -r line < "$ABOX_TRAFFIC_PAIR_STATE" || return 1
+    # M3-B2 (P1-22): the pair file is exactly one line. The old code
+    # read only the first line, so a second line -- e.g. a second
+    # TRAFFIC_BLOCKED record -- was silently ignored. Both reads run
+    # in one block on one open file: any second line at all (even
+    # blank) is corrupt; EOF on the second read is the clean case.
+    {
+        IFS= read -r line || return 1
+        IFS= read -r _second_line && return 1
+    } < "$ABOX_TRAFFIC_PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}
     period=${line#*|}
@@ -26166,8 +26211,24 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$pair_target" ]] && ! rm -f -- "$pair_target" 2>/dev/null; then
             restore_failed=1
+        # M3-B2 (P0-1): a directory (or FIFO/socket) target must never
+        # be "restored" by cp: cp -p into a directory succeeds and
+        # writes the backup INSIDE it, then the backups are deleted
+        # and the call reports success. Refuse instead.
+        elif [[ -e "$pair_target" && ! -f "$pair_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( pair_existed == 2 )); then
+        # M3-B2 (P0-2): the target existed but could not be backed up
+        # (FIFO, socket, directory -- cp cannot copy it). The rollback
+        # cannot restore it, but must not delete it either: leave it
+        # alone while it is still the same non-regular file; if it is
+        # gone or was replaced by a regular file, the restore is
+        # incomplete.
+        if [[ ! -e "$pair_target" || -f "$pair_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$pair_target" 2>/dev/null || restore_failed=1
@@ -26176,8 +26237,14 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$desired_target" ]] && ! rm -f -- "$desired_target" 2>/dev/null; then
             restore_failed=1
+        elif [[ -e "$desired_target" && ! -f "$desired_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( desired_existed == 2 )); then
+        if [[ ! -e "$desired_target" || -f "$desired_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$desired_target" 2>/dev/null || restore_failed=1
@@ -26186,8 +26253,14 @@ __abox_traffic_state_rollback() {
         # S45: break a swapped-in link before cp (never follow).
         if [[ -L "$block_target" ]] && ! rm -f -- "$block_target" 2>/dev/null; then
             restore_failed=1
+        elif [[ -e "$block_target" && ! -f "$block_target" ]]; then
+            restore_failed=1
         else
             cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( block_existed == 2 )); then
+        if [[ ! -e "$block_target" || -f "$block_target" ]]; then
+            restore_failed=1
         fi
     else
         rm -f -- "$block_target" 2>/dev/null || restore_failed=1
@@ -26214,36 +26287,53 @@ commit_traffic_pair_state() {
     # (-f alone is true for a link to a regular file, so require ! -L).
     # A linked state file then fails loudly at the atomic-write step
     # (the writer refuses -L) and rollback removes the link itself.
-    if [[ -f "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
-        pair_existed=1; pair_backup=$(mktemp) || return 1
-        cp -p -- "$ABOX_TRAFFIC_PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+    # M3-B2 (P0-2): existence is -e, not -f: a pre-existing FIFO,
+    # socket or directory is not a regular file, so it cannot be
+    # backed up by cp -- but recording it as absent (existed=0) makes
+    # rollback delete it. Such files are marked existed=2 (present,
+    # unbacked-up); rollback leaves an intact one alone.
+    if [[ -e "$ABOX_TRAFFIC_PAIR_STATE" && ! -L "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
+        if [[ -f "$ABOX_TRAFFIC_PAIR_STATE" ]]; then
+            pair_existed=1; pair_backup=$(mktemp) || return 1
+            cp -p -- "$ABOX_TRAFFIC_PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+        else
+            pair_existed=2
+        fi
     fi
-    if [[ -f "$ABOX_DESIRED_STATE" && ! -L "$ABOX_DESIRED_STATE" ]]; then
-        desired_existed=1; desired_backup=$(mktemp) || { rm -f -- "$pair_backup"; return 1; }
-        cp -p -- "$ABOX_DESIRED_STATE" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+    if [[ -e "$ABOX_DESIRED_STATE" && ! -L "$ABOX_DESIRED_STATE" ]]; then
+        if [[ -f "$ABOX_DESIRED_STATE" ]]; then
+            desired_existed=1; desired_backup=$(mktemp) || { rm -f -- "$pair_backup"; return 1; }
+            cp -p -- "$ABOX_DESIRED_STATE" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+        else
+            desired_existed=2
+        fi
     fi
-    if [[ -f "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
-        block_existed=1; block_backup=$(mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
-        cp -p -- "$ABOX_TRAFFIC_BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+    if [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
+        if [[ -f "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
+            block_existed=1; block_backup=$(mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+            cp -p -- "$ABOX_TRAFFIC_BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+        else
+            block_existed=2
+        fi
     fi
     # Rollback helper: restore all three files to snapshot state. Reports failure.
     # 1) Atomic pair publish (sole authority for modern readers).
-    write_file_atomically_from_stdin "$ABOX_TRAFFIC_PAIR_STATE" 600 <<< "${desired}|${period}" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE"; return 1; }
+    write_file_atomically_from_stdin "$ABOX_TRAFFIC_PAIR_STATE" 600 <<< "${desired}|${period}" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
     # 2) Derive legacy files only after pair is durable.
     if ! write_file_atomically_from_stdin "$ABOX_DESIRED_STATE" 600 <<< "$desired"; then
-        __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] Traffic state rollback incomplete; manual check required.${NC}" >&2
+        __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2
         return 1
     fi
     if [[ -n "$period" ]]; then
         if ! write_file_atomically_from_stdin "$ABOX_TRAFFIC_BLOCK_STATE" 600 <<< "$period"; then
-            __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] Traffic state rollback incomplete; manual check required.${NC}" >&2
+            __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2
             return 1
         fi
     else
         if [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" || -L "$ABOX_TRAFFIC_BLOCK_STATE" ]]; then
-            path_tree_has_mountpoint "$ABOX_TRAFFIC_BLOCK_STATE" && { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
-            rm -f -- "$ABOX_TRAFFIC_BLOCK_STATE" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
-            [[ ! -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1; return 1; }
+            path_tree_has_mountpoint "$ABOX_TRAFFIC_BLOCK_STATE" && { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
+            rm -f -- "$ABOX_TRAFFIC_BLOCK_STATE" || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
+            [[ ! -e "$ABOX_TRAFFIC_BLOCK_STATE" && ! -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] || { __abox_traffic_state_rollback "$pair_existed" "$pair_backup" "$ABOX_TRAFFIC_PAIR_STATE" "$desired_existed" "$desired_backup" "$ABOX_DESIRED_STATE" "$block_existed" "$block_backup" "$ABOX_TRAFFIC_BLOCK_STATE" >/dev/null 2>&1 || msg "${RED}[!] $(tr_msg ts_rollback_incomplete)${NC}" >&2; return 1; }
         fi
     fi
     rm -f -- "$pair_backup" "$desired_backup" "$block_backup"
@@ -26284,18 +26374,28 @@ traffic_pair_file_exists() {
 }
 
 set_desired_state() {
-    local state="$1" period=''
+    local state="$1" period='' _pair
     desired_state_valid "$state" || return 1
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
-        msg "${RED}[!] Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
     fi
-    period=$(get_traffic_block_period 2>/dev/null || true)
+    if traffic_pair_file_exists; then
+        # M3-B2 (P0-3): the period must come from a successful re-read.
+        # get_traffic_block_period returns 1 both for "no block" and
+        # for "read failed", so its empty result cannot tell the two
+        # apart -- and an empty period would clear an existing quota
+        # block. A failed re-read fails the call instead.
+        _pair=$(read_traffic_pair_fields 2>/dev/null) || return 1
+        if [[ "$_pair" == *$'\n'* ]]; then period=${_pair#*$'\n'}; else period=''; fi
+    else
+        period=$(get_traffic_block_period 2>/dev/null || true)
+    fi
     # S22: when no pair exists, the period must come from the legacy block
     # file; a block file that exists but yields no period is corrupt, not
     # "no block" -- refusing beats letting commit delete it as a side effect.
     if ! traffic_pair_file_exists && [[ -e "$ABOX_TRAFFIC_BLOCK_STATE" || -L "$ABOX_TRAFFIC_BLOCK_STATE" ]] && [[ -z "$period" ]]; then
-        msg "${RED}[!] Traffic block state exists but its period is unreadable; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_block_corrupt)${NC}" >&2
         return 1
     fi
     commit_traffic_pair_state "$state" "$period"
@@ -26340,7 +26440,7 @@ set_traffic_block_period() {
     local period="$1" state
     traffic_period_valid "$period" || return 1
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
-        msg "${RED}[!] Traffic pair state exists but is unreadable or corrupt; refusing to overwrite. Manual repair required.${NC}" >&2
+        msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
     fi
     state=$(get_desired_state) || return 1
@@ -26348,7 +26448,7 @@ set_traffic_block_period() {
 }
 
 clear_traffic_block_period() {
-    local state pair_fields
+    local state pair_fields _second
     # B-03 fix: if the block file is absent AND the pair state exists but is
     # unreadable/corrupt, that is an error, not "nothing to clean".
     # If neither file ever existed (fresh box / never configured), there is
@@ -26358,10 +26458,14 @@ clear_traffic_block_period() {
             return 0
         fi
         if ! pair_fields=$(read_traffic_pair_fields 2>/dev/null); then
-            msg "${RED}[!] Traffic pair state is unreadable or corrupt; refusing to treat as clean.${NC}" >&2
+            msg "${RED}[!] $(tr_msg ts_pair_not_clean)${NC}" >&2
             return 1
         fi
-        [[ -z "$(sed -n '2p' <<< "$pair_fields")" ]] && return 0
+        # M3-B2 (P1-24): a failed sed prints nothing, which the old
+        # test read as "no second line, already clean". A failed
+        # probe is unknown state, never clean.
+        _second=$(sed -n '2p' <<< "$pair_fields") || return 1
+        [[ -z "$_second" ]] && return 0
     fi
     state=$(get_desired_state) || return 1
     commit_traffic_pair_state "$state" ""
@@ -26393,6 +26497,13 @@ remove_owned_runtime_helper() {
 
 update_traffic_state_atomically() {
     local limit="${1:-}" mode="${2:-}" tmp
+    # M3-B2 (P1-25): validate the limit and mode BEFORE creating
+    # .env -- an invalid limit used to leave an empty .env behind.
+    # The checks below stay as defense-in-depth.
+    if [[ -n "$limit" ]]; then
+        valid_traffic_limit_gb "$limit" || return 1
+        [[ "$mode" =~ ^(total|rx|tx)$ ]] || return 1
+    fi
     # Fresh boxes may have no .env yet (no deployment); create it securely
     # so a traffic limit can be set standalone.
     if [[ ! -e "$ABOX_ENV" && ! -L "$ABOX_ENV" ]]; then
@@ -26410,7 +26521,11 @@ update_traffic_state_atomically() {
     # inference is a hard failure: never persist an empty value.
     local _iface='' _inferred='' _write_iface=0
     if [[ -n "$limit" ]]; then
-        _iface=$(awk -F= '$1=="INGRESS_IF" {print substr($0, length($1)+2); exit}' "$ABOX_ENV" 2>/dev/null || true)
+        # M3-B2 (P1-26): a failed interface read is a failure, not
+        # "no interface" -- the old || true let a failed awk (or a
+        # failed inference that still printed a name) be treated as
+        # missing, silently rewriting INGRESS_IF and returning 0.
+        _iface=$(awk -F= '$1=="INGRESS_IF" {print substr($0, length($1)+2); exit}' "$ABOX_ENV" 2>/dev/null) || return 1
         # Strip one layer of shell quoting (%q/env_quote output).
         case "$_iface" in
             \"*\") _iface="${_iface#\"}"; _iface="${_iface%\"}";;
@@ -26419,7 +26534,7 @@ update_traffic_state_atomically() {
         if valid_interface_name "$_iface" 2>/dev/null; then
             _write_iface=0
         else
-            _inferred=$(get_active_interface 2>/dev/null || true)
+            _inferred=$(get_active_interface 2>/dev/null) || return 1
             if [[ -z "$_inferred" || "$_inferred" == *$'\n'* ]] || ! valid_interface_name "$_inferred" 2>/dev/null; then
                 return 1
             fi
@@ -26443,7 +26558,9 @@ update_traffic_state_atomically() {
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$tmp" || { rm -f "$tmp"; return 1; }; fi
     _abox_sync_file "$tmp" || { rm -f "$tmp"; return 1; }
-    mv -f "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
+    # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
+    # between the check and the publish must fail, not swallow $tmp.
+    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
     _abox_sync_file "$ABOX_DIR" || return 1
 }
 
@@ -26459,14 +26576,19 @@ reset_protocol_vars() {
 path_parent_chain_safe() {
     local target="$1" current
     [[ "$target" == /* ]] || return 1
-    current=$(dirname -- "$target")
+    # M3-B2 (P1-27): a failing dirname returns an empty string, so
+    # the loop below never reaches '/' and spins forever. Check the
+    # rc and the result at the first call and on every iteration.
+    current=$(dirname -- "$target") || return 1
+    [[ -n "$current" ]] || return 1
     while :; do
         [[ "$current" == '/' ]] && return 0
         [[ ! -L "$current" ]] || return 1
         if [[ -e "$current" && ! -d "$current" ]]; then
             return 1
         fi
-        current=$(dirname -- "$current")
+        current=$(dirname -- "$current") || return 1
+        [[ -n "$current" ]] || return 1
     done
 }
 

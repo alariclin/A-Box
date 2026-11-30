@@ -7273,6 +7273,11 @@ argo_update_cloudflared() {
                 _cf_lock_release
                 return 1
             fi
+            # B6: the restart re-allocated the temp tunnels' random
+            # subdomains; refresh the published state/links now
+            # (best-effort -- a failure leaves the old links in place
+            # and the per-minute probe retries).
+            argo_refresh_temp_domains || true
             _cf_lock_release
             return 0
         fi
@@ -7343,6 +7348,10 @@ argo_update_cloudflared() {
         _cf_lock_release
         return 1
     fi
+    # B6: the restart re-allocated the temp tunnels' random subdomains;
+    # refresh the published state/links now (best-effort -- a failure
+    # leaves the old links in place and the per-minute probe retries).
+    argo_refresh_temp_domains || true
     _cf_lock_release
     return 0
 }

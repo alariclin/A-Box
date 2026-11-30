@@ -2424,6 +2424,43 @@ if [[ -z "$failed_srv" && -n "${SOCKS_PORT:-}" ]]; then
         check_socket_or_fail tcp "$SOCKS_PORT" "$MAIN_PID" "$MAIN_SRV"
     fi
 fi
+# B6: a temp Argo tunnel gets a fresh random subdomain on every
+# (re)start, so a manual/crash restart leaves the published links
+# pointing at a dead domain until something repairs them. Detect the
+# drift cheaply here (last domain in each unit log vs the state file)
+# and let the main script verify + repair it; the main script
+# re-anchors the domain to the live process start, checks edge
+# registration and a live origin probe before rewriting state +
+# links, so a stale log line can never certify a repair.
+# Best-effort, output discarded by the cron redirect: a failure
+# leaves the old links in place and the next minute retries. This
+# runs before the runtime guard is taken, and the child does NOT
+# take it either (the refresh entry has its own prep without the
+# fd-9 runtime lock), so it never contends with an interactive menu.
+if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep -q '^mode=temp$' "$SCRIPT_DIR/.argo-state" 2>/dev/null; then
+    _b6_drift=0
+    for _b6_u in argo-vmess argo-vless; do
+        _b6_log="$SCRIPT_DIR/${_b6_u}.log"
+        _b6_key="${_b6_u#argo-}_domain"
+        [[ -f "$_b6_log" && ! -L "$_b6_log" ]] || continue
+        _b6_live=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$_b6_log" 2>/dev/null | sed 's#^https://##' | grep -v '^api\.trycloudflare\.com$' | tail -1)
+        _b6_state=$(awk -F= -v k="$_b6_key" '$1==k {sub(/^[^=]*=/,""); print; exit}' "$SCRIPT_DIR/.argo-state" 2>/dev/null)
+        [[ -n "$_b6_live" && -n "$_b6_state" && "$_b6_live" != "$_b6_state" ]] && _b6_drift=1
+    done
+    unset _b6_u _b6_log _b6_key _b6_live _b6_state
+    # B6-GPT8: only refresh when no service has failed. A pending
+    # fault (failed_srv non-empty) must reach its auto-restore /
+    # restart without first waiting on a refresh whose two legs can
+    # each burn the origin-probe deadline; the drift is still there
+    # next minute (failed_srv clear) and the refresh runs then.
+    # B6-GPT9: the drift grep above matches only the allocation
+    # banner (https://<domain>), not any line that merely mentions
+    # a trycloudflare.com name.
+    if (( _b6_drift == 1 )) && [[ -z "${failed_srv:-}" ]] && [[ -f "$SCRIPT_DIR/A-Box.sh" && ! -L "$SCRIPT_DIR/A-Box.sh" ]] && grep -q -- 'argo-refresh-temp-domains' "$SCRIPT_DIR/A-Box.sh" 2>/dev/null; then
+        _ARGO_REFRESH_QUIET=1 bash "$SCRIPT_DIR/A-Box.sh" argo-refresh-temp-domains >/dev/null 2>&1 || true
+    fi
+    unset _b6_drift
+fi
 if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks
 # above run without the runtime lock, so a healthy per-minute probe

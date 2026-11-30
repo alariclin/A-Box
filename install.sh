@@ -7775,6 +7775,18 @@ tr_msg() {
         fa:argo_temp_note) echo 'توجه: دامنه‌های تونل موقت پس از راه‌اندازی مجدد cloudflared تغییر می‌کنند؛ لینک‌ها را اینجا دوباره بررسی کنید.' ;;
         zh-tw:argo_temp_note) echo '注意: 臨時隧道域名在 cloudflared 重新啟動後會變化, 屆時請在本選單查看新連結。' ;;
         ja:argo_temp_note) echo '注意: 一時トンネルのドメインは cloudflared 再起動で変わります。再度ここでリンクを確認してください。' ;;
+        zh:argo_links_refreshed) echo 'Argo 临时隧道域名已刷新，链接已更新。' ;;
+        en:argo_links_refreshed) echo 'Argo temp tunnel domains refreshed; links updated.' ;;
+        ru:argo_links_refreshed) echo 'Домены временного туннеля Argo обновлены, ссылки обновлены.' ;;
+        fa:argo_links_refreshed) echo 'دامنه‌های تونل موقت Argo به‌روز شد؛ پیوندها به‌روز شدند.' ;;
+        zh-tw:argo_links_refreshed) echo 'Argo 臨時隧道網域已更新，連結已更新。' ;;
+        ja:argo_links_refreshed) echo 'Argo 一時トンネルのドメインを更新し、リンクを更新しました。' ;;
+        zh:argo_refresh_deferred) echo 'Argo 链接刷新未完成（域名未通过验证），旧链接保持不变，下次探针重试。' ;;
+        en:argo_refresh_deferred) echo 'Argo link refresh did not complete (domains unverified); old links left unchanged — the per-minute probe will retry.' ;;
+        ru:argo_refresh_deferred) echo 'Обновление ссылок Argo не завершено (домены не проверены); старые ссылки сохранены, следующая проверка повторит попытку.' ;;
+        fa:argo_refresh_deferred) echo 'به‌روزرسانی پیوند Argo کامل نشد (دامنه‌ها تأیید نشدند)؛ پیوندهای قدیمی حفظ شدند و بررسی دقیقه‌ای دوباره تلاش می‌کند.' ;;
+        zh-tw:argo_refresh_deferred) echo 'Argo 連結更新未完成（網域未通過驗證），舊連結保持不變，下次探針重試。' ;;
+        ja:argo_refresh_deferred) echo 'Argo リンクの更新が完了しませんでした（ドメイン未検証）。旧リンクはそのままで、次回のプローブで再試行します。' ;;
         zh:argo_fixed_steps) echo '还差一步: 在 Cloudflare Zero Trust 后台为该隧道添加 Public Hostname, 按路径分流到本机两个 WS 端口 (见下行数据):' ;;
         en:argo_fixed_steps) echo 'One more step: in the Cloudflare Zero Trust dashboard, add Public Hostnames for this tunnel routing by path to the two local WS ports (see data below):' ;;
         ru:argo_fixed_steps) echo 'Ещё шаг: в Cloudflare Zero Trust добавьте Public Hostname для этого туннеля с маршрутизацией по пути на два локальных WS-порта (данные ниже):' ;;
@@ -30646,6 +30658,43 @@ if [[ -z "$failed_srv" && -n "${SOCKS_PORT:-}" ]]; then
         check_socket_or_fail tcp "$SOCKS_PORT" "$MAIN_PID" "$MAIN_SRV"
     fi
 fi
+# B6: a temp Argo tunnel gets a fresh random subdomain on every
+# (re)start, so a manual/crash restart leaves the published links
+# pointing at a dead domain until something repairs them. Detect the
+# drift cheaply here (last domain in each unit log vs the state file)
+# and let the main script verify + repair it; the main script
+# re-anchors the domain to the live process start, checks edge
+# registration and a live origin probe before rewriting state +
+# links, so a stale log line can never certify a repair.
+# Best-effort, output discarded by the cron redirect: a failure
+# leaves the old links in place and the next minute retries. This
+# runs before the runtime guard is taken, and the child does NOT
+# take it either (the refresh entry has its own prep without the
+# fd-9 runtime lock), so it never contends with an interactive menu.
+if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep -q '^mode=temp$' "$SCRIPT_DIR/.argo-state" 2>/dev/null; then
+    _b6_drift=0
+    for _b6_u in argo-vmess argo-vless; do
+        _b6_log="$SCRIPT_DIR/${_b6_u}.log"
+        _b6_key="${_b6_u#argo-}_domain"
+        [[ -f "$_b6_log" && ! -L "$_b6_log" ]] || continue
+        _b6_live=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$_b6_log" 2>/dev/null | sed 's#^https://##' | grep -v '^api\.trycloudflare\.com$' | tail -1)
+        _b6_state=$(awk -F= -v k="$_b6_key" '$1==k {sub(/^[^=]*=/,""); print; exit}' "$SCRIPT_DIR/.argo-state" 2>/dev/null)
+        [[ -n "$_b6_live" && -n "$_b6_state" && "$_b6_live" != "$_b6_state" ]] && _b6_drift=1
+    done
+    unset _b6_u _b6_log _b6_key _b6_live _b6_state
+    # B6-GPT8: only refresh when no service has failed. A pending
+    # fault (failed_srv non-empty) must reach its auto-restore /
+    # restart without first waiting on a refresh whose two legs can
+    # each burn the origin-probe deadline; the drift is still there
+    # next minute (failed_srv clear) and the refresh runs then.
+    # B6-GPT9: the drift grep above matches only the allocation
+    # banner (https://<domain>), not any line that merely mentions
+    # a trycloudflare.com name.
+    if (( _b6_drift == 1 )) && [[ -z "${failed_srv:-}" ]] && [[ -f "$SCRIPT_DIR/A-Box.sh" && ! -L "$SCRIPT_DIR/A-Box.sh" ]] && grep -q -- 'argo-refresh-temp-domains' "$SCRIPT_DIR/A-Box.sh" 2>/dev/null; then
+        _ARGO_REFRESH_QUIET=1 bash "$SCRIPT_DIR/A-Box.sh" argo-refresh-temp-domains >/dev/null 2>&1 || true
+    fi
+    unset _b6_drift
+fi
 if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks
 # above run without the runtime lock, so a healthy per-minute probe
@@ -38636,6 +38685,11 @@ argo_update_cloudflared() {
                 _cf_lock_release
                 return 1
             fi
+            # B6: the restart re-allocated the temp tunnels' random
+            # subdomains; refresh the published state/links now
+            # (best-effort -- a failure leaves the old links in place
+            # and the per-minute probe retries).
+            argo_refresh_temp_domains || true
             _cf_lock_release
             return 0
         fi
@@ -38706,6 +38760,10 @@ argo_update_cloudflared() {
         _cf_lock_release
         return 1
     fi
+    # B6: the restart re-allocated the temp tunnels' random subdomains;
+    # refresh the published state/links now (best-effort -- a failure
+    # leaves the old links in place and the per-minute probe retries).
+    argo_refresh_temp_domains || true
     _cf_lock_release
     return 0
 }
@@ -39247,18 +39305,30 @@ _argo_line_fresh() { # $1 = log line, $2 = earliest acceptable epoch -> 0 iff fr
     (( _ep >= $2 ))
 }
 
-argo_capture_domain() { # $1 = log file -> domain on stdout
+argo_capture_domain() { # $1 = log file [$2 = anchor epoch] -> domain on stdout
     local i d _line _fresh_since
-    # L-07(D): only a domain logged by the CURRENT tunnel counts. The
-    # log is append-only across redeploys, so a line from a dead tunnel
-    # would otherwise be returned on the first poll. Lines logged up
-    # to 300s before this wait started still count (the unit was
-    # (re)started just before this call; a slow edge handshake can
-    # delay the first lines, and the second tunnel's wait starts only
-    # after the first tunnel's capture finishes).
-    _fresh_since=$(($(date +%s) - 300))
-    for i in $(seq 1 45); do
-        d=$(grep -aoE '[a-z0-9-]+\.trycloudflare\.com' "$1" 2>/dev/null | grep -v '^api\.trycloudflare\.com$' | tail -1)
+    # B6: the anchor is the earliest log-line epoch that may prove the
+    # CURRENT tunnel. Default (no $2) is now-300s, the historical
+    # deploy behaviour (L-07(D): the log is append-only across
+    # redeploys, so a line from a dead tunnel would otherwise be
+    # returned on the first poll; lines logged up to 300s before this
+    # wait started still count because the unit was (re)started just
+    # before this call and a slow edge handshake can delay the first
+    # lines). The refresh path passes the live process start (minus
+    # grace) instead: a domain line logged by the PREVIOUS run can
+    # still be fresh within 300s, and only the process-start anchor
+    # can tell it apart from this run's line.
+    # ABOX_ARGO_CAPTURE_TRIES bounds the poll (default 45 x 2s, as
+    # before); tests set it small, the refresh path leaves it alone.
+    _fresh_since="${2:-$(($(date +%s) - 300))}"
+    local _tries="${ABOX_ARGO_CAPTURE_TRIES:-45}"
+    [[ "$_tries" =~ ^[0-9]+$ ]] && (( _tries > 0 )) || _tries=45
+    for i in $(seq 1 "$_tries"); do
+        # B6-GPT9: match only the allocation banner (https://<domain>),
+        # not any log line that merely mentions a trycloudflare.com
+        # name: a diagnostic/request line could name another domain
+        # and false-trigger a drift or a wrong capture.
+        d=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$1" 2>/dev/null | sed 's#^https://##' | grep -v '^api\.trycloudflare\.com$' | tail -1)
         if [[ -n "$d" ]]; then
             _line=$(grep -aF "$d" "$1" 2>/dev/null | tail -1)
             if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
@@ -39270,30 +39340,52 @@ argo_capture_domain() { # $1 = log file -> domain on stdout
     return 1
 }
 
-argo_links_for() { # $1 = vmess domain, $2 = vless domain
+# _argo_build_links <vmess-domain> <vless-domain> <uuid>: print the
+# two client links (vmess://... then vless://...) on stdout, rc 1 on
+# failure. Never dies, never prints anything else: the refresh path
+# needs the same links without the terminal output / QR of
+# argo_links_for, and argo_links_for itself is a thin wrapper over it
+# so the two can never drift apart.
+_argo_build_links() {
     local vm_json vm_b64 vless_link
-    vm_json=$(jq -nc --arg d "$1" --rawfile id <(printf '%s' "$ARGO_UUID") \
+    vm_json=$(jq -nc --arg d "$1" --rawfile id <(printf '%s' "$3") \
         '{v:"2",ps:"VMess-Argo",add:$d,port:"443",id:$id,aid:"0",scy:"auto",net:"ws",type:"none",host:$d,path:("/" + $id + "-vmess"),tls:"tls",sni:$d,fp:"chrome"}') \
-        || die "$(tr_msg ag_vmess_link)"
-    vm_b64=$(printf '%s' "$vm_json" | base64 | tr -d '\n\r')
-    vless_link="vless://${ARGO_UUID}@${2}:443?encryption=none&security=tls&sni=${2}&type=ws&host=${2}&path=%2F${ARGO_UUID}-vless%3Fed%3D2560#VLESS-Argo"
-    msg "VMess: vmess://${vm_b64}"
-    msg "VLESS: ${vless_link}"
-    generate_qr "$vless_link"
-    register_standalone_link argo "Argo (CDN)" "vmess://${vm_b64}" "${vless_link}"
+        || return 1
+    vm_b64=$(printf '%s' "$vm_json" | base64 | tr -d '\n\r') || return 1
+    [[ -n "$vm_b64" ]] || return 1
+    vless_link="vless://${3}@${2}:443?encryption=none&security=tls&sni=${2}&type=ws&host=${2}&path=%2F${3}-vless%3Fed%3D2560#VLESS-Argo"
+    printf '%s\n%s\n' "vmess://${vm_b64}" "${vless_link}"
+    return 0
+}
+
+argo_links_for() { # $1 = vmess domain, $2 = vless domain
+    local _links _vm _vl
+    _links=$(_argo_build_links "$1" "$2" "$ARGO_UUID") || die "$(tr_msg ag_vmess_link)"
+    _vm=${_links%%$'\n'*}
+    _vl=${_links#*$'\n'}
+    [[ -n "$_vm" && -n "$_vl" ]] || die "$(tr_msg ag_vmess_link)"
+    msg "VMess: ${_vm}"
+    msg "VLESS: ${_vl}"
+    generate_qr "$_vl"
+    register_standalone_link argo "Argo (CDN)" "$_vm" "$_vl"
 }
 
 # R15C9-01: temp tunnels must prove edge connections before the fixed
 # deployment is torn down; a bare trycloudflare.com domain in the log
 # does not prove the tunnel can serve traffic. Mirrors
 # argo_wait_fixed_ready, parameterized by unit + log.
-argo_wait_temp_ready() { # $1=unit $2=log $3=timeout(sec, default 60)
+argo_wait_temp_ready() { # $1=unit $2=log $3=timeout(sec, default 60) [$4=anchor epoch]
     local unit="$1" log="$2" timeout="${3:-60}" i _line _fresh_since
-    # L-07(D): see argo_capture_domain: only a FRESH 'Registered
-    # tunnel connection' line proves the current tunnel. A stale
+    # B6: $4 overrides the freshness anchor (default now-300s, the
+    # historical deploy behaviour). L-07(D): only a FRESH 'Registered
+    # tunnel connection' line proves the current tunnel; a stale
     # auth-failure line likewise must not fail a new tunnel: only a
-    # fresh one fails the wait.
-    _fresh_since=$(($(date +%s) - 300))
+    # fresh one fails the wait. The refresh path passes the live
+    # process start (minus grace) as $4: a 'Registered tunnel
+    # connection' line from the PREVIOUS run can still be fresh
+    # within 300s, and only the process-start anchor proves THIS run
+    # registered.
+    _fresh_since="${4:-$(($(date +%s) - 300))}"
     for i in $(seq 1 "$timeout"); do
         _line=$(grep -a 'Registered tunnel connection' "$log" 2>/dev/null | tail -1)
         if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
@@ -39412,6 +39504,292 @@ argo_origin_probe() {
     msg "[!] Argo origin probe failed after $i attempt(s) in ~${deadline_sec}s; attempts: $_obs_joined" >&2 || :
     rm -rf -- "$tmpd"
     return 1
+}
+
+# B6: temp-tunnel domain refresh (new P1, S1 2026-11-30).
+# A quick tunnel is re-allocated a fresh random *.trycloudflare.com
+# subdomain on EVERY cloudflared (re)start, so any restart outside a
+# deploy -- manual `systemctl restart`, Restart=on-failure crash
+# restart, or upa's managed-unit restart -- leaves .argo-state and
+# argo.link pointing at a dead domain (old domain probes 530, new
+# domain 101). The interactive status display already prefers live
+# log domains (R1-09-C06), but the published files did not self-heal.
+# This refresh re-captures both domains from the live units' logs,
+# anchored to the live process start, verifies edge registration and
+# a live origin probe (101) for each, then rewrites state + links.
+# It never dies: rc 0 = refreshed, or already current (silent, no
+# log line); rc 1 = drift was seen but a domain could not be verified
+# (state untouched -- the per-minute probe retries); rc 2 = nothing
+# to do (no state, fixed mode, a unit down, lock busy, or a
+# concurrent writer detected -- all silent). The named-tunnel
+# alternative was evaluated and rejected for this leg: it needs a
+# Cloudflare account + token (a new user credential) and changes the
+# account-free deploy UX; the refresh fixes every restart path
+# without new credentials. Fixed tunnels (mode=fixed) are never
+# touched: their domain is user-provided and stable across restarts.
+_argo_refresh_log_path() {
+    printf '%s/argo-refresh.log' "$(dirname -- "$ARGO_STATE_FILE")"
+}
+
+_argo_refresh_log() { # $1 = one outcome line (already timestamped by caller)
+    local _log='' _n=0
+    _log=$(_argo_refresh_log_path)
+    { printf '%s\n' "$1" >> "$_log" 2>/dev/null || return 0; } 2>/dev/null
+    chmod 600 "$_log" 2>/dev/null || true
+    _n=$(wc -l < "$_log" 2>/dev/null || printf '0')
+    if [[ "$_n" =~ ^[0-9]+$ ]] && (( _n > 200 )); then
+        tail -n 200 "$_log" > "${_log}.tmp" 2>/dev/null && mv -f -- "${_log}.tmp" "$_log" 2>/dev/null || rm -f -- "${_log}.tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+_argo_unit_start_epoch() { # $1 = unit -> process start epoch on stdout, rc 1 on failure
+    local _pid='' _ep='' _stat='' _btime='' _tck=''
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        _pid=$(systemctl show -p MainPID --value "$1.service" 2>/dev/null || true)
+    else
+        [[ -f "/run/$1.pid" && ! -L "/run/$1.pid" ]] || return 1
+        # B6-GPT1: $(< file ...) is NOT a read: with any extra
+        # redirection (or ||) the $(<file) fast path does not apply
+        # and the substitution is always empty. Use cat.
+        _pid=$(cat -- "/run/$1.pid" 2>/dev/null || true)
+    fi
+    [[ "$_pid" =~ ^[0-9]+$ ]] && (( 10#$_pid > 0 )) || return 1
+    [[ -d "/proc/$_pid" ]] || return 1
+    # B6-GPT2: /proc/<pid>/stat field 22 is the kernel start time
+    # (clock ticks since boot); btime in /proc/stat is the boot
+    # epoch. The /proc/<pid> directory mtime is usually the start
+    # time but was observed 1s late, while the stat field matches
+    # ps exactly; the mtime stays only as a fallback when the stat
+    # parse fails. cloudflared's log timestamps share the host
+    # clock, so a 5s grace (applied by the caller) covers
+    # second-resolution skew only.
+    _stat=$(awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$_pid/stat" 2>/dev/null || true)
+    _btime=$(awk '/^btime/{print $2}' /proc/stat 2>/dev/null || true)
+    _tck=$(getconf CLK_TCK 2>/dev/null || true)
+    if [[ "$_stat" =~ ^[0-9]+$ && "$_btime" =~ ^[0-9]+$ && "$_tck" =~ ^[0-9]+$ ]] && (( 10#$_tck > 0 )); then
+        _ep=$(( 10#$_btime + 10#$_stat / 10#$_tck ))
+    else
+        _ep=$(stat -c %Y "/proc/$_pid" 2>/dev/null || true)
+    fi
+    [[ "$_ep" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$_ep"
+}
+
+_argo_config_uuid() { # print the uuid in the live sing-box ws paths, rc 1 if not determinable
+    local _cfg='/etc/sing-box/config.json' _u=''
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
+    # B6-GPT6: prove BOTH ws inbounds, not just one uuid value: the
+    # two inbounds' path uuids and their user uuids must all agree
+    # (a lone vmess-ws-in, or paths carrying an old uuid while the
+    # user uuid already changed, must not pass the guard).
+    _u=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '
+      [.inbounds[]? | select(.tag=="vmess-ws-in" or .tag=="vless-ws-in")] as $ws
+      | if ($ws | length) != 2 then empty
+        else
+          ([$ws[] | (.transport.path? // "") | ltrimstr("/") | sub("-(vmess|vless)$"; "")] | unique) as $pu
+          | ([$ws[] | (.users[0].uuid? // "")] | unique) as $uu
+          | if ($pu | length) == 1 and ($uu | length) == 1 and $pu[0] == $uu[0] then $pu[0] else empty end
+        end' 2>/dev/null) || return 1
+    [[ "$_u" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 1
+    printf '%s' "$_u"
+}
+
+# Verify ONE temp unit's fresh domain: capture (anchored to the live
+# process start), edge registration, origin probe. Prints
+# "<domain> <start-epoch>" on stdout. rc 0 = verified; rc 3 =
+# captured but unverified (edge/probe failed: the caller still learns
+# the live domain, so a drifted-but-unverified leg is never mistaken
+# for "current"); rc 1 = nothing captured / no live process. The
+# origin probe deadline is capped (60s) so one refresh run stays
+# bounded.
+_argo_refresh_verify_unit() { # $1=unit $2=log $3=kind(vmess|vless) $4=uuid
+    local _unit="$1" _log="$2" _kind="$3" _uuid="$4" _start='' _anchor='' _d=''
+    _start=$(_argo_unit_start_epoch "$_unit") || return 1
+    # B6-GPT7: 5s grace (was 15s). The banner is written after the
+    # process starts on the same host clock, so only second-resolution
+    # skew needs covering; a wider grace lets a previous generation's
+    # banner (two restarts <15s apart) pass the anchor and waste a
+    # round. A stale pick still cannot publish: the origin probe
+    # fails on the dead domain and the next minute retries.
+    _anchor=$(( _start - 5 ))
+    _d=$(argo_capture_domain "$_log" "$_anchor") || return 1
+    if ! argo_wait_temp_ready "$_unit" "$_log" 60 "$_anchor"; then printf '%s %s' "$_d" "$_start"; return 3; fi
+    if ! ABOX_ARGO_PROBE_DEADLINE_SEC=60 argo_origin_probe "$_d" "/${_uuid}-${_kind}"; then printf '%s %s' "$_d" "$_start"; return 3; fi
+    printf '%s %s' "$_d" "$_start"
+    return 0
+}
+
+# _argo_link_domain <kind: vmess|vless> -> the domain currently
+# PUBLISHED for that leg (from standalone-links.d/argo.link), rc 1
+# when not determinable. B6-GPT5: the fallback for an unverified leg
+# must be what is published, not what the state file holds: when a
+# previous run wrote new links but failed the state write, the state
+# still holds the OLD domain, and falling back to it would republish
+# a dead domain. The link file is the record of what clients see.
+_argo_link_domain() {
+    local _kind="$1" _lf="${ABOX_DIR:-/etc/ddr}/standalone-links.d/argo.link" _line='' _d='' _json=''
+    [[ -f "$_lf" && ! -L "$_lf" && -r "$_lf" ]] || return 1
+    if [[ "$_kind" == vmess ]]; then
+        _line=$(sed -n '2p' -- "$_lf" 2>/dev/null || true)
+        [[ "$_line" == vmess://* ]] || return 1
+        _json=$(printf '%s' "${_line#vmess://}" | base64 -d 2>/dev/null || true)
+        [[ -n "$_json" ]] || return 1
+        _d=$(printf '%s' "$_json" | grep -aoE '"add":"[a-z0-9-]+\.trycloudflare\.com"' | head -1 | sed 's/^"add":"//; s/"$//')
+    else
+        _line=$(sed -n '3p' -- "$_lf" 2>/dev/null || true)
+        [[ "$_line" == vless://* ]] || return 1
+        _d=${_line#*@}; _d=${_d%%:*}; _d=${_d%%\?*}
+    fi
+    [[ "$_d" =~ ^[a-z0-9-]+\.trycloudflare\.com$ ]] || return 1
+    printf '%s' "$_d"
+}
+
+_argo_refresh_temp_domains_locked() { # $1 = pre-lock state snapshot (raw bytes)
+    local _uuid='' _vp='' _lp='' _d1='' _d2='' _cfg_uuid=''
+    local _snap2='' _nd1='' _nd2='' _ok1=0 _ok2=0
+    local _new_d1='' _new_d2='' _links='' _vm='' _vl='' _link_file=''
+    local _content='' _now='' _note=''
+    local _out1='' _out2='' _rc1=1 _rc2=1 _live1='' _live2='' _e1='' _e2='' _fb1='' _fb2='' _ce1='' _ce2=''
+    [[ -f "$ARGO_STATE_FILE" && ! -L "$ARGO_STATE_FILE" ]] || return 2
+    # Optimistic-concurrency check: abort when the state file changed
+    # between the pre-lock snapshot ($1) and this in-lock read (a
+    # deploy/upa wrote it meanwhile); the next probe run retries with
+    # the new state.
+    _snap2=$(cat -- "$ARGO_STATE_FILE" 2>/dev/null || true)
+    [[ -n "$_snap2" && "$_snap2" == "${1:-}" ]] || return 2
+    [[ "$(_argo_state_get mode)" == temp ]] || return 2
+    _uuid=$(_argo_state_get uuid); _vp=$(_argo_state_get vmess_port); _lp=$(_argo_state_get vless_port)
+    _d1=$(_argo_state_get vmess_domain); _d2=$(_argo_state_get vless_domain)
+    [[ "$_uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 2
+    [[ "$_vp" =~ ^[0-9]+$ && "$_lp" =~ ^[0-9]+$ ]] || return 2
+    [[ -n "$_d1" && -n "$_d2" ]] || return 2
+    # Redeploy-in-flight guard: the live ws config already carries
+    # the NEW uuid while the state file still holds the old one; a
+    # refresh here would write old-uuid/new-domain state. Abort and
+    # let the deploy finish (its own state write wins); the next
+    # probe run re-evaluates with the new state.
+    _cfg_uuid=$(_argo_config_uuid 2>/dev/null || true)
+    [[ -n "$_cfg_uuid" ]] || return 2
+    [[ "$_cfg_uuid" == "$_uuid" ]] || return 2
+    # Both temp units must be up; a stopped tunnel has no live domain
+    # to publish (fail closed; the next probe run retries).
+    argo_unit_active argo-vmess 2>/dev/null || return 2
+    argo_unit_active argo-vless 2>/dev/null || return 2
+    # B6-GPT3/GPT4: the verify prints "<domain> <start-epoch>" and
+    # distinguishes verified (rc 0) from captured-but-unverified
+    # (rc 3). Keep the live domain AND the process generation for
+    # each leg even on rc 3: a drifted-but-unverified leg is real
+    # drift, not "current", and a unit restarted mid-verify voids
+    # that leg's proof.
+    _out1=$(_argo_refresh_verify_unit argo-vmess "${ABOX_DIR:-/etc/ddr}/argo-vmess.log" vmess "$_uuid"); _rc1=$?
+    _out2=$(_argo_refresh_verify_unit argo-vless "${ABOX_DIR:-/etc/ddr}/argo-vless.log" vless "$_uuid"); _rc2=$?
+    if (( _rc1 == 0 )); then _ok1=1; _nd1=${_out1%% *}; _e1=${_out1##* }; fi
+    if (( _rc1 == 3 )); then _live1=${_out1%% *}; _e1=${_out1##* }; fi
+    if (( _rc2 == 0 )); then _ok2=1; _nd2=${_out2%% *}; _e2=${_out2##* }; fi
+    if (( _rc2 == 3 )); then _live2=${_out2%% *}; _e2=${_out2##* }; fi
+    if (( _ok1 == 0 && _ok2 == 0 )); then
+        _now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+        _argo_refresh_log "$_now FAIL uuid=${_uuid} reason=unverified (neither temp domain proved edge+origin)"
+        if [[ -z "${_ARGO_REFRESH_QUIET:-}" ]]; then msg "${YELLOW}$(tr_msg argo_refresh_deferred)${NC}"; fi
+        return 1
+    fi
+    # B6-GPT5: an unverified leg falls back to what is PUBLISHED
+    # (the link file), not to the state domain: a previous run may
+    # have written new links but failed the state write, leaving the
+    # state one generation behind the published links.
+    if (( _ok1 == 0 )); then _fb1=$(_argo_link_domain vmess 2>/dev/null || true); [[ -n "$_fb1" ]] || _fb1="$_d1"; else _fb1="$_d1"; fi
+    if (( _ok2 == 0 )); then _fb2=$(_argo_link_domain vless 2>/dev/null || true); [[ -n "$_fb2" ]] || _fb2="$_d2"; else _fb2="$_d2"; fi
+    _new_d1="${_nd1:-$_fb1}"
+    _new_d2="${_nd2:-$_fb2}"
+    # B6-GPT4: a silent no-op is only valid when nothing drifted.
+    # When a leg captured a live domain that differs from state but
+    # could not verify it, returning 0 would certify stale links as
+    # current; record it as deferred (rc 1) so the next minute
+    # retries. (A verified change on the other leg still commits
+    # below; the unverified leg is noted in the OK line.)
+    if [[ "$_new_d1" == "$_d1" && "$_new_d2" == "$_d2" ]]; then
+        if { [[ -n "$_live1" && "$_live1" != "$_d1" ]] || [[ -n "$_live2" && "$_live2" != "$_d2" ]]; }; then
+            _now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+            _argo_refresh_log "$_now FAIL uuid=${_uuid} reason=unverified (drift seen, no temp domain proved edge+origin)"
+            if [[ -z "${_ARGO_REFRESH_QUIET:-}" ]]; then msg "${YELLOW}$(tr_msg argo_refresh_deferred)${NC}"; fi
+            return 1
+        fi
+        return 0
+    fi
+    # B6-GPT3: generation re-check. A unit restarted after its
+    # verify (manual systemctl restart / Restart=on-failure) got a
+    # NEW random domain; publishing the verified domain of the dead
+    # process would republish a dead link. Abort without writing;
+    # the next minute re-verifies the live generation.
+    _ce1=$(_argo_unit_start_epoch argo-vmess 2>/dev/null || true)
+    _ce2=$(_argo_unit_start_epoch argo-vless 2>/dev/null || true)
+    if { (( _ok1 == 1 )) && [[ "$_ce1" != "$_e1" ]]; } || { (( _ok2 == 1 )) && [[ "$_ce2" != "$_e2" ]]; }; then
+        _now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+        _argo_refresh_log "$_now FAIL uuid=${_uuid} reason=generation-changed (a temp unit restarted during verify; retry next minute)"
+        if [[ -z "${_ARGO_REFRESH_QUIET:-}" ]]; then msg "${YELLOW}$(tr_msg argo_refresh_deferred)${NC}"; fi
+        return 1
+    fi
+    # Links first, then state: a failed state write leaves the new
+    # links in place AND the drift visible, so the next probe run
+    # retries the state write; state-first would hide the drift
+    # behind fresh state while the links stayed stale.
+    _links=$(_argo_build_links "$_new_d1" "$_new_d2" "$_uuid") || return 1
+    _vm=${_links%%$'\n'*}
+    _vl=${_links#*$'\n'}
+    [[ -n "$_vm" && -n "$_vl" ]] || return 1
+    register_standalone_link argo "Argo (CDN)" "$_vm" "$_vl"
+    _link_file="${ABOX_DIR:-/etc/ddr}/standalone-links.d/argo.link"
+    [[ -f "$_link_file" && ! -L "$_link_file" ]] || return 1
+    [[ "$(sed -n '2p' -- "$_link_file" 2>/dev/null)" == "$_vm" ]] || return 1
+    [[ "$(sed -n '3p' -- "$_link_file" 2>/dev/null)" == "$_vl" ]] || return 1
+    _content="mode=temp
+uuid=${_uuid}
+vmess_port=${_vp}
+vless_port=${_lp}
+vmess_domain=${_new_d1}
+vless_domain=${_new_d2}"
+    # _argo_state_write dies on failure; run it in a subshell (with
+    # the EXIT trap cleared) so a failure returns 1 here instead of
+    # killing the caller (upa / the menu / the probe child).
+    ( trap - EXIT; _argo_state_write "$_content" ) || return 1
+    _now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%SZ')
+    (( _ok1 == 0 )) && _note+=' vmess-unverified'
+    (( _ok2 == 0 )) && _note+=' vless-unverified'
+    _argo_refresh_log "$_now OK uuid=${_uuid} vmess=${_d1}->${_new_d1} vless=${_d2}->${_new_d2}${_note}"
+    if [[ -z "${_ARGO_REFRESH_QUIET:-}" ]]; then msg "${GREEN}$(tr_msg argo_links_refreshed)${NC}"; fi
+    return 0
+}
+
+argo_refresh_temp_domains() {
+    # Serialize against upa/register/install via the shared cf state
+    # lock (re-entrant: upa already holds it when it calls here).
+    # flock -n fails fast when another refresh holds it, so overlapping
+    # per-minute probe runs never stack up. The pre-lock snapshot is
+    # taken before acquiring, so the locked worker can refuse when a
+    # concurrent writer changed the state meanwhile.
+    local _pre='' _rc=0
+    [[ -f "$ARGO_STATE_FILE" && ! -L "$ARGO_STATE_FILE" ]] || return 2
+    _pre=$(cat -- "$ARGO_STATE_FILE" 2>/dev/null || true)
+    [[ -n "$_pre" ]] || return 2
+    _cf_lock_acquire || return 2
+    _argo_refresh_temp_domains_locked "$_pre" || _rc=$?
+    _cf_lock_release
+    return "$_rc"
+}
+
+# Unattended refresh entry (probe child / CLI): root + dir + init
+# checks only. It deliberately does NOT take the menu runtime lock
+# (fd 9): the probe child inherits the probe's own fd 9, and
+# reopening fd 9 would silently release the probe's lock. The
+# refresh only reads units/logs and rewrites the Argo state + link
+# files; the cf state lock serializes that.
+prepare_argo_refresh() {
+    detect_lang
+    [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_file_operation_root_required)"
+    mkdir -p /run || die "$(tr_msg prepare_noninteractive_file_operation_run_failed)"
+    ensure_abox_dir_owned "$ABOX_DIR"
+    if systemd_available; then INIT_SYS='systemd'; elif command -v rc-service >/dev/null 2>&1; then INIT_SYS='openrc'; else die "$(tr_msg prepare_noninteractive_service_control_no_init)"; fi
 }
 
 # R26-H-NF-02: best-effort teardown of a just-started temp Argo
@@ -40196,7 +40574,11 @@ argo_set_cf_protocol() {
     _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'
     argo_rewrite_managed_units; _rc=$?
     case "$_rc" in
-        0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}" ;;
+        0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}"
+            # B6: the rewrite restarted the tunnels, which re-allocated
+            # their random subdomains; refresh the published links.
+            argo_refresh_temp_domains || true
+            ;;
         2) msg "${YELLOW}$(tr_msg argo_cfproto_none)${NC}" ;;
         *) msg "${RED}$(tr_msg argo_cfproto_restart_fail)${NC}" ;;
     esac
@@ -80963,6 +81345,8 @@ Usage:
   bash install.sh --vless-enc enable|disable|status
                                       管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） / Manage VLESS native encryption (separate opt-in inbounds, Xray clients only)
   bash install.sh cf-register        将已装 cloudflared 登记为目标版本 / Register the installed cloudflared as the target version
+  bash install.sh argo-refresh-temp-domains
+                                      刷新临时隧道域名并更新已发布链接（探针调用） / Refresh temp tunnel domains and update published links (probe call)
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media
@@ -82642,6 +83026,11 @@ PY_SELFTEST_TAR
     # S12: entry points and cleanup ownership (static guards).
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: cf upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'cf-register) prepare_noninteractive_service_control; argo_register_cloudflared' "$source_body_file" || { echo 'FAIL: cf register CLI dispatch missing'; failures=$((failures + 1)); }
+    # B6: temp-tunnel domain refresh entry points.
+    grep -Fq 'argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains' "$source_body_file" || { echo 'FAIL: cf argo refresh CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh argo-refresh-temp-domains' "$source_body_file" || { echo 'FAIL: cf argo refresh help text missing'; failures=$((failures + 1)); }
+    grep -Fq '_b6_drift' "$source_body_file" || { echo 'FAIL: cf argo refresh probe drift check missing'; failures=$((failures + 1)); }
+    grep -Fq 'argo_refresh_temp_domains || true' "$source_body_file" || { echo 'FAIL: cf argo refresh upa/protocol-switch call missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: cf upa help text missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh cf-register' "$source_body_file" || { echo 'FAIL: cf register help text missing'; failures=$((failures + 1)); }
     grep -Fq '6) argo_update_cloudflared; pause_return' "$source_body_file" || { echo 'FAIL: cf upa menu item missing'; failures=$((failures + 1)); }
@@ -85705,6 +86094,11 @@ main() {
                 *) show_cli_help >&2; exit 2 ;;
             esac ;;
         cf-register) prepare_noninteractive_service_control; argo_register_cloudflared; exit $? ;;
+        # B6: unattended temp-tunnel domain refresh (per-minute probe
+        # child / manual run). Quiet: the outcome goes to the refresh
+        # log, not the terminal. Uses its own prep without the fd-9
+        # runtime lock (see prepare_argo_refresh).
+        argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains; exit $? ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

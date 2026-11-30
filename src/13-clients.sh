@@ -5102,6 +5102,8 @@ Usage:
   bash install.sh --vless-enc enable|disable|status
                                       管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） / Manage VLESS native encryption (separate opt-in inbounds, Xray clients only)
   bash install.sh cf-register        将已装 cloudflared 登记为目标版本 / Register the installed cloudflared as the target version
+  bash install.sh argo-refresh-temp-domains
+                                      刷新临时隧道域名并更新已发布链接（探针调用） / Refresh temp tunnel domains and update published links (probe call)
   bash install.sh --version          显示构建版本 / Show build version
   bash install.sh --export-backup-key /secure/path/A-Box-recovery.key
                                       将恢复密钥导出到独立可信介质 / Export the recovery key to separate trusted media

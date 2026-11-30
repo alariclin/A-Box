@@ -1633,6 +1633,11 @@ PY_SELFTEST_TAR
     # S12: entry points and cleanup ownership (static guards).
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: cf upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'cf-register) prepare_noninteractive_service_control; argo_register_cloudflared' "$source_body_file" || { echo 'FAIL: cf register CLI dispatch missing'; failures=$((failures + 1)); }
+    # B6: temp-tunnel domain refresh entry points.
+    grep -Fq 'argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains' "$source_body_file" || { echo 'FAIL: cf argo refresh CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh argo-refresh-temp-domains' "$source_body_file" || { echo 'FAIL: cf argo refresh help text missing'; failures=$((failures + 1)); }
+    grep -Fq '_b6_drift' "$source_body_file" || { echo 'FAIL: cf argo refresh probe drift check missing'; failures=$((failures + 1)); }
+    grep -Fq 'argo_refresh_temp_domains || true' "$source_body_file" || { echo 'FAIL: cf argo refresh upa/protocol-switch call missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: cf upa help text missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh cf-register' "$source_body_file" || { echo 'FAIL: cf register help text missing'; failures=$((failures + 1)); }
     grep -Fq '6) argo_update_cloudflared; pause_return' "$source_body_file" || { echo 'FAIL: cf upa menu item missing'; failures=$((failures + 1)); }
@@ -4696,6 +4701,11 @@ main() {
                 *) show_cli_help >&2; exit 2 ;;
             esac ;;
         cf-register) prepare_noninteractive_service_control; argo_register_cloudflared; exit $? ;;
+        # B6: unattended temp-tunnel domain refresh (per-minute probe
+        # child / manual run). Quiet: the outcome goes to the refresh
+        # log, not the terminal. Uses its own prep without the fd-9
+        # runtime lock (see prepare_argo_refresh).
+        argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains; exit $? ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

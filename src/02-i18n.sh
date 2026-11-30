@@ -6178,6 +6178,18 @@ tr_msg() {
         fa:argo_temp_note) echo 'توجه: دامنه‌های تونل موقت پس از راه‌اندازی مجدد cloudflared تغییر می‌کنند؛ لینک‌ها را اینجا دوباره بررسی کنید.' ;;
         zh-tw:argo_temp_note) echo '注意: 臨時隧道域名在 cloudflared 重新啟動後會變化, 屆時請在本選單查看新連結。' ;;
         ja:argo_temp_note) echo '注意: 一時トンネルのドメインは cloudflared 再起動で変わります。再度ここでリンクを確認してください。' ;;
+        zh:argo_links_refreshed) echo 'Argo 临时隧道域名已刷新，链接已更新。' ;;
+        en:argo_links_refreshed) echo 'Argo temp tunnel domains refreshed; links updated.' ;;
+        ru:argo_links_refreshed) echo 'Домены временного туннеля Argo обновлены, ссылки обновлены.' ;;
+        fa:argo_links_refreshed) echo 'دامنه‌های تونل موقت Argo به‌روز شد؛ پیوندها به‌روز شدند.' ;;
+        zh-tw:argo_links_refreshed) echo 'Argo 臨時隧道網域已更新，連結已更新。' ;;
+        ja:argo_links_refreshed) echo 'Argo 一時トンネルのドメインを更新し、リンクを更新しました。' ;;
+        zh:argo_refresh_deferred) echo 'Argo 链接刷新未完成（域名未通过验证），旧链接保持不变，下次探针重试。' ;;
+        en:argo_refresh_deferred) echo 'Argo link refresh did not complete (domains unverified); old links left unchanged — the per-minute probe will retry.' ;;
+        ru:argo_refresh_deferred) echo 'Обновление ссылок Argo не завершено (домены не проверены); старые ссылки сохранены, следующая проверка повторит попытку.' ;;
+        fa:argo_refresh_deferred) echo 'به‌روزرسانی پیوند Argo کامل نشد (دامنه‌ها تأیید نشدند)؛ پیوندهای قدیمی حفظ شدند و بررسی دقیقه‌ای دوباره تلاش می‌کند.' ;;
+        zh-tw:argo_refresh_deferred) echo 'Argo 連結更新未完成（網域未通過驗證），舊連結保持不變，下次探針重試。' ;;
+        ja:argo_refresh_deferred) echo 'Argo リンクの更新が完了しませんでした（ドメイン未検証）。旧リンクはそのままで、次回のプローブで再試行します。' ;;
         zh:argo_fixed_steps) echo '还差一步: 在 Cloudflare Zero Trust 后台为该隧道添加 Public Hostname, 按路径分流到本机两个 WS 端口 (见下行数据):' ;;
         en:argo_fixed_steps) echo 'One more step: in the Cloudflare Zero Trust dashboard, add Public Hostnames for this tunnel routing by path to the two local WS ports (see data below):' ;;
         ru:argo_fixed_steps) echo 'Ещё шаг: в Cloudflare Zero Trust добавьте Public Hostname для этого туннеля с маршрутизацией по пути на два локальных WS-порта (данные ниже):' ;;

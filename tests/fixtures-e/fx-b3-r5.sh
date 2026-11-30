@@ -128,10 +128,14 @@ cp() {
 _vless_enc_apply_inbounds "$CFG" "$_arr"; _rc=$?
 unset -f cp
 check 'R5-09 apply rc!=0 on perm failure' test "$_rc" != 0
-_bak_left=$(ls /tmp/A-Box-xray-enc-bak.* 2>/dev/null | wc -l)
-check 'R5-09 recovery backup kept when rollback copy fails' test "$_bak_left" != 0
+# GPT re-review: assert on the backup the message NAMES (path exists, holds
+# the pre-apply bytes) and clean up only that file -- never a host-wide glob.
+_named=$(grep -oE '/tmp/A-Box-xray-enc-bak\.[A-Za-z0-9_.-]+' "$MSGLOG" | head -1)
+check 'R5-09 rollback message names a backup path' test -n "$_named"
+check 'R5-09 named recovery backup exists' test -f "$_named"
+check 'R5-09 named backup holds the pre-apply config' test "$(sha256sum "$_named" | awk '{print $1}')" == "$_c0"
 check 'R5-09 explicit rollback message names the backup' grep -qi 'rollback' "$MSGLOG"
-command rm -f -- /tmp/A-Box-xray-enc-bak.*
+command rm -f -- "$_named"
 
 # ---- R5-13: Q allow fails with 37 -> enable rc 37, config + P rolled back ----
 mkcfg 0; _c0=$(cfg_sha); PERM_RC=0 RESTART_RC=0 READY_RC=0 ALLOW_FAIL=41201 ALLOW_RC=37
@@ -140,7 +144,9 @@ vless_enc_enable; _rc=$?
 check 'R5-13 enable returns the allow failure code 37' test "$_rc" == 37
 check 'R5-13 config restored after Q failure' test "$(cfg_sha)" == "$_c0"
 check 'R5-13 P rule undo attempted' grep -q '^remove-fw 41200 tcp$' "$SPY"
-check 'R5-13 no success message after Q failure' test "$(grep -c '41200' "$MSGLOG" || true)" == 0
+# GPT re-review: the rollback now names the remaining port in its
+# incomplete-rollback message, so assert on the success wording instead.
+check 'R5-13 no success message after Q failure' test "$(grep -ci 'enabled' "$MSGLOG" || true)" == 0
 
 # ---- R5-14 (config half): readiness failure restores the applied config ----
 mkcfg 0; _c0=$(cfg_sha); ALLOW_FAIL='' READY_RC=1

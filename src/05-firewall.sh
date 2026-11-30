@@ -1317,6 +1317,36 @@ remove_abox_native_firewall_rule() {
     return 0
 }
 
+# B3-T2-R2b (GPT re-review): reverse a first-creation `ufw allow` whose
+# result could not be verified. Before the allow both families were
+# confirmed absent, so one allow can have added at most one owned rule
+# per family. If any family now holds more than one owned rule, a
+# concurrent writer contributed at least one of them: a blanket delete
+# could remove the writer's rule, so refuse and report loudly instead
+# of deleting. Returns 0 when no owned rule remains afterwards (or none
+# was ever added), 1 when owned rules remain or their state cannot be
+# determined. Reports the failure on stderr.
+_ufw_rollback_first_creation() {
+    local spec="$1" proto="$2" _counts='' _c4=0 _c6=0
+    _counts=$(_ufw_owned_family_counts "$spec" "$proto") || {
+        echo "A-Box firewall replay: cannot verify owned UFW rules for ${spec}/${proto}; refusing to delete blindly." >&2
+        return 1
+    }
+    read -r _c4 _c6 <<< "$_counts"
+    if (( _c4 > 1 || _c6 > 1 )); then
+        echo "A-Box firewall replay: more owned UFW rules for ${spec}/${proto} than one allow could have added (${_c4} v4, ${_c6} v6); a concurrent writer may own some of them; refusing to delete." >&2
+        return 1
+    fi
+    if (( _c4 == 0 && _c6 == 0 )); then
+        return 0
+    fi
+    if ufw_delete_owned_rules "$spec" "$proto" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "A-Box firewall replay: UFW rollback removal failed; the newly added rule(s) for ${spec}/${proto} may still be present; check manually." >&2
+    return 1
+}
+
 apply_native_firewall_rules_from_state() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
@@ -1326,9 +1356,25 @@ apply_native_firewall_rules_from_state() {
     # loop, the input must be unchanged and every expected record must
     # have been processed; a mid-read truncation looks like EOF and
     # would otherwise report success with work unapplied.
-    local _replay_total=0 _replay_done=0 _replay_sha='' _replay_sha_now=''
-    _replay_total=$(grep -c . "$ABOX_FW_STATE" 2>/dev/null || echo 0)
+    local _replay_total=0 _replay_done=0 _replay_sha='' _replay_sha_now='' _replay_stat='' _replay_stat_now='' _grc=0
+    # B3-T2-R2b (GPT re-review): fingerprint the replay input
+    # fail-closed. The old `grep -c ... || echo 0` made a zero-line
+    # file yield "0\n0", which turned the `(( done != total ))` check
+    # below into a syntax error that silently evaluated false; and an
+    # empty sha256sum capture compared equal to another empty capture.
+    # A count is only usable when grep succeeded (rc 0) or the file is
+    # genuinely empty (rc 1 with "0"); a digest is only usable when it
+    # is 64 hex chars. The stat (inode/size/mtime) binds the later
+    # reads to these same bytes: a file swapped between here and the
+    # loop, or swapped back during the loop, no longer passes the
+    # final comparisons.
+    _replay_total=$(grep -c . "$ABOX_FW_STATE" 2>/dev/null); _grc=$?
     _replay_sha=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
+    _replay_stat=$(stat -c '%i %s %y' "$ABOX_FW_STATE" 2>/dev/null)
+    if (( _grc != 0 && _grc != 1 )) || [[ ! "$_replay_total" =~ ^[0-9]+$ ]] || [[ ! "$_replay_sha" =~ ^[0-9a-f]{64}$ ]] || [[ -z "$_replay_stat" ]]; then
+        echo "A-Box firewall replay: cannot fingerprint the state file reliably; refusing to replay." >&2
+        return 1
+    fi
     # R5-12: a failed backend probe prints nothing, so the old text-only
     # test passed an empty string through this gate. Require rc 0 too.
     backend_out=$(firewall_backend 2>/dev/null) || return 1
@@ -1340,6 +1386,14 @@ apply_native_firewall_rules_from_state() {
     # immediately before the loop.
     if [[ ! -f "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
         echo "A-Box firewall replay: state file is no longer a regular file; refusing to replay." >&2
+        return 1
+    fi
+    # B3-T2-R2b: the probe above is when the file can be swapped under
+    # us. Re-stat before opening the loop input: a mismatch means the
+    # validated bytes are gone, so refuse before any record is applied.
+    _replay_stat_now=$(stat -c '%i %s %y' "$ABOX_FW_STATE" 2>/dev/null)
+    if [[ -z "$_replay_stat_now" || "$_replay_stat_now" != "$_replay_stat" ]]; then
+        echo "A-Box firewall replay: state file changed during replay; refusing to replay." >&2
         return 1
     fi
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
@@ -1394,7 +1448,14 @@ apply_native_firewall_rules_from_state() {
                     elif (( _rrc == 2 )); then
                         failed=1; continue
                     elif (( _rrc == 1 )); then
-                        ufw allow proto "$proto" from any to any port "$spec" comment "A-Box-${spec}-${proto}" >/dev/null 2>&1 || { failed=1; continue; }
+                        if ! ufw allow proto "$proto" from any to any port "$spec" comment "A-Box-${spec}-${proto}" >/dev/null 2>&1; then
+                            # B3-T2-R2b: a nonzero allow can still have
+                            # added one family. Reverse what it may
+                            # have added instead of leaving a partial
+                            # rule live while reporting failure.
+                            _ufw_rollback_first_creation "$spec" "$proto" || true
+                            failed=1; continue
+                        fi
                         # 03d-M02: first creation must verify ALL
                         # families, not just any: a single surviving
                         # family must not count as success, or the
@@ -1405,7 +1466,7 @@ apply_native_firewall_rules_from_state() {
                             # partial add just made: reverse it instead
                             # of leaving a half-created rule live while
                             # reporting failure.
-                            ufw_delete_owned_rules "$spec" "$proto" >/dev/null 2>&1 || true
+                            _ufw_rollback_first_creation "$spec" "$proto" || true
                             failed=1; continue
                         fi
                     else
@@ -1446,6 +1507,13 @@ apply_native_firewall_rules_from_state() {
             *) failed=1 ;;
         esac
     done < "$ABOX_FW_STATE"
+    # B3-T2-R2b: same binding after the loop: a swap (or a swap-back)
+    # during the loop must not pass the final comparisons below.
+    _replay_stat_now=$(stat -c '%i %s %y' "$ABOX_FW_STATE" 2>/dev/null)
+    if [[ -z "$_replay_stat_now" || "$_replay_stat_now" != "$_replay_stat" ]]; then
+        echo "A-Box firewall replay: state file changed during replay; refusing to report success." >&2
+        failed=1
+    fi
     # R2-34: the `(( failed == 0 ))` verdict below never checked
     # whether the loop actually read every record. A mid-read
     # truncation looks like EOF (zero more iterations, failed stays 0)
@@ -1457,7 +1525,7 @@ apply_native_firewall_rules_from_state() {
         failed=1
     fi
     _replay_sha_now=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
-    if [[ "$_replay_sha_now" != "$_replay_sha" ]]; then
+    if [[ ! "$_replay_sha_now" =~ ^[0-9a-f]{64}$ ]] || [[ "$_replay_sha_now" != "$_replay_sha" ]]; then
         echo "A-Box firewall replay: state file changed during replay; refusing to report success." >&2
         failed=1
     fi

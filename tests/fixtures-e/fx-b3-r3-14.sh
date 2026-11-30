@@ -30,7 +30,7 @@ trap '_trap_cleanup' EXIT
 # ---- extract the REAL functions from the built install.sh ----
 # The RETURN trap calls _sni_auto_install_fwd_exit, which installs the
 # _sni_auto_fwd_exit forwarding EXIT trap (R3-14/L11); extract both.
-for _fn in sni_auto_select_default _sni_auto_install_fwd_exit _sni_auto_fwd_exit; do
+for _fn in sni_auto_select_default _sni_auto_install_fwd_exit _sni_auto_fwd_exit _sni_auto_restore_exit_trap; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"

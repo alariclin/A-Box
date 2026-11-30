@@ -30,8 +30,23 @@ export ABOX_LANG=en
 mkdir -p "$T/model" "$T/fakebin" "$T/bin"
 umask 027
 
-_trap_cleanup() { rm -f /run/A-Box-firewall-restore-backup.* /run/A-Box-firewall-restore-clamped.* /run/A-Box-firewall-restore-live.* /run/A-Box-firewall-restore-rollback.* /run/A-Box-firewall-restore-cmp.* 2>/dev/null; command rm -rf -- "$T"; true; }
+_trap_cleanup() {
+    # GPT re-review: the trap must only remove files THIS run created.
+    # /run/A-Box-firewall-restore-backup.* may hold another restore's
+    # preserved pre-delete backup; a host-wide glob deletes it. Only
+    # files absent from the startup snapshot are removed.
+    local _f
+    for _f in /run/A-Box-firewall-restore-backup.* /run/A-Box-firewall-restore-clamped.* /run/A-Box-firewall-restore-live.* /run/A-Box-firewall-restore-rollback.* /run/A-Box-firewall-restore-cmp.*; do
+        [[ -e "$_f" ]] || continue
+        grep -qxF -- "$_f" "$T/run-before.list" 2>/dev/null && continue
+        rm -f -- "$_f"
+    done
+    command rm -rf -- "$T"; true
+}
 trap '_trap_cleanup' EXIT
+# Snapshot the pre-existing /run files before any test runs, so the
+# trap above can tell this run's files from another restore's.
+for _g in backup clamped live rollback cmp; do ls /run/A-Box-firewall-restore-${_g}.* 2>/dev/null; done > "$T/run-before.list" || true
 
 # _fw_restore_leg cannot use fx_extract_func: the next function header
 # after it is far past the generated restore script's top-level code,
@@ -110,7 +125,15 @@ case "${args[0]:-}" in
       printf '%s\n' "$_l" >> "$_tmp"
     done < "$M/filter.rules" 2>/dev/null
     [[ "$_i" -lt "$_n" ]] && printf '%s\n' "$_rule" >> "$_tmp"
-    mv "$_tmp" "$M/filter.rules"; exit 0;;
+    mv "$_tmp" "$M/filter.rules"
+    # GPT re-review race hook: a concurrent writer (deploy/reorder do
+    # not take the restore lock) adds its owned rule while the leg
+    # installs the clamp -- between the leg's live check and
+    # clean_chain's re-list.
+    if [[ "${INJECT_RACE:-0}" == 1 && "$_rule" == *'A-Box-restore-clamp'* ]]; then
+      printf '%s\n' '-A INPUT -p tcp -m tcp --dport 9444 -m comment --comment "A-Box-9444-tcp-WL" -j ACCEPT' >> "$M/filter.rules"
+    fi
+    exit 0;;
   -D)
     _rule="${args[*]:2}"
     if [[ "$_rule" == *'A-Box-restore-clamp'* && "${DEL_CLAMP_FAIL:-0}" == 1 ]]; then exit 1; fi
@@ -123,6 +146,13 @@ case "${args[0]:-}" in
       printf '%s\n' "$_l" >> "$_tmp2"
     done < "$M/filter.rules" 2>/dev/null
     mv "$_tmp2" "$M/filter.rules"
+    # GPT re-review lookalike hook: a concurrent writer adds a foreign
+    # rule whose comment merely CONTAINS 'A-Box-restore-clamp' just
+    # after the leg deletes the real clamp -- the verification must
+    # not mistake it for the clamp.
+    if [[ "${INJECT_LOOKALIKE:-0}" == 1 && "$_done" == 1 ]]; then
+      printf '%s\n' '-A INPUT -p tcp -m tcp --dport 9445 -m comment --comment "A-Box-restore-clamp-stale" -j DROP' >> "$M/filter.rules"
+    fi
     [[ "$_done" == 1 ]];;
   *) exit 0;;
 esac
@@ -180,6 +210,9 @@ make_snapshot() { # $1=out $2=policy $3=rule-or-EMPTY
 live_has() { grep -qF -- "$1" "$T/model/filter.rules" 2>/dev/null; }
 live_policy() { cat "$T/model/filter.policy" 2>/dev/null; }
 live_clamp() { grep -c 'A-Box-restore-clamp' "$T/model/filter.rules" 2>/dev/null || true; }
+# Exact count of the REAL clamp line (a lookalike comment containing
+# the substring must not count).
+live_clamp_exact() { grep -cF -- '-A INPUT -j DROP -m comment --comment "A-Box-restore-clamp"' "$T/model/filter.rules" 2>/dev/null || true; }
 
 failures=0
 check() { local _label="$1"; shift; if "$@"; then fx_pass "$_label"; else fx_fail "$_label"; failures=$((failures + 1)); fi; }
@@ -267,6 +300,88 @@ unset DEL_CLAMP_FAIL
 check 'R2-20 control: unremovable clamp -> rc 1' test "$_rc" != 0
 check 'R2-20 control: clamp kept as head protection' test "$(live_clamp)" -gt 0
 check 'R2-20 control: reports could not be removed' grep -q 'could not be removed' "$T/r220c.err"
+
+# ---- GPT re-review (R2-15 race): a writer adds an owned rule after
+# the leg's live check but before clean_chain lists. The leg enters
+# clean-only (tmp='') with no snapshot to restore from: the writer's
+# rule must survive and the leg must still succeed.
+WRITER='-A INPUT -p tcp -m tcp --dport 9444 -m comment --comment "A-Box-9444-tcp-WL" -j ACCEPT'
+# Invalid snapshot (foreign rule) + no live rules at check time.
+setup_model DROP ''
+{ printf '*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 1 -j ACCEPT\nCOMMIT\n'; } > "$SNAP"; chmod 600 "$SNAP"
+export INJECT_RACE=1
+_fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP" WL6 DROP6 > "$T/r215race.err" 2>&1; _rc=$?
+unset INJECT_RACE
+check 'R2-15 race: leg rc 0 on the clean-only path' test "$_rc" == 0
+check 'R2-15 race: writer rule survives the clean-only leg' live_has "$WRITER"
+check 'R2-15 race: no clamp left behind' test "$(live_clamp)" == 0
+check 'R2-15 race: policy is the live policy (DROP)' test "$(live_policy)" == DROP
+
+# ---- GPT re-review (R2-15 -s scope): a snapshot truncated to zero
+# fails snapshot_valid AND -s, so the old leg entered clean-only
+# without the live check. Empty + live rule must refuse like a
+# present-but-invalid snapshot; empty + no live rules must succeed.
+: > "$SNAP"; chmod 600 "$SNAP"
+setup_model DROP "$D6"
+_fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP" WL6 DROP6 > "$T/r215empty.err" 2>&1; _rc=$?
+check 'R2-15 empty snapshot + live rule -> rc 1' test "$_rc" != 0
+check 'R2-15 empty snapshot + live rule -> D6 kept' live_has "$D6"
+check 'R2-15 empty snapshot + live rule -> says it refused' grep -q 'refusing to delete' "$T/r215empty.err"
+setup_model DROP ''
+_fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP" WL6 DROP6 > "$T/r215empty0.err" 2>&1; _rc=$?
+check 'R2-15 empty snapshot + no live rules -> rc 0' test "$_rc" == 0
+check 'R2-15 empty snapshot + no live rules -> no clamp left behind' test "$(live_clamp)" == 0
+
+# ---- GPT re-review (R2-20 grep rc 2): a verification grep that
+# errors (exit 2) is not a verified absence. The leg must fail closed
+# (rollback to the DROP-clamped backup, rc 1), not report success.
+cat > "$T/fakebin/grep" <<'FAKE_EOF'
+#!/usr/bin/env bash
+for a in "$@"; do case "$a" in *'A-Box-restore-clamp'*) exit 2;; esac; done
+exec /bin/grep "$@"
+FAKE_EOF
+chmod 755 "$T/fakebin/grep"
+# Bash hashes command paths: without this, the leg keeps calling the
+# /usr/bin/grep hashed during the earlier tests, not the new shim.
+hash -r
+_bk_before=$(ls /run/A-Box-firewall-restore-backup.* 2>/dev/null | wc -l)
+setup_model DROP "$D6"
+make_snapshot "$SNAP" ACCEPT "$D6"
+_fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP" WL6 DROP6 > "$T/r220grep.err" 2>&1; _rc=$?
+rm -f "$T/fakebin/grep"; hash -r
+check 'R2-20 grep rc 2 -> leg rc 1 (fail closed)' test "$_rc" != 0
+check 'R2-20 grep rc 2 -> policy rolled back to DROP' test "$(live_policy)" == DROP
+check 'R2-20 grep rc 2 -> backup preserved for manual recovery' test "$(ls /run/A-Box-firewall-restore-backup.* 2>/dev/null | wc -l)" -gt "$_bk_before"
+check 'R2-20 grep rc 2 -> reports the verification failure' grep -q 'could not verify the temporary clamp rule is gone' "$T/r220grep.err"
+
+# ---- GPT re-review (R2-20 exact match): a foreign rule whose comment
+# merely CONTAINS 'A-Box-restore-clamp' must not count as the clamp.
+# The lookalike is injected just after the real clamp is deleted, so
+# it is live at verification time; the real clamp is gone, so the leg
+# must succeed (rc 0) and leave the foreign rule alone.
+LOOKALIKE='-A INPUT -p tcp -m tcp --dport 9445 -m comment --comment "A-Box-restore-clamp-stale" -j DROP'
+setup_model DROP "$D6"
+make_snapshot "$SNAP" ACCEPT "$D6"
+export INJECT_LOOKALIKE=1
+_fw_restore_leg ip6tables ip6tables-save ip6tables-restore "$SNAP" WL6 DROP6 > "$T/r220like.err" 2>&1; _rc=$?
+unset INJECT_LOOKALIKE
+check 'R2-20 lookalike comment -> leg rc 0' test "$_rc" == 0
+check 'R2-20 lookalike comment -> foreign rule left alone' live_has "$LOOKALIKE"
+check 'R2-20 lookalike comment -> no real clamp left behind' test "$(live_clamp_exact)" == 0
+check 'R2-20 lookalike comment -> policy is the snapshot policy (ACCEPT)' test "$(live_policy)" == ACCEPT
+
+# ---- GPT re-review (trap scoping): the EXIT trap must keep a backup
+# file that predates this run and remove one this run created.
+# Invoke the real trap in a subshell with T pointed at a scratch dir
+# holding a copy of the startup snapshot (so the real $T is untouched).
+_S=$(mktemp -d); cp "$T/run-before.list" "$_S/run-before.list" 2>/dev/null || : > "$_S/run-before.list"
+_PLANTED=/run/A-Box-firewall-restore-backup.planted-gpt; printf 'planted\n' > "$_PLANTED"
+_OWN=/run/A-Box-firewall-restore-backup.own-gpt; printf 'own\n' > "$_OWN"
+printf '%s\n' "$_PLANTED" >> "$_S/run-before.list"
+( T="$_S"; _trap_cleanup )
+check 'trap keeps a pre-existing foreign backup' test -f "$_PLANTED"
+check 'trap removes a run-created backup' test ! -e "$_OWN"
+rm -f -- "$_PLANTED" "$_OWN"
 
 if (( failures == 0 )); then printf 'ALL B3-R2-T2A CHECKS PASS\n'; exit 0; fi
 printf '%s check(s) FAILED\n' "$failures" >&2

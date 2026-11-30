@@ -33,6 +33,7 @@ fx_extract_func "$INSTALL_SH" "valid_decimal_upto" "$T/fn-valid_decimal.sh" || e
 fx_extract_func "$INSTALL_SH" "valid_port" "$T/fn-valid_port.sh" || exit 1
 fx_extract_func "$INSTALL_SH" "_sni_auto_fwd_exit" "$T/fn-sni-fwd.sh" || exit 1
 fx_extract_func "$INSTALL_SH" "_sni_auto_install_fwd_exit" "$T/fn-sni-install-fwd.sh" || exit 1
+fx_extract_func "$INSTALL_SH" "_sni_radar_restore_exit_trap" "$T/fn-sni-radar-restore.sh" || exit 1
 fx_extract_colors "$T/colors.sh" || exit 1
 # SNI forwarder globals (top-level assignments in src/11).
 _SNI_AUTO_EXIT_STACK=()
@@ -44,6 +45,7 @@ source "$T/fn-valid_decimal.sh"
 source "$T/fn-valid_port.sh"
 source "$T/fn-sni-fwd.sh"
 source "$T/fn-sni-install-fwd.sh"
+source "$T/fn-sni-radar-restore.sh"
 
 # ---- stubs (defined AFTER sourcing, per fixture rule) ----
 msg() { printf '%s\n' "$*" >&2; }

@@ -9635,6 +9635,18 @@ tr_msg() {
         fa:vless_enc_rollback_failed) echo 'بازگشت رمزگذاری بومی ناموفق بود (rollback failed)؛ نسخه پشتیبان بازیابی در اینجا نگه داشته شد: %s' ;;
         zh-tw:vless_enc_rollback_failed) echo '原生加密回滾失敗 (rollback failed)；恢復副本保留在：%s' ;;
         ja:vless_enc_rollback_failed) echo 'ネイティブ暗号化のロールバックに失敗しました (rollback failed)。回復用バックアップを保持しています：%s' ;;
+        zh:vless_enc_rollback_no_backup) echo '原生加密回滚失败 (rollback failed)；未找到恢复副本：%s' ;;
+        en:vless_enc_rollback_no_backup) echo 'Native-encryption rollback failed; no recovery backup found at: %s' ;;
+        ru:vless_enc_rollback_no_backup) echo 'Откат нативного шифрования не выполнен (rollback failed); резервная копия для восстановления не найдена: %s' ;;
+        fa:vless_enc_rollback_no_backup) echo 'بازگشت رمزگذاری بومی ناموفق بود (rollback failed)؛ نسخه پشتیبان بازیابی یافت نشد: %s' ;;
+        zh-tw:vless_enc_rollback_no_backup) echo '原生加密回滾失敗 (rollback failed)；未找到恢復副本：%s' ;;
+        ja:vless_enc_rollback_no_backup) echo 'ネイティブ暗号化のロールバックに失敗しました (rollback failed)。回復用バックアップが見つかりません：%s' ;;
+        zh:vless_enc_rollback_partial) echo '原生加密回滚未完成 (rollback failed)；残留状态：%s' ;;
+        en:vless_enc_rollback_partial) echo 'Native-encryption rollback incomplete (rollback failed); remaining state: %s' ;;
+        ru:vless_enc_rollback_partial) echo 'Откат нативного шифрования не завершён (rollback failed); оставшееся состояние: %s' ;;
+        fa:vless_enc_rollback_partial) echo 'بازگشت رمزگذاری بومی ناقص ماند (rollback failed)؛ وضعیت باقی‌مانده: %s' ;;
+        zh-tw:vless_enc_rollback_partial) echo '原生加密回滾未完成 (rollback failed)；殘留狀態：%s' ;;
+        ja:vless_enc_rollback_partial) echo 'ネイティブ暗号化のロールバックは完了しませんでした (rollback failed)。残りの状態：%s' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;

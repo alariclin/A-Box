@@ -884,7 +884,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask
+    local tmp_out _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -895,16 +896,56 @@ abox_render_xhttp_cdn_inbound() {
     if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
         port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
     fi
-    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: install the interruption traps BEFORE creating any temp
+    # file, so a TERM landing in the creation window cannot leak one.
+    # The trap bodies use ${var:-} guards, so they are safe before
+    # tmp_out / the snapshots exist. The EXIT trap removes the temps
+    # and runs the caller's saved EXIT action through the _cdn_fwd_exit
+    # forwarder (src/03: it skips in a $( ) capture subshell, where
+    # stdout is a pipe, and executes at a real shell exit); the RETURN
+    # trap clears the EXIT trap, installs the forwarder for normal
+    # return, and reinstalls the caller's RETURN trap (a RETURN trap
+    # only fires on a function return, so restoring it here cannot fire
+    # it early). The caller's INT/TERM traps are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    # R4-20: bind the published inbound to the validated bytes. The
+    # inbound used to publish only the cert/key PATH strings, so a
+    # later swap of the files changed the served bytes without any
+    # re-validation (the check and the use held no shared content
+    # identity). Snapshot FIRST: copy the files to protected (0600)
+    # temp files, validate the SNAPSHOT pair, and render from the
+    # snapshots with jq --rawfile. That closes three gaps at once:
+    # (1) a swap between validation and the read can no longer publish
+    # unvalidated content -- the validated bytes and the rendered
+    # bytes are the same snapshot; (2) the private key never appears
+    # in jq's argv (process inspection / tracing); (3) --rawfile
+    # preserves the exact bytes (a $(cat) read would strip trailing
+    # newlines). The published artifact then carries the validated
+    # generation and no later path swap can change what is served.
+    # The files are read here, not by Xray at load time. The snapshots
+    # hold private-key material: they are removed by the traps above
+    # on every exit path and explicitly after a successful install.
+    cert_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
+    cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
+    [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_snap" "$key_snap"; then
+        printf 'xhttp-cdn: certificate validation failed for %s / %s\n' "$cert" "$key" >&2
+        return 1
+    fi
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
         --arg listen "$listen" \
         --argjson port "$((10#$port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
-        --arg cert "$cert" \
-        --arg key "$key" \
+        --rawfile cert_pem "$cert_snap" \
+        --rawfile key_pem "$key_snap" \
         --arg path "$path" \
         --arg alpn "$alpn" \
         '{
@@ -913,7 +954,7 @@ abox_render_xhttp_cdn_inbound() {
           streamSettings:{
             network:"xhttp", security:"tls",
             xhttpSettings:{mode:"packet-up", path:$path},
-            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+            tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
@@ -922,6 +963,9 @@ abox_render_xhttp_cdn_inbound() {
     [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    # Snapshots hold private-key material: remove them now (the traps
+    # above also remove them on every other exit path).
+    rm -f -- "$cert_snap" "$key_snap" 2>/dev/null || true
     umask "$_umask"
     return 0
 }
@@ -1140,6 +1184,25 @@ _vless_enc_build_inbounds() { # $1 = live config path
     jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
 }
 
+# Restore the pre-apply live config from a backup file (R5-07/R5-09).
+# On copy failure the backup is KEPT and an explicit rollback-failed
+# message names its path, so the caller never silently discards the only
+# byte-correct recovery copy. Returns 0 when the live config is restored
+# (backup removed), 1 otherwise.
+_vless_enc_restore_bak() { # $1=bak $2=cfg
+    local _bak="$1" _cfg="$2"
+    if [[ ! -f "$_bak" || -L "$_bak" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "${_bak:-unknown}")${NC}"
+        return 1
+    fi
+    if ! cp -a -- "$_bak" "$_cfg"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
+    rm -f -- "$_bak"
+    return 0
+}
+
 # Merge a JSON array of ENC inbounds into the live Xray config
 # (replacing any existing vision-enc/xhttp-enc entries), validate with
 # the core, and restart. $1 = config path, $2 = JSON array file.
@@ -1171,19 +1234,24 @@ _vless_enc_apply_inbounds() {
     fi
     rm -f -- "$_strip_file"
     if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
-        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
-    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1; }
     rm -f -- "$_tmp"
     # The service runs as abox-xray: a root:root 600 config is
     # unreadable to it (permission denied on start). Restore the
     # runtime read permission the deploy step sets; on failure put
     # the old (readable) config back.
     if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
-        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+    fi
+    # R5-07: the backup must survive until the restart is known good.
+    # The old code deleted it before restarting, so a restart failure
+    # left the new config on disk with no recovery copy.
+    if ! restart_service_soft xray >/dev/null 2>&1; then
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
     rm -f -- "$_bak"
-    restart_service_soft xray >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -1201,14 +1269,35 @@ _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_mi
     local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc
     [[ "$_p" =~ ^[0-9]+$ ]] || return 1
     (( 10#$_p >= 1 && 10#$_p <= 65535 )) || return 1
-    [[ "$_p" != "$_peer" ]] || return 1
+    # R5-06: the peer comparison must be NUMERIC, not a string
+    # comparison: a saved "0443" and a peer "443" are the same port,
+    # and a string check would keep the pair identical. An empty peer
+    # (only one ENC port saved) has nothing to collide with, so it
+    # skips the check; a non-empty non-numeric peer is corrupt and
+    # forces a reselect.
+    if [[ -n "$_peer" ]]; then
+        [[ "$_peer" =~ ^[0-9]+$ ]] || return 1
+        (( 10#$_p != 10#$_peer )) || return 1
+    fi
     [[ "$_cfg_missing" == 1 ]] && return 0
     [[ "$_strip_ok" == 1 ]] || return 1
     # A port already used by a NON-ENC inbound collides. The ENC
     # inbounds themselves are excluded: on a re-enable the saved ports
     # ARE the existing vision-enc/xhttp-enc ports, and keeping them is
     # the stable outcome (r5-01); the merge replaces them in place.
-    jq -e --argjson p "$_p" 'any(.inbounds[]?; .port == $p and .tag != "vision-enc" and .tag != "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1
+    # R5-06: a live .port is not always a JSON number. Xray also
+    # accepts a string port ("8443") and a range string ("8443-8445");
+    # a plain `.port == $p` never equals either, so both collisions
+    # were missed. Compare numerically across all three shapes.
+    jq -e --argjson p "$_p" '
+        any(.inbounds[]?;
+            .tag != "vision-enc" and .tag != "xhttp-enc" and (
+                (.port | type == "number" and . == $p) or
+                (.port | type == "string" and test("^[0-9]+$") and tonumber == $p) or
+                (.port | type == "string" and test("^[0-9]+-[0-9]+$") and
+                    ((split("-") | map(tonumber)) as [$a, $b] |
+                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max)))
+            ))' <<< "$_stripped" >/dev/null 2>&1
     _jrc=$?
     case "$_jrc" in
         0) return 1 ;;  # a live inbound already uses this port
@@ -1293,6 +1382,26 @@ allow_enc_tcp_if_present() {
     ( allowPort "$_port" tcp )       # last command: keep its exit code
 }
 
+# Roll back a partially applied enable (R5-13/R5-14/R5-17): undo the
+# firewall rules already added for the given ports, restore the
+# pre-apply live config from the snapshot, and restart so the running
+# service matches the restored file. Always returns 0: the caller's
+# original failure code is preserved by the caller, and a failed undo
+# must not mask it. A snapshot whose restore fails is kept by
+# _vless_enc_restore_bak with an explicit rollback-failed message.
+_vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
+    local _bak="$1"; shift
+    local _p
+    for _p in "$@"; do
+        [[ -n "$_p" ]] && remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1 || true
+    done
+    if [[ -n "$_bak" && -f "$_bak" ]]; then
+        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || true
+        restart_service_soft xray >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
 # .env flag + registries + subscription refresh. Prints the enabled
 # ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
@@ -1331,36 +1440,48 @@ vless_enc_enable() {
     fi
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    # R5-13/R5-14/R5-17: snapshot the live config BEFORE the apply, so
+    # any failure after the apply (readiness, firewall, finalization)
+    # can roll the applied config back. The apply keeps its own
+    # internal backup for failures inside the apply itself.
+    local _enc_bak='' _enc_rc=0
+    local -a _allowed_ports=()
+    _enc_bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || { rm -f -- "$_arr_file"; return 1; }
+    cp -a -- "$XRAY_SLOT_CFG" "$_enc_bak" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
     rm -f -- "$_arr_file"
     # R5-10: readiness gate, before any firewall opening or success
     # message: each built ENC port must be listening, owned by xray.
     local _ready_ports=()
     (( _has_vision_enc == 1 )) && _ready_ports+=("${VLESS_ENC_PORT:-}")
     (( _has_xhttp_enc == 1 )) && _ready_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
-    _vless_enc_ready "${_ready_ports[@]}" || return 1
+    _vless_enc_ready "${_ready_ports[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Firewall: TCP on the ENC ports actually built. A failure is no
     # longer best-effort: it returns non-zero and the success message
-    # below is never printed.
+    # below is never printed. A failure after the first port was
+    # allowed rolls that port's rule back too (R5-13 keeps the
+    # caller's exit code, e.g. 37).
     if (( _has_vision_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_PORT:-}")
     fi
     if (( _has_xhttp_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
     fi
     # R5-18: durable state, registry and publication failures are no
     # longer best-effort: any of them fails the enable.
     VLESS_ENC='1'
-    env_set_value VLESS_ENC '1' || return 1
-    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || return 1
-    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    env_set_value VLESS_ENC '1' || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
     local _t=''
     for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || return 1
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     done
-    refresh_subscription_after_deploy || return 1
+    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -1376,6 +1497,7 @@ vless_enc_enable() {
     else
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
+    rm -f -- "$_enc_bak"
     return 0
 }
 
@@ -1396,6 +1518,18 @@ vless_enc_disable() {
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
+    # R5-04/R5-16(A)/R5-17: disable must revoke the firewall rules the
+    # enable added for the saved ENC ports. Only numeric in-range ports
+    # are attempted (a stale non-numeric saved port names no rule the
+    # allow path could have opened); a failed removal refuses the
+    # disable instead of claiming it.
+    local _dp=''
+    for _dp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
+        [[ -n "$_dp" ]] || continue
+        [[ "$_dp" =~ ^[0-9]+$ ]] || continue
+        (( 10#$_dp >= 1 && 10#$_dp <= 65535 )) || continue
+        remove_abox_native_firewall_rule "$_dp" tcp || return 1
+    done
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
@@ -3183,6 +3317,63 @@ _tx_family_config_archive_member() {
     esac
 }
 
+# R1-19: live path of a family's service unit, by init system.
+# Mirrors the unit entries core_family_paths reports for the family.
+_tx_family_unit_path() {
+    local init
+    init=$(effective_init_system 2>/dev/null || printf 'systemd')
+    case "$1" in
+        xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
+        sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
+        hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# R1-19: does the pinned archive carry this member (either spelling)?
+_tx_archive_has_member() {
+    local _list
+    _list=$(tar -tzf "$1" 2>/dev/null) || return 1
+    grep -Fxq "$2" <<< "$_list" || grep -Fxq "./$2" <<< "$_list"
+}
+
+# R1-19: has this family's service unit ALREADY been restored from the
+# pinned backup (byte-identical to the archived member)? Config
+# equality alone is not a restore-complete predicate: a restore that
+# writes configs but leaves the unit absent must not be reported
+# complete. rc 0 = unit restored (or the archive carries no unit
+# member for this family -- a backup may predate it), 1 = not
+# restored, 2 = unknown family/init.
+_tx_family_unit_matches_backup() {
+    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0
+    unit=$(_tx_family_unit_path "$srv") || return 2
+    member="root${unit}"
+    [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
+    _tx_archive_has_member "$pinned_archive" "$member" || return 0
+    [[ -f "$unit" && ! -L "$unit" ]] || return 1
+    work=$(mktemp -d /tmp/A-Box-tx-compare.XXXXXX) || return 1
+    tar -xzf "$pinned_archive" -C "$work" 2>/dev/null
+    _tries=0
+    while (( _tries < 5 )); do
+        if [[ -f "$work/$member" && ! -L "$work/$member" ]]; then
+            archived="$work/$member"
+            break
+        elif [[ -f "$work/./$member" && ! -L "$work/./$member" ]]; then
+            archived="$work/./$member"
+            break
+        fi
+        _tries=$(( _tries + 1 ))
+        sleep 0.1
+    done
+    if [[ -z "$archived" ]]; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if cmp -s -- "$unit" "$archived"; then rm -rf -- "$work"; return 0; fi
+    rm -rf -- "$work"
+    return 1
+}
+
 # F3 Q8: cheap, side-effect-free preflight, run AFTER the backup is
 # pinned and BEFORE the first destructive step (stop).
 #  (1) The pinned archive must list meta/services.state, the member
@@ -3194,6 +3385,25 @@ _tx_family_config_archive_member() {
 #      preflight remove_core_family_force runs, so a remove failure
 #      that used to abort AFTER services were stopped now aborts
 #      BEFORE them. A missing path is fine (nothing to remove).
+# R1-21d: re-verify a PINNED archive against its pinned sidecars.
+# verify_backup_restorable checks the shared backup when the pin is
+# created; a resume reuses the pin, and the pin may have been rebuilt
+# since (a flipped config byte with a refreshed inner manifest still
+# fails the outer checksum/hmac). Same gates, run against the pin
+# itself -- no re-pinning, no re-read of the shared backup path.
+_tx_reverify_pinned_archive() {
+    local _pinned_archive="${1:-}" _key_file="${2:-}"
+    [[ -n "$_pinned_archive" && -f "$_pinned_archive" && ! -L "$_pinned_archive" ]] || return 1
+    backup_checksum_verify "$_pinned_archive" "${_pinned_archive}.sha256" || return 1
+    if [[ -n "$_key_file" ]]; then
+        backup_auth_verify_with_key_file "$_pinned_archive" "${_pinned_archive}.hmac" "$_key_file" || return 1
+    else
+        backup_auth_verify "$_pinned_archive" "${_pinned_archive}.hmac" || return 1
+    fi
+    validate_backup_archive "$_pinned_archive" || return 1
+    return 0
+}
+
 # A family config member is deliberately NOT required: a legitimate
 # pre-deployment backup may predate the family (L8's empty backups
 # prove it), and restore tolerates a missing family. Returns 0 when
@@ -3277,6 +3487,39 @@ _tx_resume_cleanup_only() {
     local _pinned_dir="$1" _pinned_archive="$2"
     local _tx_tmp="${ABOX_DEPLOY_TX_TMP:-}" _eph="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    local _srv _mrc _member=''
+    # R1-19: this is the choke point for the 'rollback: complete'
+    # verdict, reached both from the config-match dispatch and from
+    # the `last_stage == restored` dispatch (which skips that check).
+    # Verify every target family before the pin is deleted: the unit
+    # must match when the archive carries one, and the config must
+    # match when the archive carries one. A member the archive does
+    # not carry imposes no requirement (a backup may predate the
+    # family). On failure the bundle is retained and no complete is
+    # written.
+    for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
+        _tx_family_unit_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc != 0 )); then
+            msg "${RED}[!] Rollback resume refused: ${_srv} unit not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+        _tx_family_config_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc == 0 )); then
+            :
+        elif (( _mrc == 1 )); then
+            _member=$(_tx_family_config_archive_member "$_srv" 2>/dev/null || true)
+            if [[ -n "$_member" ]] && _tx_archive_has_member "$_pinned_archive" "$_member"; then
+                msg "${RED}[!] Rollback resume refused: ${_srv} config not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+                _rollback_record_abort 'resume-verify' 1
+                return 1
+            fi
+        else
+            msg "${RED}[!] Rollback resume refused: cannot verify ${_srv} config against the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+    done
     # The files are restored, but services the snapshot marks active
     # may still be down: a stop-services abort can leave a partial
     # stop, and the restore's own restart never ran in that case.
@@ -3416,7 +3659,7 @@ _tx_state_has_unresolved_rollback() {
 # stage, and stops: there is no second retry.
 _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0
+    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
     # R1-22: the wrapper records the `retry:` line before calling this
     # function. A resume that cannot find its own record refuses
@@ -3436,12 +3679,18 @@ _tx_resume_run() {
         return "$_rrc"
     fi
     for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
-        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _mrc=$?
-        case "$_mrc" in
-            0) _any_restored=1 ;;
-            1) _any_not=1 ;;
-            *) _unknown=1 ;;
-        esac
+        # R1-19: a family counts as restored only when BOTH its config
+        # and its unit match the pinned backup -- config equality
+        # alone is not a restore-complete predicate.
+        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _cfg_rc=$?
+        _tx_family_unit_matches_backup "$_srv" "$pinned_archive"; _unit_rc=$?
+        if [[ "$_cfg_rc" == 0 && "$_unit_rc" == 0 ]]; then
+            _any_restored=1
+        elif [[ "$_cfg_rc" == 1 || "$_unit_rc" == 1 ]]; then
+            _any_not=1
+        else
+            _unknown=1
+        fi
     done
     if (( _unknown == 1 )); then
         msg "${RED}[!] Rollback resume refused: cannot verify a target family against the pinned backup. Recovery bundle retained: $pinned_archive${NC}" >&2
@@ -3562,6 +3811,19 @@ deployment_transaction_rollback_inner() {
         msg "${RED}[!] Rollback aborted: the retained recovery bundle is incomplete: ${_pinned_archive:-missing}.${NC}" >&2
         _rollback_record_abort 'pinned-incomplete' 1
         return 1
+    fi
+    # R1-21d: a serial retry reuses the pin established by the first
+    # attempt -- re-verify it against its pinned sidecars BEFORE any
+    # destructive step. A pin rebuilt since (flipped bytes, refreshed
+    # inner manifest, original outer sidecars) must abort here, while
+    # services still run, not at the restore's own verify after stop
+    # + removal.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" == 1 ]]; then
+        if ! _tx_reverify_pinned_archive "$_pinned_archive" "$tx_key_file"; then
+            msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'pinned-verify' 1
+            return 1
+        fi
     fi
     # F3: record the bundle/snapshot context for a later serial retry
     # (same or later process) and for the B1 orphan report.

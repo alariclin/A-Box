@@ -126,7 +126,7 @@ export PATH="$BIN:/usr/bin:/bin"
 
 # ---- extract REAL functions verbatim from install.sh --------------------
 : > "$EXT/functions.sh"
-for _fn in _iptables_probe_w _iptables_q _iptables_do \
+for _fn in _iptables_cmd_approved _iptables_probe_w _iptables_q _iptables_do \
            firewall_backend nftables_native_rules_present ufw_is_active \
            host_has_usable_ipv6 \
            clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain; do

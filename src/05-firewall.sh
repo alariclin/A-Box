@@ -13,6 +13,15 @@ _snapshot_has_header() {
     return "$_rc"
 }
 
+# R2-26: a raw *-save dump is complete only when EVERY table section is
+# COMMIT-terminated. A single COMMIT anywhere is not enough: a dump
+# truncated after the first table's COMMIT would otherwise publish a
+# snapshot missing the later tables' rules. An empty dump (no table at
+# all) is incomplete too.
+_iptables_save_complete() {
+    awk '/^\*/ { if (pending) exit 1; pending=1; next } /^COMMIT$/ { pending=0; committed=1; next } END { exit !(committed && !pending) }' "$1"
+}
+
 save_firewall_rules() {
     local tmp4 tmp6 backend target target4="$ABOX_DIR/iptables.v4" target6="$ABOX_DIR/iptables.v6"
     local backup4='' backup6='' restore_failed=0 _hrc=0 _h4=0 _h6=0
@@ -25,6 +34,18 @@ save_firewall_rules() {
         ufw|firewalld)
             remove_abox_firewall_persistence || return 1
             return 0
+            ;;
+        iptables)
+            ;;
+        *)
+            # R2-29: the probe's contract is only ufw / firewalld /
+            # nftables-unsupported / iptables. An empty or unknown
+            # successful output is not a native backend: falling
+            # through would run the native save and publish snapshots
+            # from an unclassified probe. Reject it, leaving the old
+            # persistence untouched.
+            msg "${RED}A-Box firewall save: unsupported firewall backend: ${backend:-<empty>}${NC}" >&2
+            return 1
             ;;
     esac
     command -v iptables-save >/dev/null 2>&1 || return 1
@@ -53,10 +74,18 @@ save_firewall_rules() {
     tmp4=$(mktemp "$ABOX_DIR/.iptables.v4.XXXXXX") || { rm -f -- "$backup4" "$backup6"; return 1; }
     tmp6=$(mktemp "$ABOX_DIR/.iptables.v6.XXXXXX") || { rm -f -- "$tmp4" "$backup4" "$backup6"; return 1; }
     iptables-save > "${tmp4}.all" 2>/dev/null || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
+    # R2-26: a zero exit code does not prove the dump is complete: a
+    # truncated save (header only, no COMMIT) extracts to an empty
+    # snapshot, which the publish phase below would mistake for "no
+    # rules" and use to delete the previously good snapshot. Reject an
+    # incomplete raw dump here, before any publish, keeping the old pair.
+    _iptables_save_complete "${tmp4}.all" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     extract_abox_iptables_rules "${tmp4}.all" all 1 > "$tmp4" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     rm -f "${tmp4}.all"
     if command -v ip6tables-save >/dev/null 2>&1; then
         if ip6tables-save > "${tmp6}.all" 2>/dev/null; then
+            # R2-26: same completeness check as the v4 dump above.
+            _iptables_save_complete "${tmp6}.all" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             extract_abox_iptables_rules "${tmp6}.all" all 1 > "$tmp6" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             rm -f "${tmp6}.all"
         elif ! host_has_usable_ipv6; then
@@ -1292,12 +1321,30 @@ apply_native_firewall_rules_from_state() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec failed=0 _orc=0 _rrc=0 backend_out=''
+    # R2-34: capture the replay input now (before the probe, which is
+    # when the file can be swapped or truncated under us). After the
+    # loop, the input must be unchanged and every expected record must
+    # have been processed; a mid-read truncation looks like EOF and
+    # would otherwise report success with work unapplied.
+    local _replay_total=0 _replay_done=0 _replay_sha='' _replay_sha_now=''
+    _replay_total=$(grep -c . "$ABOX_FW_STATE" 2>/dev/null || echo 0)
+    _replay_sha=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
     # R5-12: a failed backend probe prints nothing, so the old text-only
     # test passed an empty string through this gate. Require rc 0 too.
     backend_out=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend_out" && "$backend_out" != 'nftables-unsupported' ]] || return 1
+    # R2-34: the loop input is opened by the `done < file` redirect; a
+    # file swapped for a directory (or removed) after validation would
+    # make `read` fail and, under set -u, abort the subshell instead of
+    # failing cleanly. Re-check the input is still a regular file
+    # immediately before the loop.
+    if [[ ! -f "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
+        echo "A-Box firewall replay: state file is no longer a regular file; refusing to replay." >&2
+        return 1
+    fi
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
+        _replay_done=$(( _replay_done + 1 ))
         # M3-B2 (P1-7): a record belongs to exactly one backend. Restoring
         # a firewalld record while ufw is selected (or vice versa) would
         # apply the rule to another manager and still report success.
@@ -1338,7 +1385,7 @@ apply_native_firewall_rules_from_state() {
                 elif (( _orc == 2 )); then
                     # R3C6-06: unknown UFW state; never mutate on a blind "absent".
                     failed=1; continue
-                else
+                elif (( _orc == 1 )); then
                     ufw_rule_exists "$spec" "$proto"; _rrc=$?
                     if (( _rrc == 0 )); then
                         # A foreign equivalent rule must never be adopted as A-Box-owned.
@@ -1346,14 +1393,31 @@ apply_native_firewall_rules_from_state() {
                         continue
                     elif (( _rrc == 2 )); then
                         failed=1; continue
-                    else
+                    elif (( _rrc == 1 )); then
                         ufw allow proto "$proto" from any to any port "$spec" comment "A-Box-${spec}-${proto}" >/dev/null 2>&1 || { failed=1; continue; }
                         # 03d-M02: first creation must verify ALL
                         # families, not just any: a single surviving
                         # family must not count as success, or the
                         # deleted counterpart is never replenished.
-                        _ufw_owned_families_complete "$spec" "$proto" || { failed=1; continue; }
+                        if ! _ufw_owned_families_complete "$spec" "$proto"; then
+                            # R2-32(e): both families were absent before
+                            # this allow, so the only owned rule is the
+                            # partial add just made: reverse it instead
+                            # of leaving a half-created rule live while
+                            # reporting failure.
+                            ufw_delete_owned_rules "$spec" "$proto" >/dev/null 2>&1 || true
+                            failed=1; continue
+                        fi
+                    else
+                        # R2-32(c/d): an unexpected query status (not
+                        # 0/1/2) must not flow through the absent branch
+                        # into a successful allow.
+                        failed=1; continue
                     fi
+                else
+                    # R2-32(c/d): same for the owned query: only a
+                    # confirmed absence (rc 1) may reach the allow.
+                    failed=1; continue
                 fi
                 ;;
             firewalld)
@@ -1382,6 +1446,21 @@ apply_native_firewall_rules_from_state() {
             *) failed=1 ;;
         esac
     done < "$ABOX_FW_STATE"
+    # R2-34: the `(( failed == 0 ))` verdict below never checked
+    # whether the loop actually read every record. A mid-read
+    # truncation looks like EOF (zero more iterations, failed stays 0)
+    # and an incomplete replay reports success. Fail when the input
+    # changed under the loop or fewer records were processed than the
+    # validated input held.
+    if (( _replay_done != _replay_total )); then
+        echo "A-Box firewall replay: only ${_replay_done} of ${_replay_total} state records were processed; refusing to report success." >&2
+        failed=1
+    fi
+    _replay_sha_now=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
+    if [[ "$_replay_sha_now" != "$_replay_sha" ]]; then
+        echo "A-Box firewall replay: state file changed during replay; refusing to report success." >&2
+        failed=1
+    fi
     (( failed == 0 ))
 }
 
@@ -1761,11 +1840,18 @@ allowPort() {
     # name on the v4 slot / vice versa) must fail before any mutation:
     # otherwise every "v6" query silently runs against the v4 table.
     _iptables_family_ok || die "$(tprintf fw2_ipt_family "${spec}/${type}")"
-    # R3C6-08: when the host has IPv6, the v6 rule is required, not
-    # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
+    # R3C6-08 + R2-09a/b: when the host has IPv6, the v6 rule is required,
+    # not optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
     # and reporting success with the port still unreachable over v6.
-    if has_ipv6; then
+    # The requirement is evaluated ONCE, from the OBJECTIVE check
+    # host_has_usable_ipv6 -- not the preference-aware has_ipv6 (a
+    # .ip-pref=ipv4 host still receives v6 traffic when it holds v6
+    # addresses, and a probe that flips false mid-call must not drop
+    # the v6 leg after the v4 rule was already installed).
+    local _v6_required=0
+    if host_has_usable_ipv6; then _v6_required=1; fi
+    if (( _v6_required == 1 )); then
         command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
         _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
     fi
@@ -1786,8 +1872,10 @@ allowPort() {
     # change) must fail the function, like the pre-check above -- never
     # silently skip v6 and report success with the port still
     # unreachable over v6. A v6 failure after the v4 insert rolls the
-    # v4 rule back instead of dying with the port half-open.
-    if has_ipv6; then
+    # v4 rule back instead of dying with the port half-open. The
+    # requirement is the single evaluation above (R2-09b): re-asking
+    # the probe here let a flipped answer drop the v6 leg.
+    if (( _v6_required == 1 )); then
         if ! _allowport_ipt_apply_v6 "$spec" "$type"; then
             if (( _v4_added == 1 )); then
                 if ! _iptables_delete_owned_rule "$IPT" "$type" "$spec" >/dev/null 2>&1; then

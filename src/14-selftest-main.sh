@@ -2874,10 +2874,10 @@ EOF_SELFTEST_IPT
             || { echo 'FAIL: CDN direct pin must be 64 hex chars'; failures=$((failures + 1)); }
         jq -e '.outbounds[0].streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN direct client must carry no insecure fields'; failures=$((failures + 1)); }
-        case "$_cdn_direct_link" in
-            'vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN-DIRECT-ORIGIN-TEST') ;;
-            *) echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); ;;
-        esac
+        # R4-17: the direct link must carry the same pin as the JSON
+        # (pinSHA256, equal to the independently computed DER hash).
+        _cdn_direct_expected="vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up&pinSHA256=${_cdn_pin}#XHTTP-CDN-DIRECT-ORIGIN-TEST"
+        [[ "$_cdn_direct_link" == "$_cdn_direct_expected" ]] || { echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); }
         # Fail closed: cdn + pin request conflicts, unknown profile refused,
         # direct with a missing leaf file refused — none may publish a file.
         rm -f "$_cdn_tmp/refused.json"
@@ -3101,12 +3101,14 @@ Authentication: ML-KEM-768, Post-Quantum
     _enc_ok_xhttp_only=$(tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
     [[ "$_enc_ok_xhttp_only" == *'XHTTP-ENC'* && "$_enc_ok_xhttp_only" != *'Vision-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_xhttp_only must mention XHTTP-ENC only'; failures=$((failures + 1)); }
     # R5-02/R5-20: both new keys render in all six languages.
-    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver=''
+    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver='' _enc_new_rb=''
     for _enc_new_lang in zh en ru fa zh-tw ja; do
         _enc_new_xonly=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
         _enc_new_unver=$(ABOX_LANG="$_enc_new_lang" tr_msg vless_enc_status_unverified 2>/dev/null)
+        _enc_new_rb=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_failed /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
         [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_rb" && "$_enc_new_rb" == *'/tmp/A-Box-xray-enc-bak.TEST'* ]] || { echo "FAIL: vless_enc_rollback_failed must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }

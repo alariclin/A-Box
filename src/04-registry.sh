@@ -1562,6 +1562,22 @@ shortcut_write_state() {
     } > "$_tmp" || { rm -f -- "$_tmp"; SHORTCUT_ERR='write'; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chmod'; return 1; }
     chown root:root -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chown'; return 1; }
+    # R1-10: a no-op rewrite must not touch the live state file. The
+    # mv below replaces the inode even when the bytes are identical,
+    # so a restore of an old backup (which has no .shortcut member)
+    # would unlink and recreate the live file -- and an ensure whose
+    # desired set already matches would do the same on every run.
+    # When the existing file already holds exactly these bytes with
+    # the required owner/mode, leave it alone.
+    if [[ -f "$_file" && ! -L "$_file" ]] && cmp -s -- "$_tmp" "$_file" 2>/dev/null; then
+        local _cur_mode='' _cur_owner=''
+        _cur_mode=$(stat -c %a "$_file" 2>/dev/null || true)
+        _cur_owner=$(stat -c %U:%G "$_file" 2>/dev/null || true)
+        if [[ "$_cur_mode" == 600 && "$_cur_owner" == root:root ]]; then
+            rm -f -- "$_tmp"
+            return 0
+        fi
+    fi
     # R14-F05-03: refuse a directory target: `mv tmp dir` succeeds
     # by moving the temp file inside the directory and returns 0,
     # while the state path itself stays a (still corrupt) directory.
@@ -4237,6 +4253,28 @@ host_has_usable_ipv6() {
     ip -6 addr show scope link 2>/dev/null | grep -q 'inet6 ' && return 0
     return 1
 }
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -4253,6 +4291,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -4262,6 +4301,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -4299,7 +4339,12 @@ clean_chain() {
             fi
             return 1
         fi
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        # R2-21: an awk failure (nonzero exit, empty stdout) is NOT a
+        # verified "no owned rules": it must fail the clean, never
+        # break out of the loop as a fake success.
+        if ! rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output"); then
+            return 1
+        fi
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -4309,6 +4354,10 @@ clean_chain() {
 restore_one() {
     local file="$1" cmd="$2"
     [[ -s "$file" ]] || return 1
+    # R2-04 (GPT review): the only direct _iptables_probe_w call site
+    # outside _iptables_q/_iptables_do; gate the same identity rule
+    # before the probe executes $cmd.
+    _iptables_cmd_approved "$cmd" || return 1
     command -v "$cmd" >/dev/null 2>&1 || return 1
     grep -q '^\*' "$file" || return 1
     # P1-15: probe -w support separately from applying the real
@@ -5197,6 +5246,7 @@ _fw_restore_leg() {
     local _rb_ok=0 _rb_clamped='' _rb_src=''
     local _live_now='' _rb_foreign_ok=0
     local _clamp_i=0 _clamp_left='' _clamp_first=''
+    local _leg_input='' _leg_nat='' _leg_nat_err=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
@@ -5267,6 +5317,36 @@ _fw_restore_leg() {
             rm -f -- "$tmp"
             return 1
         }
+    elif [[ -s "$snapshot" ]]; then
+        # R2-15: the snapshot file is present but this leg's view of
+        # it is no longer valid (it passed the outer validation, or
+        # the view changed mid-run). The tmp='' clean-only path below
+        # would delete live A-Box rules with nothing to restore them
+        # from and report success. Refuse when live A-Box rules exist
+        # (mirroring the outer D1 gate, for both chains this leg
+        # cleans); proceed clean-only only when there is nothing live
+        # to lose. A failed live query is itself a refusal.
+        _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+            echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
+            return 1
+        }
+        if [[ "$_leg_input" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box rules exist; refusing to delete." >&2
+            return 1
+        fi
+        _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
+            _leg_nat_err=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>&1 >/dev/null || true)
+            if printf '%s' "$_leg_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+                _leg_nat=''
+            else
+                echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
+                return 1
+            fi
+        }
+        if [[ "$_leg_nat" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box NAT rules exist; refusing to delete." >&2
+            return 1
+        fi
     fi
 
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
@@ -5307,19 +5387,25 @@ _fw_restore_leg() {
         for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
             _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
         done
-        _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+        # R2-20: the verification query failing must NOT return here:
+        # the final policy is already in place but unverified, and a
+        # bare return would leave an unverified final ACCEPT. Fall
+        # through to the failure path below (rollback to the
+        # DROP-clamped backup) instead. A clamp the query PROVES is
+        # still present keeps the old behaviour (return 1, clamp kept,
+        # loud message) -- the control variant depends on it.
+        if ! _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null); then
             echo "A-Box firewall restore: $cmd could not verify the temporary clamp rule is gone; check manually." >&2
-            return 1
-        }
-        if grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
+        elif grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
             return 1
+        else
+            if [[ -n "$tmp" ]]; then
+                rm -f -- "$tmp" || return 1
+            fi
+            rm -f -- "$backup" || return 1
+            return 0
         fi
-        if [[ -n "$tmp" ]]; then
-            rm -f -- "$tmp" || return 1
-        fi
-        rm -f -- "$backup" || return 1
-        return 0
     fi
 
     # R16-F06-01: the clean above may already have deleted the A-Box

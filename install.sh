@@ -11226,6 +11226,12 @@ tr_msg() {
         fa:vless_enc_enabled_xhttp_only) echo 'رمزگذاری بومی فعال شد: پورت XHTTP-ENC ‏%s (فقط کلاینت‌های Xray).' ;;
         zh-tw:vless_enc_enabled_xhttp_only) echo '原生加密已啟用：XHTTP-ENC 連接埠 %s（僅 Xray 用戶端）。' ;;
         ja:vless_enc_enabled_xhttp_only) echo 'ネイティブ暗号化を有効化しました：XHTTP-ENC ポート %s（Xray クライアントのみ）。' ;;
+        zh:vless_enc_rollback_failed) echo '原生加密回滚失败 (rollback failed)；恢复副本保留在：%s' ;;
+        en:vless_enc_rollback_failed) echo 'Native-encryption rollback failed; recovery backup kept at: %s' ;;
+        ru:vless_enc_rollback_failed) echo 'Откат нативного шифрования не выполнен (rollback failed); резервная копия для восстановления сохранена: %s' ;;
+        fa:vless_enc_rollback_failed) echo 'بازگشت رمزگذاری بومی ناموفق بود (rollback failed)؛ نسخه پشتیبان بازیابی در اینجا نگه داشته شد: %s' ;;
+        zh-tw:vless_enc_rollback_failed) echo '原生加密回滾失敗 (rollback failed)；恢復副本保留在：%s' ;;
+        ja:vless_enc_rollback_failed) echo 'ネイティブ暗号化のロールバックに失敗しました (rollback failed)。回復用バックアップを保持しています：%s' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -13309,6 +13315,59 @@ valid_port() {
     (( 10#$normalized >= 1 ))
 }
 
+# R4-22: generic EXIT-trap forwarder (same pattern as the SNI
+# _sni_auto_fwd_exit in src/11, but shared by any renderer that must
+# restore a caller's EXIT trap). A renderer cannot reinstall the
+# caller's EXIT trap directly in its RETURN trap: in a $( ) capture
+# subshell the restored trap would fire at subshell exit and run the
+# caller's cleanup while the caller is still using it (the L11
+# failure that once deleted the self-test tmp mid-run). The RETURN
+# trap therefore pushes the saved trap text onto _CDN_EXIT_STACK and
+# installs _cdn_fwd_exit, which decides at SHELL-EXIT time, when the
+# redirection is undone and stdout is the capture pipe again for $( )
+# but still a file/terminal for a plain subshell. The index is baked
+# into the installed trap body so sequential calls nest correctly: a
+# forwarder whose saved text is itself an earlier forwarder chains by
+# index (the case in _cdn_fwd_exit).
+_CDN_EXIT_STACK=()
+_CDN_EXIT_STACK_N=0
+_cdn_fwd_exit() {
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    trap - EXIT
+    [[ -n "$_idx" ]] || return 0
+    _t="${_CDN_EXIT_STACK[$_idx]:-}"
+    [[ -n "$_t" ]] || return 0
+    # A command-substitution subshell exits with stdout a pipe: the
+    # caller's EXIT action must not run there (its output would pollute
+    # the capture, and a cleanup action would delete the caller's temp
+    # state while the caller is still using it).
+    [[ ! -p /dev/stdout ]] || return 0
+    _c="${_t#trap -- }"
+    _c="${_c% *}"
+    # Chain explicitly through a nested forwarder with the rc preserved;
+    # other actions run exactly as saved (R3-15 double-eval pattern: a
+    # trap reinstalled during exit never re-fires, so execute it).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_cdn_fwd_exit 1' EXIT`), so the case must match the
+    # quoted form too; appending the rc after the closing quote still
+    # chains correctly through the double-eval below.
+    case "$_c" in
+        _cdn_fwd_exit\ *|"'_cdn_fwd_exit"\ *) _c="$_c $_rc" ;;
+    esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
+    (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
+    eval "eval $_c" || true
+}
+_cdn_install_fwd_exit() {
+    # $1 = _CDN_EXIT_STACK index of the saved caller EXIT trap.
+    trap "_cdn_fwd_exit $1" EXIT
+}
+
 valid_canonical_port() {
     local input="${1:-}"
     valid_port "$input" || return 1
@@ -14896,6 +14955,28 @@ wildcard_listen_address() {
     fi
 }
 
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -14912,6 +14993,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -14921,6 +15003,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -18159,6 +18242,22 @@ shortcut_write_state() {
     } > "$_tmp" || { rm -f -- "$_tmp"; SHORTCUT_ERR='write'; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chmod'; return 1; }
     chown root:root -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; SHORTCUT_ERR='chown'; return 1; }
+    # R1-10: a no-op rewrite must not touch the live state file. The
+    # mv below replaces the inode even when the bytes are identical,
+    # so a restore of an old backup (which has no .shortcut member)
+    # would unlink and recreate the live file -- and an ensure whose
+    # desired set already matches would do the same on every run.
+    # When the existing file already holds exactly these bytes with
+    # the required owner/mode, leave it alone.
+    if [[ -f "$_file" && ! -L "$_file" ]] && cmp -s -- "$_tmp" "$_file" 2>/dev/null; then
+        local _cur_mode='' _cur_owner=''
+        _cur_mode=$(stat -c %a "$_file" 2>/dev/null || true)
+        _cur_owner=$(stat -c %U:%G "$_file" 2>/dev/null || true)
+        if [[ "$_cur_mode" == 600 && "$_cur_owner" == root:root ]]; then
+            rm -f -- "$_tmp"
+            return 0
+        fi
+    fi
     # R14-F05-03: refuse a directory target: `mv tmp dir` succeeds
     # by moving the temp file inside the directory and returns 0,
     # while the state path itself stays a (still corrupt) directory.
@@ -20834,6 +20933,28 @@ host_has_usable_ipv6() {
     ip -6 addr show scope link 2>/dev/null | grep -q 'inet6 ' && return 0
     return 1
 }
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -20850,6 +20971,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -20859,6 +20981,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -20896,7 +21019,12 @@ clean_chain() {
             fi
             return 1
         fi
-        rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output")
+        # R2-21: an awk failure (nonzero exit, empty stdout) is NOT a
+        # verified "no owned rules": it must fail the clean, never
+        # break out of the loop as a fake success.
+        if ! rule=$(awk -v re="$owned_re" '$0 ~ re { sub(/^-A /,"-D "); print; exit }' <<< "$output"); then
+            return 1
+        fi
         [[ -n "$rule" ]] || break
         rule=${rule//\"/}
         read -r -a argv <<< "$rule"
@@ -20906,6 +21034,10 @@ clean_chain() {
 restore_one() {
     local file="$1" cmd="$2"
     [[ -s "$file" ]] || return 1
+    # R2-04 (GPT review): the only direct _iptables_probe_w call site
+    # outside _iptables_q/_iptables_do; gate the same identity rule
+    # before the probe executes $cmd.
+    _iptables_cmd_approved "$cmd" || return 1
     command -v "$cmd" >/dev/null 2>&1 || return 1
     grep -q '^\*' "$file" || return 1
     # P1-15: probe -w support separately from applying the real
@@ -21794,6 +21926,7 @@ _fw_restore_leg() {
     local _rb_ok=0 _rb_clamped='' _rb_src=''
     local _live_now='' _rb_foreign_ok=0
     local _clamp_i=0 _clamp_left='' _clamp_first=''
+    local _leg_input='' _leg_nat='' _leg_nat_err=''
     local -a _clamp_argv=( -j DROP -m comment --comment "A-Box-restore-clamp" )
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
@@ -21864,6 +21997,36 @@ _fw_restore_leg() {
             rm -f -- "$tmp"
             return 1
         }
+    elif [[ -s "$snapshot" ]]; then
+        # R2-15: the snapshot file is present but this leg's view of
+        # it is no longer valid (it passed the outer validation, or
+        # the view changed mid-run). The tmp='' clean-only path below
+        # would delete live A-Box rules with nothing to restore them
+        # from and report success. Refuse when live A-Box rules exist
+        # (mirroring the outer D1 gate, for both chains this leg
+        # cleans); proceed clean-only only when there is nothing live
+        # to lose. A failed live query is itself a refusal.
+        _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+            echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
+            return 1
+        }
+        if [[ "$_leg_input" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box rules exist; refusing to delete." >&2
+            return 1
+        fi
+        _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
+            _leg_nat_err=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>&1 >/dev/null || true)
+            if printf '%s' "$_leg_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+                _leg_nat=''
+            else
+                echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
+                return 1
+            fi
+        }
+        if [[ "$_leg_nat" == *'A-Box-'* ]]; then
+            echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box NAT rules exist; refusing to delete." >&2
+            return 1
+        fi
     fi
 
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
@@ -21904,19 +22067,25 @@ _fw_restore_leg() {
         for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
             _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
         done
-        _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
+        # R2-20: the verification query failing must NOT return here:
+        # the final policy is already in place but unverified, and a
+        # bare return would leave an unverified final ACCEPT. Fall
+        # through to the failure path below (rollback to the
+        # DROP-clamped backup) instead. A clamp the query PROVES is
+        # still present keeps the old behaviour (return 1, clamp kept,
+        # loud message) -- the control variant depends on it.
+        if ! _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null); then
             echo "A-Box firewall restore: $cmd could not verify the temporary clamp rule is gone; check manually." >&2
-            return 1
-        }
-        if grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
+        elif grep -q 'A-Box-restore-clamp' <<< "$_clamp_left"; then
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
             return 1
+        else
+            if [[ -n "$tmp" ]]; then
+                rm -f -- "$tmp" || return 1
+            fi
+            rm -f -- "$backup" || return 1
+            return 0
         fi
-        if [[ -n "$tmp" ]]; then
-            rm -f -- "$tmp" || return 1
-        fi
-        rm -f -- "$backup" || return 1
-        return 0
     fi
 
     # R16-F06-01: the clean above may already have deleted the A-Box
@@ -22309,6 +22478,15 @@ _snapshot_has_header() {
     return "$_rc"
 }
 
+# R2-26: a raw *-save dump is complete only when EVERY table section is
+# COMMIT-terminated. A single COMMIT anywhere is not enough: a dump
+# truncated after the first table's COMMIT would otherwise publish a
+# snapshot missing the later tables' rules. An empty dump (no table at
+# all) is incomplete too.
+_iptables_save_complete() {
+    awk '/^\*/ { if (pending) exit 1; pending=1; next } /^COMMIT$/ { pending=0; committed=1; next } END { exit !(committed && !pending) }' "$1"
+}
+
 save_firewall_rules() {
     local tmp4 tmp6 backend target target4="$ABOX_DIR/iptables.v4" target6="$ABOX_DIR/iptables.v6"
     local backup4='' backup6='' restore_failed=0 _hrc=0 _h4=0 _h6=0
@@ -22321,6 +22499,18 @@ save_firewall_rules() {
         ufw|firewalld)
             remove_abox_firewall_persistence || return 1
             return 0
+            ;;
+        iptables)
+            ;;
+        *)
+            # R2-29: the probe's contract is only ufw / firewalld /
+            # nftables-unsupported / iptables. An empty or unknown
+            # successful output is not a native backend: falling
+            # through would run the native save and publish snapshots
+            # from an unclassified probe. Reject it, leaving the old
+            # persistence untouched.
+            msg "${RED}A-Box firewall save: unsupported firewall backend: ${backend:-<empty>}${NC}" >&2
+            return 1
             ;;
     esac
     command -v iptables-save >/dev/null 2>&1 || return 1
@@ -22349,10 +22539,18 @@ save_firewall_rules() {
     tmp4=$(mktemp "$ABOX_DIR/.iptables.v4.XXXXXX") || { rm -f -- "$backup4" "$backup6"; return 1; }
     tmp6=$(mktemp "$ABOX_DIR/.iptables.v6.XXXXXX") || { rm -f -- "$tmp4" "$backup4" "$backup6"; return 1; }
     iptables-save > "${tmp4}.all" 2>/dev/null || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
+    # R2-26: a zero exit code does not prove the dump is complete: a
+    # truncated save (header only, no COMMIT) extracts to an empty
+    # snapshot, which the publish phase below would mistake for "no
+    # rules" and use to delete the previously good snapshot. Reject an
+    # incomplete raw dump here, before any publish, keeping the old pair.
+    _iptables_save_complete "${tmp4}.all" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     extract_abox_iptables_rules "${tmp4}.all" all 1 > "$tmp4" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     rm -f "${tmp4}.all"
     if command -v ip6tables-save >/dev/null 2>&1; then
         if ip6tables-save > "${tmp6}.all" 2>/dev/null; then
+            # R2-26: same completeness check as the v4 dump above.
+            _iptables_save_complete "${tmp6}.all" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             extract_abox_iptables_rules "${tmp6}.all" all 1 > "$tmp6" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             rm -f "${tmp6}.all"
         elif ! host_has_usable_ipv6; then
@@ -23588,12 +23786,30 @@ apply_native_firewall_rules_from_state() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec failed=0 _orc=0 _rrc=0 backend_out=''
+    # R2-34: capture the replay input now (before the probe, which is
+    # when the file can be swapped or truncated under us). After the
+    # loop, the input must be unchanged and every expected record must
+    # have been processed; a mid-read truncation looks like EOF and
+    # would otherwise report success with work unapplied.
+    local _replay_total=0 _replay_done=0 _replay_sha='' _replay_sha_now=''
+    _replay_total=$(grep -c . "$ABOX_FW_STATE" 2>/dev/null || echo 0)
+    _replay_sha=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
     # R5-12: a failed backend probe prints nothing, so the old text-only
     # test passed an empty string through this gate. Require rc 0 too.
     backend_out=$(firewall_backend 2>/dev/null) || return 1
     [[ -n "$backend_out" && "$backend_out" != 'nftables-unsupported' ]] || return 1
+    # R2-34: the loop input is opened by the `done < file` redirect; a
+    # file swapped for a directory (or removed) after validation would
+    # make `read` fail and, under set -u, abort the subshell instead of
+    # failing cleanly. Re-check the input is still a regular file
+    # immediately before the loop.
+    if [[ ! -f "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]]; then
+        echo "A-Box firewall replay: state file is no longer a regular file; refusing to replay." >&2
+        return 1
+    fi
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
+        _replay_done=$(( _replay_done + 1 ))
         # M3-B2 (P1-7): a record belongs to exactly one backend. Restoring
         # a firewalld record while ufw is selected (or vice versa) would
         # apply the rule to another manager and still report success.
@@ -23634,7 +23850,7 @@ apply_native_firewall_rules_from_state() {
                 elif (( _orc == 2 )); then
                     # R3C6-06: unknown UFW state; never mutate on a blind "absent".
                     failed=1; continue
-                else
+                elif (( _orc == 1 )); then
                     ufw_rule_exists "$spec" "$proto"; _rrc=$?
                     if (( _rrc == 0 )); then
                         # A foreign equivalent rule must never be adopted as A-Box-owned.
@@ -23642,14 +23858,31 @@ apply_native_firewall_rules_from_state() {
                         continue
                     elif (( _rrc == 2 )); then
                         failed=1; continue
-                    else
+                    elif (( _rrc == 1 )); then
                         ufw allow proto "$proto" from any to any port "$spec" comment "A-Box-${spec}-${proto}" >/dev/null 2>&1 || { failed=1; continue; }
                         # 03d-M02: first creation must verify ALL
                         # families, not just any: a single surviving
                         # family must not count as success, or the
                         # deleted counterpart is never replenished.
-                        _ufw_owned_families_complete "$spec" "$proto" || { failed=1; continue; }
+                        if ! _ufw_owned_families_complete "$spec" "$proto"; then
+                            # R2-32(e): both families were absent before
+                            # this allow, so the only owned rule is the
+                            # partial add just made: reverse it instead
+                            # of leaving a half-created rule live while
+                            # reporting failure.
+                            ufw_delete_owned_rules "$spec" "$proto" >/dev/null 2>&1 || true
+                            failed=1; continue
+                        fi
+                    else
+                        # R2-32(c/d): an unexpected query status (not
+                        # 0/1/2) must not flow through the absent branch
+                        # into a successful allow.
+                        failed=1; continue
                     fi
+                else
+                    # R2-32(c/d): same for the owned query: only a
+                    # confirmed absence (rc 1) may reach the allow.
+                    failed=1; continue
                 fi
                 ;;
             firewalld)
@@ -23678,6 +23911,21 @@ apply_native_firewall_rules_from_state() {
             *) failed=1 ;;
         esac
     done < "$ABOX_FW_STATE"
+    # R2-34: the `(( failed == 0 ))` verdict below never checked
+    # whether the loop actually read every record. A mid-read
+    # truncation looks like EOF (zero more iterations, failed stays 0)
+    # and an incomplete replay reports success. Fail when the input
+    # changed under the loop or fewer records were processed than the
+    # validated input held.
+    if (( _replay_done != _replay_total )); then
+        echo "A-Box firewall replay: only ${_replay_done} of ${_replay_total} state records were processed; refusing to report success." >&2
+        failed=1
+    fi
+    _replay_sha_now=$(sha256sum "$ABOX_FW_STATE" 2>/dev/null | awk '{print $1}')
+    if [[ "$_replay_sha_now" != "$_replay_sha" ]]; then
+        echo "A-Box firewall replay: state file changed during replay; refusing to report success." >&2
+        failed=1
+    fi
     (( failed == 0 ))
 }
 
@@ -24057,11 +24305,18 @@ allowPort() {
     # name on the v4 slot / vice versa) must fail before any mutation:
     # otherwise every "v6" query silently runs against the v4 table.
     _iptables_family_ok || die "$(tprintf fw2_ipt_family "${spec}/${type}")"
-    # R3C6-08: when the host has IPv6, the v6 rule is required, not
-    # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
+    # R3C6-08 + R2-09a/b: when the host has IPv6, the v6 rule is required,
+    # not optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
     # and reporting success with the port still unreachable over v6.
-    if has_ipv6; then
+    # The requirement is evaluated ONCE, from the OBJECTIVE check
+    # host_has_usable_ipv6 -- not the preference-aware has_ipv6 (a
+    # .ip-pref=ipv4 host still receives v6 traffic when it holds v6
+    # addresses, and a probe that flips false mid-call must not drop
+    # the v6 leg after the v4 rule was already installed).
+    local _v6_required=0
+    if host_has_usable_ipv6; then _v6_required=1; fi
+    if (( _v6_required == 1 )); then
         command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
         _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
     fi
@@ -24082,8 +24337,10 @@ allowPort() {
     # change) must fail the function, like the pre-check above -- never
     # silently skip v6 and report success with the port still
     # unreachable over v6. A v6 failure after the v4 insert rolls the
-    # v4 rule back instead of dying with the port half-open.
-    if has_ipv6; then
+    # v4 rule back instead of dying with the port half-open. The
+    # requirement is the single evaluation above (R2-09b): re-asking
+    # the probe here let a flipped answer drop the v6 leg.
+    if (( _v6_required == 1 )); then
         if ! _allowport_ipt_apply_v6 "$spec" "$type"; then
             if (( _v4_added == 1 )); then
                 if ! _iptables_delete_owned_rule "$IPT" "$type" "$spec" >/dev/null 2>&1; then
@@ -30477,6 +30734,28 @@ has_ipv6() { local _p; _p=$(read_ip_pref 2>/dev/null || printf dual); [[ "$_p" =
 # command exists since 1.4.20; pre-1.4.20 systems lack it. All callers use
 # this helper so very old systems degrade gracefully instead of failing
 # on an unrecognized option.
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
@@ -30493,6 +30772,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -30502,6 +30782,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -32296,7 +32577,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask
+    local tmp_out _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -32307,16 +32589,56 @@ abox_render_xhttp_cdn_inbound() {
     if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
         port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
     fi
-    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: install the interruption traps BEFORE creating any temp
+    # file, so a TERM landing in the creation window cannot leak one.
+    # The trap bodies use ${var:-} guards, so they are safe before
+    # tmp_out / the snapshots exist. The EXIT trap removes the temps
+    # and runs the caller's saved EXIT action through the _cdn_fwd_exit
+    # forwarder (src/03: it skips in a $( ) capture subshell, where
+    # stdout is a pipe, and executes at a real shell exit); the RETURN
+    # trap clears the EXIT trap, installs the forwarder for normal
+    # return, and reinstalls the caller's RETURN trap (a RETURN trap
+    # only fires on a function return, so restoring it here cannot fire
+    # it early). The caller's INT/TERM traps are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    # R4-20: bind the published inbound to the validated bytes. The
+    # inbound used to publish only the cert/key PATH strings, so a
+    # later swap of the files changed the served bytes without any
+    # re-validation (the check and the use held no shared content
+    # identity). Snapshot FIRST: copy the files to protected (0600)
+    # temp files, validate the SNAPSHOT pair, and render from the
+    # snapshots with jq --rawfile. That closes three gaps at once:
+    # (1) a swap between validation and the read can no longer publish
+    # unvalidated content -- the validated bytes and the rendered
+    # bytes are the same snapshot; (2) the private key never appears
+    # in jq's argv (process inspection / tracing); (3) --rawfile
+    # preserves the exact bytes (a $(cat) read would strip trailing
+    # newlines). The published artifact then carries the validated
+    # generation and no later path swap can change what is served.
+    # The files are read here, not by Xray at load time. The snapshots
+    # hold private-key material: they are removed by the traps above
+    # on every exit path and explicitly after a successful install.
+    cert_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
+    cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
+    [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_snap" "$key_snap"; then
+        printf 'xhttp-cdn: certificate validation failed for %s / %s\n' "$cert" "$key" >&2
+        return 1
+    fi
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
         --arg listen "$listen" \
         --argjson port "$((10#$port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
-        --arg cert "$cert" \
-        --arg key "$key" \
+        --rawfile cert_pem "$cert_snap" \
+        --rawfile key_pem "$key_snap" \
         --arg path "$path" \
         --arg alpn "$alpn" \
         '{
@@ -32325,7 +32647,7 @@ abox_render_xhttp_cdn_inbound() {
           streamSettings:{
             network:"xhttp", security:"tls",
             xhttpSettings:{mode:"packet-up", path:$path},
-            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+            tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
@@ -32334,6 +32656,9 @@ abox_render_xhttp_cdn_inbound() {
     [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    # Snapshots hold private-key material: remove them now (the traps
+    # above also remove them on every other exit path).
+    rm -f -- "$cert_snap" "$key_snap" 2>/dev/null || true
     umask "$_umask"
     return 0
 }
@@ -32552,6 +32877,25 @@ _vless_enc_build_inbounds() { # $1 = live config path
     jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
 }
 
+# Restore the pre-apply live config from a backup file (R5-07/R5-09).
+# On copy failure the backup is KEPT and an explicit rollback-failed
+# message names its path, so the caller never silently discards the only
+# byte-correct recovery copy. Returns 0 when the live config is restored
+# (backup removed), 1 otherwise.
+_vless_enc_restore_bak() { # $1=bak $2=cfg
+    local _bak="$1" _cfg="$2"
+    if [[ ! -f "$_bak" || -L "$_bak" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "${_bak:-unknown}")${NC}"
+        return 1
+    fi
+    if ! cp -a -- "$_bak" "$_cfg"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
+    rm -f -- "$_bak"
+    return 0
+}
+
 # Merge a JSON array of ENC inbounds into the live Xray config
 # (replacing any existing vision-enc/xhttp-enc entries), validate with
 # the core, and restart. $1 = config path, $2 = JSON array file.
@@ -32583,19 +32927,24 @@ _vless_enc_apply_inbounds() {
     fi
     rm -f -- "$_strip_file"
     if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
-        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
-    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1; }
     rm -f -- "$_tmp"
     # The service runs as abox-xray: a root:root 600 config is
     # unreadable to it (permission denied on start). Restore the
     # runtime read permission the deploy step sets; on failure put
     # the old (readable) config back.
     if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
-        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+    fi
+    # R5-07: the backup must survive until the restart is known good.
+    # The old code deleted it before restarting, so a restart failure
+    # left the new config on disk with no recovery copy.
+    if ! restart_service_soft xray >/dev/null 2>&1; then
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
     fi
     rm -f -- "$_bak"
-    restart_service_soft xray >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -32613,14 +32962,35 @@ _vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_mi
     local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc
     [[ "$_p" =~ ^[0-9]+$ ]] || return 1
     (( 10#$_p >= 1 && 10#$_p <= 65535 )) || return 1
-    [[ "$_p" != "$_peer" ]] || return 1
+    # R5-06: the peer comparison must be NUMERIC, not a string
+    # comparison: a saved "0443" and a peer "443" are the same port,
+    # and a string check would keep the pair identical. An empty peer
+    # (only one ENC port saved) has nothing to collide with, so it
+    # skips the check; a non-empty non-numeric peer is corrupt and
+    # forces a reselect.
+    if [[ -n "$_peer" ]]; then
+        [[ "$_peer" =~ ^[0-9]+$ ]] || return 1
+        (( 10#$_p != 10#$_peer )) || return 1
+    fi
     [[ "$_cfg_missing" == 1 ]] && return 0
     [[ "$_strip_ok" == 1 ]] || return 1
     # A port already used by a NON-ENC inbound collides. The ENC
     # inbounds themselves are excluded: on a re-enable the saved ports
     # ARE the existing vision-enc/xhttp-enc ports, and keeping them is
     # the stable outcome (r5-01); the merge replaces them in place.
-    jq -e --argjson p "$_p" 'any(.inbounds[]?; .port == $p and .tag != "vision-enc" and .tag != "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1
+    # R5-06: a live .port is not always a JSON number. Xray also
+    # accepts a string port ("8443") and a range string ("8443-8445");
+    # a plain `.port == $p` never equals either, so both collisions
+    # were missed. Compare numerically across all three shapes.
+    jq -e --argjson p "$_p" '
+        any(.inbounds[]?;
+            .tag != "vision-enc" and .tag != "xhttp-enc" and (
+                (.port | type == "number" and . == $p) or
+                (.port | type == "string" and test("^[0-9]+$") and tonumber == $p) or
+                (.port | type == "string" and test("^[0-9]+-[0-9]+$") and
+                    ((split("-") | map(tonumber)) as [$a, $b] |
+                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max)))
+            ))' <<< "$_stripped" >/dev/null 2>&1
     _jrc=$?
     case "$_jrc" in
         0) return 1 ;;  # a live inbound already uses this port
@@ -32705,6 +33075,26 @@ allow_enc_tcp_if_present() {
     ( allowPort "$_port" tcp )       # last command: keep its exit code
 }
 
+# Roll back a partially applied enable (R5-13/R5-14/R5-17): undo the
+# firewall rules already added for the given ports, restore the
+# pre-apply live config from the snapshot, and restart so the running
+# service matches the restored file. Always returns 0: the caller's
+# original failure code is preserved by the caller, and a failed undo
+# must not mask it. A snapshot whose restore fails is kept by
+# _vless_enc_restore_bak with an explicit rollback-failed message.
+_vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
+    local _bak="$1"; shift
+    local _p
+    for _p in "$@"; do
+        [[ -n "$_p" ]] && remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1 || true
+    done
+    if [[ -n "$_bak" && -f "$_bak" ]]; then
+        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || true
+        restart_service_soft xray >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
 # .env flag + registries + subscription refresh. Prints the enabled
 # ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
@@ -32743,36 +33133,48 @@ vless_enc_enable() {
     fi
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    # R5-13/R5-14/R5-17: snapshot the live config BEFORE the apply, so
+    # any failure after the apply (readiness, firewall, finalization)
+    # can roll the applied config back. The apply keeps its own
+    # internal backup for failures inside the apply itself.
+    local _enc_bak='' _enc_rc=0
+    local -a _allowed_ports=()
+    _enc_bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || { rm -f -- "$_arr_file"; return 1; }
+    cp -a -- "$XRAY_SLOT_CFG" "$_enc_bak" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
     rm -f -- "$_arr_file"
     # R5-10: readiness gate, before any firewall opening or success
     # message: each built ENC port must be listening, owned by xray.
     local _ready_ports=()
     (( _has_vision_enc == 1 )) && _ready_ports+=("${VLESS_ENC_PORT:-}")
     (( _has_xhttp_enc == 1 )) && _ready_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
-    _vless_enc_ready "${_ready_ports[@]}" || return 1
+    _vless_enc_ready "${_ready_ports[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Firewall: TCP on the ENC ports actually built. A failure is no
     # longer best-effort: it returns non-zero and the success message
-    # below is never printed.
+    # below is never printed. A failure after the first port was
+    # allowed rolls that port's rule back too (R5-13 keeps the
+    # caller's exit code, e.g. 37).
     if (( _has_vision_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_PORT:-}")
     fi
     if (( _has_xhttp_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
     fi
     # R5-18: durable state, registry and publication failures are no
     # longer best-effort: any of them fails the enable.
     VLESS_ENC='1'
-    env_set_value VLESS_ENC '1' || return 1
-    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || return 1
-    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    env_set_value VLESS_ENC '1' || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
     local _t=''
     for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || return 1
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     done
-    refresh_subscription_after_deploy || return 1
+    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -32788,6 +33190,7 @@ vless_enc_enable() {
     else
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
+    rm -f -- "$_enc_bak"
     return 0
 }
 
@@ -32808,6 +33211,18 @@ vless_enc_disable() {
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
+    # R5-04/R5-16(A)/R5-17: disable must revoke the firewall rules the
+    # enable added for the saved ENC ports. Only numeric in-range ports
+    # are attempted (a stale non-numeric saved port names no rule the
+    # allow path could have opened); a failed removal refuses the
+    # disable instead of claiming it.
+    local _dp=''
+    for _dp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
+        [[ -n "$_dp" ]] || continue
+        [[ "$_dp" =~ ^[0-9]+$ ]] || continue
+        (( 10#$_dp >= 1 && 10#$_dp <= 65535 )) || continue
+        remove_abox_native_firewall_rule "$_dp" tcp || return 1
+    done
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
@@ -34595,6 +35010,63 @@ _tx_family_config_archive_member() {
     esac
 }
 
+# R1-19: live path of a family's service unit, by init system.
+# Mirrors the unit entries core_family_paths reports for the family.
+_tx_family_unit_path() {
+    local init
+    init=$(effective_init_system 2>/dev/null || printf 'systemd')
+    case "$1" in
+        xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
+        sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
+        hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# R1-19: does the pinned archive carry this member (either spelling)?
+_tx_archive_has_member() {
+    local _list
+    _list=$(tar -tzf "$1" 2>/dev/null) || return 1
+    grep -Fxq "$2" <<< "$_list" || grep -Fxq "./$2" <<< "$_list"
+}
+
+# R1-19: has this family's service unit ALREADY been restored from the
+# pinned backup (byte-identical to the archived member)? Config
+# equality alone is not a restore-complete predicate: a restore that
+# writes configs but leaves the unit absent must not be reported
+# complete. rc 0 = unit restored (or the archive carries no unit
+# member for this family -- a backup may predate it), 1 = not
+# restored, 2 = unknown family/init.
+_tx_family_unit_matches_backup() {
+    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0
+    unit=$(_tx_family_unit_path "$srv") || return 2
+    member="root${unit}"
+    [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
+    _tx_archive_has_member "$pinned_archive" "$member" || return 0
+    [[ -f "$unit" && ! -L "$unit" ]] || return 1
+    work=$(mktemp -d /tmp/A-Box-tx-compare.XXXXXX) || return 1
+    tar -xzf "$pinned_archive" -C "$work" 2>/dev/null
+    _tries=0
+    while (( _tries < 5 )); do
+        if [[ -f "$work/$member" && ! -L "$work/$member" ]]; then
+            archived="$work/$member"
+            break
+        elif [[ -f "$work/./$member" && ! -L "$work/./$member" ]]; then
+            archived="$work/./$member"
+            break
+        fi
+        _tries=$(( _tries + 1 ))
+        sleep 0.1
+    done
+    if [[ -z "$archived" ]]; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if cmp -s -- "$unit" "$archived"; then rm -rf -- "$work"; return 0; fi
+    rm -rf -- "$work"
+    return 1
+}
+
 # F3 Q8: cheap, side-effect-free preflight, run AFTER the backup is
 # pinned and BEFORE the first destructive step (stop).
 #  (1) The pinned archive must list meta/services.state, the member
@@ -34606,6 +35078,25 @@ _tx_family_config_archive_member() {
 #      preflight remove_core_family_force runs, so a remove failure
 #      that used to abort AFTER services were stopped now aborts
 #      BEFORE them. A missing path is fine (nothing to remove).
+# R1-21d: re-verify a PINNED archive against its pinned sidecars.
+# verify_backup_restorable checks the shared backup when the pin is
+# created; a resume reuses the pin, and the pin may have been rebuilt
+# since (a flipped config byte with a refreshed inner manifest still
+# fails the outer checksum/hmac). Same gates, run against the pin
+# itself -- no re-pinning, no re-read of the shared backup path.
+_tx_reverify_pinned_archive() {
+    local _pinned_archive="${1:-}" _key_file="${2:-}"
+    [[ -n "$_pinned_archive" && -f "$_pinned_archive" && ! -L "$_pinned_archive" ]] || return 1
+    backup_checksum_verify "$_pinned_archive" "${_pinned_archive}.sha256" || return 1
+    if [[ -n "$_key_file" ]]; then
+        backup_auth_verify_with_key_file "$_pinned_archive" "${_pinned_archive}.hmac" "$_key_file" || return 1
+    else
+        backup_auth_verify "$_pinned_archive" "${_pinned_archive}.hmac" || return 1
+    fi
+    validate_backup_archive "$_pinned_archive" || return 1
+    return 0
+}
+
 # A family config member is deliberately NOT required: a legitimate
 # pre-deployment backup may predate the family (L8's empty backups
 # prove it), and restore tolerates a missing family. Returns 0 when
@@ -34689,6 +35180,39 @@ _tx_resume_cleanup_only() {
     local _pinned_dir="$1" _pinned_archive="$2"
     local _tx_tmp="${ABOX_DEPLOY_TX_TMP:-}" _eph="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    local _srv _mrc _member=''
+    # R1-19: this is the choke point for the 'rollback: complete'
+    # verdict, reached both from the config-match dispatch and from
+    # the `last_stage == restored` dispatch (which skips that check).
+    # Verify every target family before the pin is deleted: the unit
+    # must match when the archive carries one, and the config must
+    # match when the archive carries one. A member the archive does
+    # not carry imposes no requirement (a backup may predate the
+    # family). On failure the bundle is retained and no complete is
+    # written.
+    for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
+        _tx_family_unit_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc != 0 )); then
+            msg "${RED}[!] Rollback resume refused: ${_srv} unit not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+        _tx_family_config_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc == 0 )); then
+            :
+        elif (( _mrc == 1 )); then
+            _member=$(_tx_family_config_archive_member "$_srv" 2>/dev/null || true)
+            if [[ -n "$_member" ]] && _tx_archive_has_member "$_pinned_archive" "$_member"; then
+                msg "${RED}[!] Rollback resume refused: ${_srv} config not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+                _rollback_record_abort 'resume-verify' 1
+                return 1
+            fi
+        else
+            msg "${RED}[!] Rollback resume refused: cannot verify ${_srv} config against the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+    done
     # The files are restored, but services the snapshot marks active
     # may still be down: a stop-services abort can leave a partial
     # stop, and the restore's own restart never ran in that case.
@@ -34828,7 +35352,7 @@ _tx_state_has_unresolved_rollback() {
 # stage, and stops: there is no second retry.
 _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0
+    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
     # R1-22: the wrapper records the `retry:` line before calling this
     # function. A resume that cannot find its own record refuses
@@ -34848,12 +35372,18 @@ _tx_resume_run() {
         return "$_rrc"
     fi
     for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
-        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _mrc=$?
-        case "$_mrc" in
-            0) _any_restored=1 ;;
-            1) _any_not=1 ;;
-            *) _unknown=1 ;;
-        esac
+        # R1-19: a family counts as restored only when BOTH its config
+        # and its unit match the pinned backup -- config equality
+        # alone is not a restore-complete predicate.
+        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _cfg_rc=$?
+        _tx_family_unit_matches_backup "$_srv" "$pinned_archive"; _unit_rc=$?
+        if [[ "$_cfg_rc" == 0 && "$_unit_rc" == 0 ]]; then
+            _any_restored=1
+        elif [[ "$_cfg_rc" == 1 || "$_unit_rc" == 1 ]]; then
+            _any_not=1
+        else
+            _unknown=1
+        fi
     done
     if (( _unknown == 1 )); then
         msg "${RED}[!] Rollback resume refused: cannot verify a target family against the pinned backup. Recovery bundle retained: $pinned_archive${NC}" >&2
@@ -34974,6 +35504,19 @@ deployment_transaction_rollback_inner() {
         msg "${RED}[!] Rollback aborted: the retained recovery bundle is incomplete: ${_pinned_archive:-missing}.${NC}" >&2
         _rollback_record_abort 'pinned-incomplete' 1
         return 1
+    fi
+    # R1-21d: a serial retry reuses the pin established by the first
+    # attempt -- re-verify it against its pinned sidecars BEFORE any
+    # destructive step. A pin rebuilt since (flipped bytes, refreshed
+    # inner manifest, original outer sidecars) must abort here, while
+    # services still run, not at the restore's own verify after stop
+    # + removal.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" == 1 ]]; then
+        if ! _tx_reverify_pinned_archive "$_pinned_archive" "$tx_key_file"; then
+            msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'pinned-verify' 1
+            return 1
+        fi
     fi
     # F3: record the bundle/snapshot context for a later serial retry
     # (same or later process) and for the B1 orphan report.
@@ -56552,7 +57095,14 @@ _nsni_apply() {
             return 1
         fi
     fi
-    if is_service_running "$core" 2>/dev/null; then
+    # R3-26: gate the restart on the RECORDED _was_running, not a fresh
+    # is_service_running. A service that was running at entry and died
+    # mid-flight (e.g. the permission step stopped it) must be
+    # restarted and verified before the new SNI is published; a fresh
+    # check skips the whole block and reports success with the service
+    # down and the new link published. A service stopped at entry stays
+    # stopped (no start), as before.
+    if (( _was_running == 1 )); then
         # C-3 (Gemini): restart through restart_service_soft (daemon-reload
         # + restart + is-active check + ownership record) and confirm the
         # process is actually alive with ensure_service_running_soft (PID
@@ -62035,7 +62585,13 @@ sni_probe_domain() {
         "https://${domain}/" 2>/dev/null) || return 0
     IFS=$'\t' read -r code _t_connect t_app t_start t_total http_version remote_ip <<< "$metrics"
     [[ "$remote_ip" == "$target_ip" ]] || return 0
-    [[ "$t_app" =~ ^[0-9.]+$ ]] || return 0
+    # R3-08: the time fields must be strict decimals. `^[0-9.]+$`
+    # accepts "0.030.1", and awk's numeric conversion silently takes
+    # the leading prefix (0.030), so a malformed measurement became
+    # usable raw evidence. Validate every time the row emits.
+    [[ "$t_app" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+    [[ "$t_start" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+    [[ "$t_total" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
     awk -v v="$t_app" 'BEGIN{exit !(v>0)}' || return 0
     penalty=$(sni_domain_penalty "$domain")
     [[ "$http_version" == '2' || "$http_version" == '3' ]] || penalty=$((penalty + 350))
@@ -62289,6 +62845,52 @@ sni_build_diverse_candidate_pool() {
 #   ABOX_SNI_PROBE_BUDGET_S=<n>   wall-clock budget for batch probing (default 300)
 # Prints the selected SNI on stdout; diagnostics go to stderr. Returns 0 on
 # selection, 1 otherwise. Never writes config, restarts a service, or emits a link.
+# R3-14/L11 forwarding EXIT trap (see the L11 comment inside
+# sni_auto_select_default). In a subshell the RETURN trap cannot reinstall
+# the caller's EXIT trap directly: at RETURN time the caller may have
+# redirected the function's stdout to a file, so a `-p /dev/stdout` test
+# cannot tell a command-substitution subshell (capture) from a plain
+# subshell. The RETURN trap therefore installs _sni_auto_fwd_exit (via
+# _sni_auto_install_fwd_exit), which decides at SHELL-EXIT time, when the
+# redirection is undone and stdout is the capture pipe again for $( )
+# but still a file/terminal for a plain subshell. The saved trap text is
+# pushed onto _SNI_AUTO_EXIT_STACK (index baked into the installed trap
+# body) so sequential calls in one shell nest correctly: a forwarder
+# whose saved text is itself an earlier forwarder chains by index.
+_sni_auto_fwd_exit() {
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    trap - EXIT
+    [[ -n "$_idx" ]] || return 0
+    _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
+    [[ -n "$_t" ]] || return 0
+    # A command-substitution subshell exits with stdout a pipe: the
+    # caller's EXIT action must not run there (its output would pollute
+    # the capture, and a cleanup action would delete the caller's temp
+    # state while the caller is still using it).
+    [[ ! -p /dev/stdout ]] || return 0
+    _c="${_t#trap -- }"
+    _c="${_c% *}"
+    # Chain explicitly through a nested forwarder with the rc preserved;
+    # other actions run exactly as saved (R3-15 double-eval pattern).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_sni_auto_fwd_exit 1' EXIT`), so the case must match
+    # the quoted form too.
+    case "$_c" in
+        _sni_auto_fwd_exit\ *|"'_sni_auto_fwd_exit"\ *) _c="$_c $_rc" ;;
+    esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around it and restored before the eval.
+    case "$-" in *e*) _e=1; set +e;; esac
+    (exit "$_rc")
+    [[ -n "$_e" ]] && set -e
+    eval "eval $_c" || true
+}
+_sni_auto_install_fwd_exit() {
+    # $1 = _SNI_AUTO_EXIT_STACK index of the saved caller EXIT trap.
+    trap "_sni_auto_fwd_exit $1" EXIT
+}
 sni_auto_select_default() {
     local workdir seed pool candidates raw raw_sorted verified rotated
     local total selected='' tier explicit='' saved_sni='' saved_port='' saved_date='' saved_line=''
@@ -62345,26 +62947,62 @@ sni_auto_select_default() {
     # taken before the explicit cleanup, and restores the caller's
     # traps so nothing persists after this function returns. The EXIT
     # trap covers die()/exit inside a callee (e.g. sni_verify_raw_report).
-    local _sni_auto_caller_trap='' _sni_auto_caller_exit_trap='' _sni_auto_caller_int_trap='' _sni_auto_caller_term_trap=''
+    local _sni_auto_caller_trap='' _sni_auto_caller_exit_trap='' _sni_auto_caller_int_trap='' _sni_auto_caller_term_trap='' _sni_auto_job_pids=''
     _sni_auto_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_auto_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_auto_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
     _sni_auto_caller_trap=$(trap -p RETURN 2>/dev/null || true)
-    # L11: restore the caller's EXIT trap only in the main shell
-    # (BASHPID == $$). In a command-substitution subshell (BASHPID != $$,
-    # e.g. $(sni_auto_select_default) in pre_install_setup), re-installing
-    # it makes deployment_transaction_exit_abort fire at subshell exit;
-    # its rollback msg goes to stdout (msg has no >&2) and pollutes the
+    # L11: restore the caller's EXIT trap only when the restored trap
+    # cannot pollute a capture. In a command-substitution subshell
+    # (BASHPID != $$, e.g. $(sni_auto_select_default) in
+    # pre_install_setup), re-installing it makes
+    # deployment_transaction_exit_abort fire at subshell exit; its
+    # rollback msg goes to stdout (msg has no >&2) and pollutes the
     # captured SNI, so valid_sni fails although a candidate verified --
     # 11 consecutive main-menu failures vs 5 §7 passes (no transaction
     # trap there). A re-installed EXIT trap in a subshell can only fire
     # at subshell exit, never usefully, so skipping the restore there
     # loses nothing; the main shell keeps its transaction protection.
-    # Same hazard class as die()'s H-17 owner gate (a rollback hook must
-    # never run in a non-owner child shell); here the gate is the
-    # trap-agnostic main-shell check, since any stdout-printing caller
-    # EXIT trap would pollute the capture the same way.
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; if [[ "$BASHPID" == "$$" && -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
+    # R3-14: the gate must NOT be BASHPID == $$ alone. A plain
+    # subshell (BASHPID != $$, stdout a file/terminal, e.g. a caller
+    # that runs the selector directly inside `( )`) is not a capture:
+    # its EXIT trap is the caller's real cleanup and skipping the
+    # restore silently loses it. But the capture case cannot be told
+    # from a plain subshell at RETURN time: the caller may have
+    # redirected the function's stdout to a file, so `-p /dev/stdout`
+    # sees a file in BOTH cases (fx-sni-20261129 runs the selector
+    # inside $( ) with stdout to a file; restoring there fired the
+    # fixture's own EXIT cleanup at subshell exit and deleted its
+    # temp dir). So in a subshell the RETURN trap does NOT reinstall
+    # the caller's EXIT trap: it installs a FORWARDING EXIT trap
+    # (_sni_auto_fwd_exit, via _sni_auto_install_fwd_exit) that
+    # decides at SHELL-EXIT time, when the function's redirection is
+    # undone and stdout is the capture pipe again for $( ) but still
+    # a file/terminal for a plain subshell. The saved text is pushed
+    # onto _SNI_AUTO_EXIT_STACK (index embedded in the forwarder) so
+    # sequential calls in one shell nest correctly: each forwarder
+    # runs the text saved by its own call, which may itself be an
+    # earlier forwarder. The main shell restores exactly (no capture
+    # possible there). Same hazard class as die()'s H-17 owner gate
+    # (a rollback hook must never run in a non-owner child shell);
+    # here the gate is the trap-agnostic main-shell check, since any
+    # stdout-printing caller EXIT trap would pollute the capture the
+    # same way.
+    # R3-14 gate (self-test regression): in a subshell the forwarder
+    # is installed ONLY when the caller also has a RETURN, INT or
+    # TERM trap set in this shell. A subshell whose caller manages
+    # its lifecycle with a full trap suite (R3-14's parent:
+    # EXIT+INT+TERM+RETURN, all set inside that subshell) owns its
+    # EXIT trap and must keep it. A subshell that merely inherited a
+    # lone EXIT trap from an ancestor -- the self-test's SNI section
+    # subshell inheriting the top-level `rm -rf $tmp` cleanup -- must
+    # NOT fire it at section exit, or the main shell's temp state is
+    # deleted while the main shell is still using it. With only an
+    # EXIT trap inherited the old L11 behaviour (leave it cleared)
+    # is kept. For a $( ) capture the forwarder's pipe check is the
+    # backstop even when the gate holds (a deploy transaction sets
+    # INT/TERM too).
+    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then if [[ "$BASHPID" == "$$" ]]; then eval "$_sni_auto_caller_exit_trap"; else if [[ -n "${_sni_auto_caller_trap:-}" || -n "${_sni_auto_caller_int_trap:-}" || -n "${_sni_auto_caller_term_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_auto_caller_exit_trap"; _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"; fi; fi; fi; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
     # R3-15 (confirmed part): the EXIT trap must EXECUTE the saved caller
     # EXIT action, not merely reinstall it. A trap reinstalled during
     # exit never re-fires, so on die()/exit inside a callee (e.g. the
@@ -62379,9 +63017,9 @@ sni_auto_select_default() {
     # captures `local code=$?` at entry) would see success on a
     # failed exit. Capture $? first and restore it with (exit "$rc"),
     # the same idiom deployment_transaction_exit_abort uses.
-    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
-    trap 'trap - RETURN EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 130' INT
+    trap 'trap - RETURN EXIT INT TERM; kill ${_sni_auto_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then eval "$_sni_auto_caller_exit_trap"; fi; exit 143' TERM
 
     seed="$workdir/seed.txt"
     pool="$workdir/pool.txt"
@@ -62444,14 +63082,22 @@ sni_auto_select_default() {
                 while IFS= read -r domain; do
                     # Detach probe subshells from the terminal stdin so stray keystrokes
                     # during the long run cannot be consumed by them.
+                    # R3-14: record every probe PID. The batch/final `wait`
+                    # below and the cleanup traps must wait for/kill ONLY
+                    # these jobs: a bare `wait` (or `kill $(jobs -rp)`)
+                    # also waits for/kills caller-owned jobs (e.g. a
+                    # latch job the caller started before calling us),
+                    # which hangs the selector until the latch finishes
+                    # and lets our cleanup kill the caller's job.
                     sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
+                    _sni_auto_job_pids="${_sni_auto_job_pids:+$_sni_auto_job_pids }$!"
                     running=$((running + 1))
                     if (( running >= 8 )); then
-                        wait || true
+                        wait ${_sni_auto_job_pids:-} 2>/dev/null || true
                         running=0
                     fi
                 done < "$candidates"
-                wait || true
+                wait ${_sni_auto_job_pids:-} 2>/dev/null || true
                 if [[ -s "$raw" ]]; then
                     LC_ALL=C sort -t $'\t' -k1,1n -k2,2 "$raw" > "$raw_sorted" || { batch=$((batch + 1)); continue; }
                     # Deep verification is intentionally bounded to keep the install wizard usable.
@@ -62665,13 +63311,22 @@ run_builtin_sni_radar() {
     # clears the traps first so cleanup fires exactly once, then
     # re-installs the caller's EXIT trap so a caller cleanup still
     # runs on exit; INT/TERM exit 130/143 after cleanup.
-    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap=''
+    # R3-15同形 (follow-up check 1, 20261130): the EXIT trap below used
+    # to re-install the caller's EXIT trap with eval -- but a trap
+    # re-installed DURING exit never re-fires, so a die() mid-radar
+    # lost the caller's EXIT cleanup (fixture fx-b3-radar-exit.sh
+    # reproduces: caller marker 0 times). The EXIT trap now pushes the
+    # saved caller trap onto _SNI_AUTO_EXIT_STACK and EXECUTES it
+    # through _sni_auto_fwd_exit (R3-15 double-eval), like
+    # sni_auto_select_default. INT/TERM are unaffected: they reinstall
+    # before calling exit, so the reinstalled trap fires at exit.
+    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_job_pids=''
     _sni_radar_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_radar_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_radar_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
-    trap 'trap - EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi' EXIT
-    trap 'trap - EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 130' INT
-    trap 'trap - EXIT INT TERM; kill $(jobs -rp) 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 143' TERM
+    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc"; fi' EXIT
+    trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 130' INT
+    trap 'trap - EXIT INT TERM; kill ${_sni_radar_job_pids:-} 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then eval "$_sni_radar_caller_exit_trap"; fi; exit 143' TERM
     candidates="$workdir/candidates.txt"
     raw="$workdir/results.raw.tsv"
     raw_sorted="$workdir/results.raw.sorted.tsv"
@@ -62731,6 +63386,7 @@ run_builtin_sni_radar() {
     : > "$raw"
     while IFS= read -r domain; do
         sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
+        _sni_radar_job_pids="${_sni_radar_job_pids:+$_sni_radar_job_pids }$!"
         running=$((running + 1))
         processed=$((processed + 1))
         if (( running >= concurrency )); then
@@ -62750,7 +63406,7 @@ run_builtin_sni_radar() {
             printf '\r[*] Stage 1 progress: %d/%d queued | valid=%s' "$processed" "$total" "${valid_count:-0}" >&2
         fi
     done < "$candidates"
-    wait
+    wait ${_sni_radar_job_pids:-} 2>/dev/null || true
     valid_count=$(wc -l < "$raw" 2>/dev/null | tr -d ' ')
     printf '\r[*] Stage 1 progress: %d/%d tested | valid=%s\n' "$processed" "$total" "${valid_count:-0}" >&2
     if [[ ! -s "$raw" ]]; then
@@ -78261,7 +78917,7 @@ abox_render_xhttp_cdn_client() {
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
-    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN'
+    local tmp_out _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_client <domain> <out-json> [profile] [origin] [leaf-cert]\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
@@ -78296,6 +78952,18 @@ abox_render_xhttp_cdn_client() {
         *) printf 'xhttp-cdn: unknown profile: %s\n' "$profile" >&2; return 1 ;;
     esac
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: interruption cleanup -- same pattern as
+    # abox_render_xhttp_cdn_inbound, installed BEFORE the temp file is
+    # created so a TERM in the creation window cannot leak it. The EXIT
+    # trap removes the temp and runs the caller's saved EXIT action
+    # through the _cdn_fwd_exit forwarder (src/03); the RETURN trap
+    # clears it, installs the forwarder for normal return, and
+    # reinstalls the caller's RETURN trap. The caller's INT/TERM traps
+    # are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    trap 'trap - RETURN EXIT; rm -f -- "${tmp_out:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn-client.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
@@ -78330,10 +78998,19 @@ abox_render_xhttp_cdn_client() {
     # The link path segment is the URL-encoded path (only "/" is encoded;
     # the path validator above already excludes query/fragment characters).
     link_path="${path//\//%2F}"
+    # R4-17: the JSON pins the leaf (pinnedPeerCertSha256) but the
+    # standalone URI printed below carried no pin, so importing the
+    # URI alone silently dropped the pin requirement (fail-open
+    # export). Carry the same pin in the URI as pinSHA256 -- the
+    # codebase's established pin parameter (cf. the Hy2 share links)
+    # -- so the URI and the JSON enforce the same leaf. When there is
+    # no pin (cdn profile) no parameter is emitted.
+    local pin_param=''
+    [[ -n "$pin" ]] && pin_param="&pinSHA256=$pin"
     # R4-23(c): a failed final stdout write must propagate, not report
     # success with an undelivered link.
-    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up#%s\n' \
-        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$fragment" || return 1
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up%s#%s\n' \
+        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
     return 0
 }
 
@@ -84267,10 +84944,10 @@ EOF_SELFTEST_IPT
             || { echo 'FAIL: CDN direct pin must be 64 hex chars'; failures=$((failures + 1)); }
         jq -e '.outbounds[0].streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN direct client must carry no insecure fields'; failures=$((failures + 1)); }
-        case "$_cdn_direct_link" in
-            'vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN-DIRECT-ORIGIN-TEST') ;;
-            *) echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); ;;
-        esac
+        # R4-17: the direct link must carry the same pin as the JSON
+        # (pinSHA256, equal to the independently computed DER hash).
+        _cdn_direct_expected="vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up&pinSHA256=${_cdn_pin}#XHTTP-CDN-DIRECT-ORIGIN-TEST"
+        [[ "$_cdn_direct_link" == "$_cdn_direct_expected" ]] || { echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); }
         # Fail closed: cdn + pin request conflicts, unknown profile refused,
         # direct with a missing leaf file refused — none may publish a file.
         rm -f "$_cdn_tmp/refused.json"
@@ -84494,12 +85171,14 @@ Authentication: ML-KEM-768, Post-Quantum
     _enc_ok_xhttp_only=$(tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
     [[ "$_enc_ok_xhttp_only" == *'XHTTP-ENC'* && "$_enc_ok_xhttp_only" != *'Vision-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_xhttp_only must mention XHTTP-ENC only'; failures=$((failures + 1)); }
     # R5-02/R5-20: both new keys render in all six languages.
-    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver=''
+    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver='' _enc_new_rb=''
     for _enc_new_lang in zh en ru fa zh-tw ja; do
         _enc_new_xonly=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
         _enc_new_unver=$(ABOX_LANG="$_enc_new_lang" tr_msg vless_enc_status_unverified 2>/dev/null)
+        _enc_new_rb=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_failed /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
         [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_rb" && "$_enc_new_rb" == *'/tmp/A-Box-xray-enc-bak.TEST'* ]] || { echo "FAIL: vless_enc_rollback_failed must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }

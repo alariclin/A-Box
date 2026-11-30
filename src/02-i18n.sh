@@ -8081,6 +8081,18 @@ tr_msg() {
         ru:fw2_ufw_rb_fail) echo 'Не удалось откатить удаление в UFW; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
         fa:fw2_ufw_rb_fail) echo 'حذف بازگشتی UFW ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
         ja:fw2_ufw_rb_fail) echo 'UFW のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
+        zh:fw2_ipt_family) echo 'iptables/ip6tables 配置错误：v4 与 v6 工具指向了同一族，%s 未改动。' ;;
+        zh-tw:fw2_ipt_family) echo 'iptables/ip6tables 設定錯誤：v4 與 v6 工具指向了同一族，%s 未更動。' ;;
+        en:fw2_ipt_family) echo 'iptables/ip6tables misconfigured: the v4 and v6 tools point at the same family; %s was not changed.' ;;
+        ru:fw2_ipt_family) echo 'Ошибка настройки iptables/ip6tables: инструменты v4 и v6 указывают на одно семейство; %s не изменён.' ;;
+        fa:fw2_ipt_family) echo 'پیکربندی iptables/ip6tables نادرست است: ابزارهای v4 و v6 به یک خانواده اشاره می‌کنند؛ %s تغییر نکرد.' ;;
+        ja:fw2_ipt_family) echo 'iptables/ip6tables の設定が誤っています。v4 と v6 のツールが同じファミリーを指しています。%s は変更されていません。' ;;
+        zh:fw2_ipt_rb_fail) echo 'iptables 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ipt_rb_fail) echo 'iptables 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ipt_rb_fail) echo 'iptables rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ipt_rb_fail) echo 'Не удалось откатить удаление в iptables; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ipt_rb_fail) echo 'حذف بازگشتی iptables ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ipt_rb_fail) echo 'iptables のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
         zh:fw2_ufw_verify) echo 'UFW 规则后置归属验证失败: %s' ;;
         zh-tw:fw2_ufw_verify) echo 'UFW 規則後置歸屬驗證失敗: %s' ;;
         en:fw2_ufw_verify) echo 'The post-add UFW rule ownership verification failed: %s' ;;

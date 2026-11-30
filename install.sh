@@ -9678,6 +9678,18 @@ tr_msg() {
         ru:fw2_ufw_rb_fail) echo 'Не удалось откатить удаление в UFW; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
         fa:fw2_ufw_rb_fail) echo 'حذف بازگشتی UFW ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
         ja:fw2_ufw_rb_fail) echo 'UFW のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
+        zh:fw2_ipt_family) echo 'iptables/ip6tables 配置错误：v4 与 v6 工具指向了同一族，%s 未改动。' ;;
+        zh-tw:fw2_ipt_family) echo 'iptables/ip6tables 設定錯誤：v4 與 v6 工具指向了同一族，%s 未更動。' ;;
+        en:fw2_ipt_family) echo 'iptables/ip6tables misconfigured: the v4 and v6 tools point at the same family; %s was not changed.' ;;
+        ru:fw2_ipt_family) echo 'Ошибка настройки iptables/ip6tables: инструменты v4 и v6 указывают на одно семейство; %s не изменён.' ;;
+        fa:fw2_ipt_family) echo 'پیکربندی iptables/ip6tables نادرست است: ابزارهای v4 و v6 به یک خانواده اشاره می‌کنند؛ %s تغییر نکرد.' ;;
+        ja:fw2_ipt_family) echo 'iptables/ip6tables の設定が誤っています。v4 と v6 のツールが同じファミリーを指しています。%s は変更されていません。' ;;
+        zh:fw2_ipt_rb_fail) echo 'iptables 回滚删除失败，%s 的新增规则可能仍在，需手动核查。' ;;
+        zh-tw:fw2_ipt_rb_fail) echo 'iptables 回滾刪除失敗，%s 的新增規則可能仍在，需手動核查。' ;;
+        en:fw2_ipt_rb_fail) echo 'iptables rollback removal failed; the newly added rule(s) for %s may still be present; check manually.' ;;
+        ru:fw2_ipt_rb_fail) echo 'Не удалось откатить удаление в iptables; недавно добавленные правила для %s могут оставаться; проверьте вручную.' ;;
+        fa:fw2_ipt_rb_fail) echo 'حذف بازگشتی iptables ناموفق بود؛ قوانین تازه‌افزوده‌شده برای %s ممکن است هنوز موجود باشند؛ به‌صورت دستی بررسی کنید.' ;;
+        ja:fw2_ipt_rb_fail) echo 'iptables のロールバック削除に失敗しました。%s の新規ルールが残っている可能性があります。手動で確認してください。' ;;
         zh:fw2_ufw_verify) echo 'UFW 规则后置归属验证失败: %s' ;;
         zh-tw:fw2_ufw_verify) echo 'UFW 規則後置歸屬驗證失敗: %s' ;;
         en:fw2_ufw_verify) echo 'The post-add UFW rule ownership verification failed: %s' ;;
@@ -20986,10 +20998,17 @@ save_firewall_rules() {
 
 ufw_is_active() {
     command -v ufw >/dev/null 2>&1 || return 1
-    local out
-    out=$(LC_ALL=C ufw status 2>/dev/null || true)
-    [[ "$out" =~ Status: ]] || return 2
-    printf '%s\n' "$out" | awk 'tolower($0) ~ /^status:[ \t\r]*active/ { found=1 } END { exit !found }'
+    local out _rc _first
+    out=$(LC_ALL=C ufw status 2>/dev/null); _rc=$?
+    # M3-B2 (P1-6a/b): a failed query is UNKNOWN (rc 2), never "active"
+    # from its stdout and never "inactive" from an indeterminate text:
+    # rc 1 must mean "definitely inactive", so firewall_backend falls
+    # through to another backend only on a proven inactive UFW.
+    (( _rc == 0 )) || return 2
+    _first=$(printf '%s\n' "$out" | head -n 1)
+    if [[ "$_first" =~ ^Status:[[:space:]]*active ]]; then return 0; fi
+    if [[ "$_first" =~ ^Status:[[:space:]]*inactive ]]; then return 1; fi
+    return 2
 }
 
 nftables_native_rules_present() {
@@ -21522,7 +21541,10 @@ firewalld_zone_for_abox() {
         fi
         [[ -n "$zone" && "$zone" != 'no zone' ]] && { printf '%s\n' "$zone"; return 0; }
     fi
-    zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
+    # M3-B2 (P1-6c): a failed --get-default-zone is unknown, never its
+    # stdout: a failing query that still prints "public" must not be
+    # accepted as the zone.
+    if ! zone=$(firewall-cmd --get-default-zone 2>/dev/null); then return 1; fi
     [[ -n "$zone" && "$zone" != 'no zone' ]] || return 1
     printf '%s\n' "$zone"
 }
@@ -21955,22 +21977,35 @@ remove_abox_native_firewall_rule() {
             ;;
         iptables)
             (( _scope_given == 0 && _zone_given == 0 )) || return 1
-            local comment="A-Box-${spec}-${proto}" cmd check_rc
-            for cmd in "$IPT" "$IPT6"; do
-                [[ "$cmd" == "$IPT" || -x "$cmd" || -n "$(command -v "$cmd" 2>/dev/null)" ]] || continue
-                if [[ "$cmd" == "$IPT6" ]]; then
-                    # S27: binary missing: this script could not have built
-                    # v6 rules; skip (accepted narrow residue: the binary
-                    # was removed after the rules were built).
-                    command -v ip6tables >/dev/null 2>&1 || continue
-                    # S27: query failure (permission/lock/module) means v6
-                    # rules may still be present; never report success.
-                    # R4C6-03: excuse only when IPv6 is confirmed
-                    # unusable (kernel-disabled): then no v6 rules can
-                    # exist to delete.
+            _iptables_cmds_init
+            # M3-B2 (P0-6b): the two iterations must not alias. When
+            # $IPT6 names the v4 binary, the old `cmd == $IPT6` test
+            # applied the v6 guard to the v4 iteration too, so BOTH
+            # iterations skipped and the call reported success having
+            # deleted nothing. Refuse a misconfigured family mapping.
+            _iptables_family_ok || return 1
+            local comment="A-Box-${spec}-${proto}" cmd check_rc _fam
+            for _fam in v4 v6; do
+                if [[ "$_fam" == v4 ]]; then cmd="$IPT"; else cmd="$IPT6"; fi
+                if [[ "$_fam" == v6 ]]; then
+                    # M3-B2 (P0-7b): $IPT6 itself must be usable. A stale
+                    # path is a misconfiguration, fail -- never skip
+                    # silently. Only the script's own fallback paths may
+                    # be skipped when the binary is absent from the
+                    # system entirely (S27 residue: this script could
+                    # not have built v6 rules then).
+                    if ! { [[ -x "$IPT6" ]] || command -v "$IPT6" >/dev/null 2>&1; }; then
+                        if [[ "$IPT6" == /sbin/ip6tables || "$IPT6" == /usr/sbin/ip6tables ]] && ! command -v ip6tables >/dev/null 2>&1; then
+                            continue
+                        fi
+                        return 1
+                    fi
+                    # M3-B2 (P0-7a): a v6 query failure is unknown state,
+                    # never "no v6 rules": rules can persist while the
+                    # address is temporarily unavailable. No
+                    # host_has_usable_ipv6 excuse.
                     if ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
-                        if host_has_usable_ipv6; then return 1; fi
-                        continue
+                        return 1
                     fi
                 fi
                 while :; do
@@ -22090,6 +22125,33 @@ apply_native_firewall_rules_from_state() {
     (( failed == 0 ))
 }
 
+# M3-B2 (P1-1): $IPT/$IPT6 may be unset when a caller never ran
+# init_system_environment() (e.g. the --vless-enc CLI path): every bare
+# read aborts under `set -u`. Lazily initialise both to the system
+# binaries (keeping any existing non-empty value and the /sbin
+# fallback), so no 05 function aborts on an unset variable.
+_iptables_cmds_init() {
+    : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
+    : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
+}
+
+# M3-B2 (P0-6): $IPT must not name a v6 binary and $IPT6 must not name
+# a v4 binary, and the two must not be the same string. The xtables
+# tools dispatch on argv[0], so a v4-named $IPT6 would silently run
+# every "v6" query against the v4 table. Only provably-wrong names are
+# rejected (a mock/wrapper name that is neither is allowed); the inode
+# is deliberately NOT compared -- iptables and ip6tables are often one
+# multi-call binary reached through different names.
+_iptables_family_ok() {
+    local _b4="${IPT:-}" _b6="${IPT6:-}"
+    [[ -n "$_b4" && -n "$_b6" ]] || return 1
+    [[ "$_b4" != "$_b6" ]] || return 1
+    _b4="${_b4##*/}"; _b6="${_b6##*/}"
+    [[ "$_b4" == ip6tables* ]] && return 1
+    [[ "$_b6" == iptables || "$_b6" == iptables-* ]] && return 1
+    return 0
+}
+
 iptables_rule_check() {
     local cmd="$1" rc; shift
     if _iptables_q "$cmd" -C "$@" 2>/dev/null; then
@@ -22100,6 +22162,41 @@ iptables_rule_check() {
     case "$rc" in
         1) return 1 ;;
         *) return 2 ;;
+    esac
+}
+
+# M3-B2 (P1-5a): delete the A-Box ACCEPT rule for $2/$3 via $1 when
+# present; 0 when it is absent afterwards, 1 when its state cannot be
+# determined or the delete fails.
+_iptables_delete_owned_rule() {
+    local cmd="$1" proto="$2" spec="$3" _rc
+    if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT; then _rc=0; else _rc=$?; fi
+    if (( _rc == 0 )); then
+        _iptables_do "$cmd" -D INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT >/dev/null 2>&1 || return 1
+        if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$spec" -m comment --comment "A-Box-${spec}-${proto}" -j ACCEPT; then _rc=0; else _rc=$?; fi
+        (( _rc == 1 )) || return 1
+    elif (( _rc != 1 )); then
+        return 1
+    fi
+    return 0
+}
+
+# M3-B2 (P1-5): apply the v6 ACCEPT for $1/$2 (spec/proto) with $IPT6:
+# 0 = present afterwards, 1 = failed (caller rolls back v4). Verifies
+# presence after insert: an insert that reports success without
+# installing the rule must not pass (P1-5b).
+_allowport_ipt_apply_v6() {
+    local spec="$1" type="$2" check_rc=0
+    command -v ip6tables >/dev/null 2>&1 || return 1
+    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || return 1
+    if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+    case "$check_rc" in
+        0) return 0 ;;
+        1)
+            _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || return 1
+            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then return 0; else return 1; fi
+            ;;
+        *) return 1 ;;
     esac
 }
 # F12: removed zero-call restore_iptables_saved_snapshot (duplicate dead code)
@@ -22400,6 +22497,10 @@ allowPort() {
     # an availability proof: the v6 checks below still run.
     : "${IPT:=$(command -v iptables || printf '%s\n' /sbin/iptables)}"
     : "${IPT6:=$(command -v ip6tables || printf '%s\n' /sbin/ip6tables)}"
+    # M3-B2 (P0-6a): a proven-wrong family mapping (same string, or a v6
+    # name on the v4 slot / vice versa) must fail before any mutation:
+    # otherwise every "v6" query silently runs against the v4 table.
+    _iptables_family_ok || die "$(tprintf fw2_ipt_family "${spec}/${type}")"
     # R3C6-08: when the host has IPv6, the v6 rule is required, not
     # optional. Fail BEFORE touching IPv4 if ip6tables is missing or
     # the v6 table cannot be queried, instead of silently skipping v6
@@ -22408,29 +22509,38 @@ allowPort() {
         command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
         _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
     fi
-    local check_rc=0
+    local check_rc=0 _v4_added=0
     if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
     case "$check_rc" in
         0) ;;
-        1) _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")" ;;
+        1)
+            _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            # M3-B2 (P1-5b): an insert that reports success without
+            # installing the rule must not pass: re-verify presence.
+            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then :; else die "$(tprintf fw2_v4_allow "${spec}/${type}")"; fi
+            _v4_added=1
+            ;;
         *) die "$(tprintf fw2_v4_check "${spec}/${type}")" ;;
     esac
-    # R16-F06-04: the second v6 query (after the IPv4 change) must fail
-    # the function, like the pre-check above -- never silently skip v6 and
-    # report success with the port still unreachable over v6.
+    # R16-F06-04 + M3-B2 (P1-5a): the second v6 query (after the IPv4
+    # change) must fail the function, like the pre-check above -- never
+    # silently skip v6 and report success with the port still
+    # unreachable over v6. A v6 failure after the v4 insert rolls the
+    # v4 rule back instead of dying with the port half-open.
     if has_ipv6; then
-        command -v ip6tables >/dev/null 2>&1 || die "$(tprintf fw2_v6_missing "${spec}/${type}")"
-        _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tprintf fw2_v6_check "${spec}/${type}")"
-        if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-        case "$check_rc" in
-            0) ;;
-            1) _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v6_allow "${spec}/${type}")" ;;
-            *) die "$(tprintf fw2_v6_check "${spec}/${type}")" ;;
-        esac
+        if ! _allowport_ipt_apply_v6 "$spec" "$type"; then
+            if (( _v4_added == 1 )); then
+                if ! _iptables_delete_owned_rule "$IPT" "$type" "$spec" >/dev/null 2>&1; then
+                    msg "${YELLOW}$(tprintf fw2_ipt_rb_fail "${spec}/${type}")${NC}"
+                fi
+            fi
+            die "$(tprintf fw2_v6_check "${spec}/${type}")"
+        fi
     fi
 }
 
 remove_ss_open_accept_rules() {
+    _iptables_cmds_init
     local proto failed=0 comment check_rc
     [[ -n "${SS_PORT:-}" ]] || return 0
     for proto in tcp udp; do
@@ -23038,7 +23148,12 @@ host_has_usable_ipv6() {
 # Actual ip6tables functionality probe (not just binary presence): the
 # binary may exist without the kernel modules loaded.
 ip6tables_usable() {
-    command -v ip6tables >/dev/null 2>&1 || return 1
+    _iptables_cmds_init
+    # M3-B2 (P0-6c): $IPT6 must name the v6 binary: a v4-named $IPT6
+    # makes the probe below query the v4 table and "prove" v6 usable
+    # without ever touching it.
+    _iptables_family_ok || return 1
+    { [[ -x "$IPT6" ]] || command -v "$IPT6" >/dev/null 2>&1; } || return 1
     _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1
 }
 
@@ -23047,6 +23162,7 @@ ip6tables_usable() {
 # Must be called before remove_ss_open_accept_rules in each whitelist flow.
 # Stores newline-separated rule specs (without the leading "-A INPUT").
 _ss_wl_snapshot_rules() {
+    _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}"
     [[ -n "$port" ]] || return 1
     _SS_WL_SNAP_PORT="$port"
@@ -23082,6 +23198,7 @@ _ss_wl_snapshot_rules() {
 # Even with --noflush, iptables-restore will flush any user-defined
 # chain explicitly declared in the input stream.
 _ss_wl_rollback_to_snapshot() {
+    _iptables_cmds_init
     local ipt snap failed=0 restore_bin v4_ok=0 v6_ok=0 v6_needed=0
     [[ "${_SS_WL_SNAP_TAKEN:-0}" == 1 ]] || return 1
     [[ -n "${_SS_WL_SNAP_PORT:-}" ]] || return 1
@@ -23291,6 +23408,7 @@ ss_whitelist_ipv6_precheck() {
 }
 
 enforce_ss_whitelist_order() {
+    _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}" failed=0 proto
     if (( $# == 0 )) && [[ -z "${SS_PORT:-}" ]]; then
         return 0
@@ -23312,6 +23430,7 @@ enforce_ss_whitelist_order() {
 }
 
 clean_nat_rules() {
+    _iptables_cmds_init
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12
@@ -23369,6 +23488,7 @@ clean_nat_rules() {
 }
 
 clean_input_rules() {
+    _iptables_cmds_init
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12

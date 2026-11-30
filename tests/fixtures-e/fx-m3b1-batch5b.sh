@@ -135,7 +135,11 @@ ok_rc 'P1-1 managed_services_active rc (0=active, xray-latest running)' 0 "$_rc"
 show_status_report > "$T/p11-rep.out" 2>&1; _rc=$?
 ok_rc 'P1-1 show_status_report rc' 0 "$_rc"
 ok_str 'P1-1 report lists xray-latest as active' "$T/p11-rep.out" 'xray-latest=active'
-ok_str 'P1-1 report lists the other three as inactive' "$T/p11-rep.out" 'Services: xray=inactive sing-box=inactive hysteria=inactive xray-latest=active'
+# M3-B6 (20261130): the Services label goes through tr_msg now, so
+# under the stubbed tr_msg it prints as the key marker, not the
+# English literal. (The real-table rendering is covered by the
+# batch6 fixture's i18n section.)
+ok_str 'P1-1 report lists the other three as inactive' "$T/p11-rep.out" 'tr_msg:dp_status_services: xray=inactive sing-box=inactive hysteria=inactive xray-latest=active'
 # Control: stop_all_managed_services DOES visit xray-latest (the
 # inconsistency P1-1 repairs: the stop path already treated it as
 # managed, the status builders did not).

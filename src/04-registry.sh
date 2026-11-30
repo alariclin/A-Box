@@ -932,7 +932,7 @@ assert_no_foreign_core_conflicts() {
             return 0
         fi
     fi
-    msg "${RED}[!] Refusing to overwrite non-A-Box core files/services:${NC}"
+    msg "${RED}[!] $(tr_msg dp_refuse_overwrite_foreign)${NC}"
     while IFS='|' read -r srv path; do [[ -n "$path" ]] && msg "${RED}    ${srv}: ${path}${NC}"; done <<< "$conflicts"
     die "$(tr_msg af_migrate)"
 }
@@ -974,16 +974,22 @@ core_family_binary_orphaned() {
 # removal after a successful re-registration. Runtime identity must
 # resolve; if the service user/group is gone, refuse (fail closed).
 core_family_reregister_changed() {
-    local srv="$1" _u='' _g='' _uid='' _gid=''
+    local srv="$1" _u='' _g='' _uid='' _gid='' _rereg_fmt=''
     case "$srv" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
     [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
     IFS=$'\t' read -r _u _g < <(abox_runtime_identity "$srv") || return 1
     _uid=$(id -u "$_u" 2>/dev/null || true)
     _gid=$(getent group "$_g" 2>/dev/null | awk -F: '{print $3}')
     [[ "$_uid" =~ ^[0-9]+$ && "$_gid" =~ ^[0-9]+$ ]] || return 1
-    python3 -I - "$srv" "$ABOX_CORE_OWNERSHIP" "$_uid" "$_gid" "$ABOX_DIR" <<'PY_CORE_REREGISTER'
+    # M3-F27 (20261130): the re-register notice must go through the
+    # message catalogue like its bash siblings. The template travels
+    # as an argv (not an env var: python3 -I ignores PYTHON* vars,
+    # and argv is explicit); the try/except keeps a template without
+    # placeholders (e.g. a stubbed tr_msg marker) printable.
+    _rereg_fmt=$(tr_msg dp_reregistering_changed)
+    python3 -I - "$srv" "$ABOX_CORE_OWNERSHIP" "$_uid" "$_gid" "$ABOX_DIR" "$_rereg_fmt" <<'PY_CORE_REREGISTER'
 import hashlib, os, re, stat, sys, tempfile
-srv, manifest, runtime_uid, runtime_gid, abox_dir = sys.argv[1:]
+srv, manifest, runtime_uid, runtime_gid, abox_dir, rereg_fmt = sys.argv[1:]
 runtime_uid = int(runtime_uid)
 runtime_gid = int(runtime_gid)
 try:
@@ -1103,7 +1109,11 @@ for path in changed:
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
     new_files[path] = h.hexdigest()
-    print(f"[!] Re-registering changed {srv} file (content only): {path}", file=sys.stderr)
+    try:
+        _rereg_text = rereg_fmt % (srv, path)
+    except (TypeError, ValueError):
+        _rereg_text = rereg_fmt
+    print(f"[!] {_rereg_text}", file=sys.stderr)
 dirname = os.path.dirname(manifest)
 fd, tmp = tempfile.mkstemp(prefix='.managed-core-files.', dir=dirname, text=True)
 try:
@@ -1132,7 +1142,7 @@ PY_CORE_REREGISTER
 _remove_owned_core_family_after_reregister() {
     local srv="$1" rc
     core_family_reregister_changed "$srv" || return 1
-    msg "${YELLOW}[!] Re-registered changed ${srv} files (content only); retrying the verified removal.${NC}"
+    msg "${YELLOW}[!] $(tprintf dp_reregister_changed "$srv")${NC}"
     remove_recorded_core_family "$srv"; rc=$?
     (( rc == 0 ))
 }
@@ -1173,7 +1183,7 @@ remove_owned_core_family() {
                     ;;
                 3)
                     if [[ "$force_heal" == 1 ]]; then
-                        msg "${YELLOW}[!] One or more ${srv} files changed after ownership registration; force-heal is removing the known core-family paths.${NC}"
+                        msg "${YELLOW}[!] $(tprintf dp_force_heal_changed "$srv")${NC}"
                         remove_core_family_force "$srv" || return 1
                         return 0
                     fi
@@ -1218,23 +1228,23 @@ remove_owned_core_family() {
         0) return 0 ;;
         2)
             if [[ "$force_heal" == 1 ]]; then
-                msg "${YELLOW}[!] No per-file ownership manifest for ${srv}; performing unit-proven force heal of known core-family paths.${NC}"
+                msg "${YELLOW}[!] $(tprintf dp_no_manifest_force_heal "$srv")${NC}"
                 remove_core_family_force "$srv" || return 1
                 return 0
             fi
-            msg "${YELLOW}[!] No per-file ownership manifest exists for ${srv}; refusing destructive family deletion. Start/restart the managed service once to register exact files.${NC}"
+            msg "${YELLOW}[!] $(tprintf dp_no_manifest_refuse "$srv")${NC}"
             return 1
             ;;
         3)
             if [[ "$force_heal" == 1 ]]; then
-                msg "${YELLOW}[!] One or more ${srv} files changed after ownership registration; force-heal is removing the known core-family paths.${NC}"
+                msg "${YELLOW}[!] $(tprintf dp_force_heal_changed "$srv")${NC}"
                 remove_core_family_force "$srv" || return 1
                 return 0
             fi
             if [[ "${3:-0}" == 1 ]] && _remove_owned_core_family_after_reregister "$srv"; then
                 return 0
             fi
-            msg "${RED}[!] One or more ${srv} files changed after ownership registration; they were preserved instead of being deleted.${NC}"
+            msg "${RED}[!] $(tprintf dp_changed_preserved "$srv")${NC}"
             return 1
             ;;
         *) return 1 ;;
@@ -1338,7 +1348,7 @@ remove_abox_shortcut() {
         path_tree_has_mountpoint "$path" && { msg "${RED}[!] Refusing to remove mounted A-Box shortcut: ${path}${NC}"; return 1; }
         rm -f -- "$path"
     else
-        msg "${YELLOW}[!] Skip non-A-Box shortcut: ${path}${NC}"
+        msg "${YELLOW}[!] $(tprintf dp_skip_foreign_shortcut "$path")${NC}"
     fi
 }
 
@@ -1924,7 +1934,7 @@ if [[ \$EUID -eq 0 ]]; then
 elif command -v sudo >/dev/null 2>&1; then
     exec sudo bash $_target "\$@"
 else
-    echo 'Root privileges required. Please run: su -'
+    echo '$(tr_msg dp_root_required_su)'
     exit 1
 fi
 EOS
@@ -2686,7 +2696,7 @@ stop_abox_service() {
     if abox_owns_service "$srv"; then
         service_manager stop "$srv"
     else
-        msg "${YELLOW}[!] Skip non-A-Box service: ${srv}${NC}"
+        msg "${YELLOW}[!] $(tprintf dp_skip_foreign_service "$srv")${NC}"
         return 0
     fi
 }
@@ -3385,7 +3395,7 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
         # H-26(1): print what was captured, so a dropped -N variant
         # is visible at snapshot time instead of surfacing as a
         # silent loss at restore time.
-        msg "[*] Preserved standalone inbounds ($n): $(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)"
+        msg "[*] $(tprintf dp_preserved_inbounds "$n" "$(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)")"
         ABOX_PRESERVE_FILE="$out"
         export ABOX_PRESERVE_FILE
         ABOX_PRESERVE_DIR="$tmpd"
@@ -3475,7 +3485,7 @@ standalone_preserve_cleanup() {
                 ABOX_PRESERVE_DIAG_SAVED="$_diag_dir/preserve-${_ts}.json"
             else
                 rm -f -- "$_diag_dir/preserve-${_ts}.json" 2>/dev/null || true
-                msg "${YELLOW}[!] preserve diagnostics copy failed; removing plaintext preserve dir without a saved copy.${NC}" >&2 || true
+                msg "${YELLOW}[!] $(tr_msg dp_preserve_diag_copy_fail)${NC}" >&2 || true
             fi
         fi
         # P1-9: a failed removal is a failure, not a success: warn,
@@ -3900,11 +3910,11 @@ show_status_report() {
     cat <<EOF_STATUS
 A-Box status
 Build: ${ABOX_BUILD} (${ABOX_BUILD_EPOCH})
-IP preference: $(read_ip_pref 2>/dev/null || echo dual)
+$(tr_msg dp_status_ip_pref): $(read_ip_pref 2>/dev/null || echo dual)
 Init: ${init}
 Config: CORE=${CORE:-} MODE=${MODE:-}
-Desired state: ${desired}${period:+ (traffic period ${period})}
-Services: xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
+$(tr_msg dp_status_desired): ${desired}${period:+ (traffic period ${period})}
+$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
 Shortcut: ${shortcut_state}
 Config file: ${ABOX_ENV}
 EOF_STATUS

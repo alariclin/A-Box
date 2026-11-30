@@ -181,7 +181,11 @@ list_foreign_core_conflicts() { printf 'xray|/usr/local/bin/xray\n'; return 0; }
 ( assert_no_foreign_core_conflicts xray ); rc14a2=$?
 ok 'F14A assert refuses the unapproved conflict (rc 1)' test "$rc14a2" -ne 0
 ok 'F14A binary survives the refusal' test -e /usr/local/bin/xray
-has_str 'F14A refusal message is emitted' "$MSGLOG" 'Refusing to overwrite non-A-Box core files/services:'
+# M3-B6 (20261130): the refusal goes through tr_msg now, so under
+# the stubbed tr_msg it prints as the key marker, not the English
+# literal. (The real-table rendering is covered by the batch6
+# fixture's i18n section.)
+has_str 'F14A refusal message is emitted' "$MSGLOG" 'tr_msg:dp_refuse_overwrite_foreign'
 unset -f list_foreign_core_conflicts
 command rm -f -- /usr/local/bin/xray; command rm -rf -- /usr/local/etc/xray
 

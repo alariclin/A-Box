@@ -5310,6 +5310,96 @@ tr_msg() {
         fa:dp_preserve_fw_undo) echo 'نیاز به بازیابی دیوار آتش: این پورت‌ها باز شدند اما پیکربندی برگردانده شد؛ آن‌ها را به‌صورت دستی ببندید: %s' ;;
         zh-tw:dp_preserve_fw_undo) echo '防火牆恢復義務：以下連接埠已開啟但設定已回退，請手動關閉：%s' ;;
         ja:dp_preserve_fw_undo) echo 'ファイアウォールの復旧が必要です。次のポートは開かれましたが設定はロールバックされました。手動で閉じてください: %s' ;;
+        zh:dp_refuse_overwrite_foreign) echo '拒绝覆盖非 A-Box 托管的核心文件/服务：' ;;
+        en:dp_refuse_overwrite_foreign) echo 'Refusing to overwrite non-A-Box core files/services:' ;;
+        ru:dp_refuse_overwrite_foreign) echo 'Отказ от перезаписи файлов/служб ядра, не принадлежащих A-Box:' ;;
+        fa:dp_refuse_overwrite_foreign) echo 'بازنویسی فایل‌ها/سرویس‌های هسته غیر A-Box رد می‌شود:' ;;
+        zh-tw:dp_refuse_overwrite_foreign) echo '拒絕覆寫非 A-Box 託管的核心檔案／服務：' ;;
+        ja:dp_refuse_overwrite_foreign) echo 'A-Box 管理外のコアファイル／サービスへの上書きを拒否します:' ;;
+        zh:dp_reregistering_changed) echo '正在重新注册变更的 %s 文件（仅内容）：%s' ;;
+        en:dp_reregistering_changed) echo 'Re-registering changed %s file (content only): %s' ;;
+        ru:dp_reregistering_changed) echo 'Повторная регистрация изменённого файла %s (только содержимое): %s' ;;
+        fa:dp_reregistering_changed) echo 'در حال ثبت دوباره فایل تغییرکرده %s (فقط محتوا): %s' ;;
+        zh-tw:dp_reregistering_changed) echo '正在重新註冊變更的 %s 檔案（僅內容）：%s' ;;
+        ja:dp_reregistering_changed) echo '変更された %s ファイル（内容のみ）を再登録しています: %s' ;;
+        zh:dp_reregister_changed) echo '已重新注册变更的 %s 文件（仅内容）；正在重试已验证的删除。' ;;
+        en:dp_reregister_changed) echo 'Re-registered changed %s files (content only); retrying the verified removal.' ;;
+        ru:dp_reregister_changed) echo 'Изменённые файлы %s перерегистрированы (только содержимое); повторная попытка проверенного удаления.' ;;
+        fa:dp_reregister_changed) echo 'فایل‌های تغییرکرده %s دوباره ثبت شدند (فقط محتوا)؛ حذف تأییدشده دوباره تلاش می‌شود.' ;;
+        zh-tw:dp_reregister_changed) echo '已重新註冊變更的 %s 個檔案（僅內容）；正在重試已驗證的刪除。' ;;
+        ja:dp_reregister_changed) echo '変更された %s 件のファイル（内容のみ）を再登録しました。検証済みの削除を再試行します。' ;;
+        zh:dp_no_manifest_force_heal) echo '没有 %s 的逐文件归属清单；正在对已知的核心家族路径执行经单元验证的强制修复。' ;;
+        en:dp_no_manifest_force_heal) echo 'No per-file ownership manifest for %s; performing unit-proven force heal of known core-family paths.' ;;
+        ru:dp_no_manifest_force_heal) echo 'Нет попайлового манифеста принадлежности для %s; выполняется принудительное исправление известных путей семейства ядра, подтверждённое unit-проверкой.' ;;
+        fa:dp_no_manifest_force_heal) echo 'مانیفست مالکیت تک‌فایل برای %s وجود ندارد؛ در حال انجام تعمیر اجباری مسیرهای شناخته‌شده خانواده هسته با تأیید واحد.' ;;
+        zh-tw:dp_no_manifest_force_heal) echo '沒有 %s 的逐檔歸屬清單；正在對已知的核心家族路徑執行經單元驗證的強制修復。' ;;
+        ja:dp_no_manifest_force_heal) echo '%s のファイル別所有権マニフェストがありません。既知のコアファミリパスに対してユニット検証済みの強制修復を実行しています。' ;;
+        zh:dp_no_manifest_refuse) echo '不存在 %s 的逐文件归属清单；拒绝破坏性删除整个家族。请先启动/重启一次托管服务以注册确切文件。' ;;
+        en:dp_no_manifest_refuse) echo 'No per-file ownership manifest exists for %s; refusing destructive family deletion. Start/restart the managed service once to register exact files.' ;;
+        ru:dp_no_manifest_refuse) echo 'Попайловый манифест принадлежности для %s отсутствует; разрушительное удаление семейства отклонено. Сначала запустите/перезапустите управляемую службу один раз, чтобы зарегистрировать точные файлы.' ;;
+        fa:dp_no_manifest_refuse) echo 'مانیفست مالکیت تک‌فایل برای %s وجود ندارد؛ حذف مخرب خانواده رد می‌شود. ابتدا سرویس مدیریت‌شده را یک‌بار راه‌اندازی/بازراه‌اندازی کنید تا فایل‌های دقیق ثبت شوند.' ;;
+        zh-tw:dp_no_manifest_refuse) echo '不存在 %s 的逐檔歸屬清單；拒絕破壞性刪除整個家族。請先啟動／重新啟動一次託管服務以註冊確切檔案。' ;;
+        ja:dp_no_manifest_refuse) echo '%s のファイル別所有権マニフェストが存在しません。破壊的なファミリ削除を拒否します。正確なファイルを登録するため、管理対象サービスを一度起動／再起動してください。' ;;
+        zh:dp_force_heal_changed) echo '一个或多个 %s 文件在归属注册后发生了变化；强制修复正在删除已知的核心家族路径。' ;;
+        en:dp_force_heal_changed) echo 'One or more %s files changed after ownership registration; force-heal is removing the known core-family paths.' ;;
+        ru:dp_force_heal_changed) echo 'Один или несколько файлов %s изменились после регистрации принадлежности; принудительное исправление удаляет известные пути семейства ядра.' ;;
+        fa:dp_force_heal_changed) echo 'یک یا چند فایل %s پس از ثبت مالکیت تغییر کرده‌اند؛ تعمیر اجباری در حال حذف مسیرهای شناخته‌شده خانواده هسته است.' ;;
+        zh-tw:dp_force_heal_changed) echo '一個或多個 %s 檔案在歸屬註冊後發生了變化；強制修復正在刪除已知的核心家族路徑。' ;;
+        ja:dp_force_heal_changed) echo '%s の 1 つ以上のファイルが所有権登録後に変更されました。強制修復により既知のコアファミリパスを削除しています。' ;;
+        zh:dp_changed_preserved) echo '一个或多个 %s 文件在归属注册后发生了变化；它们已被保留而非删除。' ;;
+        en:dp_changed_preserved) echo 'One or more %s files changed after ownership registration; they were preserved instead of being deleted.' ;;
+        ru:dp_changed_preserved) echo 'Один или несколько файлов %s изменились после регистрации принадлежности; они сохранены, а не удалены.' ;;
+        fa:dp_changed_preserved) echo 'یک یا چند فایل %s پس از ثبت مالکیت تغییر کرده‌اند؛ آن‌ها حفظ شده‌اند و حذف نشده‌اند.' ;;
+        zh-tw:dp_changed_preserved) echo '一個或多個 %s 檔案在歸屬註冊後發生了變化；它們已被保留而非刪除。' ;;
+        ja:dp_changed_preserved) echo '%s の 1 つ以上のファイルが所有権登録後に変更されました。削除される代わりに保持されました。' ;;
+        zh:dp_skip_foreign_shortcut) echo '跳过非 A-Box 快捷方式：%s' ;;
+        en:dp_skip_foreign_shortcut) echo 'Skip non-A-Box shortcut: %s' ;;
+        ru:dp_skip_foreign_shortcut) echo 'Пропуск ярлыка, не принадлежащего A-Box: %s' ;;
+        fa:dp_skip_foreign_shortcut) echo 'رد شدن از میانبر غیر A-Box: %s' ;;
+        zh-tw:dp_skip_foreign_shortcut) echo '跳過非 A-Box 捷徑：%s' ;;
+        ja:dp_skip_foreign_shortcut) echo 'A-Box 管理外のショートカットをスキップします: %s' ;;
+        zh:dp_root_required_su) echo '需要 root 权限。请运行：su -' ;;
+        en:dp_root_required_su) echo 'Root privileges required. Please run: su -' ;;
+        ru:dp_root_required_su) echo 'Требуются права root. Выполните: su -' ;;
+        fa:dp_root_required_su) echo 'دسترسی root لازم است. لطفاً اجرا کنید: su -' ;;
+        zh-tw:dp_root_required_su) echo '需要 root 權限。請執行：su -' ;;
+        ja:dp_root_required_su) echo 'root 権限が必要です。次のコマンドを実行してください: su -' ;;
+        zh:dp_skip_foreign_service) echo '跳过非 A-Box 服务：%s' ;;
+        en:dp_skip_foreign_service) echo 'Skip non-A-Box service: %s' ;;
+        ru:dp_skip_foreign_service) echo 'Пропуск службы, не принадлежащей A-Box: %s' ;;
+        fa:dp_skip_foreign_service) echo 'رد شدن از سرویس غیر A-Box: %s' ;;
+        zh-tw:dp_skip_foreign_service) echo '跳過非 A-Box 服務：%s' ;;
+        ja:dp_skip_foreign_service) echo 'A-Box 管理外のサービスをスキップします: %s' ;;
+        zh:dp_preserved_inbounds) echo '已保留独立入站（%s 个）：%s' ;;
+        en:dp_preserved_inbounds) echo 'Preserved standalone inbounds (%s): %s' ;;
+        ru:dp_preserved_inbounds) echo 'Сохранены автономные inbound (%s): %s' ;;
+        fa:dp_preserved_inbounds) echo 'ورودی‌های مستقل حفظ شدند (%s): %s' ;;
+        zh-tw:dp_preserved_inbounds) echo '已保留獨立入站（%s 個）：%s' ;;
+        ja:dp_preserved_inbounds) echo 'スタンドアロンのインバウンドを保存しました（%s 件）: %s' ;;
+        zh:dp_preserve_diag_copy_fail) echo '保留诊断副本复制失败；正在删除未保存副本的明文保留目录。' ;;
+        en:dp_preserve_diag_copy_fail) echo 'preserve diagnostics copy failed; removing plaintext preserve dir without a saved copy.' ;;
+        ru:dp_preserve_diag_copy_fail) echo 'Не удалось скопировать диагностическую копию preserve; каталог preserve с открытым текстом удаляется без сохранённой копии.' ;;
+        fa:dp_preserve_diag_copy_fail) echo 'کپی تشخیصی preserve ناموفق بود؛ پوشه preserve متنی بدون نسخه ذخیره‌شده حذف می‌شود.' ;;
+        zh-tw:dp_preserve_diag_copy_fail) echo '保留診斷副本複製失敗；正在刪除未儲存副本的明文保留目錄。' ;;
+        ja:dp_preserve_diag_copy_fail) echo 'preserve 診断コピーの複製に失敗しました。保存されたコピーのないプレーンテキストの preserve ディレクトリを削除します。' ;;
+        zh:dp_status_ip_pref) echo 'IP 偏好' ;;
+        en:dp_status_ip_pref) echo 'IP preference' ;;
+        ru:dp_status_ip_pref) echo 'Предпочтение IP' ;;
+        fa:dp_status_ip_pref) echo 'ترجیح IP' ;;
+        zh-tw:dp_status_ip_pref) echo 'IP 偏好' ;;
+        ja:dp_status_ip_pref) echo 'IP 設定' ;;
+        zh:dp_status_desired) echo '期望状态' ;;
+        en:dp_status_desired) echo 'Desired state' ;;
+        ru:dp_status_desired) echo 'Желаемое состояние' ;;
+        fa:dp_status_desired) echo 'وضعیت مطلوب' ;;
+        zh-tw:dp_status_desired) echo '期望狀態' ;;
+        ja:dp_status_desired) echo '希望する状態' ;;
+        zh:dp_status_services) echo '服务' ;;
+        en:dp_status_services) echo 'Services' ;;
+        ru:dp_status_services) echo 'Службы' ;;
+        fa:dp_status_services) echo 'سرویس‌ها' ;;
+        zh-tw:dp_status_services) echo '服務' ;;
+        ja:dp_status_services) echo 'サービス' ;;
         zh:dp_preserve_snapshot_fail) echo '独立入站快照失败，保留未生效。' ;;
         en:dp_preserve_snapshot_fail) echo 'Standalone inbound snapshot failed; preservation is not in effect.' ;;
         ru:dp_preserve_snapshot_fail) echo 'Не удалось создать снимок отдельных входящих; сохранение не действует.' ;;
@@ -17043,7 +17133,7 @@ assert_no_foreign_core_conflicts() {
             return 0
         fi
     fi
-    msg "${RED}[!] Refusing to overwrite non-A-Box core files/services:${NC}"
+    msg "${RED}[!] $(tr_msg dp_refuse_overwrite_foreign)${NC}"
     while IFS='|' read -r srv path; do [[ -n "$path" ]] && msg "${RED}    ${srv}: ${path}${NC}"; done <<< "$conflicts"
     die "$(tr_msg af_migrate)"
 }
@@ -17085,16 +17175,22 @@ core_family_binary_orphaned() {
 # removal after a successful re-registration. Runtime identity must
 # resolve; if the service user/group is gone, refuse (fail closed).
 core_family_reregister_changed() {
-    local srv="$1" _u='' _g='' _uid='' _gid=''
+    local srv="$1" _u='' _g='' _uid='' _gid='' _rereg_fmt=''
     case "$srv" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
     [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
     IFS=$'\t' read -r _u _g < <(abox_runtime_identity "$srv") || return 1
     _uid=$(id -u "$_u" 2>/dev/null || true)
     _gid=$(getent group "$_g" 2>/dev/null | awk -F: '{print $3}')
     [[ "$_uid" =~ ^[0-9]+$ && "$_gid" =~ ^[0-9]+$ ]] || return 1
-    python3 -I - "$srv" "$ABOX_CORE_OWNERSHIP" "$_uid" "$_gid" "$ABOX_DIR" <<'PY_CORE_REREGISTER'
+    # M3-F27 (20261130): the re-register notice must go through the
+    # message catalogue like its bash siblings. The template travels
+    # as an argv (not an env var: python3 -I ignores PYTHON* vars,
+    # and argv is explicit); the try/except keeps a template without
+    # placeholders (e.g. a stubbed tr_msg marker) printable.
+    _rereg_fmt=$(tr_msg dp_reregistering_changed)
+    python3 -I - "$srv" "$ABOX_CORE_OWNERSHIP" "$_uid" "$_gid" "$ABOX_DIR" "$_rereg_fmt" <<'PY_CORE_REREGISTER'
 import hashlib, os, re, stat, sys, tempfile
-srv, manifest, runtime_uid, runtime_gid, abox_dir = sys.argv[1:]
+srv, manifest, runtime_uid, runtime_gid, abox_dir, rereg_fmt = sys.argv[1:]
 runtime_uid = int(runtime_uid)
 runtime_gid = int(runtime_gid)
 try:
@@ -17214,7 +17310,11 @@ for path in changed:
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
     new_files[path] = h.hexdigest()
-    print(f"[!] Re-registering changed {srv} file (content only): {path}", file=sys.stderr)
+    try:
+        _rereg_text = rereg_fmt % (srv, path)
+    except (TypeError, ValueError):
+        _rereg_text = rereg_fmt
+    print(f"[!] {_rereg_text}", file=sys.stderr)
 dirname = os.path.dirname(manifest)
 fd, tmp = tempfile.mkstemp(prefix='.managed-core-files.', dir=dirname, text=True)
 try:
@@ -17243,7 +17343,7 @@ PY_CORE_REREGISTER
 _remove_owned_core_family_after_reregister() {
     local srv="$1" rc
     core_family_reregister_changed "$srv" || return 1
-    msg "${YELLOW}[!] Re-registered changed ${srv} files (content only); retrying the verified removal.${NC}"
+    msg "${YELLOW}[!] $(tprintf dp_reregister_changed "$srv")${NC}"
     remove_recorded_core_family "$srv"; rc=$?
     (( rc == 0 ))
 }
@@ -17284,7 +17384,7 @@ remove_owned_core_family() {
                     ;;
                 3)
                     if [[ "$force_heal" == 1 ]]; then
-                        msg "${YELLOW}[!] One or more ${srv} files changed after ownership registration; force-heal is removing the known core-family paths.${NC}"
+                        msg "${YELLOW}[!] $(tprintf dp_force_heal_changed "$srv")${NC}"
                         remove_core_family_force "$srv" || return 1
                         return 0
                     fi
@@ -17329,23 +17429,23 @@ remove_owned_core_family() {
         0) return 0 ;;
         2)
             if [[ "$force_heal" == 1 ]]; then
-                msg "${YELLOW}[!] No per-file ownership manifest for ${srv}; performing unit-proven force heal of known core-family paths.${NC}"
+                msg "${YELLOW}[!] $(tprintf dp_no_manifest_force_heal "$srv")${NC}"
                 remove_core_family_force "$srv" || return 1
                 return 0
             fi
-            msg "${YELLOW}[!] No per-file ownership manifest exists for ${srv}; refusing destructive family deletion. Start/restart the managed service once to register exact files.${NC}"
+            msg "${YELLOW}[!] $(tprintf dp_no_manifest_refuse "$srv")${NC}"
             return 1
             ;;
         3)
             if [[ "$force_heal" == 1 ]]; then
-                msg "${YELLOW}[!] One or more ${srv} files changed after ownership registration; force-heal is removing the known core-family paths.${NC}"
+                msg "${YELLOW}[!] $(tprintf dp_force_heal_changed "$srv")${NC}"
                 remove_core_family_force "$srv" || return 1
                 return 0
             fi
             if [[ "${3:-0}" == 1 ]] && _remove_owned_core_family_after_reregister "$srv"; then
                 return 0
             fi
-            msg "${RED}[!] One or more ${srv} files changed after ownership registration; they were preserved instead of being deleted.${NC}"
+            msg "${RED}[!] $(tprintf dp_changed_preserved "$srv")${NC}"
             return 1
             ;;
         *) return 1 ;;
@@ -17449,7 +17549,7 @@ remove_abox_shortcut() {
         path_tree_has_mountpoint "$path" && { msg "${RED}[!] Refusing to remove mounted A-Box shortcut: ${path}${NC}"; return 1; }
         rm -f -- "$path"
     else
-        msg "${YELLOW}[!] Skip non-A-Box shortcut: ${path}${NC}"
+        msg "${YELLOW}[!] $(tprintf dp_skip_foreign_shortcut "$path")${NC}"
     fi
 }
 
@@ -18035,7 +18135,7 @@ if [[ \$EUID -eq 0 ]]; then
 elif command -v sudo >/dev/null 2>&1; then
     exec sudo bash $_target "\$@"
 else
-    echo 'Root privileges required. Please run: su -'
+    echo '$(tr_msg dp_root_required_su)'
     exit 1
 fi
 EOS
@@ -18797,7 +18897,7 @@ stop_abox_service() {
     if abox_owns_service "$srv"; then
         service_manager stop "$srv"
     else
-        msg "${YELLOW}[!] Skip non-A-Box service: ${srv}${NC}"
+        msg "${YELLOW}[!] $(tprintf dp_skip_foreign_service "$srv")${NC}"
         return 0
     fi
 }
@@ -19496,7 +19596,7 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
         # H-26(1): print what was captured, so a dropped -N variant
         # is visible at snapshot time instead of surfacing as a
         # silent loss at restore time.
-        msg "[*] Preserved standalone inbounds ($n): $(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)"
+        msg "[*] $(tprintf dp_preserved_inbounds "$n" "$(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)")"
         ABOX_PRESERVE_FILE="$out"
         export ABOX_PRESERVE_FILE
         ABOX_PRESERVE_DIR="$tmpd"
@@ -19586,7 +19686,7 @@ standalone_preserve_cleanup() {
                 ABOX_PRESERVE_DIAG_SAVED="$_diag_dir/preserve-${_ts}.json"
             else
                 rm -f -- "$_diag_dir/preserve-${_ts}.json" 2>/dev/null || true
-                msg "${YELLOW}[!] preserve diagnostics copy failed; removing plaintext preserve dir without a saved copy.${NC}" >&2 || true
+                msg "${YELLOW}[!] $(tr_msg dp_preserve_diag_copy_fail)${NC}" >&2 || true
             fi
         fi
         # P1-9: a failed removal is a failure, not a success: warn,
@@ -20011,11 +20111,11 @@ show_status_report() {
     cat <<EOF_STATUS
 A-Box status
 Build: ${ABOX_BUILD} (${ABOX_BUILD_EPOCH})
-IP preference: $(read_ip_pref 2>/dev/null || echo dual)
+$(tr_msg dp_status_ip_pref): $(read_ip_pref 2>/dev/null || echo dual)
 Init: ${init}
 Config: CORE=${CORE:-} MODE=${MODE:-}
-Desired state: ${desired}${period:+ (traffic period ${period})}
-Services: xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
+$(tr_msg dp_status_desired): ${desired}${period:+ (traffic period ${period})}
+$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
 Shortcut: ${shortcut_state}
 Config file: ${ABOX_ENV}
 EOF_STATUS

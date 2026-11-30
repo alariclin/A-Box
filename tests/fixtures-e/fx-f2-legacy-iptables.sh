@@ -126,8 +126,9 @@ export PATH="$BIN:/usr/bin:/bin"
 
 # ---- extract REAL functions verbatim from install.sh --------------------
 : > "$EXT/functions.sh"
-for _fn in _iptables_probe_w _iptables_q _iptables_do \
+for _fn in _iptables_cmd_approved _iptables_probe_w _iptables_q _iptables_do \
            firewall_backend nftables_native_rules_present ufw_is_active \
+           host_has_usable_ipv6 \
            clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$EXT/fn.$_fn" || exit 2
     cat "$EXT/fn.$_fn" >> "$EXT/functions.sh"
@@ -160,6 +161,18 @@ fx_extract_occ() {
     [[ -n "$e" ]] || e=$(wc -l < "$file")
     sed -n "${s},${e}p" "$file" > "$out"
 }
+
+# 04-registry.sh also defines host_has_usable_ipv6 (old copy: no P1-16
+# loopback skip, no ABOX_IF_INET6_FILE seam); 05-firewall.sh redefines
+# it, and install.sh is built 04-before-05, so the 05 copy wins at
+# runtime (bash last-definition-wins). fx_extract_func takes the FIRST
+# match, so append the 2nd (05) occurrence to functions.sh itself --
+# group_start re-sources that file every group, so the override must
+# live there, not just in this shell.
+fx_extract_occ "$INSTALL_SH" host_has_usable_ipv6 2 "$EXT/fn.host_has_usable_ipv6-05" || exit 2
+cat "$EXT/fn.host_has_usable_ipv6-05" >> "$EXT/functions.sh"
+# shellcheck disable=SC1091
+source "$EXT/fn.host_has_usable_ipv6-05"
 
 # Restore the REAL extracted functions (undoes a group's firewall_backend
 # stub) and clear the -w probe cache so the next group re-probes.
@@ -369,15 +382,28 @@ group_start
 firewall_backend() { printf 'iptables\n'; }
 export PATH="$BIN_NO6:/usr/bin:/bin"
 IPT="$BIN_NO6/iptables"; IPT6="$BIN_NO6/ip6tables"
+# M3-B2 (P1-12b): clean_nat_rules now gates the missing-ip6tables case on
+# the OBJECTIVE check (host_has_usable_ipv6), not the preference-aware
+# has_ipv6. Prove it: preference says no IPv6 (HAS_IPV6=0) but objective
+# evidence says present, so the cleanup must still fail closed. The
+# ABOX_IF_INET6_FILE seam pins the objective evidence; the ip() stub
+# blocks the real-ip fallback leak so the "absent" case below is exact.
+export HAS_IPV6=0
+printf 'fd8b4f847d3200990000000000000002 02 40 00 80    host0\n' > "$STATE/if6-global"
+export ABOX_IF_INET6_FILE="$STATE/if6-global"
+ip() { return 1; }
 printf '%s\n' "$OWN4" > "$STATE/nat.v4"
 if clean_nat_rules; then fail 'G4.9a ip6tables missing + IPv6 present reported success'; else pass 'G4.9a ip6tables missing + IPv6 present fails closed'; fi
 group_start
 firewall_backend() { printf 'iptables\n'; }
 export PATH="$BIN_NO6:/usr/bin:/bin" HAS_IPV6=0
 IPT="$BIN_NO6/iptables"; IPT6="$BIN_NO6/ip6tables"
+: > "$STATE/if6-empty"
+export ABOX_IF_INET6_FILE="$STATE/if6-empty"
 printf '%s\n' "$OWN4" > "$STATE/nat.v4"
 if clean_nat_rules; then pass 'G4.9b ip6tables missing + no IPv6 -> rc 0 (nothing to inspect)'; else fail 'G4.9b ip6tables missing + no IPv6 rc != 0'; fi
 grep -qF 'A-Box-HY2-HOP' "$STATE/nat.v4" && fail 'G4.9b v4 owned rule not cleaned' || pass 'G4.9b v4 still cleaned without ip6tables'
+unset ABOX_IF_INET6_FILE; unset -f ip
 group_start
 firewall_backend() { printf 'iptables\n'; }
 printf '%s\n' "$FOREIGN_SUFFIX" "$FOREIGN_TAMPERED" "$FOREIGN_PREFIX" "$FOREIGN_OTHER" "$FOREIGN_NOCOMMENT" > "$STATE/nat.v4"

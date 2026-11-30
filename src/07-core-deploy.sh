@@ -72,46 +72,91 @@ _apply_ss_whitelist_txn() {
 
 # D-6 (fix-menu-port-20261128): any rebuild defaults each wizard port to
 # its LIVE value. Reads only the deploying core's own live config: xray
-# JSON inbounds by tag/protocol (vision/xhttp/ss; an untagged vless
-# falls back to its stream network, the same classification as
-# sync_env_ports_after_removal), sing-box JSON inbounds by tag/type
-# (vision/hy2/ss), and the top-level hysteria YAML listen line for the
-# Hy2 leg (xray ALL runs Hy2 as the hysteria service; a hop range is
-# not a single port, so it never maps to HY2_BASE_PORT). A live value
-# is used only when it is a valid, non-reserved port and the mapping is
-# unambiguous (exactly one distinct port per protocol). Anything else
-# falls through to the recorded .env value, then to the stock default,
-# with an explicit warning whenever live evidence for a port was
-# present but rejected (invalid / reserved / ambiguous / hop range).
-# Never dies and never calls die(): every failure leaves that
+# JSON inbounds by protocol first, tag/flow second (a vless inbound is
+# XHTTP when its tag carries xhttp or its stream network is xhttp, VLESS
+# otherwise unless its tag is an -enc leg; shadowsocks is SS whatever
+# its tag says), sing-box JSON inbounds by type first (a vless inbound
+# is VLESS only on vision evidence -- a vision flow in its users or a
+# vision tag -- plus shadowsocks/hysteria2 by type), and the top-level
+# hysteria YAML listen line for the Hy2 leg (xray ALL runs Hy2 as the
+# hysteria service; a hop range is not a single port, so it never maps
+# to HY2_BASE_PORT; quoted keys -- "listen": / 'listen': -- count).
+# A live value is used only when it is a valid, non-reserved port and
+# the mapping is unambiguous (exactly one distinct port per protocol).
+# Anything else falls through to the recorded .env value, then to the
+# stock default, with an explicit warning whenever live evidence for a
+# port was present but rejected (invalid / reserved / ambiguous / hop
+# range). Never dies and never calls die(): every failure leaves that
 # ABOX_LIVE_* var unset and returns 0. Sets ABOX_LIVE_* (exported) and
 # recomputes ABOX_REBUILD_* from the current .env wherever live gave
 # nothing (the callers' conversion / orphan values come from the same
 # .env, so recomputing them is identical, and no stale value can leak
-# into a later menu choice). Called from pre_install_setup
-# before the DEF lines; the DEF lines prefer LIVE over REBUILD over
-# stock. Retained ports are claimed first (live, then .env); the
-# fallback is always the fixed stock default, never an auto-picked
-# free port -- a stock default that collides with a retained port is
-# caught by the whole-group check_selected_ports_free, which dies
-# explicitly instead of silently moving a service.
+# into a later menu choice); when ABOX_ENV is unset there is no
+# recorded deployment to carry, so every ABOX_REBUILD_* is cleared
+# instead of surviving from an earlier wizard in the same process.
+# Called from pre_install_setup before the DEF lines, with the target
+# mode ($2); the DEF lines prefer LIVE over REBUILD over stock. The
+# kept report lists only the ports the target mode actually deploys
+# (an ALL rebuild never lists XHTTP: menu 5 is a 3-in-1, XHTTP is a
+# standalone-only mode). Retained ports are claimed first (live, then
+# .env); the fallback is always the fixed stock default, never an
+# auto-picked free port -- a stock default that collides with a retained
+# port is caught by the whole-group check_selected_ports_free, which
+# dies explicitly instead of silently moving a service.
+# Q1-5 (finaldef-q1-20261130): a config file is trusted as live
+# evidence unless its service is verifiably stopped. A stopped
+# service's file is a leftover from an older deployment and must not
+# outrank the recorded .env (the deployment identity): its ports are
+# skipped here, so the .env fill below supplies them. An unqueryable
+# service state is NOT "stopped" (same doctrine as
+# service_report_state): unknown is trusted by policy, not "verifiably
+# running", and the historical live-carry is kept instead of silently
+# demoting live evidence. The trust check is inline (not a helper) so
+# the loader stays self-contained for fixtures that extract this
+# function alone.
 _rebuild_load_live_port_defaults() {
-    local core="${1:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept=''
+    local core="${1:-}" _mode="${2:-}" _cfg='' _jq_cfg='' _jq_prog='' _ports='' _kept='' _svc='' _stopped_joined='' _st=''
     local _class='' _distinct='' _want='' _n=0 _env_vals='' _env_v='' _env_x='' _env_h='' _env_s=''
-    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff=''
-    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=()
+    local _cv='' _cp='' _hy2_line='' _hy2_val='' _hy2_q='' _b='' _eff='' _hy2_key_re=''
+    local _trust_json=1 _trust_hy2=1 _keep_it=0
+    local -a _live_vless=() _live_xhttp=() _live_hy2=() _live_ss=() _bad=() _bad_u=() _stopped=()
     unset ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     # --- live JSON configs (xray / sing-box) ---
     case "$core" in
         xray|singbox)
-            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); fi
-            if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
+            if [[ "$core" == 'xray' ]]; then _cfg=$(users_cfg_of xray 2>/dev/null || true); _svc='xray'; else _cfg=$(users_cfg_of sing-box 2>/dev/null || true); _svc='sing-box'; fi
+            if declare -F service_active_state_value >/dev/null 2>&1; then
+                _st=$(service_active_state_value "$_svc" 2>/dev/null) || _st='unknown'
+                [[ "$_st" == '0' ]] && _trust_json=0
+            fi
+            if (( _trust_json == 0 )); then
+                [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=("$_svc")
+            elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && command -v jq >/dev/null 2>&1; then
                 _jq_cfg=$(mktemp /tmp/A-Box-d6-live.XXXXXX 2>/dev/null || true)
                 if [[ -n "$_jq_cfg" ]] && jsonc_strip_comments "$_cfg" > "$_jq_cfg" 2>/dev/null; then
                     if [[ "$core" == 'xray' ]]; then
-                        _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+                        # Q1-3: protocol first. The old tag-first order
+                        # ran test("vision") before the protocol check,
+                        # so an SS inbound tagged "provisioning"
+                        # (pro-VISION-ing) read as VLESS 16443, and the
+                        # final .protocol == "vless" catch-all pulled a
+                        # "vless-enc" leg into VLESS -- together they
+                        # made Vision ambiguous/lost. An -enc leg is a
+                        # second Vision leg, never the primary Vision
+                        # port, so it yields no VLESS evidence; a plain
+                        # vless (untagged tcp, no enc tag) still maps
+                        # to VLESS, as before.
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
-                        _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+                        # Q1-4: protocol + flow first, tag auxiliary.
+                        # The old test required "vision" in the tag, so
+                        # a VLESS vision-flow inbound tagged "edge"
+                        # yielded no VLESS evidence at all. A plain
+                        # vless with no vision flow and no vision tag
+                        # still yields nothing (it is not a Vision
+                        # inbound); the bounded tag test keeps
+                        # "provisioning"-style substrings out.
+                        _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
                     fi
                     _ports=$(jq -r "$_jq_prog" "$_jq_cfg" 2>/dev/null || true)
                     while read -r _cv _cp; do
@@ -131,9 +176,24 @@ _rebuild_load_live_port_defaults() {
     # --- live hysteria YAML listen (Hy2 leg; top-level line, single port only) ---
     if [[ "$core" == 'xray' || "$core" == 'hysteria' ]]; then
         _cfg=$(users_cfg_of hy2 2>/dev/null || true)
-        if [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
+        if declare -F service_active_state_value >/dev/null 2>&1; then
+            _st=$(service_active_state_value hysteria 2>/dev/null) || _st='unknown'
+            [[ "$_st" == '0' ]] && _trust_hy2=0
+        fi
+        if (( _trust_hy2 == 0 )); then
+            [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]] && _stopped+=('hysteria')
+        elif [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" ]]; then
             while IFS= read -r _hy2_line || [[ -n "$_hy2_line" ]]; do
-                [[ "$_hy2_line" =~ ^listen: ]] || continue
+                # Q1-6: a quoted YAML key ("listen": / 'listen':) is
+                # the same top-level key; the old ^listen: match lost
+                # the port silently. A space before the colon is
+                # allowed too; an indented (nested) listen still does
+                # not count, and mismatched quotes (listen":) do not
+                # count either: exactly listen, "listen" or 'listen'.
+                # (The pattern lives in a variable: a bare ["'] inside
+                # [[ =~ ]] would unbalance the quotes.)
+                _hy2_key_re="^(listen|\"listen\"|'listen')[[:space:]]*:"
+                [[ "$_hy2_line" =~ $_hy2_key_re ]] || continue
                 _hy2_val="${_hy2_line#*:}"
                 _hy2_val="${_hy2_val#"${_hy2_val%%[![:space:]]*}"}"
                 _hy2_q="${_hy2_val:0:1}"
@@ -173,7 +233,19 @@ _rebuild_load_live_port_defaults() {
                     HY2) ABOX_LIVE_HY2_BASE_PORT="$_want" ;;
                     SS) ABOX_LIVE_SS_PORT="$_want" ;;
                 esac
-                _kept+="${_kept:+, }${_class} ${_want}"
+                # Q1-7: report only the ports the target mode deploys.
+                # An empty mode (direct call, no target known) behaves
+                # like ALL without XHTTP: XHTTP is a standalone-only
+                # mode and always passes its mode explicitly, so an
+                # unknown target never claims an XHTTP port.
+                _keep_it=0
+                case "$_class" in
+                    VLESS) [[ -z "$_mode" || "$_mode" == *VISION* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                    XHTTP) [[ "$_mode" == *XHTTP* ]] && _keep_it=1 ;;
+                    HY2) [[ -z "$_mode" || "$_mode" == *HY2* || "$_mode" == *ALL* ]] && _keep_it=1 ;;
+                    SS) [[ -z "$_mode" || "$_mode" == *SS* || "$_mode" == *ALL* || "$_mode" == 'VLESS_SS' ]] && _keep_it=1 ;;
+                esac
+                (( _keep_it == 1 )) && _kept+="${_kept:+, }${_class} ${_want}"
             else
                 _bad+=("$_class")
             fi
@@ -194,9 +266,22 @@ _rebuild_load_live_port_defaults() {
         if [[ -z "${ABOX_LIVE_XHTTP_PORT:-}" ]]; then if valid_port "${_env_x:-}" && ! is_reserved_port "$_env_x"; then ABOX_REBUILD_XHTTP_PORT="$_env_x"; else unset ABOX_REBUILD_XHTTP_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_HY2_BASE_PORT:-}" ]]; then if valid_port "${_env_h:-}" && ! is_reserved_port "$_env_h"; then ABOX_REBUILD_HY2_BASE_PORT="$_env_h"; else unset ABOX_REBUILD_HY2_BASE_PORT; fi; fi
         if [[ -z "${ABOX_LIVE_SS_PORT:-}" ]]; then if valid_port "${_env_s:-}" && ! is_reserved_port "$_env_s"; then ABOX_REBUILD_SS_PORT="$_env_s"; else unset ABOX_REBUILD_SS_PORT; fi; fi
+    else
+        # Q1-8: ABOX_ENV unset means there is no recorded deployment
+        # to carry. Clear every ABOX_REBUILD_* instead of letting a
+        # value from an earlier wizard in the same process survive
+        # into this call (the old code only recomputed inside the
+        # ABOX_ENV-non-empty branch above).
+        unset ABOX_REBUILD_VLESS_PORT ABOX_REBUILD_XHTTP_PORT ABOX_REBUILD_HY2_BASE_PORT ABOX_REBUILD_SS_PORT
     fi
     export ABOX_LIVE_VLESS_PORT ABOX_LIVE_XHTTP_PORT ABOX_LIVE_HY2_BASE_PORT ABOX_LIVE_SS_PORT
     if [[ -n "$_kept" ]]; then msg "$(tprintf d6_live_kept "$_kept")"; fi
+    # Q1-5: say so when a stopped service's config file was skipped so
+    # the operator knows those ports came from .env, not live state.
+    if (( ${#_stopped[@]} > 0 )); then
+        _stopped_joined=$(printf '%s, ' "${_stopped[@]}")
+        msg "$(tprintf d6_live_stopped "${_stopped_joined%, }")"
+    fi
     if (( ${#_bad[@]} > 0 )); then
         for _b in "${_bad[@]}"; do
             case " ${_bad_u[*]} " in *" $_b "*) ;; *) _bad_u+=("$_b") ;; esac
@@ -218,7 +303,9 @@ pre_install_setup() {
     reset_protocol_vars
     # D-6 (fix-menu-port-20261128): load live port defaults for any
     # rebuild before the DEF lines below; never fails the wizard.
-    _rebuild_load_live_port_defaults "$CORE_IN"
+    # Pass the target mode so the kept report (Q1-7) lists only the
+    # ports this rebuild actually deploys.
+    _rebuild_load_live_port_defaults "$CORE_IN" "$MODE_IN"
     local DEF_V_PORT=443 DEF_X_PORT=2053 DEF_H_PORT=443 DEF_S_PORT=8443
     # D-6: rebuild defaults prefer the LIVE port, then the recorded
     # .env value (ABOX_REBUILD_*), then the stock default. Each value
@@ -676,7 +763,7 @@ build_xray_config() {
 # refused, never silently switched. Private-key material is never printed
 # or logged (only file paths are named).
 _abox_cdn_host_covered() {
-    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" entry rest
+    local domain="${1:-}" san_list="${2:-}" cn="${3:-}" san_present="${4:-0}" entry rest
     [[ -n "$domain" ]] || return 1
     while IFS= read -r entry; do
         [[ -n "$entry" ]] || continue
@@ -688,31 +775,140 @@ _abox_cdn_host_covered() {
     done <<< "$san_list"
     # No SAN at all: fall back to the CN (legacy certificates). When SANs
     # exist they take precedence and the CN cannot rescue a mismatch.
-    if [[ -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
+    # R4-07: the fallback needs ESTABLISHED absence of the SAN extension
+    # (san_present=0). A present-but-DNS-empty SAN (e.g. iPAddress-only)
+    # takes precedence and blocks the CN, even though the DNS list is empty.
+    if [[ "$san_present" != 1 && -z "${san_list//[[:space:]]/}" && -n "$cn" ]]; then
         [[ "$cn" == "$domain" ]] && return 0
+    fi
+    return 1
+}
+
+# _abox_cdn_cert_covers_host <domain> <cert>
+# Coverage decision for one certificate. DNS entries come ONLY from the
+# SAN extension (openssl -ext subjectAltName), never from a grep over the
+# whole -text dump: a DNS-looking token anywhere else (e.g. an OU holding
+# "DNS:cdn.example.test") is SAN-mimicking evidence and rejects (R4-07
+# OUTSAN). The legacy CN fallback applies only when the SAN extension is
+# established absent. Any openssl extraction failure rejects (fail closed);
+# an empty extraction result is never treated as established absence.
+_abox_cdn_cert_covers_host() {
+    local domain="${1:-}" cert="${2:-}"
+    local _san_ext='' _san_dns='' _text='' _full_dns='' _subj='' _cn='' _san_present=0 _e=''
+    [[ -n "$domain" && -n "$cert" ]] || return 1
+    _san_ext=$(openssl x509 -in "$cert" -noout -ext subjectAltName </dev/null 2>/dev/null) || return 1
+    [[ -n "${_san_ext//[[:space:]]/}" ]] && _san_present=1
+    # GPT review: grep -o 'DNS:[^,]*' matches DNS: text anywhere,
+    # including inside a URI GeneralName (e.g. URI:.../DNS:evil.example).
+    # A DNS entry counts only when DNS: starts the GeneralName entry
+    # (line start or after ", "): split on commas and take entries
+    # whose first token is DNS:.
+    _san_dns=$(printf '%s' "$_san_ext" | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | sed 's/[[:space:]]*$//' || true)
+    _text=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null) || return 1
+    # OUTSAN: DNS-looking text anywhere OUTSIDE the SAN extension is
+    # SAN-mimicking evidence (e.g. an OU holding "DNS:cdn.example.test").
+    # Strip the SAN section first -- its URI / other GeneralNames may
+    # legitimately contain "DNS:" text -- then collect any remaining
+    # DNS: tokens. The _san_dns above stays entry-boundary so a URI
+    # substring never counts as a DNS entry.
+    _full_dns=$(printf '%s' "$_text" | awk '/X509v3 Subject Alternative Name:/{skip=1; next} /^[[:space:]]*X509v3 /{skip=0} !skip' | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
+    while IFS= read -r _e; do
+        [[ -n "$_e" ]] || continue
+        grep -qxF -e "$_e" <<< "$_san_dns" || return 1
+    done <<< "$_full_dns"
+    _subj=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null) || return 1
+    _cn=$(printf '%s' "$_subj" | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
+    _abox_cdn_host_covered "$domain" "$_san_dns" "$_cn" "$_san_present"
+}
+
+_abox_openssl_date_to_epoch() { # $1 = openssl date string -> epoch on stdout
+    # openssl x509 -startdate prints "Nov 30 20:17:10 2026 GMT" (day
+    # space-padded: "Dec  2 ..."). GNU date parses that; BusyBox date
+    # (Alpine) only accepts "YYYY-MM-DD hh:mm:ss" / "@epoch" and
+    # rejects it (L0: Alpine 3.18/3.19). So: try date -d first, then
+    # rewrite the month name to ISO and parse as UTC. -u keeps both
+    # implementations on GMT regardless of the host TZ. Anything
+    # unparseable fails; no fallback epoch is ever invented.
+    local _d="${1:-}" _e='' _m='' _iso=''
+    [[ -n "$_d" ]] || return 1
+    _e=$(date -d "$_d" +%s 2>/dev/null) || _e=''
+    if [[ "$_e" =~ ^-?[0-9]+$ ]]; then printf '%s' "$_e"; return 0; fi
+    if [[ "$_d" =~ ^([A-Z][a-z]{2})[[:space:]]+([0-9]{1,2})[[:space:]]+([0-9]{2}):([0-9]{2}):([0-9]{2})[[:space:]]+([0-9]{4})[[:space:]]+(GMT|UTC)$ ]]; then
+        case "${BASH_REMATCH[1]}" in
+            Jan) _m=01;; Feb) _m=02;; Mar) _m=03;; Apr) _m=04;;
+            May) _m=05;; Jun) _m=06;; Jul) _m=07;; Aug) _m=08;;
+            Sep) _m=09;; Oct) _m=10;; Nov) _m=11;; Dec) _m=12;;
+            *) return 1;;
+        esac
+        (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 31 )) || return 1
+        (( 10#${BASH_REMATCH[3]} <= 23 && 10#${BASH_REMATCH[4]} <= 59 && 10#${BASH_REMATCH[5]} <= 59 )) || return 1
+        printf -v _iso '%s-%s-%02d %s:%s:%s' "${BASH_REMATCH[6]}" "$_m" "$((10#${BASH_REMATCH[2]}))" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+        # BusyBox mktime() returns (time_t)-1 for exactly this instant
+        # and its date rejects -1 as "invalid date"; short-circuit it.
+        if [[ "$_iso" == '1969-12-31 23:59:59' ]]; then printf '%s' '-1'; return 0; fi
+        _e=$(date -u -d "$_iso" +%s 2>/dev/null) || return 1
+        [[ "$_e" =~ ^-?[0-9]+$ ]] || return 1
+        printf '%s' "$_e"; return 0
     fi
     return 1
 }
 
 abox_validate_xhttp_cdn_cert() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}"
-    local san_list cn_entry cert_pub key_pub
+    local cert_pub key_pub _cpt='' _kpt=''
+    local _nb='' _nb_s='' _now_s='' _purpose='' _bc='' _issuer='' _subject=''
     command -v openssl >/dev/null 2>&1 || { printf 'xhttp-cdn: openssl is required for certificate validation\n' >&2; return 1; }
     [[ -n "$domain" ]] || { printf 'xhttp-cdn: domain is required\n' >&2; return 1; }
     valid_domain "$domain" || { printf 'xhttp-cdn: invalid domain: %s\n' "$domain" >&2; return 1; }
     [[ -n "$cert" && -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
     [[ -n "$key" && -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
     openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1 || { printf 'xhttp-cdn: certificate is expired or unreadable: %s\n' "$cert" >&2; return 1; }
-    san_list=$(openssl x509 -in "$cert" -noout -text </dev/null 2>/dev/null | grep -o 'DNS:[^,]*' | sed 's/^DNS://' || true)
-    cn_entry=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -n 1 || true)
-    if ! _abox_cdn_host_covered "$domain" "$san_list" "$cn_entry"; then
+    # R4-06: the advertised certificate must be currently valid, usable
+    # for TLS server authentication, an end-entity certificate, and not
+    # self-signed. -checkend above only proves notAfter. There is no
+    # system-store chain verification here (the fixture CA is not in the
+    # system store, and this function takes no CA-bundle parameter);
+    # issuer trust beyond self-signed rejection is documented as such.
+    _nb=$(openssl x509 -in "$cert" -noout -startdate </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
+    _nb="${_nb#notBefore=}"
+    [[ -n "$_nb" ]] || { printf 'xhttp-cdn: cannot read certificate start date: %s\n' "$cert" >&2; return 1; }
+    _nb_s=$(_abox_openssl_date_to_epoch "$_nb" 2>/dev/null) || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
+    [[ "$_nb_s" =~ ^-?[0-9]+$ ]] || { printf 'xhttp-cdn: cannot parse certificate start date: %s\n' "$cert" >&2; return 1; }
+    _now_s=$(date +%s 2>/dev/null) || { printf 'xhttp-cdn: cannot read current time\n' >&2; return 1; }
+    (( _nb_s <= _now_s )) || { printf 'xhttp-cdn: certificate is not yet valid: %s\n' "$cert" >&2; return 1; }
+    _purpose=$(openssl x509 -in "$cert" -noout -purpose </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate purpose: %s\n' "$cert" >&2; return 1; }
+    printf '%s' "$_purpose" | grep -q '^SSL server *: Yes$' || { printf 'xhttp-cdn: certificate is not valid for TLS server authentication: %s\n' "$cert" >&2; return 1; }
+    _bc=$(openssl x509 -in "$cert" -noout -ext basicConstraints </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate basic constraints: %s\n' "$cert" >&2; return 1; }
+    printf '%s' "$_bc" | grep -q 'CA:TRUE' && { printf 'xhttp-cdn: certificate is a CA certificate, not an end-entity certificate: %s\n' "$cert" >&2; return 1; }
+    _issuer=$(openssl x509 -in "$cert" -noout -issuer </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate issuer: %s\n' "$cert" >&2; return 1; }
+    _subject=$(openssl x509 -in "$cert" -noout -subject </dev/null 2>/dev/null) || { printf 'xhttp-cdn: cannot read certificate subject: %s\n' "$cert" >&2; return 1; }
+    _issuer="${_issuer#issuer=}"; _subject="${_subject#subject=}"
+    [[ -n "$_issuer" && -n "$_subject" ]] || { printf 'xhttp-cdn: cannot read certificate issuer/subject: %s\n' "$cert" >&2; return 1; }
+    [[ "$_issuer" != "$_subject" ]] || { printf 'xhttp-cdn: self-signed certificate is not trusted: %s\n' "$cert" >&2; return 1; }
+    # R4-07: coverage via the SAN extension only (see _abox_cdn_cert_covers_host).
+    if ! _abox_cdn_cert_covers_host "$domain" "$cert"; then
         printf 'xhttp-cdn: certificate does not cover hostname: %s\n' "$domain" >&2
         return 1
     fi
-    cert_pub=$(openssl x509 -in "$cert" -pubkey -noout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ -n "$cert_pub" ]] || { printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
-    key_pub=$(openssl pkey -in "$key" -pubout </dev/null 2>/dev/null | sha256sum | awk '{print $1}')
-    [[ -n "$key_pub" ]] || { printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    # R4-08: the public-key digests must come from SUCCESSFUL extractions.
+    # The old pipeline hashed the producer stdout and only tested the
+    # digest for non-emptiness; a failed producer yields the SHA-256 of
+    # empty input (e3b0c442...) on both sides, which compares EQUAL. Each
+    # producer is now captured to a file with its exit status checked and
+    # the file required non-empty; each digest is checked for status and
+    # for the 64-hex shape before the comparison.
+    _cpt=$(mktemp) || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    _kpt=$(mktemp) || { rm -f "$_cpt"; printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    if ! openssl x509 -in "$cert" -pubkey -noout </dev/null >"$_cpt" 2>/dev/null; then rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; fi
+    [[ -s "$_cpt" ]] || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read certificate public key: %s\n' "$cert" >&2; return 1; }
+    if ! openssl pkey -in "$key" -pubout </dev/null >"$_kpt" 2>/dev/null; then rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; fi
+    [[ -s "$_kpt" ]] || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot read key public key: %s\n' "$key" >&2; return 1; }
+    cert_pub=$(sha256sum "$_cpt" 2>/dev/null) || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot hash certificate public key: %s\n' "$cert" >&2; return 1; }
+    cert_pub="${cert_pub%% *}"
+    key_pub=$(sha256sum "$_kpt" 2>/dev/null) || { rm -f "$_cpt" "$_kpt"; printf 'xhttp-cdn: cannot hash key public key: %s\n' "$key" >&2; return 1; }
+    key_pub="${key_pub%% *}"
+    rm -f "$_cpt" "$_kpt"
+    [[ "$cert_pub" =~ ^[0-9a-f]{64}$ && "$key_pub" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: cannot read public keys for comparison\n' >&2; return 1; }
     [[ "$cert_pub" == "$key_pub" ]] || { printf 'xhttp-cdn: certificate and key do not match\n' >&2; return 1; }
     return 0
 }
@@ -721,7 +917,8 @@ abox_render_xhttp_cdn_inbound() {
     local domain="${1:-}" cert="${2:-}" key="${3:-}" out="${4:-}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
     local alpn="${ABOX_CDN_ALPN:-h2}" listen="${ABOX_CDN_LISTEN:-0.0.0.0}"
-    local tmp_out _umask
+    local tmp_out='' _umask _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
+    local cert_snap='' key_snap='' _stage=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
     [[ -n "$domain" && -n "$cert" && -n "$key" && -n "$out" ]] || { printf 'xhttp-cdn: usage: abox_render_xhttp_cdn_inbound <domain> <cert> <key> <out>\n' >&2; return 1; }
     [[ -n "${UUID:-}" ]] || { printf 'xhttp-cdn: UUID is required\n' >&2; return 1; }
@@ -732,16 +929,76 @@ abox_render_xhttp_cdn_inbound() {
     if [[ "${ABOX_CDN_SKIP_PORT_CHECK:-0}" != '1' ]]; then
         port_is_free "$port" tcp || { printf 'xhttp-cdn: port %s is in use or cannot be verified free; choose another port (never switched silently)\n' "$port" >&2; return 1; }
     fi
-    abox_validate_xhttp_cdn_cert "$domain" "$cert" "$key" || return 1
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
+    # R4-22: install the interruption traps BEFORE creating any temp
+    # file, so a TERM landing in the creation window cannot leak one.
+    # The trap bodies use ${var:-} guards, so they are safe before
+    # tmp_out / the snapshots exist. The EXIT trap removes the temps
+    # and runs the caller's saved EXIT action through the _cdn_fwd_exit
+    # forwarder (src/03: it skips in a $( ) capture subshell, where
+    # stdout is a pipe, and executes at a real shell exit); the RETURN
+    # trap clears the EXIT trap, installs the forwarder for normal
+    # return, and reinstalls the caller's RETURN trap (a RETURN trap
+    # only fires on a function return, so restoring it here cannot fire
+    # it early). The caller's INT/TERM traps are untouched.
+    _cdn_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _cdn_caller_return_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_cdn_exit_rc=$?; trap - EXIT; rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; rmdir -- "${_stage:-}" 2>/dev/null || true; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_fwd_exit "$_CDN_EXIT_STACK_N" "$_cdn_exit_rc"; fi' EXIT
+    # R4-22(a): the RETURN trap must remove the temps BEFORE it
+    # disables the EXIT trap. The old order (`trap - RETURN EXIT`
+    # first) left a window where a TERM landing in the rm ran with no
+    # EXIT cleanup: populated snapshots leaked and the caller's saved
+    # EXIT action never ran. Removing first keeps the EXIT trap
+    # installed across the rm, so a TERM there still triggers it.
+    trap 'rm -f -- "${tmp_out:-}" "${cert_snap:-}" "${key_snap:-}" 2>/dev/null || true; rmdir -- "${_stage:-}" 2>/dev/null || true; trap - RETURN EXIT; if [[ -n "${_cdn_caller_return_trap:-}" ]]; then eval "$_cdn_caller_return_trap"; fi; if [[ -n "${_cdn_caller_exit_trap:-}" ]]; then _CDN_EXIT_STACK_N=${_CDN_EXIT_STACK_N:-0}; _CDN_EXIT_STACK_N=$((_CDN_EXIT_STACK_N + 1)); _CDN_EXIT_STACK[_CDN_EXIT_STACK_N]="$_cdn_caller_exit_trap"; _cdn_install_fwd_exit "$_CDN_EXIT_STACK_N"; fi; true' RETURN
+    # R4-20: bind the published inbound to the validated bytes. The
+    # inbound used to publish only the cert/key PATH strings, so a
+    # later swap of the files changed the served bytes without any
+    # re-validation (the check and the use held no shared content
+    # identity). Snapshot FIRST: copy the files to protected (0600)
+    # temp files, validate the SNAPSHOT pair, and render from the
+    # snapshots with jq --rawfile. That closes three gaps at once:
+    # (1) a swap between validation and the read can no longer publish
+    # unvalidated content -- the validated bytes and the rendered
+    # bytes are the same snapshot; (2) the private key never appears
+    # in jq's argv (process inspection / tracing); (3) --rawfile
+    # preserves the exact bytes (a $(cat) read would strip trailing
+    # newlines). The published artifact then carries the validated
+    # generation and no later path swap can change what is served.
+    # The files are read here, not by Xray at load time. The snapshots
+    # hold private-key material: they are removed by the traps above
+    # on every exit path and explicitly after a successful install.
+    # R4-20 (GPT re-review): the snapshots live in a private staging
+    # directory (mktemp -d, mode 700, under /tmp where the sticky bit
+    # protects entries), NOT in dirname "$out": another principal with
+    # write access to the output directory could replace or remove a
+    # snapshot name there between creation and use. A staging dir also
+    # bounds the R4-22(a) orphan risk: an interrupted mktemp leaves at
+    # most an empty file inside a private directory, not a named entry
+    # in a shared/writable one. The inputs are checked for regularity
+    # BEFORE the copy: cp precedes validation, so a non-regular source
+    # (e.g. a FIFO) would block the copy before validation could
+    # reject it -- refuse fast instead.
+    [[ -f "$cert" && -r "$cert" ]] || { printf 'xhttp-cdn: certificate file is not a readable regular file: %s\n' "$cert" >&2; return 1; }
+    [[ -f "$key" && -r "$key" ]] || { printf 'xhttp-cdn: key file is not a readable regular file: %s\n' "$key" >&2; return 1; }
+    _stage=$(mktemp -d) || { printf 'xhttp-cdn: cannot create staging directory\n' >&2; return 1; }
+    cert_snap=$(mktemp "$_stage/.A-Box-xhttp-cdn-cert.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    key_snap=$(mktemp "$_stage/.A-Box-xhttp-cdn-key.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
+    cp -- "$cert" "$cert_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot certificate: %s\n' "$cert" >&2; return 1; }
+    cp -- "$key" "$key_snap" 2>/dev/null || { printf 'xhttp-cdn: cannot snapshot key: %s\n' "$key" >&2; return 1; }
+    [[ -s "$cert_snap" && -s "$key_snap" ]] || { printf 'xhttp-cdn: snapshot certificate/key is empty\n' >&2; return 1; }
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_snap" "$key_snap"; then
+        printf 'xhttp-cdn: certificate validation failed for %s / %s\n' "$cert" "$key" >&2
+        return 1
+    fi
     tmp_out=$(mktemp "$(dirname -- "$out")/.A-Box-xhttp-cdn.XXXXXX") || { printf 'xhttp-cdn: cannot create temp file\n' >&2; return 1; }
     _umask=$(umask); umask 077
     jq -n \
         --arg listen "$listen" \
         --argjson port "$((10#$port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
-        --arg cert "$cert" \
-        --arg key "$key" \
+        --rawfile cert_pem "$cert_snap" \
+        --rawfile key_pem "$key_snap" \
         --arg path "$path" \
         --arg alpn "$alpn" \
         '{
@@ -750,12 +1007,28 @@ abox_render_xhttp_cdn_inbound() {
           streamSettings:{
             network:"xhttp", security:"tls",
             xhttpSettings:{mode:"packet-up", path:$path},
-            tlsSettings:{alpn:[$alpn], certificates:[{certificateFile:$cert, keyFile:$key}]}
+            tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
           sniffing:{enabled:true, destOverride:["http","tls","quic"]}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
+    # R4-23(a): a jq that exits 0 while emitting nothing must not publish
+    # an empty file as a successful inbound.
+    [[ -s "$tmp_out" ]] || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render produced an empty file\n' >&2; return 1; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: chmod failed\n' >&2; return 1; }
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: cannot install %s\n' "$out" >&2; return 1; }
+    # Snapshots hold private-key material: remove them now (the traps
+    # above also remove them on every other exit path). The removal is
+    # CHECKED, not `rm -f ... || true`: a silent success with a key
+    # snapshot still on disk would leave private-key material behind
+    # while reporting success. On failure, warn naming the paths and
+    # return 1 (the inbound is already installed, but the caller must
+    # know the material remains).
+    if ! rm -f -- "$cert_snap" "$key_snap" 2>/dev/null; then
+        printf 'xhttp-cdn: WARNING: could not remove snapshot(s): %s %s\n' "$cert_snap" "$key_snap" >&2
+        umask "$_umask"
+        return 1
+    fi
+    rmdir -- "$_stage" 2>/dev/null || true
     umask "$_umask"
     return 0
 }
@@ -910,18 +1183,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A port already
-# recorded in .env is kept. Persists via env_set_value when a .env
-# already exists (best-effort: a fresh install persists through
-# write_env instead).
+# Pick (once) and persist the two ENC listening ports. A saved port is
+# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
+# not the peer, not used by a live inbound); otherwise it is reselected.
+# The live config is stripped once here and shared by both checks.
+# Persists via env_set_value when a .env already exists (best-effort: a
+# fresh install persists through write_env instead).
 vless_enc_pick_ports() {
-    local _p=''
-    if [[ -z "${VLESS_ENC_PORT:-}" || ! "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]]; then
+    local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
+            _strip_ok=1
+        else
+            _stripped=''
+        fi
+    else
+        _cfg_missing=1
+    fi
+    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
         VLESS_ENC_PORT="$_p"
         env_set_value VLESS_ENC_PORT "$_p" || true
     fi
-    if [[ -z "${VLESS_ENC_XHTTP_PORT:-}" || ! "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]]; then
+    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
         VLESS_ENC_XHTTP_PORT="$_p"
         env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
@@ -940,22 +1224,51 @@ _vless_enc_build_inbounds() { # $1 = live config path
     local _stripped
     _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
     if [[ -n "${VLESS_ENC_PORT:-}" ]]; then
-        _ve=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
-            (.inbounds[]? | select(.tag == "vision"))
+        # R5-11: a failed extraction is indeterminate, not "no template":
+        # the jq exit code is checked (no pipeline, no `|| true`), so a
+        # parse failure fails the build instead of silently dropping the
+        # inbound. An absent template still yields empty output with
+        # rc 0 and is skipped, not an error.
+        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+            [(.inbounds[]? | select(.tag == "vision"))] | .[0] // empty
             | .tag = "vision-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "vision-enc/main"
-        ' 2>/dev/null | head -1) || true
+        ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
-        _xe=$(printf '%s' "$_stripped" | jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
-            (.inbounds[]? | select(.tag == "xhttp"))
+        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+            [(.inbounds[]? | select(.tag == "xhttp"))] | .[0] // empty
             | .tag = "xhttp-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "xhttp-enc/main"
-        ' 2>/dev/null | head -1) || true
+        ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
+}
+
+# Restore the pre-apply live config from a backup file (R5-07/R5-09).
+# On copy failure the backup is KEPT and an explicit rollback-failed
+# message names its path, so the caller never silently discards the only
+# byte-correct recovery copy. A missing backup is reported with a
+# different message that does not claim a copy was kept (GPT re-review).
+# Returns 0 when the live config is restored (backup removed), 1 otherwise
+# (including when the copy succeeded but the backup could not be removed).
+_vless_enc_restore_bak() { # $1=bak $2=cfg
+    local _bak="$1" _cfg="$2"
+    if [[ ! -f "$_bak" || -L "$_bak" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_no_backup "${_bak:-unknown}")${NC}"
+        return 1
+    fi
+    if ! cp -a -- "$_bak" "$_cfg"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
+    if ! rm -f -- "$_bak"; then
+        msg "${RED}$(tprintf vless_enc_rollback_failed "$_bak")${NC}"
+        return 1
+    fi
+    return 0
 }
 
 # Merge a JSON array of ENC inbounds into the live Xray config
@@ -963,7 +1276,7 @@ _vless_enc_build_inbounds() { # $1 = live config path
 # the core, and restart. $1 = config path, $2 = JSON array file.
 # rc 0 = merged+validated+restarted, rc 1 = failed (config restored).
 _vless_enc_apply_inbounds() {
-    local _cfg="$1" _arr_file="$2" _bak='' _tmp=''
+    local _cfg="$1" _arr_file="$2" _bak='' _tmp='' _strip_file=''
     [[ -f "$_cfg" && ! -L "$_cfg" && -f "$_arr_file" ]] || return 1
     _bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || return 1
     cp -a -- "$_cfg" "$_bak" || { rm -f -- "$_bak"; return 1; }
@@ -974,24 +1287,169 @@ _vless_enc_apply_inbounds() {
     # template: BusyBox mktemp rejects a suffix after XXXXXX).
     mv -- "$_tmp" "$_tmp.json" || { rm -f -- "$_bak" "$_tmp"; return 1; }
     _tmp="$_tmp.json"
-    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --slurpfile arr "$_arr_file" '
-        .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
-    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_bak" "$_tmp"; return 1; fi
-    if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
-        rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+    # R5-12: strip JSONC to a temp file first and check its exit code,
+    # then run jq from the file. The old pipeline let a failed producer
+    # (rc 1 after emitting valid JSON) pass under pipefail-off, because
+    # the pipeline's status was jq's.
+    _strip_file=$(mktemp /tmp/A-Box-xray-enc-strip.XXXXXX) || { rm -f -- "$_bak" "$_tmp"; return 1; }
+    if ! jsonc_strip_comments "$_cfg" > "$_strip_file" 2>/dev/null; then
+        rm -f -- "$_bak" "$_tmp" "$_strip_file"; return 1
     fi
-    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1; }
+    if ! jq --slurpfile arr "$_arr_file" '
+        .inbounds |= (map(select(.tag != "vision-enc" and .tag != "xhttp-enc")) + $arr[0])
+    ' "$_strip_file" > "$_tmp" 2>/dev/null; then
+        rm -f -- "$_bak" "$_tmp" "$_strip_file"; return 1
+    fi
+    rm -f -- "$_strip_file"
+    if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$_tmp" >/dev/null 2>&1; then
+        rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+    fi
+    install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1; }
     rm -f -- "$_tmp"
     # The service runs as abox-xray: a root:root 600 config is
     # unreadable to it (permission denied on start). Restore the
     # runtime read permission the deploy step sets; on failure put
     # the old (readable) config back.
     if ! prepare_abox_runtime_permissions xray >/dev/null 2>&1; then
-        cp -a -- "$_bak" "$_cfg" 2>/dev/null || true; rm -f -- "$_bak"; return 1
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true; return 1
+    fi
+    # R5-07: the backup must survive until the restart is known good.
+    # The old code deleted it before restarting, so a restart failure
+    # left the new config on disk with no recovery copy.
+    if ! restart_service_soft xray >/dev/null 2>&1; then
+        _vless_enc_restore_bak "$_bak" "$_cfg" || true
+        # GPT re-review: the failed restart stopped the service, so the
+        # restored (old, valid) config must be restarted too -- otherwise
+        # a failed apply leaves a previously running Xray down. Best
+        # effort; the apply still reports failure.
+        restart_service_soft xray >/dev/null 2>&1 || true
+        return 1
     fi
     rm -f -- "$_bak"
-    restart_service_soft xray >/dev/null 2>&1 || return 1
     return 0
+}
+
+# R5-06: is a saved ENC port usable as-is? Numeric, in range, not the
+# peer ENC port, and not already used by a non-ENC live inbound. A saved
+# port that fails any check is not an error: the picker reselects. The
+# stripped live config is passed in (stripped once by the caller, so
+# the jsonc call count stays predictable for the R5-12 fault model):
+#   $4 strip_ok=1: config read, consult it; $5 cfg_missing=1: no
+#   config to consult, keep the port; present-but-unreadable: the
+#   port is unverifiable, reselect. The shell VLESS_PORT/XHTTP_PORT/
+#   SS_PORT variables are NOT consulted here (the harness .env has
+#   none -- the live config is the authority).
+_vless_enc_saved_port_ok() { # $1=port $2=peer $3=stripped $4=strip_ok $5=cfg_missing
+    local _p="${1:-}" _peer="${2:-}" _stripped="${3:-}" _strip_ok="${4:-0}" _cfg_missing="${5:-0}" _jrc _canon='' _peer_canon=''
+    # Follow-up (R5-06 boundaries): validate with valid_port, not a
+    # bare digit regex + 10# arithmetic. The regex imposes no length
+    # bound, so a 20-digit candidate wraps in 64-bit arithmetic
+    # (18446744073709551617 -> 1) and could be accepted. valid_port
+    # strips leading zeros, rejects >5 remaining digits, and checks
+    # 1..65535, so it is overflow-proof. The canonical decimal (no
+    # leading zeros) is what crosses into jq as --argjson: a padded
+    # "0443" is not valid JSON number syntax.
+    valid_port "$_p" || return 1
+    _canon="${_p#"${_p%%[!0]*}"}"
+    [[ -n "$_canon" ]] || _canon='0'
+    # R5-06: the peer comparison must be NUMERIC, not a string
+    # comparison: a saved "0443" and a peer "443" are the same port,
+    # and a string check would keep the pair identical. Compare the
+    # canonical digit strings (no arithmetic, so no overflow). A
+    # numeric but out-of-range peer does not force reselection here --
+    # the peer is validated separately as a candidate by the other
+    # _vless_enc_saved_port_ok call in vless_enc_pick_ports. An empty
+    # peer (only one ENC port saved) has nothing to collide with, so
+    # it skips the check; a non-empty non-numeric peer is corrupt and
+    # forces a reselect.
+    if [[ -n "$_peer" ]]; then
+        [[ "$_peer" =~ ^[0-9]+$ ]] || return 1
+        _peer_canon="${_peer#"${_peer%%[!0]*}"}"
+        [[ -n "$_peer_canon" ]] || _peer_canon='0'
+        [[ "$_canon" != "$_peer_canon" ]] || return 1
+    fi
+    [[ "$_cfg_missing" == 1 ]] && return 0
+    [[ "$_strip_ok" == 1 ]] || return 1
+    # A port already used by a NON-ENC inbound collides. The ENC
+    # inbounds themselves are excluded: on a re-enable the saved ports
+    # ARE the existing vision-enc/xhttp-enc ports, and keeping them is
+    # the stable outcome (r5-01); the merge replaces them in place.
+    # R5-06: a live .port is not always a JSON number. Xray also
+    # accepts a string port ("8443") and a range string ("8443-8445");
+    # a plain `.port == $p` never equals either, so both collisions
+    # were missed. Compare numerically across all three shapes.
+    # Follow-up (R5-06(c)): an unrecognized live port shape means
+    # "unknown", not "no collision". A string port that is neither a
+    # pure number nor a range (e.g. "env:PORT") and a port of any other
+    # non-number/string/null type are treated as a collision
+    # (fail-closed: reselect rather than risk publishing onto a port
+    # that resolves to the candidate). A null/missing .port cannot
+    # bind, so it is not a collision.
+    jq -e --argjson p "$_canon" '
+        any(.inbounds[]?;
+            .tag != "vision-enc" and .tag != "xhttp-enc" and (
+                (.port | type == "number" and . == $p) or
+                (.port | type == "string" and test("^[0-9]+$") and tonumber == $p) or
+                (.port | type == "string" and test("^[0-9]+-[0-9]+$") and
+                    ((split("-") | map(tonumber)) as [$a, $b] |
+                        $p >= ([$a, $b] | min) and $p <= ([$a, $b] | max))) or
+                (.port | type == "string" and ((test("^[0-9]+$") or test("^[0-9]+-[0-9]+$")) | not)) or
+                (.port | type != "number" and type != "string" and type != "null")
+            ))' <<< "$_stripped" >/dev/null 2>&1
+    _jrc=$?
+    case "$_jrc" in
+        0) return 1 ;;  # a live inbound already uses this port
+        1) return 0 ;;  # free
+        *) return 1 ;;  # indeterminate: reselect, do not guess
+    esac
+}
+
+# R5-10: readiness gate: each ENC port actually built must be
+# listening, owned by xray, before any firewall opening or success
+# message. A restart acknowledgement alone is not serving evidence.
+# Uses ss when available (like xray_api_available); falls back to a
+# loopback TCP connect when ss is absent (owner not verifiable there).
+_vless_enc_ready() { # $1... = ports
+    local _p _i _ss_out _ss_rc _found
+    for _p in "$@"; do
+        [[ -n "$_p" ]] || return 1
+        if command -v ss >/dev/null 2>&1; then
+            # GPT review: a successful restart can precede socket
+            # creation, so a single immediate sample falsely fails
+            # and leaves the new ENC config installed without
+            # firewall/flag/publication. Poll for a bounded startup
+            # window instead. Also check ss's own status: with
+            # pipefail off, matching stdout from a failing ss must
+            # not pass. _found (not ss's rc) decides: ss exits 0
+            # even with an empty listing, so reusing its rc as the
+            # verdict would pass a port that never appeared.
+            _found=0
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                _ss_out=$(ss -tlnp 2>/dev/null); _ss_rc=$?
+                if (( _ss_rc == 0 )) && printf '%s' "$_ss_out" | grep -E ":${_p}[[:space:]].*\"xray\"" >/dev/null; then
+                    _found=1; break
+                fi
+                sleep 0.5 2>/dev/null || true
+            done
+            (( _found == 1 )) || return 1
+        else
+            (exec 3<>/dev/tcp/127.0.0.1/$_p) >/dev/null 2>&1 || return 1
+        fi
+    done
+    return 0
+}
+
+# R5-20: does an owned ACCEPT rule for an ENC port remain in the
+# firewall? iptables backend only (the rule check is an exact -C
+# match on the comment allowPort writes). rc 0 = residual found.
+_vless_enc_fw_residual() { # $1 = port
+    local _port="${1:-}" _be
+    [[ -n "$_port" ]] || return 1
+    _be=$(firewall_backend 2>/dev/null || true)
+    [[ "$_be" == iptables ]] || return 1
+    if iptables_rule_check iptables INPUT -p tcp --dport "$_port" -m comment --comment "A-Box-${_port}-tcp" -j ACCEPT 2>/dev/null; then return 0; fi
+    if iptables_rule_check ip6tables INPUT -p tcp --dport "$_port" -m comment --comment "A-Box-${_port}-tcp" -j ACCEPT 2>/dev/null; then return 0; fi
+    return 1
 }
 
 # Item2: open one ENC port, propagating failure. The subshell keeps
@@ -999,8 +1457,77 @@ _vless_enc_apply_inbounds() {
 # the helper itself returns the subshell's exit code so the caller
 # can fail the operation instead of reporting success.
 allow_enc_tcp_if_present() {
-    [[ -n "${1:-}" ]] || return 0
-    ( allowPort "$1" tcp )       # last command: keep its exit code
+    local _port="${1:-}"
+    [[ -n "$_port" ]] || return 0
+    # R5-03: only a port that is (a) numeric, (b) one of the two ENC
+    # ports, and (c) already present as the matching ENC inbound on
+    # that port in the live config may be delegated to allowPort. A
+    # stale port (e.g. a leftover default) must never open a firewall
+    # rule for a service that was not built.
+    [[ "$_port" =~ ^[0-9]+$ ]] || return 1
+    local _tag=''
+    if [[ "$_port" == "${VLESS_ENC_PORT:-}" ]]; then
+        _tag='vision-enc'
+    elif [[ "$_port" == "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
+        _tag='xhttp-enc'
+    else
+        return 1
+    fi
+    local _stripped
+    [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || return 1
+    _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null) || return 1
+    jq -e --arg t "$_tag" --argjson p "$_port" 'any(.inbounds[]?; .tag == $t and .port == $p)' <<< "$_stripped" >/dev/null 2>&1 || return 1
+    ( allowPort "$_port" tcp )       # last command: keep its exit code
+}
+
+# Roll back a partially applied enable (R5-13/R5-14/R5-17): undo the
+# firewall rules already added for the given ports, restore the
+# pre-apply live config from the snapshot, and restart so the running
+# service matches the restored file. Always returns 0: the caller's
+# original failure code is preserved by the caller, and a failed undo
+# must not mask it. A snapshot whose restore fails is kept by
+# _vless_enc_restore_bak with an explicit rollback-failed message.
+# GPT re-review: a failed undo step is no longer swallowed silently --
+# each one is named in a single rollback-incomplete message (rule still
+# present / config not restored / restart failed / snapshot missing).
+# The .env flag and the shell variable are also reset to match the
+# RESTORED config (not the failed attempt): a first-enable failure that
+# already wrote VLESS_ENC='1' must not leave the flag enabled while the
+# config is rolled back, and a re-enable failure must not clear a flag
+# whose ENC inbounds were restored.
+_vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
+    local _bak="$1"; shift
+    local _p _failed='' _enc_flag='0' _stripped=''
+    for _p in "$@"; do
+        if [[ -n "$_p" ]] && ! remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1; then
+            _failed="${_failed:+$_failed, }firewall rule for port $_p remains"
+        fi
+    done
+    if [[ -n "$_bak" && -f "$_bak" ]]; then
+        _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || _failed="${_failed:+$_failed, }config not restored"
+        restart_service_soft xray >/dev/null 2>&1 || _failed="${_failed:+$_failed, }service restart failed"
+    else
+        _failed="${_failed:+$_failed, }no recovery snapshot found"
+    fi
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null || true)
+        if [[ -n "$_stripped" ]] && jq -e 'any(.inbounds[]?; .tag == "vision-enc" or .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1; then
+            _enc_flag='1'
+        fi
+    fi
+    # Do not invent state: when the flag is 0 and .env never carried the
+    # key, leave .env alone (absent means disabled); likewise leave an
+    # unset shell variable unset when the derived flag is 0.
+    if [[ "$_enc_flag" == 1 ]] || [[ -n "${VLESS_ENC:-}" ]]; then
+        VLESS_ENC="$_enc_flag"
+    fi
+    if [[ "$_enc_flag" == 1 ]] || grep -q '^VLESS_ENC=' "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null; then
+        env_set_value VLESS_ENC "$_enc_flag" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$_failed" ]]; then
+        msg "${RED}$(tprintf vless_enc_rollback_partial "$_failed")${NC}"
+    fi
+    return 0
 }
 
 # Enable the opt-in: pair + ports + live-config merge + firewall +
@@ -1010,53 +1537,95 @@ allow_enc_tcp_if_present() {
 vless_enc_enable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
     [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    # R5-19: ABOX_ENV may be unset (nounset). R5-18: an existing .env
+    # that fails to load refuses the enable before any stale shell
+    # value is used.
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || return 1
+    fi
     vless_enc_ensure_pair || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     vless_enc_pick_ports || { msg "${RED}$(tr_msg vless_enc_pair_fail)${NC}"; return 1; }
     local _arr _arr_file
     _arr=$(_vless_enc_build_inbounds "$XRAY_SLOT_CFG") || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
-    printf '%s' "$_arr" | jq -e 'length > 0' >/dev/null 2>&1 || { msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1; }
+    # R5-02/R5-11: which ENC inbounds were actually built, decided
+    # from the built array BEFORE the apply. jq -e gives rc 0 (present)
+    # or rc 1 (absent); any other rc is indeterminate and fails closed.
+    local _has_vision_enc=0 _has_xhttp_enc=0 _jrc=0
+    jq -e 'any(.[]; .tag == "vision-enc")' <<< "$_arr" >/dev/null 2>&1; _jrc=$?
+    case "$_jrc" in
+        0) _has_vision_enc=1 ;;
+        1) _has_vision_enc=0 ;;
+        *) msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1 ;;
+    esac
+    jq -e 'any(.[]; .tag == "xhttp-enc")' <<< "$_arr" >/dev/null 2>&1; _jrc=$?
+    case "$_jrc" in
+        0) _has_xhttp_enc=1 ;;
+        1) _has_xhttp_enc=0 ;;
+        *) msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1 ;;
+    esac
+    if (( _has_vision_enc == 0 && _has_xhttp_enc == 0 )); then
+        msg "${RED}$(tr_msg vless_enc_no_template)${NC}"; return 1
+    fi
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '%s' "$_arr" > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    # R5-13/R5-14/R5-17: snapshot the live config BEFORE the apply, so
+    # any failure after the apply (readiness, firewall, finalization)
+    # can roll the applied config back. The apply keeps its own
+    # internal backup for failures inside the apply itself.
+    local _enc_bak='' _enc_rc=0
+    local -a _allowed_ports=()
+    _enc_bak=$(mktemp /tmp/A-Box-xray-enc-bak.XXXXXX) || { rm -f -- "$_arr_file"; return 1; }
+    cp -a -- "$XRAY_SLOT_CFG" "$_enc_bak" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file" "$_enc_bak"; return 1; }
     rm -f -- "$_arr_file"
-    # Item2: only the ENC inbounds actually built from the live config
-    # get a firewall opening and a mention in the success message. The
-    # XHTTP port variable may still hold a stale default (e.g. 47361)
-    # when no live xhttp inbound exists, so "variable non-empty" must
-    # not stand in for "xhttp-enc inbound was generated and enabled".
-    local _has_xhttp_enc=0
-    printf '%s' "$_arr" | jq -e 'any(.[]; .tag == "xhttp-enc")' >/dev/null 2>&1 && _has_xhttp_enc=1
-    # Firewall: TCP on the ENC ports actually enabled. A failure is no
+    # R5-10: readiness gate, before any firewall opening or success
+    # message: each built ENC port must be listening, owned by xray.
+    local _ready_ports=()
+    (( _has_vision_enc == 1 )) && _ready_ports+=("${VLESS_ENC_PORT:-}")
+    (( _has_xhttp_enc == 1 )) && _ready_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
+    _vless_enc_ready "${_ready_ports[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    # Firewall: TCP on the ENC ports actually built. A failure is no
     # longer best-effort: it returns non-zero and the success message
-    # below is never printed.
-    allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || return "$?"
-    if (( _has_xhttp_enc == 1 )); then
-        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || return "$?"
+    # below is never printed. A failure after the first port was
+    # allowed rolls that port's rule back too (R5-13 keeps the
+    # caller's exit code, e.g. 37).
+    if (( _has_vision_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_PORT:-}")
     fi
+    if (( _has_xhttp_enc == 1 )); then
+        allow_enc_tcp_if_present "${VLESS_ENC_XHTTP_PORT:-}" || { _enc_rc=$?; _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return "$_enc_rc"; }
+        _allowed_ports+=("${VLESS_ENC_XHTTP_PORT:-}")
+    fi
+    # R5-18: durable state, registry and publication failures are no
+    # longer best-effort: any of them fails the enable.
     VLESS_ENC='1'
-    env_set_value VLESS_ENC '1' || true
-    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || true
-    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || true
+    env_set_value VLESS_ENC '1' || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_PORT "${VLESS_ENC_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
     local _t=''
     for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || true
+        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     done
-    refresh_subscription_after_deploy || true
-    if (( _has_xhttp_enc == 1 )); then
+    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    # Success message mentions only the ENC ports actually built.
+    if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
+    elif (( _has_xhttp_enc == 1 )); then
+        msg "${GREEN}$(tprintf vless_enc_enabled_xhttp_only "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
     else
         msg "${GREEN}$(tprintf vless_enc_enabled "${VLESS_ENC_PORT:-}")${NC}"
     fi
-    # D-leg follow-up: the two-link note is only true when the XHTTP-ENC
-    # inbound was actually built; a Vision-only enable has one ENC link.
-    if (( _has_xhttp_enc == 1 )); then
+    # D-leg follow-up: the two-link note is only true when both ENC
+    # inbounds were built; a single-template enable has one ENC link.
+    if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
     else
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
+    rm -f -- "$_enc_bak"
     return 0
 }
 
@@ -1067,26 +1636,123 @@ vless_enc_enable() {
 vless_enc_disable() {
     [[ -x /usr/local/bin/xray ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
     [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]] || { msg "${RED}$(tr_msg vless_enc_no_xray)${NC}"; return 1; }
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
+    # R5-19: ABOX_ENV may be unset (nounset). R5-18: an existing .env
+    # that fails to load refuses the disable.
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || return 1
+    fi
     local _arr_file
     _arr_file=$(mktemp /tmp/A-Box-vless-enc-arr.XXXXXX) || return 1
     printf '[]' > "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
-    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || { rm -f -- "$_arr_file"; return 1; }
+    # R5-04/R5-16(A)/R5-17: disable must revoke the firewall rules the
+    # enable added for the saved ENC ports. Only numeric in-range ports
+    # are attempted (a stale non-numeric saved port names no rule the
+    # allow path could have opened).
+    # GPT re-review: revoke the rules BEFORE removing the inbounds, so a
+    # failed removal refuses the disable with the service untouched (the
+    # old order removed the inbounds first and left a partial disable:
+    # inbounds gone, one rule possibly remaining, flag still enabled).
+    # Removal is idempotent on every backend, so a retry after a refused
+    # disable reaches the remaining rule.
+    local -a _rm_ports=() _revoked=()
+    local _dp='' _lp='' _seen=0 _stripped=''
+    for _lp in "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}"; do
+        [[ -n "$_lp" ]] || continue
+        [[ "$_lp" =~ ^[0-9]+$ ]] || continue
+        (( 10#$_lp >= 1 && 10#$_lp <= 65535 )) || continue
+        _rm_ports+=("$_lp")
+    done
+    # GPT re-review: saved ports can drift from the live config (an
+    # edited .env); also revoke rules for the ports the live ENC
+    # inbounds actually listen on, or a drifted disable reports success
+    # while a rule remains.
+    if [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null || true)
+        if [[ -n "$_stripped" ]]; then
+            while IFS= read -r _lp; do
+                [[ -n "$_lp" ]] || continue
+                _seen=0
+                if (( ${#_rm_ports[@]} > 0 )); then
+                    for _dp in "${_rm_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
+                fi
+                (( _seen == 0 )) && _rm_ports+=("$_lp")
+            done < <(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null || true)
+        fi
+    fi
+    if (( ${#_rm_ports[@]} > 0 )); then
+        for _dp in "${_rm_ports[@]}"; do
+            remove_abox_native_firewall_rule "$_dp" tcp || { rm -f -- "$_arr_file"; return 1; }
+            _revoked+=("$_dp")
+        done
+    fi
+    _vless_enc_apply_inbounds "$XRAY_SLOT_CFG" "$_arr_file" || {
+        # Best effort: re-open the rules just revoked so a failed
+        # disable leaves the ENC service reachable as before. Saved
+        # ports re-open through the ENC guard; a live-only (drifted)
+        # port cannot be re-opened through it and stays closed.
+        if (( ${#_revoked[@]} > 0 )); then
+            for _dp in "${_revoked[@]}"; do allow_enc_tcp_if_present "$_dp" >/dev/null 2>&1 || true; done
+        fi
+        rm -f -- "$_arr_file"; return 1; }
     rm -f -- "$_arr_file"
     VLESS_ENC='0'
-    env_set_value VLESS_ENC '0' || true
+    # R5-18: a failed persist refuses the disable (no "disabled" message).
+    env_set_value VLESS_ENC '0' || return 1
     refresh_subscription_after_deploy || true
     msg "${GREEN}$(tr_msg vless_enc_disabled)${NC}"
     return 0
 }
 
 # Print the opt-in state. rc 0 always (state is informational).
+# R5-20: the configured flag is cross-checked against the runtime --
+# the live-config ENC tags, the xray service state, and (when the flag
+# is off) residual firewall rules for the ENC ports. A mismatch is
+# qualified, never reported as a definite operational state.
 vless_enc_status() {
-    [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && load_abox_env "$ABOX_ENV" 2>/dev/null || true
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+    local _load_ok=1 _flag='' _runtime_ok=1
+    # R5-19: ABOX_ENV may be unset (nounset).
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null || _load_ok=0
+    fi
+    _flag="${VLESS_ENC:-0}"
+    local _has_vision_enc=0 _has_xhttp_enc=0 _stripped='' _tags_known=0 _jrc=0
+    if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
+        _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null) || _stripped=''
+        if [[ -n "$_stripped" ]]; then
+            # GPT review: an unreadable config (strip empty, jq
+            # error) left both tag flags zero, which the OFF branch
+            # read as "confirmed absent" and printed unqualified.
+            # Track whether the tags were actually determined (jq
+            # rc 0 = present, 1 = absent, anything else = unknown);
+            # unknown tags qualify the status as configured-state-only.
+            _tags_known=1
+            jq -e 'any(.inbounds[]?; .tag == "vision-enc")' <<< "$_stripped" >/dev/null 2>&1; _jrc=$?
+            case "$_jrc" in 0) _has_vision_enc=1 ;; 1) _has_vision_enc=0 ;; *) _tags_known=0 ;; esac
+            jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' <<< "$_stripped" >/dev/null 2>&1; _jrc=$?
+            case "$_jrc" in 0) _has_xhttp_enc=1 ;; 1) _has_xhttp_enc=0 ;; *) _tags_known=0 ;; esac
+        fi
+    fi
+    (( _tags_known == 1 )) || _runtime_ok=0
+    if [[ "$_flag" == '1' ]]; then
+        # ON requires at least one ENC inbound in the live config and
+        # a running xray service; otherwise the "enabled" claim is
+        # not backed by the runtime.
+        (( _has_vision_enc == 1 || _has_xhttp_enc == 1 )) || _runtime_ok=0
+        is_service_running xray 2>/dev/null || _runtime_ok=0
+    else
+        # OFF requires no ENC inbound and no residual firewall rule
+        # for either ENC port.
+        (( _has_vision_enc == 0 && _has_xhttp_enc == 0 )) || _runtime_ok=0
+        _vless_enc_fw_residual "${VLESS_ENC_PORT:-}" && _runtime_ok=0
+        _vless_enc_fw_residual "${VLESS_ENC_XHTTP_PORT:-}" && _runtime_ok=0
+    fi
+    if [[ "$_flag" == '1' ]]; then
         msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
     else
         msg "$(tr_msg vless_enc_status_off)"
+    fi
+    if (( _load_ok == 0 || _runtime_ok == 0 )); then
+        msg "${YELLOW}$(tr_msg vless_enc_status_unverified)${NC}"
     fi
     return 0
 }
@@ -1361,6 +2027,13 @@ PY_HOT_BIND
     # H-07: enforce the loopback guard on the merged config before
     # validation; refuse to install an unguarded config.
     xray_apply_loopback_guard "$tmp" || { rm -f "$tmp"; rm -rf "$tmpd"; return 1; }
+    # D1 (gate extension): refuse a merged config with two inbounds on
+    # the same (listen, transport, port) -- the prompt only sees live
+    # listeners, so a stopped service would otherwise let a duplicate
+    # port through to the restart. Runs before run -test (which does
+    # not bind and cannot catch this); the probe-bind above is TCP-only
+    # and passes when nothing is listening.
+    if ! check_merged_inbounds_no_port_conflict "$tmp" xray; then printf '%s\n' 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.' >&2; rm -f "$tmp"; rm -rf "$tmpd"; return 1; fi
     if [[ -x /usr/local/bin/xray ]]; then
         XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf "$tmpd"; return 1; }
     fi
@@ -2533,7 +3206,7 @@ verify_backup_restorable() {
     # ABOX_VERIFY_PINNED_WORK only after every gate succeeds. The
     # explicit key file keeps its caller-provided path (it is not a
     # shared-backup sidecar).
-    local backup="${1:-}" key_file="${2:-}" retain="${3:-0}" work root _pbc _rbs=''
+    local backup="${1:-}" key_file="${2:-}" retain="${3:-0}" work root _pbc _rbs='' _stat_mode=''
     [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
     if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
         if [[ -d "$ABOX_VERIFY_PINNED_WORK" ]]; then
@@ -2542,12 +3215,29 @@ verify_backup_restorable() {
         ABOX_VERIFY_PINNED_WORK=''
     fi
     work=$(mktemp -d /tmp/A-Box-verify.XXXXXX) || return 1
-    chmod 700 "$work" 2>/dev/null || true
+    # R1-13d: the pin directory holds the recovery bundle (archive +
+    # sidecars); it must be private. A chmod that fails, or a mode
+    # that is not exactly 700, refuses rather than publishing a
+    # world-readable bundle.
+    chmod 700 "$work" || { rm -rf "$work"; return 1; }
+    # GPT review: the bare [[ "$(stat ...)" == 700 ]] discards stat's
+    # status -- a stat that emitted 700 and then failed would be
+    # accepted. Capture the output only when stat itself succeeds.
+    _stat_mode=$(stat -c %a "$work" 2>/dev/null) && [[ "$_stat_mode" == 700 ]] || { rm -rf "$work"; return 1; }
     _pbc="$work/$(basename "$backup")"
     cp -- "$backup" "$_pbc" || { rm -rf "$work"; return 1; }
     chmod 600 "$_pbc" || { rm -rf "$work"; return 1; }
     for _rbs in "${backup}.sha256" "${backup}.hmac" "${backup}.key"; do
+        # R1-13b: a sidecar that is a symlink must never be followed:
+        # the pinned copy would silently contain attacker-chosen bytes.
+        if [[ -L "$_rbs" ]]; then
+            rm -rf "$work"; return 1
+        fi
         if [[ -e "$_rbs" ]]; then
+            # R1-13c: a sidecar that exists but is not a regular file
+            # (FIFO, device, socket) must not reach cp: cp would
+            # block forever reading it. Refuse instead.
+            [[ -f "$_rbs" ]] || { rm -rf "$work"; return 1; }
             cp -- "$_rbs" "$work/$(basename "$_rbs")" || { rm -rf "$work"; return 1; }
         fi
     done
@@ -2724,11 +3414,15 @@ rollback_residual_inventory() {
 # _rollback_abort_cron_best_effort for the single narrow exception).
 _rollback_record_abort() {
     local _stage="${1:-unknown}" _rc="${2:-1}"
+    # R1-24c: never write the abort record through a symlinked state
+    # path; the message and the residual inventory still go to stderr.
+    if [[ ! -L "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" ]]; then
     {
         printf 'abort-stage: %s\n' "$_stage"
         printf 'abort-rc: %s\n' "$_rc"
         rollback_residual_inventory
     } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    fi
     msg "${RED}[!] Rollback aborted at stage: ${_stage} (rc=${_rc}). Residual A-Box state was preserved; inventory:${NC}" >&2
     rollback_residual_inventory >&2 || true
     return "$_rc"
@@ -2788,6 +3482,69 @@ _tx_family_config_archive_member() {
     esac
 }
 
+# R1-19: live path of a family's service unit, by init system.
+# Mirrors the unit entries core_family_paths reports for the family.
+_tx_family_unit_path() {
+    local init
+    init=$(effective_init_system 2>/dev/null || printf 'systemd')
+    case "$1" in
+        xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
+        sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
+        hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# R1-19: does the pinned archive carry this member (either spelling)?
+# Three-way: 0 = present, 1 = absent after a successful listing,
+# 2 = the listing itself failed. Callers must not treat 2 as absence:
+# a failed listing proves nothing about the member (GPT re-review).
+_tx_archive_has_member() {
+    local _list
+    _list=$(tar -tzf "$1" 2>/dev/null) || return 2
+    grep -Fxq "$2" <<< "$_list" || grep -Fxq "./$2" <<< "$_list"
+}
+
+# R1-19: has this family's service unit ALREADY been restored from the
+# pinned backup (byte-identical to the archived member)? Config
+# equality alone is not a restore-complete predicate: a restore that
+# writes configs but leaves the unit absent must not be reported
+# complete. rc 0 = unit restored (or the archive carries no unit
+# member for this family -- a backup may predate it), 1 = not
+# restored, 2 = unknown family/init, or the archive listing failed
+# (a failed listing is not proof of absence -- GPT re-review).
+_tx_family_unit_matches_backup() {
+    local srv="$1" pinned_archive="$2" unit='' member='' work='' archived='' _tries=0 _mrc=0
+    unit=$(_tx_family_unit_path "$srv") || return 2
+    member="root${unit}"
+    [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
+    _tx_archive_has_member "$pinned_archive" "$member"; _mrc=$?
+    if (( _mrc == 1 )); then return 0; fi
+    if (( _mrc != 0 )); then return 2; fi
+    [[ -f "$unit" && ! -L "$unit" ]] || return 1
+    work=$(mktemp -d /tmp/A-Box-tx-compare.XXXXXX) || return 1
+    tar -xzf "$pinned_archive" -C "$work" 2>/dev/null
+    _tries=0
+    while (( _tries < 5 )); do
+        if [[ -f "$work/$member" && ! -L "$work/$member" ]]; then
+            archived="$work/$member"
+            break
+        elif [[ -f "$work/./$member" && ! -L "$work/./$member" ]]; then
+            archived="$work/./$member"
+            break
+        fi
+        _tries=$(( _tries + 1 ))
+        sleep 0.1
+    done
+    if [[ -z "$archived" ]]; then
+        rm -rf -- "$work"
+        return 1
+    fi
+    if cmp -s -- "$unit" "$archived"; then rm -rf -- "$work"; return 0; fi
+    rm -rf -- "$work"
+    return 1
+}
+
 # F3 Q8: cheap, side-effect-free preflight, run AFTER the backup is
 # pinned and BEFORE the first destructive step (stop).
 #  (1) The pinned archive must list meta/services.state, the member
@@ -2799,6 +3556,25 @@ _tx_family_config_archive_member() {
 #      preflight remove_core_family_force runs, so a remove failure
 #      that used to abort AFTER services were stopped now aborts
 #      BEFORE them. A missing path is fine (nothing to remove).
+# R1-21d: re-verify a PINNED archive against its pinned sidecars.
+# verify_backup_restorable checks the shared backup when the pin is
+# created; a resume reuses the pin, and the pin may have been rebuilt
+# since (a flipped config byte with a refreshed inner manifest still
+# fails the outer checksum/hmac). Same gates, run against the pin
+# itself -- no re-pinning, no re-read of the shared backup path.
+_tx_reverify_pinned_archive() {
+    local _pinned_archive="${1:-}" _key_file="${2:-}"
+    [[ -n "$_pinned_archive" && -f "$_pinned_archive" && ! -L "$_pinned_archive" ]] || return 1
+    backup_checksum_verify "$_pinned_archive" "${_pinned_archive}.sha256" || return 1
+    if [[ -n "$_key_file" ]]; then
+        backup_auth_verify_with_key_file "$_pinned_archive" "${_pinned_archive}.hmac" "$_key_file" || return 1
+    else
+        backup_auth_verify "$_pinned_archive" "${_pinned_archive}.hmac" || return 1
+    fi
+    validate_backup_archive "$_pinned_archive" || return 1
+    return 0
+}
+
 # A family config member is deliberately NOT required: a legitimate
 # pre-deployment backup may predate the family (L8's empty backups
 # prove it), and restore tolerates a missing family. Returns 0 when
@@ -2882,6 +3658,47 @@ _tx_resume_cleanup_only() {
     local _pinned_dir="$1" _pinned_archive="$2"
     local _tx_tmp="${ABOX_DEPLOY_TX_TMP:-}" _eph="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    local _srv _mrc _member='' _hmrc=0
+    # R1-19: this is the choke point for the 'rollback: complete'
+    # verdict, reached both from the config-match dispatch and from
+    # the `last_stage == restored` dispatch (which skips that check).
+    # Verify every target family before the pin is deleted: the unit
+    # must match when the archive carries one, and the config must
+    # match when the archive carries one. A member the archive does
+    # not carry imposes no requirement (a backup may predate the
+    # family). On failure the bundle is retained and no complete is
+    # written.
+    for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
+        _tx_family_unit_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc != 0 )); then
+            msg "${RED}[!] Rollback resume refused: ${_srv} unit not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+        _tx_family_config_matches_backup "$_srv" "$_pinned_archive"; _mrc=$?
+        if (( _mrc == 0 )); then
+            :
+        elif (( _mrc == 1 )); then
+            _member=$(_tx_family_config_archive_member "$_srv" 2>/dev/null || true)
+            # GPT re-review: only a CONFIRMED absence excuses a config
+            # mismatch (the backup predates the family). A failed
+            # listing (rc 2) proves nothing and must refuse, like a
+            # positive membership result.
+            _hmrc=1
+            if [[ -n "$_member" ]]; then
+                _tx_archive_has_member "$_pinned_archive" "$_member"; _hmrc=$?
+            fi
+            if (( _hmrc != 1 )); then
+                msg "${RED}[!] Rollback resume refused: ${_srv} config not restored from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+                _rollback_record_abort 'resume-verify' 1
+                return 1
+            fi
+        else
+            msg "${RED}[!] Rollback resume refused: cannot verify ${_srv} config against the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'resume-verify' 1
+            return 1
+        fi
+    done
     # The files are restored, but services the snapshot marks active
     # may still be down: a stop-services abort can leave a partial
     # stop, and the restore's own restart never ran in that case.
@@ -2936,7 +3753,10 @@ _tx_resume_establish_context() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
     local tx_id='' backup='' targets='' pinned_dir='' key_file='' snap='' retry_n=0 _rb_pid='' _srv
     [[ -f "$state" && ! -L "$state" ]] || return 1
-    grep -Fq 'rollback: complete' "$state" 2>/dev/null && return 1
+    # GPT review: 'rollback: complete' is written as a whole line, so
+    # match the whole line -- a substring match could be fooled by the
+    # text appearing inside another record (e.g. a recorded path).
+    grep -qxF 'rollback: complete' "$state" 2>/dev/null && return 1
     tx_id=$(grep '^tx-id: ' "$state" 2>/dev/null | tail -1 | sed 's/^tx-id: //')
     [[ -n "$tx_id" ]] || return 1
     if [[ -n "${ABOX_DEPLOY_TX_ID:-}" && "$ABOX_DEPLOY_TX_ID" != "$tx_id" ]]; then return 1; fi
@@ -2972,6 +3792,35 @@ _tx_resume_establish_context() {
     return 0
 }
 
+# R1-22: record the once-only retry in the rollback state file BEFORE
+# the resume runs. The record is the retry bound: it must exist before
+# any step that can fail (including a statedir remount inside the
+# resume), and a failed append refuses the resume instead of running
+# an unrecorded retry. Also refuses a symlinked state path (R1-24c).
+_tx_resume_record_retry() {
+    local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ ! -L "$_state" ]] || return 1
+    printf 'retry: 1 at %s pid %s\n' "$(now_iso)" "$$" >> "$_state" 2>/dev/null || return 1
+}
+
+# R1-17a: does the rollback state file record a rollback that never
+# completed? The bar is a CONSUMED retry: a state file naming a tx-id
+# (or an abort-stage) with a `retry:` line and no 'rollback: complete'
+# line means the one serial retry was already spent and the rollback
+# still did not complete. An idle rollback call must report that
+# (rc 1) instead of claiming success.
+# A state file with no retry line is NOT unresolved, even when the
+# resume binding is broken (foreign tx-id, live pid, missing backup):
+# the retry was never attempted, so the call is a plain idle no-op
+# (r1-21a/b/c demand rc 0 there).
+_tx_state_has_unresolved_rollback() {
+    local _state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ -f "$_state" && ! -L "$_state" ]] || return 1
+    grep -qxF 'rollback: complete' "$_state" 2>/dev/null && return 1
+    grep -q '^retry: ' "$_state" 2>/dev/null || return 1
+    grep -q '^tx-id: ' "$_state" 2>/dev/null || grep -q '^abort-stage: ' "$_state" 2>/dev/null
+}
+
 # F3 A2: run the serial retry once the context is established (same
 # process or a later process; the wrapper calls this inline after a
 # failed first attempt, and on a second wrapper call). Dispatches on
@@ -2989,9 +3838,31 @@ _tx_resume_establish_context() {
 # stage, and stops: there is no second retry.
 _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0
+    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
-    printf 'retry: 1 at %s pid %s\n' "$(now_iso)" "$$" >> "$state" 2>/dev/null || true
+    # R1-22: the wrapper records the `retry:` line before calling this
+    # function. A resume that cannot find its own record refuses
+    # rather than running unrecorded (the bound lives in the state
+    # file, not in memory).
+    if ! grep -q '^retry: ' "$state" 2>/dev/null; then
+        msg "${RED}[!] Rollback resume refused: no retry record in the rollback state file.${NC}" >&2
+        ABOX_DEPLOY_TX_RESUMING=0
+        return 1
+    fi
+    # GPT re-review (R1-21d gap): the cleanup-only dispatches below
+    # compare live files against the REUSED pin without consulting its
+    # sidecars, so a pin rebuilt since the first attempt (flipped bytes,
+    # original sidecars) could complete against tampered bytes. Re-verify
+    # the pin BEFORE either dispatch is chosen or any live file is
+    # compared to it -- the same gates the full retry runs before its
+    # destructive steps. A failure refuses the resume with the bundle
+    # retained, exactly like the inner retry's pinned-verify abort.
+    if ! _tx_reverify_pinned_archive "$pinned_archive" "${ABOX_DEPLOY_TX_KEY_FILE:-}"; then
+        msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $pinned_archive${NC}" >&2
+        _rollback_record_abort 'pinned-verify' 1
+        ABOX_DEPLOY_TX_RESUMING=0
+        return 1
+    fi
     abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
     last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
     if [[ "$last_stage" == restored ]] || [[ "$abort_stage" == bundle-cleanup || "$abort_stage" == tx-tmp-cleanup || "$abort_stage" == ephemeral-cleanup ]]; then
@@ -3001,12 +3872,18 @@ _tx_resume_run() {
         return "$_rrc"
     fi
     for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
-        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _mrc=$?
-        case "$_mrc" in
-            0) _any_restored=1 ;;
-            1) _any_not=1 ;;
-            *) _unknown=1 ;;
-        esac
+        # R1-19: a family counts as restored only when BOTH its config
+        # and its unit match the pinned backup -- config equality
+        # alone is not a restore-complete predicate.
+        _tx_family_config_matches_backup "$_srv" "$pinned_archive"; _cfg_rc=$?
+        _tx_family_unit_matches_backup "$_srv" "$pinned_archive"; _unit_rc=$?
+        if [[ "$_cfg_rc" == 0 && "$_unit_rc" == 0 ]]; then
+            _any_restored=1
+        elif [[ "$_cfg_rc" == 1 || "$_unit_rc" == 1 ]]; then
+            _any_not=1
+        else
+            _unknown=1
+        fi
     done
     if (( _unknown == 1 )); then
         msg "${RED}[!] Rollback resume refused: cannot verify a target family against the pinned backup. Recovery bundle retained: $pinned_archive${NC}" >&2
@@ -3045,6 +3922,12 @@ deployment_transaction_rollback_inner() {
     else
         return 0
     fi
+    # R1-24c: the rollback state path must never be a symlink: every
+    # journal write in this function would follow it into the link
+    # target. Refuse before ANY state-file write (the header write
+    # below is the first).
+    local _rb_state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
+    [[ ! -L "$_rb_state" ]] || return 1
     # B-C2: land a rollback state file FIRST, so a later inspection can
     # tell a rollback happened, when, why, and from which backup -- even
     # when the operator only killed the hung deploy or it timed out.
@@ -3121,6 +4004,19 @@ deployment_transaction_rollback_inner() {
         msg "${RED}[!] Rollback aborted: the retained recovery bundle is incomplete: ${_pinned_archive:-missing}.${NC}" >&2
         _rollback_record_abort 'pinned-incomplete' 1
         return 1
+    fi
+    # R1-21d: a serial retry reuses the pin established by the first
+    # attempt -- re-verify it against its pinned sidecars BEFORE any
+    # destructive step. A pin rebuilt since (flipped bytes, refreshed
+    # inner manifest, original outer sidecars) must abort here, while
+    # services still run, not at the restore's own verify after stop
+    # + removal.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" == 1 ]]; then
+        if ! _tx_reverify_pinned_archive "$_pinned_archive" "$tx_key_file"; then
+            msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _rollback_record_abort 'pinned-verify' 1
+            return 1
+        fi
     fi
     # F3: record the bundle/snapshot context for a later serial retry
     # (same or later process) and for the B1 orphan report.
@@ -3222,7 +4118,17 @@ deployment_transaction_rollback_inner() {
 # exit evals it forever (the global PREV never changes).
 # The wrapper guarantees the restore for all inner returns.
 deployment_transaction_rollback() {
-    local _rc _had_tx=0
+    local _rc _had_tx=0 _restore_entry_traps=0
+    # R1-25: save the entry traps before arming, so an idle call (or a
+    # resume without a begin in this process) can put them back
+    # exactly. restore_deployment_transaction_traps restores the PREV
+    # values saved by begin; on a call with no begin those are empty
+    # and restoring them would clear the caller's traps.
+    local _entry_trap_exit _entry_trap_int _entry_trap_term _entry_trap_hup
+    _entry_trap_exit=$(trap -p EXIT || true)
+    _entry_trap_int=$(trap -p INT || true)
+    _entry_trap_term=$(trap -p TERM || true)
+    _entry_trap_hup=$(trap -p HUP || true)
     # OBS-2: record whether the best-effort fallback restart ran and
     # what it returned, so die() can tier its warning (restart
     # attempted vs restart failed). Cleared on entry so a stale value
@@ -3235,7 +4141,9 @@ deployment_transaction_rollback() {
     # here (idempotent) so a termination arriving mid-rollback only
     # records a pending request instead of re-entering a handler or
     # killing the rollback. The pre-transaction traps are restored at
-    # the end, exactly once, by restore_deployment_transaction_traps.
+    # the end, exactly once, by restore_deployment_transaction_traps
+    # (work branches) or from the entry traps saved above (idle and
+    # resume-without-begin branches, where the PREV values are empty).
     if [[ "${ABOX_TX_IN_ROLLBACK:-0}" != 1 ]]; then
         _tx_arm_rollback_critical_section
     fi
@@ -3250,10 +4158,13 @@ deployment_transaction_rollback() {
         # A retry whose contract cannot be established refuses and
         # the original failure stands.
         if (( _rc != 0 )) && [[ "${ABOX_DEPLOY_TX_RETRY_COUNT:-0}" == 0 ]] && _tx_resume_establish_context; then
-            if _tx_resume_run; then
+            # R1-22: record the retry in the state file BEFORE the
+            # resume runs; a failed record refuses the resume.
+            if _tx_resume_record_retry && _tx_resume_run; then
                 _rc=0
             else
                 _rc=$?
+                ABOX_DEPLOY_TX_RESUMING=0
             fi
         fi
     elif _tx_resume_establish_context; then
@@ -3261,10 +4172,26 @@ deployment_transaction_rollback() {
         # rollback: resume the same transaction instead of no-op'ing
         # on ACTIVE==0.
         _had_tx=1
-        _tx_resume_run
-        _rc=$?
+        _restore_entry_traps=1
+        # R1-22: record the retry in the state file BEFORE the resume
+        # runs; a failed record refuses the resume.
+        if _tx_resume_record_retry; then
+            _tx_resume_run
+            _rc=$?
+        else
+            ABOX_DEPLOY_TX_RESUMING=0
+            _rc=1
+        fi
     else
-        _rc=0
+        # R1-17a: no transaction and nothing resumable, but the state
+        # file may record an unresolved rollback: report it (rc 1)
+        # instead of claiming success.
+        _restore_entry_traps=1
+        if _tx_state_has_unresolved_rollback; then
+            _rc=1
+        else
+            _rc=0
+        fi
     fi
     # N6-A: the inner rollback can fail BEFORE any service restart
     # (pre-verification, retained pin, stop/firewall/remove failure)
@@ -3288,7 +4215,17 @@ deployment_transaction_rollback() {
     if (( _rc == 0 && _had_tx == 1 )); then
         _tx_clear_services_state_snapshot
     fi
-    restore_deployment_transaction_traps
+    if (( _restore_entry_traps == 1 )); then
+        # R1-25: idle call, or resume without a begin in this process:
+        # the PREV values restore_deployment_transaction_traps would
+        # use are empty here, so restore the entry traps exactly.
+        trap - EXIT; [[ -n "$_entry_trap_exit" ]] && eval "$_entry_trap_exit"
+        trap - INT; [[ -n "$_entry_trap_int" ]] && eval "$_entry_trap_int"
+        trap - TERM; [[ -n "$_entry_trap_term" ]] && eval "$_entry_trap_term"
+        trap - HUP; [[ -n "$_entry_trap_hup" ]] && eval "$_entry_trap_hup"
+    else
+        restore_deployment_transaction_traps
+    fi
     ABOX_TX_IN_ROLLBACK=0
     # F3 A1: a termination request recorded during an EXPLICIT or
     # die-hook rollback must still be honoured: the caller would
@@ -3959,6 +4896,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different SOCKS5 port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -4136,19 +5078,148 @@ EOF_SVC
 # dual-stack wildcard (v6only=0) covering IPv4 and IPv6 alike, and
 # two distinct specific addresses do not overlap. A missing listen
 # defaults to the core wildcard (xray 0.0.0.0, sing-box ::).
-# Transports follow the #226 matrix probe: xray shadowsocks (or
-# settings.network tcp,udp) serves tcp+udp, kcp/quic ride udp,
-# everything else tcp; sing-box hysteria2/tuic ride udp, shadowsocks
-# tcp+udp, an explicit .network list wins, everything else tcp.
-# Inbounds without a numeric port are skipped (nothing to judge;
-# run -test / sing-box check remains the backstop for those).
+# Ports are normalized before comparison (Q2-1): a JSON number, a
+# numeric string ("443"), a range ("440-445", at most 1024 ports), a
+# comma list ("443,8443"), or "env:VAR" resolved from the exported
+# environment (jq 1.5 has no env/$ENV builtins, so names are
+# collected with jq and looked up in bash; unexported/unset names
+# and newline values resolve to empty and are refused). An
+# unresolvable env var, an out-of-range number/range, or an
+# unparsable string is a fail-closed refusal naming the value, never
+# a silent skip. Addresses are normalized before comparison (Q2-2):
+# IPv6 is expanded to eight lowercase groups (::1 equals
+# 0:0:0:0:0:0:0:1), any spelling of ::ffff:a.b.c.d maps to plain
+# a.b.c.d, IPv4 leading zeros are stripped, and a %zone is kept
+# verbatim (case-sensitive). Q2-3: :: stays a dual-stack wildcard
+# (fail-closed) unless the inbound sets streamSettings.sockopt.v6only
+# true -- the flag is config-visible for xray, and a v6only :: binds
+# IPv6 only, so it does not overlap an IPv4 address. (Go forces
+# IPV6_V6ONLY=0 for wildcard binds when the flag is absent; see
+# wildcard_listen_address.)
+# Transports follow the #226 matrix probe, with explicit network
+# fields winning (Q2-4/Q2-5/Q2-6/Q2-7): xray dokodemo-door workers
+# come from settings.network (default tcp) and each worker is mapped
+# through the stream transport (kcp/quic ride udp, domainsocket opens
+# no IP socket), xray shadowsocks follows settings.network when set
+# (default tcp+udp, workers are transports directly), other xray
+# inbounds map their implicit TCP worker through the stream;
+# sing-box direct with an empty network serves tcp+udp,
+# hysteria2/tuic ride udp, shadowsocks tcp+udp, an explicit .network
+# (string or list) wins, everything else tcp.
+# Inbounds without a port are skipped (nothing to judge; run -test /
+# sing-box check remains the backstop for those). Rows are streamed
+# as NUL-separated fields into a temp file (Q2-8): no delimiter a
+# JSON string can hold -- |, tab, newline, U+001F -- can shift the
+# fields, and empty tags still participate. On a collision the gate
+# records the pair in _ABOX_GATE_CONFLICT_DESC (Q2-9) so the caller
+# can name the real conflicting inbounds instead of blaming the
+# Trojan port.
+_abox_addr_norm() {
+    # Print the canonical form of a listen address (Q2-2): IPv4 as
+    # four decimal octets without leading zeros; IPv6 as eight
+    # lowercase hex groups without leading zeros, so ::1 equals
+    # 0:0:0:0:0:0:0:1; any spelling of an IPv4-mapped address
+    # (::ffff:127.0.0.1, ::ffff:7f00:1, 0:0:0:0:0:ffff:127.0.0.1)
+    # maps to plain 127.0.0.1; a scoped address keeps its zone
+    # (fe80::1%eth0), with the zone case preserved -- %ETH0 and
+    # %eth0 can be different interfaces. Unparseable input passes
+    # through unchanged, so it can only ever equal itself.
+    local a="${1:-}" _orig="${1:-}" _zone='' _lo _v4 _pre _hi _lo2 _n _i _g _gv _out
+    local -a _groups _head_groups _tail_groups _norm_groups
+    # Split off a %zone first: the zone is case-sensitive and is
+    # never part of the address comparison.
+    if [[ "$a" == *%* && -n "${a%%\%*}" ]]; then
+        _zone="%${a#*%}"
+        a="${a%%\%*}"
+    fi
+    _lo=$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')
+    a="$_lo"
+    [[ "$a" == localhost ]] && { printf '127.0.0.1%s' "$_zone"; return 0; }
+    if [[ "$a" == *:* ]]; then
+        # A second :: makes the address malformed: never collapse it
+        # onto a valid address (2001::abcd::1 is not 2001::1).
+        [[ "$a" == *::*::* ]] && { printf '%s' "$_orig"; return 0; }
+        # Dotted-quad tail: fold the quad into two hex groups and
+        # continue as a plain IPv6 address; the mapped check below
+        # catches every spelling uniformly.
+        if [[ "$a" == *.* ]]; then
+            _v4="${a##*:}"
+            _pre="${a%:*}"
+            if [[ "$_v4" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+                if (( 10#${BASH_REMATCH[1]} <= 255 && 10#${BASH_REMATCH[2]} <= 255 && 10#${BASH_REMATCH[3]} <= 255 && 10#${BASH_REMATCH[4]} <= 255 )); then
+                    _hi=$(printf '%x' "$(( 10#${BASH_REMATCH[1]} * 256 + 10#${BASH_REMATCH[2]} ))")
+                    _lo2=$(printf '%x' "$(( 10#${BASH_REMATCH[3]} * 256 + 10#${BASH_REMATCH[4]} ))")
+                    a="$_pre:$_hi:$_lo2"
+                fi
+            fi
+        fi
+        # Expand :: and normalize each group.
+        if [[ "$a" == *::* ]]; then
+            _head_groups=()
+            _tail_groups=()
+            [[ -n "${a%%::*}" ]] && IFS=':' read -r -a _head_groups <<< "${a%%::*}" || true
+            [[ -n "${a##*::}" ]] && IFS=':' read -r -a _tail_groups <<< "${a##*::}" || true
+            _n=$(( ${#_head_groups[@]} + ${#_tail_groups[@]} ))
+            (( _n > 7 )) && { printf '%s' "$_orig"; return 0; }
+            _groups=()
+            for _g in "${_head_groups[@]}"; do _groups+=("$_g"); done
+            for (( _i = _n; _i < 8; _i++ )); do _groups+=("0"); done
+            for _g in "${_tail_groups[@]}"; do _groups+=("$_g"); done
+        else
+            IFS=':' read -r -a _groups <<< "$a" || true
+            (( ${#_groups[@]} == 8 )) || { printf '%s' "$_orig"; return 0; }
+        fi
+        _norm_groups=()
+        for _g in "${_groups[@]}"; do
+            [[ "$_g" =~ ^[0-9a-f]{1,4}$ ]] || { printf '%s' "$_orig"; return 0; }
+            _gv=$(printf '%x' "$((16#$_g))")
+            _norm_groups+=("$_gv")
+        done
+        # IPv4-mapped: 0:0:0:0:0:ffff:<hi>:<lo> is the IPv4 address
+        # (hi>>8).(hi&255).(lo>>8).(lo&255) -- every spelling of the
+        # mapped form lands here, dotted or hex, compressed or not.
+        if (( 16#${_norm_groups[0]} == 0 && 16#${_norm_groups[1]} == 0 && 16#${_norm_groups[2]} == 0 && 16#${_norm_groups[3]} == 0 && 16#${_norm_groups[4]} == 0 && 16#${_norm_groups[5]} == 65535 )); then
+            printf '%d.%d.%d.%d%s' "$(( (16#${_norm_groups[6]} >> 8) & 255 ))" "$(( 16#${_norm_groups[6]} & 255 ))" "$(( (16#${_norm_groups[7]} >> 8) & 255 ))" "$(( 16#${_norm_groups[7]} & 255 ))" "$_zone"
+            return 0
+        fi
+        _out=''
+        for _gv in "${_norm_groups[@]}"; do
+            _out="${_out:+$_out:}$_gv"
+        done
+        printf '%s%s' "$_out" "$_zone"
+        return 0
+    fi
+    # Plain IPv4: strip leading zeros per octet.
+    if [[ "$a" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        if (( 10#${BASH_REMATCH[1]} <= 255 && 10#${BASH_REMATCH[2]} <= 255 && 10#${BASH_REMATCH[3]} <= 255 && 10#${BASH_REMATCH[4]} <= 255 )); then
+            printf '%d.%d.%d.%d%s' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))" "$((10#${BASH_REMATCH[4]}))" "$_zone"
+            return 0
+        fi
+    fi
+    printf '%s' "$_orig"
+}
+
 _abox_listen_overlaps() {
-    local a="${1:-}" b="${2:-}" _other
-    [[ "$a" == localhost ]] && a='127.0.0.1'
-    [[ "$b" == localhost ]] && b='127.0.0.1'
+    # $3/$4: v6only flags (0/1) for $1/$2 -- xray
+    # streamSettings.sockopt.v6only. A v6only :: binds IPv6 only, so
+    # it does not overlap an IPv4 address (Q2-3, real fix: the flag
+    # is config-visible for xray).
+    local a="${1:-}" b="${2:-}" _a6="${3:-0}" _b6="${4:-0}" _other
+    a=$(_abox_addr_norm "$a")
+    b=$(_abox_addr_norm "$b")
     [[ "$a" == "$b" ]] && return 0
-    # :: is a dual-stack wildcard: overlaps every address.
-    [[ "$a" == '::' || "$b" == '::' ]] && return 0
+    # :: (normalized to all-zero groups) is a dual-stack wildcard:
+    # overlaps every address -- unless the wildcard side is v6only
+    # and the other side is IPv4.
+    if [[ "$a" == '0:0:0:0:0:0:0:0' || "$b" == '0:0:0:0:0:0:0:0' ]]; then
+        if [[ "$a" == '0:0:0:0:0:0:0:0' && "$_a6" == 1 ]]; then
+            case "$b" in *:* ) return 0 ;; * ) return 1 ;; esac
+        fi
+        if [[ "$b" == '0:0:0:0:0:0:0:0' && "$_b6" == 1 ]]; then
+            case "$a" in *:* ) return 0 ;; * ) return 1 ;; esac
+        fi
+        return 0
+    fi
     # 0.0.0.0 is the IPv4 wildcard: overlaps any IPv4 address only.
     if [[ "$a" == '0.0.0.0' || "$b" == '0.0.0.0' ]]; then
         _other="$a"
@@ -4160,58 +5231,193 @@ _abox_listen_overlaps() {
     fi
     return 1
 }
-
-# check_merged_inbounds_no_port_conflict <merged-config> <core>
-# rc 0: no two inbounds share (overlapping listen, transport, port).
-# rc 1: collision found (details on stderr) or the file is unreadable.
 check_merged_inbounds_no_port_conflict() {
-    local cfg="${1:-}" core="${2:-xray}" rows=''
-    local -a _seen=()
-    local _nseen=0 _i _tag _listen _net _port _etag _elisten _enet _eport
+    local cfg="${1:-}" core="${2:-xray}"
+    local -a _seen_tag=() _seen_listen=() _seen_net=() _seen_port=() _seen_v6=()
+    local -A _seen_idx=()
+    local _nseen=0 _i _tag _listen _net _port _v6 _key _rows_file
+    local _env_json='{}' _ev _eval _decl
+    # Reset on every call so a caller never reads a stale pair (Q2-9).
+    _ABOX_GATE_CONFLICT_DESC=''
     case "$core" in
         xray|sing-box) ;;
         *) printf 'check_merged_inbounds_no_port_conflict: unknown core %s\n' "$core" >&2; return 1 ;;
     esac
     [[ -f "$cfg" && ! -L "$cfg" ]] || { printf 'check_merged_inbounds_no_port_conflict: unreadable config %s\n' "$cfg" >&2; return 1; }
+    # Resolve "env:VAR" port references from the EXPORTED environment
+    # only. A name that is unset, unexported, or whose value holds a
+    # newline maps to "" and is reported as unresolvable by the jq
+    # side (fail-closed, Q2-1).
+    # AP-01 (M-6): $cfg is a live JSONC config -- strip comments before
+    # every jq read in this function, or a commented config fails to
+    # parse (under the global pipefail the strip failure fails closed).
+    _env_json=$( (while IFS= read -r _ev; do
+        [[ -n "$_ev" ]] || continue
+        _eval=''
+        if _decl=$(declare -p "$_ev" 2>/dev/null) && [[ "$_decl" == declare\ -x* ]]; then
+            _eval="${!_ev}"
+        fi
+        [[ "$_eval" == *$'\n'* ]] && _eval=''
+        printf '%s=%s\n' "$_ev" "$_eval"
+    done < <(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | ((.port // .listen_port // empty) | strings | split(",")[] | gsub("^ +| +$"; "") | select(startswith("env:")) | .[4:] | select(test("^[A-Za-z_][A-Za-z0-9_]*$")))' 2>/dev/null | sort -u) | jq -R -s -c 'split("\n") | map(select(length > 0) | split("=") | {(.[0]): (.[1:] | join("="))}) | add // {}') 2>/dev/null ) || _env_json='{}'
+    [[ -n "$_env_json" ]] || _env_json='{}'
+    # The temp file holds tag names only (no secrets) and is removed
+    # on every exit path below.
+    _rows_file=$(mktemp "${TMPDIR:-/tmp}/abox-gate-rows.XXXXXX") || { printf 'check_merged_inbounds_no_port_conflict: cannot create temp file\n' >&2; return 1; }
     if [[ "$core" == xray ]]; then
-        rows=$(jq -r '.inbounds[]?
+        jsonc_strip_comments "$cfg" 2>/dev/null | jq -rj --argjson _envmap "$_env_json" '
+            def _abox_port_atom:
+              # One comma-free port item (string, env already
+              # resolved): a port number 1-65535, or a
+              # PORT_INVALID:<raw> sentinel the bash side turns into
+              # a fail-closed refusal.
+              if test("^[0-9]+$") then (tonumber | if . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif test("^[0-9]+-[0-9]+$") then
+                (split("-") | map(tonumber)) as [$lo, $hi]
+                | if $lo < 1 or $hi > 65535 or $lo > $hi or ($hi - $lo) >= 1024
+                  then "PORT_INVALID:\(.)" else range($lo; $hi + 1) end
+              else "PORT_INVALID:\(.)" end;
+            def _abox_port_item:
+              # One trimmed comma item: an "env:VAR" reference is
+              # resolved from the $_envmap map the bash side built
+              # (exported variables only); an unresolvable name is
+              # an ENV_UNRESOLVED:<VAR> sentinel, a malformed name
+              # is PORT_INVALID, and a resolved value is parsed as
+              # a plain port item (a number or a range).
+              if startswith("env:") then
+                (.[4:]) as $name
+                | if ($name | test("^[A-Za-z_][A-Za-z0-9_]*$")) and ($_envmap[$name] // "") != ""
+                  then ($_envmap[$name] | gsub("^ +| +$"; "") | _abox_port_atom)
+                  elif ($name | test("^[A-Za-z_][A-Za-z0-9_]*$")) then "ENV_UNRESOLVED:\($name)"
+                  else "PORT_INVALID:\(.)" end
+              else _abox_port_atom end;
+            def _abox_port_string:
+              split(",")[] | gsub("^ +| +$"; "") | _abox_port_item;
+            def _abox_port_expand:
+              # A port value of any JSON type: numbers, or a sentinel
+              # (PORT_INVALID:<raw> / ENV_UNRESOLVED:<VAR>). A
+              # present-but-wrong-typed port (array, object, boolean)
+              # is invalid; null counts as absent. defs are ordered
+              # callee-first: jq cannot forward-reference.
+              if type == "number" then (if . == floor and . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif type == "string" then _abox_port_string
+              elif type == "null" then empty
+              else "PORT_INVALID:\(.)" end;
+            def _abox_netlist($dflt):
+              # A network value: a string ("tcp"/"udp"/"tcp,udp") or
+              # a list (["tcp","udp"]) -- Xray NetworkList and
+              # sing-box NetworkList both accept either form. The
+              # matching transport list, or $dflt when absent/empty/
+              # garbage.
+              (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
+               elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
+               else [] end) as $ns
+              | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
+                elif ($ns | index("udp")) then ["udp"]
+                elif ($ns | index("tcp")) then ["tcp"]
+                else $dflt end;
+            def _abox_stream:
+              # The socket transport a TCP worker opens (xray
+              # streamSettings): kcp/quic ride UDP, domainsocket
+              # opens no IP socket at all, anything else is TCP.
+              if (.streamSettings.network? // "tcp") == "kcp" or (.streamSettings.network? // "tcp") == "quic" then "udp"
+              elif (.streamSettings.network? // "tcp") == "domainsocket" then "none"
+              else "tcp" end;
+            def _abox_xray_nets:
+              # Workers first (settings.network, string or list),
+              # then map each worker to its socket transport: a UDP
+              # worker opens UDP; a TCP worker opens whatever
+              # streamSettings says. Shadowsocks workers are
+              # transports directly (its streamSettings do not select
+              # the listener transport); other protocols have a
+              # single implicit TCP worker mapped through the stream.
+              if .protocol == "dokodemo-door" then
+                (.settings.network? // "tcp" | _abox_netlist(["tcp"])) as $workers
+                | _abox_stream as $stream
+                | ([$workers[] | if . == "udp" then "udp" elif $stream == "udp" then "udp" elif $stream == "none" then empty else "tcp" end] | unique)
+              elif .protocol == "shadowsocks" then
+                (.settings.network? // "tcp,udp" | _abox_netlist(["tcp", "udp"]))
+              elif (.streamSettings.network? // "tcp") == "kcp" or (.streamSettings.network? // "tcp") == "quic" then ["udp"]
+              elif (.streamSettings.network? // "tcp") == "domainsocket" then []
+              else ["tcp"] end;
+            .inbounds[]?
             | (.tag // "?") as $tag
-            | (.listen // "0.0.0.0") as $listen
-            | (.port // empty) as $port
-            | select($port | type == "number")
-            | (if .protocol == "shadowsocks" or (.settings.network // "") == "tcp,udp" then ["tcp","udp"]
-               elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"]
-               elif (.streamSettings.network // "tcp") == "domainsocket" then []
-               else ["tcp"] end)[] as $net
-            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | ((.listen // "") | if . == "" then "0.0.0.0" else . end) as $listen
+            | (if has("port") then .port else empty end) as $port
+            | ($port | _abox_port_expand) as $p
+            | (if ($p | type) == "string" then ["__invalid__"] else _abox_xray_nets end)[] as $net
+            | ((.streamSettings.sockopt.v6only? // false) == true | if . then 1 else 0 end) as $v6
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     else
-        rows=$(jq -r '.inbounds[]?
+        jsonc_strip_comments "$cfg" 2>/dev/null | jq -rj --argjson _envmap "$_env_json" '
+            def _abox_port_expand_sb:
+              # sing-box listen_port is a JSON number only: a string
+              # (even a numeric one) is malformed here, not a port.
+              if type == "number" then (if . == floor and . >= 1 and . <= 65535 then . else "PORT_INVALID:\(.)" end)
+              elif type == "null" then empty
+              else "PORT_INVALID:\(.)" end;
+            def _abox_netlist($dflt):
+              (if type == "array" then map(if type == "string" then gsub("^ +| +$"; "") else "" end)
+               elif type == "string" then (split(",") | map(gsub("^ +| +$"; "")))
+               else [] end) as $ns
+              | if ($ns | index("udp")) and ($ns | index("tcp")) then ["tcp", "udp"]
+                elif ($ns | index("udp")) then ["udp"]
+                elif ($ns | index("tcp")) then ["tcp"]
+                else $dflt end;
+            def _abox_sb_nets:
+              # An explicit .network (string or list) wins; an empty
+              # list or empty string counts as absent, so the
+              # type-specific default applies (direct: both).
+              (if ((.network // null) | type) == "array" then (if (.network | length) > 0 then (.network | _abox_netlist(["tcp"])) else null end)
+               elif ((.network // null) | type) == "string" then (if (.network | length) > 0 then (.network | _abox_netlist(["tcp"])) else null end)
+               else null end) as $explicit
+              | if $explicit != null then $explicit
+                elif .type == "direct" then ["tcp", "udp"]
+                elif .type == "hysteria2" or .type == "tuic" then ["udp"]
+                elif .type == "shadowsocks" then ["tcp", "udp"]
+                else ["tcp"] end;
+            .inbounds[]?
             | (.tag // "?") as $tag
-            | (.listen // "::") as $listen
-            | (.listen_port // empty) as $port
-            | select($port | type == "number")
-            | (if (.network // "") != "" then (.network | split(","))
-               elif .type == "hysteria2" or .type == "tuic" then ["udp"]
-               elif .type == "shadowsocks" then ["tcp","udp"]
-               else ["tcp"] end)[] as $net
-            | "\($tag)\t\($listen)\t\($net)\t\($port)"' "$cfg" 2>/dev/null) || { printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
+            | ((.listen // "") | if . == "" then "::" else . end) as $listen
+            | (if has("listen_port") then .listen_port else empty end) as $port
+            | ($port | _abox_port_expand_sb) as $p
+            | (if ($p | type) == "string" then ["__invalid__"] else _abox_sb_nets end)[] as $net
+            | 0 as $v6
+            | "\($tag)\u0000\($listen)\u0000\($net)\u0000\($p)\u0000\($v6)\u0000"' > "$_rows_file" 2>/dev/null || { rm -f -- "$_rows_file"; printf 'check_merged_inbounds_no_port_conflict: cannot parse %s\n' "$cfg" >&2; return 1; }
     fi
-    while IFS="$(printf '\t')" read -r _tag _listen _net _port; do
-        [[ -n "$_tag" && -n "$_net" && -n "$_port" ]] || continue
-        for (( _i = 0; _i < _nseen; _i++ )); do
-            IFS='|' read -r _etag _elisten _enet _eport <<< "${_seen[$_i]}"
-            [[ "$_enet" == "$_net" && "$_eport" == "$_port" ]] || continue
-            if _abox_listen_overlaps "$_listen" "$_elisten"; then
-                printf 'Port conflict: inbound "%s" (%s/%s/%s) collides with inbound "%s" (%s/%s/%s); refusing to write the merged config.\n' "$_tag" "$_listen" "$_net" "$_port" "$_etag" "$_elisten" "$_enet" "$_eport" >&2
-                return 1
+    while IFS= read -r -d '' _tag && IFS= read -r -d '' _listen && IFS= read -r -d '' _net && IFS= read -r -d '' _port && IFS= read -r -d '' _v6; do
+        [[ -n "$_net" && -n "$_port" ]] || continue
+        case "$_port" in
+            ENV_UNRESOLVED:*)
+                printf 'check_merged_inbounds_no_port_conflict: inbound "%s" uses an unresolvable env port "%s"; refusing to write the merged config.\n' "$_tag" "${_port#ENV_UNRESOLVED:}" >&2
+                rm -f -- "$_rows_file"; return 1 ;;
+            PORT_INVALID:*)
+                printf 'check_merged_inbounds_no_port_conflict: inbound "%s" has an invalid port "%s"; refusing to write the merged config.\n' "$_tag" "${_port#PORT_INVALID:}" >&2
+                rm -f -- "$_rows_file"; return 1 ;;
+        esac
+        # Indexed lookup: only earlier rows with the same (net, port)
+        # can collide, so a 1024-port range costs a lookup per port,
+        # not a scan of every earlier row.
+        _key="$_net/$_port"
+        for _i in ${_seen_idx[$_key]:-}; do
+            [[ -n "$_i" ]] || continue
+            if _abox_listen_overlaps "$_listen" "${_seen_listen[$_i]}" "$_v6" "${_seen_v6[$_i]}"; then
+                _ABOX_GATE_CONFLICT_DESC="inbound \"$_tag\" ($_listen/$_net/$_port) and inbound \"${_seen_tag[$_i]}\" (${_seen_listen[$_i]}/${_seen_net[$_i]}/${_seen_port[$_i]})"
+                printf 'Port conflict: %s collide on the same address/port; refusing to write the merged config.\n' "$_ABOX_GATE_CONFLICT_DESC" >&2
+                rm -f -- "$_rows_file"; return 1
             fi
         done
-        _seen[$_nseen]="$_tag|$_listen|$_net|$_port"
+        _seen_idx[$_key]="${_seen_idx[$_key]:+${_seen_idx[$_key]} }$_nseen"
+        _seen_tag[$_nseen]="$_tag"
+        _seen_listen[$_nseen]="$_listen"
+        _seen_net[$_nseen]="$_net"
+        _seen_port[$_nseen]="$_port"
+        _seen_v6[$_nseen]="$_v6"
         _nseen=$((_nseen + 1))
-    done <<< "$rows"
+    done < "$_rows_file"
+    rm -f -- "$_rows_file"
     return 0
 }
-
 deploy_xray_trojan_landing() {
     local port pass sni pk pbk sid cfg='/usr/local/etc/xray/config.json'
     local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
@@ -4401,7 +5607,7 @@ deploy_xray_trojan_landing() {
         # listeners, so a stopped service would otherwise let a
         # duplicate 443 through to the restart. Runs before run -test
         # (which does not bind and cannot catch this).
-        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
+        if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then rm -f "$tmp_cfg" "$tmp_json"; rm -rf -- "$_tcfg_d"; if [[ -n "${_ABOX_GATE_CONFLICT_DESC:-}" ]]; then die "Refusing to install a config with two inbounds on the same address/port (${_ABOX_GATE_CONFLICT_DESC}); change the port of one of the conflicting inbounds and run the deploy again."; else die 'Refusing to install a config that failed validation (see the diagnostic above); fix the merged config and run the deploy again.'; fi; fi
         if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
             msg "${RED}$(tr_msg deploy_xray_trojan_landing_config_check_failed)${NC}"
             XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
@@ -4661,7 +5867,7 @@ EOF_SVC
     # deploy (see check_merged_inbounds_no_port_conflict); runs
     # before `sing-box check`, which cannot be relied on to catch a
     # duplicate listen address/port.
-    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Trojan port and run the deploy again.'; fi
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; if [[ -n "${_ABOX_GATE_CONFLICT_DESC:-}" ]]; then die "Refusing to install a config with two inbounds on the same address/port (${_ABOX_GATE_CONFLICT_DESC}); change the port of one of the conflicting inbounds and run the deploy again."; else die 'Refusing to install a config that failed validation (see the diagnostic above); fix the merged config and run the deploy again.'; fi; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -4949,6 +6155,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different TUIC port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || { restore_tuic_backups "$_tuic_key" "$_tuic_crt" '' "$cfg"; die "$(tr_msg dp_tmpfile)"; }
@@ -5190,6 +6401,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different Snell port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -5441,6 +6657,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different AnyTLS port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -5715,6 +6936,11 @@ EOF_SVC
     fi
     jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_json)"; }
     singbox_apply_loopback_guard "$tmp_cfg" || { rm -f "$tmp_cfg" "$tmp_json"; die 'sing-box loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    # D1 (gate extension): same merged-config port-collision gate as the
+    # Trojan deploys (see check_merged_inbounds_no_port_conflict); runs
+    # before `sing-box check`, which cannot be relied on to catch a
+    # duplicate listen address/port.
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box; then rm -f "$tmp_cfg" "$tmp_json"; die 'Refusing to install a config with two inbounds on the same address/port (see above); choose a different ShadowTLS port and run the deploy again.'; fi
     /usr/local/bin/sing-box check -c "$tmp_cfg" >/dev/null 2>&1 \
         || { rm -f "$tmp_cfg" "$tmp_json"; die "$(tr_msg dp_sb_check)"; }
     if [[ -f "$cfg" && ! -L "$cfg" ]]; then
@@ -5781,6 +7007,9 @@ ABOX_CF_BIN='/usr/local/bin/cloudflared'
 ABOX_CF_OWNED_FILE='/etc/ddr/.abox-cloudflared-owned'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281'
+# Versions with a vetted digest (Q4-4): _cf_identify_by_digest matches a
+# binary's bytes against this list. Keep in sync with _cf_trusted_sha256.
+CLOUDFLARED_KNOWN_VERSIONS='2026.10.2 2026.11.2'
 
 # Trusted SHA-256 for (version, arch). Prints the digest, rc 0; rc 1 when
 # the version has no vetted entry -- callers must refuse, never proceed
@@ -5821,16 +7050,27 @@ _cf_state_lock_file() {
 }
 _cf_lock_acquire() {
     if [[ -n "${_CF_STATE_LOCK_FD:-}" ]] && [[ -e "/proc/$$/fd/${_CF_STATE_LOCK_FD}" ]]; then return 0; fi
+    # Q4-3: the lock path honours the same safety checks as the
+    # version-file read: refuse a symlinked state dir or a symlinked
+    # lock leaf, and open append-only so a leaf swapped in between the
+    # check and the open cannot be truncated before flock runs.
+    _cf_state_dir_prepare || return 1
     local _lock_file
     _lock_file=$(_cf_state_lock_file)
-    exec {_CF_STATE_LOCK_FD}>"$_lock_file" || return 1
+    [[ ! -L "$_lock_file" ]] || return 1
+    exec {_CF_STATE_LOCK_FD}>>"$_lock_file" || return 1
+    [[ ! -L "$_lock_file" ]] || { exec {_CF_STATE_LOCK_FD}>&-; _CF_STATE_LOCK_FD=''; return 1; }
     flock -n "$_CF_STATE_LOCK_FD" || { exec {_CF_STATE_LOCK_FD}>&-; _CF_STATE_LOCK_FD=''; return 1; }
     return 0
 }
 _cf_lock_release() {
     [[ -n "${_CF_STATE_LOCK_FD:-}" ]] || return 0
     flock -u "$_CF_STATE_LOCK_FD" 2>/dev/null || true
-    exec {_CF_STATE_LOCK_FD}>&- 2>/dev/null || true
+    # Q4-1: close ONLY the lock fd. A bare `exec ... >&- 2>/dev/null`
+    # redirects the whole shell's stderr to /dev/null permanently
+    # (both redirections apply to the current shell), so the
+    # `2>/dev/null` must never ride on this exec.
+    exec {_CF_STATE_LOCK_FD}>&- || true
     _CF_STATE_LOCK_FD=''
     return 0
 }
@@ -5840,6 +7080,21 @@ _cf_lock_release() {
 # malformed, multi-line, empty, unreadable, or under a symlinked dir).
 # Never coerces whitespace or joins lines: a damaged file is an error,
 # not a fallback.
+# _cf_sha256_file: print the SHA-256 of $1 on stdout, rc 0; rc 1 on
+# any failure. Unlike `got=$(sha256sum ... | awk ...)` this checks
+# the hash command's OWN exit status AND validates the output is a
+# 64-hex digest, so a failing hash that still emits a matching field
+# can never authorize a staged binary (Q4-10). All digest
+# computations in this file go through it.
+_cf_sha256_file() {
+    local _out='' _digest=''
+    _out=$(sha256sum "$1" 2>/dev/null) || return 1
+    _digest=${_out%% *}
+    [[ "$_digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$_digest"
+    return 0
+}
+
 _cf_read_target() {
     [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 1
     local _dir
@@ -5847,14 +7102,35 @@ _cf_read_target() {
     [[ ! -L "$_dir" ]] || return 2
     [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 2
     [[ -r "$ABOX_CF_VERSION_FILE" ]] || return 2
-    local _line='' _n=0 _v=''
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _n=$((_n + 1))
-        [[ "$_n" == 1 ]] || return 2
-        [[ "$_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
-        _v="$_line"
-    done < "$ABOX_CF_VERSION_FILE"
-    [[ "$_n" == 1 ]] || return 2
+    # Q4-9 (round 4, GPT round 3): ONE bounded snapshot, byte-validated
+    # AND parsed from the same bytes. The round-3 size check did NOT
+    # bound the read: wc and od are separate opens, so a file that
+    # grows (or is replaced) between them is read unbounded by od, and
+    # an over-1-KiB grammatically valid version could be returned. The
+    # bound is now enforced on the CAPTURED bytes themselves: head
+    # delivers at most 1025 bytes into the pipe, and a capture of all
+    # 1025 means the file holds more than the 1 KiB a version record
+    # may hold, so it is refused. od prints one hex pair per byte; the
+    # compacted string must segment entirely into allowed codes (3x
+    # digits, 2e '.', 0a newline) -- the ^ anchor forces the true byte
+    # alignment, so a disallowed byte (NUL, CR, high byte, ...) can
+    # never hide in a misaligned pairing. The version is then decoded
+    # from the SAME hex, so no second read can observe a different
+    # file (the old validate-then-read split checked one read and
+    # parsed another).
+    local _cf_hex='' _cf_compact='' _i=0 _pair='' _c='' _v=''
+    _cf_hex=$(head -c 1025 -- "$ABOX_CF_VERSION_FILE" 2>/dev/null | LC_ALL=C od -An -tx1 -v 2>/dev/null) || return 2
+    _cf_compact=${_cf_hex//[[:space:]]/}
+    (( ${#_cf_compact} <= 2048 )) || return 2
+    [[ "$_cf_compact" =~ ^(3[0-9])+2e(3[0-9])+2e(3[0-9])+(0a)?$ ]] || return 2
+    while (( _i < ${#_cf_compact} )); do
+        _pair=${_cf_compact:_i:2}
+        [[ "$_pair" == '0a' ]] && break
+        printf -v _c "\\x$_pair"
+        _v+="$_c"
+        _i=$((_i + 2))
+    done
+    [[ "$_v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
     printf '%s' "$_v"
 }
 
@@ -5871,7 +7147,11 @@ _cf_effective_target() {
         return 0
     fi
     if (( _rc == 2 )); then return 1; fi
+    # Q4-5: fail closed. A comparator error (or an unrecognised result)
+    # must never read as "no downgrade": only an explicit -1/0/1 may
+    # drive the decision below.
     _cmp=$(core_version_compare "$_ov" "$CLOUDFLARED_VERSION") || return 1
+    case "$_cmp" in -1|0|1) ;; *) return 1 ;; esac
     if [[ "$_cmp" == '-1' ]]; then
         msg "$(tprintf cf_override_below_pin "$_ov" "$CLOUDFLARED_VERSION")" >&2
         printf '%s %s' "$CLOUDFLARED_VERSION" 'pin'
@@ -5895,15 +7175,134 @@ _cf_target_set() { # $1=version
 }
 
 # Remove the recorded target (full uninstall / full cleanup only).
-# No-op when nothing is recorded. Acquires the state lock itself.
-# rc 0 removed-or-absent, 1 on failure (lock busy or removal unverified).
+# The lock is ALWAYS taken first -- even when no target is recorded --
+# so a concurrent first update cannot commit a target after this call
+# observed "nothing to clear" (Q4-2). Callers that also remove the
+# binary must use _cf_target_clear_locked + _cf_remove_owned_binary
+# under one lock hold instead of calling this and then deleting.
+# rc 0 removed-or-absent, 1 on failure (lock busy, unsafe dir, or
+# removal unverified).
 _cf_target_clear() {
-    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
     _cf_lock_acquire || return 1
-    rm -f -- "$ABOX_CF_VERSION_FILE" || { _cf_lock_release; return 1; }
-    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then _cf_lock_release; return 1; fi
+    _cf_target_clear_locked
+    local _rc=$?
     _cf_lock_release
+    return "$_rc"
+}
+
+# Clear the target with the state lock ALREADY held by the caller.
+# Refuses a symlinked state dir (via _cf_state_dir_prepare) and a
+# symlinked target leaf instead of unlinking through them (Q4-3).
+_cf_target_clear_locked() {
+    _cf_state_dir_prepare || return 1
+    [[ ! -L "$ABOX_CF_VERSION_FILE" ]] || return 1
+    [[ -e "$ABOX_CF_VERSION_FILE" ]] || return 0
+    rm -f -- "$ABOX_CF_VERSION_FILE" || return 1
+    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then return 1; fi
     return 0
+}
+
+# Back up the recorded target's RAW bytes (even a malformed target)
+# to a temp file, for restore-on-failure by _cf_remove_owned_binary
+# and do_cleanup. Prints the temp path, or nothing when no target
+# exists; rc 1 when a target exists but could not be copied. The
+# caller owns the temp file and removes it when done. Callers must
+# hold the state lock: the copy is only meaningful under it.
+# Round 4 (GPT round 3): the copy itself is bounded. The round-3 wc
+# precheck did not bind the copy: a file that grows between the wc and
+# the cp is copied unbounded. head now delivers at most 1025 bytes,
+# and a capture of all 1025 means the file holds more than the 1 KiB
+# a version record may hold, so the backup is refused instead of
+# copying an unbounded file. (The pre-copy type check still refuses
+# anything but a regular, non-symlink file BEFORE copying -- cp would
+# follow a symlink and a FIFO could block the copy while the lock is
+# held.)
+_cf_target_backup() {
+    [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]] || return 0
+    [[ -f "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]] || return 1
+    local _bak='' _copied=''
+    _bak=$(mktemp /tmp/A-Box-cf-target-bak.XXXXXX) || return 1
+    head -c 1025 -- "$ABOX_CF_VERSION_FILE" > "$_bak" 2>/dev/null || { rm -f -- "$_bak"; return 1; }
+    _copied=$(stat -c %s -- "$_bak" 2>/dev/null) || { rm -f -- "$_bak"; return 1; }
+    [[ "$_copied" =~ ^[0-9]+$ ]] || { rm -f -- "$_bak"; return 1; }
+    (( _copied <= 1024 )) || { rm -f -- "$_bak"; return 1; }
+    printf '%s' "$_bak"
+    return 0
+}
+
+# Path of the target backup kept when a restore failed (see
+# _cf_remove_owned_binary); empty otherwise. The file is the only
+# recovery copy of the recorded target, so it is never deleted on
+# that path -- the caller reports it to the operator.
+_CF_TARGET_RESTORE_BACKUP=''
+
+# Restore the recorded target from a backup made by
+# _cf_target_backup (raw bytes, mode 0600, atomic rename). rc 0 ok,
+# 1 on failure (missing backup, or the atomic commit refused). An
+# existing backup containing zero bytes is valid recovery data for
+# an empty target -- only a MISSING backup is a failure.
+_cf_target_restore() {
+    [[ -n "${1:-}" && -f "$1" ]] || return 1
+    install_file_atomically "$1" "$ABOX_CF_VERSION_FILE" 600
+}
+
+# Remove an A-Box-owned cloudflared binary together with its recorded
+# target, under one state-lock hold. The target is backed up (raw
+# bytes) and cleared FIRST, and the binary is removed only after the
+# clear succeeds, so a failed clear leaves the binary (and the
+# ownership marker) intact for retry (Q4-2). When the binary removal
+# itself fails, the recorded target is restored byte-for-byte -- even
+# a MALFORMED target, whose parsed version was lost before -- so the
+# next install still honours it instead of silently falling back to
+# the pin; the restore is skipped if a target reappeared meanwhile
+# (a concurrent writer's new target must never be overwritten with
+# the old backup). A failed marker removal is an incomplete removal
+# (rc 1): with the marker still present, a foreign binary later
+# placed at the same path would be mistaken for A-Box-owned. When
+# the restore itself fails, the backup is KEPT and its path is
+# recorded in _CF_TARGET_RESTORE_BACKUP for the caller to report --
+# deleting it would destroy the only recovery copy. A successful
+# removal also invalidates the pending-restart record under the same
+# lock hold, so no later install replays work this one owed. rc 0 ok, 1 on
+# failure (lock busy, backup/clear failed, binary removal failed, or
+# marker removal failed).
+_cf_remove_owned_binary() {
+    local _bak=''
+    _CF_TARGET_RESTORE_BACKUP=''
+    _cf_lock_acquire || return 1
+    if [[ -e "$ABOX_CF_VERSION_FILE" || -L "$ABOX_CF_VERSION_FILE" ]]; then
+        _bak=$(_cf_target_backup) || _bak=''
+        if [[ -z "$_bak" ]]; then _cf_lock_release; return 1; fi
+    fi
+    if ! _cf_target_clear_locked; then _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1; fi
+    if rm -f -- "$ABOX_CF_BIN"; then
+        if rm -f -- "$ABOX_CF_OWNED_FILE"; then
+            # Round 4 (GPT round 3): the installation is gone, so its
+            # pending-restart record dies with it, under the same lock
+            # hold -- a stale record would make a later reinstall
+            # replay work the old installation owed. A record that
+            # cannot be removed fails the removal visibly (rc 1)
+            # instead of certifying a clean removal with stale retry
+            # state behind; the binary, target and marker are already
+            # gone, so a retry only re-attempts this last step.
+            if rm -f -- "$(_cf_restart_pending_path)" 2>/dev/null; then
+                _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 0
+            fi
+            _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
+        fi
+        _cf_lock_release; [[ -n "$_bak" ]] && rm -f -- "$_bak" 2>/dev/null || true; return 1
+    fi
+    if [[ -n "$_bak" && ! -e "$ABOX_CF_VERSION_FILE" && ! -L "$ABOX_CF_VERSION_FILE" ]]; then
+        if _cf_target_restore "$_bak" 2>/dev/null; then
+            rm -f -- "$_bak" 2>/dev/null || true
+        else
+            _CF_TARGET_RESTORE_BACKUP="$_bak"
+        fi
+    elif [[ -n "$_bak" ]]; then
+        rm -f -- "$_bak" 2>/dev/null || true
+    fi
+    _cf_lock_release
+    return 1
 }
 
 # Installed binary's self-reported version. Prints it, rc 0; rc 1 when
@@ -5932,39 +7331,171 @@ _cf_staged_reports() { # $1=path $2=version
 _cf_register_current() { # $1=installed-version $2=arch
     local _want='' _got=''
     _want=$(_cf_trusted_sha256 "$1" "$2") || return 1
-    _got=$(sha256sum "$ABOX_CF_BIN" 2>/dev/null | awk '{print $1}')
+    # Q4-10: an empty digest never equals anything. With an empty
+    # trusted constant AND a failing sha256sum, both sides were empty
+    # and `[[ "$_got" == "$_want" ]]` succeeded, recording a target
+    # for unauthenticated bytes. Either side empty is a refusal; the
+    # digest itself comes from _cf_sha256_file, which also refuses a
+    # hash command that fails (even one that still emits a matching
+    # field) or returns a malformed digest.
+    [[ -n "$_want" ]] || return 1
+    _got=$(_cf_sha256_file "$ABOX_CF_BIN") || return 2
     [[ "$_got" == "$_want" ]] || return 2
     _cf_target_set "$1" || return 3
     return 0
+}
+
+# Identify the installed binary's version purely from its bytes: hash
+# it and match the digest against the vetted table. NEVER executes the
+# candidate, so an unauthenticated binary cannot run during
+# registration (Q4-4). Prints the version, rc 0; rc 1 when no trusted
+# entry matches (unknown version or tampered bytes) or the digest
+# cannot be computed.
+_cf_identify_by_digest() { # $1=arch
+    local _digest='' _ver='' _want=''
+    [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]] || return 1
+    _digest=$(_cf_sha256_file "$ABOX_CF_BIN") || return 1
+    for _ver in $CLOUDFLARED_KNOWN_VERSIONS; do
+        _want=$(_cf_trusted_sha256 "$_ver" "$1" 2>/dev/null) || continue
+        [[ -n "$_want" && "$_digest" == "$_want" ]] || continue
+        printf '%s' "$_ver"
+        return 0
+    done
+    return 1
 }
 
 # Unit path for a managed cloudflared unit. ABOX_CF_UNIT_DIR overrides
 # the init-system dirs (self-test seam); production always uses the real
 # dirs. $1=name -> prints the path.
 _cf_unit_path() { # $1=name
-    if [[ -n "${ABOX_CF_UNIT_DIR:-}" ]]; then printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+    if [[ -n "${ABOX_CF_UNIT_DIR:-}" ]]; then
+        # Q4-7 (round 3): under systemd the real unit file carries
+        # the .service suffix, so it wins when present; a bare name
+        # is used only when no .service file exists (old fixtures /
+        # OpenRC runscripts). A bare entry must never shadow the
+        # real systemd unit in production.
+        if [[ "${INIT_SYS:-}" == 'systemd' && -f "$ABOX_CF_UNIT_DIR/$1.service" ]]; then printf '%s/%s.service' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+        if [[ -e "$ABOX_CF_UNIT_DIR/$1" ]]; then printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; return 0; fi
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then printf '%s/%s.service' "$ABOX_CF_UNIT_DIR" "$1"; else printf '%s/%s' "$ABOX_CF_UNIT_DIR" "$1"; fi
+        return 0
+    fi
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then printf '%s' "/etc/systemd/system/${1}.service"; else printf '%s' "/etc/init.d/${1}"; fi
 }
 
 # Restart every A-Box-managed cloudflared unit that is currently active,
 # so a new binary takes over. Units are NOT rewritten here (this branch
 # carries no protocol state; a binary-only upgrade changes no args) and
-# stopped units are never started. rc 0 >=1 restarted, 1 restart failed,
-# 2 nothing managed+active.
+# stopped units are never started. Q4-6: every unit is attempted even
+# when an earlier restart failed; the failures are collected and the
+# overall result is reported at the end. rc 0 >=1 restarted with no
+# failure, 1 >=1 restart failed, 2 nothing managed+active.
+# Restart eligibility for one managed unit: currently active, or
+# FAILED under systemd. A unit that died mid-restart must be retried
+# on the next upa (Q4-6: `systemctl restart` failing usually leaves
+# the unit failed, and a retry that only restarts active units would
+# skip it forever); a deliberately stopped unit -- inactive, not
+# failed -- is never started. OpenRC has no failed-state query, so
+# it stays active-only there.
+_cf_unit_restart_eligible() { # $1=name
+    argo_unit_active "$1" 2>/dev/null && return 0
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        systemctl is-failed --quiet "$1" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+# Units whose restart failed in the most recent
+# _cf_restart_managed_units call (space-separated). upa records them
+# in the pending file so a retry can finish exactly that work instead
+# of bouncing every healthy tunnel on every already-current run.
+_CF_RESTART_FAILED=''
+
+# Path of the pending-restart record, next to the version file (so
+# test harnesses that relocate the state dir get a relocated record
+# too). The record is only read/written under the state lock.
+_cf_restart_pending_path() {
+    printf '%s/.abox-cf-restart-pending' "$(dirname -- "$ABOX_CF_VERSION_FILE")"
+}
+
+# Read the pending-restart record: print the pending unit names
+# (space-separated) on stdout. The record is validated IN FULL
+# before ANY name is emitted, so a malformed record can never be
+# mistaken for a partial one. Missing reads as empty (rc 0, no
+# output): no record means no pending work. Anything else that is
+# not a readable regular file, or any content that is not a short
+# list of known managed names (at most 8 lines, each at most 64
+# bytes, no duplicates), is a refusal (rc 1, nothing printed): an
+# existing record that cannot be trusted must fail visibly, never
+# certify completion as "nothing pending".
+_cf_restart_pending_read() {
+    local _path='' _line='' _names='' _n=0
+    _path=$(_cf_restart_pending_path)
+    [[ -e "$_path" || -L "$_path" ]] || return 0
+    [[ -f "$_path" && ! -L "$_path" && -r "$_path" ]] || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _n=$((_n + 1))
+        (( _n <= 8 )) || return 1
+        (( ${#_line} <= 64 )) || return 1
+        case "$_line" in
+            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) ;;
+            *) return 1 ;;
+        esac
+        case " $_names " in
+            *" $_line "*) ;;
+            *) _names+="$_line " ;;
+        esac
+    done < "$_path"
+    printf '%s' "$_names"
+    return 0
+}
+
+# Persist the failed units from _CF_RESTART_FAILED (one name per
+# line, mode 0600, atomic rename); with no failures the record is
+# removed, so a later retry restarts nothing. Caller must hold the
+# state lock. A removal that fails is reported (rc 1), not masked:
+# a stale record would bounce an already-restarted tunnel on later
+# runs, so the caller must fail visibly instead of certifying the
+# retry state it could not persist.
+_cf_restart_pending_save() {
+    local _path='' _tmp=''
+    _path=$(_cf_restart_pending_path)
+    if [[ -z "${_CF_RESTART_FAILED// }" ]]; then
+        rm -f -- "$_path" 2>/dev/null || return 1
+        return 0
+    fi
+    _tmp=$(mktemp /tmp/A-Box-cf-restart-pending.XXXXXX) || return 1
+    printf '%s\n' $_CF_RESTART_FAILED > "$_tmp" || { rm -f "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$_path" 600 || { rm -f "$_tmp"; return 1; }
+    rm -f "$_tmp"
+    return 0
+}
+
 _cf_restart_managed_units() {
-    local _name='' _unit='' _restarted=0
-    for _name in argo-vmess argo-vless argo abox-wallos-cftunnel; do
+    local _name='' _unit='' _restarted=0 _failed=0
+    _CF_RESTART_FAILED=''
+    local _targets=''
+    # With arguments, restart only those units (the pending-restart
+    # retry); without, restart every managed unit. Unknown names are
+    # never attempted: the pending record is attacker-writable only
+    # to the extent the state dir is, and a tampered record must not
+    # restart an arbitrary unit.
+    if (( $# > 0 )); then _targets="$*"; else _targets='argo-vmess argo-vless argo abox-wallos-cftunnel'; fi
+    for _name in $_targets; do
+        case "$_name" in
+            argo-vmess|argo-vless|argo|abox-wallos-cftunnel) ;;
+            *) continue ;;
+        esac
         _unit=$(_cf_unit_path "$_name")
         [[ -f "$_unit" && ! -L "$_unit" ]] || continue
         grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
-        argo_unit_active "$_name" 2>/dev/null || continue
+        _cf_unit_restart_eligible "$_name" || continue
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-            systemctl restart "$_name" >/dev/null 2>&1 || return 1
+            if systemctl restart "$_name" >/dev/null 2>&1; then _restarted=1; else _failed=1; _CF_RESTART_FAILED+="$_name "; fi
         else
-            rc-service "$_name" restart >/dev/null 2>&1 9>&- 10>&- || return 1
+            if rc-service "$_name" restart >/dev/null 2>&1 9>&- 10>&-; then _restarted=1; else _failed=1; _CF_RESTART_FAILED+="$_name "; fi
         fi
-        _restarted=1
     done
+    (( _failed == 1 )) && return 1
     (( _restarted == 1 )) && return 0
     return 2
 }
@@ -6033,8 +7564,14 @@ install_cloudflared() {
     _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
     read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
     _cf_installed=$(_cf_installed_version); _cf_installed_rc=$?
+    # Q4-5: an installed binary whose version cannot be determined is
+    # EXPLICITLY refused (fail closed), never silently replaced. The
+    # operator removes the unverifiable binary and reinstalls the
+    # pinned release. (Choice recorded per the Q4 verdict: explicit
+    # refusal, not an interactive confirmation, because this path
+    # also runs non-interactively.)
     if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" != 0 ]]; then
-        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
+        die "$(tr_msg cf_installed_unparsable)"
     fi
     if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" == 0 && "$_cf_installed" == "$_cf_want" ]]; then
         msg "$(tprintf cf_version "$_cf_installed")"
@@ -6042,15 +7579,29 @@ install_cloudflared() {
         return 0
     fi
     if [[ "$_cf_installed_rc" == 0 ]]; then
-        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || _cf_cmp=''
-        if [[ "$_cf_cmp" == '1' ]]; then
-            if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
-            die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
-        fi
+        # Q4-5: fail closed. A comparator error (or an unrecognised
+        # result) refuses the replacement: only an explicit -1 (older
+        # than target, upgrade) or 0 (equal) may proceed; 1 refuses
+        # as a downgrade. The old `|| _cf_cmp=''` read every error
+        # as "not a downgrade" and installed over the newer binary.
+        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")"
+        case "$_cf_cmp" in
+            -1|0) ;;
+            1)
+                if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
+                die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
+                ;;
+            *) die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")" ;;
+        esac
     fi
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
+    # Q4-10 (round 2): an empty trusted digest never equals anything.
+    # Without this, an empty pin digest AND a failing sha256sum left
+    # both sides empty and the final check passed, so unauthenticated
+    # staged bytes were executed and installed.
+    [[ -n "$want" ]] || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
     url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
@@ -6059,13 +7610,13 @@ install_cloudflared() {
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
     if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')" != "$want" ]]; then
+        || [[ "$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)" != "$want" ]]; then
         if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
             rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
         fi
     fi
-    got=$(sha256sum "$tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
+    got=$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)
+    if [[ -z "$got" || "$got" != "$want" ]]; then
         rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
@@ -6098,10 +7649,12 @@ install_cloudflared() {
 argo_update_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
     _upa_installed=$(_cf_installed_version 2>/dev/null || true)
+    # Q4-5: as in install_cloudflared, an unparsable installed binary
+    # is explicitly refused, never silently replaced.
     if [[ -x "$ABOX_CF_BIN" && -z "$_upa_installed" ]]; then
-        msg "${YELLOW}[!] $(tr_msg cf_installed_unparsable)${NC}"
+        die "$(tr_msg cf_installed_unparsable)"
     fi
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
@@ -6124,6 +7677,65 @@ argo_update_cloudflared() {
         _upa_have=$(_cf_read_target 2>/dev/null || true)
         if [[ "$_upa_have" == "$_upa_latest" ]]; then
             msg "$(tprintf cf_upa_current "$_upa_installed")"
+            # Q4-6 (round 3): a retry restarts ONLY the units a
+            # previous run recorded as failed to restart -- never
+            # every healthy tunnel on every already-current run.
+            # With nothing pending there is no work to do and no
+            # restart is attempted. A pending restart is attempted
+            # only for VETTED bytes: the installed digest must match
+            # the trusted table. An unavailable trusted digest or a
+            # mismatch skips the restarts AND fails the update (rc
+            # 1): printing "current" and returning 0 would hide an
+            # integrity failure from automation.
+            # Round 4 (GPT round 3): a record that exists but cannot
+            # be trusted (unreadable, malformed) is NOT "nothing
+            # pending" -- the update fails visibly with the record
+            # kept, instead of certifying completion. A hash-command
+            # failure is "unavailable" (the bytes were never
+            # authenticated), not a "mismatch". And a pending-record
+            # save that fails is reported (rc 1): returning 0 after
+            # losing the only retry record is not equivalent to
+            # having recorded it.
+            if ! _upa_pending=$(_cf_restart_pending_read); then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_bad "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
+            if [[ -z "${_upa_pending// }" ]]; then
+                _cf_lock_release
+                return 0
+            fi
+            _upa_want_digest=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH" 2>/dev/null || true)
+            if [[ -z "$_upa_want_digest" ]]; then
+                _upa_digest_ok=0; _upa_digest_state='unavailable'
+            else
+                _upa_got_digest=$(_cf_sha256_file "$ABOX_CF_BIN" 2>/dev/null || true)
+                if [[ -z "$_upa_got_digest" ]]; then
+                    _upa_digest_ok=0; _upa_digest_state='unavailable'
+                elif [[ "$_upa_got_digest" != "$_upa_want_digest" ]]; then
+                    _upa_digest_ok=0; _upa_digest_state='mismatch'
+                fi
+            fi
+            if (( _upa_digest_ok == 0 )); then
+                case "$_upa_digest_state" in
+                    unavailable) msg "${YELLOW}[!] $(tprintf cf_upa_restart_unverified "$_upa_latest")${NC}" ;;
+                    *) msg "${YELLOW}[!] $(tprintf cf_upa_restart_digest "$_upa_latest")${NC}" ;;
+                esac
+                _cf_lock_release
+                return 1
+            fi
+            _cf_restart_managed_units $_upa_pending; _upa_rw=$?
+            if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
+            if ! _cf_restart_pending_save; then
+                msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+                _cf_lock_release
+                return 1
+            fi
+            # B6: the restart re-allocated the temp tunnels' random
+            # subdomains; refresh the published state/links now
+            # (best-effort -- a failure leaves the old links in place
+            # and the per-minute probe retries).
+            argo_refresh_temp_domains || true
             _cf_lock_release
             return 0
         fi
@@ -6136,21 +7748,29 @@ argo_update_cloudflared() {
         esac
     fi
     # Downgrade guard: upa never installs below what is already running.
+    # Q4-5: fail closed -- a comparator error (or an unrecognised
+    # result) refuses the update; only an explicit -1/0 may proceed.
     if [[ -n "$_upa_installed" ]]; then
-        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || _upa_cmp=''
-        if [[ "$_upa_cmp" == '1' ]]; then
-            die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")"
-        fi
+        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"
+        case "$_upa_cmp" in
+            -1|0) ;;
+            1) die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")" ;;
+            *) die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")" ;;
+        esac
     fi
     _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    # Q4-10 (round 2): an empty trusted digest never equals anything
+    # (see install_cloudflared above); a failing sha256sum must not
+    # read as a match either.
+    [[ -n "$_upa_want" ]] || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
     _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
     if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
         rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
     fi
-    _upa_got=$(sha256sum "$_upa_tmp/cloudflared" 2>/dev/null | awk '{print $1}')
-    if [[ "$_upa_got" != "$_upa_want" ]]; then
+    _upa_got=$(_cf_sha256_file "$_upa_tmp/cloudflared" 2>/dev/null || true)
+    if [[ -z "$_upa_got" || "$_upa_got" != "$_upa_want" ]]; then
         rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
     fi
     chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
@@ -6164,9 +7784,32 @@ argo_update_cloudflared() {
     ABOX_DEPLOY_TX_TMP=''
     msg "$(tprintf cf_version "$_upa_latest")"
     # rc 0 = tunnels restarted, rc 2 = none managed (nothing to restart);
-    # only rc 1 is a real restart failure.
+    # only rc 1 is a real restart failure. A partial failure is
+    # recorded in the pending-restart record so the next already-
+    # current upa retries exactly the failed units (Q4-6).
+    # Round 4 (GPT round 3): the intended work is recorded BEFORE
+    # restarting, so an interruption after the restart attempt (but
+    # before the failure record) cannot lose the retry: the next upa
+    # retries at most the pre-recorded superset. The pre-record is
+    # best-effort -- if it fails, the authoritative post-restart save
+    # below still records the failures, so no worse than round 3.
+    # The post-restart save itself is strict: a restart failure whose
+    # record cannot be saved fails the update visibly (rc 1), and a
+    # stale record left behind by a failed removal is reported
+    # instead of silently bouncing a tunnel on the next run.
+    _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
+    _cf_restart_pending_save || true
     _cf_restart_managed_units; _upa_rw=$?
     if [[ "$_upa_rw" == 1 ]]; then msg "${YELLOW}[!] $(tr_msg cf_upa_restart_fail)${NC}"; fi
+    if ! _cf_restart_pending_save; then
+        msg "${YELLOW}[!] $(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")${NC}"
+        _cf_lock_release
+        return 1
+    fi
+    # B6: the restart re-allocated the temp tunnels' random subdomains;
+    # refresh the published state/links now (best-effort -- a failure
+    # leaves the old links in place and the per-minute probe retries).
+    argo_refresh_temp_domains || true
     _cf_lock_release
     return 0
 }
@@ -6175,6 +7818,17 @@ argo_update_cloudflared() {
 # administrator-selected target. State only: no download, no binary swap,
 # no unit rewrite, no restart. The installed bytes must hash to the
 # trusted digest for their version; anything else is refused.
+# Q4-4 (round 3): the candidate is NEVER executed by this path. Its
+# version is identified purely from its bytes (digest match against
+# the vetted table) -- the table IS the trusted metadata, so a
+# --version self-report adds no authentication value, and executing
+# the candidate to confirm it would re-open the hash-to-exec window
+# (the first hash identifies the bytes opened then; --version would
+# execute whatever the pathname holds later, and a final re-hash can
+# reject the registration but cannot undo the execution). The commit
+# step (_cf_register_current) still re-hashes the installed bytes
+# before writing the target, so a swap between identification and
+# commit is refused.
 argo_register_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
@@ -6182,7 +7836,7 @@ argo_register_cloudflared() {
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     [[ -x "$ABOX_CF_BIN" ]] || die "$(tr_msg cf_register_no_binary)"
-    _cf_reg_installed=$(_cf_installed_version) || die "$(tr_msg cf_register_no_binary)"
+    _cf_reg_installed=$(_cf_identify_by_digest "$SB_ARCH") || die "$(tr_msg cf_register_unknown)"
     _cf_register_current "$_cf_reg_installed" "$SB_ARCH"; _cf_reg_rc=$?
     case "$_cf_reg_rc" in
         0) msg "$(tprintf cf_register_done "$_cf_reg_installed")" ;;

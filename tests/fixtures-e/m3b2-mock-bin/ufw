@@ -1,0 +1,87 @@
+#!/bin/bash
+# Mock ufw binary. State: $UFW_DIR/rules.txt, one rule per line:
+#   spec|proto|is6|action|comment   (comment = trailing "# ..." or empty)
+# Env: UFW_STATUS (default active), UFW_STATUS_RC (default 0),
+#   UFW_ALLOW_FAIL / UFW_ALLOW_FAIL_ONCE (flag file $UFW_DIR/allow-fail-once),
+#   UFW_DELETE_FAIL / UFW_DELETE_FAIL_ONCE, UFW_INSERT_POS (default 1).
+set -u
+D="${UFW_DIR:?UFW_DIR unset}"
+R="$D/rules.txt"; : >> "$R"
+printf 'UFW:%s\n' "$*" >> "$D/calls.log"
+render() { # render [numbered]
+    local _n=0 _spec _proto _is6 _act _com
+    printf 'Status: %s\n' "${UFW_STATUS:-active}"
+    while IFS='|' read -r _spec _proto _is6 _act _com; do
+        [[ -n "$_spec" ]] || continue
+        _n=$(( _n + 1 ))
+        local _v6='' _v6b=''
+        if [[ "$_is6" == 1 ]]; then _v6=' (v6)'; _v6b=' (v6)'; fi
+        if [[ "$1" == numbered ]]; then
+            if [[ -n "$_com" ]]; then printf '[ %s] %s/%s%s %s Anywhere%s %s\n' "$_n" "$_spec" "$_proto" "$_v6" "$_act" "$_v6b" "$_com";
+            else printf '[ %s] %s/%s%s %s Anywhere%s\n' "$_n" "$_spec" "$_proto" "$_v6" "$_act" "$_v6b"; fi
+        else
+            if [[ -n "$_com" ]]; then printf '%s/%s%s %s Anywhere%s %s\n' "$_spec" "$_proto" "$_v6" "$_act" "$_v6b" "$_com";
+            else printf '%s/%s%s %s Anywhere%s\n' "$_spec" "$_proto" "$_v6" "$_act" "$_v6b"; fi
+        fi
+    done < "$R"
+}
+case "${1:-}" in
+    status)
+        if [[ "${2:-}" == numbered ]]; then
+            _nc=$(cat "$D/numbered-count" 2>/dev/null || echo 0); _nc=$(( _nc + 1 )); printf '%s\n' "$_nc" > "$D/numbered-count"
+            case ",${UFW_NUMBERED_FAIL_CALLS:-}," in *",$_nc,"*) exit 1 ;; esac
+            render numbered
+        else render plain; fi
+        exit "${UFW_STATUS_RC:-0}" ;;
+    allow)
+        # ufw allow proto <type> from any to any port <spec> comment "<c>"
+        if [[ -n "${UFW_ALLOW_FAIL:-}" ]]; then exit 1; fi
+        if [[ -f "$D/allow-fail-once" ]]; then rm -f "$D/allow-fail-once"; exit 1; fi
+        _type=''; _spec=''; _com=''
+        for (( _i=1; _i<=$#; _i++ )); do
+            case "${!_i}" in
+                proto) _j=$(( _i + 1 )); _type="${!_j}" ;;
+                port) _j=$(( _i + 1 )); _spec="${!_j}" ;;
+                comment) _j=$(( _i + 1 )); _com="${!_j}" ;;
+            esac
+        done
+        [[ -n "$_spec" && -n "$_type" ]] || exit 1
+        _pos="${UFW_INSERT_POS:-1}"; _tmp="$D/.allow.tmp"; _ln=0; _ins=0
+        : > "$_tmp"
+        while IFS= read -r _line; do
+            _ln=$(( _ln + 1 ))
+            if (( _ins == 0 && _ln == _pos )); then printf '%s|%s|0|ALLOW IN|# %s\n' "$_spec" "$_type" "$_com" >> "$_tmp"; _ins=1; fi
+            printf '%s\n' "$_line" >> "$_tmp"
+        done < "$R"
+        if (( _ins == 0 )); then printf '%s|%s|0|ALLOW IN|# %s\n' "$_spec" "$_type" "$_com" >> "$_tmp"; _ins=1; fi
+        if [[ -n "${UFW_ALLOW_DUAL:-}" ]]; then
+            # real ufw creates both families: append the v6 twin right after
+            _tmp2="$D/.allow2.tmp"; _ln2=0; _done=0
+            : > "$_tmp2"
+            while IFS= read -r _line; do
+                printf '%s\n' "$_line" >> "$_tmp2"
+                _ln2=$(( _ln2 + 1 ))
+                if (( _done == 0 && _ln2 == _pos )); then printf '%s|%s|1|ALLOW IN|# %s\n' "$_spec" "$_type" "$_com" >> "$_tmp2"; _done=1; fi
+            done < "$_tmp"
+            (( _done == 0 )) && printf '%s|%s|1|ALLOW IN|# %s\n' "$_spec" "$_type" "$_com" >> "$_tmp2"
+            mv "$_tmp2" "$R"
+        else
+            mv "$_tmp" "$R"
+        fi
+        exit 0 ;;
+    --force)
+        # ufw --force delete N
+        if [[ "${2:-}" != delete ]]; then exit 1; fi
+        if [[ -n "${UFW_DELETE_FAIL:-}" ]]; then exit 1; fi
+        if [[ -f "$D/delete-fail-once" ]]; then rm -f "$D/delete-fail-once"; exit 1; fi
+        _n="${3:-0}"; _tmp="$D/.del.tmp"; _ln=0
+        : > "$_tmp"
+        while IFS= read -r _line; do
+            _ln=$(( _ln + 1 ))
+            (( _ln == _n )) && continue
+            printf '%s\n' "$_line" >> "$_tmp"
+        done < "$R"
+        mv "$_tmp" "$R"
+        exit 0 ;;
+    *) exit 0 ;;
+esac

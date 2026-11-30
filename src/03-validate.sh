@@ -173,6 +173,62 @@ valid_port() {
     (( 10#$normalized >= 1 ))
 }
 
+# R4-22: generic EXIT-trap forwarder (same pattern as the SNI
+# _sni_auto_fwd_exit in src/11, but shared by any renderer that must
+# restore a caller's EXIT trap). A renderer cannot reinstall the
+# caller's EXIT trap directly in its RETURN trap: in a $( ) capture
+# subshell the restored trap would fire at subshell exit and run the
+# caller's cleanup while the caller is still using it (the L11
+# failure that once deleted the self-test tmp mid-run). The RETURN
+# trap therefore pushes the saved trap text onto _CDN_EXIT_STACK and
+# installs _cdn_fwd_exit, which decides at SHELL-EXIT time, when the
+# redirection is undone and stdout is the capture pipe again for $( )
+# but still a file/terminal for a plain subshell. The index is baked
+# into the installed trap body so sequential calls nest correctly: a
+# forwarder whose saved text is itself an earlier forwarder chains by
+# index (the case in _cdn_fwd_exit).
+_CDN_EXIT_STACK=()
+_CDN_EXIT_STACK_N=0
+_cdn_fwd_exit() {
+    local _idx="${1:-}" _rc="${2:-$?}" _t='' _c='' _e=''
+    trap - EXIT
+    [[ -n "$_idx" ]] || return 0
+    _t="${_CDN_EXIT_STACK[$_idx]:-}"
+    [[ -n "$_t" ]] || return 0
+    # A command-substitution subshell exits with stdout a pipe: the
+    # caller's EXIT action must not run there (its output would pollute
+    # the capture, and a cleanup action would delete the caller's temp
+    # state while the caller is still using it).
+    [[ ! -p /dev/stdout ]] || return 0
+    _c="${_t#trap -- }"
+    _c="${_c% *}"
+    # Chain explicitly through a nested forwarder with the rc preserved;
+    # other actions run exactly as saved (R3-15 double-eval pattern: a
+    # trap reinstalled during exit never re-fires, so execute it).
+    # The saved text keeps its shell quoting (trap -p prints
+    # `trap -- '_cdn_fwd_exit 1' EXIT`), so the case must match the
+    # quoted form too; appending the rc after the closing quote still
+    # chains correctly through the double-eval below.
+    case "$_c" in
+        _cdn_fwd_exit\ *|"'_cdn_fwd_exit"\ *) _c="$_c $_rc" ;;
+    esac
+    # Set $? to the original exit code for the caller's action. A bare
+    # `(exit "$_rc")` would terminate this handler early under `set -e`
+    # when the code is nonzero, before the caller cleanup runs, so
+    # errexit is suspended around the whole handler body and restored
+    # only AFTER the eval (R4-22(c)): restoring it before the eval
+    # overwrites $? with 0 (errexit was on) or 1 (off), so a saved
+    # action inspecting $? saw 0/1 instead of the original code.
+    case "$-" in *e*) _e=1; set +e;; esac
+    (exit "$_rc")
+    eval "eval $_c" || true
+    [[ -n "$_e" ]] && set -e
+}
+_cdn_install_fwd_exit() {
+    # $1 = _CDN_EXIT_STACK index of the saved caller EXIT trap.
+    trap "_cdn_fwd_exit $1" EXIT
+}
+
 valid_canonical_port() {
     local input="${1:-}"
     valid_port "$input" || return 1
@@ -1760,11 +1816,35 @@ wildcard_listen_address() {
     fi
 }
 
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
     if [[ -z "${!cache_var+x}" ]]; then
-        if "$cmd" -w --version >/dev/null 2>&1; then
+        # stdin is /dev/null: a probe must never block on (or consume)
+        # the caller's stdin, and restore commands read stdin.
+        if "$cmd" -w --version </dev/null >/dev/null 2>&1; then
             printf -v "$cache_var" '%s' '-w'
         else
             printf -v "$cache_var" '%s' ''
@@ -1774,6 +1854,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -1783,6 +1864,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"

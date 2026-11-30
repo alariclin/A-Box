@@ -1084,7 +1084,7 @@ PY_SELFTEST_TAR
     # failure cannot kill the self-test process.
     local _cf_old_version_file="${ABOX_CF_VERSION_FILE:-}" _cf_old_bin="${ABOX_CF_BIN:-}" _cf_old_owned="${ABOX_CF_OWNED_FILE:-}" _cf_old_arch="${SB_ARCH:-}" _cf_old_xray_arch="${XRAY_ARCH:-}" _cf_old_hy2_arch="${HY2_ARCH:-}" _cf_old_unit_dir="${ABOX_CF_UNIT_DIR:-}" _cf_old_init="${INIT_SYS:-}"
     local _cf_ddr="$tmp/cf-ddr" _cf_bin_dir="$tmp/cf-bin" _cf_units="$tmp/cf-units" _cf_log="$tmp/cf-curl.log" _cf_restart_log="$tmp/cf-restarts.log"
-    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch=''
+    local _cf_pin_sha='' _cf_112_sha='' _cf_eff_out='' _cf_rc=0 _cf_out='' _cf_n=0 _cf_hash_before='' _cf_holder='' _cf_saved_fetch='' _cf_fixture_a_sha='' _cf_saved_trusted=''
     mkdir -p "$_cf_ddr" "$_cf_bin_dir" "$_cf_units" || { echo 'FAIL: cf test dirs'; failures=$((failures + 1)); }
     : > "$_cf_log"; : > "$_cf_restart_log"
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
@@ -1138,18 +1138,29 @@ PY_SELFTEST_TAR
         return 1
     }
     sha256sum() {
+        if [[ -n "${_CF_STUB_SHA_FAIL:-}" ]]; then return 1; fi
         if [[ -n "${_CF_STUB_SHA:-}" ]]; then
             printf '%s  %s\n' "$_CF_STUB_SHA" "${1:-}"
             return 0
         fi
         command sha256sum "$@"
     }
+    # Q4-5: a controllable comparator failure for the fail-closed tests.
+    local _cf_saved_cmp=''
+    _cf_saved_cmp=$(declare -f core_version_compare)
+    eval "$(declare -f core_version_compare | sed '1s/^core_version_compare/_core_version_compare_real/')"
+    core_version_compare() { if [[ -n "${_CF_STUB_CMP_FAIL:-}" ]]; then return 2; fi; _core_version_compare_real "$@"; }
     systemctl() {
         printf 'systemctl %s\n' "$*" >> "$_cf_restart_log"
         if [[ "$1" == 'is-active' ]]; then
             local _n="${@: -1}"
             [[ " ${_CF_STUB_ACTIVE:-} " == *" $_n "* ]] && return 0 || return 1
         fi
+        if [[ "$1" == 'is-failed' ]]; then
+            local _n="${@: -1}"
+            [[ " ${_CF_STUB_FAILED:-} " == *" $_n "* ]] && return 0 || return 1
+        fi
+        if [[ "$1" == 'restart' && " ${_CF_STUB_RESTART_FAIL:-} " == *" $2 "* ]]; then return 1; fi
         return 0
     }
     # S1: the trusted-digest lookup maps version+arch to the vetted value.
@@ -1158,6 +1169,30 @@ PY_SELFTEST_TAR
     [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
     [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" == "$_cf_112_sha" ]] || { echo 'FAIL: cf trusted sha must return the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
     { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a version with no vetted digest'; failures=$((failures + 1)); }
+    # Round 2 (Q4-4): the digest-identified version list must stay in
+    # sync with the trusted table -- every listed version needs a
+    # non-empty trusted digest for both architectures, or the next pin
+    # change silently drops a version from identification.
+    # Round 3: also check the reverse direction cannot go vacuously
+    # wrong -- the list must be non-empty, contain the pin, and every
+    # digest must be a well-formed 64-hex value.
+    [[ -n "$CLOUDFLARED_KNOWN_VERSIONS" ]] || { echo 'FAIL: cf known version list must not be empty'; failures=$((failures + 1)); }
+    [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $CLOUDFLARED_VERSION "* ]] || { echo 'FAIL: cf known version list must contain the pin'; failures=$((failures + 1)); }
+    for _cf_kv in $CLOUDFLARED_KNOWN_VERSIONS; do
+        [[ -n "$(_cf_trusted_sha256 "$_cf_kv" amd64 2>/dev/null)" ]] || { echo "FAIL: cf known version $_cf_kv must have a trusted amd64 digest"; failures=$((failures + 1)); }
+        [[ -n "$(_cf_trusted_sha256 "$_cf_kv" arm64 2>/dev/null)" ]] || { echo "FAIL: cf known version $_cf_kv must have a trusted arm64 digest"; failures=$((failures + 1)); }
+        [[ "$(_cf_trusted_sha256 "$_cf_kv" amd64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv amd64 digest must be 64 hex"; failures=$((failures + 1)); }
+        [[ "$(_cf_trusted_sha256 "$_cf_kv" arm64 2>/dev/null)" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: cf known version $_cf_kv arm64 digest must be 64 hex"; failures=$((failures + 1)); }
+    done
+    # Round 4 (GPT round 3): the table is a source of truth too -- a
+    # version with a vetted digest that is missing from
+    # CLOUDFLARED_KNOWN_VERSIONS would be unidentifiable, and the
+    # list->table loop above cannot see it.
+    _cf_table_vers=$(awk '/^_cf_trusted_sha256\(\) \{/{f=1; next} f && /^}/{f=0} f' "$source_body_file" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+    [[ -n "$_cf_table_vers" ]] || { echo 'FAIL: cf trusted table must list at least one version'; failures=$((failures + 1)); }
+    for _cf_tv in $_cf_table_vers; do
+        [[ " $CLOUDFLARED_KNOWN_VERSIONS " == *" $_cf_tv "* ]] || { echo "FAIL: cf trusted-table version $_cf_tv must be listed in CLOUDFLARED_KNOWN_VERSIONS"; failures=$((failures + 1)); }
+    done
     # S2: the target file is parsed strictly: one X.Y.Z line, nothing else.
     rm -f "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf read target must report absent (rc 1) with no file'; failures=$((failures + 1)); }
@@ -1174,6 +1209,19 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr/nope" "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a symlink (rc 2)'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    # Q4-9: the reader validates file bytes, not Bash's decoded string
+    # (read -r drops NULs, so a NUL-padded file used to decode clean).
+    printf '2026.11.2\0\n' > "$ABOX_CF_VERSION_FILE"
+    { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a NUL-containing file (rc 2)'; failures=$((failures + 1)); }
+    # Round 4 (GPT round 3): the 1 KiB bound is enforced on the bytes
+    # actually read, not on a separate size check -- a 1025-byte
+    # grammatically valid version is refused, a 1024-byte one reads.
+    { head -c 1020 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject an oversized valid version (rc 2)'; failures=$((failures + 1)); }
+    { head -c 1019 /dev/zero | tr '\0' '9'; printf '.1.1\n'; } > "$ABOX_CF_VERSION_FILE"
+    _cf_v=$(_cf_read_target 2>/dev/null); _cf_rc=$?
+    [[ "$_cf_rc" == 0 && "${#_cf_v}" == 1023 ]] || { echo 'FAIL: cf read target must accept a 1024-byte valid version'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S3: the state dir is prepared safely and the target is written atomically 0600.
     local _cf_missing_dir="$tmp/cf-no-such-dir"
@@ -1194,6 +1242,21 @@ PY_SELFTEST_TAR
     ABOX_CF_VERSION_FILE="$tmp/cf-ddr-link/.abox-cloudflared-version"
     { _cf_state_dir_prepare; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf state dir prepare must refuse a symlinked dir'; failures=$((failures + 1)); }
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
+    # Q4-3: the lock and clear paths honour the state-dir safety checks.
+    printf 'ORIGINAL-CONTENT' > "$tmp/cf-victim.txt"
+    rm -f "$_cf_ddr/.abox-cloudflared.lock"
+    ln -s "$tmp/cf-victim.txt" "$_cf_ddr/.abox-cloudflared.lock"
+    ( _cf_lock_acquire >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf lock acquire must refuse a symlinked lock leaf'; failures=$((failures + 1)); }
+    [[ "$(cat "$tmp/cf-victim.txt" 2>/dev/null)" == 'ORIGINAL-CONTENT' ]] || { echo 'FAIL: cf lock acquire must not truncate a symlinked victim'; failures=$((failures + 1)); }
+    ( _cf_lock_release ) >/dev/null 2>&1 || true
+    rm -f "$_cf_ddr/.abox-cloudflared.lock"
+    mkdir -p "$tmp/cf-realdir"
+    printf '%s\n' '2026.11.2' > "$tmp/cf-realdir/.abox-cloudflared-version"
+    ln -sfn "$tmp/cf-realdir" "$tmp/cf-linkdir"
+    ABOX_CF_VERSION_FILE="$tmp/cf-linkdir/.abox-cloudflared-version"
+    ( _cf_target_clear >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf target clear must refuse a symlinked state dir'; failures=$((failures + 1)); }
+    [[ -e "$tmp/cf-realdir/.abox-cloudflared-version" ]] || { echo 'FAIL: cf target clear must not unlink through a symlinked dir'; failures=$((failures + 1)); }
+    ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
     # S4: effective-target resolution (override wins; stale override falls back to pin).
     rm -f "$ABOX_CF_VERSION_FILE"
     [[ "$(_cf_effective_target 2>/dev/null)" == '2026.10.2 pin' ]] || { echo 'FAIL: cf effective target must be the pin with no override'; failures=$((failures + 1)); }
@@ -1208,9 +1271,22 @@ PY_SELFTEST_TAR
     { _cf_effective_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf effective target must fail on a malformed file'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S5: no override -> install the pin; a plain install never self-records.
+    # Q6-S5: the install must prove byte integrity, not just plumbing.
+    # The trust entry is fixture A's REAL digest (computed with the real
+    # sha256sum), the sha stub is unset so the real sha256sum runs, and a
+    # second fixture B printing the same version must then fail at cf_sha
+    # without touching the installed binary or target.
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
     _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_MIRROR_SERVE=''
+    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
+    eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
+    _cf_trusted_sha256() {
+        if [[ "${1:-}:${2:-}" == "2026.10.2:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
+        _cf_trusted_sha256_prod "$1" "$2"
+    }
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA=''; _CF_STUB_MIRROR_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install of the pin must succeed'; failures=$((failures + 1)); }
@@ -1222,6 +1298,30 @@ PY_SELFTEST_TAR
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall at the pin must succeed'; failures=$((failures + 1)); }
     [[ "$(wc -l < "$_cf_log")" == "$_cf_n" ]] || { echo 'FAIL: cf reinstall at the pin must not download'; failures=$((failures + 1)); }
+    # S5c: a different fixture printing the same version must fail at
+    # cf_sha and leave the installed binary and target untouched: the
+    # gate compares REAL bytes against the trust entry, not a stub.
+    # (An older binary is staged first so the install actually
+    # downloads B: with the pin already installed, install_cloudflared
+    # early-returns and B would never reach the sha gate.)
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2-B" '2026.10.2' || { echo 'FAIL: cf fixture B 2026.10.2'; failures=$((failures + 1)); }
+    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
+    : > "$_cf_log"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
+    _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
+    # Restore the production trust table before the mirror/upgrade tests
+    # below, which rely on the vetted pin/112 digests.
+    eval "$_cf_saved_trusted"
+    unset -f _cf_trusted_sha256_prod
+    _CF_STUB_SHA="$_cf_pin_sha"
     # S5b: a mirror asset that passes the SHA gate is used without a direct download.
     rm -f "$ABOX_CF_BIN"
     _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SERVE=''
@@ -1256,6 +1356,85 @@ PY_SELFTEST_TAR
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa already at latest must succeed'; failures=$((failures + 1)); }
     [[ "$(wc -l < "$_cf_log")" == "$_cf_n" ]] || { echo 'FAIL: cf upa already at latest must not download'; failures=$((failures + 1)); }
+    # Q4-6: a failed restart must not block the later units.
+    _CF_STUB_RESTART_FAIL='argo-vmess'
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 1 ]] || { echo 'FAIL: cf restart loop must report a partial restart failure (rc 1)'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart loop must still attempt the second unit after the first fails'; failures=$((failures + 1)); }
+    # Q4-6 (round 3): a restart failure is RECORDED; the next
+    # already-current upa retries exactly the pending units, and a
+    # retry with nothing pending restarts nothing at all.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with a failing restart must still succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa must attempt the vmess restart'; failures=$((failures + 1)); }
+    [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf upa must record the failed vmess restart as pending'; failures=$((failures + 1)); }
+    _CF_STUB_RESTART_FAIL=''
+    : > "$_cf_restart_log"; : > "$_cf_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa retry with a pending restart must succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa retry must attempt the pending vmess restart'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" && { echo 'FAIL: cf upa retry must not restart a unit with no pending restart'; failures=$((failures + 1)); } || true
+    [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf upa retry must not download'; failures=$((failures + 1)); }
+    [[ ! -e "$_cf_ddr/.abox-cf-restart-pending" ]] || { echo 'FAIL: cf upa retry must clear the pending record after success'; failures=$((failures + 1)); }
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with nothing pending must succeed'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf upa with nothing pending must not restart any tunnel'; failures=$((failures + 1)); }
+    # Q4-6 (round 3): a pending restart for a binary that cannot be
+    # verified against the trusted table is refused, not restarted,
+    # and the update fails visibly (rc 1).
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_LATEST='2026.12.1'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a pending restart it cannot verify'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf unverified pending restart must not restart any tunnel'; failures=$((failures + 1)); }
+    [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf failed verification must keep the pending restart'; failures=$((failures + 1)); }
+    rm -f "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_LATEST='2026.11.2'
+    # Q4-6 (round 4, GPT round 3): a malformed pending record (here 9
+    # lines) fails visibly -- no restarts are attempted and the record
+    # is kept, instead of silently restarting the first eight names.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    : > "$_cf_restart_log"
+    ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a malformed pending restart record'; failures=$((failures + 1)); }
+    [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf malformed pending restart must not restart any tunnel'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == '9' ]] || { echo 'FAIL: cf malformed pending restart must keep the record'; failures=$((failures + 1)); }
+    rm -f "$_cf_ddr/.abox-cf-restart-pending"
+    # Q4-6 (round 2): a unit that FAILED mid-restart stays
+    # restart-eligible on retry; a deliberately stopped unit is
+    # still never started.
+    _CF_STUB_ACTIVE='argo-vless argo'
+    _CF_STUB_FAILED='argo-vmess'
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf restart must succeed when the failed unit recovers'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf restart must attempt a failed unit'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart must still attempt an active unit'; failures=$((failures + 1)); }
+    _CF_STUB_ACTIVE='argo-vmess argo-vless argo'
+    _CF_STUB_FAILED=''
+    # Q4-7: a unit-dir override holding real .service files restarts them.
+    mkdir -p "$tmp/cf-units2"
+    printf '# Managed by A-Box\n' > "$tmp/cf-units2/argo-vmess.service"
+    printf '# Managed by A-Box\n' > "$tmp/cf-units2/argo-vless.service"
+    ABOX_CF_UNIT_DIR="$tmp/cf-units2"
+    : > "$_cf_restart_log"
+    ( _cf_restart_managed_units ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf restart with .service files in the override dir must succeed'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf restart must find argo-vmess.service in the override dir'; failures=$((failures + 1)); }
+    grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf restart must find argo-vless.service in the override dir'; failures=$((failures + 1)); }
+    ABOX_CF_UNIT_DIR="$_cf_units"
     # S7: a kept override drives reinstall; missing digest, bad digest
     # and a lying staging binary all refuse without installing.
     rm -f "$ABOX_CF_BIN"
@@ -1332,12 +1511,26 @@ PY_SELFTEST_TAR
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    # installed version unparsable: report it separately, do not mistake it for absent
+    # installed version unparsable: explicitly refused (Q4-5, fail
+    # closed), never silently replaced. The warning is kept as the
+    # refusal message; the binary is left untouched.
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must proceed'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must refuse'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'Cannot determine'* ]] || { echo 'FAIL: cf install must report an undeterminable installed version'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary after an unparsable install'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf unparsable refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    # Q4-5: a comparator error must fail closed, never install over
+    # the newer binary (the old `|| _cmp=''` read every error as
+    # "not a downgrade").
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture 2'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+    _CF_STUB_CMP_FAIL=1
+    ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse when the version comparison fails'; failures=$((failures + 1)); }
+    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf comparator-failure refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    _CF_STUB_CMP_FAIL=''
     # S10: explicit registration only writes state; upa registers an
     # already-current binary instead of reinstalling it.
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
@@ -1360,6 +1553,48 @@ PY_SELFTEST_TAR
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a version with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (2)'; failures=$((failures + 1)); }
+    # Q4-4: registration authenticates before executing: a candidate
+    # whose bytes match no trusted digest must never be executed, even
+    # though its --version output looks plausible.
+    : > "$tmp/cf-exec.log"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.11.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SHA=''
+    ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must not execute an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (3)'; failures=$((failures + 1)); }
+    # Q4-4 (round 3): registration NEVER executes the candidate, even
+    # when its bytes ARE authenticated -- the version comes from the
+    # digest table alone. A digest-matching binary whose --version
+    # lies is still registered, and the exec log stays empty.
+    : > "$tmp/cf-exec.log"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.10.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SHA="$_cf_112_sha"
+    ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
+    [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
+    # Q4-10: an empty trusted digest never equals anything, even when
+    # the digest computation itself fails with no output.
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
+    rm -f "$ABOX_CF_VERSION_FILE"
+    case "$SB_ARCH" in
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='' ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='' ;;
+    esac
+    _CF_STUB_SHA_FAIL=1
+    ( _cf_register_current 2026.11.2 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
+    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an empty trusted digest with a failing sha256sum'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf empty-digest refusal must write no target'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_FAIL=''
+    case "$SB_ARCH" in
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_cf_112_sha" ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64="$_cf_112_sha" ;;
+    esac
     # upa, already at latest but unregistered: register in place, no download/restart
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
     _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
@@ -1392,26 +1627,35 @@ PY_SELFTEST_TAR
     wait "$_cf_holder" 2>/dev/null || true
     { _cf_lock_acquire; } || { echo 'FAIL: cf lock acquire must succeed after release'; failures=$((failures + 1)); }
     { _cf_lock_release; } || { echo 'FAIL: cf lock release must succeed'; failures=$((failures + 1)); }
+    # Q4-1: releasing the lock must not redirect the shell's stderr.
+    ( _cf_lock_acquire && _cf_lock_release; echo 'cf-stderr-mark' >&2 ) 2>"$tmp/cf-stderr.txt"
+    grep -q 'cf-stderr-mark' "$tmp/cf-stderr.txt" || { echo 'FAIL: cf lock release must not redirect the shell stderr to /dev/null'; failures=$((failures + 1)); }
     # S12: entry points and cleanup ownership (static guards).
     grep -Fq 'upa) prepare_noninteractive_service_control; argo_update_cloudflared' "$source_body_file" || { echo 'FAIL: cf upa CLI dispatch missing'; failures=$((failures + 1)); }
     grep -Fq 'cf-register) prepare_noninteractive_service_control; argo_register_cloudflared' "$source_body_file" || { echo 'FAIL: cf register CLI dispatch missing'; failures=$((failures + 1)); }
+    # B6: temp-tunnel domain refresh entry points.
+    grep -Fq 'argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains' "$source_body_file" || { echo 'FAIL: cf argo refresh CLI dispatch missing'; failures=$((failures + 1)); }
+    grep -Fq 'bash install.sh argo-refresh-temp-domains' "$source_body_file" || { echo 'FAIL: cf argo refresh help text missing'; failures=$((failures + 1)); }
+    grep -Fq '_b6_drift' "$source_body_file" || { echo 'FAIL: cf argo refresh probe drift check missing'; failures=$((failures + 1)); }
+    grep -Fq 'argo_refresh_temp_domains || true' "$source_body_file" || { echo 'FAIL: cf argo refresh upa/protocol-switch call missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh upa' "$source_body_file" || { echo 'FAIL: cf upa help text missing'; failures=$((failures + 1)); }
     grep -Fq 'bash install.sh cf-register' "$source_body_file" || { echo 'FAIL: cf register help text missing'; failures=$((failures + 1)); }
     grep -Fq '6) argo_update_cloudflared; pause_return' "$source_body_file" || { echo 'FAIL: cf upa menu item missing'; failures=$((failures + 1)); }
     grep -Fq '_cf_target_clear' "$source_body_file" || { echo 'FAIL: cf target clear helper missing'; failures=$((failures + 1)); }
     if awk '/^argo_remove_unit\(\) \{/{f=1; next} f && /^}/{f=0} f && /ABOX_CF_VERSION_FILE/{found=1} END{exit !found}' "$source_body_file"; then echo 'FAIL: cf single-unit removal must not touch the shared target'; failures=$((failures + 1)); fi
-    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
-    if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
-    if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
+    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
+    if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
+    if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"
-    unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin
+    eval "$_cf_saved_cmp"
+    unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin _core_version_compare_real
     ABOX_CF_VERSION_FILE="$_cf_old_version_file"
     ABOX_CF_BIN="$_cf_old_bin"
     ABOX_CF_OWNED_FILE="$_cf_old_owned"
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE
+    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }
@@ -2555,23 +2799,38 @@ EOF_SELFTEST_IPT
     jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     # XHTTP+CDN generator (verification branch): render + cert validation +
-    # client round-trip with a throwaway self-signed cert for the reserved
-    # placeholder cdn.example.invalid. No network, no real domain, no Xray
-    # binary. The expired-cert refusal is covered by the E-leg fixture
-    # (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    # client round-trip with throwaway CA-signed end-entity certs for the
+    # reserved placeholder cdn.example.invalid. No network, no real domain,
+    # no Xray binary. The expired-cert refusal is covered by the E-leg
+    # fixture (fx-xhttp-cdn-gen.sh), which can afford the openssl-ca setup.
+    # R4-06/R4-12 reject CA:TRUE and self-signed certificates, so the old
+    # `openssl req -x509` self-signed certs are no longer valid fixtures
+    # for the positive path.
     if selftest_has jq && selftest_has openssl; then
         local _cdn_tmp _cdn_link _cdn_listen_pid
         _cdn_tmp="$tmp/xhttp-cdn"
         mkdir -p "$_cdn_tmp" || { echo 'FAIL: CDN tmp dir'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/key.pem" -out "$_cdn_tmp/cert.pem" \
-            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
-            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/wrong-key.pem" -out "$_cdn_tmp/wrong-cert.pem" \
-            -days 2 -nodes -subj "/CN=other.example.invalid" \
-            -addext "subjectAltName=DNS:other.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
-        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/other-key.pem" -out "$_cdn_tmp/other-cert.pem" \
-            -days 2 -nodes -subj "/CN=cdn.example.invalid" \
-            -addext "subjectAltName=DNS:cdn.example.invalid" >/dev/null 2>&1 || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
+        openssl req -x509 -newkey rsa:2048 -keyout "$_cdn_tmp/ca-key.pem" -out "$_cdn_tmp/ca-cert.pem" \
+            -days 3650 -nodes -subj "/CN=Test Selftest CA" \
+            -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1 || { echo 'FAIL: CDN test CA generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf() { # <cn> <cert-out> <key-out>
+            # GPT review: `x509 -req -copy_extensions copy` is an
+            # OpenSSL 3.x option, unavailable on OpenSSL 1.1.1
+            # (Debian 10 in the 14-system matrix). Use -extfile,
+            # which 1.1.1 and 3.x both support.
+            local _cn="$1" _cert="$2" _key="$3" _csr _ext
+            _csr="$_cdn_tmp/csr.$$.tmp"
+            _ext="$_cdn_tmp/ext.$$.tmp"
+            printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$_cn" > "$_ext" || { rm -f "$_csr" "$_ext"; return 1; }
+            openssl req -newkey rsa:2048 -keyout "$_key" -out "$_csr" -nodes -subj "/CN=$_cn" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
+            openssl x509 -req -in "$_csr" -CA "$_cdn_tmp/ca-cert.pem" -CAkey "$_cdn_tmp/ca-key.pem" \
+                -CAcreateserial -out "$_cert" -days 2 -extfile "$_ext" >/dev/null 2>&1 || { rm -f "$_csr" "$_ext"; return 1; }
+            rm -f "$_csr" "$_ext"
+            [[ -s "$_cert" && -s "$_key" ]]
+        }
+        _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" || { echo 'FAIL: CDN test cert generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf other.example.invalid "$_cdn_tmp/wrong-cert.pem" "$_cdn_tmp/wrong-key.pem" || { echo 'FAIL: CDN wrong-host cert generation'; failures=$((failures + 1)); }
+        _cdn_mk_leaf cdn.example.invalid "$_cdn_tmp/other-cert.pem" "$_cdn_tmp/other-key.pem" || { echo 'FAIL: CDN mismatch key generation'; failures=$((failures + 1)); }
         ABOX_CDN_PORT=2083 ABOX_CDN_PATH=/xhttp-cdn ABOX_CDN_ALPN=h2 ABOX_CDN_LISTEN=0.0.0.0 ABOX_CDN_SKIP_PORT_CHECK=1 \
         UUID=00000000-0000-4000-8000-000000000000 \
         abox_render_xhttp_cdn_inbound cdn.example.invalid "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem" "$_cdn_tmp/inbound.json" \
@@ -2615,10 +2874,10 @@ EOF_SELFTEST_IPT
             || { echo 'FAIL: CDN direct pin must be 64 hex chars'; failures=$((failures + 1)); }
         jq -e '.outbounds[0].streamSettings.tlsSettings | (has("allowInsecure") | not) and (has("pinnedPeerCertificateChainSha256") | not)' "$_cdn_tmp/direct-client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN direct client must carry no insecure fields'; failures=$((failures + 1)); }
-        case "$_cdn_direct_link" in
-            'vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN-DIRECT-ORIGIN-TEST') ;;
-            *) echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); ;;
-        esac
+        # R4-17: the direct link must carry the same pin as the JSON
+        # (pinSHA256, equal to the independently computed DER hash).
+        _cdn_direct_expected="vless://00000000-0000-4000-8000-000000000000@127.0.0.1:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up&pinSHA256=${_cdn_pin}#XHTTP-CDN-DIRECT-ORIGIN-TEST"
+        [[ "$_cdn_direct_link" == "$_cdn_direct_expected" ]] || { echo 'FAIL: CDN direct client link'; failures=$((failures + 1)); }
         # Fail closed: cdn + pin request conflicts, unknown profile refused,
         # direct with a missing leaf file refused — none may publish a file.
         rm -f "$_cdn_tmp/refused.json"
@@ -2735,8 +2994,8 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_enc_link" == *'encryption=mlkem768x25519plus.native.0rtt.QUJDREVGR0hJSg'* && "$_enc_link" == *'mode=stream-one'* && "$_enc_link" == *'#xhttp-enc-main' ]] || { echo 'FAIL: xhttp-enc link must carry the client descriptor with stream-one and the enc fragment'; failures=$((failures + 1)); }
     # P22 (xhttp-enc only): live port wins over the env value; with
     # neither level holding a valid port the xhttp-enc link is skipped
-    # while the other links stay. Vision-enc is deliberately not
-    # covered here (its skip case belongs to the B variant leg).
+    # while the other links stay. Vision-enc is covered by the mirror
+    # block below (B variant leg).
     printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41200'\nVLESS_ENC_XHTTP_PORT='41299'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio.env"
     ABOX_ENV="$tmp/enc-prio.env"
     _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo xhttp-enc must emit a link with a live port present'; failures=$((failures + 1)); }
@@ -2766,6 +3025,41 @@ Authentication: ML-KEM-768, Post-Quantum
     XRAY_SLOT_CFG="$tmp/xray/config-enc-no-xhttp.json"
     _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: vision-enc link must still be emitted when xhttp-enc is skipped'; failures=$((failures + 1)); }
     [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must keep the live port 41200 when xhttp-enc is skipped'; failures=$((failures + 1)); }
+    # P22 (vision-enc, B variant): mirror of the xhttp-enc skip cases
+    # above -- live port wins over the env value; with neither level
+    # holding a valid port the vision-enc link is skipped while the
+    # other links stay.
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_ENC_PORT='41299'\nVLESS_ENC_XHTTP_PORT='41201'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-prio-vision.env"
+    ABOX_ENV="$tmp/enc-prio-vision.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
+    _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: users_link_combo vision-enc must emit a link with a live port present'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41200?encryption='* ]] || { echo 'FAIL: vision-enc link must use the live port 41200, not the env port'; failures=$((failures + 1)); }
+    [[ "$_enc_link" != *':41299?encryption='* ]] || { echo 'FAIL: vision-enc link must not fall back to the env port when a live port exists'; failures=$((failures + 1)); }
+    jq 'del(.inbounds[] | select(.tag == "vision-enc"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-no-vision.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config without vision-enc'; failures=$((failures + 1)); }
+    # The no-port env file carries neither VLESS_ENC_PORT nor
+    # VLESS_ENC_XHTTP_PORT: same absence-not-zero rule as above (the
+    # env loader rejects a non-canonical value and drops the file).
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$tmp/enc-noport-vision.env"
+    ABOX_ENV="$tmp/enc-noport-vision.env"
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-vision.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: vision-enc link must be skipped when neither live nor env holds a valid port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped vision-enc link must print nothing'; failures=$((failures + 1)); }
+    # An invalid live port is skipped the same way, with no env value.
+    jq '(.inbounds[] | select(.tag == "vision-enc") | .port) = 0' "$tmp/xray/config-enc.json" > "$tmp/xray/config-enc-badport-vision.json" 2>/dev/null || { echo 'FAIL: fixture must build an ENC config with a bad vision-enc port'; failures=$((failures + 1)); }
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-badport-vision.json"
+    _enc_link=''
+    if _enc_link=$(users_link_combo xray vision-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null); then
+        echo 'FAIL: vision-enc link must be skipped when the live port is invalid and env holds no port'; failures=$((failures + 1))
+    fi
+    [[ -z "$_enc_link" ]] || { echo 'FAIL: skipped vision-enc link with a bad live port must print nothing'; failures=$((failures + 1)); }
+    # The other link stays: with vision-enc gone, xhttp-enc still emits
+    # on its live port.
+    XRAY_SLOT_CFG="$tmp/xray/config-enc-no-vision.json"
+    _enc_link=$(users_link_combo xray xhttp-enc main '11111111-1111-4111-8111-111111111111' '' vless 1 2>/dev/null) || { echo 'FAIL: xhttp-enc link must still be emitted when vision-enc is skipped'; failures=$((failures + 1)); }
+    [[ "$_enc_link" == *'@203.0.113.10:41201?encryption='* ]] || { echo 'FAIL: xhttp-enc link must keep the live port 41201 when vision-enc is skipped'; failures=$((failures + 1)); }
     ABOX_ENV="$tmp/enc.env"
     XRAY_SLOT_CFG="$tmp/xray/config-enc.json"
     # D-leg: users_link must route vision-enc to the combo builder (the
@@ -2802,6 +3096,24 @@ Authentication: ML-KEM-768, Post-Quantum
     _enc_ok_dual=$(tprintf vless_enc_enabled_with_xhttp 41200 41201 2>/dev/null)
     [[ "$_enc_ok_single" == *'Vision-ENC'* && "$_enc_ok_single" != *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled (Vision-only) must not mention XHTTP-ENC'; failures=$((failures + 1)); }
     [[ "$_enc_ok_dual" == *'Vision-ENC'* && "$_enc_ok_dual" == *'XHTTP-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_with_xhttp must mention both ENC ports'; failures=$((failures + 1)); }
+    # R5-02: XHTTP-only enable mentions only the XHTTP-ENC port.
+    local _enc_ok_xhttp_only=''
+    _enc_ok_xhttp_only=$(tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
+    [[ "$_enc_ok_xhttp_only" == *'XHTTP-ENC'* && "$_enc_ok_xhttp_only" != *'Vision-ENC'* ]] || { echo 'FAIL: vless_enc_enabled_xhttp_only must mention XHTTP-ENC only'; failures=$((failures + 1)); }
+    # R5-02/R5-20: both new keys render in all six languages.
+    local _enc_new_lang='' _enc_new_xonly='' _enc_new_unver='' _enc_new_rb='' _enc_new_nobak='' _enc_new_partial=''
+    for _enc_new_lang in zh en ru fa zh-tw ja; do
+        _enc_new_xonly=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_enabled_xhttp_only 41201 2>/dev/null)
+        _enc_new_unver=$(ABOX_LANG="$_enc_new_lang" tr_msg vless_enc_status_unverified 2>/dev/null)
+        _enc_new_rb=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_failed /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
+        _enc_new_nobak=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_no_backup /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
+        _enc_new_partial=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_partial 'port 41200 remains' 2>/dev/null)
+        [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_rb" && "$_enc_new_rb" == *'/tmp/A-Box-xray-enc-bak.TEST'* ]] || { echo "FAIL: vless_enc_rollback_failed must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_nobak" && "$_enc_new_nobak" == *'/tmp/A-Box-xray-enc-bak.TEST'* && "$_enc_new_nobak" != *'kept at'* ]] || { echo "FAIL: vless_enc_rollback_no_backup must render in $_enc_new_lang without claiming a copy was kept"; failures=$((failures + 1)); }
+        [[ -n "$_enc_new_partial" && "$_enc_new_partial" == *'port 41200 remains'* ]] || { echo "FAIL: vless_enc_rollback_partial must render in $_enc_new_lang"; failures=$((failures + 1)); }
+    done
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''
@@ -3253,7 +3565,10 @@ PY_SELFTEST_YAML
     grep -q '^reorder_ss_whitelist_rules_one() {' "$source_body_file" || { echo 'FAIL: firewall reorder transaction missing'; failures=$((failures + 1)); }
     grep -Fq 'exec {lock_fd}>>"$lock_file"' "$source_body_file" || { echo 'FAIL: firewall reorder transaction lock missing'; failures=$((failures + 1)); }
     grep -Fq '[[ "$lock_fd" =~ ^[0-9]+$ ]]' "$source_body_file" || { echo 'FAIL: __abox_firewall_unlock "$lock_fd"; lock_fd='' must guard empty lock_fd'; failures=$((failures + 1)); }
-    grep -Fq 'flock -s -n 8' "$source_body_file" || { echo 'FAIL: status/preflight must use shared non-blocking flock'; failures=$((failures + 1)); }
+    # P1-19 (20261130): the status lock fd is dynamically allocated
+    # (never the hardcoded 8, which could be the caller's); the
+    # assertion still requires a shared non-blocking flock.
+    grep -Fq 'flock -s -n "$_status_lock_fd"' "$source_body_file" || { echo 'FAIL: status/preflight must use shared non-blocking flock'; failures=$((failures + 1)); }
     grep -Fq 'umask 077; mktemp /tmp/A-Box-remote.XXXXXX' "$source_body_file" || { echo 'FAIL: remote script temp must use umask 077'; failures=$((failures + 1)); }
     ! grep -Fq 'mktemp /tmp/A-Box-remote.XXXXXX.sh' "$source_body_file" || { echo 'FAIL: remote script temp must not use .sh suffix (BusyBox mktemp requires template to end with XXXXXX)'; failures=$((failures + 1)); }
     grep -Fq 'unset ABOX_DIE_HOOK' "$source_body_file" || { echo 'FAIL: enter_runtime must ignore ambient ABOX_DIE_HOOK'; failures=$((failures + 1)); }
@@ -3690,6 +4005,17 @@ EOF_SVC_TEST_RCUPDATE
     # Also exercises the enforcement gate and anti-replay timestamp check.
     if selftest_has openssl && selftest_has python3; then
         _f05_tdir=$(umask 077; mktemp -d "$tmp/f05.XXXXXX") || { echo 'FAIL: F-05 mktemp'; failures=$((failures + 1)); }
+        # M3-B2 (P2-4): the sig-gate messages below are asserted in English;
+        # force English for this section (gate messages are translated per ABOX_LANG).
+        # GPT-review G5: restore ABOX_LANG exactly -- the old save turned an
+        # initially-unset variable into set-to-'' and left an initially
+        # set-but-unexported variable exported afterwards.
+        _f05_saved_lang_set=0; _f05_saved_lang_exported=0
+        if [[ -n "${ABOX_LANG+x}" ]]; then
+            _f05_saved_lang_set=1; _f05_saved_lang="$ABOX_LANG"
+            [[ "$(declare -p ABOX_LANG 2>/dev/null)" == *'declare -x'* ]] && _f05_saved_lang_exported=1
+        fi
+        export ABOX_LANG='en'
         if [[ -n "${_f05_tdir:-}" && -d "$_f05_tdir" ]]; then
             # Throwaway keypair (never the production key).
             if openssl genpkey -algorithm ed25519 -out "$_f05_tdir/priv.pem" 2>/dev/null && \
@@ -3885,6 +4211,12 @@ PY_F05_TPUB
             fi
             rm -rf -- "$_f05_tdir"
         fi
+        if (( _f05_saved_lang_set )); then
+            ABOX_LANG="$_f05_saved_lang"
+            (( _f05_saved_lang_exported )) || export -n ABOX_LANG
+        else
+            unset ABOX_LANG
+        fi
     else
         selftest_note 'F-05 Ed25519 tests skipped (openssl/python3 missing)'
     fi
@@ -3977,6 +4309,18 @@ PY_F05_TPUB
     # run after the merge and before run -test / sing-box check.
     g2_ordered_in_func deploy_xray_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 xray trojan deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
     g2_ordered_in_func deploy_singbox_trojan_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 sing-box trojan deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    # 6c. D1 gate extension (finaldef-gate): the same merged-config
+    # port-collision gate must guard the six independent landing
+    # deploys (plus the xray socks5 hot-add helper, that path's second
+    # merged-write site), running after the merge and before run -test /
+    # sing-box check in each.
+    g2_ordered_in_func deploy_singbox_socks5_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: sing-box SOCKS5 deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_tuic 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: TUIC deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_snell 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: Snell deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_anytls 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: AnyTLS deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox_shadowtls 'check_merged_inbounds_no_port_conflict "$tmp_cfg" sing-box' 'sing-box check -c "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: ShadowTLS deploy must run the merged-config port-collision gate before sing-box check'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_socks5_landing 'check_merged_inbounds_no_port_conflict "$tmp_cfg" xray' 'xray run -test -config "$tmp_cfg"' || { echo 'FAIL: D1 gate extension: xray SOCKS5 deploy must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
+    g2_ordered_in_func xray_hot_add_inbound 'check_merged_inbounds_no_port_conflict "$tmp" xray' 'xray run -test -config "$tmp"' || { echo 'FAIL: D1 gate extension: xray hot-add must run the merged-config port-collision gate before run -test'; failures=$((failures + 1)); }
     printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":443,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-dup.json"
     assert_bad check_merged_inbounds_no_port_conflict "$tmp/d1-xray-dup.json" xray
     printf '%s' '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"listen":"::","streamSettings":{"network":"tcp"}},{"tag":"trojan-landing","protocol":"trojan","port":8444,"listen":"::","streamSettings":{"network":"tcp"}}]}' > "$tmp/d1-xray-ok.json"
@@ -4002,6 +4346,15 @@ PY_F05_TPUB
     g2_func_contains users_xray_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_xray_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags '_jq_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 users_sb_ensure_tags must save the caller RETURN trap'; failures=$((failures + 1)); }
     g2_func_contains users_sb_ensure_tags 'eval "$_jq_caller_trap"' || { echo 'FAIL: C-2 users_sb_ensure_tags must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    # C-2 (CI fix, PR #233): the three firewall-state lock holders must
+    # save/restore the caller's RETURN trap too -- a bare unlock trap
+    # lingers and refires on ancestor returns (fatal under set -u).
+    g2_func_contains record_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 record_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains record_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 record_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 remove_native_firewall_rules must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains remove_native_firewall_rules 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 remove_native_firewall_rules must restore the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule '_fw_caller_trap=$(trap -p RETURN' || { echo 'FAIL: C-2 forget_native_firewall_rule must save the caller RETURN trap'; failures=$((failures + 1)); }
+    g2_func_contains forget_native_firewall_rule 'eval "$_fw_caller_trap"' || { echo 'FAIL: C-2 forget_native_firewall_rule must restore the caller RETURN trap'; failures=$((failures + 1)); }
     # 8. W2-FAIL-1 (2026-11-26 matrix): §5.1 deleting the xray Vision
     # inbound while Hysteria 2 still listened on UDP 443 left
     # VLESS_PORT=443 in .env (the old pooled keep-rule), so the
@@ -4363,6 +4716,11 @@ main() {
                 *) show_cli_help >&2; exit 2 ;;
             esac ;;
         cf-register) prepare_noninteractive_service_control; argo_register_cloudflared; exit $? ;;
+        # B6: unattended temp-tunnel domain refresh (per-minute probe
+        # child / manual run). Quiet: the outcome goes to the refresh
+        # log, not the terminal. Uses its own prep without the fd-9
+        # runtime lock (see prepare_argo_refresh).
+        argo-refresh-temp-domains) prepare_argo_refresh; _ARGO_REFRESH_QUIET=1 argo_refresh_temp_domains; exit $? ;;
         --lang)
             ABOX_LANG_OVERRIDE="${2:-zh}"
             enter_runtime "$@"

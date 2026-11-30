@@ -2243,11 +2243,35 @@ has_ipv6() { local _p; _p=$(read_ip_pref 2>/dev/null || printf dual); [[ "$_p" =
 # command exists since 1.4.20; pre-1.4.20 systems lack it. All callers use
 # this helper so very old systems degrade gracefully instead of failing
 # on an unrecognized option.
+# R2-04: an explicit file path may only name an approved xtables
+# identity. $IPT/$IPT6 are caller-controlled variables; the -w
+# --version probe in _iptables_probe_w used to execute whatever path
+# they held before any identity check, so an unapproved tool got code
+# execution (and its always-zero exit made a phantom dual-family
+# success). A slash path is an explicit file selection, so its
+# basename must be iptables/ip6tables (plus -nft/-legacy variants).
+# A bare name is allowed: it resolves through the shell (function or
+# PATH), which the caller already governs -- the P0-6 mock convention
+# and the self-test's mock_iptables function depend on it.
+_iptables_cmd_approved() {
+    case "$1" in
+        */*)
+            local _b="${1##*/}"
+            case "$_b" in
+                iptables|iptables-nft|iptables-legacy|iptables-restore|iptables-nft-restore|iptables-legacy-restore|ip6tables|ip6tables-nft|ip6tables-legacy|ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
 _iptables_probe_w() {
     local cmd="$1"
     local cache_var="_IPT_W_${cmd//[^a-zA-Z0-9]/_}"
     if [[ -z "${!cache_var+x}" ]]; then
-        if "$cmd" -w --version >/dev/null 2>&1; then
+        # stdin is /dev/null: a probe must never block on (or consume)
+        # the caller's stdin, and restore commands read stdin.
+        if "$cmd" -w --version </dev/null >/dev/null 2>&1; then
             printf -v "$cache_var" '%s' '-w'
         else
             printf -v "$cache_var" '%s' ''
@@ -2257,6 +2281,7 @@ _iptables_probe_w() {
 }
 _iptables_q() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -2266,6 +2291,7 @@ _iptables_q() {
 }
 _iptables_do() {
     local cmd="$1"; shift
+    _iptables_cmd_approved "$cmd" || return 2
     _iptables_probe_w "$cmd"
     if [[ -n "$_IPT_W_CUR" ]]; then
         "$cmd" "$_IPT_W_CUR" "$@"
@@ -2421,6 +2447,43 @@ if [[ -z "$failed_srv" && -n "${SOCKS_PORT:-}" ]]; then
     if config_has_inbound_port socks "$SOCKS_PORT"; then
         check_socket_or_fail tcp "$SOCKS_PORT" "$MAIN_PID" "$MAIN_SRV"
     fi
+fi
+# B6: a temp Argo tunnel gets a fresh random subdomain on every
+# (re)start, so a manual/crash restart leaves the published links
+# pointing at a dead domain until something repairs them. Detect the
+# drift cheaply here (last domain in each unit log vs the state file)
+# and let the main script verify + repair it; the main script
+# re-anchors the domain to the live process start, checks edge
+# registration and a live origin probe before rewriting state +
+# links, so a stale log line can never certify a repair.
+# Best-effort, output discarded by the cron redirect: a failure
+# leaves the old links in place and the next minute retries. This
+# runs before the runtime guard is taken, and the child does NOT
+# take it either (the refresh entry has its own prep without the
+# fd-9 runtime lock), so it never contends with an interactive menu.
+if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep -q '^mode=temp$' "$SCRIPT_DIR/.argo-state" 2>/dev/null; then
+    _b6_drift=0
+    for _b6_u in argo-vmess argo-vless; do
+        _b6_log="$SCRIPT_DIR/${_b6_u}.log"
+        _b6_key="${_b6_u#argo-}_domain"
+        [[ -f "$_b6_log" && ! -L "$_b6_log" ]] || continue
+        _b6_live=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$_b6_log" 2>/dev/null | sed 's#^https://##' | grep -v '^api\.trycloudflare\.com$' | tail -1)
+        _b6_state=$(awk -F= -v k="$_b6_key" '$1==k {sub(/^[^=]*=/,""); print; exit}' "$SCRIPT_DIR/.argo-state" 2>/dev/null)
+        [[ -n "$_b6_live" && -n "$_b6_state" && "$_b6_live" != "$_b6_state" ]] && _b6_drift=1
+    done
+    unset _b6_u _b6_log _b6_key _b6_live _b6_state
+    # B6-GPT8: only refresh when no service has failed. A pending
+    # fault (failed_srv non-empty) must reach its auto-restore /
+    # restart without first waiting on a refresh whose two legs can
+    # each burn the origin-probe deadline; the drift is still there
+    # next minute (failed_srv clear) and the refresh runs then.
+    # B6-GPT9: the drift grep above matches only the allocation
+    # banner (https://<domain>), not any line that merely mentions
+    # a trycloudflare.com name.
+    if (( _b6_drift == 1 )) && [[ -z "${failed_srv:-}" ]] && [[ -f "$SCRIPT_DIR/A-Box.sh" && ! -L "$SCRIPT_DIR/A-Box.sh" ]] && grep -q -- 'argo-refresh-temp-domains' "$SCRIPT_DIR/A-Box.sh" 2>/dev/null; then
+        _ARGO_REFRESH_QUIET=1 bash "$SCRIPT_DIR/A-Box.sh" argo-refresh-temp-domains >/dev/null 2>&1 || true
+    fi
+    unset _b6_drift
 fi
 if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks

@@ -1827,11 +1827,12 @@ protocol_label() { # $1 = config tag, $2 = protocol/type (fallback display)
 # One line per deployed inbound: core<TAB>tag<TAB>protocol<TAB>port
 # (the internal "api" inbound is infrastructure, never listed).
 # Moved out of the deleted xray-latest block (2026-11-09): reads the
-# Hysteria listen port for protocol_inventory.
+# Hysteria listen port for protocol_inventory. A quoted key
+# ("listen": / 'listen':) counts too (Q1-6, finaldef-q1-20261130).
 xl_hy2_port() {
     local cfg='/etc/hysteria/config.yaml' line val q
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 0
-    line=$(grep -E '^[[:space:]]*listen:' "$cfg" 2>/dev/null | head -1) || return 0
+    line=$(grep -E "^(listen|\"listen\"|'listen')[[:space:]]*:" "$cfg" 2>/dev/null | head -1) || return 0
     [[ -n "$line" ]] || return 0
     val="${line#*:}"
     val="${val#"${val%%[![:space:]]*}"}"
@@ -2140,15 +2141,18 @@ sync_env_ports_after_removal() {
         _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { _read_failed=1; continue; }
         [[ "$_stripped" =~ [^[:space:]] ]] || { _read_failed=1; continue; }
         # Classify each live inbound by the protocol that owns its
-        # .env var (tag first, protocol/type second). The untagged
-        # xray vless fallback keys on the stream network: xhttp
-        # network is XHTTP, anything else vless is Vision. Argo
-        # vless-ws-in carries no "vision" tag and never lands in
+        # .env var (protocol/type first, tag/flow second -- Q1-3/Q1-4,
+        # finaldef-q1-20261130: tag-first misread an SS inbound tagged
+        # "provisioning" as VLESS and an -enc VLESS leg as the primary
+        # Vision port, and missed a vision-flow VLESS tagged "edge").
+        # The untagged xray vless fallback keys on the stream network:
+        # xhttp network is XHTTP, anything else vless is Vision. Argo
+        # vless-ws-in carries no vision flow/tag and never lands in
         # VLESS_PORT.
         if [[ "$core" == 'xray' ]]; then
-            _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS \(.port // empty)" elif ((.tag // "") | test("xhttp")) then "XHTTP \(.port // empty)" elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
-            _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS \(.listen_port // empty)" elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
+            _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
         _ports=$(jq -r "$_jq_prog" <<< "$_stripped" 2>/dev/null) || { _read_failed=1; continue; }
         # No IFS= here: the "VAR port" line must word-split into
@@ -2406,12 +2410,19 @@ _clear_stale_nonport_env_vars() {
     local _core='' _cfg=''
     local -a _clear_keys=()
     for _core in xray sing-box; do
+        # Same protocol-first classification as the port clearer
+        # above (Q1-3/Q1-4, finaldef-q1-20261130), but this is a
+        # PRESENCE check, not port selection: a surviving -enc leg
+        # is a live Vision inbound and still needs UUID / VLESS_SNI
+        # / VISION_SNI, so it counts as VLESS here. Only port
+        # selection (loader + port clearer) excludes it, because
+        # the -enc port is never the primary Vision port.
         if [[ "$_core" == 'xray' ]]; then
             _cfg="$_xcfg"
-            _jq_prog='.inbounds[]? | if ((.tag // "") | test("vision")) then "VLESS" elif ((.tag // "") | test("xhttp")) then "XHTTP" elif .protocol == "shadowsocks" then "SS" elif .protocol == "socks" then "SOCKS" elif .protocol == "vless" then (if ((.streamSettings.network // "") == "xhttp") then "XHTTP" else "VLESS" end) else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP" else "VLESS" end) elif .protocol == "shadowsocks" then "SS" elif .protocol == "socks" then "SOCKS" else empty end'
         else
             _cfg="$_sbcfg"
-            _jq_prog='.inbounds[]? | if .type == "vless" and ((.tag // "") | test("vision")) then "VLESS" elif .type == "shadowsocks" and has("listen_port") then "SS" elif .type == "socks" or .type == "mixed" then "SOCKS" else empty end'
+            _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS" else empty end) elif .type == "shadowsocks" and has("listen_port") then "SS" elif .type == "socks" or .type == "mixed" then "SOCKS" else empty end'
         fi
         # A symlinked config may still serve the protocol through its
         # target: unverifiable, keep the keys. A missing config means
@@ -2937,10 +2948,12 @@ _hy2hop_parse_listen() {
 # 2 = config present but no (parseable) top-level listen line.
 # Only a column-0 `listen:` counts: a nested listen (e.g. under
 # trafficStats) is a different listener, not the UDP hop listen.
+# A quoted key ("listen": / 'listen':) counts too (Q1-6,
+# finaldef-q1-20261130: the old ^listen: match lost the port).
 _hy2hop_read_config_listen() {
     local _cfg="${ABOX_HY2_CFG:-/etc/hysteria/config.yaml}" _line='' _val='' _q=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
-    _line=$(grep -E '^listen:' "$_cfg" 2>/dev/null | head -1) || return 2
+    _line=$(grep -E "^(listen|\"listen\"|'listen')[[:space:]]*:" "$_cfg" 2>/dev/null | head -1) || return 2
     [[ -n "$_line" ]] || return 2
     _val="${_line#*:}"
     _val="${_val#"${_val%%[![:space:]]*}"}"

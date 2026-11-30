@@ -255,5 +255,251 @@ else
 fi
 ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
 
-echo "BATCH7-PART1: PASS=$PASS FAIL=$FAIL"
-[[ "$FAIL" == 0 ]]
+# ================= 7b: GPT arbitration, second half =================
+# B3-style stubs for the transaction / restore tests (defined after
+# sourcing; function lookup is at call time).
+service_manager() { printf 'SVC-MGR:%s\n' "$*" >> "$SPY"; return 0; }
+remove_recorded_core_family() { printf 'RECORDED:%s\n' "$*" >> "$SPY"; return "${RECORDED_RC:-0}"; }
+remove_core_family_force() { printf 'FORCE:%s\n' "$*" >> "$SPY"; return "${FORCE_RC:-0}"; }
+remove_owned_core_family() { printf 'RM-FAMILY:%s\n' "$*" >> "$SPY"; return 0; }
+core_family_paths() {
+    case "$1" in
+        xray) printf '%s\n' /usr/local/bin/xray /usr/local/etc/xray /usr/local/share/xray ;;
+        sing-box) printf '%s\n' /usr/local/bin/sing-box /etc/sing-box ;;
+        hysteria) printf '%s\n' /usr/local/bin/hysteria /etc/hysteria ;;
+        xray-latest) printf '%s\n' /usr/local/bin/xray-latest /etc/ddr/xray-latest ;;
+        *) return 1 ;;
+    esac
+}
+hy2_hop_xtables_lock_revoke() { printf 'HY2-REVOKE\n' >> "$SPY"; return 0; }
+remove_hy2_official_hop_rules() { printf 'HY2-RULES-RM\n' >> "$SPY"; return 0; }
+argo_remove_unit() { printf 'ARGO-RM:%s\n' "$*" >> "$SPY"; return 0; }
+argo_unit_stopped_confirmed() { return 0; }
+_hy2hop_history_has_entries() { return "${HY2HIST_RC:-1}"; }
+_hy2hop_service_stopped_quiet() { return 0; }
+backup_root_contains_service() { return "${BACKUP_HAS_SVC:-1}"; }
+backup_root_service_is_config_only() { return "${BACKUP_CFGONLY:-1}"; }
+hysteria_acme_owner_marker_valid() { return 1; }
+hysteria_acme_current_tree_matches_manifest() { return 1; }
+prepare_hysteria_acme_dir_ownership() { return 0; }
+refresh_dynamic_core_subtree_ownership() { return 0; }
+_standalone_link_survivor() { return "${SURVIVOR_RC:-1}"; }
+MIG="$ABOX_DIR/.shortcut-migrate"
+
+# ================= F6: two listings disagreeing must not rm -rf the aux dir =================
+# Single-item takeover on $T paths (lying listers, no real system
+# paths). The aux lister emits on call #1 (and creates the child,
+# simulating the race) and omits on call #2. The old code derived aux
+# membership from the SECOND call, so the dir fell into the rm -rf
+# branch; the fix derives it from the single _rp snapshot (rmdir).
+mkdir -p "$T/bin7" "$T/cfg7" "$T/aux7"
+printf 'x' > "$T/bin7/xray"; chmod 755 "$T/bin7/xray"
+REAL_RP7=$(declare -f core_family_residue_paths)
+REAL_RPA7=$(declare -f core_family_residue_aux_paths)
+core_family_residue_paths() { printf '%s\n' "$T/bin7/xray" "$T/cfg7"; }
+AUXCALLS7="$T/auxcalls7"; echo 0 > "$AUXCALLS7"
+core_family_residue_aux_paths() {
+    local _n; _n=$(cat "$AUXCALLS7"); _n=$(( _n + 1 )); echo "$_n" > "$AUXCALLS7"
+    if (( _n == 1 )); then
+        printf '%s\n' "$T/aux7"
+        printf 'raced child\n' > "$T/aux7/geoip.dat"
+    fi
+}
+rm() { printf 'RM:%s\n' "$*" >> "$SPY"; command rm "$@"; }
+export ABOX_RESIDUE_TAKEOVER="xray|$T/aux7"
+: > "$SPY"
+residue_takeover_clear; _rc=$?
+ok_rc 'F6 disagreeing listings fail the clear (rc 1)' 1 "$_rc"
+ok 'F6 raced child survives (rmdir, not rm -rf)' test -e "$T/aux7/geoip.dat"
+ok 'F6 aux dir itself survives' test -d "$T/aux7"
+not_str 'F6 rm -rf never reaches the aux dir' "$SPY" "RM:-rf -- $T/aux7"
+unset -f rm core_family_residue_paths core_family_residue_aux_paths
+eval "$REAL_RP7"; eval "$REAL_RPA7"
+ABOX_RESIDUE_TAKEOVER=''
+
+# ================= F10: lock-dir inventory must see "..foo" and a pid dir =================
+LOCKD7="$T/lock7"; mkdir -p "$LOCKD7"
+printf 'x\n' > "$LOCKD7/..foo"
+_shortcut_lock_dir_only_pid "$LOCKD7"; _rc=$?
+ok_rc 'F10 "..foo" entry is not ignored' 1 "$_rc"
+command rm -f -- "$LOCKD7/..foo"
+mkdir -p "$LOCKD7/pid"
+_shortcut_lock_dir_only_pid "$LOCKD7"; _rc=$?
+ok_rc 'F10 a directory named pid is not a pid file' 1 "$_rc"
+command rmdir -- "$LOCKD7/pid"
+printf '12345\n' > "$LOCKD7/pid"
+_shortcut_lock_dir_only_pid "$LOCKD7"; _rc=$?
+ok_rc 'F10 control: a regular pid file passes' 0 "$_rc"
+command rm -f -- "$LOCKD7/pid"
+mkfifo "$LOCKD7/pid"
+_shortcut_lock_dir_only_pid "$LOCKD7"; _rc=$?
+ok_rc 'F10 control: a FIFO pid still passes (old-FIFO reclaim, B3 F19A)' 0 "$_rc"
+command rm -rf -- "$LOCKD7"
+
+# ================= F9b: migrate record names are validated at parse time =================
+MIG7="$T/mig7"
+printf '# A-Box shortcut migration record v1 (do not edit by hand)\nversion=1\nold=ab abox\nnew=ab abox\nstage=committed\npending=*\n' > "$MIG7"
+chmod 600 "$MIG7"; chown root:root "$MIG7"
+shortcut_parse_migrate_file "$MIG7"; _rc=$?
+ok_rc 'F9b migrate record with pending=* is rejected' 1 "$_rc"
+printf '# A-Box shortcut migration record v1 (do not edit by hand)\nversion=1\nold=ab abox\nnew=ab abox\nstage=committed\npending=aa\n' > "$MIG7"
+chmod 600 "$MIG7"; chown root:root "$MIG7"
+shortcut_parse_migrate_file "$MIG7"; _rc=$?
+ok_rc 'F9b control: a valid record parses' 0 "$_rc"
+printf '# A-Box shortcut migration record v1 (do not edit by hand)\nversion=1\nold=ab abox\nnew=ab abox\nstage=committed\npending=\n' > "$MIG7"
+chmod 600 "$MIG7"; chown root:root "$MIG7"
+shortcut_parse_migrate_file "$MIG7"; _rc=$?
+ok_rc 'F9b control: empty pending parses' 0 "$_rc"
+
+# ================= F9a: a non-regular migrate record fails closed =================
+shortcut_change_transaction "ab abox" >/dev/null 2>&1 || { fx_fail 'F9a setup transaction failed'; exit 1; }
+command rm -f -- "$MIG"; mkfifo "$MIG"
+shortcut_change_transaction "ab abox" >/dev/null 2>&1; _rc=$?
+ok_rc 'F9a a FIFO migrate record fails the transaction (rc 1)' 1 "$_rc"
+ok 'F9a the FIFO record survives (its debt is not discarded)' test -p "$MIG"
+command rm -f -- "$MIG"
+command rm -f -- /usr/local/bin/ab /usr/local/bin/abox "$ABOX_DIR/.shortcut" "$MIG"
+
+# ================= F17: corrupt state proves no membership =================
+printf 'version=bogus\nnames=ab abox\n' > "$ABOX_DIR/.shortcut"
+chmod 600 "$ABOX_DIR/.shortcut"; chown root:root "$ABOX_DIR/.shortcut"
+shortcut_managed_paths > "$T/mp7.out" 2>&1; _rc=$?
+ok_rc 'F17 managed_paths reports corrupt state (rc 1)' 1 "$_rc"
+ok 'F17 managed_paths still lists the defaults' grep -Fq '/usr/local/bin/ab' "$T/mp7.out"
+shortcut_is_managed_path /usr/local/bin/ab; _rc=$?
+ok_rc 'F17 corrupt state proves no membership (is_managed_path rc 1)' 1 "$_rc"
+shortcut_write_state "ab abox" || { fx_fail 'F17 write_state failed'; exit 1; }
+shortcut_managed_paths > "$T/mp7b.out" 2>&1; _rc=$?
+ok_rc 'F17 control: valid state lists paths with rc 0' 0 "$_rc"
+shortcut_is_managed_path /usr/local/bin/ab; _rc=$?
+ok_rc 'F17 control: valid state proves membership (rc 0)' 0 "$_rc"
+command rm -f -- "$ABOX_DIR/.shortcut"
+
+# ================= F19a: release succeeds when a successor recreates the lock =================
+LOCK7="$(shortcut_lock_path)"
+command rm -rf -- "$LOCK7"
+mkdir -p "$LOCK7"; printf '%s\n' "$$" > "$LOCK7/pid"
+SHORTCUT_LOCK_HELD=1
+rm() {
+    local _a _hit=0
+    for _a in "$@"; do [[ "$_a" == "$LOCK7" ]] && _hit=1; done
+    command rm "$@"
+    if (( _hit == 1 )); then mkdir -p -- "$LOCK7"; fi
+}
+shortcut_lock_release; _rc=$?
+unset -f rm
+ok_rc 'F19a release succeeds when a successor recreates the lock dir' 0 "$_rc"
+ok 'F19a the held flag is cleared' test "${SHORTCUT_LOCK_HELD:-}" = "0"
+command rm -rf -- "$LOCK7"
+
+# ================= F19b: a failed release is reported by the transaction =================
+LOCK7B="$(shortcut_lock_path)"
+command rm -rf -- "$LOCK7B" /usr/local/bin/ab /usr/local/bin/abox "$ABOX_DIR/.shortcut" "$MIG"
+# The stub blocks only the SECOND rm of the lock dir (the transaction's
+# tail release). The first one belongs to shortcut_migrate_legacy_
+# xray_latest, which the transaction calls at its head (line 2082)
+# and which acquires + releases the lock before the transaction's own
+# acquire; blocking that first rm leaves a live lock behind and the
+# transaction then fails at acquire with lock_timeout instead of
+# reaching the tail -- a stub artifact, not the F19b defect.
+_RM7B_COUNT=0
+rm() {
+    local _a _hit=0
+    for _a in "$@"; do [[ "$_a" == "$LOCK7B" ]] && _hit=1; done
+    if (( _hit == 1 )); then
+        _RM7B_COUNT=$(( _RM7B_COUNT + 1 ))
+        (( _RM7B_COUNT >= 2 )) && return 1
+    fi
+    command rm "$@"
+}
+shortcut_change_transaction "ab abox" >/dev/null 2>&1; _rc=$?
+unset -f rm
+ok_rc 'F19b transaction reports a failed release (rc 1)' 1 "$_rc"
+ok 'F19b the failure reason is release_failed' test "${SHORTCUT_ERR:-}" = "release_failed"
+ok 'F19b the state was still committed' grep -Fq 'names=ab abox' "$ABOX_DIR/.shortcut"
+command rm -rf -- "$LOCK7B"
+command rm -f -- /usr/local/bin/ab /usr/local/bin/abox "$ABOX_DIR/.shortcut" "$MIG"
+
+# ================= F23: a surviving created name is cleanup-blocked, not rolled-back =================
+command rm -f -- /usr/local/bin/m3tx1 /usr/local/bin/m3tx2 "$ABOX_DIR/.shortcut" "$MIG"
+INSTCOUNT7="$T/instcount7"; echo 0 > "$INSTCOUNT7"
+install_binary_atomically() {
+    local _n; _n=$(cat "$INSTCOUNT7"); _n=$(( _n + 1 )); echo "$_n" > "$INSTCOUNT7"
+    if (( _n == 2 )); then
+        # Second install fails -- but first replace the already
+        # installed wrapper with a directory, so the rollback cannot
+        # remove it (rm -f on a directory fails, and the -f gate skips it).
+        command rm -f -- /usr/local/bin/m3tx1; mkdir -p -- /usr/local/bin/m3tx1
+        return 1
+    fi
+    cp -- "$1" "$2" && chmod 755 -- "$2"
+}
+shortcut_change_transaction "m3tx1 m3tx2" >/dev/null 2>&1; _rc=$?
+unset -f install_binary_atomically
+install_binary_atomically() { cp -- "$1" "$2" && chmod 755 -- "$2"; }
+ok_rc 'F23 install failure returns 1' 1 "$_rc"
+ok 'F23 the directory that replaced the wrapper survives' test -d /usr/local/bin/m3tx1
+ok 'F23 the record says cleanup-blocked, not rolled-back' grep -Fq 'stage=cleanup-blocked' "$MIG"
+not_str 'F23 the record does NOT claim rolled-back' "$MIG" 'stage=rolled-back'
+command rm -rf -- /usr/local/bin/m3tx1 /usr/local/bin/m3tx2 "$ABOX_DIR/.shortcut" "$MIG"
+
+# ================= F25: a committed record with empty debt is still debt =================
+shortcut_change_transaction "ab abox" >/dev/null 2>&1 || { fx_fail 'F25 setup transaction failed'; exit 1; }
+shortcut_migrate_write "ab abox" "ab abox" "committed" "" || { fx_fail 'F25 writer failed'; exit 1; }
+printf '2\n0\n' | shortcut_custom_menu 2> "$T/menu25b.err"
+not_str 'F25 option 2 does NOT report noop for a surviving committed record' "$T/menu25b.err" 'sc_tb_noop'
+has_str 'F25 option 2 runs the transaction to completion' "$T/menu25b.err" 'sc_tb_done'
+ok 'F25 the surviving record is cleared by the transaction' test ! -e "$MIG"
+command rm -f -- /usr/local/bin/ab /usr/local/bin/abox "$ABOX_DIR/.shortcut" "$MIG"
+
+# ================= F28: the corrupt notice carries the specific reason =================
+printf 'version=bogus\nnames=ab abox\n' > "$ABOX_DIR/.shortcut"
+chmod 600 "$ABOX_DIR/.shortcut"; chown root:root "$ABOX_DIR/.shortcut"
+printf '0\n' | shortcut_custom_menu 2> "$T/menu28c.err"
+has_str 'F28 corrupt notice shows the reason (bad_version)' "$T/menu28c.err" 'sc_state_corrupt bad_version'
+not_str 'F28 corrupt notice is NOT shown as current' "$T/menu28c.err" 'sc_tb_current'
+command rm -f -- "$ABOX_DIR/.shortcut"
+
+# ================= F16 (fixture gap): sole malformed F row =================
+CF7X=/usr/local/bin/m3core7x; printf 'hello\n' > "$CF7X"; chmod 755 "$CF7X"
+MF7X="$T/manifest16x.tsv"
+printf 'F\txray\t%s\tnot-a-digest\n' "$CF7X" > "$MF7X"
+chmod 600 "$MF7X"; chown root:root "$MF7X"
+export ABOX_CORE_OWNERSHIP="$MF7X"
+core_family_reregister_changed xray; _rc=$?
+ok_rc 'F16 sole malformed F row is refused (rc 1)' 1 "$_rc"
+has_str 'F16 sole malformed F row is NOT rewritten' "$MF7X" 'not-a-digest'
+command rm -f -- "$CF7X"
+
+# ================= F26 (fixture gap): restore loop rc + xray-latest config-only skip =================
+: > "$SPY"
+remove_owned_core_families_for_restore "$T/backup"; _rc=$?
+ok_rc 'F26 restore loop rc is 0 on success' 0 "$_rc"
+ok 'F26 restore visits xray' grep -Fq 'RM-FAMILY:xray ' "$SPY"
+ok 'F26 restore visits sing-box' grep -Fq 'RM-FAMILY:sing-box ' "$SPY"
+ok 'F26 restore visits hysteria' grep -Fq 'RM-FAMILY:hysteria ' "$SPY"
+ok 'F26 restore visits xray-latest' grep -Fq 'RM-FAMILY:xray-latest ' "$SPY"
+# Config-only xray-latest is skipped; the other families are visited.
+backup_root_contains_service() { return 0; }
+backup_root_service_is_config_only() { [[ "$2" == 'xray-latest' ]] && return 0; return 1; }
+: > "$SPY"
+remove_owned_core_families_for_restore "$T/backup"; _rc=$?
+ok_rc 'F26 config-only restore rc is 0' 0 "$_rc"
+ok 'F26 config-only restore still visits xray' grep -Fq 'RM-FAMILY:xray ' "$SPY"
+ok 'F26 config-only restore still visits sing-box' grep -Fq 'RM-FAMILY:sing-box ' "$SPY"
+ok 'F26 config-only restore still visits hysteria' grep -Fq 'RM-FAMILY:hysteria ' "$SPY"
+not_str 'F26 config-only xray-latest is skipped' "$SPY" 'RM-FAMILY:xray-latest '
+# A failing family removal fails the loop.
+remove_owned_core_family() { printf 'RM-FAMILY:%s\n' "$*" >> "$SPY"; [[ "$1" == 'sing-box' ]] && return 1; return 0; }
+: > "$SPY"
+remove_owned_core_families_for_restore "$T/backup"; _rc=$?
+ok_rc 'F26 a failing family removal fails the loop (rc 1)' 1 "$_rc"
+backup_root_contains_service() { return "${BACKUP_HAS_SVC:-1}"; }
+backup_root_service_is_config_only() { return "${BACKUP_CFGONLY:-1}"; }
+remove_owned_core_family() { printf 'RM-FAMILY:%s\n' "$*" >> "$SPY"; return 0; }
+
+# ---- fixture-created host paths ----
+command rm -f -- /usr/local/bin/m3tx1 /usr/local/bin/m3tx2 /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/bb /usr/local/bin/cc /usr/local/bin/aa /usr/local/bin/m3core7 /usr/local/bin/m3core7x /usr/local/bin/m3new1 /usr/local/bin/fixtureOld 2>/dev/null
+
+echo "RESULT: PASS=$PASS FAIL=$FAIL"
+(( FAIL == 0 ))

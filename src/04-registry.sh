@@ -780,7 +780,13 @@ residue_takeover_clear() {
         # function only lists a dir while it is still empty), so a dir
         # that gained files after the plan is left alone, never rm -rf'd.
         _rp=$( { core_family_residue_paths "$_srv" 2>/dev/null; core_family_residue_aux_paths "$_srv" 2>/dev/null; } || true)
-        _rp_aux=$(core_family_residue_aux_paths "$_srv" 2>/dev/null || true)
+        # M3-F6 (GPT arbitration, 20261130): derive aux membership
+        # from this SAME snapshot (lines 3+, after the bin/cfg slots)
+        # -- a second aux listing can disagree with the first (a child
+        # added in between), and the old code then fell through to
+        # rm -rf on the aux dir. rmdir below still enforces emptiness
+        # at removal time.
+        _rp_aux=$(printf '%s\n' "$_rp" | sed -n '3,$p')
         # R16-01: a path that vanished entirely is idempotent success;
         # a path that still exists but is no longer listed changed
         # shape since the plan (e.g. an aux dir that gained files)
@@ -1638,6 +1644,16 @@ shortcut_parse_migrate_file() {
     done < "$_file"
     (( _seen_version == 1 && _seen_old == 1 && _seen_new == 1 && _seen_stage == 1 && _seen_pending == 1 )) || { SHORTCUT_ERR='missing_field'; return 1; }
     case "$_stage" in installing|committed|rolled-back|cleanup-blocked) ;; *) SHORTCUT_ERR='bad_stage'; return 1 ;; esac
+    # M3-F9b (GPT arbitration, 20261130): the old/new/pending values
+    # must be valid shortcut names HERE -- the consumers expand them
+    # unquoted (glob expansion runs before their per-token
+    # validate_name), so a '*' in the record would inject filenames
+    # from the current directory as cleanup debt. An empty pending
+    # set is allowed.
+    local _pv
+    for _pv in $_old $_new $_pending; do
+        shortcut_validate_name "$_pv" 2>/dev/null || { SHORTCUT_ERR="bad_name:$_pv"; return 1; }
+    done
     SHORTCUT_MIGRATE_OLD="$_old"; SHORTCUT_MIGRATE_NEW="$_new"; SHORTCUT_MIGRATE_STAGE="$_stage"; SHORTCUT_MIGRATE_PENDING="$_pending"
     return 0
 }
@@ -1647,13 +1663,22 @@ shortcut_parse_migrate_file() {
 # any names pending cleanup in the migration record (if present and
 # parseable). The old /usr/local/bin/sb is deliberately NOT listed.
 shortcut_managed_paths() {
-    local _p _seen=' '
+    local _p _seen=' ' _pp_tmp='' _pp_rc=0
+    # M3-F17 (GPT arbitration, 20261130): the producer's status must
+    # survive -- process substitution runs it in a subshell and the
+    # old code unconditionally returned 0, so a corrupt state still
+    # yielded the defaults as a successful inventory. Capture the
+    # output to a temp file (the defaults are still printed, per the
+    # F17 design) and return the producer's status.
+    _pp_tmp=$(mktemp /tmp/A-Box-shortcut-paths.XXXXXX 2>/dev/null) || return 1
+    shortcut_primary_paths > "$_pp_tmp" 2>/dev/null; _pp_rc=$?
     while IFS= read -r _p; do
         [[ -n "$_p" ]] || continue
         case "$_seen" in *" $_p "*) continue ;; esac
         _seen="$_seen$_p "
         printf '%s\n' "$_p"
-    done < <(shortcut_primary_paths)
+    done < "$_pp_tmp"
+    rm -f -- "$_pp_tmp"
     local _mfile _stage='' _new_vals=''
     _mfile=$(shortcut_migrate_path)
     if [[ -f "$_mfile" && ! -L "$_mfile" ]]; then
@@ -1680,15 +1705,25 @@ shortcut_managed_paths() {
             done
         fi
     fi
-    return 0
+    return "$_pp_rc"
 }
 
 # shortcut_is_managed_path <path>
 # Returns 0 when the path is one of the currently managed shortcut paths
 # (primary set plus any names pending cleanup in the migration record).
 shortcut_is_managed_path() {
-    local _p _q="$1"
-    while IFS= read -r _p; do [[ "$_p" == "$_q" ]] && return 0; done < <(shortcut_managed_paths)
+    local _p _q="$1" _tmp='' _rc=0
+    # M3-F17 (GPT arbitration, 20261130): a corrupt state proves no
+    # membership -- the defaults are printed but unverified, so this
+    # authorisation predicate must fail closed instead of matching
+    # them.
+    _tmp=$(mktemp /tmp/A-Box-shortcut-managed.XXXXXX 2>/dev/null) || return 1
+    shortcut_managed_paths > "$_tmp" 2>/dev/null; _rc=$?
+    if (( _rc != 0 )); then rm -f -- "$_tmp"; return 1; fi
+    while IFS= read -r _p; do
+        if [[ "$_p" == "$_q" ]]; then rm -f -- "$_tmp"; return 0; fi
+    done < "$_tmp"
+    rm -f -- "$_tmp"
     return 1
 }
 
@@ -1793,9 +1828,20 @@ shortcut_check_candidate() {
 _shortcut_lock_dir_only_pid() {
     local _lock="$1" _entry
     [[ -d "$_lock" && ! -L "$_lock" ]] || return 1
-    for _entry in "$_lock"/* "$_lock"/.[!.]*; do
+    # M3-F10 (GPT arbitration, 20261130): .[!.]* misses "..foo"
+    # entries, and a directory named "pid" used to pass the basename
+    # check (reachable when _expect is empty, i.e. the age>120
+    # missing-pid path: _cur is empty, equals the empty expect, and
+    # the pid dir then passes the check and is rm -rf'd with its
+    # children). Only a directory is refused: a FIFO pid is a single
+    # inode and is safe to remove -- the old-FIFO reclaim (B3 F19A)
+    # relies on it.
+    for _entry in "$_lock"/* "$_lock"/.[!.]* "$_lock"/..?*; do
         [[ -e "$_entry" || -L "$_entry" ]] || continue
-        case "${_entry##*/}" in pid) ;; *) return 1 ;; esac
+        case "${_entry##*/}" in
+            pid) [[ -d "$_entry" ]] && return 1 ;;
+            *) return 1 ;;
+        esac
     done
     return 0
 }
@@ -1900,7 +1946,11 @@ shortcut_lock_release() {
         if ! rm -rf -- "$_lock" 2>/dev/null; then
             SHORTCUT_ERR='release_failed'; return 1
         fi
-        [[ ! -e "$_lock" && ! -L "$_lock" ]] || { SHORTCUT_ERR='release_failed'; return 1; }
+        # M3-F19a (GPT arbitration, 20261130): no absence re-check
+        # after a successful rm -- a successor may legitimately
+        # recreate the lock dir in between, and the holder must not
+        # then report release_failed and retain HELD=1 for a lock it
+        # no longer owns. rm's own exit code already reports failure.
         SHORTCUT_LOCK_HELD=0
     fi
     return 0
@@ -1984,6 +2034,25 @@ EOS
 #    report it, keep the migration record (pending) and return 2.
 # Returns: 0 = full success; 2 = installed + state committed but cleanup
 # pending (migration record kept, SHORTCUT_ERR set); 1 = failed.
+# _shortcut_rollback_created <tmp> <created-names...>
+# Removes the wrappers this transaction created (only files that still
+# match what was built) and verifies every created name is gone.
+# Returns 0 when nothing survives, 1 otherwise. M3-F23 (GPT
+# arbitration, 20261130): a rollback that cannot remove a created
+# wrapper must not publish 'rolled-back' -- F22 then stops tracking
+# it via new= and the surviving wrapper is orphaned. Callers publish
+# 'cleanup-blocked' instead, keeping the names as debt.
+_shortcut_rollback_created() {
+    local _tmp="$1"; shift
+    local _c _cp _failed=0
+    for _c in "$@"; do
+        _cp="/usr/local/bin/$_c"
+        if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
+        if [[ -e "$_cp" || -L "$_cp" ]]; then _failed=1; fi
+    done
+    return "$_failed"
+}
+
 shortcut_change_transaction() {
     local _new_names="$*" _old_names='' _rc=0 _stage='init'
     local _old_paths='' _n _p _tmp _new_state_tmp
@@ -2064,6 +2133,14 @@ shortcut_change_transaction() {
     if [[ -L "$_mfile" ]]; then
         rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_symlink'; return 1
     fi
+    # M3-F9a (GPT arbitration, 20261130): a non-symlink, non-regular
+    # record (FIFO, directory, ...) skips both the symlink refusal
+    # and the strict-parser branch, and the migrate_write below then
+    # renames over it -- a FIFO's debt would be discarded silently.
+    # Any existing record that is not a regular file fails closed.
+    if [[ -e "$_mfile" && ! -f "$_mfile" ]]; then
+        rm -f -- "$_tmp"; shortcut_lock_release; SHORTCUT_ERR='migrate_schema'; return 1
+    fi
     if [[ -f "$_mfile" && ! -L "$_mfile" ]]; then
         # M3-F9 (20261130): merge only from a strictly parsed record
         # (owner/mode, version=1, complete fields, valid stage,
@@ -2112,13 +2189,10 @@ shortcut_change_transaction() {
         if ! install_binary_atomically "$_tmp" "$_p"; then
             # Roll back ONLY files this transaction created and can still
             # confirm belong to it (content matches what we just built).
-            local _c _cp
-            for _c in $_created; do
-                _cp="/usr/local/bin/$_c"
-                if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
-            done
+            local _rb_stage='rolled-back'
+            _shortcut_rollback_created "$_tmp" $_created || _rb_stage='cleanup-blocked'
             rm -f -- "$_tmp"
-            shortcut_migrate_write "$_old_names" "$_new_names" 'rolled-back' "$_pending" 2>/dev/null || true
+            shortcut_migrate_write "$_old_names" "$_new_names" "$_rb_stage" "$_pending" 2>/dev/null || true
             shortcut_lock_release
             SHORTCUT_ERR="install:$_n"; return 1
         fi
@@ -2132,13 +2206,10 @@ shortcut_change_transaction() {
         # verification-build failure -- a mktemp failure here must
         # not leave installed wrappers and an 'installing' record
         # behind.
-        local _c _cp
-        for _c in $_created; do
-            _cp="/usr/local/bin/$_c"
-            if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
-        done
+        local _rb_stage='rolled-back'
+        _shortcut_rollback_created "$_tmp" $_created || _rb_stage='cleanup-blocked'
         rm -f -- "$_tmp"
-        shortcut_migrate_write "$_old_names" "$_new_names" 'rolled-back' "$_pending" 2>/dev/null || true
+        shortcut_migrate_write "$_old_names" "$_new_names" "$_rb_stage" "$_pending" 2>/dev/null || true
         shortcut_lock_release; SHORTCUT_ERR='mktemp'; return 1
     }
     if ! shortcut_build_wrapper "$_vtmp"; then
@@ -2146,13 +2217,10 @@ shortcut_change_transaction() {
         # install-failure exit above: remove only files this
         # transaction created and can still confirm belong to it,
         # and mark the migration record rolled-back.
-        local _c _cp
-        for _c in $_created; do
-            _cp="/usr/local/bin/$_c"
-            if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
-        done
+        local _rb_stage='rolled-back'
+        _shortcut_rollback_created "$_tmp" $_created || _rb_stage='cleanup-blocked'
         rm -f -- "$_tmp" "$_vtmp"
-        shortcut_migrate_write "$_old_names" "$_new_names" 'rolled-back' "$_pending" 2>/dev/null || true
+        shortcut_migrate_write "$_old_names" "$_new_names" "$_rb_stage" "$_pending" 2>/dev/null || true
         shortcut_lock_release; SHORTCUT_ERR='wrapper'; return 1
     fi
     for _n in $_new_names; do
@@ -2162,13 +2230,10 @@ shortcut_change_transaction() {
             # install-failure exit above: remove only files this
             # transaction created and can still confirm belong to it,
             # and mark the migration record rolled-back.
-            local _c _cp
-            for _c in $_created; do
-                _cp="/usr/local/bin/$_c"
-                if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
-            done
+            local _rb_stage='rolled-back'
+            _shortcut_rollback_created "$_tmp" $_created || _rb_stage='cleanup-blocked'
             rm -f -- "$_tmp" "$_vtmp"
-            shortcut_migrate_write "$_old_names" "$_new_names" 'rolled-back' "$_pending" 2>/dev/null || true
+            shortcut_migrate_write "$_old_names" "$_new_names" "$_rb_stage" "$_pending" 2>/dev/null || true
             shortcut_lock_release
             SHORTCUT_ERR="verify:$_n"; return 1
         fi
@@ -2211,7 +2276,10 @@ shortcut_change_transaction() {
     if ! shortcut_migrate_clear; then
         shortcut_lock_release; SHORTCUT_ERR='migrate_clear'; return 1
     fi
-    shortcut_lock_release
+    # M3-F19b (GPT arbitration, 20261130): a genuinely failed release
+    # must not be reported as success -- the lock still exists, and a
+    # second transaction could take it.
+    shortcut_lock_release || { SHORTCUT_ERR='release_failed'; return 1; }
     return 0
 }
 
@@ -2547,9 +2615,21 @@ shortcut_ensure() {
 # one must remain). All changes go through shortcut_change_transaction.
 # Returns 0 when the user exits normally (0 / EOF).
 shortcut_custom_menu() {
-    local _names _choice _custom _rc _n _p _i _sel _new _found
+    local _names _choice _custom _rc _n _p _i _sel _new _found _names_tmp=''
     while true; do
-        _names=$(shortcut_primary_names); _rc=$?
+        # M3-F28 (GPT arbitration, 20261130): command substitution
+        # runs in a subshell, so SHORTCUT_ERR assignments inside
+        # shortcut_primary_names were lost and the corrupt notice
+        # showed a blank/stale reason. Capture the output to a temp
+        # file so the assignments persist in this shell.
+        _names_tmp=$(mktemp /tmp/A-Box-shortcut-names.XXXXXX 2>/dev/null || true)
+        if [[ -n "$_names_tmp" ]]; then
+            shortcut_primary_names > "$_names_tmp" 2>/dev/null; _rc=$?
+            _names=$(cat "$_names_tmp" 2>/dev/null || true)
+            rm -f -- "$_names_tmp"
+        else
+            _names=$(shortcut_primary_names); _rc=$?
+        fi
         printf '%s\n' "$(tr_msg sc_tb_title)" >&2
         if (( _rc == 1 )); then
             # M3-F28 (20261130): a corrupt state must not be displayed
@@ -2624,28 +2704,24 @@ shortcut_custom_menu() {
                     done
                     # M3-F25 (20261130): the noop must not fire while
                     # migration cleanup debt is outstanding -- only
-                    # the transaction retires pending names. Debt is
-                    # pending= plus new= (unless rolled-back) that
-                    # are not part of the resolved default set; a
-                    # record that exists but cannot be parsed counts
-                    # as debt (fail closed -- the transaction will
-                    # report it).
-                    local _sc_has_debt=0 _sc_debt='' _sc_mfile _sc_dn
+                    # the transaction retires pending names. (GPT
+                    # arbitration: the record itself is the debt --
+                    # step 10 clears it on success, so any surviving
+                    # record means an unfinished transaction, even
+                    # with empty pending/new.)
+                    local _sc_has_debt=0 _sc_mfile
                     _sc_mfile=$(shortcut_migrate_path)
                     if [[ -e "$_sc_mfile" || -L "$_sc_mfile" ]]; then
-                        if shortcut_parse_migrate_file "$_sc_mfile" 2>/dev/null; then
-                            _sc_debt="$SHORTCUT_MIGRATE_PENDING"
-                            if [[ "$SHORTCUT_MIGRATE_STAGE" != 'rolled-back' ]]; then
-                                _sc_debt="$_sc_debt $SHORTCUT_MIGRATE_NEW"
-                            fi
-                            for _sc_dn in $_sc_debt; do
-                                shortcut_validate_name "$_sc_dn" 2>/dev/null || continue
-                                case " $SHORTCUT_RESOLVED " in *" $_sc_dn "*) continue ;; esac
-                                _sc_has_debt=1; break
-                            done
-                        else
-                            _sc_has_debt=1
-                        fi
+                        # M3-F25 (GPT arbitration, 20261130): the
+                        # record itself is the debt. Step 10 clears
+                        # it on success, so any record that survives
+                        # to menu time means a previous transaction
+                        # did not finish cleanly (e.g. a failed
+                        # step-10 clear) -- even when its pending/new
+                        # names are all already resolved. Only the
+                        # transaction below can clear it; reporting
+                        # noop here would strand it forever.
+                        _sc_has_debt=1
                     fi
                     if (( _sc_all_managed == 1 && _sc_has_debt == 0 )); then
                         printf '%s\n' "$(tr_msg sc_tb_noop)" >&2; continue

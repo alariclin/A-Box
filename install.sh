@@ -22632,10 +22632,16 @@ reorder_ss_whitelist_rules_one() {
     _reorder_caller_trap=$(trap -p RETURN 2>/dev/null || true)
     trap 'unset -f capture_firewall_views firewall_state_matches_expected firewall_rollback firewall_rollback_inner _marked_line_for _expected_remove_first; if [[ -n "${_reorder_caller_trap:-}" ]]; then eval "$_reorder_caller_trap"; else trap - RETURN; fi; true' RETURN
 
-    command -v "$cmd" >/dev/null 2>&1 || return 0
+    # M3-B2 (P1-9a): a missing iptables binary is unknown state, never
+    # "nothing to reorder": the whitelist order cannot be verified, so
+    # the caller must fail closed (rollback + die) instead of reporting
+    # success with an unverified chain.
+    command -v "$cmd" >/dev/null 2>&1 || return 1
     command -v "$save_cmd" >/dev/null 2>&1 || return 1
+    # M3-B2 (P1-9b): a failed -S query is unknown state, never "no
+    # rules": rules can persist while the address is temporarily
+    # unavailable, so the old no-address excuse is removed.
     if ! _iptables_q "$cmd" -S INPUT >/dev/null 2>&1; then
-        if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then return 0; fi
         return 1
     fi
     if iptables_rule_check "$cmd" INPUT -p "$proto" --dport "$port" -m comment --comment "$drop_comment" -j DROP; then check_rc=0; else check_rc=$?; fi
@@ -22749,6 +22755,14 @@ reorder_ss_whitelist_rules_one() {
             command -v "${cmd}-legacy-restore" >/dev/null 2>&1 && _restore_bin="${cmd}-legacy-restore"
         fi
         _restore_ver="$("$_restore_bin" --version 2>/dev/null || true)"
+        # M3-B2 (P1-10b): an empty version string means the probe failed;
+        # an unknown backend must not be treated as a match. Running the
+        # restore would write to the parallel ruleset, which the
+        # post-verify cannot undo. Refuse and keep the snapshot.
+        if [[ -z "$_cmd_ver" || -z "$_restore_ver" ]]; then
+            printf '%s\n' 'A-Box firewall rollback: could not determine iptables backend (version probe failed); inner rollback not started; recovery snapshot retained.' >&2
+            return 1
+        fi
         if [[ "$_cmd_ver" == *'nf_tables'* && "$_restore_ver" != *'nf_tables'* ]] || [[ "$_cmd_ver" != *'nf_tables'* && "$_restore_ver" == *'nf_tables'* ]]; then
             printf '%s\n' 'A-Box firewall rollback: iptables-restore backend mismatch; inner rollback not started; recovery snapshot retained.' >&2
             return 1
@@ -23139,7 +23153,19 @@ host_has_usable_ipv6() {
     # Address evidence (any scope, incl. link-local). R10C6-03:
     # /proc/net/if_inet6 is procfs and reports st_size 0, so -s is
     # always false; test content, not size.
-    grep -qs . /proc/net/if_inet6 2>/dev/null && return 0
+    # M3-B2 (P1-16): loopback-only is not usable. A host with only ::1
+    # on lo has no address that can carry traffic, so the /proc check
+    # must skip the loopback address (000...0001) and the lo device
+    # instead of counting any content as evidence.
+    local _if6="${ABOX_IF_INET6_FILE:-/proc/net/if_inet6}" _addr _idx _plen _scope _flags _dev
+    if [[ -r "$_if6" ]]; then
+        while read -r _addr _idx _plen _scope _flags _dev; do
+            [[ -n "${_addr:-}" ]] || continue
+            [[ "$_addr" == 00000000000000000000000000000001 ]] && continue
+            [[ "${_dev:-}" == lo ]] && continue
+            return 0
+        done < "$_if6"
+    fi
     ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 ' && return 0
     ip -6 addr show scope link 2>/dev/null | grep -q 'inet6 ' && return 0
     return 1
@@ -23148,13 +23174,23 @@ host_has_usable_ipv6() {
 # Actual ip6tables functionality probe (not just binary presence): the
 # binary may exist without the kernel modules loaded.
 ip6tables_usable() {
-    _iptables_cmds_init
     # M3-B2 (P0-6c): $IPT6 must name the v6 binary: a v4-named $IPT6
     # makes the probe below query the v4 table and "prove" v6 usable
     # without ever touching it.
-    _iptables_family_ok || return 1
+    _ip6tables_probe
+    (( $? == 0 ))
+}
+# M3-B2 (P0-8): tri-state v6 probe. 0 = usable, 1 = the v6 binary is
+# genuinely absent (no v6 tool at all), 2 = the probe failed (unknown
+# state: family mismatch or a transient query failure). A transient
+# failure must never be recorded as "no v6": callers abort instead,
+# so a later rollback cannot silently drop the v6 rules.
+_ip6tables_probe() {
+    _iptables_cmds_init
+    _iptables_family_ok || return 2
     { [[ -x "$IPT6" ]] || command -v "$IPT6" >/dev/null 2>&1; } || return 1
-    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1
+    _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || return 2
+    return 0
 }
 
 # Snapshot all A-Box SS rules for $SS_PORT before whitelist modification,
@@ -23165,25 +23201,36 @@ _ss_wl_snapshot_rules() {
     _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}"
     [[ -n "$port" ]] || return 1
-    _SS_WL_SNAP_PORT="$port"
     # P2-01: distinguish "no rules" from "read failed". A failed iptables
     # query must abort the snapshot instead of being mistaken for empty.
-    local out rc
+    # M3-B2 (P0-9): the snapshot commits atomically. Payloads are built
+    # in locals and only published to the globals on full success, so a
+    # failed snapshot for port B can never leave A's payload under B's
+    # label with the taken flag still set.
+    local out rc _v4 _v6='' _v6_taken=0 _v6rc
     out="$(_iptables_q "$IPT" -S INPUT 2>/dev/null)"; rc=$?
     (( rc == 0 )) || return 1
-    _SS_WL_SNAP_V4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
-    _SS_WL_SNAP_V6=""
-    _SS_WL_SNAP_V6_TAKEN=0
+    _v4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
     # S34 (GPT-13): snapshot v6 gate is ip6tables_usable alone, aligned
     # with the delete gate. The host check can go false between rule
     # build and reorder (address lost) while ip6tables stays queryable;
     # the old gate then left deleted v6 rules with no snapshot to restore.
-    if ip6tables_usable; then
+    # M3-B2 (P0-8): the tri-state probe distinguishes a genuinely absent
+    # v6 tool (proceed, v6 not taken) from a transient query failure
+    # (abort: recording "no v6" would let a later rollback drop v6 rules).
+    _ip6tables_probe; _v6rc=$?
+    if (( _v6rc == 0 )); then
         out="$(_iptables_q "$IPT6" -S INPUT 2>/dev/null)"; rc=$?
         (( rc == 0 )) || return 1
-        _SS_WL_SNAP_V6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
-        _SS_WL_SNAP_V6_TAKEN=1
+        _v6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        _v6_taken=1
+    elif (( _v6rc == 2 )); then
+        return 1
     fi
+    _SS_WL_SNAP_PORT="$port"
+    _SS_WL_SNAP_V4="$_v4"
+    _SS_WL_SNAP_V6="$_v6"
+    _SS_WL_SNAP_V6_TAKEN="$_v6_taken"
     _SS_WL_SNAP_TAKEN=1
     return 0
 }
@@ -23230,6 +23277,13 @@ _ss_wl_rollback_to_snapshot() {
             # post-verify cannot undo. Fail this family instead of running.
             if command -v "$restore_bin" >/dev/null 2>&1; then
                 restore_ver="$("$restore_bin" --version 2>/dev/null || echo "")"
+                # M3-B2 (P1-10b twin): an empty version string means the
+                # probe failed; unknown backend must not be treated as a
+                # match -- running restore would write to the parallel
+                # ruleset, which the post-verify cannot undo.
+                if [[ -z "$ipt_ver" || -z "$restore_ver" ]]; then
+                    failed=1; continue
+                fi
                 if [[ "$ipt_ver" == *"nf_tables"* && "$restore_ver" != *"nf_tables"* ]] ||
                    [[ "$ipt_ver" != *"nf_tables"* && "$restore_ver" == *"nf_tables"* ]]; then
                     failed=1; continue
@@ -23258,6 +23312,10 @@ _ss_wl_rollback_to_snapshot() {
             # must not leave a known-mismatched default to be executed.
             if command -v "$restore_bin" >/dev/null 2>&1; then
                 restore6_ver="$("$restore_bin" --version 2>/dev/null || echo "")"
+                # M3-B2 (P1-10b twin): same empty-probe guard as v4.
+                if [[ -z "$ipt6_ver" || -z "$restore6_ver" ]]; then
+                    failed=1; continue
+                fi
                 if [[ "$ipt6_ver" == *"nf_tables"* && "$restore6_ver" != *"nf_tables"* ]] ||
                    [[ "$ipt6_ver" != *"nf_tables"* && "$restore6_ver" == *"nf_tables"* ]]; then
                     failed=1; continue
@@ -23578,10 +23636,14 @@ selected_port_pairs() {
 # must resolve to a standard core binary; anything else (foreign
 # process, unparseable pid, deleted-suffix aside) fails closed.
 ss_holder_is_abox_owned() {
-    local line pid exe srv pids
+    local line pid exe srv pids _seen=0
     [[ -n "${1:-}" ]] || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -n "$line" ]] || continue
+        # M3-B2 (P1-17a): a newline-only input has no holder line at all;
+        # without a seen-holder proof the loop below never runs and the
+        # function must not report "owned".
+        _seen=1
         # R2C7-F06: validate EVERY pid on the line; the old greedy sed took
         # only the last pid, letting earlier foreign holders pass unchecked.
         pids=$(printf '%s' "$line" | grep -oE 'pid=[0-9]+' | sed 's/^pid=//' || true)
@@ -23603,6 +23665,7 @@ ss_holder_is_abox_owned() {
             [[ "$(managed_service_pid "$srv" 2>/dev/null || true)" == "$pid" ]] || return 1
         done <<< "$pids"
     done <<< "$1"
+    (( _seen == 1 )) || return 1
     return 0
 }
 
@@ -23644,7 +23707,10 @@ _preserve_snapshot_binds_port() {
                       else ["tcp"] end)
                  else ["tcp"] end)
               elif (.type // null) != null then
-                (if .type == "tuic" or .type == "hysteria2" or .type == "quic" then ["udp"]
+                # M3-B2 (P1-17b): hysteria v1 is QUIC over UDP, like
+                # hysteria2; the old list fell through to the ["tcp"]
+                # default and misclassified it as TCP-only.
+                (if .type == "tuic" or .type == "hysteria" or .type == "hysteria2" or .type == "quic" then ["udp"]
                  elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp", "udp"] end)
                  elif (.network // null) != null then (.network | split(",") | map(select(. == "tcp" or . == "udp")))
                  else ["tcp"] end)

@@ -2726,7 +2726,17 @@ managed_service_pid() {
         [[ "$owner" == 0 ]] || return 1
         mode=$(stat -c %a "$pidfile" 2>/dev/null) || return 1
         [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || return 1
-        pid=$(tr -d '[:space:]' < "$pidfile" 2>/dev/null) || return 1
+        # P1-3 (20261130): never strip whitespace from a pidfile.
+        # `tr -d '[:space:]'` concatenates the fields of a corrupt
+        # two-field pidfile (12\n34\n -> 1234) and the synthesised
+        # PID is then checked against the real process. Read the
+        # file as-is: command substitution only strips trailing
+        # newlines, so any interior whitespace or second field
+        # fails the strict single-PID regex below. (cat, not the
+        # `$(< file)` optimisation: an extra redirection such as
+        # `2>/dev/null` disables that optimisation and reads
+        # nothing -- verified 20261130.)
+        pid=$(cat -- "$pidfile" 2>/dev/null) || return 1
         [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" -gt 1 ]] || return 1
         pid_exe_matches "$pid" "$exe" || return 1
         printf '%s\n' "$pid"
@@ -2760,7 +2770,7 @@ proc_starttime() {
 }
 
 kill_managed_residual_pids() {
-    local srv pid exe failed=0 i skip_srv="${1:-}" start
+    local srv pid exe failed=0 i skip_srv="${1:-}" start _unverified=0
     local -a pids=() exes=() starts=()
     for srv in xray sing-box hysteria xray-latest; do
         [[ -n "$skip_srv" && "$srv" == "$skip_srv" ]] && continue
@@ -2777,13 +2787,23 @@ kill_managed_residual_pids() {
         esac
         pid_exe_matches "$pid" "$exe" || continue
         start=$(proc_starttime "$pid" 2>/dev/null || true)
-        [[ -n "$start" ]] || continue
+        if [[ -z "$start" ]]; then
+            # P1-4a (20261130): an unreadable starttime means this
+            # candidate's identity cannot be verified. Never signal
+            # it, but do not report success either: the cleanup is
+            # unverified (an empty set below must not return 0).
+            _unverified=1
+            continue
+        fi
         pids+=("$pid")
         exes+=("$exe")
         starts+=("$start")
     done
 
-    (( ${#pids[@]} == 0 )) && return 0
+    # P1-4a (20261130): an empty set is a success only if every
+    # candidate was actually verified; an unreadable starttime
+    # above leaves the cleanup unverified (return 1).
+    (( ${#pids[@]} == 0 )) && return "$_unverified"
 
     # Re-verify identity immediately before the first signal: a PID
     # collected above may already have exited and been reused, and the
@@ -2799,8 +2819,16 @@ kill_managed_residual_pids() {
     pids=("${live[@]}"); exes=("${live_exes[@]}"); starts=("${live_starts[@]}")
 
     # Broadcast TERM to the whole managed set before waiting.
-    for pid in "${pids[@]}"; do
-        kill -TERM "$pid" 2>/dev/null || true
+    # P1-4b (20261130): re-verify each candidate immediately
+    # before its own TERM, exactly as the KILL loop below does.
+    # The live filter above verified every PID once, but a PID
+    # may have exited and been reused by the time its TERM is
+    # sent; a stored PID alone is not an identity.
+    for i in "${!pids[@]}"; do
+        pid="${pids[i]}"; exe="${exes[i]}"; start="${starts[i]}"
+        if kill -0 "$pid" 2>/dev/null && [[ "$(proc_starttime "$pid" 2>/dev/null || true)" == "$start" ]] && pid_exe_matches "$pid" "$exe"; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
     done
     sleep 1
 
@@ -2829,6 +2857,10 @@ kill_managed_residual_pids() {
         waited=$((waited + 1))
     done
     (( still == 1 )) && failed=1
+    # P1-4a (20261130): a candidate skipped for an unreadable
+    # starttime leaves the cleanup unverified even when the
+    # verified candidates were all cleaned up.
+    (( _unverified == 1 )) && failed=1
     return "$failed"
 }
 
@@ -2841,8 +2873,11 @@ is_service_running() {
 build_status_str() {
     local status_str='' srv state unknown=0 batch_out
     # Perf 2026-10-14: single systemctl call instead of 3x per refresh
-    batch_out=$(service_active_states_batch xray sing-box hysteria 2>/dev/null) || batch_out=""
-    for srv in xray sing-box hysteria; do
+    # P1-1 (20261130): xray-latest is a managed service (see
+    # stop_all_managed_services); omitting it made a running
+    # xray-latest invisible in the status line.
+    batch_out=$(service_active_states_batch xray sing-box hysteria xray-latest 2>/dev/null) || batch_out=""
+    for srv in xray sing-box hysteria xray-latest; do
         abox_owns_service "$srv" || continue
         # Try batch result first, fall back to single query
         state=$(grep "^${srv}:" <<< "$batch_out" | cut -d: -f2)
@@ -2856,7 +2891,7 @@ build_status_str() {
         fi
         case "$state" in
             1)
-                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; esac
+                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
                 ;;
             0) ;;
             *) unknown=1 ;;
@@ -2884,10 +2919,20 @@ build_status_str() {
 
 managed_services_active() {
     local srv state unknown=0
-    for srv in xray sing-box hysteria; do
+    # P1-1 (20261130): xray-latest is a managed service; omitting
+    # it made a running xray-latest invisible to callers.
+    for srv in xray sing-box hysteria xray-latest; do
         abox_owns_service "$srv" || continue
         if state=$(service_active_state_value "$srv" 2>/dev/null); then
-            [[ "$state" == '1' ]] && return 0
+            # P1-2 (20261130): a successful query with an invalid
+            # value is unknown, not inactive. `service_report_state`
+            # and `build_status_str` already treat non-0/1 as
+            # unknown; this function must agree (return 2).
+            case "$state" in
+                1) return 0 ;;
+                0) ;;
+                *) unknown=1 ;;
+            esac
         else
             unknown=1
         fi
@@ -3808,17 +3853,25 @@ service_report_state() {
 }
 
 show_status_report() {
-    local init='unknown' xray_state sing_state hy2_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
-    local _status_lock_held=0 _status_stderr_saved=''
+    local init='unknown' xray_state sing_state hy2_state xl_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
+    local _status_lock_held=0 _status_stderr_saved='' _status_lock_fd=''
     # Best-effort non-blocking exclusive snapshot lock; proceed unlocked if busy.
     if [[ ${EUID:-0} -eq 0 ]] && command -v flock >/dev/null 2>&1 && [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then
         # Save stderr first: the bare exec below would otherwise
         # redirect stderr to /dev/null for the rest of the process.
         # If the save itself fails, skip the lock and stay unlocked.
         if exec {_status_stderr_saved}>&2; then
-            exec 8>>"$LOCK_FILE" 2>/dev/null || true
-            # Shared advisory snapshot; does not block writers that hold exclusive fd 9.
-            if flock -s -n 8 2>/dev/null; then _status_lock_held=1; fi
+            # P1-19 (20261130): use a dynamically allocated fd, never
+            # the hardcoded 8: a caller may already hold fd 8 (e.g. a
+            # lock fd), and the old code overwrote it with the lock
+            # file and then closed it. Bash allocates a fresh fd
+            # (>= 10) here, leaving any caller fd untouched.
+            if exec {_status_lock_fd}>>"$LOCK_FILE" 2>/dev/null; then
+                # Shared advisory snapshot; does not block writers that hold exclusive fd 9.
+                if flock -s -n "$_status_lock_fd" 2>/dev/null; then _status_lock_held=1; fi
+            else
+                _status_lock_fd=''
+            fi
         fi
     fi
     clear_abox_env_vars
@@ -3827,6 +3880,8 @@ show_status_report() {
     xray_state=$(service_report_state xray)
     sing_state=$(service_report_state sing-box)
     hy2_state=$(service_report_state hysteria)
+    # P1-1 (20261130): xray-latest is a managed service; report it.
+    xl_state=$(service_report_state xray-latest)
     local _sc_path='' _sc_state=''
     while IFS= read -r _sc_path; do
         if [[ -e "$_sc_path" || -L "$_sc_path" ]]; then
@@ -3838,7 +3893,7 @@ show_status_report() {
     done < <(shortcut_primary_paths)
     shortcut_state="${shortcut_state% }"
     [[ -n "$shortcut_state" ]] || shortcut_state='missing'
-    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria; then
+    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria || abox_owns_service xray-latest; then
         desired=$(get_desired_state 2>/dev/null || printf 'invalid')
     fi
     period=$(get_traffic_block_period 2>/dev/null || true)
@@ -3849,15 +3904,19 @@ IP preference: $(read_ip_pref 2>/dev/null || echo dual)
 Init: ${init}
 Config: CORE=${CORE:-} MODE=${MODE:-}
 Desired state: ${desired}${period:+ (traffic period ${period})}
-Services: xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state}
+Services: xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
 Shortcut: ${shortcut_state}
 Config file: ${ABOX_ENV}
 EOF_STATUS
     if [[ -n "$_status_stderr_saved" ]]; then
-        if (( _status_lock_held == 1 )); then
-            flock -u 8 2>/dev/null || true
+        if (( _status_lock_held == 1 )) && [[ -n "$_status_lock_fd" ]]; then
+            flock -u "$_status_lock_fd" 2>/dev/null || true
         fi
-        eval "exec 8>&-" 2>/dev/null || true
+        # P1-19 (20261130): close only the dynamically allocated
+        # lock fd; never the hardcoded 8, which may be the caller's.
+        if [[ -n "$_status_lock_fd" ]]; then
+            eval "exec ${_status_lock_fd}>&-" 2>/dev/null || true
+        fi
         # Restore the saved stderr (also covers the flock-failure
         # path, where fd 8 was opened but never locked).
         exec 2>&${_status_stderr_saved} || true
@@ -3902,6 +3961,15 @@ remove_abox_firewall_persistence() {
             *) firewall_snapshot_is_abox_managed "$fw_file" || return 1 ;;
         esac
     done
+    # P1-13 (20261130): the "complete ownership preflight" must
+    # cover both init artefacts too, before any mutation. A foreign
+    # OpenRC script used to be discovered only after the systemd
+    # unit had already been disabled and unlinked.
+    for fw_file in /etc/systemd/system/A-Box-firewall.service /etc/init.d/A-Box-firewall; do
+        [[ -e "$fw_file" || -L "$fw_file" ]] || continue
+        [[ -f "$fw_file" && ! -L "$fw_file" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$fw_file" 2>/dev/null || return 1
+    done
 
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
@@ -3922,11 +3990,22 @@ remove_abox_firewall_persistence() {
         command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 || return 1
         rc-service A-Box-firewall stop >/dev/null 2>&1 || true
         [[ "$(service_active_state_value A-Box-firewall 2>/dev/null || printf '%s' unknown)" == 0 ]] || return 1
-        if rc-update show default 2>/dev/null | grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)'; then
-            rc-update del A-Box-firewall default >/dev/null 2>&1 || return 1
-        fi
-        rc_update=$(rc-update show default 2>/dev/null) || return 1
-        grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)' <<< "$rc_update" && return 1
+        # P1-14 (20261130): the service may be enabled in runlevels
+        # other than default (e.g. boot). Remove it from every
+        # standard runlevel it is in, and verify it is gone from
+        # all of them before unlinking the script, or a dangling
+        # entry is left behind. (Custom runlevels are not
+        # enumerated; the standard four cover the reported case.)
+        local _rl
+        for _rl in boot default sysinit shutdown; do
+            if rc-update show "$_rl" 2>/dev/null | grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)'; then
+                rc-update del A-Box-firewall "$_rl" >/dev/null 2>&1 || return 1
+            fi
+        done
+        for _rl in boot default sysinit shutdown; do
+            rc_update=$(rc-update show "$_rl" 2>/dev/null) || return 1
+            grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)' <<< "$rc_update" && return 1
+        done
         rm -f -- /etc/init.d/A-Box-firewall || return 1
         [[ ! -e /etc/init.d/A-Box-firewall && ! -L /etc/init.d/A-Box-firewall ]] || return 1
     fi

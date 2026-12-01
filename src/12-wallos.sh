@@ -4038,16 +4038,36 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
         msg "${RED}$(tr_msg wl_cf_not_running)${NC}"
         return 1
     fi
-    # R14-03: accept only the healthy codes (same allowlist as
-    # wallos_wait_healthy); a Cloudflare tunnel error (e.g. 530 Error
-    # 1033) means the tunnel is not connected even if cloudflared runs.
-    # Retry empty/000/5xx briefly: cloudflared can be running while the
-    # tunnel is still registering, so one immediate 530 is a race.
-    local _tries=0
+    # G9b-11: a bare status code proves nothing - any server (a foreign
+    # origin, a parked domain, a Cloudflare Access login page) answers
+    # 200. The probe must fetch the body and require the Wallos page
+    # marker, proving the public request reached THIS Wallos. The marker
+    # is the page title, verified against upstream ellite/Wallos:
+    # login.php, registration.php and includes/header.php (the logged-in
+    # dashboard) all carry "<title>Wallos - Subscription Tracker</title>"
+    # - it is the app's branding, not an invented HTML string. -L follows
+    # the app's own redirect (/ -> login.php / registration.php). curl's
+    # exit status is checked: a failed transfer never passes, even when
+    # it printed a code. An allowed code without the marker is a wrong
+    # origin, not a race, so it fails at once instead of retrying.
+    # Empty/000/5xx are retried briefly: cloudflared can be running
+    # while the tunnel is still registering, so one immediate 530 is a
+    # race. A Cloudflare Access redirect lands on an Access login page,
+    # which carries no Wallos marker and is therefore reported as "not
+    # Wallos", never as verified origin reachability.
+    local _tries=0 _resp='' _body=''
     while (( _tries < 6 )); do
-        _code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)
+        _resp=''
+        if ! _resp=$(curl -sS -L --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
+            sleep 2; _tries=$((_tries + 1)); continue
+        fi
+        _code="${_resp##*$'\n'}"
+        _body="${_resp%$'\n'*}"
         case "$_code" in
-            200|301|302|303|307|308) return 0 ;;
+            200|301|302|303|307|308)
+                if [[ "$_body" == *'Wallos - Subscription Tracker'* ]]; then return 0; fi
+                msg "${RED}The public URL https://${host}/ responded (HTTP ${_code}) but did not serve Wallos (no Wallos page found); the domain may point at a different server.${NC}"
+                return 1 ;;
             ''|000|5*) sleep 2; _tries=$((_tries + 1)); continue ;;
             *) break ;;
         esac

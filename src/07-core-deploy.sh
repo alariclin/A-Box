@@ -743,6 +743,11 @@ build_xray_config() {
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bx_chmod)"; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bx_commit)"; }
+    # N-2: record the mutation BEFORE the generated config commits.
+    # GPT review: direct assignment, not a helper call behind a
+    # redirection -- if opening /dev/null ever failed, the helper
+    # would never run and the gate would fail open.
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; die "$(tr_msg bx_commit)"; }
     umask "$_bx_umask"
 }
@@ -2657,6 +2662,10 @@ build_singbox_config() {
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bs2_chmod)"; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bs2_commit)"; }
+    # N-2: record the mutation BEFORE the generated config commits.
+    # GPT review: direct assignment, not a helper call behind a
+    # redirection (a failed redirection would fail the gate open).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; die "$(tr_msg bs2_commit)"; }
     umask "$_bs_umask"
 }
@@ -2807,6 +2816,10 @@ generate_self_signed_cert_atomically() {
 
     if [[ -e "$key" ]]; then key_bak="$tmp/key.old"; cp -a -- "$key" "$key_bak" || { rm -rf "$tmp"; return 1; }; fi
     if [[ -e "$cert" ]]; then cert_bak="$tmp/cert.old"; cp -a -- "$cert" "$cert_bak" || { rm -rf "$tmp"; return 1; }; fi
+    # N-2: record the mutation BEFORE the generated key/cert commit.
+    # GPT review: direct assignment (a helper behind a redirection
+    # would fail the gate open if the redirection ever failed).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$key_tmp" "$key" || { rm -rf "$tmp"; return 1; }
     if ! mv -f -- "$cert_tmp" "$cert"; then
         _cert_rb_fail=0
@@ -2873,6 +2886,10 @@ EOF_HY2
         return 1
     }
 
+    # N-2: record the mutation BEFORE the generated config commits.
+    # GPT review: direct assignment (a helper behind a redirection
+    # would fail the gate open if the redirection ever failed).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp" "$out" || {
         rm -f -- "$tmp"
         return 1
@@ -3361,6 +3378,11 @@ install_file_atomically() {
     # R7C8-01: before commit, a real staged-file sync failure must
     # fail the install. Unsupported sync options remain best-effort.
     _abox_sync_file "$staged" || { rm -f -- "$staged"; return 1; }
+    # N-2: record the mutation BEFORE the staged file commits, so a
+    # signal landing between this mark and the rename takes the
+    # conservative (mutated) rollback path. GPT review: direct
+    # assignment, not a helper call behind a redirection.
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$staged" "$dest" || { rm -f -- "$staged"; return 1; }
 
     # R10-F08-5: the replacement is committed. Return 0 means installed,
@@ -3449,6 +3471,10 @@ remove_core_family_force() {
     for path in "${paths[@]}"; do
         [[ -n "$path" ]] || continue
         [[ -e "$path" || -L "$path" ]] || continue
+        # N-2 (GPT 2a): mark only when a removal is actually about to
+        # happen. Marking before the loop armed the gate even when every
+        # family path was already absent (nothing removed).
+        ABOX_DEPLOY_TX_MUTATED=1
         rm -rf -- "$path" || failed=1
     done
     (( failed == 0 ))
@@ -3501,6 +3527,35 @@ _tx_arm_rollback_critical_section() {
     trap '_tx_record_terminate_request TERM 143' TERM
     ABOX_TX_IN_ROLLBACK=1
 }
+
+# N-2 (2026-12-01): mutation-phase gate. ABOX_DEPLOY_TX_MUTATED is 0
+# from begin until this transaction first changes live deployment
+# state (a target-family binary/config/unit/data path, or managed
+# service state). Every marking call below runs BEFORE the live change
+# it guards commits, so a signal landing between the mark and the
+# commit still takes the conservative (mutated) path. Pre-prompt
+# firewall preparation (residue_takeover_clear, clean_nat_rules,
+# clean_input_rules, save_firewall_rules) does NOT mark: it only
+# touches A-Box-owned rules the deploy itself recreates. The rollback
+# reads this flag in deployment_transaction_rollback_inner: an
+# unmutated transaction rolls back as a no-op, and the signal and EXIT
+# abort paths share that gate (both go through the inner function).
+# Marking is a direct assignment (`ABOX_DEPLOY_TX_MUTATED=1`) at each
+# call site, never a helper call behind a redirection: if opening
+# /dev/null ever failed, the helper would never run and the gate would
+# fail open (GPT review). A direct assignment cannot fail and needs no
+# helper to exist, so extraction fixtures that lift a single function
+# keep working.
+ABOX_DEPLOY_TX_MUTATED=0
+# N-2 (A2): provenance for the no-op gate. Set to 1 only by
+# begin_deployment_transaction, in this process. A rollback that
+# reaches inner without a begin -- the manual restore
+# (restore_from_backup) and hand-constructed extraction fixtures
+# (fx-restore-shortcut-d7) set ACTIVE=1 themselves -- must take the
+# full path: their flag is meaningless (no marked primitive ever ran
+# under a begin), and no-op'ing them would report success while live
+# state is half-destroyed.
+ABOX_DEPLOY_TX_BEGUN=0
 
 deployment_transaction_signal_abort() {
     local signal="$1" code=1
@@ -4334,6 +4389,46 @@ deployment_transaction_rollback_inner() {
     ABOX_DEPLOY_TX_ACTIVE=0
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DIE_HOOK=''
+    # N-2: unmutated transaction -- the rollback is a no-op. The signal
+    # and EXIT abort paths share this gate (both arrive here), and a
+    # serial retry never reaches it: an unmutated rollback always
+    # completes, so no resume context for it can exist (RESUMING is
+    # excluded above for that reason). Nothing is stopped, no firewall
+    # rule is cleaned, no family is removed, and the backup is never
+    # touched: the live deployment the transaction never changed stays
+    # exactly as it was. The state file still records the no-op and the
+    # terminal `rollback: complete` line, so a later idle call sees a
+    # completed rollback, never an unresolved one.
+    # N-2 (A2): the gate needs begin provenance as well as the flag.
+    # Without BEGUN, a hand-constructed transaction (manual restore,
+    # extraction fixture) that never ran a marked primitive would also
+    # no-op -- and report success -- while its restore is failing.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" != 1 && "${ABOX_DEPLOY_TX_MUTATED:-0}" != 1 && "${ABOX_DEPLOY_TX_BEGUN:-0}" == 1 ]]; then
+        msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
+        {
+            printf 'rollback: noop (unmutated)\n'
+            printf 'rollback: complete\n'
+        } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+        if [[ -n "$tx_tmp" ]]; then
+            rm -rf -- "$tx_tmp" 2>/dev/null || true
+        fi
+        if [[ -n "$tx_ephemeral_dir" && "$tx_ephemeral_dir" == /run/A-Box-uninstall-tx.* && "$tx_ephemeral_dir" != /run/ ]]; then
+            rm -rf -- "$tx_ephemeral_dir" 2>/dev/null || true
+        fi
+        ABOX_DEPLOY_TX_TARGETS=''
+        ABOX_DEPLOY_TX_REASON=''
+        ABOX_DEPLOY_TX_BACKUP=''
+        ABOX_DEPLOY_TX_TMP=''
+        ABOX_DEPLOY_TX_BACKUP_DIR=''
+        ABOX_DEPLOY_TX_KEY_FILE=''
+        ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
+        ABOX_DEPLOY_TX_OWNER=''
+        ABOX_DEPLOY_TX_RESUMING=0
+        ABOX_DEPLOY_TX_MUTATED=0
+        ABOX_DEPLOY_TX_BEGUN=0
+        standalone_preserve_cleanup
+        return 0
+    fi
     msg "${YELLOW}[!] ${reason} failed; restoring the exact pre-operation snapshot.${NC}"
 
     # SYD-B E14 + R4C8-03: pre-verify the backup BEFORE stopping
@@ -4484,6 +4579,7 @@ deployment_transaction_rollback_inner() {
     ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DEPLOY_TX_RESUMING=0
+    ABOX_DEPLOY_TX_BEGUN=0
     # Carbon H-11(4): a deploy that reached rollback may have left a
     # preserve snapshot behind; reap it now that the pre-operation
     # state is restored (diagnostics copy first, then remove).
@@ -4631,6 +4727,8 @@ begin_deployment_transaction() {
     ABOX_DEPLOY_TX_ID="tx-${BASHPID}-$(date +%s 2>/dev/null || printf '0')"
     ABOX_DEPLOY_TX_RETRY_COUNT=0
     ABOX_DEPLOY_TX_RESUMING=0
+    ABOX_DEPLOY_TX_MUTATED=0
+    ABOX_DEPLOY_TX_BEGUN=0
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0
@@ -4647,6 +4745,7 @@ begin_deployment_transaction() {
     deployment_transaction_snapshot_services_state "$ABOX_LAST_BACKUP" || return 1
     ABOX_DEPLOY_TX_BACKUP_DIR="$backup_dir"
     ABOX_DEPLOY_TX_ACTIVE=1
+    ABOX_DEPLOY_TX_BEGUN=1
     ABOX_DEPLOY_TX_REASON="$reason"
     ABOX_DEPLOY_TX_TARGETS="$*"
     ABOX_DEPLOY_TX_BACKUP="$ABOX_LAST_BACKUP"
@@ -4716,6 +4815,8 @@ commit_deployment_transaction() {
     ABOX_DEPLOY_TX_ID=''
     ABOX_DEPLOY_TX_RETRY_COUNT=0
     ABOX_DEPLOY_TX_RESUMING=0
+    ABOX_DEPLOY_TX_MUTATED=0
+    ABOX_DEPLOY_TX_BEGUN=0
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0

@@ -7120,16 +7120,38 @@ _wallos_manual_rollback() {
         msg "${YELLOW}$i. $v${NC}"
         i=$((i + 1))
     done
+    # G9b-19: the prompt suffix depends on whether a default exists.
+    # With no default (_rb_no_default==1) an empty input is rejected
+    # below, so the prompt must not promise an Enter default: it
+    # explicitly asks for a number instead (the choice is still
+    # confirmed afterwards via wl_rb_confirm_target). With a default,
+    # the Enter-default wording is kept byte-identical to before.
     local prompt
     case "${ABOX_LANG:-zh}" in
-        en) prompt="Select version to roll back to [1-${#versions[@]}] (Enter=1): " ;;
-        ru) prompt="Выберите версию для отката [1-${#versions[@]}] (Enter=1): " ;;
-        fa) prompt="نسخه برای بازگشت انتخاب کنید [1-${#versions[@]}] (Enter=1): " ;;
-        zh-tw) prompt="選擇要回滾的版本 [1-${#versions[@]}]（回車=1）： " ;;
-        ja)
-            prompt="ロールバックするバージョンを選択してください [1-${#versions[@]}]（Enter=1）: " ;;
-        *) prompt="选择要回滚的版本 [1-${#versions[@]}]（回车=1）： " ;;
+        en) prompt="Select version to roll back to [1-${#versions[@]}]" ;;
+        ru) prompt="Выберите версию для отката [1-${#versions[@]}]" ;;
+        fa) prompt="نسخه برای بازگشت انتخاب کنید [1-${#versions[@]}]" ;;
+        zh-tw) prompt="選擇要回滾的版本 [1-${#versions[@]}]" ;;
+        ja) prompt="ロールバックするバージョンを選択してください [1-${#versions[@]}]" ;;
+        *) prompt="选择要回滚的版本 [1-${#versions[@]}]" ;;
     esac
+    if (( _rb_no_default == 1 )); then
+        case "${ABOX_LANG:-zh}" in
+            en) prompt+=" (no default -- type a number): " ;;
+            ru) prompt+=" (по умолчанию нет — введите номер): " ;;
+            fa) prompt+=" (پیش‌فرض نیست — عدد وارد کنید): " ;;
+            zh-tw) prompt+="（無預設，請輸入編號）： " ;;
+            ja) prompt+="（デフォルトなし — 番号を入力してください）: " ;;
+            *) prompt+="（无默认，请手动输入编号）： " ;;
+        esac
+    else
+        case "${ABOX_LANG:-zh}" in
+            en|ru|fa) prompt+=" (Enter=1): " ;;
+            zh-tw) prompt+="（回車=1）： " ;;
+            ja) prompt+="（Enter=1）: " ;;
+            *) prompt+="（回车=1）： " ;;
+        esac
+    fi
     read -r -p "$prompt" sel || return 1
     sel=$(normalize_fa_ar_digits "${sel:-}")
     if (( _rb_no_default == 1 )) && [[ -z "$sel" ]]; then

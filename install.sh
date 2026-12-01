@@ -40560,6 +40560,17 @@ argo_update_cloudflared() {
     # Commit the target BEFORE swapping the binary; a failed commit aborts
     # with the old binary still in place.
     _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_upa_latest")"; }
+    # G4-04 (arb-B): persist the restart intent BEFORE swapping the
+    # binary. If the process is killed between the swap and the
+    # post-swap pre-record below, the next already-current upa still
+    # finds this record and retries the restarts instead of silently
+    # running the old binary forever. A save that fails refuses the
+    # update with the OLD binary still in place -- never swap first
+    # and record later.
+    _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
+    if ! _cf_restart_pending_save; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"
+    fi
     install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
     touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$_upa_tmp"

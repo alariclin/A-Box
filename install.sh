@@ -1600,8 +1600,17 @@ normalize_lang() {
 }
 
 tr_msg() {
-    local key="$1"
-    case "${ABOX_LANG:-zh}:$key" in
+    local key="$1" _lang="${ABOX_LANG:-zh}"
+    # G11n-1: only the six canonical codes have table arms; anything else
+    # (misspelling, case variant, region code) used to fall through to
+    # the catch-all and echo the raw key for every message. Fall back to
+    # zh. Alias resolution stays with normalize_lang/detect_lang at the
+    # config entry; this function's contract is canonical codes only.
+    case "$_lang" in
+        zh|zh-tw|en|ja|ru|fa) ;;
+        *) _lang='zh' ;;
+    esac
+    case "$_lang:$key" in
         zh:pi_bad_domain) echo '域名格式非法：%s' ;;
         en:pi_bad_domain) echo 'Invalid domain format: %s' ;;
         ru:pi_bad_domain) echo 'Недопустимый формат домена: %s' ;;
@@ -13164,7 +13173,7 @@ tr_msg() {
         fa:mi_anycast) echo 'Anycast' ;;
         zh-tw:mi_anycast) echo '任播' ;;
         ja:mi_anycast) echo 'Anycast' ;;
-        *) echo "$key" ;;
+        *) printf '%s\n' "$key" ;;
     esac
 }
 
@@ -13237,12 +13246,25 @@ confirm_yes_no() {
 }
 
 detect_lang() {
+    local _raw=''
     if [[ -n "${ABOX_LANG_OVERRIDE:-}" ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG_OVERRIDE")
+        _raw="$ABOX_LANG_OVERRIDE"
     elif [[ -n "${ABOX_LANG:-}" && "${ABOX_LANG:-}" != 'zh' ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG")
+        _raw="$ABOX_LANG"
     elif [[ -r "$LANG_FILE" ]]; then
-        ABOX_LANG=$(normalize_lang "$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)")
+        _raw="$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)"
+    fi
+    if [[ -n "$_raw" ]]; then
+        ABOX_LANG=$(normalize_lang "$_raw")
+        # G11n-1: an unrecognised code falls back to zh; say so once.
+        # (Only the zh aliases are listed here: any other raw value
+        # that normalises to zh is, by construction, unrecognised.)
+        if [[ "$ABOX_LANG" == 'zh' ]]; then
+            case "$_raw" in
+                zh|zh_CN|zh-CN|cn|CN|中文) ;;
+                *) printf '%s\n' "A-Box: unsupported language '$_raw'; falling back to zh." >&2 ;;
+            esac
+        fi
     else
         ABOX_LANG='zh'
     fi
@@ -46780,7 +46802,13 @@ core_family_unit_registered() {
 # unverified and is never touched.
 _core_exe_and_config() {
     case "$1" in
-        xray) printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
+        xray)
+            # C-1 self-test only: a fake core under the test temp dir
+            # must match by its own path, never by the production path.
+            # Honoured only when the self-test sets ABOX_C1_FAKE_XRAY
+            # for its helper invocations; unset everywhere else.
+            if [[ -n "${ABOX_C1_FAKE_XRAY:-}" ]]; then printf '%s\n%s\n' "$ABOX_C1_FAKE_XRAY" /usr/local/etc/xray/config.json; return 0; fi
+            printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
         *) return 1 ;;
@@ -52749,7 +52777,13 @@ core_family_unit_registered() {
 
 _core_exe_and_config() {
     case "$1" in
-        xray) printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
+        xray)
+            # C-1 self-test only: a fake core under the test temp dir
+            # must match by its own path, never by the production path.
+            # Honoured only when the self-test sets ABOX_C1_FAKE_XRAY
+            # for its helper invocations; unset everywhere else.
+            if [[ -n "${ABOX_C1_FAKE_XRAY:-}" ]]; then printf '%s\n%s\n' "$ABOX_C1_FAKE_XRAY" /usr/local/etc/xray/config.json; return 0; fi
+            printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
         *) return 1 ;;
@@ -83339,7 +83373,10 @@ run_self_tests() {
     # shellcheck disable=SC2064 # expand the %q-quoted absolute path when the trap is registered
     trap "rm -rf -- $selftest_tmp_quoted" EXIT
     selftest_cleanup() {
-        rm -rf -- "$tmp"
+        # G10b-8: a failed temp-dir removal must be reported, not
+        # swallowed: the dir can hold test private-key material.
+        local _cleanup_rc=0
+        rm -rf -- "$tmp" || _cleanup_rc=1
         trap - EXIT
         if [[ -n "$selftest_prev_exit_trap" ]]; then
             eval "$selftest_prev_exit_trap" || true
@@ -83351,7 +83388,7 @@ run_self_tests() {
         else
             unset ABOX_XRAY_VERSION_PROBE_SKIP
         fi
-        return 0
+        return "$_cleanup_rc"
     }
     selftest_abox_signature() {
         if [[ ! -e /etc/ddr && ! -L /etc/ddr ]]; then
@@ -86820,22 +86857,6 @@ PY_SELFTEST_YAML
     ! grep -Eq 'mapfile -t rules < <\(\"\$cmd\" -w -S INPUT|done < <\(\"\$cmd\" -w -S INPUT' "$0" || { echo 'FAIL: firewall reorder must propagate iptables -S failure'; failures=$((failures + 1)); }
     grep -Fq 'ABOX_DEPLOY_TX_BACKUP_DIR="$uninstall_tx_dir"' "$source_body_file" || { echo 'FAIL: full uninstall rollback must use an external transaction backup'; failures=$((failures + 1)); }
     grep -Fq 'backup_auth_verify_with_key_file "$_rbc" "${_rbc}.hmac" "$key_file"' "$source_body_file" || { echo 'FAIL: rollback external transaction key verification missing'; failures=$((failures + 1)); }
-    if (( EUID == 0 )); then
-        local post_abox_sig='' post_abox_exists=0
-        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
-        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); }
-        # The signature is two lines: the whole-tree hash (users.d
-        # content/mtime excluded, see selftest_abox_signature) plus
-        # the users.d relative-path-set hash. Known residual race: a
-        # USERGUARD tick firing a real quota/expiry transition mid-run
-        # can still rewrite .env/desired/subscription via users_sync;
-        # the steady-state tick (registry rewrite only) is excluded.
-        if (( post_abox_exists != real_abox_exists )); then
-            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
-        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
-            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
-        fi
-    fi
     ! grep -Fq "asn_cache='/tmp'" "$source_body_file" || { echo 'FAIL: ASN cache must never fall back to shared /tmp'; failures=$((failures + 1)); }
     ! grep -Eq 'mktemp -d /tmp/A-Box-asn-cache\.XXXXXX.*\|\|[[:space:]]*asn_cache=.*/tmp' "$source_body_file" || { echo 'FAIL: ASN cache mktemp failure must not fall back to shared /tmp'; failures=$((failures + 1)); }
     ! grep -Fq 'used=$(month_bytes "$iface" "${TRAFFIC_LIMIT_MODE:-total}") || exit 0' "$source_body_file" || { echo 'FAIL: traffic measurement failure must not fail open'; failures=$((failures + 1)); }
@@ -86872,7 +86893,7 @@ PY_SELFTEST_YAML
     # /usr/bin/sleep and dropping the config token; the trailing `:`
     # forces a fork so the bash copy stays alive with exe + config argv.
     local _c1_tmp='' _c1_pid='' _c1_fake=0 _c1_out='' _c1_rc=0 _c1_bash=''
-    _c1_tmp=$(mktemp -d /tmp/A-Box-c1-selftest.XXXXXX) || { echo 'FAIL: C-1 self-test temp dir creation failed'; failures=$((failures + 1)); }
+    _c1_tmp=$(mktemp -d "$tmp/A-Box-c1-selftest.XXXXXX") || { echo 'FAIL: C-1 self-test temp dir creation failed'; failures=$((failures + 1)); }
     if [[ -n "$_c1_tmp" ]]; then
         : > "$_c1_tmp/traffic_fns.sh"
         for _sf in managed_unit_path owned force_stop_owned_openrc core_family_unit_registered _core_exe_and_config _cmdline_has_arg core_process_matches find_core_residual_pid stop_core_residual_process stop_owned systemd_available pid_exe_matches proc_starttime _manifest_rows_valid; do
@@ -86898,35 +86919,35 @@ PY_SELFTEST_YAML
         bash -c 'source "$0"; _manifest_rows_valid "$1"' "$_c1_tmp/traffic_fns.sh" "$_c1_tmp/does-not-exist" 2>/dev/null && { echo 'FAIL: C-1 traffic _manifest_rows_valid must fail on a missing file'; failures=$((failures + 1)); } || true
         bash -c 'source "$0"; systemd_available' "$_c1_tmp/traffic_fns.sh" 2>/dev/null; _c1_rc=$?; (( _c1_rc == 0 || _c1_rc == 1 )) || { echo 'FAIL: C-1 traffic systemd_available must return 0/1, not 127'; failures=$((failures + 1)); }
         _c1_bash=$(command -v bash 2>/dev/null || true)
-        if (( EUID == 0 )) && [[ -n "$_c1_bash" && -d /usr/local/bin && -w /usr/local/bin && ! -e /usr/local/bin/xray ]]; then
-            cp -f "$_c1_bash" /usr/local/bin/xray || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
-            if [[ -e /usr/local/bin/xray ]]; then
+        if (( EUID == 0 )) && [[ -n "$_c1_bash" ]]; then
+            cp -f "$_c1_bash" "$_c1_tmp/xray" || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
+            if [[ -e "$_c1_tmp/xray" ]]; then
                 _c1_fake=1
-                /usr/local/bin/xray -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
-                bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
-                _c1_out=$(bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
+                _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 traffic find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
-                bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
                 if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                /usr/local/bin/xray -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
-                bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
-                _c1_out=$(bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
+                _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 main find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
-                bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
                 if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                rm -f /usr/local/bin/xray
+                rm -f "$_c1_tmp/xray"
                 _c1_fake=0
             fi
         fi
-        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && { kill -KILL "$_c1_pid" 2>/dev/null || true; wait "$_c1_pid" 2>/dev/null || true; }; rm -f /usr/local/bin/xray; fi
+        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && { kill -KILL "$_c1_pid" 2>/dev/null || true; wait "$_c1_pid" 2>/dev/null || true; }; rm -f "$_c1_tmp/xray"; fi
         rm -rf "$_c1_tmp"
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }
@@ -87103,8 +87124,14 @@ PY_MOUNTINFO_DECODE_CONSISTENCY
         (
             _saved_lock_fallback="$LOCK_FALLBACK_DIR"
             LOCK_FALLBACK_DIR="$tmp/.A-Box-fallback-lock-regression"
-            chown() { return 42; }
-            ! acquire_fallback_runtime_lock
+            # G10b-7: the old shape (`! acquire` + path check as two
+            # unchained statements) let a wrongly-succeeding acquire
+            # pass, and never proved the injected chown failure fired.
+            # Assert all three: acquire fails, the injection fired, and
+            # no lock dir remains.
+            chown() { : > "$tmp/.A-Box-fallback-lock-chown-called"; return 42; }
+            acquire_fallback_runtime_lock && exit 1
+            [[ -e "$tmp/.A-Box-fallback-lock-chown-called" ]] || exit 1
             [[ ! -e "$LOCK_FALLBACK_DIR" && ! -L "$LOCK_FALLBACK_DIR" ]]
         ) || { echo 'FAIL: fallback runtime lock failure must clean newly created lock directory'; failures=$((failures + 1)); }
     fi
@@ -87770,6 +87797,17 @@ EOF_W2F1
         [[ -z "$_w2_env" ]] || { echo 'FAIL: W2-FAIL-1 VLESS_PORT must clear when no Vision inbound remains (Hy2 alone must not keep it)'; failures=$((failures + 1)); }
         _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
         [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: W2-FAIL-1 XHTTP_PORT must survive while XHTTP lives'; failures=$((failures + 1)); }
+        # G10b-6: assert every surviving field on the sync product, not
+        # just the two the old block checked -- a sync that wrongly
+        # drops SS_PORT or a Hy2 var used to pass unnoticed.
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: W2-FAIL-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_BASE_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_BASE_PORT must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_MONITOR_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_MONITOR_PORT must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_URI_PORTS=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_URI_PORTS must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
         # O-1 (2026-11-27): official hop writes `listen: :20000-25000`
         # in the Hysteria YAML while HY2_BASE_PORT stays 443, so the
         # Vision delete must not clear it (the menu would show
@@ -87792,8 +87830,28 @@ EOF_W2F1
         [[ "$_w2_env" == '443' ]] || { echo 'FAIL: O-1 HY2_BASE_PORT must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
         _w2_env=$(sed -n 's/^VLESS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
         [[ -z "$_w2_env" ]] || { echo 'FAIL: O-1 VLESS_PORT must still clear on Vision delete (official hop)'; failures=$((failures + 1)); }
+        # G10b-6: same direct-product assertions in hop mode.
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: O-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: O-1 XHTTP_PORT must survive a Vision delete while XHTTP lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_MONITOR_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '20000' ]] || { echo 'FAIL: O-1 HY2_MONITOR_PORT must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_URI_PORTS=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '20000-25000' ]] || { echo 'FAIL: O-1 HY2_URI_PORTS must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
         printf 'listen: :443\n' > "$_w2d/hy2.yaml"
-        printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT=""\nXHTTP_PORT="8443"\nSS_PORT="2053"\nHY2_BASE_PORT="443"\nHY2_MONITOR_PORT="443"\nHY2_URI_PORTS="443"\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+        # G10b-6: never hand-write the expected post-sync state before
+        # the coverage check -- restore the PRE-sync fixture and let the
+        # syncer produce the state under test, then assert the surviving
+        # fields on that product before checking coverage against it.
+        printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT="443"\nXHTTP_PORT="8443"\nSS_PORT="2053"\nHY2_BASE_PORT="443"\nHY2_MONITOR_PORT="443"\nHY2_URI_PORTS="443"\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 sync after Vision delete (restore)'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^VLESS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ -z "$_w2_env" ]] || { echo 'FAIL: W2-FAIL-1 VLESS_PORT must clear when no Vision inbound remains (Hy2 alone must not keep it)'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: W2-FAIL-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: W2-FAIL-1 XHTTP_PORT must survive a Vision delete while XHTTP lives'; failures=$((failures + 1)); }
         _xrc_config_has_expected_data_inbound "$_w2d/xray.json" 2>/dev/null; _w2_cov=$?
         (( _w2_cov == 0 )) || { echo 'FAIL: W2-FAIL-1 coverage must pass after Vision delete (else the probe restores)'; failures=$((failures + 1)); }
         # Delete the remaining xray inbounds: every xray var clears
@@ -88040,13 +88098,39 @@ EOF_L2
         g2_func_contains clear_all_protocols '_clear_stale_nonport_env_vars' || { echo 'FAIL: L2 clear_all_protocols must call the non-port cleanup'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_l2_old_slot"; ABOX_DIR="$_l2_old_dir"; ABOX_ENV="$_l2_old_env"; ABOX_SB_CFG="$_l2_old_sb"; ABOX_HY2_CFG="$_l2_old_hy2"
     }
+    # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
+    # anything the later ~1200 lines of cases wrote to the live directory
+    # went undetected. Compare only after every case has run, on both the
+    # success and the failure path (this block sits before the verdict).
+    if (( EUID == 0 )); then
+        local post_abox_sig='' post_abox_exists=0
+        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
+        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); }
+        # The signature is two lines: the whole-tree hash (users.d
+        # content/mtime excluded, see selftest_abox_signature) plus
+        # the users.d relative-path-set hash. Known residual race: a
+        # USERGUARD tick firing a real quota/expiry transition mid-run
+        # can still rewrite .env/desired/subscription via users_sync;
+        # the steady-state tick (registry rewrite only) is excluded.
+        if (( post_abox_exists != real_abox_exists )); then
+            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
+        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
+            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
+        fi
+    fi
     if (( failures > 0 )); then
         echo "SELF_TEST_FAILED=$failures"
         selftest_cleanup
         return 1
     fi
+    # G10b-8: the verdict must follow cleanup, not precede it: a failed
+    # cleanup (e.g. an undeletable temp file holding test key material)
+    # turns the run into a failure instead of printing SELF_TEST_OK.
+    if ! selftest_cleanup; then
+        echo 'SELF_TEST_FAILED=selftest_cleanup'
+        return 1
+    fi
     echo 'SELF_TEST_OK'
-    selftest_cleanup
     return 0
 }
 
@@ -88130,15 +88214,19 @@ main_loop() {
         local STATUS_STR='' CUR_MODE='' choice
         # Portable epoch seconds: EPOCHSECONDS is Bash 5.0+ only and
         # this script supports Bash 4.4 (Rocky/Alma 8) under set -u.
-        local _ml_now=0
-        _ml_now=$(date +%s 2>/dev/null || printf '0')
-        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now=0
+        local _ml_now=0 _ml_now_ok=1
+        _ml_now=$(date +%s 2>/dev/null) || _ml_now_ok=0
+        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now_ok=0
         # U237: a backwards clock jump makes the age negative (< 5),
         # so the stale cache would be reused until the old timestamp
         # plus five seconds; a negative age forces a rebuild instead.
-        if [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
+        # G10b-4: a failed clock read must not masquerade as epoch 0 (a
+        # plausible timestamp that pins the cache forever: age 0 never
+        # reaches 5 s). On failure bypass the cache and never store 0.
+        if (( _ml_now_ok == 0 )) || [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
             STATUS_STR=$(build_status_str)
-            _ABOX_STATUS_CACHE="$STATUS_STR"; _ABOX_STATUS_TS=$_ml_now
+            _ABOX_STATUS_CACHE="$STATUS_STR"
+            if (( _ml_now_ok == 1 )); then _ABOX_STATUS_TS=$_ml_now; fi
         else
             STATUS_STR="$_ABOX_STATUS_CACHE"
         fi

@@ -2793,11 +2793,78 @@ core_expected_listen_ports() {
     esac
 }
 
+# G10a-03: expected listeners as proto/address/port triples, plus
+# unix/<path> (same shapes as core_expected_listen_ports, with the
+# listen address added). core_ports_listening matches the full
+# (address, port) pair and the owning process name against these;
+# the bare proto/port list cannot tell a foreign listener on another
+# address (or another process on the same port) from the core's own.
+# Address defaults mirror the binaries: xray binds 0.0.0.0 when
+# listen is omitted, sing-box binds 127.0.0.1 (verified against the
+# pinned sing-box 1.14.4 binary), hysteria defaults to :443 (all
+# interfaces). Brackets are stripped so "[::1]" and "::1" compare
+# equal. A listen that is a Unix path (or "@abstract") with a port
+# is not a TCP/UDP listener: only the unix target is emitted (the
+# bare-port enumerator used to emit tcp/<port> for that contradictory
+# shape, which could only fail the health check).
+core_expected_listen_targets() {
+    local core="$1" cfg="$2"
+    case "$core" in
+        xray)
+            # XRAY-API: exclude the loopback-only gRPC control plane (tag "api")
+            # from data-plane health checks; it is infrastructure, not a service port.
+            # U228: xray socks listens on UDP only when settings.udp
+            # is true (absent/false means TCP-only).
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "0.0.0.0" end); def protos: (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif .protocol == "socks" then (if .settings.udp == true then ["tcp","udp"] else ["tcp"] end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif (.streamSettings.network // "tcp") == "kcp" or (.streamSettings.network // "tcp") == "quic" then ["udp"] else ["tcp"] end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | protos[] as $pr | "\($pr)/\(addr)/\(.port | norm)") , (.inbounds[]? | select(.port == null and (.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
+            ;;
+        singbox)
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "127.0.0.1" end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then ["udp"] elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) elif .type == "socks" or .type == "mixed" then ["tcp"] elif .type == "direct" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) else ["tcp"] end) as $prs | $prs[] as $pr | "\($pr)/\(addr)/\(.listen_port | norm)"' 2>/dev/null
+            ;;
+        hysteria)
+            # Hysteria 2 config uses listen: :PORT (or [::]:PORT, or host:PORT).
+            # Top-level listen only (nested keys ignored); quoted keys accepted; default udp/0.0.0.0/443 when absent.
+            awk '
+                {
+                    k=$0; gsub(/["'"'"'"]/, "", k)
+                    if ($0 !~ /^[ \t]/ && k ~ /^listen:/) {
+                        found=1
+                        v=k; sub(/^listen:[ \t\r]*/, "", v); sub(/[ \t\r#].*$/, "", v)
+                        # Port is after the last ":"; host is before it.
+                        p=v; sub(/^.*:/, "", p)
+                        h=v; sub(/:[^:]*$/, "", h)
+                        gsub(/\[|\]/, "", h)
+                        # C-01: Port ranges like :20000-25000 must use FIRST port, not concat to 2000025000.
+                        sub(/-.*$/, "", p)
+                        gsub(/[^0-9]/, "", p)
+                        # 08d-03: normalize a leading-zero port (Hysteria
+                        # accepts listen: :0443) to decimal, so it does
+                        # not reach ss matching as udp/0443 (ss shows
+                        # :443). The empty check stays on the string form.
+                        if (p != "") { p = p + 0; if (h == "") h = "0.0.0.0"; print "udp/" h "/" p }
+                    }
+                }
+                END { if (!found) print "udp/0.0.0.0/443" }
+            ' "$cfg" 2>/dev/null
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 core_ports_listening() {
     local core="$1" cfg="$2" spec proto port flags any=0
     local -a checks=()
-    local lo hi p enum_out enum_rc
-    enum_out=$(core_expected_listen_ports "$core" "$cfg" 2>/dev/null); enum_rc=$?
+    local lo hi p enum_out enum_rc addr rest
+    # G10a-03: process names ss -p may report for this core's
+    # listeners (xray-latest is the same family under its own
+    # service/binary). A listener owned by any other process never
+    # counts, even on the right port.
+    local _names=''
+    case "$core" in
+        xray) _names='xray|xray-latest' ;;
+        singbox) _names='sing-box' ;;
+        hysteria) _names='hysteria' ;;
+    esac
+    enum_out=$(core_expected_listen_targets "$core" "$cfg" 2>/dev/null); enum_rc=$?
     if (( enum_rc != 0 )); then
         msg "${RED}[!] $(tprintf core_ports_listening_enum_failed "${core}" "${cfg}")${NC}"
         return 1
@@ -2805,37 +2872,48 @@ core_ports_listening() {
     while IFS= read -r spec; do
         if [[ "$spec" =~ ^unix/(.+)$ ]]; then
             checks+=("$spec")
-        elif [[ "$spec" =~ ^(tcp|udp)/([0-9]+)-([0-9]+)$ ]]; then
+        elif [[ "$spec" =~ ^(tcp|udp)/([^/]+)/([0-9]+)-([0-9]+)$ ]]; then
             # R4C16-03: expand a range spec to single-port entries so it
             # is probed instead of skipped (a range-only inbound no longer
             # yields any=0, and a failing port inside a range is caught).
             # A reversed range yields no entries (the for loop is skipped).
             # 08d-03: 10# so a leading-zero bound (0443) is decimal 443,
             # not octal 291 in arithmetic context.
-            proto="${BASH_REMATCH[1]}"; lo=$((10#${BASH_REMATCH[2]})); hi=$((10#${BASH_REMATCH[3]}))
-            for ((p=lo; p<=hi; p++)); do checks+=("$proto/$p"); done
-        elif [[ "$spec" =~ ^(tcp|udp)/([0-9]+)$ ]]; then
+            proto="${BASH_REMATCH[1]}"; addr="${BASH_REMATCH[2]}"; lo=$((10#${BASH_REMATCH[3]})); hi=$((10#${BASH_REMATCH[4]}))
+            for ((p=lo; p<=hi; p++)); do checks+=("$proto/$addr/$p"); done
+        elif [[ "$spec" =~ ^(tcp|udp)/([^/]+)/([0-9]+)$ ]]; then
             # 08d-03: normalize a leading-zero spec (udp/0443) to
             # decimal here too, so the ss match below sees :443.
-            checks+=("${BASH_REMATCH[1]}/$((10#${BASH_REMATCH[2]}))")
+            checks+=("${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/$((10#${BASH_REMATCH[3]}))")
         fi
     done < <(printf '%s\n' "$enum_out" | awk '!seen[$0]++')
     for spec in "${checks[@]}"; do
         if [[ "$spec" == unix/* ]]; then
             sockpath="${spec#unix/}"
             any=1
-            if ! ss -H -lnx 2>/dev/null | awk -v p="$sockpath" '$5 == p {found=1} END{exit !found}'; then
+            # G10a-03: the socket path alone does not prove ownership;
+            # the users:((...)) process list must name this core's
+            # binary. A line without users:(...) (no -p data) cannot
+            # prove ownership and does not count (fail closed).
+            if ! ss -H -lnx 2>/dev/null | awk -v p="$sockpath" -v names="$_names" '$5 == p { u = index($0, "users:((\""); if (u > 0 && match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
                 msg "${RED}[!] $(tprintf core_ports_listening_unix_not_listening "${core}" "${sockpath}")${NC}"
                 return 1
             fi
             continue
         fi
-        proto="${spec%%/*}"; port="${spec##*/}"
+        proto="${spec%%/*}"; rest="${spec#*/}"; addr="${rest%/*}"; port="${rest##*/}"
         any=1
         [[ "$proto" == tcp ]] && flags='-H -lntp' || flags='-H -lnup'
-        # Single-protocol ss omits the Netid column, so Local Address:Port is $4.
+        # G10a-03: match the full (address, port) pair AND the owning
+        # process. A port-only suffix match lets a foreign process on
+        # another address (e.g. nginx on 127.0.0.1:443) satisfy the
+        # check for an expected 0.0.0.0:443 listener, and a foreign
+        # process on the same address:port would satisfy it too.
+        # Single-protocol ss omits the Netid column, so Local
+        # Address:Port is $4. A line without users:(...) (no -p data)
+        # cannot prove ownership and does not count (fail closed).
         # shellcheck disable=SC2086
-        if ! ss $flags 2>/dev/null | awk -v p=":${port}" '$4 ~ p"$" {found=1} END{exit !found}'; then
+        if ! ss $flags 2>/dev/null | awk -v addr="$addr" -v port="$port" -v names="$_names" '{ local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next; aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa); if (aa != addr) next; u = index($0, "users:((\""); if (u == 0) next; if (match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
             msg "${RED}[!] $(tprintf core_ports_listening_port_not_listening "${core}" "${port}" "${proto}")${NC}"
             return 1
         fi

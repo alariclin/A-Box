@@ -13197,7 +13197,7 @@ tr_msg() {
         fa:mi_anycast) echo 'Anycast' ;;
         zh-tw:mi_anycast) echo '任播' ;;
         ja:mi_anycast) echo 'Anycast' ;;
-        *) printf '%s\n' "WARNING: tr_msg: unknown key '$key' (lang ${ABOX_LANG:-zh})" >&2; echo "$key" ;;
+        *) printf '%s\n' "WARNING: tr_msg: unknown key '$key' (lang ${ABOX_LANG:-zh})" >&2; printf '%s\n' "$key" ;;
     esac
 }
 

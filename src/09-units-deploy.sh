@@ -1011,25 +1011,41 @@ sync_ss_whitelist_ip_to_env() {
         printf '[A-Box] WARNING: iptables query failed, not syncing whitelist to .env: %s\n' "$ipt_output" >&2
         return 1
     fi
-    ips=$(awk -v port="$SS_PORT" '
+    # Audit 20261201 G6-9: the extraction pipeline's exit status must
+    # be checked. The old `$(awk | sort | tr)` reported only tr's
+    # status, so a failed awk produced an empty list and the function
+    # still wrote SS_WHITELIST_IP='' -- silently dropping the whole
+    # whitelist. pipefail inside the substitution subshell (same
+    # pattern as _remove_inbounds_from_config) makes any stage's
+    # failure fail the substitution; on failure warn and return 1
+    # without touching .env. A successful extraction with no matching
+    # rules still yields an empty list, which is a genuine empty
+    # whitelist and is written as before.
+    ips=$(set -o pipefail; awk -v port="$SS_PORT" '
         $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
             for (i = 1; i < NF; i++) {
                 if ($i == "-s") { sub(/\/32$/, "", $(i+1)); print $(i+1) }
             }
         }
-    ' <<< "$ipt_output" | LC_ALL=C sort -u | tr '\n' ' ')
+    ' <<< "$ipt_output" | LC_ALL=C sort -u | tr '\n' ' ') || {
+        printf '[A-Box] WARNING: whitelist extraction failed, not syncing whitelist to .env\n' >&2
+        return 1
+    }
     if host_has_usable_ipv6 && ip6tables_usable; then
         if ! ip6_output=$(_iptables_q "$IPT6" -S INPUT 2>&1); then
             printf '[A-Box] WARNING: ip6tables query failed, not syncing whitelist to .env: %s\n' "$ip6_output" >&2
             return 1
         fi
-        v6ips=$(awk -v port="$SS_PORT" '
+        v6ips=$(set -o pipefail; awk -v port="$SS_PORT" '
             $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
                 for (i = 1; i < NF; i++) {
                     if ($i == "-s") { sub(/\/128$/, "", $(i+1)); print $(i+1) }
                 }
             }
-        ' <<< "$ip6_output" | LC_ALL=C sort -u | tr '\n' ' ')
+        ' <<< "$ip6_output" | LC_ALL=C sort -u | tr '\n' ' ') || {
+            printf '[A-Box] WARNING: whitelist extraction failed, not syncing whitelist to .env\n' >&2
+            return 1
+        }
         ips+="$v6ips"
     else
         # IPv6 query unavailable: keep the IPv6 entries already in .env

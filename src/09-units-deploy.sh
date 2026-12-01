@@ -5386,7 +5386,13 @@ core_family_unit_registered() {
 
 _core_exe_and_config() {
     case "$1" in
-        xray) printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
+        xray)
+            # C-1 self-test only: a fake core under the test temp dir
+            # must match by its own path, never by the production path.
+            # Honoured only when the self-test sets ABOX_C1_FAKE_XRAY
+            # for its helper invocations; unset everywhere else.
+            if [[ -n "${ABOX_C1_FAKE_XRAY:-}" ]]; then printf '%s\n%s\n' "$ABOX_C1_FAKE_XRAY" /usr/local/etc/xray/config.json; return 0; fi
+            printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
         *) return 1 ;;

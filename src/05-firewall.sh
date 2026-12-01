@@ -1721,12 +1721,15 @@ allowPort() {
             else
                 ufw_rule_exists "$spec" "$type"; _rrc=$?
                 if (( _rrc == 0 )); then
-                    # M3-B2 (P1-3): a foreign same-spec rule (or a
-                    # LIMIT rule, which does not even allow) does not
-                    # satisfy the call: the port is not A-Box-owned
-                    # and no record exists. Warn, then fall through
-                    # and add the owned rules below.
-                    msg "${YELLOW}[!] $(tprintf allowport_ufw_global_rule "${spec}" "${type}")${NC}"
+                    # G3-02 (arb-B): a foreign same-spec rule must
+                    # never be adopted. `ufw allow` with the A-Box
+                    # comment does NOT create an independent rule:
+                    # UFW rewrites the existing rule's comment, so
+                    # A-Box would record it as owned and a later
+                    # uninstall would delete the admin's rule. Die
+                    # like the partial-family path above instead of
+                    # falling through to `ufw allow`.
+                    die "$(tprintf fw2_ufw_partial_foreign "${spec}/${type}")"
                 elif (( _rrc == 2 )); then
                     die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
                 fi

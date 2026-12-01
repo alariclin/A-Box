@@ -50,10 +50,20 @@ pause_return() {
         fi
         read -r -p "$(tr_msg press_return)" _ || true
         if (( released == 1 )); then
-            # M-03: a failed re-lock must not kill the session; warn and
-            # return to the menu (the next prompt retries the lock).
-            if ! flock -w 15 9; then
-                msg "${YELLOW}[!] $(tr_msg tp_lock)${NC}"
+            # G1-07 (20261201): the session must NOT continue without
+            # the lock. The old code warned on a failed re-lock and
+            # returned anyway, and the next menu step (e.g.
+            # language_menu -> save_lang) writes state with no
+            # re-acquire on its path -- so a lost lock meant silent
+            # unprotected writes. Keep retrying until the lock is
+            # re-acquired; the holder is normally a short-lived cron
+            # helper. No warning is printed for the transient wait:
+            # a warning plus a return would be the old bug in a new
+            # shape (callers do not check pause_return's status).
+            # M-03's "must not kill the session" still holds: this
+            # waits instead of dying.
+            if ! flock -w 15 9 2>/dev/null; then
+                until flock -w 5 9 2>/dev/null; do sleep 1; done
             fi
         fi
     fi
@@ -2335,6 +2345,17 @@ if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
 # Only refresh the runtime-owned ACME subtree. Static Hysteria files keep their
 # original hashes, so a user edit to config.yaml/certs still fails closed.
+# G1-03 (20261201): the recorded ACME rows are the trust record. The old
+# code dropped them all and re-hashed CURRENT content, so a drifted
+# recorded file and a planted unrecorded file were both re-certified
+# and the final manifest check passed trivially (circular). Recorded
+# rows are now carried over verbatim (never re-hashed): drift or
+# deletion fails the final strict match and prepare refuses. A file
+# is newly adopted only when the ACME client itself (the runtime uid)
+# wrote it; anything else stays unrecorded and fails the exact-set
+# check instead of being silently certified.
+recorded={r[2]: r for r in rows if r[1]==srv and (r[2]==target or r[2].startswith(target + '/'))}
+seen_paths=set()
 rows=[r for r in rows if not (r[1]==srv and (r[2]==target or r[2].startswith(target + '/')))]
 entries=[]
 mountpoints=set()
@@ -2385,8 +2406,17 @@ if _tfd is not None:
         try:
             st = os.fstat(fd)
             validate_stat(st, path)
+            seen_paths.add(path)
             if stat.S_ISREG(st.st_mode):
                 if st.st_nlink != 1: raise SystemExit(1)
+                if path in recorded:
+                    # G1-03: never re-hash a recorded file.
+                    entries.append(recorded[path])
+                    return
+                if st.st_uid != runtime_uid:
+                    # G1-03: an unrecorded file the ACME client did
+                    # not write is never silently adopted.
+                    return
                 h=hashlib.sha256()
                 with os.fdopen(fd,'rb') as f:
                     for chunk in iter(lambda:f.read(1024*1024), b''): h.update(chunk)
@@ -2394,7 +2424,13 @@ if _tfd is not None:
                 entries.append(['F',srv,path,h.hexdigest()])
             elif stat.S_ISDIR(st.st_mode):
                 if is_mountpoint(path): raise SystemExit(1)
-                entries.append(['D',srv,path,'-'])
+                if path in recorded:
+                    entries.append(recorded[path])
+                elif st.st_uid == runtime_uid:
+                    entries.append(['D',srv,path,'-'])
+                # else: an unrecorded dir not written by the runtime
+                # uid stays unrecorded (the final match refuses it),
+                # but its children are still walked below.
                 for name in sorted(os.listdir(fd), key=os.fsencode):
                     try:
                         _cfd=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -2408,6 +2444,12 @@ if _tfd is not None:
                 try: os.close(fd)
                 except OSError: pass
     add_fd(_tfd, target)
+# G1-03: a recorded row whose file vanished from the tree must stay
+# recorded (the final match then fails on the missing file) instead
+# of being silently forgotten by the refresh.
+for _rp, _rrow in recorded.items():
+    if _rp not in seen_paths:
+        entries.append(_rrow)
 rows.extend(entries)
 seen=set()
 with open(out_name,'w',encoding='utf-8',newline='\n') as f:
@@ -3012,6 +3054,11 @@ prepare_hysteria_acme_dir_ownership() {
             # refresh's own marker requirement is satisfied on a
             # valid-marker tree; on a marker-invalid tree the refresh is
             # skipped and the previous fail-closed behaviour is kept.
+            # G1-03 (20261201): the refresh is narrow -- it only adopts
+            # files the ACME client (runtime uid) wrote, and it never
+            # re-hashes a recorded file. A drifted recorded file or a
+            # foreign unrecorded file still fails the match below and
+            # prepare refuses; the check is no longer circular.
             if hysteria_acme_owner_marker_valid "$marker"; then
                 refresh_dynamic_core_subtree_ownership hysteria "$dir" || return 1
             fi

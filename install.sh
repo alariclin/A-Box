@@ -38165,6 +38165,11 @@ check_merged_inbounds_no_port_conflict() {
                 elif .type == "direct" then ["tcp", "udp"]
                 elif .type == "hysteria2" or .type == "tuic" then ["udp"]
                 elif .type == "shadowsocks" then ["tcp", "udp"]
+                # G4-07 (arb-B): a snell inbound without an explicit
+                # .network listens on UDP on the same port too
+                # (deploy_singbox_snell opens tcp AND udp), so its
+                # default is dual-stack like shadowsocks, not tcp-only.
+                elif .type == "snell" then ["tcp", "udp"]
                 else ["tcp"] end;
             .inbounds[]?
             | (.tag // "?") as $tag

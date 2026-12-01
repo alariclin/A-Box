@@ -33685,12 +33685,17 @@ _vless_enc_reg_snapshot() { # $1=dir $2...=tags
 # (diffutils is absent from minimal RHEL-family images and from the
 # L0 harness install list -- a missing cmp must not fail a restore
 # whose bytes are correct; same fallback as restore_file_or_remove
-# and the atomic-install self-test check).
+# and the atomic-install self-test check). The cat branch must still
+# be byte-exact: the -f guard stops two missing files comparing equal
+# (both substitutions yield ""), and the trailing 'X' sentinel stops
+# command substitution stripping trailing newlines (a file ending in
+# "\n" would otherwise compare equal to the same bytes without it).
 _vless_enc_reg_files_equal() { # $1 $2
+    [[ -f "$1" && -f "$2" ]] || return 1
     if command -v cmp >/dev/null 2>&1; then
         cmp -s -- "$1" "$2"
     else
-        [[ "$(cat -- "$1" 2>/dev/null)" == "$(cat -- "$2" 2>/dev/null)" ]]
+        [[ "$(cat -- "$1" 2>/dev/null; printf 'X')" == "$(cat -- "$2" 2>/dev/null; printf 'X')" ]]
     fi
 }
 

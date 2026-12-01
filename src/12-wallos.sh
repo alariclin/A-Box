@@ -1018,8 +1018,9 @@ wallos_rollback_to_version() {
     # G9a-1: the restore kept the pre-rollback rescue copy (see
     # WALLOS_RESTORE_RESCUE): it is deleted only after the rolled-back
     # container is proven healthy below, and handed to recovery on any
-    # later failure.
-    _rb_rescue="$WALLOS_RESTORE_RESCUE"
+    # later failure. The variable is unset when no restore has run in
+    # this process (e.g. the N-11 self-test path), so read it guarded.
+    _rb_rescue="${WALLOS_RESTORE_RESCUE:-}"
     # The pinned copy has been consumed by the restore; delete it now so
     # no later exit path can mistake it for a live backup.
     rm -rf -- "$_rb_stage_dir"
@@ -2485,8 +2486,9 @@ EOF_B15_SIDECAR
     # WALLOS_RESTORE_RESCUE). It is deleted only on the success path
     # at the end of this function; every failure return above and
     # below keeps it (and the journal) so a retry -- or the operator --
-    # still has the pre-restore data.
-    local _rc_rescue="$WALLOS_RESTORE_RESCUE"
+    # still has the pre-restore data. Guarded read: the variable is
+    # set by wallos_restore_backup just above, but never assume it.
+    local _rc_rescue="${WALLOS_RESTORE_RESCUE:-}"
     # B15-1: re-apply the preserved target frontend (sidecar or live
     # snapshot) BEFORE R1-15-01 reads MODE. The tuple is compared, not
     # just MODE: a same-mode endpoint change (e.g. a new PUBPORT) must

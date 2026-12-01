@@ -518,6 +518,28 @@ PY_SELFTEST_TAR
             done
         fi
         check_i18n_parity_file "$_i18n_syn/nofile.txt" >/dev/null 2>&1 && { echo 'FAIL: i18n negative sample nofile not caught'; failures=$((failures + 1)); }
+        # O6-02: call-side negative sample -- a file whose table is
+        # complete but whose code calls a key with no arms must fail
+        # the guard; a file that also uses a valid key must pass.
+        # The dangling key is built dynamically so the guard scan of
+        # $0 never sees a literal "tr_msg <dangling-key>" here.
+        local _o6_dangle_key='nosuch_key_xyz'
+        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' "$_o6_dangle_key"; } > "$_i18n_syn/dangle.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' 'synkey'; } > "$_i18n_syn/validuse.txt" || _i18n_gen_failed=1
+        [[ -s "$_i18n_syn/dangle.txt" && -s "$_i18n_syn/validuse.txt" ]] || { echo 'FAIL: O6-02 i18n call-side sample generation failed'; failures=$((failures + 1)); }
+        check_i18n_parity_file "$_i18n_syn/dangle.txt" >/dev/null 2>&1 && { echo 'FAIL: O6-02 i18n guard must catch a dangling tr_msg key usage'; failures=$((failures + 1)); }
+        check_i18n_parity_file "$_i18n_syn/validuse.txt" >/dev/null 2>&1 || { echo 'FAIL: O6-02 i18n guard must pass a file whose tr_msg key is in the table'; failures=$((failures + 1)); }
+        # O6-02: tr_msg must warn on stderr for an unknown key while
+        # still returning the raw key (callers are unchanged).
+        local _o6_warn_file="$tmp/o6-trmsg-warn.txt"
+        [[ "$(tr_msg "$_o6_dangle_key" 2>"$_o6_warn_file")" == "$_o6_dangle_key" ]] || { echo 'FAIL: O6-02 tr_msg must still return an unknown key verbatim'; failures=$((failures + 1)); }
+        grep -Fq "unknown key '$_o6_dangle_key'" "$_o6_warn_file" || { echo 'FAIL: O6-02 tr_msg must warn on stderr for an unknown key'; failures=$((failures + 1)); }
+        : > "$_o6_warn_file"
+        local _o6_known_out=''
+        _o6_known_out=$(tr_msg main_command 2>"$_o6_warn_file")
+        [[ -n "$_o6_known_out" && "$_o6_known_out" != 'main_command' ]] || { echo 'FAIL: O6-02 tr_msg must translate a known key'; failures=$((failures + 1)); }
+        [[ ! -s "$_o6_warn_file" ]] || { echo 'FAIL: O6-02 tr_msg must stay silent for a known key'; failures=$((failures + 1)); }
+        unset _o6_dangle_key _o6_warn_file _o6_known_out
         rm -rf -- "$_i18n_syn"
     fi
     unset _i18n_syn
@@ -956,7 +978,6 @@ PY_SELFTEST_TAR
     grep -Fq 'die "$(tr_msg pi_oneclick_sni_fail)"' "$source_body_file" || { echo 'FAIL: one-click SNI fail-closed die missing'; failures=$((failures + 1)); }
     grep -Fq 'abox_is_fast()' "$source_body_file" || { echo 'FAIL: fast mode helper missing'; failures=$((failures + 1)); }
     grep -Fq 'try_latest_cores_danger()' "$source_body_file" || { echo 'FAIL: try-latest cores missing'; failures=$((failures + 1)); }
-    grep -Fq 'export_lightweight_subscription()' "$source_body_file" || { echo 'FAIL: lightweight subscription missing'; failures=$((failures + 1)); }
     grep -Fq 'xray_ensure_stats()' "$source_body_file" || { echo 'FAIL: xray_ensure_stats missing'; failures=$((failures + 1)); }
     grep -Fq 'multi_user_menu()' "$source_body_file" || { echo 'FAIL: multi_user_menu missing'; failures=$((failures + 1)); }
     grep -Fq 'users_sync()' "$source_body_file" || { echo 'FAIL: users_sync missing'; failures=$((failures + 1)); }
@@ -1026,7 +1047,6 @@ PY_SELFTEST_TAR
     EXTRA_UUID_FILE="$_saved_extra_uuid_file"
     if [[ "$_saved_uuid_set" == x ]]; then UUID="$_saved_uuid_value"; else unset UUID; fi
     unset _saved_extra_uuid_file _saved_uuid_set _saved_uuid_value _extra_uuid_actual _extra_uuid_expected
-    grep -Fq 'type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one' "$source_body_file" || { echo 'FAIL: lightweight XHTTP subscription URI missing'; failures=$((failures + 1)); }
     grep -Fq 'XHTTP-$client_uuid' "$source_body_file" || { echo 'FAIL: Clash extra UUID XHTTP entries missing'; failures=$((failures + 1)); }
     grep -Fq 'probe_core_sources_banner()' "$source_body_file" || { echo 'FAIL: download source probe missing'; failures=$((failures + 1)); }
     grep -Fq 'abox_fetch_guard_start()' "$source_body_file" || { echo 'FAIL: fetch budget guard missing'; failures=$((failures + 1)); }
@@ -3210,6 +3230,52 @@ Authentication: ML-KEM-768, Post-Quantum
     ABOX_ENV="$_enc_env_old"
     XRAY_SLOT_CFG="$_enc_cfg_old"
     VLESS_ENC_PAIR_FILE="$_enc_pair_old"
+    # O6-03: behavioural coverage for the live subscription exporter
+    # (users_export_all). The legacy lightweight subscription
+    # exporter was deleted as dead code (zero callers); its grep
+    # checks are gone too. Fixture registries + env + live config under $tmp
+    # only; nothing touches /etc/ddr.
+    local _o6_sub_old="${SUBSCRIBE_DIR:-}" _o6_sub_had=0
+    [[ -n "${SUBSCRIBE_DIR:-}" ]] && _o6_sub_had=1
+    local _o6_users_old="${ABOX_USERS_DIR:-}" _o6_users_had=0
+    [[ -n "${ABOX_USERS_DIR:-}" ]] && _o6_users_had=1
+    local _o6_env_old2="${ABOX_ENV:-}" _o6_cfg_old2="${XRAY_SLOT_CFG:-}"
+    SUBSCRIBE_DIR="$tmp/o6-subscribe"
+    ABOX_USERS_DIR="$tmp/o6-users"
+    mkdir -p "$SUBSCRIBE_DIR" "$ABOX_USERS_DIR"
+    ABOX_ENV="$tmp/o6.env"
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_PORT='8443'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    XRAY_SLOT_CFG="$tmp/o6-xray.json"
+    ( VLESS_ENC=0 UUID=11111111-1111-4111-8111-111111111111 VLESS_SNI=www.microsoft.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/o6-xray.json" ) || { echo 'FAIL: O6-03 fixture must build a VLESS_SS live config'; failures=$((failures + 1)); }
+    printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"},{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
+    local _o6_n=''
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must succeed with one enabled user'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must export exactly 1 link (disabled guest excluded)'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$SUBSCRIBE_DIR/uri-list.txt" | tr -d ' ')" == '1' ]] || { echo 'FAIL: O6-03 uri-list.txt must hold exactly 1 link'; failures=$((failures + 1)); }
+    grep -Fq '11111111-1111-4111-8111-111111111111' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must hold the enabled main link'; failures=$((failures + 1)); }
+    ! grep -Fq '22222222-2222-4222-8222-222222222222' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the disabled guest link'; failures=$((failures + 1)); }
+    grep -Fq 'vless://' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt link must be a vless:// URI'; failures=$((failures + 1)); }
+    [[ -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 subscription.base64 must be written'; failures=$((failures + 1)); }
+    # Partial success: a registry whose inbound is gone from the live
+    # config (xhttp is not in VLESS_SS) is skipped, the good link stays.
+    printf '%s' '{"core":"xray","tag":"xhttp","protocol":"vless","users":[{"name":"main","secret":"33333333-3333-4333-8333-333333333333","uuid":"33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__xhttp.json"
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must still succeed when one user link fails'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must still export exactly 1 link with a dead xhttp registry present'; failures=$((failures + 1)); }
+    ! grep -Fq '33333333-3333-4333-8333-333333333333' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the dead-xhttp link'; failures=$((failures + 1)); }
+    # Zero links: stale files must be cleared, not left serving.
+    printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
+    rm -f -- "$ABOX_USERS_DIR/xray__xhttp.json"
+    printf '%s\n' 'STALE-LINK-SENTINEL' > "$SUBSCRIBE_DIR/uri-list.txt"
+    printf '%s\n' 'STALE-B64-SENTINEL' > "$SUBSCRIBE_DIR/subscription.base64"
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must succeed (0) when no links remain'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 users_export_all must report 0 with no enabled users'; failures=$((failures + 1)); }
+    [[ ! -s "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 zero-link export must clear uri-list.txt'; failures=$((failures + 1)); }
+    [[ ! -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 zero-link export must clear subscription.base64'; failures=$((failures + 1)); }
+    if (( _o6_sub_had == 1 )); then SUBSCRIBE_DIR="$_o6_sub_old"; else unset SUBSCRIBE_DIR; fi
+    if (( _o6_users_had == 1 )); then ABOX_USERS_DIR="$_o6_users_old"; else unset ABOX_USERS_DIR; fi
+    ABOX_ENV="$_o6_env_old2"
+    XRAY_SLOT_CFG="$_o6_cfg_old2"
+    unset _o6_sub_old _o6_sub_had _o6_users_old _o6_users_had _o6_env_old2 _o6_cfg_old2 _o6_n
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"
@@ -3280,6 +3346,19 @@ Authentication: ML-KEM-768, Post-Quantum
     _mp_new_xhttp='2053'; _mp_new_ss='8443'; _mp_old_xhttp='8443'; _mp_old_ss='2053'
     grep -Fq '2) deploy_xray VLESS_SS' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 must dispatch deploy_xray VLESS_SS'; failures=$((failures + 1)); }
     grep -Eq '\$\{CYAN\}2\.\$\{NC\} +VLESS \+ SS-2022' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 Xray label must be VLESS + SS-2022'; failures=$((failures + 1)); }
+    # O6-01: the manual (menu 13, show_usage) item 2 must describe
+    # what key 2 does: Xray VLESS + SS-2022, not XHTTP (XHTTP lives
+    # under menu 18). All six language branches must agree.
+    _o6_usage2=$(sed -n '/^show_usage() {/,/^}/p' "$0" | grep -E '^2  ' || true)
+    [[ "$(printf '%s\n' "$_o6_usage2" | wc -l | tr -d ' ')" == '6' ]] || { echo 'FAIL: O6-01 show_usage item 2 must appear once per language (6)'; failures=$((failures + 1)); }
+    [[ "$(printf '%s\n' "$_o6_usage2" | sort -u)" == '2  Xray VLESS + Shadowsocks-2022' ]] || { echo 'FAIL: O6-01 show_usage item 2 must read "Xray VLESS + Shadowsocks-2022" in all languages'; failures=$((failures + 1)); }
+    ! grep -q 'XHTTP' <<< "$_o6_usage2" || { echo 'FAIL: O6-01 show_usage item 2 must not mention XHTTP'; failures=$((failures + 1)); }
+    unset _o6_usage2
+    # O6-04: the main menu must display the r/R one-click Reality
+    # entry once per language branch (dispatch + manual already had
+    # it; the display did not).
+    [[ "$(grep -c 'r/R\.' <<< "$_mp_menu")" == '6' ]] || { echo 'FAIL: O6-04 main menu must display the r/R one-click Reality entry in all 6 language branches'; failures=$((failures + 1)); }
+    grep -Fq 'r/R.${NC}  One-click Reality' <<< "$_mp_menu" || { echo 'FAIL: O6-04 main menu en branch must show the r/R One-click Reality entry'; failures=$((failures + 1)); }
     grep -Eq '\$\{CYAN\}5\.\$\{NC\} +全协议三合一 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 zh label must be 全协议三合一 (Xray+Hy2)'; failures=$((failures + 1)); }
     grep -Eq 'All protocols: 3-in-1 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 en label must be All protocols: 3-in-1 (Xray+Hy2)'; failures=$((failures + 1)); }
     ! grep -q 'VLESS-XHTTP-Reality' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list VLESS-XHTTP-Reality in rows 1-10'; failures=$((failures + 1)); }
@@ -4930,6 +5009,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS Optimization                   ${CYAN}20.${NC}  Uninstall Script & Cores${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  Exit"
+                msg "${CYAN}r/R.${NC}  One-click Reality"
                 ;;
             ru)
                 _menu_info_display
@@ -4948,6 +5028,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  Оптимизация VPS             ${CYAN}20.${NC}  Полное удаление скрипта и ядер${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  Выход"
+                msg "${CYAN}r/R.${NC}  Reality в один клик"
                 ;;
             fa)
                 _menu_info_display
@@ -4966,6 +5047,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  بهینه‌سازی VPS                     ${CYAN}20.${NC}  حذف کامل اسکریپت و هسته${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  خروج"
+                msg "${CYAN}r/R.${NC}  Reality با یک کلیک"
                 ;;
             zh-tw)
                 _menu_info_display
@@ -4984,6 +5066,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一鍵優化                       ${CYAN}20.${NC}  徹底卸載腳本與核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出指令碼"
+                msg "${CYAN}r/R.${NC}  一鍵 Reality"
                 ;;
             ja)
                 _menu_info_display
@@ -5002,6 +5085,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 最適化                         ${CYAN}20.${NC}  スクリプトとコアの完全削除${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  スクリプトを終了します"
+                msg "${CYAN}r/R.${NC}  ワンクリック Reality"
                 ;;
             *)
                 _menu_info_display
@@ -5020,6 +5104,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一键优化                       ${CYAN}20.${NC}  彻底卸载脚本与核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出脚本"
+                msg "${CYAN}r/R.${NC}  一鍵 Reality"
                 ;;
         esac
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"

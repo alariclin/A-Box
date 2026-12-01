@@ -5587,6 +5587,15 @@ _fw_restore_leg() {
     if ! _iptables_do "$cmd" -I INPUT 1 "${_clamp_argv[@]}" >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd temporary clamp rule failed; refusing to delete." >&2
         if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+        # G2-01 (20261201): -P INPUT DROP above already succeeded, so
+        # the host is default-deny now. Restore the pre-restore policy
+        # captured from the backup before returning: without this the
+        # leg leaves DROP in place (traffic relying on default ACCEPT,
+        # including remote management, stays blocked) and never reaches
+        # the R16-F06-01 rollback below (that runs only when the later
+        # clean/restore chain fails). No rules were deleted yet, so the
+        # policy restore is the whole recovery here.
+        _iptables_do "$cmd" -P INPUT "$final_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $final_policy; manual recovery required." >&2
         return 1
     fi
 

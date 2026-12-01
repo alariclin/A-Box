@@ -3,8 +3,17 @@
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
 tr_msg() {
-    local key="$1"
-    case "${ABOX_LANG:-zh}:$key" in
+    local key="$1" _lang="${ABOX_LANG:-zh}"
+    # G11n-1: only the six canonical codes have table arms; anything else
+    # (misspelling, case variant, region code) used to fall through to
+    # the catch-all and echo the raw key for every message. Fall back to
+    # zh. Alias resolution stays with normalize_lang/detect_lang at the
+    # config entry; this function's contract is canonical codes only.
+    case "$_lang" in
+        zh|zh-tw|en|ja|ru|fa) ;;
+        *) _lang='zh' ;;
+    esac
+    case "$_lang:$key" in
         zh:pi_bad_domain) echo '域名格式非法：%s' ;;
         en:pi_bad_domain) echo 'Invalid domain format: %s' ;;
         ru:pi_bad_domain) echo 'Недопустимый формат домена: %s' ;;
@@ -11567,7 +11576,7 @@ tr_msg() {
         fa:mi_anycast) echo 'Anycast' ;;
         zh-tw:mi_anycast) echo '任播' ;;
         ja:mi_anycast) echo 'Anycast' ;;
-        *) echo "$key" ;;
+        *) printf '%s\n' "$key" ;;
     esac
 }
 

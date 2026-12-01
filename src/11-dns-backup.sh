@@ -113,6 +113,39 @@ _dns_state_mode_doh() {
     grep -qE '(^|;)[ \t]*mode=doh([; \t]|$)' "$DNS_STATE_FILE" 2>/dev/null
 }
 
+# G8-7: true (rc 0) when the A-Box resolved drop-in says DoT is active.
+# DoT state is NOT recorded in $DNS_STATE_FILE (only mode=doh is), so
+# the live drop-in is the source of truth, mirroring the DNSOverTLS=yes
+# probe in 08-argo-traffic.sh.
+_dns_state_mode_dot() {
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf'
+    [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+    grep -qE '^[[:space:]]*DNSOverTLS=yes[[:space:]]*$' "$_dropin" 2>/dev/null
+}
+
+# G8-7: the TLS authentication hostname of the current DoT setup, parsed
+# from the first server#name entry of the drop-in's DNS= line. Fails
+# (rc 1) when there is no usable name: a dot apply without one is
+# refused by apply_host_dns, so callers must fail closed instead of
+# applying as plain and silently dismantling DoT.
+_dns_dot_tls_name() {
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name
+    local -a _servers=()
+    [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+    _line=$(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null | head -1) || return 1
+    [[ -n "$_line" ]] || return 1
+    IFS=$' \t\n' read -ra _servers <<< "${_line#*=}" || true
+    for _tok in "${_servers[@]}"; do
+        case "$_tok" in
+            *'#'*)
+                _name=${_tok#*#}
+                if valid_domain "$_name"; then printf '%s' "$_name"; return 0; fi
+                ;;
+        esac
+    done
+    return 1
+}
+
 _dns_current_v4() {
     local cur='' out='' _doh=0 _tok='' _filtered=''
     # H-25(1): when DoH is active, 127.0.0.1 is the dnscrypt-proxy
@@ -227,7 +260,7 @@ normalize_fa_ar_digits() {
 }
 
 dns_setup_tri_mode() {
-    local mode='' choice='' v4='' v6='' v6_auto='' input _apply_mode='plain'
+    local mode='' choice='' v4='' v6='' v6_auto='' input _apply_mode='plain' _tls_name=''
     local -a providers=()
     while IFS= read -r line; do providers+=("$line"); done < <(_dns_provider_list)
 
@@ -327,7 +360,16 @@ dns_setup_tri_mode() {
         # Apply as doh instead: the teardown is skipped, the probe
         # still runs, and a dead proxy still fails the apply and
         # rolls back; the state file records mode=doh.
-        if _dns_state_mode_doh; then v4='127.0.0.1:5353'; _apply_mode='doh'; fi
+        if _dns_state_mode_doh; then v4='127.0.0.1:5353'; _apply_mode='doh';
+        # G8-7: mirror the DoH carve-out for DoT. On a DoT host the v4
+        # side is a TLS-authenticated resolver; applying as plain would
+        # write DNSOverTLS=no and drop the TLS name. Apply as dot with
+        # the current TLS name instead; if the name cannot be recovered
+        # from the drop-in, refuse rather than silently dismantle DoT.
+        elif _dns_state_mode_dot; then
+            _tls_name=$(_dns_dot_tls_name) || { msg "${RED}DoT is active but its TLS authentication name could not be read; DNS was not changed.${NC}"; pause_return; return 1; }
+            _apply_mode='dot'
+        fi
     fi
 
     # Safety: refuse to apply if both are empty (would break DNS)
@@ -338,7 +380,7 @@ dns_setup_tri_mode() {
     fi
     msg ""
     msg "$(tprintf dns_apply "${GREEN}${v4:-none}${NC}" "${CYAN}${v6:-none}${NC}")"
-    apply_host_dns "$_apply_mode" "$v4" "$v6"
+    apply_host_dns "$_apply_mode" "$v4" "$v6" "$_tls_name"
     pause_return
 }
 
@@ -1156,25 +1198,26 @@ asn_lookup_ip() {
         return 0
     fi
     # Global short-circuit after ipinfo.io rate-limit (429) for this SNI run.
-    if [[ -f "$cache_dir/.rate_limited" ]]; then
-        printf 'asn=unknown\tcountry=unknown\torg=unknown'
-        return 0
-    fi
-    body=$(curl -sS -w $'\n%{http_code}' --connect-timeout 2 -m 4 "https://ipinfo.io/${ip}/json" 2>/dev/null || true)
-    http_code=${body##*$'\n'}
-    body=${body%$'\n'*}
-    if [[ "$http_code" == '429' ]]; then
-        # SNI leg: a 429 is locality-unknown, not a TLS failure and not
-        # evidence for an A or B tier. Mark it and fall through to the
-        # backup source below instead of giving up here.
-        : > "$cache_dir/.rate_limited" 2>/dev/null || true
-        ABOX_SNI_ASN_RATE_LIMITED=1
-    fi
-    if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
-        org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
-        country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
-        asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
-        [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
+    # G8-16: the marker skips ONLY the ipinfo attempt, never the ip-api
+    # fallback below: a rate-limited ipinfo must not blind every later
+    # uncached IP when the backup source can still answer.
+    if [[ ! -f "$cache_dir/.rate_limited" ]]; then
+        body=$(curl -sS -w $'\n%{http_code}' --connect-timeout 2 -m 4 "https://ipinfo.io/${ip}/json" 2>/dev/null || true)
+        http_code=${body##*$'\n'}
+        body=${body%$'\n'*}
+        if [[ "$http_code" == '429' ]]; then
+            # SNI leg: a 429 is locality-unknown, not a TLS failure and not
+            # evidence for an A or B tier. Mark it and fall through to the
+            # backup source below instead of giving up here.
+            : > "$cache_dir/.rate_limited" 2>/dev/null || true
+            ABOX_SNI_ASN_RATE_LIMITED=1
+        fi
+        if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
+            org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+            country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+            asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
+            [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
+        fi
     fi
     if [[ -z "${asn:-}" || "$asn" == 'unknown' ]]; then
         # SNI leg: backup ASN source (ip-api.com free endpoint, no key;
@@ -1664,7 +1707,7 @@ sni_auto_select_default() {
     local batch=0 batch_start=0 batch_count=0 probed_roots=0 offset=0 max_batches=3 batch_size=16 budget_s=300 start_s=0 now_s=0
     local timeout_s=2 verify_limit=6 lib_ok=0 lib_note='' saved_note='no saved target'
     local score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty
-    local _dns_rc=0 _tier='' _saved='' running=0
+    local _dns_rc=0 _tier='' _saved='' running=0 launched=0
     ABOX_SNI_ASN_LOCALITY_UNKNOWN=0
     ABOX_SNI_EXPLICIT_FAILED=0
     SNI_SEED_ORIGIN='unknown'
@@ -1875,16 +1918,30 @@ sni_auto_select_default() {
             { curl --help all 2>/dev/null || curl --help 2>/dev/null; } | grep -F -- '--tlsv1.3' >/dev/null && ABOX_CURL_TLS13_SUPPORTED=1
             curl --version 2>/dev/null | grep -qw 'HTTP2' && ABOX_CURL_HTTP2_SUPPORTED=1
             while (( batch < max_batches )); do
+                # G8-14: do not start a new batch once the budget is
+                # spent (the old code only checked after a batch ran).
+                now_s=$(date +%s 2>/dev/null || printf '0')
+                [[ "$now_s" =~ ^[0-9]+$ ]] || now_s=0
+                (( now_s - start_s >= budget_s )) && break
                 batch_start=$(( batch * batch_size + 1 ))
                 (( batch_start > total )) && break
                 awk -v s="$batch_start" -v n="$batch_size" 'NR>=s && NR<s+n' "$rotated" > "$candidates"
                 [[ -s "$candidates" ]] || break
                 batch_count=$(wc -l < "$candidates" | tr -d ' ')
                 [[ "$batch_count" =~ ^[0-9]+$ ]] || batch_count=0
-                probed_roots=$((probed_roots + batch_count))
                 : > "$raw"
                 running=0
+                launched=0
                 while IFS= read -r domain; do
+                    # G8-14: enforce the budget at launch granularity,
+                    # not only at batch end: no new probe starts once
+                    # the budget is spent. Probes already in flight
+                    # still finish (bounded by their own timeout), so
+                    # the run can overshoot by at most one in-flight
+                    # wave; it can no longer run a whole extra batch.
+                    now_s=$(date +%s 2>/dev/null || printf '0')
+                    [[ "$now_s" =~ ^[0-9]+$ ]] || now_s=0
+                    (( now_s - start_s >= budget_s )) && break
                     # Detach probe subshells from the terminal stdin so stray keystrokes
                     # during the long run cannot be consumed by them.
                     # R3-14: record every probe PID. The batch/final `wait`
@@ -1906,6 +1963,7 @@ sni_auto_select_default() {
                     [[ -n "$_sni_auto_term_trap" ]] && eval "$_sni_auto_term_trap"
                     [[ -n "$_sni_auto_int_trap" ]] && eval "$_sni_auto_int_trap"
                     running=$((running + 1))
+                    launched=$((launched + 1))
                     if (( running >= 8 )); then
                         (( ${#_sni_auto_pids[@]} )) && wait "${_sni_auto_pids[@]}" 2>/dev/null || true
                         _sni_auto_pids=()
@@ -1914,6 +1972,9 @@ sni_auto_select_default() {
                 done < "$candidates"
                 (( ${#_sni_auto_pids[@]} )) && wait "${_sni_auto_pids[@]}" 2>/dev/null || true
                 _sni_auto_pids=()
+                # G8-14: count only probes actually launched (the
+                # dispatch loop may have stopped early on budget).
+                probed_roots=$((probed_roots + launched))
                 if [[ -s "$raw" ]]; then
                     LC_ALL=C sort -t $'\t' -k1,1n -k2,2 "$raw" > "$raw_sorted" || { batch=$((batch + 1)); continue; }
                     # Deep verification is intentionally bounded to keep the install wizard usable.
@@ -2555,7 +2616,7 @@ setup_swap_2g() {
             fi
             die "$(tr_msg setup_swap_2g_fstab_backup_failed_rolled_back)"
         fi
-        if ! grep -qE '^/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab 2>/dev/null; then
+        if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab 2>/dev/null; then
             if ! fstab_tmp=$(mktemp /etc/.fstab.A-Box.XXXXXX); then
                 if ! rollback_abox_new_swap "$fstab_backup"; then
                     msg "${RED}[!] $(tprintf setup_swap_2g_rollback_incomplete_keep_backup "${fstab_backup}")${NC}" >&2
@@ -2655,7 +2716,7 @@ EOF_SWAP_MARK
             msg "${YELLOW}[!] $(tr_msg setup_swap_2g_fstab_unmarked_entry_skip)${NC}"
         fi
         rm -f "$fstab_backup" || die "$(tr_msg setup_swap_2g_tmp_backup_cleanup_failed)"
-    elif ! grep -qE '^/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab 2>/dev/null; then
+    elif ! grep -qE '^[[:space:]]*/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' /etc/fstab 2>/dev/null; then
         msg "${YELLOW}[!] $(tr_msg setup_swap_2g_existing_swapfile_not_abox)${NC}"
     fi
     swapon --show || true
@@ -2696,7 +2757,14 @@ fi
 # within the boot that created it. Another manager may own the same
 # number after a reboot, so the state file is bound to the boot id.
 _abox_boot_id() {
-    cat /proc/sys/kernel/random/boot_id 2>/dev/null || true
+    local _id
+    # G8-11: a failed or empty read must fail (rc 1), never be masked
+    # into an empty string with rc 0: an empty BOOT in the state file
+    # can never be stopped (stop refuses it), so callers must know
+    # the id is unproven instead of recording it as if it were real.
+    _id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+    [[ -n "$_id" ]] || return 1
+    printf '%s' "$_id"
 }
 zram_active_devs() {
     local out
@@ -2787,11 +2855,25 @@ case "${1:-}" in
         fi
         mkswap "$dev" >/dev/null 2>&1 || { _reset_dev "$dev"; exit 1; }
         swapon -p 100 "$dev" || { swapoff "$dev" 2>/dev/null || true; _reset_dev "$dev"; exit 1; }
+        # G8-11: never record a device with an unprovable boot id. A
+        # state file with an empty BOOT can never be stopped (stop
+        # refuses it), so a boot-id read failure at start would strand
+        # a live swap with no stop tool. Bring the device back down
+        # instead of writing the record. (The boot id is immutable
+        # within a boot, so the re-read below cannot differ.)
+        if [[ -n "$(_abox_boot_id)" ]]; then
+            _boot_id=$(_abox_boot_id)
+        else
+            swapoff "$dev" 2>/dev/null || true
+            _reset_dev "$dev"
+            echo "abox-zram: cannot read boot id; not recording an unprovable device" >&2
+            exit 1
+        fi
         # Record which device this helper activated, bound to this
         # boot: stop only ever swaps off our own device, never a
         # foreign zram swap (distro zram-generator / zram-tools setups
         # share the box, and device numbers are reused across reboots).
-        printf 'DEV=%s\nBOOT=%s\nALGO=%s\n' "$dev" "$(_abox_boot_id)" "$actual_algo" > /etc/ddr/zram.state 2>/dev/null || {
+        printf 'DEV=%s\nBOOT=%s\nALGO=%s\n' "$dev" "$_boot_id" "$actual_algo" > /etc/ddr/zram.state 2>/dev/null || {
             # The swap is up but its record is not: only report plain
             # failure once the device is really down. If cleanup cannot
             # bring it down, exit 2 so the caller keeps the helper and
@@ -3012,7 +3094,7 @@ setup_zram_swap() {
     msg "${CYAN}======================================================================${NC}"
     msg "${BOLD}${GREEN}$(tr_msg setup_zram_swap_title)${NC}"
     msg "${CYAN}======================================================================${NC}"
-    local _swapon_out
+    local _swapon_out _zram_already=0 _active_dev='' algo='' size_mb=512
     if ! _swapon_out=$(swapon --show=NAME --noheadings 2>/dev/null); then
         # BusyBox/Alpine swapon lacks --show: fall back to /proc/swaps.
         if [[ -r /proc/swaps ]]; then
@@ -3023,19 +3105,24 @@ setup_zram_swap() {
             return 0
         fi
     fi
+    # G8-12 (A): an already-running device is not proof that autostart
+    # persistence is in place: the unit or its enablement may be
+    # missing or broken. Do not return here; record the fact and fall
+    # through to the shared persistence phase below (device creation
+    # is skipped, the running device is never disturbed).
     if printf '%s\n' "$_swapon_out" | grep -qE '^/dev/zram[0-9]+$'; then
+        _zram_already=1
+        _active_dev=$(printf '%s\n' "$_swapon_out" | grep -m1 -E '^/dev/zram[0-9]+$' || true)
         msg "${YELLOW}$(tr_msg setup_zram_swap_already_running)${NC}"
-        swapon --show || true
-        pause_return
-        return 0
     fi
+    if (( _zram_already == 0 )); then
     modprobe zram 2>/dev/null || true
     if [[ ! -e /sys/class/zram-control ]]; then
         msg "${RED}$(tr_msg setup_zram_swap_no_kernel_support)${NC}"
         pause_return
         return 0
     fi
-    local algo='' supported='' cand='' _probe_id='' _probe_dev=''
+    local supported='' cand='' _probe_id='' _probe_dev=''
     if [[ -r /sys/block/zram0/comp_algorithm ]]; then
         supported=$(tr -d '[]' < /sys/block/zram0/comp_algorithm)
         for cand in zstd lz4 lzo-rle lzo; do
@@ -3070,7 +3157,7 @@ setup_zram_swap() {
         fi
     fi
     [[ -n "$algo" ]] || algo='lz4'
-    local mem_kb=0 size_mb=512
+    local mem_kb=0
     mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
     [[ "$mem_kb" =~ ^[0-9]+$ ]] || mem_kb=0
     size_mb=$(( mem_kb / 1024 / 2 ))
@@ -3125,6 +3212,56 @@ EOF_ZRAM_CONF
         pause_return
         return 0
     fi
+    else
+        # G8-12 (A): the device is already running, so there is nothing
+        # to create -- but the helper and config the boot unit depends
+        # on may still be missing. Ensure both exist (never overwriting
+        # a present config) and derive the summary figures from the
+        # running device, then fall through to the shared persistence
+        # phase below.
+        local _active_num='' _disksize='' _size_known=0 _conf_size='' _conf_algo=''
+        _active_num=${_active_dev#/dev/zram}
+        algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+        if [[ -z "$algo" && "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/comp_algorithm" ]]; then
+            algo=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null | head -1)
+            if [[ -z "$algo" ]]; then
+                algo=$(tr -d '[:space:]' < "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null || true)
+            fi
+        fi
+        if [[ "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/disksize" ]]; then
+            _disksize=$(tr -d '[:space:]' < "/sys/block/zram${_active_num}/disksize" 2>/dev/null || true)
+            if [[ "$_disksize" =~ ^[0-9]+$ ]]; then
+                size_mb=$(( _disksize / 1024 / 1024 ))
+                (( size_mb < 1 )) && size_mb=1
+                _size_known=1
+            fi
+        fi
+        if (( _size_known == 0 )) || [[ -z "$algo" ]]; then
+            _conf_size=$(grep -E '^SIZE_MB=[0-9]+$' /etc/ddr/zram.conf 2>/dev/null | tail -1 | cut -d= -f2)
+            _conf_algo=$(grep -E '^ALGO=(zstd|lz4|lzo-rle|lzo)$' /etc/ddr/zram.conf 2>/dev/null | tail -1 | cut -d= -f2)
+            if (( _size_known == 0 )) && [[ -n "$_conf_size" ]]; then size_mb="$_conf_size"; fi
+            if [[ -z "$algo" ]] && [[ -n "$_conf_algo" ]]; then algo="$_conf_algo"; fi
+        fi
+        [[ -n "$algo" ]] || algo='zstd'
+        if [[ ! -f /etc/ddr/zram.conf ]]; then
+            if ! write_file_atomically_from_stdin /etc/ddr/zram.conf 600 <<EOF_ZRAM_CONF
+SIZE_MB=${size_mb}
+ALGO=${algo}
+EOF_ZRAM_CONF
+            then
+                msg "${RED}$(tr_msg setup_zram_swap_config_write_fail)${NC}"
+                pause_return
+                return 0
+            fi
+        fi
+        if [[ ! -x /usr/local/sbin/abox-zram ]]; then
+            if ! abox_zram_write_helper; then
+                msg "${RED}$(tr_msg setup_zram_swap_helper_write_fail)${NC}"
+                pause_return
+                return 0
+            fi
+        fi
+    fi
     local init=''
     init=$(effective_init_system)
     case "$init" in
@@ -3154,14 +3291,26 @@ EOF_ZRAM_UNIT
                 # running" early return and can never write the unit.
                 # Roll it back so a retry starts clean. The helper
                 # stops only our recorded device from this boot.
-                if ! /usr/local/sbin/abox-zram stop >/dev/null 2>&1; then
+                # (G8-12: only when this run started the device; an
+                # already-running device predates this run and is
+                # never stopped here.)
+                if (( _zram_already == 0 )) && ! /usr/local/sbin/abox-zram stop >/dev/null 2>&1; then
                     msg "${YELLOW}[!] $(tr_msg remove_zram_swap_stop_failed)${NC}" >&2
                 fi
                 pause_return
                 return 0
             fi
             systemctl daemon-reload >/dev/null 2>&1 || true
-            systemctl enable abox-zram.service >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg setup_zram_swap_autostart_systemd_fail)${NC}"
+            # G8-12 (B): an enable failure is a setup failure, not a
+            # warning: the "enabled" summary below must not print. The
+            # device stays up for this session (a re-run repairs
+            # persistence via the already-running path), so no rollback
+            # here.
+            if ! systemctl enable abox-zram.service >/dev/null 2>&1; then
+                msg "${YELLOW}[!] $(tr_msg setup_zram_swap_autostart_systemd_fail)${NC}"
+                pause_return
+                return 0
+            fi
             ;;
         openrc)
             if ! write_file_atomically_from_stdin /etc/init.d/abox-zram 755 <<'EOF_ZRAM_RC'
@@ -3189,16 +3338,31 @@ EOF_ZRAM_RC
                 # running" early return and can never write the unit.
                 # Roll it back so a retry starts clean. The helper
                 # stops only our recorded device from this boot.
-                if ! /usr/local/sbin/abox-zram stop >/dev/null 2>&1; then
+                # (G8-12: only when this run started the device; an
+                # already-running device predates this run and is
+                # never stopped here.)
+                if (( _zram_already == 0 )) && ! /usr/local/sbin/abox-zram stop >/dev/null 2>&1; then
                     msg "${YELLOW}[!] $(tr_msg remove_zram_swap_stop_failed)${NC}" >&2
                 fi
                 pause_return
                 return 0
             fi
-            rc-update add abox-zram default >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg setup_zram_swap_autostart_openrc_fail)${NC}"
+            # G8-12 (B): same as the systemd enable failure -- a
+            # failed rc-update means persistence is unproven, so the
+            # "enabled" summary below must not print. The device stays
+            # up for this session; a re-run repairs persistence.
+            if ! rc-update add abox-zram default >/dev/null 2>&1; then
+                msg "${YELLOW}[!] $(tr_msg setup_zram_swap_autostart_openrc_fail)${NC}"
+                pause_return
+                return 0
+            fi
             ;;
         *)
+            # G8-12 (B): same shape as an enable failure -- persistence
+            # is unproven, so the "enabled" summary must not print.
             msg "${YELLOW}[!] $(tr_msg setup_zram_swap_init_unknown)${NC}"
+            pause_return
+            return 0
             ;;
     esac
     local _actual_algo=''
@@ -3336,7 +3500,7 @@ remove_abox_swap() {
     # fstab reference to a missing file. Refuse while the file still
     # exists; when it is already gone, proceed (retry path: clean the
     # residual marker only).
-    if grep -qE '^/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' "$tmp" 2>/dev/null && [[ -f /swapfile && ! -L /swapfile ]]; then
+    if grep -qE '^[[:space:]]*/swapfile[[:space:]]+[^[:space:]]+[[:space:]]+swap([[:space:]]|$)' "$tmp" 2>/dev/null && [[ -f /swapfile && ! -L /swapfile ]]; then
         msg "${RED}[!] /etc/fstab still contains a /swapfile swap entry outside the A-Box managed block; refusing to delete /swapfile. Remove the foreign entry first, then retry.${NC}" >&2
         rm -f "$tmp" "$backup"
         return 1
@@ -3948,10 +4112,13 @@ def walk(value, in_clients=False):
         for key, item in value.items():
             lk = str(key).lower()
             if lk == "userpass":
-                if isinstance(item, dict):
-                    result[key] = {k: "***REDACTED***" for k in item}
-                else:
-                    result[key] = "***REDACTED***"
+                # G8-15: redact the WHOLE userpass subtree, not just
+                # its values: the mapping keys ARE the usernames, so
+                # keeping them leaks the same credential class the
+                # `username`/`user` keys redact -- and the text path
+                # (redact_userpass_mappings) already redacts the
+                # whole subtree.
+                result[key] = "***REDACTED***"
             elif secret.search(str(key)) or (lk == "id" and isinstance(item, str) and (uuid_val.match(item) or in_clients)):
                 result[key] = "***REDACTED***"
             elif lk == "clients" and isinstance(item, list):
@@ -4084,10 +4251,20 @@ _diagnostic_record() {
 validate_abox_cron_file() {
     local file="$1"
     [[ -f "$file" && ! -L "$file" ]] || return 1
-    python3 -I - "$file" <<'PY_ABOX_CRON'
+    python3 -I - "$file" "${ABOX_DIR:-/etc/ddr}" <<'PY_ABOX_CRON'
 import sys
 from pathlib import Path
-lines=Path(sys.argv[1]).read_text(encoding='utf-8',errors='strict').splitlines()
+# G8-8: the allowlist is written in /etc/ddr spellings, but the generator
+# installs $ABOX_DIR spellings. Fold the current $ABOX_DIR back to
+# /etc/ddr before the allowlist check (mirroring
+# _abox_cron_normalize_line), so a relocated host's own PROBE line
+# validates instead of failing the whole collection/backup.
+_abox_dir = sys.argv[2] if len(sys.argv) > 2 else '/etc/ddr'
+def _norm(_l):
+    if _abox_dir and _abox_dir != '/etc/ddr' and _abox_dir != '/':
+        return _l.replace(_abox_dir, '/etc/ddr')
+    return _l
+lines=[_norm(_l) for _l in Path(sys.argv[1]).read_text(encoding='utf-8',errors='strict').splitlines()]
 # A-06-FIX: Accept BOTH formats (writes only produce new format).
 # Old format must still validate for backward compat (existing hosts + v3 backups).
 allowed={
@@ -4692,6 +4869,14 @@ _apply_managed_service_state_file() {
 restore_managed_service_state() {
     local state_file="${1:-}" expected_file="${2:-}" tx_dir before_file post_file changed_file observed_file before_observed_file line srv before after rc=0
     [[ -r "$state_file" && -f "$state_file" && ! -L "$state_file" ]] || return 1
+    # G8-4: an empty state file records no service to apply. Restore
+    # flows gate on validate_extracted_backup_content first, which admits
+    # an empty file only for a tree with no managed service (a fresh host
+    # or a converted legacy archive whose services are config-only); the
+    # R1-06c strictness of validate_services_state_file still applies to
+    # every non-empty file. Journal callers pass non-empty snapshots, or
+    # an empty journal meaning "nothing changed" -- also a correct no-op.
+    if [[ ! -s "$state_file" ]]; then return 0; fi
     validate_services_state_file "$state_file" || return 1
     tx_dir=$(mktemp -d /run/A-Box-service-restore.XXXXXX) || return 1
     chmod 700 "$tx_dir" || { rm -rf -- "$tx_dir"; return 1; }
@@ -5354,6 +5539,13 @@ PY_LEGACY_EXTRACT
     # converted backup validates downstream instead of deadlocking.
     shortcut_migrate_legacy_file "$root$ABOX_DIR/.shortcut" || true
     create_backup_manifest "$work" "$work/meta/manifest.sha256" || { rm -rf "$work"; die 'Converted manifest creation failed.'; }
+    # G8-4: the converter used to ship whatever it staged after only a
+    # structural check (validate_backup_archive), so an archive whose
+    # services.state could never pass restore-time content validation
+    # was published as if valid. Gate publication on the same
+    # restore-mode content validation a restore runs, and fail loudly
+    # here instead of shipping an unrestorable archive.
+    validate_extracted_backup_content "$root" restore || { rm -rf "$work"; die 'Converted backup failed restore-mode content validation.'; }
     if [[ -e "$out_dir" || -L "$out_dir" ]]; then
         [[ -d "$out_dir" && ! -L "$out_dir" ]] || { rm -rf "$work"; die 'Legacy conversion output directory is not a safe directory.'; }
     else
@@ -5793,7 +5985,22 @@ validate_extracted_backup_content() {
     validate_managed_paths_file "$work/meta/managed-paths.txt" || return 1
     validate_abox_cron_file "$work/meta/cron.abox.txt" || return 1
     grep -Eq '^(iptables|ufw|firewalld)$' "$work/meta/firewall.backend" || return 1
-    validate_services_state_file "$work/meta/services.state" || return 1
+    # G8-4: an empty services.state is truthful -- not corrupt -- when
+    # the tree holds no managed (non-config-only) service: a fresh host
+    # with nothing deployed yet, or a converted legacy archive whose
+    # services are config-only (units/binaries stripped, nothing to
+    # start). Admit the empty file only in that case; whenever a
+    # managed service is present in the tree, an empty file means the
+    # capture lost rows and the strict R1-06c rejection still applies.
+    # Non-empty files are always strictly validated, as before.
+    if [[ -f "$work/meta/services.state" && ! -L "$work/meta/services.state" && ! -s "$work/meta/services.state" ]]; then
+        for srv in xray sing-box hysteria xray-latest; do
+            backup_root_contains_service "$root" "$srv" || continue
+            backup_root_service_is_config_only "$root" "$srv" || return 1
+        done
+    else
+        validate_services_state_file "$work/meta/services.state" || return 1
+    fi
     [[ -f "$root$ABOX_DIR/.A-Box-owner" && ! -L "$root$ABOX_DIR/.A-Box-owner" ]] || return 1
     grep -Fxq 'A-Box managed directory v1' "$root$ABOX_DIR/.A-Box-owner" 2>/dev/null || return 1
     if [[ -e "$root$ABOX_DIR/.shortcut" || -L "$root$ABOX_DIR/.shortcut" ]]; then
@@ -6306,12 +6513,21 @@ parse_backup_cron_expectations() {
     validate_abox_cron_file "$_cron" 2>/dev/null || return 0
     ABOX_RESTORE_CRON_FIDELITY='trusted'
     while IFS= read -r _line || [[ -n "$_line" ]]; do
+        # G8-9: the validator reads with Python splitlines (CRLF is a
+        # normal line ending), but bash read keeps the trailing CR, so
+        # a CRLF block matched neither the BEGIN title nor any bare
+        # line and was judged absent (the merge would then delete the
+        # live task). Strip one trailing CR per line so the parser
+        # agrees with the validator.
+        _line=${_line%$'\r'}
         case "$_line" in
             '# A-Box PROBE BEGIN'|'# A-Box GEO BEGIN'|'# A-Box TRAFFIC BEGIN'|'# A-Box USERGUARD BEGIN')
                 _name="${_line#\# A-Box }"
                 _name="${_name% BEGIN}"
                 IFS= read -r _sched || _sched=''
                 IFS= read -r _end || _end=''
+                _sched=${_sched%$'\r'}
+                _end=${_end%$'\r'}
                 case "$_name" in
                     PROBE) ABOX_RESTORE_CRON_PROBE='installed (backup)'; ABOX_RESTORE_CRON_PROBE_LINE="$_sched" ;;
                     GEO) ABOX_RESTORE_CRON_GEO='installed (backup)'; ABOX_RESTORE_CRON_GEO_LINE="$_sched" ;;
@@ -6403,8 +6619,10 @@ _restore_cron_report_token() {
 # (installed / absent / mismatched / unknown) in
 # ABOX_RESTORE_CRON_ACTUAL_<BLOCK>, and whether the live state matches
 # the parsed expectation in ABOX_RESTORE_CRON_COMPLETE (1/0). 'installed'
-# requires the live schedule line to equal the expected line exactly; a
-# block present with a different schedule is 'mismatched', not a success.
+# requires the live schedule line to equal the expected line up to the
+# A-Box directory spelling (G8-8: the merge rewrites /etc/ddr to the
+# current $ABOX_DIR, so both sides are compared normalized); a block
+# present with a different schedule is 'mismatched', not a success.
 # Returns 1 only when the live crontab cannot be read at all (actuals
 # stay 'unknown'); a mismatch is reported via COMPLETE=0, not via rc.
 _refresh_restore_cron_actuals() {
@@ -6433,7 +6651,12 @@ _refresh_restore_cron_actuals() {
             continue
         fi
         _actual_line=$(awk -F'\t' -v n="$_name" '$1 == n { print $2; exit }' <<< "$_live")
-        if [[ -n "$_line" && "$_actual_line" == "$_line" ]]; then
+        # G8-8: the merge rewrites the backup's /etc/ddr prefix to this
+        # host's $ABOX_DIR, so the live line and the backup line differ
+        # by directory spelling only. Compare with both sides folded
+        # through _abox_cron_normalize_line ($ABOX_DIR -> /etc/ddr), so
+        # a relocated restore still verifies as installed.
+        if [[ -n "$_line" && "$(_abox_cron_normalize_line "$_actual_line")" == "$(_abox_cron_normalize_line "$_line")" ]]; then
             case "$_name" in
                 PROBE) ABOX_RESTORE_CRON_ACTUAL_PROBE='installed' ;;
                 GEO) ABOX_RESTORE_CRON_ACTUAL_GEO='installed' ;;
@@ -6479,6 +6702,15 @@ _merge_abox_cron_from_expectations() {
                 _line="${!_line_var:-}"
                 [[ -n "$_line" ]] || { rm -f -- "$_current" "$_merged"; return 1; }
                 case "$_line" in *$'\n'*|*%*) rm -f -- "$_current" "$_merged"; return 1 ;; esac
+                # G8-8: the backup's line names the helper script at the
+                # BACKUP host's directory; the restore prepares the
+                # helper at THIS host's $ABOX_DIR. Rewrite the /etc/ddr
+                # prefix to the current ABOX_DIR so the installed
+                # schedule points at the script that exists here
+                # instead of a dangling /etc/ddr path.
+                if [[ -n "${ABOX_DIR:-}" && "$ABOX_DIR" != '/etc/ddr' && "$ABOX_DIR" != '/' ]]; then
+                    _line="${_line//\/etc\/ddr/$ABOX_DIR}"
+                fi
                 {
                     printf '%s\n' "# A-Box ${_name} BEGIN"
                     printf '%s\n' "$_line"
@@ -6647,13 +6879,87 @@ fail2ban_service_running() {
     fail2ban-client ping >/dev/null 2>&1
 }
 
+# G8-10: the expected value of one fail2ban parameter for one A-Box jail,
+# from /etc/fail2ban/jail.d/A-Box.local. A parameter set in the jail's own
+# section wins; otherwise the [DEFAULT] section's value applies (fail2ban
+# inheritance). Prints the raw value (comments stripped) or nothing.
+_fail2ban_expected_param() {
+    local _jail="$1" _param="$2" _jail_file='/etc/fail2ban/jail.d/A-Box.local'
+    [[ -f "$_jail_file" && ! -L "$_jail_file" ]] || return 1
+    awk -v jail="[$_jail]" -v param="$_param" '
+      /^\[.*\]$/ { section=$0; next }
+      {
+        line=$0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+        if (line ~ "^" param "[ \t]*=") {
+          value=line; sub("^" param "[ \t]*=[ \t]*", "", value)
+          sub(/[ \t]*[#;].*$/, "", value); sub(/[ \t]+$/, "", value)
+          if (section == "[DEFAULT]") def=value
+          else if (section == jail) own=value
+        }
+      }
+      END { if (own != "") print own; else if (def != "") print def }
+    ' "$_jail_file"
+}
+
+# G8-10: normalize a fail2ban time value to plain seconds. Plain (and
+# negative) integers pass through; a single trailing unit (s/m/h/d/w)
+# is converted. Anything else fails (rc 1) so the caller skips the
+# parameter instead of comparing incomparable shapes.
+_fail2ban_seconds() {
+    local _v="$1" _n _u
+    if [[ "$_v" =~ ^(-?[0-9]+)$ ]]; then printf '%s' "${_v}"; return 0; fi
+    if [[ "$_v" =~ ^([0-9]+)([smhdw])$ ]]; then
+        _n="${BASH_REMATCH[1]}"; _u="${BASH_REMATCH[2]}"
+        case "$_u" in
+            s) printf '%s' "$_n" ;;
+            m) printf '%s' "$(( _n * 60 ))" ;;
+            h) printf '%s' "$(( _n * 3600 ))" ;;
+            d) printf '%s' "$(( _n * 86400 ))" ;;
+            w) printf '%s' "$(( _n * 604800 ))" ;;
+        esac
+        return 0
+    fi
+    return 1
+}
+
+# G8-10: whether one loaded jail's live parameters match the restored
+# on-disk config. Only parameters explicitly set (in the jail section
+# or [DEFAULT]) are compared. A loaded value that cannot be read counts
+# as a mismatch (fail closed): a running jail must answer `get`, and an
+# unreadable parameter must never be reported as converged.
+_fail2ban_loaded_params_match() {
+    local _jail="$1" _param _expected _loaded _expected_s _loaded_s
+    for _param in bantime findtime maxretry filter; do
+        _expected=$(_fail2ban_expected_param "$_jail" "$_param" 2>/dev/null) || _expected=''
+        [[ -n "$_expected" ]] || continue
+        _loaded=$(fail2ban-client get "$_jail" "$_param" 2>/dev/null | tr -d '[:space:]') || return 1
+        [[ -n "$_loaded" ]] || return 1
+        if [[ "$_param" == filter ]]; then
+            [[ "$_loaded" == "$_expected" ]] || return 1
+        else
+            _expected_s=$(_fail2ban_seconds "$_expected") || continue
+            _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
+            [[ "$_loaded_s" == "$_expected_s" ]] || return 1
+        fi
+    done
+    return 0
+}
+
 # L8: does the loaded A-Box jail set equal the set the restored
-# on-disk config enables?
+# on-disk config enables? G8-10: names alone are not enough -- a
+# same-name jail with different bantime/findtime/maxretry/filter must
+# not count as converged, or the differing parameters are never applied.
 _fail2ban_loaded_matches_expected() {
-    local _exp _ld
+    local _exp _ld _jail
     _exp=$(fail2ban_expected_jails | sort | paste -sd, - || true)
     _ld=$(fail2ban_loaded_jails 2>/dev/null | grep '^A-Box-' | sort | paste -sd, - || true)
-    [[ "$_exp" == "$_ld" ]]
+    [[ "$_exp" == "$_ld" ]] || return 1
+    [[ -n "$_exp" ]] || return 0
+    while IFS= read -r _jail; do
+        [[ -n "$_jail" ]] || continue
+        _fail2ban_loaded_params_match "$_jail" || return 1
+    done <<< "$(printf '%s' "$_exp" | tr ',' '\n')"
+    return 0
 }
 
 # L8: converge the RUNNING fail2ban's loaded jail set with the restored
@@ -7034,6 +7340,13 @@ backup_current_config() {
         fi
     fi
     printf '%s\n' 'A-Box backup manifest v3' > "$work/meta/manifest.version"
+    # G8-5 (same H-21 ordering as the converter): migrate a legacy
+    # .shortcut BEFORE the manifest is created, so the manifest hashes
+    # the migrated bytes. validate_extracted_backup_content below also
+    # migrates in place; if the manifest were computed first, the
+    # archive would ship new bytes + old hashes and fail restore-time
+    # manifest verification.
+    shortcut_migrate_legacy_file "$root$ABOX_DIR/.shortcut" || true
     create_backup_manifest "$work" "$work/meta/manifest.sha256" || { rm -rf "$work"; die 'Backup manifest creation failed.'; }
     validate_extracted_backup_content "$root" backup || { rm -rf "$work"; die 'Backup content validation failed.'; }
     tarball="$backup_dir/A-Box-backup-${ts}-${unique}.tar.gz"
@@ -7234,7 +7547,8 @@ auto_backup_silent() {
 # when the live config cannot be parsed strictly or a prior-allow
 # query fails (unknown state must fail, never silently skip).
 preserved_latest_firewall_preflight() {
-    local plan="$1" cfg _backend _pairs _port _proto _rc _has _zone _orc
+    local plan="$1" cfg _backend _pairs _port _proto _rc _has _zone _orc _scope
+    local _has_v4=0 _has_v6=0 _has_rt=0 _has_perm=0
     [[ -n "$plan" ]] || return 1
     # R52-01: abox_owns_service is a trichotomy (0 owned / 1 not
     # owned / anything else a query error, mirroring the
@@ -7309,27 +7623,37 @@ PY_PREFLIGHT
     if [[ -n "$_pairs" ]]; then
         while IFS='|' read -r _port _proto || [[ -n "$_port" ]]; do
             [[ -n "$_port" && -n "$_proto" ]] || { rm -f -- "$plan"; return 1; }
-            _has=0
+            _has=0; _scope=''
             case "$_backend" in
                 iptables)
+                    # G8-3: query BOTH families independently and record
+                    # which ones held the rule. The old code short-
+                    # circuited on a v4 hit and collapsed v4/v6 into one
+                    # _has flag, so a v4-only opening replayed as dual.
+                    _has_v4=0; _has_v6=0
                     iptables_rule_check "${IPT:-iptables}" INPUT -p "$_proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${_proto}" -j ACCEPT; _rc=$?
                     if [[ "$_rc" == 0 ]]; then
-                        _has=1
+                        _has_v4=1
                     elif [[ "$_rc" == 2 ]]; then
                         rm -f -- "$plan"; return 1
-                    elif command -v ip6tables >/dev/null 2>&1; then
+                    fi
+                    if command -v ip6tables >/dev/null 2>&1; then
                         iptables_rule_check "${IPT6:-ip6tables}" INPUT -p "$_proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${_proto}" -j ACCEPT; _rc=$?
                         if [[ "$_rc" == 0 ]]; then
-                            _has=1
+                            _has_v6=1
                         elif [[ "$_rc" == 2 ]]; then
                             rm -f -- "$plan"; return 1
                         fi
+                    fi
+                    if [[ "$_has_v4" == 1 && "$_has_v6" == 1 ]]; then _scope='v4v6'; _has=1;
+                    elif [[ "$_has_v4" == 1 ]]; then _scope='v4'; _has=1;
+                    elif [[ "$_has_v6" == 1 ]]; then _scope='v6'; _has=1;
                     fi
                     ;;
                 ufw)
                     ufw_owned_rule_exists "$_port" "$_proto"; _rc=$?
                     if [[ "$_rc" == 0 ]]; then
-                        _has=1
+                        _scope='any'; _has=1
                     elif [[ "$_rc" == 2 ]]; then
                         rm -f -- "$plan"; return 1
                     fi
@@ -7338,43 +7662,96 @@ PY_PREFLIGHT
                     if [[ -z "${_zone:-}" ]]; then
                         _zone=$(firewalld_zone_for_abox) || { rm -f -- "$plan"; return 1; }
                     fi
+                    # G8-3: record runtime and permanent separately; the
+                    # old code collapsed them into one _has flag, so a
+                    # runtime-only opening replayed as runtime+permanent.
+                    _has_rt=0; _has_perm=0
                     firewalld_port_state "$_port" "$_proto" runtime "$_zone"; _rc=$?
                     if [[ "$_rc" == 0 ]]; then
-                        _has=1
+                        _has_rt=1
                     elif [[ "$_rc" == 2 ]]; then
                         rm -f -- "$plan"; return 1
                     fi
                     firewalld_port_state "$_port" "$_proto" permanent "$_zone"; _rc=$?
                     if [[ "$_rc" == 0 ]]; then
-                        _has=1
+                        _has_perm=1
                     elif [[ "$_rc" == 2 ]]; then
                         rm -f -- "$plan"; return 1
+                    fi
+                    if [[ "$_has_rt" == 1 && "$_has_perm" == 1 ]]; then _scope='both'; _has=1;
+                    elif [[ "$_has_rt" == 1 ]]; then _scope='runtime'; _has=1;
+                    elif [[ "$_has_perm" == 1 ]]; then _scope='permanent'; _has=1;
                     fi
                     ;;
             esac
             if [[ "$_has" == 1 ]]; then
-                printf '%s|%s\n' "$_port" "$_proto" >> "$plan" || { rm -f -- "$plan"; return 1; }
+                printf '%s|%s|%s\n' "$_port" "$_proto" "$_scope" >> "$plan" || { rm -f -- "$plan"; return 1; }
             fi
         done <<< "$_pairs"
     fi
     return 0
 }
 
+# G8-3: replay one preflight plan row in exactly the scope the preflight
+# recorded. allowPort always completes both families / both firewalld
+# scopes, so partial scopes are re-added with the backend's own scoped
+# primitive instead: a v4-only opening stays v4-only, a runtime-only
+# opening stays runtime-only. Full scopes (v4v6/both/any) are not handled
+# here; the caller routes those to allowPort as before.
+_restore_preserved_firewall_scoped() {
+    local _port="$1" _proto="$2" _scope="$3" _tool _zone _fw_spec _rc
+    case "$_scope" in
+        v4|v6)
+            if [[ "$_scope" == v4 ]]; then _tool="${IPT:-iptables}"; else _tool="${IPT6:-ip6tables}"; command -v "$_tool" >/dev/null 2>&1 || return 1; fi
+            iptables_rule_check "$_tool" INPUT -p "$_proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${_proto}" -j ACCEPT; _rc=$?
+            if [[ "$_rc" == 0 ]]; then return 0; fi
+            [[ "$_rc" == 1 ]] || return 1
+            _iptables_do "$_tool" -I INPUT -p "$_proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${_proto}" -j ACCEPT >/dev/null 2>&1 || return 1
+            iptables_rule_check "$_tool" INPUT -p "$_proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${_proto}" -j ACCEPT || return 1
+            return 0
+            ;;
+        runtime|permanent)
+            _zone=$(firewalld_zone_for_abox) || return 1
+            _fw_spec=$(port_spec_for_firewalld "$_port") || return 1
+            if [[ "$_scope" == runtime ]]; then
+                firewalld_cmd_zone "$_zone" --add-port="${_fw_spec}/${_proto}" >/dev/null 2>&1 || return 1
+            else
+                firewalld_cmd_zone "$_zone" --permanent --add-port="${_fw_spec}/${_proto}" >/dev/null 2>&1 || return 1
+            fi
+            firewalld_port_state "$_port" "$_proto" "$_scope" "$_zone" || return 1
+            record_native_firewall_rule firewalld "$_port" "$_proto" "$_scope" "$_zone" || return 1
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 # R13-04: replay the preflight plan ($1). A missing or empty plan is
 # a no-op (success). A non-empty plan with a lost instance fails
 # instead of silently succeeding. Each pair is re-allowed through
 # allowPort in a subshell, so an allowPort die cannot kill the caller.
+# G8-3: plan rows carry a scope field (port|proto|scope); a partial
+# scope is replayed scoped, never widened. Rows without a scope field
+# (pre-G8-3 plans) replay through allowPort as before.
 restore_preserved_latest_firewall() {
-    local plan="$1" _port _proto
+    local plan="$1" _port _proto _scope
     [[ -n "$plan" ]] || return 1
     if [[ ! -e "$plan" && ! -L "$plan" ]]; then return 0; fi
     [[ -f "$plan" && ! -L "$plan" ]] || return 1
     if [[ ! -s "$plan" ]]; then return 0; fi
     abox_owns_service xray-latest || return 1
-    while IFS='|' read -r _port _proto || [[ -n "$_port" ]]; do
+    while IFS='|' read -r _port _proto _scope || [[ -n "$_port" ]]; do
         [[ "$_port" =~ ^[0-9]+$ ]] || return 1
         [[ "$_proto" == tcp || "$_proto" == udp ]] || return 1
-        ( allowPort "$_port" "$_proto" ) < /dev/null || return 1
+        case "${_scope:-any}" in
+            v4|v6|runtime|permanent)
+                ( _restore_preserved_firewall_scoped "$_port" "$_proto" "$_scope" ) < /dev/null || return 1
+                ;;
+            v4v6|both|any)
+                ( allowPort "$_port" "$_proto" ) < /dev/null || return 1
+                ;;
+            *) return 1 ;;
+        esac
     done < "$plan"
     return 0
 }
@@ -7486,11 +7863,14 @@ PY_LATEST_BACKUP
     if (( _c2_xl_detect_rc == 2 )); then msg "restore gate failed: legacy xray-latest layout unclassifiable (work preserved at $work)" >&2; return 1; fi
     restore_filter_legacy_xray_latest "$root" "$work" || { msg "restore gate failed: legacy-filter (work preserved at $work)" >&2; return 1; }
     preserved_latest_firewall_preflight "$work/preserved-latest-firewall.plan" || { msg "restore gate failed: legacy-fw-preflight (work preserved at $work)" >&2; return 1; }
+    # G8-2 / R4C14-01: mount-compatibility check BEFORE any destructive
+    # step. It used to sit after stop + clean-nat + clean-input, so a
+    # nested mount left the host stopped and firewall-cleared with no
+    # rollback; the silent path returns 1 bare (no transaction hook).
+    path_tree_has_nested_mountpoint "$ABOX_DIR" && { msg "restore gate failed: abox-dir-nested-mount" >&2; return 1; }
     stop_managed_services_for_restore "$root" >/dev/null 2>&1 || { msg "restore gate failed: stop-services" >&2; rm -rf "$work"; return 1; }
     clean_nat_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-nat" >&2; rm -rf "$work"; return 1; }
     clean_input_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-input" >&2; rm -rf "$work"; return 1; }
-    # R4C14-01: mount-compatibility check BEFORE any deletion.
-    path_tree_has_nested_mountpoint "$ABOX_DIR" && { msg "restore gate failed: abox-dir-nested-mount" >&2; return 1; }
     remove_owned_core_families_for_restore "$root" || { msg "restore gate failed: remove-families (work preserved at $work)" >&2; return 1; }
     clear_abox_runtime_for_restore "$root" || { msg "restore gate failed: clear-runtime (work preserved at $work)" >&2; return 1; }
     restore_abox_directory "$root" || { msg "restore gate failed: restore-dir (work preserved at $work)" >&2; return 1; }
@@ -7549,6 +7929,23 @@ backup_archive_is_legacy() {
     grep -Fxq 'meta/manifest.version' <<< "$_members" && return 1
     grep -Fxq './meta/manifest.version' <<< "$_members" && return 1
     return 0
+}
+
+# G8-1: restore-mode precheck for a just-created safety backup. Backup-mode
+# validation deliberately accepts a binary-missing-managed tree (the live
+# process can still be running after its binary was deleted), but
+# restore-mode validation rejects the same tree. A safety backup that fails
+# restore-mode validation cannot serve as the transaction rollback point,
+# so validate it here -- on a private extracted copy -- and refuse before
+# the caller pins it as ABOX_DEPLOY_TX_BACKUP or takes any destructive step.
+validate_safety_backup_restorable() {
+    local tarball="$1" work="$2" checkdir=''
+    [[ -n "$tarball" && -f "$tarball" && -n "$work" && -d "$work" ]] || return 1
+    checkdir="$work/safety-backup-check"
+    mkdir -p "$checkdir" || return 1
+    tar -xzf "$tarball" -C "$checkdir" 2>/dev/null || { rm -rf "$checkdir"; return 1; }
+    validate_extracted_backup_content "$checkdir/root" restore || { rm -rf "$checkdir"; return 1; }
+    rm -rf "$checkdir"
 }
 
 restore_from_backup() {
@@ -7624,7 +8021,6 @@ PY_RB_ENUM
     # without this branch it dies below as rb_auth_fail; detect it here
     # and point at the option-4 converter instead of a misleading auth error.
     if backup_archive_is_legacy "$_rbc"; then rm -rf "$work"; die "$(tr_msg rb_legacy_convert)"; fi
-    prepare_backup_auth_for_manual_restore "$_rbc" || { rm -rf -- "$work"; die "$(tr_msg rb_auth_fail)"; }
     validate_backup_archive "$_rbc" || { rm -rf -- "$work"; die "$(tr_msg rb_structure_fail)"; }
     tar -xzf "$_rbc" -C "$work" || { rm -rf "$work"; die "$(tr_msg rb_extract_fail)"; }
     root="$work/root"
@@ -7638,9 +8034,21 @@ PY_RB_ENUM
     read -r -p "$(tr_msg rb_continue)" answer || { rm -rf "$work"; return; }
     is_yes "$answer" || { rm -rf "$work"; return; }
 
+    # G8-6: authenticate (and possibly install the recovery key) only
+    # AFTER the user confirms the restore. prepare used to run before
+    # the final confirmation, so cancelling at rb_continue left the
+    # newly imported key installed as the trust root. Everything above
+    # only reads/validates the archive in a private temp dir; the first
+    # mutation (the safety backup) still happens after authentication.
+    prepare_backup_auth_for_manual_restore "$_rbc" || { rm -rf -- "$work"; die "$(tr_msg rb_auth_fail)"; }
+
     ABOX_LAST_BACKUP=''
     backup_current_config "$backup_dir"
     [[ -n "$ABOX_LAST_BACKUP" && -f "$ABOX_LAST_BACKUP" ]] || { rm -rf "$work"; die "$(tr_msg rb_snapshot_fail)"; }
+    # G8-1: pre-validate the safety backup in restore mode before it
+    # becomes the transaction rollback point; a binary-missing-managed
+    # safety backup passes backup-mode validation but cannot be restored.
+    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die 'Safety backup failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.'; }
     # SYD-B6m: snapshot the live manifest BEFORE any destructive step;
     # clear + directory restore replace it with the backup manifest.
     local _manifest_snapshot="$work/live-manifest.tsv"

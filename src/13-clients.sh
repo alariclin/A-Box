@@ -45,6 +45,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 sb_path, xr_path, server, xray_mlkem_arg = sys.argv[1:]
@@ -291,6 +292,57 @@ def trojan_xray(inbound, inbounds):
     return reality(node, r.get("privateKey"), r.get("shortIds"), XRAY_MLKEM)
 
 
+def _tuic_cert_self_signed(cert):
+    # G10a-12: positively prove self-signature. Mirrors the bash
+    # _tuic_cert_self_signed helper (01-bootstrap.sh, R15-F01-02 /
+    # R16-F01-01): issuer == subject alone only proves the
+    # certificate is self-issued (RFC 5280); the signature must also
+    # verify against the certificate's own public key, which
+    # `openssl verify -check_ss_sig` with the certificate as its own
+    # trust anchor checks exactly. Returns True only on a positive
+    # proof. Any other outcome (signature failure, unreadable,
+    # openssl without the options) is False -- "not proven", never
+    # "proven otherwise", so the caller stays fail-closed
+    # (verification stays on). -no_check_time keeps the question
+    # purely "is the signature self-made": expiry is moot once
+    # verification is skipped.
+    try:
+        # Isolate the first certificate (the input may carry a chain).
+        first = subprocess.run(
+            ["openssl", "x509"],
+            input=cert, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=True,
+        ).stdout
+        # R16-F01-01: -no-CAstore is an OpenSSL 3.x option; 1.1.1
+        # rejects it as unknown, so probe for it once and use the
+        # 3.x form only when it exists.
+        verify_args = ["-check_ss_sig", "-no-CApath", "-no_check_time"]
+        try:
+            help_text = subprocess.run(
+                ["openssl", "verify", "-help"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                timeout=5, check=True,
+            ).stdout.decode("utf-8", "replace")
+            if "-no-CAstore" in help_text:
+                verify_args = ["-check_ss_sig", "-no-CApath",
+                               "-no-CAstore", "-no_check_time"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        with tempfile.TemporaryDirectory(prefix="A-Box-tuic-cert-") as _td:
+            _tmp = os.path.join(_td, "cert.pem")
+            with open(_tmp, "wb") as _f:
+                _f.write(first)
+            result = subprocess.run(
+                ["openssl", "verify"] + verify_args +
+                ["-CAfile", _tmp, _tmp],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return result.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def tuic_cert_policy(tls):
     # R14-F16-01: inline .tls.certificate takes priority over
     # certificate_path (it is the certificate sing-box actually uses;
@@ -333,9 +385,14 @@ def tuic_cert_policy(tls):
         subject = next((s[len("subject="):] for s in lines
                         if s.startswith("subject=")), "")
         require(bool(issuer) and bool(subject), "unusable TUIC certificate")
-        return issuer == subject
+        if issuer != subject:
+            return False
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Bad("TUIC certificate unreadable, invalid, or untrusted")
+    # G10a-12: issuer == subject only proves self-issuance; the
+    # signature itself must verify against the certificate's own
+    # public key (see _tuic_cert_self_signed above).
+    return _tuic_cert_self_signed(cert)
 
 
 def tuic(inbound, inbounds):

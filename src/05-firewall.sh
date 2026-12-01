@@ -6177,7 +6177,7 @@ remove_owned_runtime_helper() {
 }
 
 update_traffic_state_atomically() {
-    local limit="${1:-}" mode="${2:-}" tmp
+    local limit="${1:-}" mode="${2:-}" tmp _env_backup=''
     # M3-B2 (P1-25): validate the limit and mode BEFORE creating
     # .env -- an invalid limit used to leave an empty .env behind.
     # The checks below stay as defense-in-depth.
@@ -6239,10 +6239,32 @@ update_traffic_state_atomically() {
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$tmp" || { rm -f "$tmp"; return 1; }; fi
     _abox_sync_file "$tmp" || { rm -f "$tmp"; return 1; }
+    # G3-10 (arb-B): snapshot the current .env before publishing the
+    # new one, so a directory-sync failure after the mv can restore
+    # the old configuration instead of leaving the new one visible
+    # while reporting failure. A backup failure fails before the mv.
+    _env_backup=$(mktemp "$ABOX_DIR/.env.abox-backup.XXXXXX") || { rm -f "$tmp"; return 1; }
+    cp -p -- "$ABOX_ENV" "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    chmod 600 "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    if [[ $EUID -eq 0 ]]; then chown root:root "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }; fi
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
-    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
-    _abox_sync_file "$ABOX_DIR" || return 1
+    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    if ! _abox_sync_file "$ABOX_DIR"; then
+        # The new .env is visible but its durability is unproven:
+        # restore the snapshot so a reported failure means
+        # "unchanged". A failed restore keeps the backup file for a
+        # manual recovery and warns that the new configuration is
+        # visible but its durability is unknown.
+        if mv -fT "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
+            _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
+            return 1
+        fi
+        msg "${RED}[!] update_traffic_state_atomically: directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at ${_env_backup}).${NC}" >&2
+        return 1
+    fi
+    rm -f -- "$_env_backup"
+    return 0
 }
 
 reset_protocol_vars() {

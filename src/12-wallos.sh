@@ -480,6 +480,34 @@ _wallos_rollback_recover_impl() {
     # container to clear is the failed new one, so remove by ID only;
     # a foreign holder refuses instead of being removed by name.
     _wallos_rm_named_id "${9:-}" || return 1
+    # G9a-1: move the rescued pre-rollback tree back into place BEFORE
+    # starting the previous image. The live tree currently holds the
+    # TARGET backup's data: mounting it would "recover" the wrong
+    # database. $10 is the rescue dir wallos_restore_backup published
+    # in WALLOS_RESTORE_RESCUE. A rescue that was named but is gone
+    # refuses (fail closed) instead of silently recovering the target
+    # data; no rescue at all keeps the legacy behaviour (mount the
+    # current tree) for callers that never captured one.
+    local _rescue="${10:-}" _rb_name=''
+    if [[ -n "$_rescue" ]]; then
+        if [[ ! -d "$_rescue" || -L "$_rescue" ]]; then
+            msg "${RED}Rollback recovery refused: the pre-rollback rescue copy ${_rescue} is missing; refusing to recover to the restored backup data.${NC}" >&2
+            return 1
+        fi
+        for _rb_name in db logos .abox-state; do
+            if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
+                if path_tree_has_mountpoint "$WALLOS_DIR/$_rb_name"; then
+                    msg "${RED}Rollback recovery refused: $WALLOS_DIR/$_rb_name contains a mountpoint; refusing to replace it with the rescued copy.${NC}" >&2
+                    return 1
+                fi
+                rm -rf -- "$WALLOS_DIR/$_rb_name" || return 1
+            fi
+            if [[ -e "$_rescue/$_rb_name" || -L "$_rescue/$_rb_name" ]]; then
+                mv -- "$_rescue/$_rb_name" "$WALLOS_DIR/$_rb_name" || return 1
+            fi
+        done
+        rm -rf -- "$_rescue" 2>/dev/null || true
+    fi
     docker run -d --name wallos --label com.alariclin.abox.managed=true \
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
@@ -876,7 +904,7 @@ wallos_rollback_to_version() {
     # the pre-validation and the restore would restore a different
     # (newer, incompatible) archive. All later steps consume the pinned
     # copy only, and it is deleted on every exit path (success included).
-    local _rb_stage_dir='' _rb_pinned=''
+    local _rb_stage_dir='' _rb_pinned='' _rb_rescue=''
     _rb_stage_dir=$(umask 077; mktemp -d /tmp/A-Box-rollback.XXXXXX) || { msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1; }
     _rb_pinned="$_rb_stage_dir/wallos-rollback.tar.gz"
     cp -- "$backup" "$_rb_pinned" || { rm -rf -- "$_rb_stage_dir"; msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1; }
@@ -932,10 +960,15 @@ wallos_rollback_to_version() {
         }
     fi
     wallos_restore_backup "$_rb_pinned" || { msg "${RED}$(tr_msg wl_rb_restore_fail)${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         rm -rf -- "$_rb_stage_dir"
         return 1; }
+    # G9a-1: the restore kept the pre-rollback rescue copy (see
+    # WALLOS_RESTORE_RESCUE): it is deleted only after the rolled-back
+    # container is proven healthy below, and handed to recovery on any
+    # later failure.
+    _rb_rescue="$WALLOS_RESTORE_RESCUE"
     # The pinned copy has been consumed by the restore; delete it now so
     # no later exit path can mistake it for a live backup.
     rm -rf -- "$_rb_stage_dir"
@@ -952,7 +985,7 @@ wallos_rollback_to_version() {
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
         -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image" >/dev/null || {
         msg "${RED}$(tprintf wl_rb_start_fail "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # U217: an omitted -p means the rolled-back container is
@@ -960,11 +993,25 @@ wallos_rollback_to_version() {
     local _health_mode=published
     (( ${#_pub_args[@]} == 0 )) && _health_mode=unpublished
     wallos_wait_healthy "$port" "$_health_mode" || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     wallos_write_state "$run_image" "$port" "$tz" "$bind_address" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${target_tag#v}" 1 || {
-        msg "${RED}$(tr_msg wl_rb_state_fail)${NC}"; return 1; }
+        msg "${RED}$(tr_msg wl_rb_state_fail)${NC}"
+        # G9a-1: a state-write failure is a failed rollback, not a
+        # successful one: recover to the pre-rollback container and
+        # data instead of leaving the new image running with the
+        # target data and stale state.
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
+            msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
+        return 1; }
+    # G9a-1: the container is healthy and the state is committed: only
+    # now is the pre-rollback rescue safe to delete. Best-effort: a
+    # leftover rescue is harmless (it is the pre-rollback data, kept
+    # for manual recovery) and must not fail a good rollback.
+    if [[ -n "$_rb_rescue" ]]; then
+        rm -rf -- "$_rb_rescue" 2>/dev/null || msg "${YELLOW}[!] Pre-rollback rescue copy ${_rb_rescue} could not be removed; it is kept for manual recovery.${NC}" >&2
+    fi
     # N-11: prune to 2 images (new current + previous).
     wallos_prune_local_images "$run_image" "$prev_image"
     # R5C15-02: refresh the fail2ban jail after rebuild; the
@@ -1803,7 +1850,8 @@ wallos_validate_backup() {
     if ! tar -xzf "$backup" -C "$_vstage" ||
        [[ ! -d "$_vstage/db" || -L "$_vstage/db" ||
           ! -d "$_vstage/logos" || -L "$_vstage/logos" ||
-          ! -f "$_vstage/.abox-state" || -L "$_vstage/.abox-state" ]]; then
+          ! -f "$_vstage/.abox-state" || -L "$_vstage/.abox-state" ||
+          ! -s "$_vstage/db/wallos.db" || -L "$_vstage/db/wallos.db" ]]; then
         rm -rf -- "$_vstage"
         return 1
     fi
@@ -1817,6 +1865,12 @@ wallos_validate_backup() {
 
 wallos_restore_backup() {
     local backup="$1" stamp stage rescue name restore_name
+    # G9a-1: the rescue copy is the only copy of the pre-restore data;
+    # its path is published in WALLOS_RESTORE_RESCUE so the caller can
+    # hand it to recovery or delete it once the restored container is
+    # proven healthy. Cleared here so a failed restore never leaves a
+    # stale path behind.
+    WALLOS_RESTORE_RESCUE=''
     wallos_validate_backup "$backup" stage || return 1
     # S139: the archive's recorded owner/mode are attacker-controlled
     # (validate checks type/size only) and root extraction preserves
@@ -1827,8 +1881,11 @@ wallos_restore_backup() {
     chmod -R a-s,go-w -- "$stage" 2>/dev/null || { rm -rf -- "$stage"; return 1; }
     chmod 600 -- "$stage/.abox-state" 2>/dev/null || { rm -rf -- "$stage"; return 1; }
     stamp=$(date -u '+%Y%m%dT%H%M%SZ')
-    rescue="$WALLOS_DIR/.restore-preserve-$stamp-$$"
-    mkdir -m 700 "$rescue" || { rm -rf -- "$stage"; return 1; }
+    # G9a-1: mktemp naming (not $$): the rescue now survives a
+    # successful restore, so a second restore in the same second by
+    # the same process must not collide on the name.
+    rescue=$(umask 077; mktemp -d "$WALLOS_DIR/.restore-preserve-$stamp-XXXXXX") || { rm -rf -- "$stage"; return 1; }
+    [[ -n "$rescue" && -d "$rescue" && ! -L "$rescue" ]] || { rm -rf -- "$stage"; return 1; }
     # R7C15-01: refuse live trees that contain a mountpoint before moving
     # them into rescue; mv would carry a nested bind mount along and the
     # final rm -rf would delete shared backing data while reporting success.
@@ -1873,7 +1930,17 @@ wallos_restore_backup() {
             return 1
         fi
     done
-    rm -rf -- "$stage" "$rescue"
+    rm -rf -- "$stage"
+    # G9a-1: the rescue copy is the ONLY copy of the pre-restore data.
+    # It must survive until the caller has proven the restored
+    # container healthy: deleting it here strands a live-but-broken
+    # restore with no way back. Keep it, record it in
+    # WALLOS_RESTORE_RESCUE, and delete only the stage; the caller
+    # deletes the rescue on its success path and hands it to
+    # _wallos_rollback_recover on failure. (A rescue left behind by a
+    # failed or crashed operation is kept deliberately: it is the only
+    # copy of that operation's pre-restore data.)
+    WALLOS_RESTORE_RESCUE="$rescue"
     return 0
 }
 
@@ -2328,6 +2395,12 @@ EOF_B15_SIDECAR
         msg "${RED}$(tprintf wl_rc_restore_fail "$journal" "$backup")${NC}"
         return 1
     }
+    # G9a-1: the restore kept the pre-restore rescue copy (see
+    # WALLOS_RESTORE_RESCUE). It is deleted only on the success path
+    # at the end of this function; every failure return above and
+    # below keeps it (and the journal) so a retry -- or the operator --
+    # still has the pre-restore data.
+    local _rc_rescue="$WALLOS_RESTORE_RESCUE"
     # B15-1: re-apply the preserved target frontend (sidecar or live
     # snapshot) BEFORE R1-15-01 reads MODE. The tuple is compared, not
     # just MODE: a same-mode endpoint change (e.g. a new PUBPORT) must
@@ -2595,6 +2668,13 @@ EOF_B15_SIDECAR
     # R5C15-02: refresh the fail2ban jail after rebuild; see
     # the rollback path. _rec_mode is the recovered mode.
     wallos_bruteforce_protection "$old_port" "$old_bind" "$_rec_mode" 2>/dev/null || true
+    # G9a-1: recovery succeeded (journal deleted above, frontend
+    # aligned): only now is the pre-restore rescue safe to delete.
+    # Best-effort: a leftover rescue is harmless (it is the
+    # pre-restore data, kept for manual recovery).
+    if [[ -n "$_rc_rescue" ]]; then
+        rm -rf -- "$_rc_rescue" 2>/dev/null || msg "${YELLOW}[!] Pre-restore rescue copy ${_rc_rescue} could not be removed; it is kept for manual recovery.${NC}" >&2
+    fi
     msg "${YELLOW}$(tr_msg wl_rc_done)${NC}"
 }
 

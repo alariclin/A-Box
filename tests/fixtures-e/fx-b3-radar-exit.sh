@@ -15,6 +15,14 @@
 # The fix (when confirmed): the radar's EXIT trap must push the saved
 # caller trap onto _SNI_AUTO_EXIT_STACK and call _sni_auto_fwd_exit
 # (execute, R3-15 double-eval), like sni_auto_select_default.
+# F-S1-01 (20261201, GPT-arbitrated): the child shell here is a REAL
+# child process (bash driver script), i.e. an owner shell
+# (BASHPID == $$), NOT a ( ) subshell. A forwarder/radar-EXIT-trap in
+# a subshell must never execute a saved caller EXIT action (T15g),
+# so the old ( ) harness asserted a contract F-S1-01 deliberately
+# removed; the R3-15 die-path contract itself still holds in the
+# owner shell and is what this fixture pins (T15h pins the
+# selector's version; this pins the radar's).
 set -u
 source "$(dirname "$0")/fx-lib.sh"
 
@@ -57,21 +65,45 @@ PASS=0; FAIL=0
 ok() { PASS=$((PASS + 1)); printf 'PASS: %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" >&2; }
 
-# Child shell: caller EXIT trap records a marker; the radar dies on
+# --- driver: the radar runs in a REAL child process (owner shell),
+# not a ( ) subshell -- see the header note (F-S1-01). $1 = $T. ---
+cat > "$T/driver.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+set -u
+T="$1"
+# NOTE: the extracted files use this fixture's short names, not fn-<func>.
+source "$T/fn-radar.sh"
+source "$T/fn-die.sh"
+source "$T/fn-valid_decimal.sh"
+source "$T/fn-valid_port.sh"
+source "$T/fn-sni-fwd.sh"
+source "$T/fn-sni-install-fwd.sh"
+source "$T/fn-sni-radar-restore.sh"
+source "$T/colors.sh"
+_SNI_AUTO_EXIT_STACK=()
+_SNI_AUTO_EXIT_STACK_N=0
+msg() { printf '%s\n' "$*" >&2; }
+tr_msg() { printf '%s' "$1"; }
+tprintf() { printf '%s' "$1"; }
+write_sni_candidate_library() { printf 'example.com\n' > "$2"; }
+rm -f "$T/marker.log" "$T/child.out"
+trap 'printf "CALLER-EXIT\n" >> "$T/marker.log"' EXIT
+ABOX_SNI_FULL_TOPN=99999 ABOX_SNI_FULL_CONCURRENCY=36 ABOX_SNI_FULL_TIMEOUT=6 \
+    ABOX_SNI_FULL_VERIFY=120 \
+    run_builtin_sni_radar full "test" >"$T/child.out" 2>"$T/child.err"
+printf 'RADAR-RC=%s\n' "$?" >> "$T/marker.log"
+DRIVER_EOF
+chmod 755 "$T/driver.sh"
+
+# Child process: caller EXIT trap records a marker; the radar dies on
 # the out-of-range topn. The child stdout goes to a file (not a pipe),
 # so a forwarder must execute the caller action there.
 rm -f "$T/marker.log" "$T/child.out"
-(
-    trap - EXIT
-    trap 'printf "CALLER-EXIT\n" >> "$T/marker.log"' EXIT
-    ABOX_SNI_FULL_TOPN=99999 ABOX_SNI_FULL_CONCURRENCY=36 ABOX_SNI_FULL_TIMEOUT=6 \
-        ABOX_SNI_FULL_VERIFY=120 \
-        run_builtin_sni_radar full "test" >"$T/child.out" 2>"$T/child.err"
-    printf 'RADAR-RC=%s\n' "$?" >> "$T/marker.log"
-) 2>/dev/null
+bash "$T/driver.sh" "$T" 2>/dev/null
 child_rc=$?
 # The child exits via die() (exit 1); the RADAR-RC line must NOT be
 # there (die exits the shell), the CALLER-EXIT marker MUST be there.
+[[ "$child_rc" == 1 ]] && ok 'radar die: child exit status is 1' || bad "radar die: child exit status is $child_rc (want 1)"
 marker_n=$(grep -c '^CALLER-EXIT$' "$T/marker.log" 2>/dev/null || true)
 [[ "$marker_n" == 1 ]] && ok 'radar die: caller EXIT trap ran exactly once' || bad "radar die: caller EXIT marker ran $marker_n times (want 1)"
 grep -q '^RADAR-RC=' "$T/marker.log" 2>/dev/null && bad 'radar die: RADAR-RC line present (die did not exit)' || ok 'radar die: die() exited the child shell'

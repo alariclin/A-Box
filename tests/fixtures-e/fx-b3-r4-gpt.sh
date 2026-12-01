@@ -237,27 +237,61 @@ check 'R4-22(a) client tmp_out init: caller sentinel NOT deleted by traps' test 
 # forwarders, errexit on/off, original exits 0 and 37, and two sequential
 # calls (each variant is its own subshell: install the forwarder for a
 # recorded action, exit with the code, read the log).
+# F-S1-01 (20261201, GPT-arbitrated): the SNI forwarder variants run
+# in a REAL child process (bash driver script), i.e. an owner shell
+# (BASHPID == $$), NOT a ( ) subshell. A forwarder installed in a
+# subshell must never execute a saved caller EXIT action (T15i), so
+# the old ( ) harness asserted a contract F-S1-01 deliberately
+# removed; the $?-forwarding contract itself still holds in the owner
+# shell and is what the SNI cases pin. The CDN forwarder has no
+# BASHPID guard, so its variants stay in ( ) subshells as before
+# (the resulting SNI/CDN asymmetry is accepted: a CDN change would
+# need its own evidence of a caller action being replayed where it
+# should not be).
+cat > "$T/fwd-driver.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+# args: <fw: sni|cdn> <errexit: on|off> <exitcode> <logfile> <T>
+set -u
+_fw="$1"; _e="$2"; _code="$3"; FWDRC_LOG="$4"; export FWDRC_LOG
+T="$5"
+for _f in "$T"/fn-*.sh; do source "$_f" 2>/dev/null || true; done
+_SNI_AUTO_EXIT_STACK=(); _SNI_AUTO_EXIT_STACK_N=0
+_CDN_EXIT_STACK=(); _CDN_EXIT_STACK_N=0
+record_rc() { printf '%s\n' "$?" >> "$FWDRC_LOG"; }
+: > "$FWDRC_LOG"
+[[ "$_e" == on ]] && set -e || set +e
+trap 'record_rc' EXIT
+_entry=$(trap -p EXIT); trap - EXIT
+if [[ "$_fw" == sni ]]; then
+    _SNI_AUTO_EXIT_STACK_N=1; _SNI_AUTO_EXIT_STACK[1]="$_entry"
+    _sni_auto_install_fwd_exit 1
+else
+    _CDN_EXIT_STACK_N=1; _CDN_EXIT_STACK[1]="$_entry"
+    _cdn_install_fwd_exit 1
+fi
+exit "$_code"
+DRIVER_EOF
+chmod 755 "$T/fwd-driver.sh"
 record_rc() { printf '%s\n' "$?" >> "$FWDRC_LOG"; }
 _fwd_rc_case() { # <fw: sni|cdn> <errexit: on|off> <exitcode>
     local _fw="$1" _e="$2" _code="$3"
     FWDRC_LOG="$T/fwd-rc-$_fw-$_e-$_code.log"; export FWDRC_LOG
     : > "$FWDRC_LOG"
+    if [[ "$_fw" == sni ]]; then
+        # Owner-shell child (F-S1-01): the forwarder must run there.
+        bash "$T/fwd-driver.sh" "$_fw" "$_e" "$_code" "$FWDRC_LOG" "$T" >"$T/fwd-out.txt" 2>"$T/fwd-err.txt"
+    else
     (
         trap - EXIT  # subshells inherit the fixture EXIT trap (rm -rf $T)
         [[ "$_e" == on ]] && set -e || set +e
         trap 'record_rc' EXIT
         _entry=$(trap -p EXIT); trap - EXIT
-        if [[ "$_fw" == sni ]]; then
-            _SNI_AUTO_EXIT_STACK=(); _SNI_AUTO_EXIT_STACK_N=0
-            _SNI_AUTO_EXIT_STACK_N=1; _SNI_AUTO_EXIT_STACK[1]="$_entry"
-            _sni_auto_install_fwd_exit 1
-        else
-            _CDN_EXIT_STACK=(); _CDN_EXIT_STACK_N=0
-            _CDN_EXIT_STACK_N=1; _CDN_EXIT_STACK[1]="$_entry"
-            _cdn_install_fwd_exit 1
-        fi
+        _CDN_EXIT_STACK=(); _CDN_EXIT_STACK_N=0
+        _CDN_EXIT_STACK_N=1; _CDN_EXIT_STACK[1]="$_entry"
+        _cdn_install_fwd_exit 1
         exit "$_code"
     ) >"$T/fwd-out.txt" 2>"$T/fwd-err.txt"
+    fi
     check "R4-22(c) $_fw forwarder: action sees \$?=$_code (errexit $_e)" grep -qx "$_code" "$FWDRC_LOG"
 }
 for _fw in sni cdn; do
@@ -269,21 +303,28 @@ for _fw in sni cdn; do
 done
 # Two sequential calls: the stack must pop each consumed entry, so a
 # second forwarder in the same shell still forwards its own rc.
-(
-    trap - EXIT  # subshells inherit the fixture EXIT trap (rm -rf $T)
-    set +e
-    FWDRC_LOG="$T/fwd-seq.log"; export FWDRC_LOG
-    : > "$FWDRC_LOG"
-    trap 'record_rc' EXIT
-    _e1=$(trap -p EXIT); trap - EXIT
-    _SNI_AUTO_EXIT_STACK=(); _SNI_AUTO_EXIT_STACK_N=0
-    _SNI_AUTO_EXIT_STACK_N=1; _SNI_AUTO_EXIT_STACK[1]="$_e1"
-    _sni_auto_install_fwd_exit 1
-    # A second, independent forwarder call in the same shell (fresh stack
-    # entry, different rc) must also forward correctly.
-    _sni_auto_fwd_exit 1 37
-    printf 'SEQ-DONE\n' >> "$FWDRC_LOG"
-) >"$T/fwd-seq.out" 2>"$T/fwd-seq.err"
+# Runs in a REAL child process (owner shell, F-S1-01 -- see the
+# R4-22(c) note above), not a ( ) subshell.
+cat > "$T/fwd-seq-driver.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+set -u
+T="$1"
+for _f in "$T"/fn-*.sh; do source "$_f" 2>/dev/null || true; done
+_SNI_AUTO_EXIT_STACK=(); _SNI_AUTO_EXIT_STACK_N=0
+record_rc() { printf '%s\n' "$?" >> "$FWDRC_LOG"; }
+FWDRC_LOG="$T/fwd-seq.log"; export FWDRC_LOG
+: > "$FWDRC_LOG"
+trap 'record_rc' EXIT
+_e1=$(trap -p EXIT); trap - EXIT
+_SNI_AUTO_EXIT_STACK_N=1; _SNI_AUTO_EXIT_STACK[1]="$_e1"
+_sni_auto_install_fwd_exit 1
+# A second, independent forwarder call in the same shell (fresh stack
+# entry, different rc) must also forward correctly.
+_sni_auto_fwd_exit 1 37
+printf 'SEQ-DONE\n' >> "$FWDRC_LOG"
+DRIVER_EOF
+chmod 755 "$T/fwd-seq-driver.sh"
+bash "$T/fwd-seq-driver.sh" "$T" >"$T/fwd-seq.out" 2>"$T/fwd-seq.err"
 _seq_first="$(head -1 "$T/fwd-seq.log" 2>/dev/null || true)"
 check 'R4-22(c) sequential forwarder calls: first call forwards rc 37' test "$_seq_first" == 37
 # The consumed entry must be popped: calling the same index again must

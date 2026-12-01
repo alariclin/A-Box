@@ -9,6 +9,22 @@
 # PIDs and kills/waits for only those, and restores the caller EXIT
 # trap unless the call runs in a command-substitution subshell (subshell
 # AND piped stdout -- the L11 capture-pollution case).
+# F-S1-01 (20261201, GPT-arbitrated) CHANGED the last clause: the
+# selector now restores the caller EXIT trap ONLY in the main shell
+# (BASHPID == $$) and NEVER reinstalls it -- nor installs the
+# forwarder -- in a subshell, because a forwarder in a subshell
+# executed the ancestor shell's cleanup at subshell exit (the
+# self-test's `rm -rf $tmp`, SELF_TEST_FAILED=124 cascade). The
+# blanket rule is pinned by T15 (13 assertions) and the trade-off
+# was accepted explicitly: a subshell that genuinely owns its EXIT
+# action (this fixture's parent subshell) is suppressed too. No
+# production caller runs the selector directly in a plain subshell
+# (production callers are main-shell or $( ) captures; main-shell
+# restore is pinned by T15f). This fixture therefore asserts the NEW
+# contract for its direct call: the EXIT trap is NOT reinstalled in
+# the subshell and the parent marker does NOT fire. The capture
+# cases (no leak, latch survives) and the INT/TERM restore
+# assertions are unchanged.
 # Asserts FIXED behaviour of the REAL sni_auto_select_default extracted
 # from the built install.sh, with stubbed callees, in a parent subshell
 # that owns traps and a latch job. The A1 case r3-14 covers the same
@@ -85,7 +101,7 @@ _bad() { printf 'FAIL: %s\n' "$1" >> "$T/results.log"; }
     sni_auto_select_default >"$T/sel.out" 2>"$T/sel.err"; _rc=$?
     [[ "$_rc" == 0 ]] && _ok 'direct call rc0' || _bad "direct call rc=$_rc"
     kill -0 "$LATCH" 2>/dev/null && _ok 'latch survives direct call' || _bad 'latch dead after direct call'
-    [[ -n "$(trap -p EXIT)" ]] && _ok 'caller EXIT trap still installed after direct call' || _bad 'caller EXIT trap lost after direct call'
+    [[ -n "$(trap -p EXIT)" ]] && _bad 'caller EXIT trap reinstalled after direct call in subshell (F-S1-01: must stay cleared)' || _ok 'caller EXIT trap NOT reinstalled after direct call in subshell (F-S1-01)'
     [[ -n "$(trap -p INT)" ]] && _ok 'caller INT trap still installed' || _bad 'caller INT trap lost'
     [[ -n "$(trap -p TERM)" ]] && _ok 'caller TERM trap still installed' || _bad 'caller TERM trap lost'
     kill "$LATCH" 2>/dev/null || true
@@ -101,9 +117,13 @@ _bad() { printf 'FAIL: %s\n' "$1" >> "$T/results.log"; }
 # $( ) where skipping is correct).
 _sub_rc=$?
 [[ "$_sub_rc" == 0 ]] && _ok 'parent subshell exits 0' || _bad "parent subshell rc=$_sub_rc"
-# The parent EXIT marker must fire exactly once, at parent exit.
+# F-S1-01: the parent EXIT marker must NOT fire -- the selector
+# leaves EXIT cleared in a subshell, so the parent subshell's own
+# cleanup is suppressed (accepted trade-off, see the header note;
+# main-shell restore is pinned by T15f).
 _markers=$(grep -c '^MARKER$' "$T/marker.log" 2>/dev/null || true)
-[[ "$_markers" == 1 ]] && _ok 'parent EXIT marker fires exactly once' || _bad "parent EXIT markers: $_markers"
+_markers=${_markers:-0} # marker.log is never created when nothing fires
+[[ "$_markers" == 0 ]] && _ok 'parent EXIT marker does not fire (F-S1-01)' || _bad "parent EXIT markers: $_markers"
 # The capture subshells must not print the parent's EXIT marker (a
 # restored EXIT trap firing at subshell exit would pollute the capture).
 if grep -q 'MARKER' "$T/cap.err" "$T/cap2.err" "$T/sel.err" 2>/dev/null; then _bad 'rollback marker leaked into selector stderr'; else _ok 'no rollback marker in selector stderr'; fi

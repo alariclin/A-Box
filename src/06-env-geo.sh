@@ -2994,9 +2994,130 @@ except Exception:
     raise
 PY_GEO_MANIFEST_INVALIDATE
 }
+# G1-05 (20261201): remove the transaction log by atomic move-away
+# first, then delete the renamed copy. A kill during a bare `rm -rf`
+# can leave a (partial) txn dir behind, and the next run would roll
+# the committed update back to the pre-state. mv within one directory
+# is atomic, so the renamed dir is invisible to the startup recovery
+# check even if the delete is interrupted.
+_geo_remove_transaction() {
+    local _gone="$GEO_DIR/.A-Box-geo-transaction.done-$$"
+    [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]] || return 0
+    if mv -- "$GEO_TXN" "$_gone" 2>/dev/null; then
+        rm -rf -- "$_gone" || true
+        return 0
+    fi
+    rm -rf -- "$GEO_TXN"
+}
+# G1-05 (20261201): quarantine an unusable txn dir (atomic rename out
+# of the way) instead of leaving it in place: a partial txn left behind
+# makes every later run fail identically (permanent block). The
+# quarantined copy keeps the evidence for the operator.
+_geo_quarantine_transaction() {
+    local _q="$GEO_DIR/.A-Box-geo-transaction.quarantined-$(date +%s)-$$"
+    [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]] || return 0
+    mv -- "$GEO_TXN" "$_q"
+}
+# G1-05 (20261201): is the leftover txn stale, i.e. did the update it
+# records commit after the txn was staged? The commit point is
+# update_geo_ownership: it re-hashes the LIVE files into the manifest
+# AFTER the file moves and the restart, and only then is the txn dir
+# removed. So the current manifest's geo rows differ from the txn's
+# manifest.old geo rows exactly when the update committed, and a stale
+# txn must be discarded, never restored: restoring would roll a
+# committed update back to the pre-state.
+# rc: 0 = not stale (restore), 1 = stale (discard), 2 = cannot tell
+# (fail closed: quarantine, do not restore).
+_geo_txn_stale_check() {
+    local _had_manifest="$1" _snap="${2:-}"
+    python3 -I - "$ABOX_CORE_OWNERSHIP" "$_had_manifest" "$_snap" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_TXN_STALE'
+import os, stat, sys
+manifest, had, snap, *targets = sys.argv[1:]
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+targets = set(targets)
+def _geo_rows(path, required):
+    if not os.path.lexists(path):
+        if required:
+            raise SystemExit(2)
+        return [], False
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0 or st.st_mode & 0o077 or st.st_size > MAX_MANIFEST_BYTES:
+        raise SystemExit(2)
+    rows = []
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            if '\x00' in line:
+                raise SystemExit(2)
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) != 4 or parts[0] not in {'F', 'D'} or not parts[2].startswith('/'):
+                raise SystemExit(2)
+            rows.append(parts)
+    if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
+        raise SystemExit(2)
+    return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
+if had == '1':
+    snap_rows, _ = _geo_rows(snap, True)
+    cur_rows, cur_exists = _geo_rows(manifest, False)
+    if not cur_exists:
+        raise SystemExit(2)
+    raise SystemExit(0 if sorted(cur_rows) == sorted(snap_rows) else 1)
+if had == '0':
+    cur_rows, cur_exists = _geo_rows(manifest, False)
+    raise SystemExit(1 if cur_exists and cur_rows else 0)
+raise SystemExit(2)
+PY_GEO_TXN_STALE
+}
 restore_geo_transaction() {
-    local base="$GEO_DIR" txn="$GEO_TXN" name had stage _mhad
+    local base="$GEO_DIR" txn="$GEO_TXN" name had stage _mhad _stale_rc _pre_ok
     [[ -d "$txn" && ! -L "$txn" && "$(stat -c %u:%g "$txn" 2>/dev/null)" == 0:0 ]] || return 1
+    # G1-05 (20261201): staleness first. A leftover txn whose update
+    # already committed must be discarded, not restored (see
+    # _geo_txn_stale_check). No manifest snapshot was recorded (legacy
+    # txn): fall through to the preflight below (legacy path restores
+    # the files and invalidates the geo rows).
+    if [[ -f "$txn/had_manifest" && ! -L "$txn/had_manifest" ]]; then
+        _mhad=$(cat "$txn/had_manifest" 2>/dev/null) || { _geo_quarantine_transaction || true; return 1; }
+        _geo_txn_stale_check "$_mhad" "$txn/manifest.old"; _stale_rc=$?
+        case "$_stale_rc" in
+            0) : ;;
+            1) return 2 ;;
+            *) _geo_quarantine_transaction || true; return 1 ;;
+        esac
+    fi
+    # G1-05 (20261201): preflight BEFORE any mutation. The old code
+    # restored geoip first and returned 1 on a missing geosite
+    # snapshot, leaving mixed versions and the txn dir in place (every
+    # later run failed identically). Verify every recorded snapshot
+    # exists and every live target is restorable first; on any gap,
+    # quarantine the txn and fail without touching the live files.
+    _pre_ok=1
+    for name in geoip geosite; do
+        had=$(cat "$txn/had_$name" 2>/dev/null) || { _pre_ok=0; continue; }
+        case "$had" in
+            1)
+                [[ -f "$txn/$name.old" && ! -L "$txn/$name.old" ]] || _pre_ok=0
+                [[ ( ! -e "$base/$name.dat" || -f "$base/$name.dat" ) && ! -L "$base/$name.dat" ]] || _pre_ok=0
+                ;;
+            0) : ;;
+            2)
+                link_target=$(cat "$txn/$name.link" 2>/dev/null) || { _pre_ok=0; continue; }
+                [[ -n "$link_target" ]] || _pre_ok=0
+                ;;
+            *) _pre_ok=0 ;;
+        esac
+    done
+    if [[ -f "$txn/had_manifest" && ! -L "$txn/had_manifest" ]]; then
+        _mhad=$(cat "$txn/had_manifest" 2>/dev/null) || _pre_ok=0
+        case "$_mhad" in
+            1)
+                [[ -f "$txn/manifest.old" && ! -L "$txn/manifest.old" ]] || _pre_ok=0
+                [[ ! -L "$ABOX_CORE_OWNERSHIP" ]] || _pre_ok=0
+                ;;
+            0) : ;;
+            *) _pre_ok=0 ;;
+        esac
+    fi
+    if (( _pre_ok == 0 )); then _geo_quarantine_transaction || true; return 1; fi
     for name in geoip geosite; do
         had=$(cat "$txn/had_$name" 2>/dev/null) || return 1
         case "$had" in
@@ -3112,7 +3233,17 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
             fi
         fi
     fi
-    restore_geo_transaction || { exec 10>&-; exit 1; }
+    # G1-05 (20261201): rc 2 = stale txn (the recorded update already
+    # committed): nothing to roll back, but the recovery restart below
+    # still runs (it flushes data the interrupted run may have loaded)
+    # and the txn dir is removed. Any other failure quarantines the
+    # txn inside restore_geo_transaction, so the next run is not
+    # blocked; this run exits without touching the live files.
+    restore_geo_transaction; _grc=$?
+    case "$_grc" in
+        0|2) ;;
+        *) exec 10>&-; exit 1 ;;
+    esac
     # A restart here only flushes data the interrupted run may have loaded
     # into memory; it must never revive a service meant to stay down.
     if [[ "$desired" == RUNNING ]]; then
@@ -3126,7 +3257,7 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     # restart has succeeded (or was correctly skipped because the
     # service must stay stopped). A failed restart above exits with
     # the log intact, so the next run can retry the recovery.
-    rm -rf -- "$GEO_TXN" || { exec 10>&-; exit 1; }
+    _geo_remove_transaction || { exec 10>&-; exit 1; }
     exec 10>&-
 fi
 desired=RUNNING
@@ -3316,7 +3447,7 @@ if ! update_geo_ownership; then
     if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
     exit 1
 fi
-rm -rf -- "$GEO_TXN" || exit 1
+_geo_remove_transaction || exit 1
 EOF_GEO
     if [[ "${INIT_SYS:-}" == systemd ]]; then
         sed -i "s|^INIT_SYS_EXPECTED=.*|INIT_SYS_EXPECTED='systemd'|" "$ABOX_DIR/geo_update.sh" || die "$(tr_msg gu_mark)"

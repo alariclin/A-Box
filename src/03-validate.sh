@@ -50,10 +50,20 @@ pause_return() {
         fi
         read -r -p "$(tr_msg press_return)" _ || true
         if (( released == 1 )); then
-            # M-03: a failed re-lock must not kill the session; warn and
-            # return to the menu (the next prompt retries the lock).
-            if ! flock -w 15 9; then
-                msg "${YELLOW}[!] $(tr_msg tp_lock)${NC}"
+            # G1-07 (20261201): the session must NOT continue without
+            # the lock. The old code warned on a failed re-lock and
+            # returned anyway, and the next menu step (e.g.
+            # language_menu -> save_lang) writes state with no
+            # re-acquire on its path -- so a lost lock meant silent
+            # unprotected writes. Keep retrying until the lock is
+            # re-acquired; the holder is normally a short-lived cron
+            # helper. No warning is printed for the transient wait:
+            # a warning plus a return would be the old bug in a new
+            # shape (callers do not check pause_return's status).
+            # M-03's "must not kill the session" still holds: this
+            # waits instead of dying.
+            if ! flock -w 15 9 2>/dev/null; then
+                until flock -w 5 9 2>/dev/null; do sleep 1; done
             fi
         fi
     fi
@@ -528,12 +538,20 @@ default_sni_for_port() {
 # getent is preferred; python3 (already a hard dependency) is the fallback
 # for hosts without it (e.g. musl-based systems).
 sni_dns_resolvable() {
-    local domain="${1:-}"
+    local domain="${1:-}" _sni_rc=0
     [[ -n "$domain" ]] || return 1
     valid_domain "$domain" || return 1
     if command -v getent >/dev/null 2>&1; then
         if command -v timeout >/dev/null 2>&1; then
-            if timeout 10 getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
+            # G1-11 (20261201): a stalled lookup (timeout rc 124) is
+            # "cannot be tested", not "positively unresolvable".
+            # Collapsing 124 into rc 1 made the caller reject a
+            # possibly-valid SNI after a transient DNS stall.
+            timeout 10 getent ahosts "$domain" >/dev/null 2>&1
+            _sni_rc=$?
+            (( _sni_rc == 0 )) && return 0
+            (( _sni_rc == 124 )) && return 2
+            return 1
         fi
         if getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
     fi
@@ -1166,7 +1184,7 @@ PY_PUBLIC_IP
 # the round stops when the budget is spent. Empty $1 keeps the old
 # per-endpoint-only behaviour (standalone callers).
 __abox_try_v4() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1176,7 +1194,17 @@ __abox_try_v4() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        # G1-09 (20261201): the transfer's exit status must gate the
+        # result. A failed transfer (e.g. curl rc 28) can still emit
+        # a partial body that parses as a different, valid, global
+        # IPv6 address (a full address truncated right after "::").
+        # NOTE: the curl must run WITHOUT a pipe here -- `x=$(a | b)`
+        # reports the assignment's status, not the pipeline's, so
+        # PIPESTATUS would be lost. Capture the body, then strip it.
+        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -1187,7 +1215,7 @@ __abox_try_v4() {
 # BUG-28: hoisted from get_public_ip_fresh().
 # $1 (optional): deadline epoch seconds; see __abox_try_v4.
 __abox_try_v6() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api64.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1197,7 +1225,10 @@ __abox_try_v6() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -2321,6 +2352,17 @@ if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
 # Only refresh the runtime-owned ACME subtree. Static Hysteria files keep their
 # original hashes, so a user edit to config.yaml/certs still fails closed.
+# G1-03 (20261201): the recorded ACME rows are the trust record. The old
+# code dropped them all and re-hashed CURRENT content, so a drifted
+# recorded file and a planted unrecorded file were both re-certified
+# and the final manifest check passed trivially (circular). Recorded
+# rows are now carried over verbatim (never re-hashed): drift or
+# deletion fails the final strict match and prepare refuses. A file
+# is newly adopted only when the ACME client itself (the runtime uid)
+# wrote it; anything else stays unrecorded and fails the exact-set
+# check instead of being silently certified.
+recorded={r[2]: r for r in rows if r[1]==srv and (r[2]==target or r[2].startswith(target + '/'))}
+seen_paths=set()
 rows=[r for r in rows if not (r[1]==srv and (r[2]==target or r[2].startswith(target + '/')))]
 entries=[]
 mountpoints=set()
@@ -2371,8 +2413,17 @@ if _tfd is not None:
         try:
             st = os.fstat(fd)
             validate_stat(st, path)
+            seen_paths.add(path)
             if stat.S_ISREG(st.st_mode):
                 if st.st_nlink != 1: raise SystemExit(1)
+                if path in recorded:
+                    # G1-03: never re-hash a recorded file.
+                    entries.append(recorded[path])
+                    return
+                if st.st_uid != runtime_uid:
+                    # G1-03: an unrecorded file the ACME client did
+                    # not write is never silently adopted.
+                    return
                 h=hashlib.sha256()
                 with os.fdopen(fd,'rb') as f:
                     for chunk in iter(lambda:f.read(1024*1024), b''): h.update(chunk)
@@ -2380,7 +2431,13 @@ if _tfd is not None:
                 entries.append(['F',srv,path,h.hexdigest()])
             elif stat.S_ISDIR(st.st_mode):
                 if is_mountpoint(path): raise SystemExit(1)
-                entries.append(['D',srv,path,'-'])
+                if path in recorded:
+                    entries.append(recorded[path])
+                elif st.st_uid == runtime_uid:
+                    entries.append(['D',srv,path,'-'])
+                # else: an unrecorded dir not written by the runtime
+                # uid stays unrecorded (the final match refuses it),
+                # but its children are still walked below.
                 for name in sorted(os.listdir(fd), key=os.fsencode):
                     try:
                         _cfd=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -2394,6 +2451,12 @@ if _tfd is not None:
                 try: os.close(fd)
                 except OSError: pass
     add_fd(_tfd, target)
+# G1-03: a recorded row whose file vanished from the tree must stay
+# recorded (the final match then fails on the missing file) instead
+# of being silently forgotten by the refresh.
+for _rp, _rrow in recorded.items():
+    if _rp not in seen_paths:
+        entries.append(_rrow)
 rows.extend(entries)
 seen=set()
 with open(out_name,'w',encoding='utf-8',newline='\n') as f:
@@ -2998,6 +3061,11 @@ prepare_hysteria_acme_dir_ownership() {
             # refresh's own marker requirement is satisfied on a
             # valid-marker tree; on a marker-invalid tree the refresh is
             # skipped and the previous fail-closed behaviour is kept.
+            # G1-03 (20261201): the refresh is narrow -- it only adopts
+            # files the ACME client (runtime uid) wrote, and it never
+            # re-hashes a recorded file. A drifted recorded file or a
+            # foreign unrecorded file still fails the match below and
+            # prepare refuses; the check is no longer circular.
             if hysteria_acme_owner_marker_valid "$marker"; then
                 refresh_dynamic_core_subtree_ownership hysteria "$dir" || return 1
             fi

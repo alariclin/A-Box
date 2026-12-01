@@ -302,7 +302,18 @@ _prune_standalone_link_file() {
             # must be on the title line (line 1 -- a bare grep also
             # matches the URI lines), and the per-core replacement
             # link must already exist in the same directory.
-            _title=$(head -n 1 -- "$link" 2>/dev/null || true)
+            # G2-06 (20261201): only a regular file has a title line.
+            # A FIFO planted at this path (no writer) blocks `head`
+            # forever on open, and 2>/dev/null cannot fix a read
+            # block. Skip the title read for anything that is not a
+            # regular file (-f follows symlinks, so a link to a real
+            # file still reads; a link to a FIFO does not). The
+            # survivor check below still applies; only the migration
+            # is skipped.
+            _title=''
+            if [[ -f "$link" ]]; then
+                _title=$(head -n 1 -- "$link" 2>/dev/null || true)
+            fi
             if { [[ "$srv" == xray ]] && [[ "$_title" == *'(Xray)'* ]]; } ||
                { [[ "$srv" == sing-box ]] && [[ "$_title" == *'(sing-box)'* ]]; }; then
                 case "$srv" in
@@ -470,7 +481,19 @@ prune_owned_core_families_except() {
         # before anything irreversible is deleted, and a retry
         # re-runs this step).
         if [[ "$srv" == 'hysteria' ]]; then
-            remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            # G2-07 (20261201): only reclaim hop rules when hysteria is
+            # confirmed stopped. A ledger-only family whose hysteria is
+            # foreign (or absent) passes the debt gate above, and
+            # stop_abox_service no-ops on it; the locked remover then
+            # refuses at step 0 (service still active or unqueryable)
+            # and `die` here would abort an unrelated deploy. Warn and
+            # skip instead, exactly like the tail F1 block: the rules
+            # are reclaimed when the service is confirmed stopped.
+            if _hy2hop_service_stopped_quiet; then
+                remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            else
+                msg "${YELLOW}[!] $(tr_msg hy2hop_prune_skipped_running)${NC}"
+            fi
         fi
         remove_owned_core_family "$srv" 0 1 || die "$(tprintf pr_remove "$srv")"
         # M-18 (supplement): pruning hysteria leaves no consumer of
@@ -1860,10 +1883,36 @@ _shortcut_lock_dir_only_pid() {
     for _entry in "$_lock"/* "$_lock"/.[!.]* "$_lock"/..?*; do
         [[ -e "$_entry" || -L "$_entry" ]] || continue
         case "${_entry##*/}" in
-            pid) [[ -d "$_entry" ]] && return 1 ;;
+            # G2-08 (20261201): `start` is the holder's recorded start
+            # time (written by shortcut_lock_acquire, same rules as
+            # `pid` above); a directory named either is refused.
+            pid|start) [[ -d "$_entry" ]] && return 1 ;;
             *) return 1 ;;
         esac
     done
+    return 0
+}
+# G2-08 (20261201): is the recorded pid still the ORIGINAL live holder?
+# A live pid is not proof: the holder may have crashed and the pid been
+# recycled by an unrelated process. Returns 0 (yes, refuse removal)
+# when the pid is alive AND its start time matches the one recorded in
+# the lock dir; or, for a legacy lock with no recorded start time, when
+# the lock is young (age <= 120 s). Returns 1 when the pid is dead,
+# recycled (start time differs), or a legacy lock older than 120 s
+# (stale by the documented age rule). An unreadable age fails closed.
+_shortcut_lock_pid_still_original() {
+    local _lock="$1" _expect="$2" _live_start='' _rec_start='' _now2='' _mt2=''
+    [[ "$_expect" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$_expect" 2>/dev/null || return 1
+    _live_start=$(proc_starttime "$_expect" 2>/dev/null || true)
+    if [[ -f "$_lock/start" && ! -L "$_lock/start" ]]; then _rec_start=$(cat "$_lock/start" 2>/dev/null || true); fi
+    if [[ "$_rec_start" =~ ^[0-9]+$ && -n "$_live_start" ]]; then
+        [[ "$_rec_start" == "$_live_start" ]] && return 0 || return 1
+    fi
+    # Legacy lock (no usable recorded start time): the age decides.
+    _now2=$(date +%s 2>/dev/null || echo 0)
+    _mt2=$(stat -c %Y "$_lock" 2>/dev/null || echo "$_now2")
+    if [[ "$_now2" =~ ^[0-9]+$ && "$_mt2" =~ ^[0-9]+$ ]] && (( _now2 - _mt2 > 120 )); then return 1; fi
     return 0
 }
 _shortcut_lock_remove_if_pid_still() {
@@ -1886,9 +1935,11 @@ _shortcut_lock_remove_if_pid_still() {
           _cur=''
           if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
           [[ "$_cur" == "$_expect" ]] || exit 1
-          if [[ "$_expect" =~ ^[0-9]+$ ]]; then
-              kill -0 "$_expect" 2>/dev/null && exit 1
-          fi
+          # G2-08 (20261201): a live pid is not proof it is the original
+          # holder -- the pid may have been recycled after the holder
+          # crashed. Refuse only when the pid is the original live
+          # holder (start time matches, or a young legacy lock).
+          _shortcut_lock_pid_still_original "$_lock" "$_expect" && exit 1
           _shortcut_lock_dir_only_pid "$_lock" || exit 1
           rm -rf -- "$_lock" 2>/dev/null || true
           exit 0 )
@@ -1897,9 +1948,8 @@ _shortcut_lock_remove_if_pid_still() {
     _cur=''
     if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
     [[ "$_cur" == "$_expect" ]] || return 1
-    if [[ "$_expect" =~ ^[0-9]+$ ]]; then
-        kill -0 "$_expect" 2>/dev/null && return 1
-    fi
+    # G2-08 (20261201): see the flock branch above.
+    _shortcut_lock_pid_still_original "$_lock" "$_expect" && return 1
     _shortcut_lock_dir_only_pid "$_lock" || return 1
     rm -rf -- "$_lock" 2>/dev/null || true
     return 0
@@ -1917,6 +1967,14 @@ shortcut_lock_acquire() {
             # unreleasable stale entry. Verify the write by reading
             # it back; on any failure remove the fresh dir and fail.
             if printf '%s\n' "$$" > "$_lock/pid" 2>/dev/null && [[ "$(cat "$_lock/pid" 2>/dev/null || true)" == "$$" ]]; then
+                # G2-08 (20261201): record the holder's start time next
+                # to the pid, so a later reclaim can tell the original
+                # holder apart from an unrelated process that recycled
+                # the pid (compare /proc/<pid>/stat field 22 via
+                # proc_starttime). Best effort: a missing start file
+                # only falls back to the age rule, so a failed write
+                # must not fail the acquire.
+                proc_starttime "$$" > "$_lock/start" 2>/dev/null || rm -f -- "$_lock/start" 2>/dev/null || true
                 SHORTCUT_LOCK_HELD=1
                 return 0
             fi
@@ -3292,7 +3350,7 @@ confirm_deployment_replacement() {
 
 standalone_tag_set() { # $1 = core -> standalone inbound tags, one per line
     case "$1" in
-        sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
+        sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in snell-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
         xray) printf '%s\n' trojan-landing socks5-landing ;;
         *) return 1 ;;
     esac
@@ -3854,15 +3912,23 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             | [$add1[] | select(if (binding) == null then (.tag as $t | ($dt | index($t)) != null) else true end)] as $add
             | .inbounds = ($cur + $add)' "$stripped" > "$merged" 2>/dev/null || continue
         jq empty "$merged" >/dev/null 2>&1 || continue
-        install_file_atomically "$merged" "$cfg" 600 || continue
+        # G2-05 (20261201): validate the merged config BEFORE publishing
+        # it. The old order installed $merged at the live path first and
+        # rolled back with a plain cp on validation failure; a kill in
+        # between left the live config as the (possibly invalid) merged
+        # config, and the outer callers only roll back on a failure
+        # RETURN, not on a kill. Validating the temp file first means
+        # the live config is only ever replaced by a config the core
+        # already accepted, so a validation failure or a kill needs no
+        # rollback at all (the live config was never touched).
         case "$1" in
-            xray) /usr/local/bin/xray run -test -config "$cfg" >/dev/null 2>&1 && ok=1 ;;
-            sing-box) /usr/local/bin/sing-box check -c "$cfg" >/dev/null 2>&1 && ok=1 ;;
-            *) ok=1 ;;
+            xray) /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
+            sing-box) /usr/local/bin/sing-box check -c "$merged" >/dev/null 2>&1 || continue ;;
+            *) : ;;
         esac
-        if (( ok == 1 )); then break; fi
-        cp -- "$bak" "$cfg" 2>/dev/null || true
-        chmod 600 "$cfg" 2>/dev/null || true
+        install_file_atomically "$merged" "$cfg" 600 || continue
+        ok=1
+        break
     done
     if (( ok == 1 )); then
         before=$(jq '.inbounds | length' "$stripped" 2>/dev/null || printf '0')
@@ -4170,6 +4236,18 @@ remove_abox_firewall_persistence() {
         grep -Fxq '# Managed by A-Box' "$fw_file" 2>/dev/null || return 1
     done
 
+    # G2-02 (20261201): the drop-in preflight, same rule as the unit
+    # preflight above -- a foreign same-name drop-in fails the removal
+    # before any mutation, instead of being discovered after the unit
+    # is already gone.
+    local _fw_core _fw_dropin
+    for _fw_core in $(__abox_fw_dropin_cores); do
+        _fw_dropin="/etc/systemd/system/${_fw_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_fw_dropin" || -L "$_fw_dropin" ]] || continue
+        [[ -f "$_fw_dropin" && ! -L "$_fw_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_fw_dropin" 2>/dev/null || return 1
+    done
+
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
         grep -Fxq '# Managed by A-Box' /etc/systemd/system/A-Box-firewall.service 2>/dev/null || return 1
@@ -4180,6 +4258,16 @@ remove_abox_firewall_persistence() {
         [[ "$enabled_state" == disabled ]] || return 1
         rm -f -- /etc/systemd/system/A-Box-firewall.service || return 1
         [[ ! -e /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
+        systemctl daemon-reload >/dev/null 2>&1 || return 1
+    fi
+
+    # G2-02 (20261201): dropping the firewall service must also drop
+    # the core drop-ins that Require it, or the cores would fail to
+    # start against a unit that no longer exists. Runs even when the
+    # firewall unit itself is already gone, so orphaned drop-ins are
+    # cleaned too.
+    if systemd_available; then
+        __abox_fw_dropins_remove || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
     fi
 
@@ -5587,6 +5675,15 @@ _fw_restore_leg() {
     if ! _iptables_do "$cmd" -I INPUT 1 "${_clamp_argv[@]}" >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd temporary clamp rule failed; refusing to delete." >&2
         if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+        # G2-01 (20261201): -P INPUT DROP above already succeeded, so
+        # the host is default-deny now. Restore the pre-restore policy
+        # captured from the backup before returning: without this the
+        # leg leaves DROP in place (traffic relying on default ACCEPT,
+        # including remote management, stays blocked) and never reaches
+        # the R16-F06-01 rollback below (that runs only when the later
+        # clean/restore chain fails). No rules were deleted yet, so the
+        # policy restore is the whole recovery here.
+        _iptables_do "$cmd" -P INPUT "$final_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $final_policy; manual recovery required." >&2
         return 1
     fi
 
@@ -5785,6 +5882,19 @@ if command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -S INPUT >/dev/
         echo 'A-Box firewall restore: IPv6 snapshot is not A-Box owned; refusing to restore.' >&2
         exit 1
     fi
+    # G2-03 (20261201): the v6 backend --test must ALSO run before the
+    # v4 leg: the v4 leg commits live state (and deletes its restore
+    # backup on success), so a v6 --test failure after it leaves the
+    # host "v4 updated, v6 not updated" with no v4 backup. Only a
+    # snapshot that passes structural validation gets the --test here;
+    # an invalid snapshot is left to the v6 block below (which decides
+    # from the live state), and a missing/empty snapshot is the
+    # fresh-boot case. The v6 block keeps its own --test as a second
+    # gate for a transient failure between the two.
+    if [[ -e "$SNAP_V6" || -L "$SNAP_V6" ]] && [[ -s "$SNAP_V6" ]] && snapshot_valid "$SNAP_V6" && ! snapshot_test_valid "$SNAP_V6" ip6tables-restore; then
+        echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
+        exit 1
+    fi
 fi
 # R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
 _fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1
@@ -5827,6 +5937,107 @@ EOF_ABOX_FW_RESTORE
     # first publish under egid != 0 succeeds and the second self-refuses.
     chown root:root "$tmp" || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$ABOX_DIR/firewall_restore.sh" || { rm -f "$tmp"; return 1; }
+}
+
+# G2-02 (20261201): the firewall unit only orders itself Before= the core
+# units; a failed restore never blocked core start (confirmed on S1:
+# A-Box-firewall failed, xray still listened on 443/8443). Each
+# A-Box-managed core therefore gets a drop-in that REQUIRES the firewall
+# service, so a failed restore blocks the core at boot. Foreign units
+# are never touched: a drop-in is written only for a unit that is a
+# regular file carrying the A-Box marker (the same ownership rule as
+# service_is_abox_managed, re-checked here against the given unit dir
+# so the helpers stay testable without a live systemd). The helpers take
+# an optional unit-dir argument ($1, default /etc/systemd/system); the
+# OpenRC side has no drop-in mechanism and is unchanged (residual gap,
+# see the arb-a final report).
+__abox_fw_dropin_cores() {
+    printf '%s\n' xray sing-box hysteria xray-latest
+}
+
+# $1=tx_dir $2=unit dir (default /etc/systemd/system).
+# Snapshots each pre-existing A-Box drop-in into $1/dropin-<core>.conf
+# and lists present cores in $1/dropins-present (one per line). A
+# same-name foreign file fails before any mutation (fail closed).
+__abox_fw_dropins_snapshot() {
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin
+    : > "$tx_dir/dropins-present" || return 1
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_dropin" || -L "$_dropin" ]] || continue
+        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
+        cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
+        printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+    done
+    return 0
+}
+
+# $1=unit dir (default /etc/systemd/system).
+# Writes the Requires/After drop-in for every core whose unit in the
+# given dir is A-Box-managed. Cores with no unit, or a foreign unit,
+# are skipped: every core deploy re-runs this installer via
+# save_firewall_rules, so a core deployed after the firewall service
+# still gets its drop-in on its own deploy.
+__abox_fw_dropins_write() {
+    local unit_dir="${1:-/etc/systemd/system}" _core _unit _dropdir _dropin
+    for _core in $(__abox_fw_dropin_cores); do
+        _unit="$unit_dir/${_core}.service"
+        [[ -f "$_unit" && ! -L "$_unit" ]] || continue
+        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
+        _dropdir="$unit_dir/${_core}.service.d"
+        _dropin="$_dropdir/10-abox-firewall.conf"
+        install -d -m 755 "$_dropdir" || return 1
+        write_file_atomically_from_stdin "$_dropin" 644 <<EOF_ABOX_FW_DROPIN || return 1
+# Managed by A-Box
+[Unit]
+Requires=A-Box-firewall.service
+After=A-Box-firewall.service
+EOF_ABOX_FW_DROPIN
+    done
+    return 0
+}
+
+# $1=tx_dir $2=unit dir (default /etc/systemd/system).
+# Restores the drop-in set to the snapshotted state: cores listed in
+# $1/dropins-present get their old file back, the rest get any new
+# drop-in removed (plus the now-empty .d dir). A missing snapshot file
+# fails closed instead of deleting files it cannot account for.
+__abox_fw_dropins_rollback() {
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0
+    [[ -f "$tx_dir/dropins-present" ]] || return 1
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        if grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; then
+            cp -a -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
+        else
+            rm -f -- "$_dropin" || _fail=1
+            _dropdir="$unit_dir/${_core}.service.d"
+            rmdir -- "$_dropdir" 2>/dev/null || true
+        fi
+    done
+    return "$_fail"
+}
+
+# $1=unit dir (default /etc/systemd/system).
+# Removes every A-Box-managed drop-in (and the .d dir when it becomes
+# empty). A foreign same-name file fails closed. Used by
+# remove_abox_firewall_persistence: dropping the firewall service must
+# also drop the Requires, or the cores would fail to start against a
+# unit that no longer exists.
+__abox_fw_dropins_remove() {
+    local unit_dir="${1:-/etc/systemd/system}" _core _dropin _dropdir
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_dropin" || -L "$_dropin" ]] || continue
+        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
+        rm -f -- "$_dropin" || return 1
+        [[ ! -e "$_dropin" && ! -L "$_dropin" ]] || return 1
+        _dropdir="$unit_dir/${_core}.service.d"
+        rmdir -- "$_dropdir" 2>/dev/null || true
+    done
+    return 0
 }
 
 # BUG-28: hoisted from install_abox_firewall_persistence_service().
@@ -5946,6 +6157,9 @@ install_abox_firewall_persistence_service() {
                 old_unit=1
                 old_unit_enabled=$(service_enabled_state_value A-Box-firewall.service) || { rm -rf -- "$tx_dir"; return 1; }
             fi
+            # G2-02 (20261201): snapshot the core drop-ins before any
+            # mutation, so a later failure restores them exactly.
+            __abox_fw_dropins_snapshot "$tx_dir" || { rm -rf -- "$tx_dir"; return 1; }
             ;;
         openrc)
             old_unit_path=/etc/init.d/A-Box-firewall
@@ -5975,7 +6189,7 @@ install_abox_firewall_persistence_service() {
 [Unit]
 Description=A-Box isolated firewall rule restore
 After=network-pre.target iptables.service ip6tables.service nftables.service ufw.service firewalld.service
-Before=xray.service sing-box.service hysteria.service
+Before=xray.service sing-box.service hysteria.service xray-latest.service
 
 [Service]
 Type=oneshot
@@ -5993,6 +6207,16 @@ EOF_ABOX_FW_UNIT
             return 1
         fi
         if ! systemctl daemon-reload >/dev/null 2>&1 || ! systemctl enable A-Box-firewall.service >/dev/null 2>&1; then
+            __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
+            if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
+            return 1
+        fi
+        # G2-02 (20261201): give each managed core a drop-in that
+        # REQUIRES the firewall service, so a failed restore blocks
+        # the core at boot instead of merely ordering before it. A
+        # failure here rolls the whole install back, drop-ins included.
+        if ! __abox_fw_dropins_write || ! systemctl daemon-reload >/dev/null 2>&1; then
+            __abox_fw_dropins_rollback "$tx_dir" || rollback_rc=1
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
             return 1

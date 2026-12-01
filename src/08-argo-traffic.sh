@@ -1368,8 +1368,20 @@ argo_uninstall() {
             return 1
         fi
     done
-    local cfg='/etc/sing-box/config.json' tmp_cfg cfg_bak=''
-    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+    # Audit 20261201 G5-4 (also fixes a latent set -u abort): tmp_cfg
+    # is declared here but only assigned inside the rewrite block
+    # below; with zero managed units (or a missing config) the block
+    # is skipped and the later `rm -f "$tmp_cfg"` would die on an
+    # unbound variable. Initialise it so the skip path is safe.
+    local cfg='/etc/sing-box/config.json' tmp_cfg='' cfg_bak=''
+    # Audit 20261201 G5-4: the ownership precheck above only decided
+    # which UNITS may be stopped/removed. With zero A-Box-managed Argo
+    # units, the shared sing-box config is not A-Box's to rewrite: its
+    # vmess-ws-in/vless-ws-in inbounds may be an admin's own
+    # configuration sharing the tag. Skip the rewrite entirely in
+    # that case (state/token cleanup below still runs -- that state
+    # is A-Box-owned, not shared).
+    if (( ${#_argo_remove_targets[@]} > 0 )) && [[ -f "$cfg" && ! -L "$cfg" ]]; then
         if ! command -v jq >/dev/null 2>&1; then
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
             return 1

@@ -36443,14 +36443,19 @@ _tx_resume_cleanup_only() {
     # G4-03: pass 1 -- _tx_resume_run re-verified this pin
     # (_tx_reverify_pinned_archive) before dispatching here.
     rollback_restart_services_from_backup "$_pinned_archive" 1 || true
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
-    ABOX_VERIFY_PINNED_WORK=''
     if [[ -n "$_tx_tmp" ]]; then
         rm -rf -- "$_tx_tmp" || { msg "${RED}[!] Prior state restored, but transaction staging cleanup failed: $_tx_tmp${NC}" >&2; _rollback_record_abort 'tx-tmp-cleanup' 1; return 1; }
     fi
     if [[ -n "$_eph" && "$_eph" == /run/A-Box-uninstall-tx.* && "$_eph" != /run/ ]]; then
         rm -rf -- "$_eph" 2>/dev/null || { msg "${RED}[!] Prior state restored, but ephemeral transaction cleanup failed: $_eph${NC}" >&2; _rollback_record_abort 'ephemeral-cleanup' 1; return 1; }
     fi
+    # G4-08 (arb-B): delete the pinned recovery bundle LAST, after
+    # the tx-tmp and ephemeral cleanups (same reasoning as
+    # deployment_transaction_rollback_inner): a cleanup failure
+    # above must leave the pin in place so the serial retry can
+    # still establish its context and re-attempt the cleanup.
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''
     ABOX_DEPLOY_TX_BACKUP=''
@@ -36866,16 +36871,23 @@ deployment_transaction_rollback_inner() {
         fi
     fi
     printf 'stage: restored\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
-    printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
-    ABOX_VERIFY_PINNED_WORK=''
-
     if [[ -n "$tx_tmp" ]]; then
         rm -rf -- "$tx_tmp" || { msg "${RED}[!] Prior state restored, but transaction staging cleanup failed: $tx_tmp${NC}" >&2; _rollback_record_abort 'tx-tmp-cleanup' 1; return 1; }
     fi
     if [[ -n "$tx_ephemeral_dir" && "$tx_ephemeral_dir" == /run/A-Box-uninstall-tx.* && "$tx_ephemeral_dir" != /run/ ]]; then
         rm -rf -- "$tx_ephemeral_dir" 2>/dev/null || { msg "${RED}[!] Prior state restored, but ephemeral transaction cleanup failed: $tx_ephemeral_dir${NC}" >&2; _rollback_record_abort 'ephemeral-cleanup' 1; return 1; }
     fi
+    # G4-08 (arb-B): delete the pinned recovery bundle LAST, after
+    # the tx-tmp and ephemeral cleanups. The pin is what a serial
+    # retry re-establishes its context from; deleting it first meant
+    # a later cleanup failure left the state file naming a deleted
+    # bundle, with no way to retry the failed cleanup from the log.
+    # A failure here still records 'bundle-cleanup' and returns 1,
+    # but the earlier cleanups are already done, so the retry only
+    # has the bundle deletion left to do.
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''
     ABOX_DEPLOY_TX_BACKUP=''

@@ -1219,7 +1219,7 @@ _xrc_stop_xray() {
 # as covering. .env is parsed, never sourced.
 _xrc_config_has_expected_data_inbound() {
     local cfg="$1" envf="${ABOX_ENV:-/etc/ddr/.env}"
-    local _var _val _ports _p _e _found
+    local _var _val _ports _p _e _found _enc_flag=''
     local -a _expected=() _live_ports=()
     # 04a-M2: a dangling symlink must reach the symlink ban below (rc 2,
     # unverifiable), never the missing-file early return (rc 0, covered):
@@ -1233,6 +1233,23 @@ _xrc_config_has_expected_data_inbound() {
         (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
         _expected+=("$((10#$_val))")
     done
+    # G1-06 (20261201): the two VLESS native-encryption ports are real
+    # listeners when ENC is enabled (07-core-deploy allowPort/jq/ready
+    # checks), so a pre-ENC backup must not count as covering. The ports
+    # stay saved in .env after a disable (VLESS_ENC='0', ports kept for
+    # re-enable), so gate on the flag, not on presence alone: include
+    # them unless ENC is explicitly '0'. An absent flag (old/minimal
+    # .env) keeps the old presence-based behaviour.
+    _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    if [[ "$_enc_flag" != '0' ]]; then
+        for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+            _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+            [[ "$_val" =~ ^[0-9]+$ ]] || continue
+            [[ "${#_val}" -le 5 ]] || continue
+            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+            _expected+=("$((10#$_val))")
+        done
+    fi
     (( ${#_expected[@]} )) || return 0
     command -v jq >/dev/null 2>&1 || return 2
     _ports=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
@@ -1263,7 +1280,7 @@ _xrc_config_has_expected_data_inbound() {
 # rc 0 = no divergence, rc 1 = divergence recorded, rc 2 = unverifiable.
 _xrc_restore_divergence_check() {
     local _cfg="$1" _statusf="$2" _envf="${ABOX_ENV:-/etc/ddr/.env}"
-    local _var _val _ports _p _e _key _rc _found _missing=''
+    local _var _val _ports _p _e _key _rc _found _missing='' _enc_flag=''
     local -a _expected=() _live_ports=()
     [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 2
     [[ -n "$_statusf" ]] || return 2
@@ -1276,6 +1293,19 @@ _xrc_restore_divergence_check() {
             (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
             _expected+=("$((10#$_val))")
         done
+        # G1-06 (20261201): ENC ports are expected listeners when ENC
+        # is enabled; see _xrc_config_has_expected_data_inbound for
+        # why the gate is "flag != '0'" and not presence alone.
+        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ "$_enc_flag" != '0' ]]; then
+            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+                _val=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+                [[ "$_val" =~ ^[0-9]+$ ]] || continue
+                [[ "${#_val}" -le 5 ]] || continue
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+                _expected+=("$((10#$_val))")
+            done
+        fi
     fi
     _ports=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
@@ -1338,7 +1368,7 @@ _xrc_cleanup_todo_pending() {
 # rc 0 = staged and usable, 1 = not usable (any reason).
 _xrc_desired_config_usable() {
     local dest="$1" src='' _sz='' _mode='' _test_rc=0
-    local _expected='' _have='' _var='' _val=''
+    local _expected='' _have='' _var='' _val='' _enc_flag=''
     local bin="${XRAY_BIN:-/usr/local/bin/xray}"
     local envf="${ABOX_ENV:-/etc/ddr/.env}"
     [[ -n "$dest" ]] || return 1
@@ -1371,6 +1401,19 @@ _xrc_desired_config_usable() {
             (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
             _expected+="$((10#$_val))"$'\n'
         done
+        # G1-06 (20261201): ENC ports are expected listeners when ENC
+        # is enabled; see _xrc_config_has_expected_data_inbound for
+        # why the gate is "flag != '0'" and not presence alone.
+        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ "$_enc_flag" != '0' ]]; then
+            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+                _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+                [[ "$_val" =~ ^[0-9]+$ ]] || continue
+                [[ "${#_val}" -le 5 ]] || continue
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+                _expected+="$((10#$_val))"$'\n'
+            done
+        fi
     fi
     # Only numeric ports count (a string port is invalid xray input
     # and the offline test above already rejected such a file).

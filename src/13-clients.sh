@@ -656,6 +656,13 @@ with open(groups_path, "a", encoding="utf-8") as groups:
 # $3 = uuid, $4 = clash_mlkem (true|false, from clash_reality_mlkem_enabled).
 emit_mihomo_vless_proxy_block() {
     local kind="$1" proxy_name="$2" client_uuid="$3" clash_mlkem="$4"
+    # G10a-15: the shared endpoint check (cf. view_config _host_ok):
+    # an empty or 'N/A' LINK_IP is not a usable server address.
+    # Refuse to emit the node rather than writing server: "" or
+    # server: "N/A". Callers handle the refusal: write_mihomo_user_yaml
+    # fails the file via _emit_rc; write_clash_yaml never reaches the
+    # emitter with a bad host (its per-leg gates below run first).
+    [[ -n "${LINK_IP:-}" && "${LINK_IP:-}" != 'N/A' ]] || return 1
     case "$kind" in
         vision)
             cat <<EOF_CLASH
@@ -1016,6 +1023,23 @@ PY_CLASH_REALPATH
     # are plain English (precedent: the cached-fingerprint warning
     # above).
     local _vless_port_ok=1 _xhttp_port_ok=1 _ss_port_ok=1
+    # G10a-15: the shared endpoint check (cf. view_config _host_ok).
+    # An empty or 'N/A' LINK_IP is not a usable server address:
+    # Vision / XHTTP / SS always dial LINK_IP, and Hy2 dials it too
+    # unless HY2_DOMAIN is set (then the domain is the server). A
+    # leg with no usable host is skipped before it is counted or
+    # referenced in proxy-groups; the emitter below refuses as well.
+    local _clash_host_ok=1
+    [[ -n "${LINK_IP:-}" && "${LINK_IP:-}" != 'N/A' ]] || _clash_host_ok=0
+    if (( _clash_host_ok == 0 )); then
+        case "${MODE:-}" in
+            *'VISION'*|*'XHTTP'*|*'SS'*|*'ALL'*) msg "${YELLOW}[!] Public IP is missing or 'N/A'; skipping Clash YAML nodes that dial LINK_IP.${NC}" >&2 ;;
+            *'HY2'*) [[ -z "${HY2_DOMAIN:-}" ]] && msg "${YELLOW}[!] Public IP is missing or 'N/A'; skipping Clash YAML nodes that dial LINK_IP.${NC}" >&2 ;;
+        esac
+    fi
+    # G10a-15: Hy2 without a domain dials S_IP (LINK_IP); with no
+    # usable host its node would carry server: "".
+    if [[ -z "${HY2_DOMAIN:-}" ]] && (( _clash_host_ok == 0 )); then hy2_yaml_emit=false; fi
     local _vision_emit=0 _xhttp_emit=0 _ss_emit=0 _vision_base_emit=0 _xhttp_base_emit=0
     # H-24(3): nodes actually emitted (multi-user lists below).
     local _hy2_emit=0
@@ -1189,7 +1213,7 @@ dns:
 
 proxies:
 EOF_CLASH
-        if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]] && (( _vless_port_ok == 1 )); then
+        if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]] && (( _vless_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
             while IFS= read -r client_uuid; do
                 [[ -n "$client_uuid" ]] || continue
                 _vision_emit=1
@@ -1197,7 +1221,7 @@ EOF_CLASH
                 emit_mihomo_vless_proxy_block vision "$proxy_name" "$client_uuid" "$clash_mlkem"
             done < "$_clash_uuid_list_tmp"
         fi
-        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_port_ok == 1 )); then
+        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
             while IFS= read -r client_uuid; do
                 [[ -n "$client_uuid" ]] || continue
                 _xhttp_emit=1
@@ -1298,7 +1322,7 @@ EOF_CLASH
         # L6: live-first publishability (see _ss_node_publishable): an
         # SS node whose live inbound is gone (or has no usable
         # credential) must not be emitted from stale .env/MODE state.
-        if [[ "${MODE:-}" == *'SS'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]] && (( _ss_port_ok == 1 )) && _ss_node_publishable; then
+        if [[ "${MODE:-}" == *'SS'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]] && (( _ss_port_ok == 1 )) && (( _clash_host_ok == 1 )) && _ss_node_publishable; then
             # H-24(3): one node per resolved SS user; the single-user
             # list holds exactly the legacy pair, so the single node
             # is byte-identical to before.
@@ -1403,7 +1427,14 @@ EOF_CLASH
         # file keeps the refusal: there is nothing stale to replace.
         # (The Hy2/sing-box live gate that used to be the only
         # exception is now one instance of this rule.)
-        if [[ -f "$out" ]]; then
+        # G10a-15: the one carve-out is an unusable host. A missing
+        # LINK_IP means the render lacked the input to judge the
+        # LINK_IP legs at all -- a read failure, not a deliberate
+        # "the node is gone" decision -- so the stale file is kept
+        # (the last good export) instead of being replaced with an
+        # empty one. The next refresh with a known host removes the
+        # dead nodes then.
+        if [[ -f "$out" ]] && (( _clash_host_ok == 1 )); then
             msg "${YELLOW}[!] All protocols were skipped; replacing the stale Clash YAML with the current (empty) output so the removed node stops being published.${NC}" >&2
         else
             msg "${YELLOW}[!] All protocols were skipped; refusing to emit a Clash YAML with no proxies.${NC}" >&2

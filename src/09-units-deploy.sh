@@ -272,6 +272,15 @@ capture_traffic_quota_expected_state() {
 
 traffic_quota_transaction_rollback() {
     local tx_dir="$1" rc=0 current_monitor='' expected_monitor='' pre_monitor=0 current_block='' expected_block='' cron_rc=0 vnstat_state='' expected_vnstat='' current_state current_traffic_env current_vnstat
+    # Audit 20261201 G6-5: a missing post file is not a conflict. It
+    # means setup died (or was interrupted) before the first post
+    # capture -- after ensure_vnstat_runtime / xray_latest_legacy_retire
+    # already had side effects -- so refusing to restore leaves the
+    # transaction's own side effects unrecoverable. A missing post file
+    # skips that item's conflict check, sets this flag, and the restores
+    # below run from pre-state; the final return is rc 1 (incomplete,
+    # unverified) so the caller reports it loudly.
+    local _post_missing=0
     [[ -d "$tx_dir" && ! -L "$tx_dir" ]] || return 2
 
     # Establish every expected post-state before changing anything. This prevents
@@ -285,8 +294,8 @@ traffic_quota_transaction_rollback() {
         fi
         rm -f -- "$current_traffic_env"
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected quota environment; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected quota environment was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.desired" ]]; then
         traffic_optional_state_matches_expected "$ABOX_DESIRED_STATE" "$tx_dir/post.desired" || {
@@ -294,8 +303,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected desired state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected desired state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.block" ]]; then
         traffic_optional_state_matches_expected "$ABOX_TRAFFIC_BLOCK_STATE" "$tx_dir/post.block" || {
@@ -303,8 +312,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected block state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected block state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.pair" ]]; then
         traffic_optional_state_matches_expected "$ABOX_TRAFFIC_PAIR_STATE" "$tx_dir/post.pair" || {
@@ -312,8 +321,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected pair state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected pair state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     if [[ -f "$tx_dir/post.cron.traffic" ]]; then
@@ -327,8 +336,18 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected TRAFFIC cron state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected TRAFFIC cron state was never captured; restoring the pre-transaction cron block without conflict verification" >&2
+        _post_missing=1
+        # traffic_restore_cron_block below verifies the current block
+        # against the expected one; with no captured post-state there
+        # is nothing to verify against, so take the current block as
+        # the expected value (the check becomes a no-op) and let the
+        # restore proceed. The unverified restore is reported via
+        # _post_missing at the end.
+        current=$(umask 077; mktemp /tmp/A-Box-traffic-current-cron.XXXXXX) || return 2
+        if ! read_crontab_to_file "$current"; then rm -f -- "$current"; return 2; fi
+        expected_block=$(awk 'BEGIN{p=0} $0=="# A-Box TRAFFIC BEGIN"{p=1} p{print} $0=="# A-Box TRAFFIC END"{exit}' "$current")
+        rm -f -- "$current"
     fi
 
     if [[ -s "$tx_dir/post.monitor.hash" ]]; then
@@ -346,8 +365,8 @@ traffic_quota_transaction_rollback() {
             }
         fi
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected monitor state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected monitor state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     if [[ -s "$tx_dir/post.vnstat" ]]; then
@@ -380,8 +399,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected vnStat state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected vnStat state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     # Restore only A-Box-owned traffic state after the complete conflict preflight.
@@ -461,16 +480,36 @@ traffic_quota_transaction_rollback() {
             restore_vnstat_runtime_state "$vnstat_state" || { printf '%s\n' "A-Box traffic rollback incomplete: vnStat state restore failed; recovery state preserved at $tx_dir" >&2; rc=1; }
         elif [[ "$vnstat_state" == absent ]]; then
             # FINAL-AUDIT: pre-state was absent. If the transaction installed
-            # vnstat (post.vnstat shows it present), undo the installation:
-            # stop/disable the service, and uninstall the package only if
-            # this transaction installed it (pre.vnstat.binary == 0).
-            local _post_vnstat=""
+            # vnstat, undo the installation: stop/disable the service, and
+            # uninstall the package only if this transaction installed it
+            # (pre.vnstat.binary == 0).
+            # Audit 20261201 G6-10: the old gate fired only when
+            # post.vnstat showed a present unit -- but the capture prints
+            # `absent` whenever no unit is registered, even when the
+            # package IS installed, so a transaction that installed the
+            # package without a unit ever registering left the package
+            # behind. pre.vnstat.binary == 0 is itself proof this
+            # transaction installed it, so it fires the cleanup even when
+            # post.vnstat is absent (or was never captured -- see G6-5).
+            # The helper re-checks the binary flag before uninstalling,
+            # so a pre-existing package is never removed.
+            local _post_vnstat="" _pre_vnstat_binary=1
             [[ -s "$tx_dir/post.vnstat" ]] && IFS= read -r _post_vnstat < "$tx_dir/post.vnstat" 2>/dev/null || true
-            if [[ -n "$_post_vnstat" && "$_post_vnstat" != absent ]]; then
+            [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || _pre_vnstat_binary=1
+            if [[ ( -n "$_post_vnstat" && "$_post_vnstat" != absent ) || "$_pre_vnstat_binary" == 0 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
             fi
         fi
     else
+        rc=1
+    fi
+    # Audit 20261201 G6-5: when at least one post file was never
+    # captured, the restores above ran from pre-state without conflict
+    # verification for those items. Report incomplete (rc 1) instead
+    # of full success, so the caller reports the unverified restore
+    # loudly; the recovery state is preserved at $tx_dir either way.
+    if (( _post_missing == 1 )); then
+        printf '%s\n' "A-Box traffic rollback incomplete: expected post-transaction state was never captured for at least one item; recovery state preserved at $tx_dir" >&2
         rc=1
     fi
     return "$rc"
@@ -972,25 +1011,41 @@ sync_ss_whitelist_ip_to_env() {
         printf '[A-Box] WARNING: iptables query failed, not syncing whitelist to .env: %s\n' "$ipt_output" >&2
         return 1
     fi
-    ips=$(awk -v port="$SS_PORT" '
+    # Audit 20261201 G6-9: the extraction pipeline's exit status must
+    # be checked. The old `$(awk | sort | tr)` reported only tr's
+    # status, so a failed awk produced an empty list and the function
+    # still wrote SS_WHITELIST_IP='' -- silently dropping the whole
+    # whitelist. pipefail inside the substitution subshell (same
+    # pattern as _remove_inbounds_from_config) makes any stage's
+    # failure fail the substitution; on failure warn and return 1
+    # without touching .env. A successful extraction with no matching
+    # rules still yields an empty list, which is a genuine empty
+    # whitelist and is written as before.
+    ips=$(set -o pipefail; awk -v port="$SS_PORT" '
         $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
             for (i = 1; i < NF; i++) {
                 if ($i == "-s") { sub(/\/32$/, "", $(i+1)); print $(i+1) }
             }
         }
-    ' <<< "$ipt_output" | LC_ALL=C sort -u | tr '\n' ' ')
+    ' <<< "$ipt_output" | LC_ALL=C sort -u | tr '\n' ' ') || {
+        printf '[A-Box] WARNING: whitelist extraction failed, not syncing whitelist to .env\n' >&2
+        return 1
+    }
     if host_has_usable_ipv6 && ip6tables_usable; then
         if ! ip6_output=$(_iptables_q "$IPT6" -S INPUT 2>&1); then
             printf '[A-Box] WARNING: ip6tables query failed, not syncing whitelist to .env: %s\n' "$ip6_output" >&2
             return 1
         fi
-        v6ips=$(awk -v port="$SS_PORT" '
+        v6ips=$(set -o pipefail; awk -v port="$SS_PORT" '
             $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
                 for (i = 1; i < NF; i++) {
                     if ($i == "-s") { sub(/\/128$/, "", $(i+1)); print $(i+1) }
                 }
             }
-        ' <<< "$ip6_output" | LC_ALL=C sort -u | tr '\n' ' ')
+        ' <<< "$ip6_output" | LC_ALL=C sort -u | tr '\n' ' ') || {
+            printf '[A-Box] WARNING: whitelist extraction failed, not syncing whitelist to .env\n' >&2
+            return 1
+        }
         ips+="$v6ips"
     else
         # IPv6 query unavailable: keep the IPv6 entries already in .env
@@ -1756,7 +1811,16 @@ do_cleanup() {
             local _resolved_restarted=0
             if command -v systemctl >/dev/null 2>&1; then
                 systemctl daemon-reload >/dev/null 2>&1 || msg "${YELLOW}[!] systemd daemon-reload failed during uninstall; DNS drop-in removal may not have taken effect.${NC}"
-                if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
+                # Audit 20261201 G6-7: restart the socket only when it
+                # is actually RUNNING. The old `is-enabled || is-active`
+                # gate restarted (i.e. STARTED) an enabled-but-inactive
+                # socket -- a user-owned proxy this branch says to leave
+                # alone. An inactive socket needs no restart: nothing is
+                # listening on it, and a later start reads the drop-in
+                # directory fresh. (systemd-resolved below stays an
+                # unconditional restart: the drop-in removal above only
+                # takes effect once resolved re-reads its config.)
+                if systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
                     systemctl restart dnscrypt-proxy.socket >/dev/null 2>&1 || true
                 fi
                 if systemctl restart systemd-resolved >/dev/null 2>&1; then
@@ -2030,6 +2094,14 @@ _remove_inbounds_from_config() {
     info=$(_protocol_cfg_of "$core") || return 1
     IFS='|' read -r cfg bin svc <<< "$info"
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    # Audit 20261201 G6-1: file existence is not ownership. A
+    # third-party core sharing this fixed config path must keep its
+    # inbounds: refuse the rewrite unless the service's unit file
+    # exists and carries the A-Box marker (abox_owns_service).
+    # Callers (single-protocol removal, clear-all, Argo temp cleanup)
+    # all operate on A-Box-deployed cores, so a managed unit is
+    # present on every legitimate path.
+    abox_owns_service "$svc" || return 1
     # Delete through the same JSONC-stripped view the inventory
     # uses. Prepare backup + stripped input BEFORE reading tags,
     # so all three jq reads share one input snapshot; the live
@@ -3153,7 +3225,8 @@ _hy2hop_nft_expected_rules() {
 }
 
 # Status of one nft table, from a ruleset text ($1), family ($2) and
-# table name ($3). Prints absent|match|empty|mismatch.
+# table name ($3). Prints absent|match|empty|mismatch (unknown on
+# inspection failure, with rc 1).
 # rc 0 = inspected, 1 = ruleset unusable (caller: inspection-failed).
 # match = exactly the upstream content (every expected rule in both
 # chains, no extras; duplicate identical rules are allowed -- a
@@ -3169,6 +3242,7 @@ _hy2hop_nft_table_status() {
         printf 'absent\n'; return 0
     fi
     _expected=$(_hy2hop_nft_expected_rules "$_fam")
+    local _awk_rc=0
     _block=$(printf '%s\n' "$_ruleset" | awk -v fam="$_fam" -v tbl="$_tbl" '
         function braces(s,    n, i, ch) { n=0; for (i=1; i<=length(s); i++) { ch=substr(s,i,1); if (ch=="{") n++; else if (ch=="}") n-- } return n }
         /^[[:space:]]*#/ { next }
@@ -3182,7 +3256,16 @@ _hy2hop_nft_table_status() {
             print
             next
         }
-    ')
+    ') || _awk_rc=$?
+    if (( _awk_rc != 0 )); then
+        # Audit 20261201 G6-2: a failed extraction is not an empty
+        # table. An empty _block would have made _rules_total stay 0
+        # and returned `empty`, and the caller deletes `match|empty`
+        # tables -- a populated table could be deleted because the
+        # inspection failed. Report inspection-failed instead; the
+        # caller treats rc 1 as unverifiable and never deletes.
+        printf 'unknown\n'; return 1
+    fi
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         _t="${_line#"${_line%%[![:space:]]*}"}"
         _t="${_t%"${_t##*[![:space:]]}"}"
@@ -3323,7 +3406,14 @@ _hy2hop_ipt_chain_status() {
         if [[ "$_line" == "-A $_chain "* ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _chain_rules+="$_norm"$'\n'; _n_chain=$(( _n_chain + 1 ))
-        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" ]]; then
+        # Audit 20261201 G6-8: a jump to the chain is `-j`, `-g` or
+        # `--goto` (all three transfer control to the chain). The old
+        # test only recognised `-j`, so a foreign goto jump was
+        # invisible: the status said `match` and the delete below
+        # flushed the chain while it was still referenced. Any of the
+        # three forms is collected as a jump and compared against the
+        # expected set, so a foreign goto jump is `mismatch`.
+        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" || " $_line " == *' -g '"$_chain"' '* || " $_line " == *' -g '"$_chain" || " $_line " == *' --goto '"$_chain"' '* || " $_line " == *' --goto '"$_chain" ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _jumps+="$_norm"$'\n'; _n_jump=$(( _n_jump + 1 ))
         fi
@@ -3359,15 +3449,22 @@ _hy2hop_ipt_chain_status() {
 
 # Delete all jumps to $2 in $1's nat table (exact replay of the
 # listed lines), then flush + delete the chain itself when it
-# exists. Upstream cleanup order: jumps first, -F/-X last -- never
-# -F first, or a failed -X would leave a destroyed-but-present
-# chain. rc 0 = chain + jumps gone (verified by re-listing),
-# 1 = failed (a jump or the chain remains).
+# exists. Upstream cleanup order: jumps first, then a re-listed
+# reference guard, then -F/-X last. -F never runs while any -j/-g/
+# --goto reference to the chain remains (Audit 20261201 G6-8: the
+# old guard only recognised -j, so a foreign goto jump survived the
+# jump deletion and -F destroyed the chain's content before -X
+# failed on the still-referenced chain). rc 0 = chain + jumps gone
+# (verified by re-listing), 1 = failed (a jump or the chain remains).
 _hy2hop_ipt_delete_chain() {
     local _bin="$1" _chain="$2" _listing='' _line='' _n=0
     local -a _argv=()
     while (( _n < 128 )); do
         _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
+        # Delete only A-Box's own `-j` jumps here. A `-g`/`--goto`
+        # jump is never created by A-Box, so it is foreign and must
+        # not be deleted -- the reference guard below refuses the
+        # flush while any such jump remains instead.
         _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
@@ -3376,7 +3473,11 @@ _hy2hop_ipt_delete_chain() {
         _n=$(( _n + 1 ))
     done
     _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
-    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { found=1 } } END { exit !found }'; then
+    # Audit 20261201 G6-8: the reference guard must recognise -g and
+    # --goto as well as -j. Any remaining jump of any form means the
+    # chain is still referenced: return 1 BEFORE flushing, so a failed
+    # -X can never leave a destroyed-but-present chain.
+    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if (($i == "-j" || $i == "-g" || $i == "--goto") && $(i+1) == ch) { found=1 } } END { exit !found }'; then
         return 1
     fi
     if printf '%s\n' "$_listing" | grep -qx -- "-N $_chain"; then
@@ -5321,6 +5422,28 @@ core_process_matches() {
     _cmdline_has_arg "$pid" "$cfg"
 }
 
+# Audit 20261201 G6-3: bind a live process to its unit before a
+# name-based stop is allowed. exe + config path are shared by every
+# same-core install (standard paths), so they prove the process is a
+# core process, never that it belongs to THIS unit -- a foreign
+# same-name service's process passes core_process_matches too.
+# systemd runs every service process in the unit's cgroup, so the
+# cgroup path is the binding: the process's /proc/<pid>/cgroup must
+# name the unit's ControlGroup (the unit cgroup itself, or a child
+# of it). An unbound process, or an unreadable ControlGroup, refuses
+# (rc 1, fail-closed). rc 0 = the process belongs to this unit.
+_core_pid_in_unit_cgroup() {
+    local _srv="$1" _pid="$2" _cg='' _line='' _path=''
+    [[ "$_pid" =~ ^[0-9]+$ && "$_pid" -gt 1 ]] || return 1
+    _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
+    [[ -n "$_cg" ]] || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _path="${_line##*:}"
+        [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
+    done < "/proc/$_pid/cgroup" 2>/dev/null
+    return 1
+}
+
 find_core_residual_pid() {
     local srv="$1" exe='' cfg='' pid='' cmdline=''
     { IFS= read -r exe; IFS= read -r cfg; } <<< "$(_core_exe_and_config "$srv")" || return 1
@@ -5432,6 +5555,18 @@ stop_owned() {
                             _live_pid=$(find_core_residual_pid "$srv" 2>/dev/null || true)
                             core_process_matches "$srv" "$_live_pid" || return 1
                         fi
+                        # Audit 20261201 G6-3: a matching process is
+                        # not proof it belongs to THIS unit -- any
+                        # foreign same-core install shares the exe +
+                        # config path. Bind the process to the unit
+                        # through its cgroup before the name-based
+                        # stop below; an unbound process means the
+                        # unit is foreign (or unprovable) -- refuse
+                        # instead of stopping it. This keeps the
+                        # H-23 ghost recovery (a genuinely A-Box
+                        # process IS in the unit's cgroup) while
+                        # closing the foreign-stop hole.
+                        _core_pid_in_unit_cgroup "$srv" "$_live_pid" || return 1
                         ;;
                     *) return 1 ;;
                 esac
@@ -5530,6 +5665,12 @@ stop_owned() {
 
 clear_all_protocols() {
     local answer='' core='' info='' cfg='' wipe_ok=1 _tags_tmp='' _tags_stripped='' _cmv='' _freed_tmp='' _hy2port=''
+    # Audit 20261201 G6-6: per-core wipe tracking + whether any
+    # wiped core's stop failed. The old code ran the stops only inside
+    # `if (( wipe_ok == 1 ))`, so a partial wipe left a wiped core
+    # still serving its OLD (in-memory) config while the desired state
+    # was already MANUAL_STOPPED.
+    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _clr_stop_failed=0
     local -a all_tags=()
     read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
@@ -5555,7 +5696,13 @@ clear_all_protocols() {
             wipe_ok=0
             continue
         fi
-        [[ -f "$cfg" ]] || continue
+        if [[ ! -f "$cfg" ]]; then
+            # No config file: the core has nothing to serve, so it
+            # counts as wiped (its service is stopped below, as on a
+            # full wipe). Only a FAILED wipe keeps the service running.
+            case "$core" in xray) _wiped_xray=1 ;; sing-box) _wiped_singbox=1 ;; esac
+            continue
+        fi
         # R15-F11-01: enumerate through the JSONC-stripped view,
         # like _remove_inbounds_from_config does: raw jq on a
         # commented config fails and the process substitution hides
@@ -5582,11 +5729,13 @@ clear_all_protocols() {
             wipe_ok=0
             continue
         fi
+        case "$core" in xray) _wiped_xray=1 ;; sing-box) _wiped_singbox=1 ;; esac
         (( ${#all_tags[@]} )) && _protocol_removed_side_effects "$core" "${all_tags[@]}"
     done
     if [[ -f /etc/hysteria/config.yaml ]]; then
         _hy2port=$(xl_hy2_port 2>/dev/null || true)
         if _remove_hy2_official; then
+            _wiped_hy2=1
             # R1-11-F09 (SYD-B E4 mirror): Hy2 removal must run side effects
             # (notably .env port reconciliation) just like the JSON cores.
             _protocol_removed_side_effects hy2 hy2-official
@@ -5594,6 +5743,9 @@ clear_all_protocols() {
         else
             wipe_ok=0
         fi
+    else
+        # No Hy2 config: nothing to serve, counts as wiped (see above).
+        _wiped_hy2=1
     fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an
     # empty stack that still listens (e.g. a self-heal-restored
@@ -5605,6 +5757,32 @@ clear_all_protocols() {
             clear_all_remove_sole_api_inbound "$core" || wipe_ok=0
         done
     fi
+    # Audit 20261201 G6-6: stop each core whose config was actually
+    # wiped, even when another core failed to wipe. A wiped core left
+    # running keeps serving its OLD (in-memory) config under a
+    # MANUAL_STOPPED desired state. A core that FAILED to wipe keeps
+    # running (its nodes survive); only wiped cores are stopped.
+    # A stop failure does not set wipe_ok here: the registries block
+    # below still runs (as before -- it ran before the stops), and the
+    # failure is folded into the verdict at the end. It does gate the
+    # WARP scrub (a core that keeps listening must not lose its WARP
+    # routing).
+    for _clr_svc in xray sing-box hysteria; do
+        case "$_clr_svc" in
+            xray) (( _wiped_xray == 1 )) || continue ;;
+            sing-box) (( _wiped_singbox == 1 )) || continue ;;
+            hysteria) (( _wiped_hy2 == 1 )) || continue ;;
+        esac
+        # R3-NEW-04: a stop failure used to be swallowed by `|| true`
+        # while the wipe still reported success, so a cleared stack
+        # could keep running as an empty shell with no warning at all.
+        # Report it visibly and fail the clear: the stack is not fully
+        # cleared while a core service keeps listening.
+        if ! stop_owned "$_clr_svc" >/dev/null 2>&1; then
+            msg "${YELLOW}[!] ${_clr_svc}: $(tr_msg cl_stop_fail)${NC}"
+            _clr_stop_failed=1
+        fi
+    done
     # Wipe the user registries, standalone links and the shared Argo
     # tunnel only when every core was actually cleared; otherwise
     # surviving nodes would lose their user policies, links and tunnel.
@@ -5684,29 +5862,14 @@ clear_all_protocols() {
             rm -f -- "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/uri-list.txt" "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/subscription.base64" 2>/dev/null || wipe_ok=0
         fi
         # H-23 (Carbon R3): the stack is now empty (all inbounds gone,
-        # registries wiped, CORE/MODE cleared above); stop + disable
-        # the core services explicitly so a cleared stack does not
-        # keep running as an empty shell. Only on a full wipe
-        # (wipe_ok still 1): a partial wipe leaves surviving nodes
-        # that must keep running. Best-effort: a never-deployed
-        # service reports success (already stopped) via stop_owned.
-        # R3-NEW-04: a stop failure is no longer swallowed (see the loop
-        # below): stop_owned refuses a running service whose family is
-        # not registered, and clear_all must say so and fail instead of
-        # reporting success while the service keeps listening.
+        # registries wiped, CORE/MODE cleared above). The core services
+        # were already stopped above (Audit 20261201 G6-6: per-core,
+        # so a partial wipe still stops its wiped cores); what remains
+        # here is the WARP scrub, still gated on a full wipe (a partial
+        # wipe leaves surviving nodes whose WARP routing must stay) and
+        # on every stop having succeeded (a core that keeps listening
+        # must not lose its WARP routing).
         if (( wipe_ok == 1 )); then
-            for _clr_svc in xray sing-box hysteria; do
-                # R3-NEW-04: a stop failure used to be swallowed by
-                # `|| true` while the wipe still reported success, so a
-                # cleared stack could keep running as an empty shell
-                # with no warning at all. Report it visibly and fail
-                # the clear: the stack is not fully cleared while a
-                # core service keeps listening.
-                if ! stop_owned "$_clr_svc" >/dev/null 2>&1; then
-                    msg "${YELLOW}[!] ${_clr_svc}: $(tr_msg cl_stop_fail)${NC}"
-                    wipe_ok=0
-                fi
-            done
             # L6-NEW-01: WARP routing state + live residue survive a
             # clear-all: _remove_inbounds_from_config only strips
             # rules referencing removed inbounds, and nothing else
@@ -5717,8 +5880,10 @@ clear_all_protocols() {
             # the state entry (gated on wipe_ok: a partial wipe leaves
             # surviving nodes whose WARP routing must stay). Either
             # failure fails the clear instead of reporting success
-            # over a residue.
-            if (( wipe_ok == 1 )); then
+            # over a residue. Also gated on the stops above having
+            # succeeded (Audit 20261201 G6-6): a core that keeps
+            # listening must not lose its WARP routing.
+            if (( wipe_ok == 1 && _clr_stop_failed == 0 )); then
                 # S1-NEW-06: scrub BEFORE dropping the state entry
                 # (same order as warp_undeploy's no-core path): a
                 # scrub failure keeps the state flag, so the menu
@@ -5744,6 +5909,9 @@ clear_all_protocols() {
     fi
     rm -f -- "$_freed_tmp"
     ( setup_active_defense ) >/dev/null 2>&1 || true
+    # Audit 20261201 G6-6: fold the stop failures (recorded above so
+    # the registries block still ran, as before) into the verdict.
+    (( _clr_stop_failed == 1 )) && wipe_ok=0
     if (( wipe_ok == 1 )); then
         msg "${GREEN}$(tr_msg cl_all_done)${NC}"
         return 0
@@ -5836,12 +6004,22 @@ check_virgin_state() {
     remove_abox_log_files || die "$(tr_msg cl_log_files)"
     # Argo units/binary, WARP/Argo/traffic state and the Wallos fail2ban
     # pair are outside the managed-path lists; remove them best-effort.
-    argo_remove_unit argo || true
-    argo_remove_unit argo-vmess || true
-    argo_remove_unit argo-vless || true
+    # Audit 20261201 G6-4 (mirror do_cleanup R15-F10-02 and this
+    # function's own R39-M1 _vg_reg_failed): a removal failure must
+    # never be swallowed (|| true) and then followed by destroying the
+    # binary, token and state. Track it; on any failure the Argo assets
+    # are kept for retry and the reset reports incomplete instead of
+    # vg_done.
+    local _vg_argo_rm_failed=0
+    argo_remove_unit argo || _vg_argo_rm_failed=1
+    argo_remove_unit argo-vmess || _vg_argo_rm_failed=1
+    argo_remove_unit argo-vless || _vg_argo_rm_failed=1
     # R12C11-02: cloudflared is deleted only when A-Box ownership is recorded
     # and no Wallos cftunnel consumer remains; a foreign binary is kept.
-    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
+    # On an Argo removal failure the binary is kept for retry as well.
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Argo unit removal incomplete; cloudflared binary, token and Argo state are kept for retry.${NC}"
+    elif [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
         # Q4-2: the target is cleared first, under the same lock hold
         # as the binary removal (see _cf_remove_owned_binary); a
         # failed clear leaves the binary intact instead of stranding
@@ -5854,7 +6032,14 @@ check_virgin_state() {
             die "$_cf_die_msg"
         fi
     fi
-    rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true; path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'
+    if (( _vg_argo_rm_failed == 1 )); then
+        # Keep the Argo token + state for retry; the non-Argo state
+        # files are still reset.
+        rm -f "$ROUTING_STATE_FILE" /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true
+    else
+        rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true
+    fi
+    path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'
     # L-07: the same runtime-state sweep as do_cleanup (shared helper):
     # runner, .applied records, pre-block snapshots, rollover marker,
     # autorecover marker, Argo logs.
@@ -5882,6 +6067,11 @@ check_virgin_state() {
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _vg_reg_failed == 1 )); then
         msg "${YELLOW}[!] Environment reset finished with user registry cleanup incomplete; credentials may remain on disk.${NC}"
+        pause_return
+        return 1
+    fi
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
         pause_return
         return 1
     fi

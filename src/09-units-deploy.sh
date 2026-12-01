@@ -3390,7 +3390,14 @@ _hy2hop_ipt_chain_status() {
         if [[ "$_line" == "-A $_chain "* ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _chain_rules+="$_norm"$'\n'; _n_chain=$(( _n_chain + 1 ))
-        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" ]]; then
+        # Audit 20261201 G6-8: a jump to the chain is `-j`, `-g` or
+        # `--goto` (all three transfer control to the chain). The old
+        # test only recognised `-j`, so a foreign goto jump was
+        # invisible: the status said `match` and the delete below
+        # flushed the chain while it was still referenced. Any of the
+        # three forms is collected as a jump and compared against the
+        # expected set, so a foreign goto jump is `mismatch`.
+        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" || " $_line " == *' -g '"$_chain"' '* || " $_line " == *' -g '"$_chain" || " $_line " == *' --goto '"$_chain"' '* || " $_line " == *' --goto '"$_chain" ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _jumps+="$_norm"$'\n'; _n_jump=$(( _n_jump + 1 ))
         fi
@@ -3426,15 +3433,22 @@ _hy2hop_ipt_chain_status() {
 
 # Delete all jumps to $2 in $1's nat table (exact replay of the
 # listed lines), then flush + delete the chain itself when it
-# exists. Upstream cleanup order: jumps first, -F/-X last -- never
-# -F first, or a failed -X would leave a destroyed-but-present
-# chain. rc 0 = chain + jumps gone (verified by re-listing),
-# 1 = failed (a jump or the chain remains).
+# exists. Upstream cleanup order: jumps first, then a re-listed
+# reference guard, then -F/-X last. -F never runs while any -j/-g/
+# --goto reference to the chain remains (Audit 20261201 G6-8: the
+# old guard only recognised -j, so a foreign goto jump survived the
+# jump deletion and -F destroyed the chain's content before -X
+# failed on the still-referenced chain). rc 0 = chain + jumps gone
+# (verified by re-listing), 1 = failed (a jump or the chain remains).
 _hy2hop_ipt_delete_chain() {
     local _bin="$1" _chain="$2" _listing='' _line='' _n=0
     local -a _argv=()
     while (( _n < 128 )); do
         _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
+        # Delete only A-Box's own `-j` jumps here. A `-g`/`--goto`
+        # jump is never created by A-Box, so it is foreign and must
+        # not be deleted -- the reference guard below refuses the
+        # flush while any such jump remains instead.
         _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
@@ -3443,7 +3457,11 @@ _hy2hop_ipt_delete_chain() {
         _n=$(( _n + 1 ))
     done
     _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
-    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { found=1 } } END { exit !found }'; then
+    # Audit 20261201 G6-8: the reference guard must recognise -g and
+    # --goto as well as -j. Any remaining jump of any form means the
+    # chain is still referenced: return 1 BEFORE flushing, so a failed
+    # -X can never leave a destroyed-but-present chain.
+    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if (($i == "-j" || $i == "-g" || $i == "--goto") && $(i+1) == ch) { found=1 } } END { exit !found }'; then
         return 1
     fi
     if printf '%s\n' "$_listing" | grep -qx -- "-N $_chain"; then

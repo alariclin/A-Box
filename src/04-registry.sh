@@ -1883,10 +1883,36 @@ _shortcut_lock_dir_only_pid() {
     for _entry in "$_lock"/* "$_lock"/.[!.]* "$_lock"/..?*; do
         [[ -e "$_entry" || -L "$_entry" ]] || continue
         case "${_entry##*/}" in
-            pid) [[ -d "$_entry" ]] && return 1 ;;
+            # G2-08 (20261201): `start` is the holder's recorded start
+            # time (written by shortcut_lock_acquire, same rules as
+            # `pid` above); a directory named either is refused.
+            pid|start) [[ -d "$_entry" ]] && return 1 ;;
             *) return 1 ;;
         esac
     done
+    return 0
+}
+# G2-08 (20261201): is the recorded pid still the ORIGINAL live holder?
+# A live pid is not proof: the holder may have crashed and the pid been
+# recycled by an unrelated process. Returns 0 (yes, refuse removal)
+# when the pid is alive AND its start time matches the one recorded in
+# the lock dir; or, for a legacy lock with no recorded start time, when
+# the lock is young (age <= 120 s). Returns 1 when the pid is dead,
+# recycled (start time differs), or a legacy lock older than 120 s
+# (stale by the documented age rule). An unreadable age fails closed.
+_shortcut_lock_pid_still_original() {
+    local _lock="$1" _expect="$2" _live_start='' _rec_start='' _now2='' _mt2=''
+    [[ "$_expect" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$_expect" 2>/dev/null || return 1
+    _live_start=$(proc_starttime "$_expect" 2>/dev/null || true)
+    if [[ -f "$_lock/start" && ! -L "$_lock/start" ]]; then _rec_start=$(cat "$_lock/start" 2>/dev/null || true); fi
+    if [[ "$_rec_start" =~ ^[0-9]+$ && -n "$_live_start" ]]; then
+        [[ "$_rec_start" == "$_live_start" ]] && return 0 || return 1
+    fi
+    # Legacy lock (no usable recorded start time): the age decides.
+    _now2=$(date +%s 2>/dev/null || echo 0)
+    _mt2=$(stat -c %Y "$_lock" 2>/dev/null || echo "$_now2")
+    if [[ "$_now2" =~ ^[0-9]+$ && "$_mt2" =~ ^[0-9]+$ ]] && (( _now2 - _mt2 > 120 )); then return 1; fi
     return 0
 }
 _shortcut_lock_remove_if_pid_still() {
@@ -1909,9 +1935,11 @@ _shortcut_lock_remove_if_pid_still() {
           _cur=''
           if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
           [[ "$_cur" == "$_expect" ]] || exit 1
-          if [[ "$_expect" =~ ^[0-9]+$ ]]; then
-              kill -0 "$_expect" 2>/dev/null && exit 1
-          fi
+          # G2-08 (20261201): a live pid is not proof it is the original
+          # holder -- the pid may have been recycled after the holder
+          # crashed. Refuse only when the pid is the original live
+          # holder (start time matches, or a young legacy lock).
+          _shortcut_lock_pid_still_original "$_lock" "$_expect" && exit 1
           _shortcut_lock_dir_only_pid "$_lock" || exit 1
           rm -rf -- "$_lock" 2>/dev/null || true
           exit 0 )
@@ -1920,9 +1948,8 @@ _shortcut_lock_remove_if_pid_still() {
     _cur=''
     if [[ -f "$_lock/pid" && ! -L "$_lock/pid" ]]; then _cur=$(cat "$_lock/pid" 2>/dev/null || true); fi
     [[ "$_cur" == "$_expect" ]] || return 1
-    if [[ "$_expect" =~ ^[0-9]+$ ]]; then
-        kill -0 "$_expect" 2>/dev/null && return 1
-    fi
+    # G2-08 (20261201): see the flock branch above.
+    _shortcut_lock_pid_still_original "$_lock" "$_expect" && return 1
     _shortcut_lock_dir_only_pid "$_lock" || return 1
     rm -rf -- "$_lock" 2>/dev/null || true
     return 0
@@ -1940,6 +1967,14 @@ shortcut_lock_acquire() {
             # unreleasable stale entry. Verify the write by reading
             # it back; on any failure remove the fresh dir and fail.
             if printf '%s\n' "$$" > "$_lock/pid" 2>/dev/null && [[ "$(cat "$_lock/pid" 2>/dev/null || true)" == "$$" ]]; then
+                # G2-08 (20261201): record the holder's start time next
+                # to the pid, so a later reclaim can tell the original
+                # holder apart from an unrelated process that recycled
+                # the pid (compare /proc/<pid>/stat field 22 via
+                # proc_starttime). Best effort: a missing start file
+                # only falls back to the age rule, so a failed write
+                # must not fail the acquire.
+                proc_starttime "$$" > "$_lock/start" 2>/dev/null || rm -f -- "$_lock/start" 2>/dev/null || true
                 SHORTCUT_LOCK_HELD=1
                 return 0
             fi

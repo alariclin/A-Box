@@ -966,16 +966,19 @@ firewalld_uncovered_port_specs() {
         if (( 10#$cursor == 10#$hi )); then printf '%s\n' "$cursor"; else printf '%s:%s\n' "$cursor" "$hi"; fi
     fi
 }
-# M3-B2 (P0-4): remove every live firewalld port token fully contained
-# in $1/$2 (scope $3, zone $4, exact-token removal). firewalld coalesces
-# ranges, so removing only the record's exact token can leave a live
-# subrange behind while the caller believes the spec is gone. A live
-# token that merely overlaps the spec but extends beyond it is NOT
-# removed (it may carry foreign allowances) -- the caller must fail
-# and keep the record instead. Returns 1 when the port list cannot be
-# determined or a contained token cannot be removed.
+# M3-B2 (P0-4): remove a live firewalld port token only when it is
+# EXACTLY the recorded range (scope $3, zone $4, exact-token removal).
+# firewalld coalesces ranges, so a live subrange of the record may be
+# the admin's own allowance, not A-Box's: deleting it would remove a
+# foreign rule while the caller believes only its own spec is gone. A
+# strictly-contained but non-exact token is left alone, flagged, and
+# reported at the end (the caller keeps the record). A live token that
+# merely overlaps the spec but extends beyond it is NOT removed (it may
+# carry foreign allowances) -- the caller must fail and keep the record
+# instead. Returns 1 when the port list cannot be determined, a
+# contained token cannot be removed, or any non-exact subrange was left.
 _firewalld_remove_overlapping_ports() {
-    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args
+    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args _failed=0
     spec=$(normalize_port_spec "$1") || return 1
     [[ "$proto" == tcp || "$proto" == udp ]] || return 1
     [[ "$scope" == runtime || "$scope" == permanent ]] || return 1
@@ -995,11 +998,18 @@ _firewalld_remove_overlapping_ports() {
         # Partial overlap beyond the record: refuse, do not delete
         # foreign allowance.
         (( 10#$a >= 10#$lo && 10#$b <= 10#$hi )) || return 1
-        _args=(--remove-port="${item}")
-        [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
-        command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+        # G3-04 (arb-B): only an exactly-equal token may be removed.
+        # A strictly-contained subrange may be the admin's own
+        # allowance: leave it, flag failure, keep processing the rest.
+        if (( 10#$a == 10#$lo && 10#$b == 10#$hi )); then
+            _args=(--remove-port="${item}")
+            [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
+            command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+        else
+            _failed=1
+        fi
     done
-    return 0
+    return "$_failed"
 }
 
 # M3-B2 (P1-4): roll back firewalld runtime additions made by allowPort:
@@ -1080,13 +1090,13 @@ remove_native_firewall_rules() {
                     if [[ -z "$_rzone" ]]; then
                         record_failed=1
                     else
-                        # M3-B2 (P0-4): remove every live token fully
-                        # contained in the record (firewalld coalesces
-                        # ranges, so the exact token may not exist
-                        # while a subrange is still allowed), then
-                        # verify the WHOLE spec is uncovered -- an
-                        # exact-token query can report absent while a
-                        # subrange is still live.
+                        # M3-B2 (P0-4): remove the live token only when
+                        # it is exactly the record (a strictly-contained
+                        # subrange may be the admin's own allowance and
+                        # is left alone, failing the call so the record
+                        # is kept), then verify the WHOLE spec is
+                        # uncovered -- an exact-token query can report
+                        # absent while a subrange is still live.
                         _firewalld_remove_overlapping_ports "$spec" "$proto" "$scope" "$_rzone" || record_failed=1
                         if [[ "$record_failed" == 0 ]]; then
                             _unc=$(firewalld_uncovered_port_specs "$spec" "$proto" "$scope" "$_rzone" 2>/dev/null) || record_failed=1

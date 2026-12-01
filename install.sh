@@ -32395,7 +32395,17 @@ _rebuild_load_live_port_defaults() {
                         # port, so it yields no VLESS evidence; a plain
                         # vless (untagged tcp, no enc tag) still maps
                         # to VLESS, as before.
-                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
+                        # G4-09 (arb-B): the enc test MUST run before
+                        # the xhttp test. An "xhttp-enc" tag matches
+                        # the xhttp pattern too (xhttp- followed by
+                        # "-"), so testing xhttp first filed the ENC
+                        # leg under XHTTP: with both legs live the
+                        # XHTTP evidence went ambiguous (two values)
+                        # and the main port was lost; with only the
+                        # ENC leg live its port was claimed as the
+                        # main XHTTP port. Enc-first, an -enc leg
+                        # yields no evidence of any class.
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
                         # Q1-4: protocol + flow first, tag auxiliary.
                         # The old test required "vision" in the tag, so

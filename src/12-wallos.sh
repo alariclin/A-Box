@@ -2829,6 +2829,23 @@ wallos_bruteforce_protection() {
     # U119: container-mode bans are iptables DOCKER-USER rules (see below);
     # without the iptables binary such a jail could never bite.
     if [[ "$wmode" != https ]]; then command -v iptables >/dev/null 2>&1 || return 0; fi
+    # G9a-7: the DOCKER-USER ban only bites when Docker's firewall
+    # backend is iptables. Docker 26+ reports its backend (docker info
+    # FirewallBackend); on the nftables backend the iptables
+    # DOCKER-USER chain is not the chain Docker consults, so installing
+    # the jail would pretend protection that cannot bite. Refuse loudly
+    # instead (same fail-loud rule as a missing log path). An empty
+    # answer means a pre-26 Docker, which only ever used iptables;
+    # any other non-iptables backend fails closed the same way.
+    if [[ "$wmode" != https ]]; then
+        local _docker_fw_backend=''
+        _docker_fw_backend=$(docker info -f '{{.FirewallBackend}}' 2>/dev/null || true)
+        _docker_fw_backend=$(printf '%s' "$_docker_fw_backend" | tr -d '[:space:]')
+        if [[ -n "$_docker_fw_backend" && "$_docker_fw_backend" != iptables ]]; then
+            msg "${YELLOW}[!] Wallos fail2ban jail NOT created: Docker uses the ${_docker_fw_backend} firewall backend, and the iptables DOCKER-USER ban cannot take effect there. Login brute-force protection is OFF.${NC}"
+            return 1
+        fi
+    fi
     local upperdir logpath
     if [[ "$wmode" == https ]]; then
         logpath="$WALLOS_CADDY_LOG"
@@ -2998,9 +3015,11 @@ EOF_WF2B_FILTER
     if [[ "$wmode" != https ]]; then
         # R5C15-03: custom DOCKER-USER action. ban/unban are
         # exact inverses (only -I vs -D differs) so unban
-        # removes precisely what ban added. actioncheck only
-        # verifies the chain exists; DOCKER-USER is owned by
-        # Docker and must never be created or flushed here.
+        # removes precisely what ban added. actioncheck verifies
+        # BOTH the v4 and v6 DOCKER-USER chains exist (the ban has
+        # an ip6tables branch too — G9a-7: checking only the v4
+        # chain left the v6 half unverified); DOCKER-USER is owned
+        # by Docker and must never be created or flushed here.
         # Unquoted heredoc: <port>/<ip> stay literal for fail2ban
         # to substitute from the jail action line; only the two
         # R55b-M1 destination fragments are interpolated.
@@ -3021,7 +3040,7 @@ EOF_WF2B_FILTER
 [Definition]
 actionstart =
 actionstop =
-actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1
+actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1
 actionban = case "<ip>" in *:*) ip6tables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 actionunban = case "<ip>" in *:*) ip6tables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 

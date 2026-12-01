@@ -9647,6 +9647,18 @@ tr_msg() {
         fa:vless_enc_rollback_partial) echo 'بازگشت رمزگذاری بومی ناقص ماند (rollback failed)؛ وضعیت باقی‌مانده: %s' ;;
         zh-tw:vless_enc_rollback_partial) echo '原生加密回滾未完成 (rollback failed)；殘留狀態：%s' ;;
         ja:vless_enc_rollback_partial) echo 'ネイティブ暗号化のロールバックは完了しませんでした (rollback failed)。残りの状態：%s' ;;
+        zh:vless_enc_reg_fail) echo '原生加密启用失败：用户注册表登记失败（%s），已回滚。' ;;
+        en:vless_enc_reg_fail) echo 'Native-encryption enable failed: user registry registration failed (%s); rolled back.' ;;
+        ru:vless_enc_reg_fail) echo 'Не удалось включить нативное шифрование: не удалось зарегистрировать пользователя в реестре (%s); выполнен откат.' ;;
+        fa:vless_enc_reg_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: ثبت کاربر در رجیستری ناموفق بود (%s)؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_fail) echo '原生加密啟用失敗：使用者註冊表登記失敗（%s），已回滾。' ;;
+        ja:vless_enc_reg_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリへの登録に失敗しました（%s）。ロールバックしました。' ;;
+        zh:vless_enc_reg_backup_fail) echo '原生加密启用失败：无法备份用户注册表，已回滚。' ;;
+        en:vless_enc_reg_backup_fail) echo 'Native-encryption enable failed: could not back up the user registries; rolled back.' ;;
+        ru:vless_enc_reg_backup_fail) echo 'Не удалось включить нативное шифрование: не удалось создать резервную копию реестра пользователей; выполнен откат.' ;;
+        fa:vless_enc_reg_backup_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: تهیه نسخه پشتیبان از رجیستری کاربران ممکن نشد؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_backup_fail) echo '原生加密啟用失敗：無法備份使用者註冊表，已回滾。' ;;
+        ja:vless_enc_reg_backup_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリをバックアップできませんでした。ロールバックしました。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;

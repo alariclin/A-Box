@@ -11244,6 +11244,18 @@ tr_msg() {
         fa:vless_enc_rollback_partial) echo 'بازگشت رمزگذاری بومی ناقص ماند (rollback failed)؛ وضعیت باقی‌مانده: %s' ;;
         zh-tw:vless_enc_rollback_partial) echo '原生加密回滾未完成 (rollback failed)；殘留狀態：%s' ;;
         ja:vless_enc_rollback_partial) echo 'ネイティブ暗号化のロールバックは完了しませんでした (rollback failed)。残りの状態：%s' ;;
+        zh:vless_enc_reg_fail) echo '原生加密启用失败：用户注册表登记失败（%s），已回滚。' ;;
+        en:vless_enc_reg_fail) echo 'Native-encryption enable failed: user registry registration failed (%s); rolled back.' ;;
+        ru:vless_enc_reg_fail) echo 'Не удалось включить нативное шифрование: не удалось зарегистрировать пользователя в реестре (%s); выполнен откат.' ;;
+        fa:vless_enc_reg_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: ثبت کاربر در رجیستری ناموفق بود (%s)؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_fail) echo '原生加密啟用失敗：使用者註冊表登記失敗（%s），已回滾。' ;;
+        ja:vless_enc_reg_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリへの登録に失敗しました（%s）。ロールバックしました。' ;;
+        zh:vless_enc_reg_backup_fail) echo '原生加密启用失败：无法备份用户注册表，已回滚。' ;;
+        en:vless_enc_reg_backup_fail) echo 'Native-encryption enable failed: could not back up the user registries; rolled back.' ;;
+        ru:vless_enc_reg_backup_fail) echo 'Не удалось включить нативное шифрование: не удалось создать резервную копию реестра пользователей; выполнен откат.' ;;
+        fa:vless_enc_reg_backup_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: تهیه نسخه پشتیبان از رجیستری کاربران ممکن نشد؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_backup_fail) echo '原生加密啟用失敗：無法備份使用者註冊表，已回滾。' ;;
+        ja:vless_enc_reg_backup_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリをバックアップできませんでした。ロールバックしました。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -21041,10 +21053,153 @@ clean_chain() {
                 # must be root)"), which used to be misread as "no NAT
                 # table" and returned success without reading or
                 # cleaning any rule. A genuinely missing table says
-                # "Table does not exist", already matched above, so
-                # dropping the initialize alternatives only turns the
-                # permission case from false success into failure.
-                if printf '%s\n' "$_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+                # "Table does not exist".
+                # R2-14(b): strict "NAT table missing" classifier.
+                # The old substring match treated ANY diagnostic
+                # containing "protocol not supported" as "no NAT
+                # table", so the mixed diagnostic "permission denied;
+                # protocol not supported by diagnostic helper" (table
+                # EXISTS but unread) returned success with owned rules
+                # uncleaned. Fail closed: any permission/access/lock/
+                # timeout signal refuses the exemption, and the rest of
+                # the diagnostic must BE a table-missing statement,
+                # not merely contain one. A bare "protocol not
+                # supported" (sole diagnostic, e.g. IPv6-disabled
+                # kernel) stays exempt.
+                # v2 (GPT re-review arbitration, 20261130): (1) the
+                # prefix strip matches ONLY an explicit binary prefix
+                # (`iptables|ip6tables` + non-colon tail) or the legacy
+                # `can't/cannot initialize iptables table 'nat':`
+                # prefix -- a generic `[^:]*: ` strip discarded the
+                # real failure in `xtables lock timeout: Protocol not
+                # supported`; (2) only the FIRST line is classified,
+                # so a multi-line lock warning + trailing
+                # `ip6tables: Protocol not supported` cannot pass;
+                # (3) the veto uses a herestring, not a `printf |
+                # grep` pipeline: the generated restore script runs
+                # under `set -o pipefail`, where an early `grep -q`
+                # exit can SIGPIPE the producer and flip the veto;
+                # (4) the table-name words are narrowed to ip/ip6/nat
+                # (`table 'filter' does not exist` is not evidence
+                # about nat). The versioned legacy form
+                # `iptables v1.8.7 (legacy): can't initialize iptables
+                # table 'nat': Table does not exist ...` stays exempt
+                # (binary strip, then init strip).
+                # v3 (GPT round-2 arbitration, 20261130): (1) the
+                # legacy init strip also accepts the backtick quote
+                # (`` `nat' ``) and `ip6tables table` (the stock
+                # legacy forms); quotes are stripped before the init
+                # strip, so `can't`/`cannot` match as `can(t|not)`;
+                # (2) the grammar requires the `nat` word
+                # (`table 'ip6' does not exist` is not evidence about
+                # nat); (3) the first line is taken by parameter
+                # expansion (`${D%%$'\n'*}`), not `head -n 1`: under
+                # pipefail a huge diagnostic could SIGPIPE the
+                # producer and falsely reject a genuine exemption;
+                # (4) trailing lines must be empty or the known
+                # legacy advisory (`Perhaps iptables or your kernel
+                # needs to be upgraded.`), so a second failure on a
+                # later line cannot hide behind a clean first line;
+                # (5) `LC_ALL=C` pins the classifier's greps/sed
+                # (tr_TR-style case folding must not reject `TABLE
+                # ...`). Not adopted: treating a herestring setup
+                # error as a veto bypass (bash here-strings are
+                # pipe-backed -- verified with a bad TMPDIR -- so the
+                # ENOSPC premise does not apply), and POSIX-BRE
+                # worries about `\|` (already pervasive in this file).
+                # v4 (GPT round-3 arbitration, 20261130): (1) the
+                # trailing check drops `-q` (no early exit, so `tail`
+                # never SIGPIPEs under pipefail; grep reads all input,
+                # output to /dev/null): `!` on a 141 pipeline had
+                # falsely accepted; (2) the trailing advisory
+                # allowlist also accepts `Perhaps ip6tables or your
+                # kernel needs to be upgraded.`; (3) `Address family
+                # not supported by protocol` is an anchored
+                # alternative (bare form, same discipline as bare
+                # `protocol not supported`); (4) global quote
+                # stripping is gone: the init strip is quote-aware
+                # (`can(not|'t|t)`, quote class with BRE `\?` -- a
+                # bare `?` is literal in BRE) and the anchored
+                # grammar takes each token bare or balanced-quoted,
+                # with the LAST word required to be `nat` (family
+                # `ip`/`ip6` only immediately before `nat`), so
+                # `table "ip6 nat" does not exist` is rejected.
+                # v5 (GPT round-4 arbitration, 20261130): (1) the
+                # bare `Address family not supported by protocol`
+                # exemption applies ONLY when the querying binary is
+                # ip6tables: the diagnostic text cannot distinguish
+                # "family absent" from "caller restricted" (a systemd
+                # RestrictAddressFamilies unit makes the legacy
+                # backend's socket() fail with EAFNOSUPPORT and prints
+                # the identical stock form while the table EXISTS), so
+                # the exemption is gated on the binary -- AF_INET is
+                # never legitimately absent in practice, so an IPv4 AF
+                # error means restriction and must fail closed, while
+                # AF_INET6 absence is common (IPv6-disabled hosts).
+                # Residual: an IPv6 query under an AF restriction
+                # still exempts -- unreachable in A-Box's context
+                # (installer/restore run from shell/cron as root,
+                # never under a systemd AF restriction). (2)
+                # `ip6?tables who[?]` is an anchored alternative:
+                # libiptc prints it when getsockopt(IPT_SO_GET_INFO)
+                # returns ENOPROTOOPT, i.e. the legacy backend is
+                # absent and the table genuinely cannot exist
+                # (independent user reports: openSUSE 2009, Gentoo
+                # 2012, same stock form).
+                # v6 (GPT round-5 arbitration, 20261130): the legacy
+                # frontend retries init via `modprobe <module>` without
+                # quieting its stderr, so a genuinely missing backend
+                # prints a stock `modprobe: FATAL: Module ip_tables
+                # not found in directory /lib/modules/...` preamble
+                # line BEFORE the iptables error (documented stock
+                # form, e.g. Raspberry Pi 6.18). The classifier
+                # strips leading `modprobe: FATAL: Module *` lines
+                # from a copy of the diagnostic (pure-bash loop, no
+                # pipeline) and classifies the first remaining line;
+                # the veto still reads the FULL raw diagnostic, so a
+                # preamble cannot launder a permission/lock failure,
+                # and the trailing check reads the same stripped body
+                # so line numbering stays consistent.
+                # v7 (GPT round-6 arbitration, 20261130; review via
+                # gpt-6.2-sol after 5 consecutive astra 503s, no
+                # channel for astra in the default group): (1) the
+                # BusyBox modprobe form `modprobe: module ip_tables
+                # not found in modules.dep` (BusyBox modprobe.c,
+                # do_modprobe; Alpine stock form) is also a strippable
+                # preamble -- v6 only matched kmod's `FATAL: Module`
+                # form; (2) the nft frontend wraps the errno:
+                # `iptables v1.8.4 (nf_tables): Failed to initialize
+                # nft: Protocol not supported` (kernel without
+                # NETLINK_NETFILTER) -- the norm strips the
+                # `Failed to initialize nft: ` wrapper after the
+                # binary prefix strip, so it reaches the bare
+                # `protocol not supported` alternative. The veto still
+                # reads the full raw diagnostic, so an EPERM/ENOMEM
+                # nft failure (`Operation not permitted`, `Cannot
+                # allocate memory`) fails closed.
+                # v8 (GPT round-7 arbitration, 20261130; review via
+                # gpt-6.2-sol, astra channel still down): stock
+                # module-init-tools (pre-kmod) prints the missing-
+                # module error WITHOUT the `modprobe:` prefix --
+                # `FATAL: Module ip_tables not found.` (openSUSE 2009
+                # report shows this exact stock form) -- so the
+                # preamble strip also matches unprefixed
+                # `FATAL: Module * not found*`.
+                # Inline (not a helper): clean_chain is extracted
+                # alone by fixtures, so a helper defined elsewhere in
+                # this file would be undefined there.
+                local _fw_nat_body="$_nat_err"
+                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                done
+                local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                local _fw_nat_norm
+                _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+                local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+                [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+                    && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                    && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                     return 0
                 fi
             fi
@@ -21877,7 +22032,27 @@ _fw_nat_guard() {
         # for permission errors, which used to be misread as "no NAT
         # table" and returned success without reading or cleaning any
         # rule. A genuinely missing table says "Table does not exist".
-        if printf '%s' "$err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+        # R2-14(b): strict classifier, same as clean_chain -- a mixed
+        # diagnostic ("permission denied; protocol not supported by
+        # diagnostic helper") must fail closed, never read as "no NAT
+        # table". See clean_chain for the full rationale (v8:
+        # bare-AF exemption gated on the ip6tables binary, `who?`
+        # alternative, modprobe preambles incl. BusyBox and
+        # unprefixed FATAL, nft-init wrapper strip);
+        # inline here because _fw_nat_guard is
+        # extracted alone by fixtures.
+        local _fw_nat_body="$err"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+        done
+        local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        local _fw_nat_norm
+        _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+        local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+        [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$err" \
+            && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+            && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             return 0
         fi
         echo "A-Box firewall restore: $label NAT query failed; refusing to delete." >&2
@@ -22058,7 +22233,23 @@ _fw_restore_leg() {
         fi
         _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
             _leg_nat_err=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>&1 >/dev/null || true)
-            if printf '%s' "$_leg_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+            # R2-14(b): strict classifier, same as clean_chain /
+            # _fw_nat_guard -- a mixed diagnostic must fail closed,
+            # never read as "no NAT table" (v8 rationale at
+            # clean_chain). Inline: the leg is extracted alone by
+            # fixtures.
+            local _fw_nat_body="$_leg_nat_err"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            done
+            local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            local _fw_nat_norm
+            _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+            local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+            [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_leg_nat_err" \
+                && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 _leg_nat=''
             else
                 echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
@@ -33371,6 +33562,342 @@ _vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
     return 0
 }
 
+# F-S1-02: snapshot / restore the ENC user registries around the
+# registry step of vless_enc_enable. users_reg_ensure OVERWRITES a
+# pre-existing registry (merge adopts the new live secret), so a
+# failed enable that only rolls the live config back leaves the
+# registry holding the failed attempt's credentials -- a dangling
+# entry once the config rollback removes the inbound. Snapshot the
+# pre-attempt bytes; restore them on any failure after the registry
+# step, and remove a registry the attempt created from nothing.
+# $1 = snapshot dir (must exist), $2... = tags. rc 1 on any failure.
+# A tag whose registry is absent gets an .absent marker, so restore
+# can tell "confirmed absent" from "could not be backed up". The
+# .sync-pending sidecar is snapshotted with its registry. Anything
+# that is not a regular file (directory, fifo, symlink) at a registry
+# or sidecar path -- or a symlinked registry directory -- fails the
+# snapshot closed instead of being silently treated as absent. A
+# parent directory that cannot even be read proves nothing about
+# absence either (a transient EACCES must fail, never be recorded
+# as .absent: a later restore would delete a registry that was
+# there all along); absence is established with a C-locale stat
+# (_vless_enc_reg_absent), which trusts only stat's exit status
+# (0 = exists) and the ENOENT message, anchored on stat's own error
+# prefix -- every other failure means existence is unknown. Directory components are split with
+# ${var%/*}, never $(dirname): command substitution strips a
+# trailing newline that may legitimately end a directory name;
+# trailing slashes and trailing "/." components are stripped so
+# [[ -L ]] tests the link itself, and an empty split means "/".
+# A trailing "/.." is refused outright: [[ -L ]] on such a path
+# tests the parent directory, not the link.
+# rc 0 = the path is positively absent; rc 1 = it exists, is
+# inaccessible, or absence cannot be established (e.g. no stat
+# binary). Only two facts are trusted: stat's EXIT STATUS (0 means
+# the path exists, whatever stderr says -- a loader warning on stderr
+# must not be misread as absence) and, on failure, the C-locale
+# ENOENT message "No such file or directory". Every other failure
+# (EACCES, EIO, ENOTDIR, ...) means existence is unknown and must
+# fail closed -- never record .absent. The errno string is matched,
+# never the pathname: a directory literally named "Permission
+# denied" puts those words into an ENOENT diagnostic, and that must
+# still count as absent. `stat` is already used elsewhere in this
+# codebase (src/01-bootstrap.sh); GNU and BusyBox both report ENOENT
+# with that exact substring under LC_ALL=C.
+_vless_enc_reg_absent() { # $1=path
+    local _err='' _rc=0 _last=''
+    command -v stat >/dev/null 2>&1 || return 1
+    _err=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null) || _rc=$?
+    [[ "$_rc" == 0 ]] && return 1
+    # Match the LAST line only, anchored on stat's own error prefix:
+    # a loader failure (or a pathname) can contain the same words,
+    # but only stat itself reports "stat: cannot stat" (GNU) or
+    # "stat: can't stat" (BusyBox) as the final line.
+    _last=${_err##*$'\n'}
+    if [[ "$_last" == 'stat: cannot stat'*'No such file or directory' ]] \
+        || [[ "$_last" == 'stat: can'"'"'t stat'*'No such file or directory' ]]; then
+        return 0
+    fi
+    return 1
+}
+
+_vless_enc_reg_snapshot() { # $1=dir $2...=tags
+    local _dir="$1"; shift
+    local _t='' _reg='' _sc='' _udir=''
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    for _t in "$@"; do
+        _reg=$(users_reg_file xray "$_t" 2>/dev/null) || return 1
+        [[ "$_reg" == */* ]] || return 1
+        _udir="${_reg%/*}"
+        while [[ "$_udir" != "/" ]]; do
+            case "$_udir" in
+                */) _udir="${_udir%/}" ;;
+                */.) _udir="${_udir%/.}" ;;
+                *) break ;;
+            esac
+        done
+        [[ -n "$_udir" ]] || _udir='/'
+        [[ "$_udir" != *'/..' ]] || return 1
+        [[ ! -L "$_udir" ]] || return 1
+        [[ ! -L "$_reg" ]] || return 1
+        _sc="$_reg.sync-pending"
+        [[ ! -L "$_sc" ]] || return 1
+        if [[ -f "$_reg" ]]; then
+            cp -a -- "$_reg" "$_dir/$_t.json" || return 1
+        elif [[ -e "$_reg" ]]; then
+            return 1
+        else
+            # -e is false for both "missing" and "inaccessible": only
+            # a C-locale stat can tell ENOENT (genuinely absent) from
+            # EACCES (unknown -- must fail, never record .absent).
+            _vless_enc_reg_absent "$_reg" || return 1
+            : > "$_dir/$_t.absent" || return 1
+        fi
+        if [[ -f "$_sc" ]]; then
+            cp -a -- "$_sc" "$_dir/$_t.sync-pending" || return 1
+        elif [[ -e "$_sc" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Atomic single-file restore: $1 = snapshot file, $2 = live path.
+# Verify that the file at $2 holds the snapshot bytes ($1) with the
+# snapshot mode. Content and mode are both read through a single
+# open fd, so no swap between the checks can make cmp read one file
+# and the mode come from another (plain stat on a /proc fd link
+# reports the proc entry, not the target -- only stat -L follows
+# the link to the target's mode). The content is compared twice,
+# once before and once after the mode comparison, so an in-place
+# overwrite between the two reads is caught. A mode mismatch fails
+# closed: the restore never chmods a file whose identity is
+# uncertain, and a filesystem that cannot hold the snapshot mode
+# (e.g. a fixed-mode CIFS mount) cannot hold a live secret either.
+# rc 0 = verified, rc 1 = failed, rc 2 = cannot verify (/proc
+# unavailable, or the fd link is missing -- e.g. a PID namespace
+# whose procfs belongs to another namespace -- so the caller falls
+# back to pathname checks). The opened object must be a regular
+# file (a FIFO swapped in before the open is rejected). Residual
+# window: a swap after the final cmp, in the single statement before
+# the caller returns, is undetectable in bash; the users directory
+# is trusted storage, and an actor with write access there already
+# Byte-compare two files. cmp when present; otherwise cat equality
+# (diffutils is absent from minimal RHEL-family images and from the
+# L0 harness install list -- a missing cmp must not fail a restore
+# whose bytes are correct; same fallback as restore_file_or_remove
+# and the atomic-install self-test check). The cat branch must still
+# be byte-exact: the -f guard stops two missing files comparing equal
+# (both substitutions yield ""), and the trailing 'X' sentinel stops
+# command substitution stripping trailing newlines (a file ending in
+# "\n" would otherwise compare equal to the same bytes without it).
+_vless_enc_reg_files_equal() { # $1 $2
+    [[ -f "$1" && -f "$2" ]] || return 1
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s -- "$1" "$2"
+    else
+        [[ "$(cat -- "$1" 2>/dev/null; printf 'X')" == "$(cat -- "$2" 2>/dev/null; printf 'X')" ]]
+    fi
+}
+
+# owns the registries outright. The open, the checks and the read
+# all run in a subshell, so the fd can neither leak nor redirect the
+# caller's stderr (a bare exec with a redirection would persist it).
+_vless_enc_reg_verify_fd() { # $1=src $2=dest
+    local _src="$1" _dest="$2"
+    [[ -f "$_dest" && ! -L "$_dest" ]] || return 1
+    [[ -d /proc/$BASHPID/fd ]] || return 2
+    ( { exec {_vfd}<"$_dest"; } 2>/dev/null || exit 1
+      [[ -e "/proc/$BASHPID/fd/$_vfd" ]] || exit 2
+      [[ -f "/proc/$BASHPID/fd/$_vfd" ]] || exit 1
+      [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
+      _vless_enc_reg_files_equal "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      _vmode=$(LC_ALL=C stat -L -c %a -- "/proc/$BASHPID/fd/$_vfd" 2>/dev/null) || exit 1
+      _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || exit 1
+      [[ -n "$_vmode" && "$_vmode" == "$_smode" ]] || exit 1
+      [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
+      [[ ! -L "$_dest" ]] || exit 1
+      _vless_enc_reg_files_equal "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      exit 0 )
+}
+
+# The live file is replaced by rename, never truncated in place, so
+# a failed copy (e.g. ENOSPC) leaves the previous bytes intact. The
+# snapshot's mode is preserved (cp -a): a 0640 registry stays 0640.
+# A symlink, directory, or other non-regular object at the live path
+# is refused without touching it. The rename is verified by
+# _vless_enc_reg_verify_fd (fd-pinned content + mode); without /proc
+# it falls back to pathname checks with a final re-verification
+# before success. Cleanup of our own temp file goes through
+# _vless_enc_reg_rm_tmp, which is bound to the checked directory by
+# an open fd, so a pathname swap cannot redirect the removal.
+_vless_enc_reg_restore_file() { # $1=src $2=dest
+    local _src="$1" _dest="$2" _dir='' _tmp='' _tmpbase='' _di='' _smode='' _dmode='' _vrc=''
+    [[ -f "$_src" && ! -L "$_src" ]] || return 1
+    [[ ! -L "$_dest" ]] || return 1
+    if [[ -e "$_dest" && ! -f "$_dest" ]]; then return 1; fi
+    [[ "$_dest" == */* ]] || return 1
+    _dir="${_dest%/*}"
+    while [[ "$_dir" != "/" ]]; do
+        case "$_dir" in
+            */) _dir="${_dir%/}" ;;
+            */.) _dir="${_dir%/.}" ;;
+            *) break ;;
+        esac
+    done
+    [[ -n "$_dir" ]] || _dir='/'
+    [[ "$_dir" != *'/..' ]] || return 1
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    _tmp=$(mktemp "$_dir/.reg-restore.XXXXXX") || return 1
+    _tmpbase="${_tmp##*/}"
+    if ! cp -a -- "$_src" "$_tmp"; then rm -f -- "$_tmp"; return 1; fi
+    if ! mv -f -- "$_tmp" "$_dest"; then rm -f -- "$_tmp"; return 1; fi
+    _vless_enc_reg_verify_fd "$_src" "$_dest"; _vrc=$?
+    if [[ "$_vrc" == 0 ]]; then return 0; fi
+    if [[ "$_vrc" == 2 ]]; then
+        # /proc is unavailable: fall back to pathname checks. Content
+        # and identity are sampled separately here, so a swap between
+        # two observations can still fool this path -- it exists only
+        # for systems without /proc (all supported systems are Linux
+        # with /proc). A mode mismatch fails closed (see the helper).
+        if [[ -f "$_dest" && ! -L "$_dest" ]]; then
+            _di=$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null) || _di=''
+            if [[ -n "$_di" ]] && _vless_enc_reg_files_equal "$_src" "$_dest" \
+                && [[ -f "$_dest" && ! -L "$_dest" ]] \
+                && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
+                _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || _smode=''
+                _dmode=$(LC_ALL=C stat -c %a -- "$_dest" 2>/dev/null) || _dmode=''
+                if [[ -n "$_smode" && "$_smode" == "$_dmode" ]] \
+                    && _vless_enc_reg_files_equal "$_src" "$_dest" \
+                    && [[ -f "$_dest" && ! -L "$_dest" ]] \
+                    && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    _vless_enc_reg_rm_tmp "$_dest" "$_tmpbase"
+    return 1
+}
+
+# Remove our own temp file from inside a directory at $1, bound to the
+# directory we checked: the removal goes through an fd opened on that
+# directory, and [[ -ef ]] re-verifies (after the open) that the fd
+# still refers to the same object as the pathname, so a symlink
+# swapped in between the check and the rm cannot redirect it into
+# somebody else's directory. (stat %d:%i on a /proc fd link reports
+# the proc entry, not the target -- -ef is the reliable identity
+# test here; /proc/self/fd would resolve in the rm child, so the
+# shell's own /proc/$BASHPID/fd is used.) The open, the -ef
+# re-check and the removal all run in a subshell, so the fd can
+# neither leak (subshell exit closes it, however the subshell is
+# left) nor redirect the caller's stderr (a bare exec with a
+# redirection would persist it in the calling shell). Any failure
+# leaves the temp file in place -- the restore still reports failure
+# and the snapshot is kept. No-op when /proc is unavailable.
+# Residual windows, documented: a swap between the [[ -L ]]
+# pre-check and the open itself (a single open call) is
+# undetectable in bash; a FIFO swapped in during that same gap
+# would block the open (the pre-check already excludes a FIFO
+# present at check time); and the fd pins the directory, not the
+# entry -- a replacement file planted under the same mktemp-random
+# basename after -ef would be unlinked instead of our temp, which
+# is the attacker's own file and gains them nothing.
+_vless_enc_reg_rm_tmp() { # $1=dest-dir $2=tmpbase
+    local _dest="$1" _tmpbase="$2"
+    [[ -n "$_tmpbase" ]] || return 0
+    [[ -d "$_dest" && ! -L "$_dest" ]] || return 0
+    ( { exec {_dfd}<"$_dest"; } 2>/dev/null || exit 1
+      [[ -d "/proc/$BASHPID/fd/$_dfd" ]] || exit 0
+      [[ "/proc/$BASHPID/fd/$_dfd" -ef "$_dest" ]] || exit 0
+      rm -f -- "/proc/$BASHPID/fd/$_dfd/$_tmpbase" 2>/dev/null || true ) || true
+    return 0
+}
+
+# Restore one tag's sidecar from the snapshot: a snapshotted sidecar
+# is put back; a sidecar that appeared during the attempt is removed.
+# A backup entry that is present but unusable (non-regular object)
+# is a failure, never proof of original absence: the live sidecar is
+# left alone. $1 = snapshot dir, $2 = tag. rc 1 on any failure.
+_vless_enc_reg_restore_sidecar() { # $1=dir $2=tag
+    local _dir="$1" _t="$2" _sc=''
+    _sc=$(users_reg_file xray "$_t" 2>/dev/null) || return 1
+    _sc="$_sc.sync-pending"
+    if [[ -f "$_dir/$_t.sync-pending" && ! -L "$_dir/$_t.sync-pending" ]]; then
+        _vless_enc_reg_restore_file "$_dir/$_t.sync-pending" "$_sc" || return 1
+    elif [[ -e "$_dir/$_t.sync-pending" || -L "$_dir/$_t.sync-pending" ]]; then
+        return 1
+    elif [[ -L "$_sc" || -f "$_sc" ]]; then
+        rm -f -- "$_sc" || return 1
+    elif [[ -e "$_sc" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# $1 = snapshot dir, $2... = tags. Restores each tag's pre-attempt
+# registry bytes when a snapshot exists; removes a registry the
+# attempt created when the snapshot records it as absent. A tag with
+# no usable snapshot record at all -- or with contradictory records
+# (both a snapshot file and an .absent marker) -- is left untouched
+# and reported as a failure. The sidecar is handled only when the
+# registry step for that tag succeeded: its marker belongs to the
+# live state, and deleting it while the registry itself was not
+# restored would destroy state the retained snapshot does not hold.
+# Returns 1 if any tag could not be restored / removed (the caller
+# reports it as rollback residue and KEEPS the snapshot dir for
+# manual recovery).
+_vless_enc_reg_restore() { # $1=dir $2...=tags
+    local _dir="$1"; shift
+    local _t='' _reg='' _udir='' _rc=0 _tag_ok=1
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    for _t in "$@"; do
+        _tag_ok=1
+        _reg=$(users_reg_file xray "$_t" 2>/dev/null) || { _rc=1; continue; }
+        [[ "$_reg" == */* ]] || { _rc=1; continue; }
+        _udir="${_reg%/*}"
+        while [[ "$_udir" != "/" ]]; do
+            case "$_udir" in
+                */) _udir="${_udir%/}" ;;
+                */.) _udir="${_udir%/.}" ;;
+                *) break ;;
+            esac
+        done
+        [[ -n "$_udir" ]] || _udir='/'
+        if [[ "$_udir" == *'/..' ]]; then _rc=1; continue; fi
+        if [[ -L "$_udir" ]]; then _rc=1; continue; fi
+        if [[ -f "$_dir/$_t.json" && ! -L "$_dir/$_t.json" ]]; then
+            if [[ -e "$_dir/$_t.absent" || -L "$_dir/$_t.absent" ]]; then
+                # Contradictory records: trust neither, touch nothing.
+                _rc=1; continue
+            fi
+            _vless_enc_reg_restore_file "$_dir/$_t.json" "$_reg" || _tag_ok=0
+        elif [[ -f "$_dir/$_t.absent" && ! -L "$_dir/$_t.absent" ]]; then
+            # Registry absent at snapshot: remove only a regular file
+            # the attempt created; anything else is left alone. When
+            # nothing is found at the path, absence must be positive
+            # (a raced-in file or an inaccessible path fails closed).
+            if [[ -f "$_reg" && ! -L "$_reg" ]]; then
+                rm -f -- "$_reg" || _tag_ok=0
+            elif [[ -e "$_reg" || -L "$_reg" ]]; then
+                _tag_ok=0
+            elif ! _vless_enc_reg_absent "$_reg"; then
+                _tag_ok=0
+            fi
+        else
+            # No usable record of the pre-attempt state (unexpected
+            # object at the snapshot path, or a snapshot that never
+            # ran for this tag): touch nothing, report failure.
+            _rc=1; continue
+        fi
+        if (( _tag_ok == 1 )); then
+            _vless_enc_reg_restore_sidecar "$_dir" "$_t" || _rc=1
+        else
+            _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
 # .env flag + registries + subscription refresh. Prints the enabled
 # ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
@@ -33446,11 +33973,54 @@ vless_enc_enable() {
     env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
+    # F-S1-02: register ONLY the legs actually built (the _has_* guards,
+    # like the readiness/firewall steps above): a default ALL deploy has
+    # no XHTTP leg, so an unconditional xhttp-enc ensure always failed
+    # and rolled the whole enable back. Snapshot the registries first:
+    # users_reg_ensure overwrites a pre-existing registry, so a later
+    # failure must restore the pre-attempt bytes, not leave the failed
+    # attempt's credentials behind as a dangling entry. A registry
+    # failure is reported by name (never swallowed): the helper's own
+    # diagnostics are no longer redirected to /dev/null. Diagnostics
+    # are printed AFTER the rollback runs, so no message can claim a
+    # rollback that has not happened yet. A failed registry restore
+    # keeps the snapshot dir and names it, instead of deleting the
+    # only recovery copy. Only tags this attempt actually tried are
+    # restored: a tag never attempted must be left alone.
+    local -a _reg_tags=()
+    (( _has_vision_enc == 1 )) && _reg_tags+=('vision-enc')
+    (( _has_xhttp_enc == 1 )) && _reg_tags+=('xhttp-enc')
+    local _reg_bak_dir='' _reg_restore_ok=1
+    _reg_bak_dir=$(mktemp -d /tmp/A-Box-vless-enc-reg.XXXXXX) || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; msg "${RED}$(tr_msg vless_enc_reg_backup_fail)${NC}"; return 1; }
+    _vless_enc_reg_snapshot "$_reg_bak_dir" "${_reg_tags[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; rm -rf -- "$_reg_bak_dir"; msg "${RED}$(tr_msg vless_enc_reg_backup_fail)${NC}"; return 1; }
     local _t=''
-    for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    local -a _attempted_tags=()
+    for _t in "${_reg_tags[@]}"; do
+        _attempted_tags+=("$_t")
+        if ! users_reg_ensure xray "$_t"; then
+            _reg_restore_ok=1
+            _vless_enc_reg_restore "$_reg_bak_dir" "${_attempted_tags[@]}" || _reg_restore_ok=0
+            _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"
+            if (( _reg_restore_ok == 1 )); then
+                rm -rf -- "$_reg_bak_dir"
+            else
+                msg "${RED}$(tprintf vless_enc_rollback_partial "user registry not restored; snapshot kept at $_reg_bak_dir")${NC}"
+            fi
+            msg "${RED}$(tprintf vless_enc_reg_fail "$_t")${NC}"
+            return 1
+        fi
     done
-    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    refresh_subscription_after_deploy || {
+        _reg_restore_ok=1
+        _vless_enc_reg_restore "$_reg_bak_dir" "${_reg_tags[@]}" || _reg_restore_ok=0
+        _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"
+        if (( _reg_restore_ok == 1 )); then
+            rm -rf -- "$_reg_bak_dir"
+        else
+            msg "${RED}$(tprintf vless_enc_rollback_partial "user registry not restored; snapshot kept at $_reg_bak_dir")${NC}"
+        fi
+        return 1
+    }
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -33467,6 +34037,7 @@ vless_enc_enable() {
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
     rm -f -- "$_enc_bak"
+    rm -rf -- "$_reg_bak_dir"
     return 0
 }
 
@@ -63234,6 +63805,27 @@ _sni_auto_fwd_exit() {
     _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
     [[ -n "$_t" ]] || return 0
     unset "_SNI_AUTO_EXIT_STACK[$_idx]"
+    # F-S1-01: a subshell must never execute a saved caller EXIT action.
+    # The action belongs to an ancestor shell that is still alive: in
+    # the self-test's `( )` block the saved action is the main shell's
+    # `rm -rf $tmp`, and running it at subshell exit deletes state the
+    # main shell still uses (SELF_TEST_FAILED=124 cascade). The R3-14
+    # gate could not tell an inherited trap from a locally-owned one:
+    # a backgrounded run inherits SIGINT ignored, which `trap -p`
+    # reports as the non-empty `trap -- '' SIGINT`, so the gate opened
+    # and the forwarder fired. Only the owner shell itself, exiting
+    # (BASHPID == $$), may run the saved action. This is the single
+    # enforcement point for the forwarder, the radar's direct call,
+    # and nested chains alike. The `${BASHPID:-}` form is deliberate:
+    # a bare `$BASHPID` aborts under `set -u` if some caller ever
+    # unsets it (verified: `bash -u` exits 127); unset reads as
+    # "not the owner", which fails closed (skips the action).
+    # Trade-off (GPT r1, accepted): a forwarder installed for a
+    # subshell that genuinely owns its EXIT action (R3-14's intended
+    # case) is suppressed too. No caller in the tree does this -- the
+    # radar's callers are main-shell only, the selector's are
+    # main-shell or $( ) -- so the blanket rule stands.
+    [[ "${BASHPID:-}" == "$$" ]] || return 0
     # A command-substitution subshell exits with stdout a pipe: the
     # caller's EXIT action must not run there (its output would pollute
     # the capture, and a cleanup action would delete the caller's temp
@@ -63273,27 +63865,34 @@ _sni_auto_install_fwd_exit() {
     trap "_sni_auto_fwd_exit $1 \"\$?\" \"\$@\"" EXIT
 }
 # _sni_auto_restore_exit_trap (R3-14 (8)): reinstall the selector's
-# saved caller EXIT trap, or defer it through the forwarder when the
-# caller cannot be reinstalled directly. No locals: it reads the
-# selector's locals via dynamic scoping, so it must be called only
+# saved caller EXIT trap in the main shell only. No locals: it reads
+# the selector's locals via dynamic scoping, so it must be called only
 # from inside sni_auto_select_default (RETURN/INT/TERM handlers).
-# Main shell (BASHPID == $$): eval the saved trap directly. Subshell
-# with a RETURN/INT/TERM trap of its own: push the saved text onto
-# the exit stack and install the forwarder, which decides at shell
-# exit (pipe check) whether the action may run. Any other context:
-# leave EXIT cleared -- the action belongs to a caller that is not
-# this shell, and running it here (e.g. inside a command
-# substitution) would pollute the capture.
+# Main shell (BASHPID == $$): eval the saved trap directly.
+# F-S1-01: in a subshell, NEVER reinstall the saved action and NEVER
+# install the forwarder. The action belongs to an ancestor shell that
+# is still alive, so running it at subshell exit deletes/rolls back
+# state the ancestor still uses. The old R3-14 gate (install the
+# forwarder when the caller also has a RETURN/INT/TERM trap) could not
+# hold this path: a trap cannot be told apart from an inherited one.
+# A backgrounded run inherits SIGINT ignored, which `trap -p`
+# reports as the non-empty `trap -- '' SIGINT`, so the gate opened on
+# every backgrounded `--self-test` and the forwarder deleted the
+# self-test temp dir (F-S1-01). An inherited RETURN trap opens the
+# gate the same way: `trap -p RETURN` inside a function called in a
+# `( )` subshell DOES show the inherited trap (it reads empty only in
+# the main shell, so the RETURN leg is dead there but live in
+# subshells).
+# The EXIT slot therefore stays cleared in a subshell; the enforcement
+# point is _sni_auto_fwd_exit, which runs a saved action only when
+# BASHPID == $$. The forwarder installer below stays for the radar
+# twin, whose direct call is covered by the same guard.
 _sni_auto_restore_exit_trap() {
     [[ -n "${_sni_auto_caller_exit_trap:-}" ]] || return 0
-    if [[ "$BASHPID" == "$$" ]]; then
+    if [[ "${BASHPID:-}" == "$$" ]]; then
         eval "$_sni_auto_caller_exit_trap"
-    elif [[ -n "${_sni_auto_caller_trap:-}" || -n "${_sni_auto_caller_int_trap:-}" || -n "${_sni_auto_caller_term_trap:-}" ]]; then
-        _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
-        _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1))
-        _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_auto_caller_exit_trap"
-        _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"
     fi
+    # Subshell: leave EXIT cleared (see F-S1-01 note above).
 }
 # _sni_radar_restore_exit_trap (R3-14 (8), radar twin): same logic
 # with the radar's saved traps. The radar saves no RETURN trap, so
@@ -63301,7 +63900,7 @@ _sni_auto_restore_exit_trap() {
 # handlers; reads the radar's locals via dynamic scoping.
 _sni_radar_restore_exit_trap() {
     [[ -n "${_sni_radar_caller_exit_trap:-}" ]] || return 0
-    if [[ "$BASHPID" == "$$" ]]; then
+    if [[ "${BASHPID:-}" == "$$" ]]; then
         eval "$_sni_radar_caller_exit_trap"
     elif [[ -n "${_sni_radar_caller_int_trap:-}" || -n "${_sni_radar_caller_term_trap:-}" ]]; then
         _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
@@ -63422,6 +64021,27 @@ sni_auto_select_default() {
     # is kept. For a $( ) capture the forwarder's pipe check is the
     # backstop even when the gate holds (a deploy transaction sets
     # INT/TERM too).
+    # F-S1-01 (2026-12-01): the gate above did NOT hold in practice
+    # and is no longer the enforcement point. The forwarder is no
+    # longer installed in a subshell at all
+    # (_sni_auto_restore_exit_trap), and _sni_auto_fwd_exit runs a
+    # saved action only when BASHPID == $$. The gate's defect: trap
+    # presence cannot prove ownership. A backgrounded run inherits
+    # SIGINT ignored, which `trap -p` reports as the non-empty
+    # `trap -- '' SIGINT`, so the gate opened on every backgrounded
+    # `--self-test` and the forwarder deleted the temp dir at the
+    # `( )` block's exit (first failing case: (a)). An inherited
+    # RETURN trap opens it the same way (`trap -p RETURN` inside a
+    # function called in a `( )` subshell shows the inherited trap;
+    # it reads empty only in the main shell). Note the trigger needs
+    # the whole script backgrounded: backgrounding only the `( )`
+    # block leaves the selector's `$(trap -p INT)` capture empty
+    # even though a direct `trap -p INT` in the same shell shows the
+    # pseudo-trap. The R3-14 "subshell owns its EXIT trap" case has
+    # no caller in the tree (the selector is called in the main
+    # shell or in $( ) only, plus the self-test `( )` block), so
+    # dropping subshell forwarding loses no real behaviour. See
+    # fx-sni-20261129 T15.
     # AP-04 (CI gate): re-save the caller RETURN trap adjacent to the
     # trap below. The save at the top of this function is correct, but
     # the R3-14 comment above pushes it past the gate's 15-line window;
@@ -63442,7 +64062,13 @@ sni_auto_select_default() {
     # captures `local code=$?` at entry) would see success on a
     # failed exit. Capture $? first and restore it with (exit "$rc"),
     # the same idiom deployment_transaction_exit_abort uses.
-    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    # F-S1-01: run the saved caller EXIT action only when this shell
+    # is the owner shell exiting (BASHPID == $$, e.g. die()/exit in
+    # the main shell -- the R3-15 case above). In a subshell the
+    # action belongs to an ancestor that is still alive and must not
+    # run here. The selector's own workdir/pid cleanup above always
+    # runs; only the caller's action is gated.
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]] && [[ "${BASHPID:-}" == "$$" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
     trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 130' INT
     trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 143' TERM
     # R3-14 (3): save the TERM/INT trap text now (our own handlers,
@@ -85652,6 +86278,60 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "$_enc_new_nobak" && "$_enc_new_nobak" == *'/tmp/A-Box-xray-enc-bak.TEST'* && "$_enc_new_nobak" != *'kept at'* ]] || { echo "FAIL: vless_enc_rollback_no_backup must render in $_enc_new_lang without claiming a copy was kept"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_partial" && "$_enc_new_partial" == *'port 41200 remains'* ]] || { echo "FAIL: vless_enc_rollback_partial must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
+    # F-S1-02: the registry-failure diagnostics render in all six
+    # languages; the enable path registers only the legs actually built
+    # and restores only the tags it attempted; and the registry
+    # snapshot/restore helpers round-trip exactly (pre-existing bytes
+    # restored, attempt-created registry removed, 0640 mode kept,
+    # sidecars restored, directory-at-path refused).
+    local _enc_reg_lang='' _enc_reg_fail='' _enc_reg_bakfail=''
+    for _enc_reg_lang in zh en ru fa zh-tw ja; do
+        _enc_reg_fail=$(ABOX_LANG="$_enc_reg_lang" tprintf vless_enc_reg_fail vision-enc 2>/dev/null)
+        [[ -n "$_enc_reg_fail" && "$_enc_reg_fail" == *'vision-enc'* ]] || { echo "FAIL: vless_enc_reg_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+        _enc_reg_bakfail=$(ABOX_LANG="$_enc_reg_lang" tr_msg vless_enc_reg_backup_fail 2>/dev/null)
+        [[ -n "$_enc_reg_bakfail" ]] || { echo "FAIL: vless_enc_reg_backup_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+    done
+    grep -Fq 'for _t in "${_reg_tags[@]}"; do' "$source_body_file" || { echo 'FAIL: vless_enc_enable must register only the legs actually built'; failures=$((failures + 1)); }
+    grep -Fq 'for _t in vision-enc xhttp-enc; do' "$source_body_file" && { echo 'FAIL: unconditional two-leg registry loop must be gone'; failures=$((failures + 1)); }
+    grep -Fq '_vless_enc_reg_restore "$_reg_bak_dir" "${_attempted_tags[@]}"' "$source_body_file" || { echo 'FAIL: loop-failure restore must cover only the tags actually attempted'; failures=$((failures + 1)); }
+    local _enc_snap_dir="$tmp/enc-reg-snap"
+    mkdir -p "$_enc_snap_dir" || { echo 'FAIL: F-S1-02 snapshot dir must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 must snapshot the pre-attempt registry'; failures=$((failures + 1)); }
+    chmod 640 -- "$ABOX_USERS_DIR/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 fixture must set 0640 on the registry'; failures=$((failures + 1)); }
+    printf '%s' '{"steps": ["vision-before"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"steps": ["xhttp-orphan"]}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_snapshot must snapshot the ENC registries'; failures=$((failures + 1)); }
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "22222222-2222-4222-8222-222222222222"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s' '{"steps": ["vision-mutated"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"core": "xray", "tag": "xhttp-enc", "protocol": "vless", "server_secret": "", "users": []}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json"
+    _vless_enc_reg_restore "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_restore must restore the ENC registries'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 restore must return the registry to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ "$(stat -c %a "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null)" == '640' ]] || { echo 'FAIL: F-S1-02 restore must keep the pre-existing 0640 mode'; failures=$((failures + 1)); }
+    # F-S1-02 v7: fd-pinned verification accepts the restored registry.
+    ( _vless_enc_reg_verify_fd "$_enc_snap_dir/vision-enc.json" "$ABOX_USERS_DIR/xray__vision-enc.json" ) || { echo 'FAIL: _vless_enc_reg_verify_fd must accept the restored registry'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["vision-before"]}' ]] || { echo 'FAIL: F-S1-02 restore must return the sidecar to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_USERS_DIR/xray__xhttp-enc.json" ]] || { echo 'FAIL: F-S1-02 restore must remove a registry created by the failed attempt'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["xhttp-orphan"]}' ]] || { echo 'FAIL: F-S1-02 restore must keep a pre-existing orphan sidecar'; failures=$((failures + 1)); }
+    local _enc_dir_users="$tmp/enc-users-dir"
+    mkdir -p "$_enc_dir_users/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 dir fixture must be creatable'; failures=$((failures + 1)); }
+    ( ABOX_USERS_DIR="$_enc_dir_users" _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a directory at the registry pathname'; failures=$((failures + 1)); }
+    local _enc_contra_dir="$tmp/enc-reg-contra"
+    mkdir -p "$_enc_contra_dir" || { echo 'FAIL: F-S1-02 contra fixture must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$_enc_contra_dir/vision-enc.json" || { echo 'FAIL: F-S1-02 contra fixture must copy the registry'; failures=$((failures + 1)); }
+    : > "$_enc_contra_dir/vision-enc.absent" || { echo 'FAIL: F-S1-02 contra fixture must write the marker'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    ( _vless_enc_reg_restore "$_enc_contra_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_restore must refuse contradictory snapshot records'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
+    # F-S1-02 v5: absence proof trusts stat exit status + ENOENT only.
+    ( _vless_enc_reg_absent "$ABOX_USERS_DIR/xray__vision-enc.json" ) && { echo 'FAIL: _vless_enc_reg_absent must report an existing registry as present'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a missing registry as absent'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such-dir/x.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a registry under a missing dir as absent'; failures=$((failures + 1)); }
+    # F-S1-02 v6: a trailing "/.." in the registry dir is refused.
+    ( ABOX_USERS_DIR="$ABOX_USERS_DIR/child/.." _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a trailing /.. registry dir'; failures=$((failures + 1)); }
+    cp -a -- "$tmp/enc-reg-before.json" "$ABOX_USERS_DIR/xray__vision-enc.json"
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    chmod 600 -- "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null || true
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''

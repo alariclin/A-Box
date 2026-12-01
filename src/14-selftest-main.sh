@@ -3114,6 +3114,60 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "$_enc_new_nobak" && "$_enc_new_nobak" == *'/tmp/A-Box-xray-enc-bak.TEST'* && "$_enc_new_nobak" != *'kept at'* ]] || { echo "FAIL: vless_enc_rollback_no_backup must render in $_enc_new_lang without claiming a copy was kept"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_partial" && "$_enc_new_partial" == *'port 41200 remains'* ]] || { echo "FAIL: vless_enc_rollback_partial must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
+    # F-S1-02: the registry-failure diagnostics render in all six
+    # languages; the enable path registers only the legs actually built
+    # and restores only the tags it attempted; and the registry
+    # snapshot/restore helpers round-trip exactly (pre-existing bytes
+    # restored, attempt-created registry removed, 0640 mode kept,
+    # sidecars restored, directory-at-path refused).
+    local _enc_reg_lang='' _enc_reg_fail='' _enc_reg_bakfail=''
+    for _enc_reg_lang in zh en ru fa zh-tw ja; do
+        _enc_reg_fail=$(ABOX_LANG="$_enc_reg_lang" tprintf vless_enc_reg_fail vision-enc 2>/dev/null)
+        [[ -n "$_enc_reg_fail" && "$_enc_reg_fail" == *'vision-enc'* ]] || { echo "FAIL: vless_enc_reg_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+        _enc_reg_bakfail=$(ABOX_LANG="$_enc_reg_lang" tr_msg vless_enc_reg_backup_fail 2>/dev/null)
+        [[ -n "$_enc_reg_bakfail" ]] || { echo "FAIL: vless_enc_reg_backup_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+    done
+    grep -Fq 'for _t in "${_reg_tags[@]}"; do' "$source_body_file" || { echo 'FAIL: vless_enc_enable must register only the legs actually built'; failures=$((failures + 1)); }
+    grep -Fq 'for _t in vision-enc xhttp-enc; do' "$source_body_file" && { echo 'FAIL: unconditional two-leg registry loop must be gone'; failures=$((failures + 1)); }
+    grep -Fq '_vless_enc_reg_restore "$_reg_bak_dir" "${_attempted_tags[@]}"' "$source_body_file" || { echo 'FAIL: loop-failure restore must cover only the tags actually attempted'; failures=$((failures + 1)); }
+    local _enc_snap_dir="$tmp/enc-reg-snap"
+    mkdir -p "$_enc_snap_dir" || { echo 'FAIL: F-S1-02 snapshot dir must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 must snapshot the pre-attempt registry'; failures=$((failures + 1)); }
+    chmod 640 -- "$ABOX_USERS_DIR/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 fixture must set 0640 on the registry'; failures=$((failures + 1)); }
+    printf '%s' '{"steps": ["vision-before"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"steps": ["xhttp-orphan"]}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_snapshot must snapshot the ENC registries'; failures=$((failures + 1)); }
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "22222222-2222-4222-8222-222222222222"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s' '{"steps": ["vision-mutated"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"core": "xray", "tag": "xhttp-enc", "protocol": "vless", "server_secret": "", "users": []}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json"
+    _vless_enc_reg_restore "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_restore must restore the ENC registries'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 restore must return the registry to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ "$(stat -c %a "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null)" == '640' ]] || { echo 'FAIL: F-S1-02 restore must keep the pre-existing 0640 mode'; failures=$((failures + 1)); }
+    # F-S1-02 v7: fd-pinned verification accepts the restored registry.
+    ( _vless_enc_reg_verify_fd "$_enc_snap_dir/vision-enc.json" "$ABOX_USERS_DIR/xray__vision-enc.json" ) || { echo 'FAIL: _vless_enc_reg_verify_fd must accept the restored registry'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["vision-before"]}' ]] || { echo 'FAIL: F-S1-02 restore must return the sidecar to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_USERS_DIR/xray__xhttp-enc.json" ]] || { echo 'FAIL: F-S1-02 restore must remove a registry created by the failed attempt'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["xhttp-orphan"]}' ]] || { echo 'FAIL: F-S1-02 restore must keep a pre-existing orphan sidecar'; failures=$((failures + 1)); }
+    local _enc_dir_users="$tmp/enc-users-dir"
+    mkdir -p "$_enc_dir_users/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 dir fixture must be creatable'; failures=$((failures + 1)); }
+    ( ABOX_USERS_DIR="$_enc_dir_users" _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a directory at the registry pathname'; failures=$((failures + 1)); }
+    local _enc_contra_dir="$tmp/enc-reg-contra"
+    mkdir -p "$_enc_contra_dir" || { echo 'FAIL: F-S1-02 contra fixture must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$_enc_contra_dir/vision-enc.json" || { echo 'FAIL: F-S1-02 contra fixture must copy the registry'; failures=$((failures + 1)); }
+    : > "$_enc_contra_dir/vision-enc.absent" || { echo 'FAIL: F-S1-02 contra fixture must write the marker'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    ( _vless_enc_reg_restore "$_enc_contra_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_restore must refuse contradictory snapshot records'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
+    # F-S1-02 v5: absence proof trusts stat exit status + ENOENT only.
+    ( _vless_enc_reg_absent "$ABOX_USERS_DIR/xray__vision-enc.json" ) && { echo 'FAIL: _vless_enc_reg_absent must report an existing registry as present'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a missing registry as absent'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such-dir/x.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a registry under a missing dir as absent'; failures=$((failures + 1)); }
+    # F-S1-02 v6: a trailing "/.." in the registry dir is refused.
+    ( ABOX_USERS_DIR="$ABOX_USERS_DIR/child/.." _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a trailing /.. registry dir'; failures=$((failures + 1)); }
+    cp -a -- "$tmp/enc-reg-before.json" "$ABOX_USERS_DIR/xray__vision-enc.json"
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    chmod 600 -- "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null || true
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''

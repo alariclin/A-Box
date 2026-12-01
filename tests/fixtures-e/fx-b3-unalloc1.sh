@@ -224,18 +224,103 @@ fi
 FX_PROBE_KILL_PARENT=0 FX_PROBE_WRITE_PPID=0
 
 # (7a) A saved EXIT action reading "$1" must see the exiting shell's
-# $1, not the forwarder's stack index. Subshell with a full trap
-# suite (gate) + an EXIT action recording $1; the selector runs the
-# probe path and returns normally, so RETURN installs the forwarder.
+# $1, not the forwarder's stack index. Owner-shell child (F-S1-01,
+# GPT-arbitrated): the selector runs the probe path and returns
+# normally in a REAL child process (bash driver script, BASHPID == $$),
+# NOT a ( ) subshell -- a forwarder installed in a subshell must never
+# execute a saved caller EXIT action (T15i), so the old ( ) harness
+# asserted a contract F-S1-01 deliberately removed. The driver reuses
+# this fixture's exact SNI stubs + run_selector. NOTE the mechanism
+# change: in an owner shell the selector's RETURN handler reinstalls
+# the saved trap DIRECTLY (eval), not via the forwarder, so this case
+# pins the reinstall-$1 path; the forwarder-$@ path is covered by the
+# direct unit case below (the selector never installs a forwarder
+# under the new code).
 : > "$T/dollar1.log"
-FX_PROBE_SLEEP=0
-(
-    set -- EXPECTED_PARAM
-    trap ':' RETURN; trap ':' INT; trap ':' TERM
-    trap 'printf "%s\n" "$1" >> "$T/dollar1.log"' EXIT
-    run_selector 2 1 >/dev/null 2>&1
-) 2>/dev/null
+cat > "$T/driver-7a.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+set -u
+T="$1"
+export ABOX_DIR="$T/abox" ABOX_LANG=en
+source "$T/colors.sh"
+source "$T/i18n.sh"
+for _f in "$T"/fn-*.sh; do source "$_f" 2>/dev/null || true; done
+_SNI_AUTO_EXIT_STACK=()
+_SNI_AUTO_EXIT_STACK_N=0
+MSGLOG="$T/msg.log"; export MSGLOG
+msg() { printf '%s\n' "$*" >> "$MSGLOG"; }
+tr_msg() { printf '%s' "$1"; }
+tprintf() { printf '%s' "$1"; }
+pause_return() { return 0; }
+FX_PASS_DOMAINS='d4.example.org'
+FX_PROBE_SLEEP=0 FX_PROBE_KILL_PARENT=0 FX_PROBE_WRITE_PPID=0
+export FX_PASS_DOMAINS FX_PROBE_SLEEP FX_PROBE_KILL_PARENT FX_PROBE_WRITE_PPID
+sni_load_candidate_seed() { [[ "${FX_NOTRAP_RETURN:-0}" == 1 ]] && trap - RETURN; cp -f "$T/fx-seed.txt" "$1" 2>/dev/null; return 0; }
+sni_build_diverse_candidate_pool() { [[ "${FX_NOTRAP_RETURN:-0}" == 1 ]] && trap - RETURN; cp -f "$1" "$2" 2>/dev/null; return 0; }
+sni_probe_domain() { # $1 domain $2 raw $3 timeout
+    local domain="$1" raw="$2" _pp=""
+    if [[ "$FX_PROBE_WRITE_PPID" == 1 ]]; then printf '%s\n' "$BASHPID" > "$T/probe.pid"; fi
+    if [[ "$FX_PROBE_KILL_PARENT" == 1 ]]; then _pp="$(cat "$T/child.pid" 2>/dev/null || true)"; [[ -n "$_pp" ]] && kill -TERM "$_pp" 2>/dev/null || true; fi
+    if [[ -n "$FX_PROBE_SLEEP" && "$FX_PROBE_SLEEP" != 0 ]]; then sleep "$FX_PROBE_SLEEP"; fi
+    case " $FX_PASS_DOMAINS " in *" $domain "*) printf '%s\t%s\tapp=0.04s\tttfb=0.1s\ttotal=0.11s\thttp=2\tcode=200\tip=1.1.1.1\n' '1000' "$domain" >> "$raw" ;; esac
+    return 0
+}
+sni_verify_raw_report() { # $1 raw_sorted $2 verified: every raw row verifies as C
+    local raw_sorted="$1" verified="$2" line score domain c3 c4 c5 c6 c7 c8
+    : > "$verified" || return 1
+    while IFS=$'\t' read -r score domain c3 c4 c5 c6 c7 c8; do
+        [[ -n "$domain" ]] || continue
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\ttls13=1\talpn=h2\tsan=1\tasn=unknown\tcountry=unknown\tasnmatch=0\tsamecountry=0\torg=unknown\tcdnpenalty=0\n' \
+            "$score" "$domain" "$c3" "$c4" "$c5" "$c6" "$c7" "$c8" >> "$verified"
+    done < "$raw_sorted"
+    return 0
+}
+sni_probe_candidate_tier() { printf 'C\n'; return 0; }
+sni_dns_resolvable() { return 0; }
+get_public_ip() { printf '1.2.3.4\n'; return 0; }
+asn_lookup_ip() { printf 'asn=unknown\tcountry=unknown\torg=unknown'; return 0; }
+write_sni_candidate_library() { printf 'd1.example.org\n' > "$2"; return 0; }
+run_selector() { # $1=batch_size $2=max_batches; stdout to file, rc in $?
+    ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$T/fx-seed.txt" ABOX_SNI_ROTATE_OFFSET=0 \
+        ABOX_SNI_BATCH_SIZE="$1" ABOX_SNI_MAX_BATCHES="$2" ABOX_SNI_PROBE_BUDGET_S=300 \
+        sni_auto_select_default </dev/null >"$T/sel-out.txt" 2>"$T/sel-err.txt"
+    return $?
+}
+set -- EXPECTED_PARAM
+trap ':' RETURN; trap ':' INT; trap ':' TERM
+trap 'printf "%s\n" "$1" >> "$T/dollar1.log"' EXIT
+run_selector 2 1 >/dev/null 2>&1
+DRIVER_EOF
+chmod 755 "$T/driver-7a.sh"
+bash "$T/driver-7a.sh" "$T" 2>/dev/null
 check 'R3-14 (7a) saved EXIT action sees shell $1, not the stack index' grep -qx 'EXPECTED_PARAM' "$T/dollar1.log"
+# (7a-direct) The forwarder itself must forward "$@" to the saved
+# action (GPT arbitration on the (7a) conversion: the converted case
+# above pins the direct-reinstall path, not the forwarder-$@ path).
+# Fresh owner-shell child, same SNI definitions, no selector call:
+# install a forwarder for an action recording $1 and exit 0.
+cat > "$T/driver-7a-fwd.sh" <<'DRIVER_EOF'
+#!/usr/bin/env bash
+set -u
+T="$1"
+source "$T/fn-_sni_auto_fwd_exit.sh"
+source "$T/fn-_sni_auto_install_fwd_exit.sh"
+_SNI_AUTO_EXIT_STACK=(); _SNI_AUTO_EXIT_STACK_N=0
+_log="$T/dollar1-fwd.log"
+: > "$_log"
+set -- EXPECTED_PARAM
+trap 'printf "%s\n" "$1" >> "$_log"' EXIT
+_entry=$(trap -p EXIT); trap - EXIT
+_SNI_AUTO_EXIT_STACK_N=1; _SNI_AUTO_EXIT_STACK[1]="$_entry"
+_sni_auto_install_fwd_exit 1
+exit 0
+DRIVER_EOF
+chmod 755 "$T/driver-7a-fwd.sh"
+: > "$T/dollar1-fwd.log"
+bash "$T/driver-7a-fwd.sh" "$T" >/dev/null 2>&1
+_fwd7a_rc=$?
+check 'R3-14 (7a) direct forwarder in owner shell exits 0' test "$_fwd7a_rc" == 0
+check 'R3-14 (7a) direct forwarder passes shell $1 to the saved action (exactly once)' test "$(grep -c '^EXPECTED_PARAM$' "$T/dollar1-fwd.log" 2>/dev/null || true)" == 1
 
 # (7d) Pop: the forwarder must unset the stack entry it consumed.
 # Direct unit test: build a stack entry from a real `trap -p` line,

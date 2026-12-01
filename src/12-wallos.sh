@@ -4266,8 +4266,30 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
 # untouched. Any extraction failure aborts the install instead of
 # starting a container that is guaranteed to crash-loop.
 wallos_preseed_db() { # $1=image
-    local image="$1" _cid="" _tmp=""
-    [[ -f "$WALLOS_DIR/db/wallos.db" ]] && return 0
+    local image="$1" _cid="" _tmp="" _own=''
+    # G9b-06: the old [[ -f ]] short-circuit trusted ANY pre-existing
+    # file -- an empty seed, or a root-owned seed left by a kill
+    # between the atomic publish and the chown below (the publish
+    # helper installs root-owned, so the chown cannot move before
+    # it). Validate the existing file instead of trusting it: a
+    # symlink refuses; an empty file is not a database -- remove it
+    # and seed fresh below; a non-empty file with the wrong owner is
+    # repaired in place (its content is either the template from an
+    # interrupted seed, or a real database the container could not
+    # write to -- either way chown preserves it); only a non-empty
+    # 82:82 file is trusted as-is. A non-empty file is never
+    # deleted here: only the repair flow may replace real data.
+    if [[ -L "$WALLOS_DIR/db/wallos.db" ]]; then return 1; fi
+    if [[ -f "$WALLOS_DIR/db/wallos.db" ]]; then
+        if [[ ! -s "$WALLOS_DIR/db/wallos.db" ]]; then
+            rm -f -- "$WALLOS_DIR/db/wallos.db" || return 1
+        else
+            _own=$(stat -c %u:%g "$WALLOS_DIR/db/wallos.db" 2>/dev/null || true)
+            [[ "$_own" == "82:82" ]] && return 0
+            chown 82:82 "$WALLOS_DIR/db/wallos.db" || return 1
+            return 0
+        fi
+    fi
     _cid=$(docker create "$image" 2>/dev/null) || return 1
     _tmp=$(mktemp -d) || { docker rm "$_cid" >/dev/null 2>&1 || true; return 1; }
     if ! docker cp "$_cid:/var/www/html/db/wallos.empty.db" "$_tmp/wallos.db" >/dev/null 2>&1; then

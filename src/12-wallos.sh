@@ -4355,6 +4355,20 @@ PY_WALLOS_TEMPLATE
 # only needed when the core tables are missing).
 wallos_db_diagnose() {
     local image="$1" _db="$WALLOS_DIR/db/wallos.db" _tmp='' _cls='' _side=''
+    # G9b-05: a leftover repair journal means a previous repair was
+    # interrupted (or failed) after the destructive step may have
+    # run: the live db may be the new template with the OLD sidecars
+    # still next to it, and SQLite will happily replay a stale -wal
+    # onto the new db (old rows resurrected, new rows lost) while the
+    # core tables still look complete. A foreign -wal with a
+    # self-consistent header cannot be told apart from the db's own
+    # by SQLite itself, so the journal is the durable signal: while
+    # it exists the state is unclassifiable, never healthy. The
+    # repair entry resumes (and clears) the journal before it calls
+    # this function, so a retry is not deadlocked by this gate.
+    if [[ -e "$WALLOS_DIR/.db-repair-journal" || -L "$WALLOS_DIR/.db-repair-journal" ]]; then
+        printf 'unknown:interrupted database repair (repair journal present); re-run the database repair to resume\n'; return 2
+    fi
     [[ -f "$_db" && ! -L "$_db" ]] || { printf 'unknown:database file missing or not a regular file\n'; return 2; }
     command -v python3 >/dev/null 2>&1 || { printf 'unknown:python3 unavailable\n'; return 2; }
     _tmp=$(mktemp -d) || { printf 'unknown:temp directory creation failed\n'; return 2; }
@@ -4475,6 +4489,67 @@ _wallos_db_repair_abort() {
     return 1
 }
 
+# G9b-05: resume a database repair interrupted (or failed) by an
+# earlier run, before the fresh diagnosis. The journal names the
+# verified pre-repair backup set (db + sidecars, hash-checked when
+# it was made). The live state is exactly one of:
+#  - live db hash == backup db hash: the interrupt hit BEFORE the
+#    swap; nothing to complete -- drop the stale journal and let the
+#    normal flow retry from scratch.
+#  - live db differs from the backup: the new template was installed
+#    and the interrupt hit after the swap, before/during sidecar
+#    cleanup; the old sidecars are preserved in the backup, so
+#    remove them (they must never attach to the new db), drop the
+#    journal, and let the normal flow re-diagnose the cleaned state.
+#  - live db missing: restore the consistent backup set, drop the
+#    journal, and let the normal flow re-diagnose.
+# A journal whose backup is gone or unreadable refuses (journal
+# kept): without the backup the old/new distinction cannot be made
+# and deleting sidecars would destroy the only copy of old WAL rows.
+# Writers are quiesced first (same rule as the main flow); the
+# container's _was_running flag is deliberately NOT clobbered -- the
+# main flow re-stops (a no-op on a stopped container) and still
+# restarts it on failure paths. Returns 0 when there is no journal
+# or the resume completed, 1 when it cannot proceed.
+# Reads the caller's locals _cid/_was_running/_had_container/_db
+# (bash dynamic scope; only called from wallos_db_repair_poisoned).
+_wallos_db_repair_resume_interrupted() {
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side=''
+    [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
+    _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
+        msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
+        return 1
+    fi
+    if (( _had_container == 1 )) && (( _was_running == 1 )); then
+        _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
+    fi
+    _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
+    _bak_hash=$(sha256sum "$_rb/wallos.db" 2>/dev/null | awk '{print $1}')
+    if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
+        msg "${YELLOW}Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.${NC}"
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    if [[ ! -f "$_db" ]]; then
+        msg "${YELLOW}Resuming interrupted database repair: live database missing; restoring the consistent backup set.${NC}"
+        for _side in wallos.db wallos.db-wal wallos.db-shm wallos.db-journal; do
+            [[ -e "$_rb/$_side" ]] || continue
+            [[ -f "$_rb/$_side" && ! -L "$_rb/$_side" ]] || return 1
+            cp -- "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+        done
+        [[ "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
+    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+        rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+    done
+    rm -f -- "$_rj" || return 1
+    return 0
+}
+
 wallos_db_repair_poisoned() {
     local _db="$WALLOS_DIR/db/wallos.db" _image='' _diag='' _drc=0 _image_rc=0 _cid=''
     local _had_container=0 _was_running=0 _backup_dir='' _journal='' _inspect_err='' _managed=''
@@ -4544,6 +4619,10 @@ wallos_db_repair_poisoned() {
     case "$_image" in
         bellamy/wallos:latest|docker.io/bellamy/wallos:latest) _image='' ;;
     esac
+    # G9b-05: a leftover repair journal must be resumed (and cleared)
+    # before the fresh diagnosis, or the diagnose gate above would
+    # refuse every retry of an interrupted repair.
+    _wallos_db_repair_resume_interrupted || return 1
     _diag=$(wallos_db_diagnose "$_image"); _drc=$?
     case "$_drc" in
         1) msg "${GREEN}$(tr_msg wl_repair_healthy)${NC}"; return 0 ;;

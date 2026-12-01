@@ -25870,6 +25870,16 @@ selected_port_pairs() {
     add_port_pair pairs tcp "${XHTTP_PORT:-}" || return 1
     add_port_pair pairs tcp "${SS_PORT:-}" || return 1
     add_port_pair pairs udp "${SS_PORT:-}" || return 1
+    # O3-02 (audit-20261201): the wizard dup check reads only this
+    # list, and vless_enc_pick_ports runs before pre_install_setup,
+    # so a user-changed VLESS/SS port equal to an already-picked ENC
+    # port must be caught here. Gated on VLESS_ENC==1: a stale .env
+    # value while ENC is off is not a live port. (release_ports reads
+    # this list too; ENC ports are live listeners there as well.)
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
     # occupancy all uncaught). TCP+UDP, matching deploy + fail2ban.
@@ -32175,6 +32185,17 @@ _apply_ss_whitelist_txn() {
     fi
     ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
     _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
+    # O3-01 (audit-20261201): this function mutates LIVE firewall rules
+    # (removes the open SS ACCEPT rules, adds per-IP ACCEPT + DROP
+    # rules, persisted by save_firewall_rules in pre_install_setup)
+    # inside an active deployment transaction, so it must mark the
+    # transaction mutated BEFORE the first live change. Without the
+    # mark a signal abort in the window before the first mark
+    # (install_binary_atomically, after fetch) takes the unmutated
+    # no-op rollback and the DROP rules survive, blocking the
+    # still-running old SS service. Direct assignment (N-2 rule),
+    # never behind a redirection.
+    ABOX_DEPLOY_TX_MUTATED=1
     remove_ss_open_accept_rules || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_old_accept)"; }
     read -r -a ss_whitelist_ips <<< "$1"
     for ip in "${ss_whitelist_ips[@]}"; do
@@ -35686,7 +35707,10 @@ _tx_arm_rollback_critical_section() {
 # commit still takes the conservative (mutated) path. Pre-prompt
 # firewall preparation (residue_takeover_clear, clean_nat_rules,
 # clean_input_rules, save_firewall_rules) does NOT mark: it only
-# touches A-Box-owned rules the deploy itself recreates. The rollback
+# touches A-Box-owned rules the deploy itself recreates. The SS
+# whitelist apply (_apply_ss_whitelist_txn) DOES mark (O3-01): it runs
+# after the wizard prompts and its DROP rules are not recreated by a
+# deploy that never happens, so an abort must take the full rollback. The rollback
 # reads this flag in deployment_transaction_rollback_inner: an
 # unmutated transaction rolls back as a no-op, and the signal and EXIT
 # abort paths share that gate (both go through the inner function).
@@ -41937,6 +41961,22 @@ domain=${domain}"
     argo_links_for "$domain" "$domain"
 }
 
+# O4-1 (audit-20261201): one temp leg's live domain for argo_status.
+# Reads the log the same way the B6 capture path does (allocation
+# banner only, anchored to the live process start, single attempt so
+# a status view stays fast), never with a loose grep: a bare mention
+# of another trycloudflare.com name must not become the published
+# domain. Prints the domain; rc 1 when the unit is stopped, the
+# anchor is unavailable, or no fresh banner exists -- the caller
+# then falls back to the saved state domain.
+_argo_status_live_domain() { # $1=unit $2=log -> domain on stdout
+    local _unit="$1" _log="$2" _start=''
+    argo_unit_active "$_unit" || return 1
+    _start=$(_argo_unit_start_epoch "$_unit" 2>/dev/null || true)
+    [[ "$_start" =~ ^[0-9]+$ ]] || return 1
+    ABOX_ARGO_CAPTURE_TRIES=1 argo_capture_domain "$_log" "$(( _start - 5 ))" 2>/dev/null
+}
+
 argo_status() {
     clear; msg "${BOLD}${GREEN}$(tr_msg argo_title)${NC}"
     local mode
@@ -41956,9 +41996,11 @@ argo_status() {
         msg "argo-vmess: ${u1} | argo-vless: ${u2}"
         # R1-09-C06: Quick Tunnel domains change on restart; the
         # saved state goes stale. Prefer the live domains from
-        # the unit logs, falling back to saved state.
-        live1=$(grep -aoE '[a-z0-9-]+\.trycloudflare\.com' /etc/ddr/argo-vmess.log 2>/dev/null | grep -v '^api\.trycloudflare\.com$' | tail -1)
-        live2=$(grep -aoE '[a-z0-9-]+\.trycloudflare\.com' /etc/ddr/argo-vless.log 2>/dev/null | grep -v '^api\.trycloudflare\.com$' | tail -1)
+        # the unit logs, falling back to saved state. (O4-1: the
+        # live read is the banner-only anchored capture, not a
+        # loose grep -- see _argo_status_live_domain.)
+        live1=$(_argo_status_live_domain argo-vmess /etc/ddr/argo-vmess.log 2>/dev/null || true)
+        live2=$(_argo_status_live_domain argo-vless /etc/ddr/argo-vless.log 2>/dev/null || true)
         [[ -n "$live1" ]] || live1="$(_argo_state_get vmess_domain)"
         [[ -n "$live2" ]] || live2="$(_argo_state_get vless_domain)"
         argo_links_for "$live1" "$live2"
@@ -46515,14 +46557,24 @@ write_private_line() {
     printf '%s\n' "$value" > "$tmp" && chown root:root "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
 }
 read_traffic_pair_fields() {
-    local line desired period uid gid mode
+    local line _second_line desired period uid gid mode
     [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || return 1
     uid=$(stat -c %u "$PAIR_STATE" 2>/dev/null) || return 1
     gid=$(stat -c %g "$PAIR_STATE" 2>/dev/null) || return 1
     mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || return 1
     [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 8#077) == 0 )) || return 1
-    IFS= read -r line < "$PAIR_STATE" || return 1
+    # O4-2 (audit-20261201): keep in sync with the main-script copy
+    # (src/05-firewall.sh). M3-B2 (P1-22): the pair file is exactly
+    # one line. The old template read only the first line, so a
+    # second line -- e.g. a second TRAFFIC_BLOCKED record -- was
+    # silently ignored. Both reads run in one block on one open
+    # file: any second line at all (even blank) is corrupt; EOF on
+    # the second read is the clean case.
+    {
+        IFS= read -r line || return 1
+        IFS= read -r _second_line && return 1
+    } < "$PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}
     period=${line#*|}
@@ -46541,18 +46593,68 @@ __abox_tm_state_rollback() {
     local desired_existed="$4" desired_backup="$5" desired_target="$6"
     local block_existed="$7" block_backup="$8" block_target="$9"
     local restore_failed=0
+    # O4-2 (audit-20261201): keep in sync with the main-script copy
+    # (__abox_traffic_state_rollback, src/05-firewall.sh).
+    # S45 (argon P1-4): write-back never follows a symlink. If a target
+    # was swapped for a link after the snapshot, rm -f breaks the link
+    # first so cp creates a fresh regular file; if the break fails,
+    # that file is not written at all (cp would write through to the
+    # link's target).
     if (( pair_existed == 1 )); then
-        cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$pair_target" ]] && ! rm -f -- "$pair_target" 2>/dev/null; then
+            restore_failed=1
+        # M3-B2 (P0-1): a directory (or FIFO/socket) target must never
+        # be "restored" by cp: cp -p into a directory succeeds and
+        # writes the backup INSIDE it, then the backups are deleted
+        # and the call reports success. Refuse instead.
+        elif [[ -e "$pair_target" && ! -f "$pair_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( pair_existed == 2 )); then
+        # M3-B2 (P0-2): the target existed but could not be backed up
+        # (FIFO, socket, directory -- cp cannot copy it). The rollback
+        # cannot restore it, but must not delete it either: leave it
+        # alone while it is still the same non-regular file; if it is
+        # gone or was replaced by a regular file, the restore is
+        # incomplete.
+        if [[ ! -e "$pair_target" || -f "$pair_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$pair_target" 2>/dev/null || restore_failed=1
     fi
     if (( desired_existed == 1 )); then
-        cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$desired_target" ]] && ! rm -f -- "$desired_target" 2>/dev/null; then
+            restore_failed=1
+        elif [[ -e "$desired_target" && ! -f "$desired_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( desired_existed == 2 )); then
+        if [[ ! -e "$desired_target" || -f "$desired_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$desired_target" 2>/dev/null || restore_failed=1
     fi
     if (( block_existed == 1 )); then
-        cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$block_target" ]] && ! rm -f -- "$block_target" 2>/dev/null; then
+            restore_failed=1
+        elif [[ -e "$block_target" && ! -f "$block_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( block_existed == 2 )); then
+        if [[ ! -e "$block_target" || -f "$block_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$block_target" 2>/dev/null || restore_failed=1
     fi
@@ -55306,11 +55408,26 @@ users_reg_merge_fresh() {
             ($f.name == $u.name)
             or ((($f.login // "") != "") and ($f.login == ($u.login // $u.name)))
             or ((($u.login // "") != "") and ($f.name == $u.login));
+        # O5-01 (audit-20261201): claim($fresh; $u) is the ONE fresh
+        # user that is a rotation of registry user $u, or null. Name
+        # wins first (adopt makes fresh names unique); login is only
+        # a fallback, and only when exactly one fresh user matches
+        # by login. The old code took (name_matches | .[0]): with
+        # two registry users sharing one login, both claimed the
+        # same first fresh user -- one ended up with the other secret and
+        # the second fresh secret was lost from the registry
+        # entirely (the append branch excluded it by the same
+        # login match). An ambiguous login match now claims
+        # nothing: the registry value is kept, and the unclaimed
+        # fresh users are appended instead of dropped.
+        def claim($fresh; $u):
+            ([$fresh[] | select(.name == $u.name)] | .[0])
+            // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
         . as $r | ($s[0].users // []) as $fresh
         | .users = (
             [.users[] | . as $u
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
-             | ([$fresh[] | select(name_matches(.; $u))] | .[0]) as $nm
+             | (claim($fresh; $u)) as $nm
              # R41a-M4: the $m branch must also take password_only
              # from fresh: a mode switch with the same secret kept the
              # stale mode (the header comment already promises this
@@ -55320,7 +55437,7 @@ users_reg_merge_fresh() {
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
                 ([$r.users[] | select(.secret == $f.secret and (if ($f.password_only // false) then true else (.name == $f.name) end) and (.uuid // "") == ($f.uuid // ""))] | length == 0)
-                and ([$r.users[] | select(name_matches($f; .))] | length == 0)
+                and ([$r.users[] | select(claim($fresh; .) == $f)] | length == 0)
               )])[] as $f (
                 {used: [.users[].name], out: []};
                 (.used) as $used
@@ -61154,26 +61271,58 @@ try:
     conn.settimeout(4)
     req = (f"POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n").encode('ascii') + query
     conn.sendall(req)
-    chunks = []
-    while True:
+    # O5-02 (audit-20261201): read by framing, not to EOF. A server
+    # that keeps the connection open (or ignores Connection: close)
+    # used to stall the probe until the 4s timeout even after a
+    # complete valid response had arrived. Read headers first, then
+    # the body by Content-Length, by chunked framing, or (no framing
+    # at all) to EOF as a last resort.
+    buf = b''
+    while b'\r\n\r\n' not in buf:
         data = conn.recv(65536)
-        if not data: break
-        chunks.append(data)
-    elapsed = (time.monotonic() - start) * 1000
-    conn.close()
-    resp = b''.join(chunks)
-    head, _, body = resp.partition(b'\r\n\r\n')
+        if not data: raise RuntimeError('eof before headers')
+        buf += data
+    head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')
     if int(parts[1]) != 200: raise RuntimeError('http status')
     if b'transfer-encoding: chunked' in head.lower():
-        out = b''; rest = body
+        out = b''
         while True:
-            line, _, rest = rest.partition(b'\r\n')
-            n = int(line.strip(), 16)
+            while b'\r\n' not in body:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunked body')
+                body += data
+            line, _, body = body.partition(b'\r\n')
+            # Chunk extensions (RFC 9112, e.g. '21;foo=bar') are
+            # legal; strip them before parsing the size.
+            n = int(line.split(b';', 1)[0].strip(), 16)
             if n == 0: break
-            out += rest[:n]; rest = rest[n + 2:]
+            while len(body) < n + 2:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunk')
+                body += data
+            out += body[:n]; body = body[n + 2:]
         body = out
+    else:
+        clen = None
+        for hline in head.split(b'\r\n')[1:]:
+            if hline.lower().startswith(b'content-length:'):
+                clen = int(hline.split(b':', 1)[1].strip())
+                break
+        if clen is not None:
+            while len(body) < clen:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in body')
+                body += data
+            body = body[:clen]
+        else:
+            while True:
+                data = conn.recv(65536)
+                if not data: break
+                body += data
+    elapsed = (time.monotonic() - start) * 1000
+    conn.close()
     if len(body) < 12: raise RuntimeError('short response')
     rid, flags, qd, an, ns, ar = struct.unpack('!HHHHHH', body[:12])
     if rid != ident or not (flags & 0x8000) or (flags & 15) != 0 or an < 1: raise RuntimeError('query failed')
@@ -87046,6 +87195,47 @@ PY_SELFTEST_YAML
         _tmpl_fn=$(printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} /^}$/ && on {exit}')
         [[ -n "$_main_fn" && "$_main_fn" == "$_tmpl_fn" ]] || { echo "FAIL: stop family drift: $_sf differs between main script and traffic_monitor template"; failures=$((failures + 1)); }
     done
+    # O4-2 (audit-20261201): behaviour-level template/main parity for
+    # the traffic pair reader + state rollback. The stop-family guard
+    # above is byte-identical, which cannot apply here (the template
+    # uses PAIR_STATE + inline validators, main uses
+    # ABOX_TRAFFIC_PAIR_STATE + helper validators), so prove the
+    # behaviour matches on the two audit cases instead: a two-line
+    # pair file is corrupt on both sides, and a symlinked rollback
+    # target is broken (not written through) on both sides. Root
+    # only: the pair gate requires root:root ownership.
+    if (( EUID == 0 )); then
+        local _o42_tmp='' _o42_ok=1
+        _o42_tmp=$(mktemp -d /tmp/A-Box-o42-selftest.XXXXXX) || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
+        if [[ -n "$_o42_tmp" && "$_o42_ok" == 1 ]]; then
+            : > "$_o42_tmp/tmpl-fns.sh"
+            for _sf in read_traffic_pair_fields __abox_tm_state_rollback; do
+                printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' >> "$_o42_tmp/tmpl-fns.sh"
+            done
+            : > "$_o42_tmp/main-fns.sh"
+            for _sf in desired_state_valid traffic_period_valid read_traffic_pair_fields __abox_traffic_state_rollback; do
+                awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' "$0" >> "$_o42_tmp/main-fns.sh"
+            done
+            bash -n "$_o42_tmp/tmpl-fns.sh" || { echo 'FAIL: O4-2 self-test traffic template extraction is not valid bash'; failures=$((failures + 1)); }
+            bash -n "$_o42_tmp/main-fns.sh" || { echo 'FAIL: O4-2 self-test main traffic extraction is not valid bash'; failures=$((failures + 1)); }
+            mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
+            if chgrp 0 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" && chmod 600 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair"; then
+                ( PAIR_STATE="$_o42_tmp/tmpl/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/tmpl-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 template must reject a two-line pair file'; failures=$((failures + 1)); }
+                ( ABOX_TRAFFIC_PAIR_STATE="$_o42_tmp/main/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/main-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 main must reject a two-line pair file'; failures=$((failures + 1)); }
+            else
+                echo 'FAIL: O4-2 self-test pair file setup failed'; failures=$((failures + 1))
+            fi
+            printf 'GOOD\n' > "$_o42_tmp/tmpl-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/tmpl-outside"; ln -s "$_o42_tmp/tmpl-outside" "$_o42_tmp/tmpl-target"
+            ( source "$_o42_tmp/tmpl-fns.sh"; __abox_tm_state_rollback 1 "$_o42_tmp/tmpl-backup" "$_o42_tmp/tmpl-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/tmpl-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/tmpl-target" && "$(cat "$_o42_tmp/tmpl-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 template rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            printf 'GOOD\n' > "$_o42_tmp/main-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/main-outside"; ln -s "$_o42_tmp/main-outside" "$_o42_tmp/main-target"
+            ( source "$_o42_tmp/main-fns.sh"; __abox_traffic_state_rollback 1 "$_o42_tmp/main-backup" "$_o42_tmp/main-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/main-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/main-target" && "$(cat "$_o42_tmp/main-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 main rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            rm -rf -- "$_o42_tmp"
+        fi
+    fi
     # C-1 (Gemini): behaviour-level stop-family check with a fake core
     # process. The drift guard above only proves the two copies match; a
     # helper missing from BOTH sides would still pass it. Source the

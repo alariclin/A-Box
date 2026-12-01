@@ -1189,6 +1189,22 @@ domain=${domain}"
     argo_links_for "$domain" "$domain"
 }
 
+# O4-1 (audit-20261201): one temp leg's live domain for argo_status.
+# Reads the log the same way the B6 capture path does (allocation
+# banner only, anchored to the live process start, single attempt so
+# a status view stays fast), never with a loose grep: a bare mention
+# of another trycloudflare.com name must not become the published
+# domain. Prints the domain; rc 1 when the unit is stopped, the
+# anchor is unavailable, or no fresh banner exists -- the caller
+# then falls back to the saved state domain.
+_argo_status_live_domain() { # $1=unit $2=log -> domain on stdout
+    local _unit="$1" _log="$2" _start=''
+    argo_unit_active "$_unit" || return 1
+    _start=$(_argo_unit_start_epoch "$_unit" 2>/dev/null || true)
+    [[ "$_start" =~ ^[0-9]+$ ]] || return 1
+    ABOX_ARGO_CAPTURE_TRIES=1 argo_capture_domain "$_log" "$(( _start - 5 ))" 2>/dev/null
+}
+
 argo_status() {
     clear; msg "${BOLD}${GREEN}$(tr_msg argo_title)${NC}"
     local mode
@@ -1208,9 +1224,11 @@ argo_status() {
         msg "argo-vmess: ${u1} | argo-vless: ${u2}"
         # R1-09-C06: Quick Tunnel domains change on restart; the
         # saved state goes stale. Prefer the live domains from
-        # the unit logs, falling back to saved state.
-        live1=$(grep -aoE '[a-z0-9-]+\.trycloudflare\.com' /etc/ddr/argo-vmess.log 2>/dev/null | grep -v '^api\.trycloudflare\.com$' | tail -1)
-        live2=$(grep -aoE '[a-z0-9-]+\.trycloudflare\.com' /etc/ddr/argo-vless.log 2>/dev/null | grep -v '^api\.trycloudflare\.com$' | tail -1)
+        # the unit logs, falling back to saved state. (O4-1: the
+        # live read is the banner-only anchored capture, not a
+        # loose grep -- see _argo_status_live_domain.)
+        live1=$(_argo_status_live_domain argo-vmess /etc/ddr/argo-vmess.log 2>/dev/null || true)
+        live2=$(_argo_status_live_domain argo-vless /etc/ddr/argo-vless.log 2>/dev/null || true)
         [[ -n "$live1" ]] || live1="$(_argo_state_get vmess_domain)"
         [[ -n "$live2" ]] || live2="$(_argo_state_get vless_domain)"
         argo_links_for "$live1" "$live2"
@@ -5767,14 +5785,24 @@ write_private_line() {
     printf '%s\n' "$value" > "$tmp" && chown root:root "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
 }
 read_traffic_pair_fields() {
-    local line desired period uid gid mode
+    local line _second_line desired period uid gid mode
     [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || return 1
     uid=$(stat -c %u "$PAIR_STATE" 2>/dev/null) || return 1
     gid=$(stat -c %g "$PAIR_STATE" 2>/dev/null) || return 1
     mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || return 1
     [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 8#077) == 0 )) || return 1
-    IFS= read -r line < "$PAIR_STATE" || return 1
+    # O4-2 (audit-20261201): keep in sync with the main-script copy
+    # (src/05-firewall.sh). M3-B2 (P1-22): the pair file is exactly
+    # one line. The old template read only the first line, so a
+    # second line -- e.g. a second TRAFFIC_BLOCKED record -- was
+    # silently ignored. Both reads run in one block on one open
+    # file: any second line at all (even blank) is corrupt; EOF on
+    # the second read is the clean case.
+    {
+        IFS= read -r line || return 1
+        IFS= read -r _second_line && return 1
+    } < "$PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}
     period=${line#*|}
@@ -5793,18 +5821,68 @@ __abox_tm_state_rollback() {
     local desired_existed="$4" desired_backup="$5" desired_target="$6"
     local block_existed="$7" block_backup="$8" block_target="$9"
     local restore_failed=0
+    # O4-2 (audit-20261201): keep in sync with the main-script copy
+    # (__abox_traffic_state_rollback, src/05-firewall.sh).
+    # S45 (argon P1-4): write-back never follows a symlink. If a target
+    # was swapped for a link after the snapshot, rm -f breaks the link
+    # first so cp creates a fresh regular file; if the break fails,
+    # that file is not written at all (cp would write through to the
+    # link's target).
     if (( pair_existed == 1 )); then
-        cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$pair_target" ]] && ! rm -f -- "$pair_target" 2>/dev/null; then
+            restore_failed=1
+        # M3-B2 (P0-1): a directory (or FIFO/socket) target must never
+        # be "restored" by cp: cp -p into a directory succeeds and
+        # writes the backup INSIDE it, then the backups are deleted
+        # and the call reports success. Refuse instead.
+        elif [[ -e "$pair_target" && ! -f "$pair_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$pair_backup" "$pair_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( pair_existed == 2 )); then
+        # M3-B2 (P0-2): the target existed but could not be backed up
+        # (FIFO, socket, directory -- cp cannot copy it). The rollback
+        # cannot restore it, but must not delete it either: leave it
+        # alone while it is still the same non-regular file; if it is
+        # gone or was replaced by a regular file, the restore is
+        # incomplete.
+        if [[ ! -e "$pair_target" || -f "$pair_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$pair_target" 2>/dev/null || restore_failed=1
     fi
     if (( desired_existed == 1 )); then
-        cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$desired_target" ]] && ! rm -f -- "$desired_target" 2>/dev/null; then
+            restore_failed=1
+        elif [[ -e "$desired_target" && ! -f "$desired_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$desired_backup" "$desired_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( desired_existed == 2 )); then
+        if [[ ! -e "$desired_target" || -f "$desired_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$desired_target" 2>/dev/null || restore_failed=1
     fi
     if (( block_existed == 1 )); then
-        cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        # S45: break a swapped-in link before cp (never follow).
+        if [[ -L "$block_target" ]] && ! rm -f -- "$block_target" 2>/dev/null; then
+            restore_failed=1
+        elif [[ -e "$block_target" && ! -f "$block_target" ]]; then
+            restore_failed=1
+        else
+            cp -p -- "$block_backup" "$block_target" 2>/dev/null || restore_failed=1
+        fi
+    elif (( block_existed == 2 )); then
+        if [[ ! -e "$block_target" || -f "$block_target" ]]; then
+            restore_failed=1
+        fi
     else
         rm -f -- "$block_target" 2>/dev/null || restore_failed=1
     fi

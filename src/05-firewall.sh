@@ -3136,6 +3136,16 @@ selected_port_pairs() {
     add_port_pair pairs tcp "${XHTTP_PORT:-}" || return 1
     add_port_pair pairs tcp "${SS_PORT:-}" || return 1
     add_port_pair pairs udp "${SS_PORT:-}" || return 1
+    # O3-02 (audit-20261201): the wizard dup check reads only this
+    # list, and vless_enc_pick_ports runs before pre_install_setup,
+    # so a user-changed VLESS/SS port equal to an already-picked ENC
+    # port must be caught here. Gated on VLESS_ENC==1: a stale .env
+    # value while ENC is off is not a live port. (release_ports reads
+    # this list too; ENC ports are live listeners there as well.)
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
     # occupancy all uncaught). TCP+UDP, matching deploy + fail2ban.

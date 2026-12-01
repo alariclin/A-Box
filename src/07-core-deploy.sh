@@ -25,6 +25,17 @@ _apply_ss_whitelist_txn() {
     fi
     ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
     _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
+    # O3-01 (audit-20261201): this function mutates LIVE firewall rules
+    # (removes the open SS ACCEPT rules, adds per-IP ACCEPT + DROP
+    # rules, persisted by save_firewall_rules in pre_install_setup)
+    # inside an active deployment transaction, so it must mark the
+    # transaction mutated BEFORE the first live change. Without the
+    # mark a signal abort in the window before the first mark
+    # (install_binary_atomically, after fetch) takes the unmutated
+    # no-op rollback and the DROP rules survive, blocking the
+    # still-running old SS service. Direct assignment (N-2 rule),
+    # never behind a redirection.
+    ABOX_DEPLOY_TX_MUTATED=1
     remove_ss_open_accept_rules || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_old_accept)"; }
     read -r -a ss_whitelist_ips <<< "$1"
     for ip in "${ss_whitelist_ips[@]}"; do
@@ -3536,7 +3547,10 @@ _tx_arm_rollback_critical_section() {
 # commit still takes the conservative (mutated) path. Pre-prompt
 # firewall preparation (residue_takeover_clear, clean_nat_rules,
 # clean_input_rules, save_firewall_rules) does NOT mark: it only
-# touches A-Box-owned rules the deploy itself recreates. The rollback
+# touches A-Box-owned rules the deploy itself recreates. The SS
+# whitelist apply (_apply_ss_whitelist_txn) DOES mark (O3-01): it runs
+# after the wizard prompts and its DROP rules are not recreated by a
+# deploy that never happens, so an abort must take the full rollback. The rollback
 # reads this flag in deployment_transaction_rollback_inner: an
 # unmutated transaction rolls back as a no-op, and the signal and EXIT
 # abort paths share that gate (both go through the inner function).

@@ -3854,15 +3854,23 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             | [$add1[] | select(if (binding) == null then (.tag as $t | ($dt | index($t)) != null) else true end)] as $add
             | .inbounds = ($cur + $add)' "$stripped" > "$merged" 2>/dev/null || continue
         jq empty "$merged" >/dev/null 2>&1 || continue
-        install_file_atomically "$merged" "$cfg" 600 || continue
+        # G2-05 (20261201): validate the merged config BEFORE publishing
+        # it. The old order installed $merged at the live path first and
+        # rolled back with a plain cp on validation failure; a kill in
+        # between left the live config as the (possibly invalid) merged
+        # config, and the outer callers only roll back on a failure
+        # RETURN, not on a kill. Validating the temp file first means
+        # the live config is only ever replaced by a config the core
+        # already accepted, so a validation failure or a kill needs no
+        # rollback at all (the live config was never touched).
         case "$1" in
-            xray) /usr/local/bin/xray run -test -config "$cfg" >/dev/null 2>&1 && ok=1 ;;
-            sing-box) /usr/local/bin/sing-box check -c "$cfg" >/dev/null 2>&1 && ok=1 ;;
-            *) ok=1 ;;
+            xray) /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
+            sing-box) /usr/local/bin/sing-box check -c "$merged" >/dev/null 2>&1 || continue ;;
+            *) : ;;
         esac
-        if (( ok == 1 )); then break; fi
-        cp -- "$bak" "$cfg" 2>/dev/null || true
-        chmod 600 "$cfg" 2>/dev/null || true
+        install_file_atomically "$merged" "$cfg" 600 || continue
+        ok=1
+        break
     done
     if (( ok == 1 )); then
         before=$(jq '.inbounds | length' "$stripped" 2>/dev/null || printf '0')

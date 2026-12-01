@@ -705,11 +705,15 @@ f2b_port_groups() {
 
 # S38 (GPT-18): back up a file before it is replaced, and restore it.
 # Paths are parameters so the behavior is fixture-testable. A missing
-# source backs up as "absent" (any stale backup removed). M-23: restoring
-# an absent backup must NOT delete the target -- bak absent means the
-# target is new this round (first install), and deleting it on a
-# validation failure destroys a legitimate new config. Only a backup
-# that really exists is restored. Symlinks are never followed.
+# source backs up as "absent" (any stale backup removed).
+# G1-04 (20261201): _f2b_restore_file takes a mode. M-23's "never
+# delete the target" only holds for a RESTART failure, where the new
+# config may be legitimate. On a VALIDATION failure the new config is
+# PROVEN invalid, so strict mode rolls back to absent (deletes a new
+# file with no backup) -- but still reports rc 1, because no previous
+# config existed to restore; the caller must verify the target is
+# gone instead of treating rc 1 as a failed rollback. Symlinks are
+# never followed.
 _f2b_backup_file() {
     local src="$1" bak="$2"
     if [[ -f "$src" && ! -L "$src" ]]; then
@@ -720,14 +724,28 @@ _f2b_backup_file() {
     return 0
 }
 _f2b_restore_file() {
-    local src="$1" bak="$2"
+    local src="$1" bak="$2" mode="${3:-strict}"
     if [[ -f "$bak" && ! -L "$bak" ]]; then
         cp -p -- "$bak" "$src" || return 1
-    else
-        # M-23: no backup exists, so the target is new this round;
-        # keep it instead of deleting a legitimate new config.
-        :
+        return 0
     fi
+    # No backup exists, so the target is new this round (first install).
+    case "$mode" in
+        keep)
+            # M-23: restart failure -- the new config may be valid;
+            # keep it instead of deleting a legitimate new config.
+            :
+            ;;
+        *)
+            # strict: validation failure -- the new config is proven
+            # invalid, so roll back to absent. rc 1 reports that no
+            # previous config existed to restore from.
+            [[ -e "$src" || -L "$src" ]] || return 0
+            rm -f -- "$src" || return 1
+            [[ ! -e "$src" && ! -L "$src" ]] || return 1
+            return 1
+            ;;
+    esac
     return 0
 }
 # Restore fail2ban filter/jail from backups taken by setup_active_defense.
@@ -976,18 +994,33 @@ EOF_F2B_UDP
             # restore the backed-up configs and retry the restart once.
             # A retry that still fails leaves Fail2Ban protection
             # unconfirmed, so warn only (a failed restore dies above).
-            local f2b_restored=0
+            local f2b_restored=0 f2b_bad_config=0
             if ! validate_fail2ban_config; then
                 msg "${YELLOW}[!] $(tr_msg setup_active_defense_new_config_invalid)${NC}"
-                f2b_restored=1
+                f2b_restored=1; f2b_bad_config=1
             elif ! _f2b_restart; then
                 msg "${YELLOW}[!] $(tr_msg setup_active_defense_restart_fail)${NC}"
                 f2b_restored=1
             fi
             if (( f2b_restored == 1 )); then
-                local f2b_restore_ok=1
-                _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || f2b_restore_ok=0
-                _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || f2b_restore_ok=0
+                local f2b_restore_ok=1 _fr=0 _jr=0
+                if (( f2b_bad_config == 1 )); then
+                    # G1-04: validation failure -- the new config is
+                    # proven invalid, so roll back strictly (a new
+                    # file with no backup is deleted). Strict rc 1
+                    # with the target gone means "no backup existed;
+                    # rolled back to absent", which IS the rollback;
+                    # only a target left behind is a real failure.
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || _fr=1
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || _jr=1
+                    if (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; then f2b_restore_ok=0; fi
+                    if (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; then f2b_restore_ok=0; fi
+                else
+                    # M-23: restart failure -- the new config may be
+                    # valid, so keep a new file with no backup.
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" keep || f2b_restore_ok=0
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" keep || f2b_restore_ok=0
+                fi
                 if (( f2b_restore_ok == 1 )); then
                     rm -f -- "$filter_bak" "$jail_bak"
                 else

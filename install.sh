@@ -36036,7 +36036,15 @@ deployment_transaction_snapshot_services_state() {
 }
 
 rollback_restart_services_from_backup() {
-    local backup="${1:-}" work state rc=0
+    # $2=trust flag (default 0): 1 only when the caller verified this
+    # archive (verify_backup_restorable / _tx_reverify_pinned_archive).
+    # G4-03 (arb-B): a merely format-valid archive state must never
+    # decide which services start -- an unverified archive's state is
+    # skipped outright and the pre-deployment snapshot (N6-A) is used
+    # instead. The wrapper's fallback runs after an inner failure
+    # that may be a pre-verify failure, so it passes 0; the inner
+    # retry and resume paths verified the pin first and pass 1.
+    local backup="${1:-}" trusted="${2:-0}" work state rc=0
     [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
     work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
     # N6: do not gate on tar's exit code. A damaged compressed stream
@@ -36047,7 +36055,11 @@ rollback_restart_services_from_backup() {
     # too, but the fallback below parses loosely and would otherwise
     # start a service from a corrupt/truncated state line.
     tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-    if [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
+    # G4-03: the archive state is used ONLY when the caller verified
+    # this archive ($2 == 1). Otherwise the extracted state -- however
+    # format-valid -- is ignored and the N6-A snapshot fallback below
+    # decides, so an unverified archive can never start services.
+    if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
         state="$work/meta/services.state"
         if restore_managed_service_state "$state"; then
             rc=0
@@ -36405,7 +36417,9 @@ _tx_resume_cleanup_only() {
     # fail the resume -- the files are restored -- matching the N6-A
     # fallback's best-effort semantics. When the restore already ran,
     # this is a no-op restart of already-running services.
-    rollback_restart_services_from_backup "$_pinned_archive" || true
+    # G4-03: pass 1 -- _tx_resume_run re-verified this pin
+    # (_tx_reverify_pinned_archive) before dispatching here.
+    rollback_restart_services_from_backup "$_pinned_archive" 1 || true
     rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
     ABOX_VERIFY_PINNED_WORK=''
     if [[ -n "$_tx_tmp" ]]; then
@@ -36810,7 +36824,10 @@ deployment_transaction_rollback_inner() {
             msg "${RED}[!] Automatic rollback could not restore the exact pre-operation backup: ${_pinned_archive}. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
             _rollback_abort_cron_best_effort "$_pinned_dir"
             _rollback_record_abort 'restore' 1
-            rollback_restart_services_from_backup "$_pinned_archive" || true
+            # G4-03: pass 1 -- the pin was pre-verified above
+            # (verify_backup_restorable / _tx_reverify_pinned_archive)
+            # before any destructive step.
+            rollback_restart_services_from_backup "$_pinned_archive" 1 || true
             return 1
         fi
     else
@@ -36818,7 +36835,10 @@ deployment_transaction_rollback_inner() {
             msg "${RED}[!] Automatic rollback could not restore the exact pre-operation backup: ${_pinned_archive}. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
             _rollback_abort_cron_best_effort "$_pinned_dir"
             _rollback_record_abort 'restore' 1
-            rollback_restart_services_from_backup "$_pinned_archive" || true
+            # G4-03: pass 1 -- the pin was pre-verified above
+            # (verify_backup_restorable / _tx_reverify_pinned_archive)
+            # before any destructive step.
+            rollback_restart_services_from_backup "$_pinned_archive" 1 || true
             return 1
         fi
     fi
@@ -36939,8 +36959,11 @@ deployment_transaction_rollback() {
     # best-effort restart from the transaction backup (starts only
     # A-Box-owned services the snapshot marks active=1; restores no
     # files). The failure rc is never masked.
+    # G4-03: pass 0 -- the inner may have failed at pre-verify, so
+    # this archive's state is untrusted; the snapshot fallback inside
+    # the helper decides instead.
     if (( _rc != 0 )); then
-        if rollback_restart_services_from_backup "${ABOX_DEPLOY_TX_BACKUP:-}"; then
+        if rollback_restart_services_from_backup "${ABOX_DEPLOY_TX_BACKUP:-}" 0; then
             ABOX_ROLLBACK_FALLBACK_RC='0'
         else
             ABOX_ROLLBACK_FALLBACK_RC='1'

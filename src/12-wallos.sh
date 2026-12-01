@@ -8101,10 +8101,15 @@ build_ss2022_uri() {
     local host="$1" port="$2" pass="$3"
     # SIP002/SIP022: AEAD-2022 userinfo must not be Base64URL encoded;
     # method and password are percent-encoded as RFC3986 userinfo.
-    printf 'ss://%s:%s@%s:%s#SS\n' \
-        "$(urlencode '2022-blake3-aes-128-gcm')" \
-        "$(urlencode "$pass")" \
-        "$host" "$port"
+    # G9b-16: encode FIRST and check both results, then emit the URI in
+    # one go: the old printf with $(urlencode ...) inline swallowed an
+    # encoder failure (the substitution yields empty strings, printf
+    # still succeeds) and emitted a method-less, password-less URI with
+    # rc=0. A failed encode now refuses and emits no half-finished URI.
+    local _method='' _pass=''
+    _method=$(urlencode '2022-blake3-aes-128-gcm') || return 1
+    _pass=$(urlencode "$pass") || return 1
+    printf 'ss://%s:%s@%s:%s#SS\n' "$_method" "$_pass" "$host" "$port"
 }
 
 singbox_hy2_tls_json() {

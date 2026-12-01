@@ -2880,11 +2880,14 @@ routing_service_stable() {
 }
 
 # Surgically merge routing state into the LIVE config file, validate, restart.
-# $1 = xray | singbox (defaults to $CORE). The argument is a preference,
-# not an absolute: the effective core is resolved from the live core
-# config actually on disk (see below), so a stale .env CORE (e.g.
-# "hysteria" after an attach deploy that never wrote .env) cannot fail
-# the apply before it touches live.
+# $1 = xray | singbox. An explicitly passed core is a REQUIREMENT
+# (Audit 20261201 G5-7): when its live config is missing the apply
+# fails instead of silently applying to the other core. With no $1
+# the core defaults to $CORE and stays a preference -- the effective
+# core is resolved from the live core config actually on disk (see
+# below), so a stale .env CORE (e.g. "hysteria" after an attach
+# deploy that never wrote .env) cannot fail the apply before it
+# touches live.
 # R33-03: shared applied-record commit + restart-gate transaction for
 # routing_apply_live, used by the xray and sing-box branches (which
 # were byte-identical apart from the service name). $1 = service name
@@ -2969,7 +2972,16 @@ _routing_commit_applied_and_restart() {
 }
 routing_apply_live() {
     local core='' cfg tmp force_json='[]'
-    if [[ $# -gt 0 ]]; then core="$1"; shift; fi
+    # Audit 20261201 G5-7: an EXPLICITLY requested core is a
+    # requirement, not a preference. The batch caller
+    # (routing_apply_all_managed) enumerates managed services and
+    # passes each core explicitly; silently applying the xray round
+    # to sing-box instead (and reporting the batch a success) hid a
+    # missing/broken xray config. Only the defaulted path (no $1:
+    # core from a possibly stale .env CORE) keeps the old
+    # preference fallback.
+    local _explicit_core=0
+    if [[ $# -gt 0 ]]; then core="$1"; shift; _explicit_core=1; fi
     [[ -n "$core" ]] || core="${CORE:-}"
     # F-NEW-02/L3-11-5: dispatch on the live core config actually on
     # disk, not on the .env CORE value. CORE can lag (e.g. it stays
@@ -2984,8 +2996,8 @@ routing_apply_live() {
     [[ -f "$_live_xray" && ! -L "$_live_xray" ]] && _has_xray=1
     [[ -f "$_live_sb" && ! -L "$_live_sb" ]] && _has_sb=1
     case "$core" in
-        xray) (( _has_xray == 1 )) || { (( _has_sb == 1 )) && core='singbox' || return 1; } ;;
-        singbox|sing-box) (( _has_sb == 1 )) || { (( _has_xray == 1 )) && core='xray' || return 1; } ;;
+        xray) (( _has_xray == 1 )) || { if (( _explicit_core == 1 )); then return 1; fi; (( _has_sb == 1 )) && core='singbox' || return 1; } ;;
+        singbox|sing-box) (( _has_sb == 1 )) || { if (( _explicit_core == 1 )); then return 1; fi; (( _has_xray == 1 )) && core='xray' || return 1; } ;;
         *) if (( _has_xray == 1 )); then core='xray'; elif (( _has_sb == 1 )); then core='singbox'; else return 1; fi ;;
     esac
     if (( $# > 0 )); then

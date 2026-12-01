@@ -6826,11 +6826,30 @@ PY_TRAFFIC
 }
 current_period=$(date +%Y-%m)
 stop_all_owned_services() {
-    local srv _rc=0
-    for srv in xray sing-box hysteria; do
-        owned "$srv" || continue
+    # Audit 20261201 G5-10 (High, quota-block fail-open): the fallback
+    # MUST cover every service the strict path attempted. It used to
+    # iterate only `owned` services, so when an EXPECTED service had
+    # no `owned` marker (e.g. CORE=xray with a lost marker), the strict
+    # path failed on it and the fallback silently skipped exactly that
+    # service -- every other stop succeeding made the whole block chain
+    # return 0 while the expected service kept running. Iterate the
+    # expected set instead (CORE/MODE services plus owned auxiliaries):
+    # stop_owned itself still refuses a foreign active service, so
+    # this only ever fails closed, never stops anything foreign.
+    # A list failure also fails closed (best-effort owned stops are
+    # still attempted first in that case).
+    local srv _rc=0 _list=''
+    if ! _list=$(expected_service_list); then
+        for srv in xray sing-box hysteria; do
+            owned "$srv" || continue
+            stop_owned "$srv" || _rc=1
+        done
+        return 1
+    fi
+    while IFS= read -r srv; do
+        [[ -n "$srv" ]] || continue
         stop_owned "$srv" || _rc=1
-    done
+    done <<< "$_list"
     return "$_rc"
 }
 traffic_fail_closed() {

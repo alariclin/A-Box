@@ -34636,6 +34636,11 @@ PY_HOT_BIND
     # position (first, or second after the API control rule for a
     # legacy dokodemo-door API; first when .api.listen is set). Any
     # other layout reads as unguarded (fail closed: restart).
+    # G4-02 (arb-B): the predicate also requires a resolving
+    # domainStrategy (IPOnDemand or IPIfNonMatch): with AsIs -- or
+    # an absent field, whose Xray default is AsIs -- a domain
+    # destination is never resolved for routing, so the guard rule
+    # cannot match it and the config reads as unguarded.
     if jsonc_strip_comments "$cfg" 2>/dev/null | jq -e '
         def abox_loopback_rule:
             {type: "field", ip: ["127.0.0.0/8", "::1/128"], outboundTag: "block"};
@@ -34645,6 +34650,7 @@ PY_HOT_BIND
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
         | ($t != "block")
+          and (((.routing.domainStrategy // "AsIs") == "IPOnDemand") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch"))
           and (([.outbounds[]? | select(.tag == "block")] as $blocks
                 | ($blocks | length) == 1 and $blocks[0].protocol == "blackhole")
           and (if .api.listen != null then (.routing.rules[0] == $guard)
@@ -34805,6 +34811,14 @@ xray_apply_loopback_guard() {
               (if $has_control then [$control, $rule] else [$rule] end)
               + (.routing.rules | map(select(. != $rule and (if $has_control then . != $control else true end))))
           )
+        # G4-02 (arb-B): normalize .routing.domainStrategy. With AsIs
+        # (the Xray default when the field is absent), a domain
+        # destination is never resolved for routing, so the loopback
+        # IP rule above never matches it and the domain can resolve
+        # to loopback at the outbound stage. IPOnDemand resolves
+        # domains for routing; IPIfNonMatch is equally safe and is
+        # preserved, as is any other explicit value.
+        | if (.routing.domainStrategy // "AsIs") == "AsIs" then .routing.domainStrategy = "IPOnDemand" else . end
     ' "$src" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     # R27b-M2: a stripped-to-empty input makes jq emit nothing with rc
     # 0, and `jq empty` also passes on an empty file: refuse an empty

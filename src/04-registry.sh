@@ -2827,6 +2827,11 @@ stop_abox_service() {
 
 stop_all_managed_services() {
     local failed=0
+    # N-2: stopping managed services changes live service state, so a
+    # transaction that reaches this point has mutated -- even when a
+    # particular service was already stopped. The rollback wrapper
+    # consults the flag, not the individual stop results.
+    _tx_mark_mutated 2>/dev/null || true
     stop_abox_service xray || failed=1
     stop_abox_service sing-box || failed=1
     stop_abox_service hysteria || failed=1

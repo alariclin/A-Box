@@ -477,6 +477,25 @@ _abox_fw_state_lock() {
             break
         fi
         if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            # G3-06 (arb-B): pin the just-created file to root:root
+            # 0600 before locking it. Creation inherits the caller's
+            # effective gid (e.g. sudo -g <non-root-group>), so
+            # without this the first call leaves a 0:<non-root> lock
+            # that every later call rejects as untrusted. Only forced
+            # as root; a non-root caller keeps the existing behaviour.
+            # On failure: return 1 without deleting the file and
+            # without locking.
+            if [[ "$EUID" == 0 ]]; then
+                chown 0:0 "$lock_file" 2>/dev/null || return 1
+                chmod 600 "$lock_file" 2>/dev/null || return 1
+                [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+                lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+                if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                    (( (8#$lock_mode & 8#077) == 0 )) || return 1
+                else
+                    return 1
+                fi
+            fi
             break
         fi
         _tries=$((_tries + 1))

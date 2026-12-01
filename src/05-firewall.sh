@@ -1666,7 +1666,17 @@ _allowport_ipt_apply_v6() {
         0) return 0 ;;
         1)
             _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || return 1
-            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then return 0; else return 1; fi
+            # G3-05 (arb-B): a failed post-insert re-check must not
+            # leave the just-inserted rule live: undo it with a direct
+            # -D before returning 1. (Not _iptables_delete_owned_rule:
+            # it is gated on the same query that just errored, so it
+            # would never issue the delete.)
+            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then
+                return 0
+            else
+                _iptables_do "$IPT6" -D INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || true
+                return 1
+            fi
             ;;
         *) return 1 ;;
     esac
@@ -1997,10 +2007,25 @@ allowPort() {
         0) ;;
         1)
             _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            _v4_added=1
             # M3-B2 (P1-5b): an insert that reports success without
             # installing the rule must not pass: re-verify presence.
-            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then :; else die "$(tprintf fw2_v4_allow "${spec}/${type}")"; fi
-            _v4_added=1
+            # G3-05 (arb-B): the re-check runs AFTER _v4_added=1, and
+            # a failed re-check first undoes the just-added rule with
+            # a direct -D (not _iptables_delete_owned_rule: it is
+            # gated on the same query that just errored, so it would
+            # never issue the delete), then verifies the rule is gone
+            # and warns if it cannot be proven gone, before dying.
+            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then
+                :
+            else
+                _iptables_do "$IPT" -D INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || true
+                if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+                if (( check_rc != 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_ipt_rb_fail "${spec}/${type}")${NC}"
+                fi
+                die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            fi
             ;;
         *) die "$(tprintf fw2_v4_check "${spec}/${type}")" ;;
     esac

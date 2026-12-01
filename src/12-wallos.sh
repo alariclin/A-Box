@@ -5459,6 +5459,29 @@ _wallos_abort_started_install() {
     elif [[ "$_wallos_created_id" =~ ^[0-9a-f]{64}$ ]] &&
         [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_wallos_created_id" 2>/dev/null || true)" == "true" ]]; then
         docker rm -f "$_wallos_created_id" >/dev/null 2>&1 || true
+        # G9b-03: a fresh install starts its frontend (HTTPS Caddy /
+        # Cloudflare Tunnel) BEFORE the DB-health gate, so a failure
+        # after setup left the public frontend running against the
+        # container just deleted above. Tear down both fronts
+        # best-effort: each teardown only touches the A-Box-owned
+        # abox-wallos-* unit (a foreign unit refuses via
+        # _wallos_front_unit_owned_or_absent) and returns 0 when the
+        # front is absent, so paths that never started a front are
+        # unaffected. A tunnel token that predates this run was
+        # backed up into .upgrade-transaction.cftoken by the install
+        # flow; the cftunnel teardown deletes the token file, so the
+        # pre-existing token is restored afterwards (a token this run
+        # itself wrote has no backup and is correctly removed with
+        # the front). A failed teardown is reported, never fatal:
+        # the install is already failing and the container is gone.
+        local _ab_tok_backup="$WALLOS_DIR/.upgrade-transaction.cftoken" _ab_tok_restore=0
+        [[ -f "$_ab_tok_backup" && ! -L "$_ab_tok_backup" ]] && _ab_tok_restore=1
+        wallos_https_teardown >/dev/null 2>&1 || msg "${RED}The Wallos HTTPS frontend could not be stopped; it may still be listening.${NC}" >&2
+        wallos_cftunnel_teardown >/dev/null 2>&1 || msg "${RED}The Wallos tunnel frontend could not be stopped; it may still be listening.${NC}" >&2
+        if (( _ab_tok_restore == 1 )); then
+            cp -a "$_ab_tok_backup" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null && chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || msg "${RED}The pre-existing tunnel token could not be restored after the frontend teardown.${NC}" >&2
+        fi
+        return 0
     else
         msg "${YELLOW}No verified container ID for this attempt; not deleting 'wallos' by name.${NC}" >&2
     fi

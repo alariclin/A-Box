@@ -240,6 +240,25 @@ list_xhttp_live_uuids() {
     rm -f -- "$_jq_cfg"
     return 0
 }
+# G10a-10: the Vision counterpart of list_xhttp_live_uuids. A Vision
+# inbound is a VLESS inbound serving the Reality Vision link: TCP
+# transport with Reality security, or carrying a vision tag (the
+# codebase itself selects the vision port by tag test "vision").
+# Returns 1 when no such inbound exists or the config cannot be read;
+# a readable inbound is authoritative even when its client list is
+# empty (same rule as the XHTTP reader).
+list_vision_live_uuids() {
+    local cfg='' _jq_cfg=''
+    cfg=$(users_cfg_of xray 2>/dev/null) || return 1
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _jq_cfg=$(mktemp /tmp/A-Box-vision-live.XXXXXX) || return 1
+    jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -e '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("vision")) or (((.streamSettings.network // "tcp") == "tcp") and ((.streamSettings.security // "") == "reality"))))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -r '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("vision")) or (((.streamSettings.network // "tcp") == "tcp") and ((.streamSettings.security // "") == "reality")))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    rm -f -- "$_jq_cfg"
+    return 0
+}
 write_full_uuid_list_to_file() {
     local out="$1" _tmp='' _rc=0
     # TRAP-7(c): declare first, assign separately -- `local x=$(cmd)` masks

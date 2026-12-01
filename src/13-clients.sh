@@ -1356,6 +1356,28 @@ EOF_CLASH
 # gate or write failure; returns 2 when the node has no VLESS leg to
 # deliver (preflight: nothing to write, no file is left behind).
 # No public subscription service is created; the file is local-only, 600.
+# G10a-10: shared live-inbound membership for the VLESS legs, used
+# by view_config (URI, QR and JSON all fold the verdict into the
+# _vless_ok / _xhttp_ok flags). $1 = leg (vision|xhttp), $2 = uuid.
+# Tri-state: 0 the UUID is a member of the live inbound, 1
+# authoritatively absent (the live inbound is readable and the UUID
+# is not in it -- a readable inbound is authoritative even when its
+# client list is empty), 2 unverifiable (no live inbound for the leg
+# or the live config unreadable: not deployed yet, or a read failure).
+# Callers fail OPEN on 2: the .env-driven link is the only thing a
+# not-yet-deployed stack has. There is deliberately no registry
+# fallback here (unlike _mihomo_xhttp_uuid_deliverable below): the
+# registry cannot prove the live server will accept the credential.
+_vless_live_uuid_member() {
+    local _leg="$1" _uuid="$2" _live=''
+    case "$_leg" in
+        vision) _live=$(list_vision_live_uuids 2>/dev/null) || return 2 ;;
+        xhttp) _live=$(list_xhttp_live_uuids 2>/dev/null) || return 2 ;;
+        *) return 2 ;;
+    esac
+    [[ -n "$_live" ]] || return 1
+    if grep -qxF -- "$_uuid" <<< "$_live"; then return 0; else return 1; fi
+}
 # R60-M2: is this UUID deliverable as an XHTTP node in the
 # single-user file? Tri-state: 0 deliverable, 1 authoritatively
 # absent (live list readable and the UUID is not in it, or the
@@ -1684,7 +1706,7 @@ view_config() {
     # the (empty) local and the global fallback never works.
     local _clash_sub_global="${CLASH_SUB_URL:-}"
     local F_IP="${LINK_IP:-}" S_IP VLESS_URL XHTTP_URL HY2_URL SS_URL CLASH_FILE CLASH_SUB_URL CLASH_SCHEME MIHOMO_USER_FILE _mihomo_single_rc=0
-    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok
+    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok _lm_rc
     # H-24: a bad Hy2 port endpoint skips the Hy2 blocks below (and warns)
     # instead of killing the whole view (menu 12 must not die on one
     # protocol's port problem).
@@ -1778,6 +1800,28 @@ view_config() {
         msg "${YELLOW}[!] Hy2 node not publishable (no live Hy2 inbound with usable credentials); Hy2 links skipped.${NC}"
         _hy2_json_ok=0
         _hy2_pub_ok=0
+    fi
+    # G10a-10: live-inbound membership for the VLESS legs, matching
+    # the YAML channel (XHTTP: E62-NEW-01; Vision: the same rule via
+    # list_vision_live_uuids). Folding the verdict into _vless_ok /
+    # _xhttp_ok covers the URI + QR blocks and the XHTTP JSON block
+    # below, which all read those flags. Only an authoritative
+    # absence (rc 1) hides the link; an unverifiable state (rc 2:
+    # no live inbound, unreadable config, not deployed yet) keeps
+    # the old .env-driven behaviour.
+    if [[ "$MODE" == *'VISION'* || "$MODE" == *'ALL'* || "$MODE" == 'VLESS_SS' ]] && (( _vless_ok == 1 )); then
+        _vless_live_uuid_member vision "${UUID:-}"; _lm_rc=$?
+        if (( _lm_rc == 1 )); then
+            msg "${YELLOW}[!] UUID is not in the live Vision inbound; Vision link skipped.${NC}"
+            _vless_ok=0
+        fi
+    fi
+    if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+        _vless_live_uuid_member xhttp "${UUID:-}"; _lm_rc=$?
+        if (( _lm_rc == 1 )); then
+            msg "${YELLOW}[!] UUID is not in the live XHTTP inbound; XHTTP link skipped.${NC}"
+            _xhttp_ok=0
+        fi
     fi
     msg "${BLUE}======================================================================${NC}"
     msg "${BOLD}${CYAN}$(tprintf view_config_network_params_title "${MODE:-}")${NC}"

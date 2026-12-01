@@ -3292,7 +3292,7 @@ confirm_deployment_replacement() {
 
 standalone_tag_set() { # $1 = core -> standalone inbound tags, one per line
     case "$1" in
-        sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
+        sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in snell-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
         xray) printf '%s\n' trojan-landing socks5-landing ;;
         *) return 1 ;;
     esac

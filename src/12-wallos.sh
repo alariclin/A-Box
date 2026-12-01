@@ -828,8 +828,17 @@ wallos_rollback_to_version() {
     # X-04: rollback's purpose IS downgrade; do not reuse the install-path
     # anti-downgrade gate (wallos_candidate_version_allowed) here. Instead
     # require the target to be strictly older than the installed version.
+    # G9a-9: read the installed image from the PINNED container ID,
+    # never by name: a concurrent operator re-occupying the 'wallos'
+    # name between the pin above and this read would hand the version
+    # gate a foreign image. An empty pin (confirmed absent) leaves
+    # the value empty, and the state-VERSION fallback below applies
+    # exactly as before.
     local _installed_img _installed_ver
-    _installed_img=$(docker inspect -f '{{.Config.Image}}' wallos 2>/dev/null || true)
+    _installed_img=''
+    if [[ -n "$_rb_cid" ]]; then
+        _installed_img=$(docker inspect -f '{{.Config.Image}}' "$_rb_cid" 2>/dev/null || true)
+    fi
     _installed_img="${_installed_img#docker.io/}"
     _installed_ver="${_installed_img##*:}"
     # U115: containers created by digest have no parseable version in
@@ -966,8 +975,18 @@ wallos_rollback_to_version() {
     if [[ -n "$_rb_cid" ]]; then _wallos_stop_id "$_rb_cid" || true; fi
     # N-11: capture the pre-rollback image BEFORE removing the container,
     # so the prune step can retain 2 images (new current + previous). (NEW-1)
+    # G9a-9: read it from the PINNED container ID, never by name: the
+    # stop above leaves a window in which a concurrent operator can
+    # re-occupy the 'wallos' name, and a by-name re-read would hand
+    # recovery (and the prune) the FOREIGN container's image. The
+    # pinned ID names the container this rollback owns, whatever the
+    # name currently points at. An empty pin (confirmed absent) leaves
+    # the value empty and the format gate below refuses, as before.
     local prev_image
-    prev_image=$(docker inspect -f '{{.Image}}' wallos 2>/dev/null || true)
+    prev_image=''
+    if [[ -n "$_rb_cid" ]]; then
+        prev_image=$(docker inspect -f '{{.Image}}' "$_rb_cid" 2>/dev/null || true)
+    fi
     # Normalize docker.io/ prefix (matches _installed_img and old_image handling).
     prev_image="${prev_image#docker.io/}"
     # R14-F14-02: the captured reference is the immutable image ID

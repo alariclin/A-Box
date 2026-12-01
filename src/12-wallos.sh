@@ -2745,9 +2745,16 @@ EOF_B15_SIDECAR
             wallos_cftunnel_teardown || return 1
             ;;
     esac
+    # G9a-11: remove the cftoken sidecar BEFORE the journal, with a
+    # hard failure (same order as the committed branch above): the
+    # journal is the only record that could ever trigger this cleanup,
+    # and a failure here must keep the journal so a retry can remove
+    # it. Deleting the journal first orphaned a failed sidecar delete
+    # (the next run saw no journal, returned 0 at once, and the stale
+    # token stayed on disk forever).
+    rm -f -- "$WALLOS_DIR/.upgrade-transaction.cftoken" || return 1
     rm -f -- "$journal" || return 1
     rm -f -- "$WALLOS_DIR/.upgrade-transaction.frontend" 2>/dev/null || true
-    rm -f -- "$WALLOS_DIR/.upgrade-transaction.cftoken" 2>/dev/null || true
     # H7-F1: recovery succeeded; any transaction cidfile left by an
     # interrupted retry is spent (best-effort).
     rm -f -- "$WALLOS_DIR/.upgrade-transaction.cid" 2>/dev/null || true

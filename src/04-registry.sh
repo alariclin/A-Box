@@ -5794,6 +5794,19 @@ if command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -S INPUT >/dev/
         echo 'A-Box firewall restore: IPv6 snapshot is not A-Box owned; refusing to restore.' >&2
         exit 1
     fi
+    # G2-03 (20261201): the v6 backend --test must ALSO run before the
+    # v4 leg: the v4 leg commits live state (and deletes its restore
+    # backup on success), so a v6 --test failure after it leaves the
+    # host "v4 updated, v6 not updated" with no v4 backup. Only a
+    # snapshot that passes structural validation gets the --test here;
+    # an invalid snapshot is left to the v6 block below (which decides
+    # from the live state), and a missing/empty snapshot is the
+    # fresh-boot case. The v6 block keeps its own --test as a second
+    # gate for a transient failure between the two.
+    if [[ -e "$SNAP_V6" || -L "$SNAP_V6" ]] && [[ -s "$SNAP_V6" ]] && snapshot_valid "$SNAP_V6" && ! snapshot_test_valid "$SNAP_V6" ip6tables-restore; then
+        echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
+        exit 1
+    fi
 fi
 # R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
 _fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1

@@ -2893,7 +2893,8 @@ routing_service_stable() {
 # were byte-identical apart from the service name). $1 = service name
 # (xray | sing-box), $2 = live config path, $3 = live backup file,
 # $4 = applied-record path, $5 = applied-record backup file (empty when
-# no applied record existed). Commits the new .applied record, then
+# no applied record existed), $6 = absorbed-rules file for this core
+# (JSON array from the merge pre-pass; empty/absent = none). Commits the new .applied record, then
 # restarts only when the gate permits; on any failure the live config
 # and the applied record are rolled back, so the next apply still sees
 # the old record and re-pushes the policy.
@@ -2909,13 +2910,34 @@ _routing_commit_applied_and_restart() {
         msg "${YELLOW}[!] $(tr_msg warp_applied_fail)${NC}"
         return 1
     fi
+    # Audit 20261201 G5-9: persist the absorbed sets (hand-written
+    # rules content-equal to state rules). Old entries survive only
+    # when the rule is still in the PRE-merge live config ($live_bak):
+    # a rule the admin has since deleted by hand must not stay
+    # absorbed forever, or a later genuinely-managed copy could
+    # never be retired. The other core's set is preserved verbatim --
+    # this commit only knows this core's pre-merge rules.
+    local _old_abs_xray='[]' _old_abs_sb='[]' _pre_xray='[]' _pre_sb='[]' _new_abs='[]'
+    if [[ -f "$applied_file" ]]; then
+        _old_abs_xray=$(jq -c 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+        _old_abs_sb=$(jq -c 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+    fi
+    if [[ -f "$live_bak" ]]; then
+        case "$core" in
+            xray) _pre_xray=$(jq -c '.routing.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
+            sing-box) _pre_sb=$(jq -c '.route.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
+        esac
+    fi
+    if [[ -n "${6:-}" && -f "$6" ]]; then
+        _new_abs=$(jq -c 'if type == "array" then . else [] end' "$6" 2>/dev/null || printf '[]')
+    fi
     # R16-F09-03: refuse a directory $applied_file target:
     # `mv -f file dir/` succeeds by moving the record INTO the
     # dir, so without this guard the code walks past the commit
     # point with no record file and later rule deletions cannot
     # retire the still-live rules. Failure routes to the
     # existing rollback below.
-    if [[ ! -d "$applied_file" ]] && jq -c '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)]}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
+    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --argjson oldx "$_old_abs_xray" --argjson oldsb "$_old_abs_sb" --argjson newabs "$_new_abs" --argjson prex "$_pre_xray" --argjson presb "$_pre_sb" '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
         :
     else
         rm -f "$atmp"
@@ -3026,7 +3048,7 @@ routing_apply_live() {
     # state since then are retired from the live config instead of
     # lingering as orphans (e.g. warp-out after warp_undeploy, which
     # deletes the state entry before re-applying).
-    local prev_applied='[]' prev_rules_xray='[]' prev_rules_singbox='[]'
+    local prev_applied='[]' prev_rules_xray='[]' prev_rules_singbox='[]' absorbed_xray='[]' absorbed_singbox='[]'
     if [[ -f "$applied_src" ]]; then
         if ! jq empty "$applied_src" >/dev/null 2>&1; then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
@@ -3053,6 +3075,20 @@ routing_apply_live() {
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
+        # Audit 20261201 G5-9: hand-written rules absorbed as managed
+        # (see the merge below). The applied record carries the
+        # absorbed sets so a rule the admin wrote -- content-equal
+        # to a state rule -- is never retired as managed. Same
+        # R33-02 type discipline as the fields above: a non-array
+        # fails the apply instead of silently dropping history.
+        if ! absorbed_xray=$(jq -c -e 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else error("applied .absorbed_xray is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+            msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
+            return 1
+        fi
+        if ! absorbed_singbox=$(jq -c -e 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else error("applied .absorbed_singbox is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+            msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
+            return 1
+        fi
     fi
     case "$core" in
         xray)
@@ -3066,12 +3102,33 @@ routing_apply_live() {
             # C-2 (Gemini): save/restore the caller's RETURN trap (L10-fix pattern): a lingering trap refires on ancestor returns (fatal under set -u) and can delete an ancestor's live temp file.
             local _jq_caller_trap=''
             _jq_caller_trap=$(trap -p RETURN 2>/dev/null || true)
-            trap 'rm -f -- "$_jq_cfg" 2>/dev/null || true; if [[ -n "${_jq_caller_trap:-}" ]]; then eval "$_jq_caller_trap"; else trap - RETURN; fi; true' RETURN
+            trap 'rm -f -- "$_jq_cfg" "${_absorbed_file:-}" 2>/dev/null || true; if [[ -n "${_jq_caller_trap:-}" ]]; then eval "$_jq_caller_trap"; else trap - RETURN; fi; true' RETURN
             jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f "$_jq_cfg"; return 1; }
             local _routing_d=''
             _routing_d=$(mktemp -d /tmp/A-Box-routing.XXXXXX) || return 1
             tmp="$_routing_d/routing.json"
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_xray" '
+            # Audit 20261201 G5-9: compute the absorbed set BEFORE the
+            # merge. A live rule the admin wrote by hand -- present in
+            # the live config, never applied by us ($prevr), but
+            # content-equal to a current state rule -- would otherwise
+            # be absorbed as managed on this apply and retired when
+            # the state later drops it. Absorbed rules are recorded
+            # in the applied record (see _routing_commit_applied_and_
+            # restart) and the merge below keeps them; the outbound-
+            # retirement gate still applies to them.
+            local _absorbed_file='' _absorbed_all='[]'
+            # NOTE: mktemp OUTSIDE $_routing_d -- the routing dir is
+            # removed before the commit call below, and the commit
+            # helper reads this file ($6). The RETURN trap installed
+            # with $_jq_cfg above also removes this file on return.
+            _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_xray" --argjson absorbed "$absorbed_xray" '
+                ((.routing.rules // []) | map(select((($prevr | index(.)) | not) and (([$st[0].rules[]?.xray_rule] | index(.)) != null)))) as $newly
+                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+                rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
+            fi
+            printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
+            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_xray" --argjson absorbed "$_absorbed_all" '
                 ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | .outbounds |= (((. // []) as $orig
@@ -3079,9 +3136,9 @@ routing_apply_live() {
                     | (($orig | map(select(.tag as $t | ($managed + $retired) | index($t) | not))) as $kept
                         | $kept[0:$splice] + [$st[0].outbounds[]?.xray] + $kept[$splice:])))
                 | .routing.rules = (((.routing.rules // []) as $orig
-                    | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and (. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not)) | not) | index(true) // ($orig | length)) as $splice
-                    | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and (. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not))))) as $kept
-                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule] + $kept[$splice:])))
+                    | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
+                    | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
+                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select((($kept | index(.)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
@@ -3104,7 +3161,7 @@ routing_apply_live() {
                 applied_bak=$(mktemp) || { if cp -f -- "$live_bak" "$cfg" 2>/dev/null && prepare_abox_runtime_permissions xray 2>/dev/null; then rm -f -- "$live_bak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; msg "${YELLOW}[!] $(tr_msg warp_applied_fail)${NC}"; return 1; }
                 cp -a -- "$applied_file" "$applied_bak" && chmod 600 -- "$applied_bak" || { if cp -f -- "$live_bak" "$cfg" 2>/dev/null && prepare_abox_runtime_permissions xray 2>/dev/null; then rm -f -- "$live_bak" "$applied_bak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; msg "${YELLOW}[!] $(tr_msg warp_applied_fail)${NC}"; return 1; }
             fi
-            _routing_commit_applied_and_restart xray "$cfg" "$live_bak" "$applied_file" "$applied_bak" || return 1
+            _routing_commit_applied_and_restart xray "$cfg" "$live_bak" "$applied_file" "$applied_bak" "$_absorbed_file" || return 1
             ;;
         singbox|sing-box)
             cfg='/etc/sing-box/config.json'
@@ -3119,12 +3176,32 @@ routing_apply_live() {
             # C-2 (Gemini): save/restore the caller's RETURN trap (L10-fix pattern): a lingering trap refires on ancestor returns (fatal under set -u) and can delete an ancestor's live temp file.
             local _jq_caller_trap=''
             _jq_caller_trap=$(trap -p RETURN 2>/dev/null || true)
-            trap 'rm -f -- "$_jq_cfg" 2>/dev/null || true; if [[ -n "${_jq_caller_trap:-}" ]]; then eval "$_jq_caller_trap"; else trap - RETURN; fi; true' RETURN
+            trap 'rm -f -- "$_jq_cfg" "${_absorbed_file:-}" 2>/dev/null || true; if [[ -n "${_jq_caller_trap:-}" ]]; then eval "$_jq_caller_trap"; else trap - RETURN; fi; true' RETURN
             jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f "$_jq_cfg"; return 1; }
             local _routing_d=''
             _routing_d=$(mktemp -d /tmp/A-Box-routing.XXXXXX) || return 1
             tmp="$_routing_d/routing.json"
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_singbox" '
+            # Audit 20261201 G5-9 (sing-box twin of the xray fix above):
+            # same absorbed-set computation, with the geosite-expanded
+            # state rules ($srules, same expression as the merge below)
+            # as the comparison set.
+            local _absorbed_file='' _absorbed_all='[]'
+            # NOTE: mktemp OUTSIDE $_routing_d -- the routing dir is
+            # removed before the commit call below, and the commit
+            # helper reads this file ($6). The RETURN trap installed
+            # with $_jq_cfg above also removes this file on return.
+            _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$absorbed_singbox" '
+                ($st[0].rules | map(.singbox_rule
+                    | if has("geosite") then
+                        (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
+                      else . end)) as $srules
+                | ((.route.rules // []) | map(select((($prevr | index(.)) | not) and (($srules | index(.)) != null)))) as $newly
+                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+                rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
+            fi
+            printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
+            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$_absorbed_all" '
                 ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | ($st[0].outbounds | map(.singbox
@@ -3150,9 +3227,9 @@ routing_apply_live() {
                         | $kept[0:$splice] + $obs + $kept[$splice:])))
                 | .endpoints = (((.endpoints // []) | map(select(.tag as $t | ($managed + $retired) | index($t) | not))) + $eps)
                 | .route.rules = (((.route.rules // []) as $orig
-                    | ($orig | map((.outbound as $t | $retired | index($t) | not) and (. as $r | ((($prevr + $srules) | index($r)) | not)) | not) | index(true) // ($orig | length)) as $splice
-                    | (($orig | map(select((.outbound as $t | $retired | index($t) | not) and (. as $r | ((($prevr + $srules) | index($r)) | not))))) as $kept
-                        | $kept[0:$splice] + $srules + $kept[$splice:])))
+                    | ($orig | map((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
+                    | (($orig | map(select((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
+                        | $kept[0:$splice] + ($srules | map(select((($kept | index(.)) | not)))) + $kept[$splice:])))
                 | ($prevr | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $prevtags
                 | (.route.rules | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $refd
                 | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($tags | index($t)) | not) and ((($prevtags | index($t)) | not) or (($refd | index($t)) | . != null))))) + ($tags | map({type:"remote", tag:., format:"binary",
@@ -3183,7 +3260,7 @@ routing_apply_live() {
                 applied_bak=$(mktemp) || { if cp -f -- "$live_bak" "$cfg" 2>/dev/null && prepare_abox_runtime_permissions sing-box 2>/dev/null; then rm -f -- "$live_bak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; msg "${YELLOW}[!] $(tr_msg warp_applied_fail)${NC}"; return 1; }
                 cp -a -- "$applied_file" "$applied_bak" && chmod 600 -- "$applied_bak" || { if cp -f -- "$live_bak" "$cfg" 2>/dev/null && prepare_abox_runtime_permissions sing-box 2>/dev/null; then rm -f -- "$live_bak" "$applied_bak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; msg "${YELLOW}[!] $(tr_msg warp_applied_fail)${NC}"; return 1; }
             fi
-            _routing_commit_applied_and_restart sing-box "$cfg" "$live_bak" "$applied_file" "$applied_bak" || return 1
+            _routing_commit_applied_and_restart sing-box "$cfg" "$live_bak" "$applied_file" "$applied_bak" "$_absorbed_file" || return 1
             ;;
         *) return 1 ;;
     esac

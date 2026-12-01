@@ -1309,11 +1309,26 @@ users_reg_merge_fresh() {
             ($f.name == $u.name)
             or ((($f.login // "") != "") and ($f.login == ($u.login // $u.name)))
             or ((($u.login // "") != "") and ($f.name == $u.login));
+        # O5-01 (audit-20261201): claim($fresh; $u) is the ONE fresh
+        # user that is a rotation of registry user $u, or null. Name
+        # wins first (adopt makes fresh names unique); login is only
+        # a fallback, and only when exactly one fresh user matches
+        # by login. The old code took (name_matches | .[0]): with
+        # two registry users sharing one login, both claimed the
+        # same first fresh user -- one ended up with the other secret and
+        # the second fresh secret was lost from the registry
+        # entirely (the append branch excluded it by the same
+        # login match). An ambiguous login match now claims
+        # nothing: the registry value is kept, and the unclaimed
+        # fresh users are appended instead of dropped.
+        def claim($fresh; $u):
+            ([$fresh[] | select(.name == $u.name)] | .[0])
+            // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
         . as $r | ($s[0].users // []) as $fresh
         | .users = (
             [.users[] | . as $u
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
-             | ([$fresh[] | select(name_matches(.; $u))] | .[0]) as $nm
+             | (claim($fresh; $u)) as $nm
              # R41a-M4: the $m branch must also take password_only
              # from fresh: a mode switch with the same secret kept the
              # stale mode (the header comment already promises this
@@ -1323,7 +1338,7 @@ users_reg_merge_fresh() {
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
                 ([$r.users[] | select(.secret == $f.secret and (if ($f.password_only // false) then true else (.name == $f.name) end) and (.uuid // "") == ($f.uuid // ""))] | length == 0)
-                and ([$r.users[] | select(name_matches($f; .))] | length == 0)
+                and ([$r.users[] | select(claim($fresh; .) == $f)] | length == 0)
               )])[] as $f (
                 {used: [.users[].name], out: []};
                 (.used) as $used
@@ -7157,26 +7172,58 @@ try:
     conn.settimeout(4)
     req = (f"POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n").encode('ascii') + query
     conn.sendall(req)
-    chunks = []
-    while True:
+    # O5-02 (audit-20261201): read by framing, not to EOF. A server
+    # that keeps the connection open (or ignores Connection: close)
+    # used to stall the probe until the 4s timeout even after a
+    # complete valid response had arrived. Read headers first, then
+    # the body by Content-Length, by chunked framing, or (no framing
+    # at all) to EOF as a last resort.
+    buf = b''
+    while b'\r\n\r\n' not in buf:
         data = conn.recv(65536)
-        if not data: break
-        chunks.append(data)
-    elapsed = (time.monotonic() - start) * 1000
-    conn.close()
-    resp = b''.join(chunks)
-    head, _, body = resp.partition(b'\r\n\r\n')
+        if not data: raise RuntimeError('eof before headers')
+        buf += data
+    head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')
     if int(parts[1]) != 200: raise RuntimeError('http status')
     if b'transfer-encoding: chunked' in head.lower():
-        out = b''; rest = body
+        out = b''
         while True:
-            line, _, rest = rest.partition(b'\r\n')
-            n = int(line.strip(), 16)
+            while b'\r\n' not in body:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunked body')
+                body += data
+            line, _, body = body.partition(b'\r\n')
+            # Chunk extensions (RFC 9112, e.g. '21;foo=bar') are
+            # legal; strip them before parsing the size.
+            n = int(line.split(b';', 1)[0].strip(), 16)
             if n == 0: break
-            out += rest[:n]; rest = rest[n + 2:]
+            while len(body) < n + 2:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunk')
+                body += data
+            out += body[:n]; body = body[n + 2:]
         body = out
+    else:
+        clen = None
+        for hline in head.split(b'\r\n')[1:]:
+            if hline.lower().startswith(b'content-length:'):
+                clen = int(hline.split(b':', 1)[1].strip())
+                break
+        if clen is not None:
+            while len(body) < clen:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in body')
+                body += data
+            body = body[:clen]
+        else:
+            while True:
+                data = conn.recv(65536)
+                if not data: break
+                body += data
+    elapsed = (time.monotonic() - start) * 1000
+    conn.close()
     if len(body) < 12: raise RuntimeError('short response')
     rid, flags, qd, an, ns, ar = struct.unpack('!HHHHHH', body[:12])
     if rid != ident or not (flags & 0x8000) or (flags & 15) != 0 or an < 1: raise RuntimeError('query failed')

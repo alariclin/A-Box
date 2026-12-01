@@ -3539,6 +3539,47 @@ PY_SELFTEST_YAML
         _tmpl_fn=$(printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} /^}$/ && on {exit}')
         [[ -n "$_main_fn" && "$_main_fn" == "$_tmpl_fn" ]] || { echo "FAIL: stop family drift: $_sf differs between main script and traffic_monitor template"; failures=$((failures + 1)); }
     done
+    # O4-2 (audit-20261201): behaviour-level template/main parity for
+    # the traffic pair reader + state rollback. The stop-family guard
+    # above is byte-identical, which cannot apply here (the template
+    # uses PAIR_STATE + inline validators, main uses
+    # ABOX_TRAFFIC_PAIR_STATE + helper validators), so prove the
+    # behaviour matches on the two audit cases instead: a two-line
+    # pair file is corrupt on both sides, and a symlinked rollback
+    # target is broken (not written through) on both sides. Root
+    # only: the pair gate requires root:root ownership.
+    if (( EUID == 0 )); then
+        local _o42_tmp='' _o42_ok=1
+        _o42_tmp=$(mktemp -d /tmp/A-Box-o42-selftest.XXXXXX) || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
+        if [[ -n "$_o42_tmp" && "$_o42_ok" == 1 ]]; then
+            : > "$_o42_tmp/tmpl-fns.sh"
+            for _sf in read_traffic_pair_fields __abox_tm_state_rollback; do
+                printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' >> "$_o42_tmp/tmpl-fns.sh"
+            done
+            : > "$_o42_tmp/main-fns.sh"
+            for _sf in desired_state_valid traffic_period_valid read_traffic_pair_fields __abox_traffic_state_rollback; do
+                awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' "$0" >> "$_o42_tmp/main-fns.sh"
+            done
+            bash -n "$_o42_tmp/tmpl-fns.sh" || { echo 'FAIL: O4-2 self-test traffic template extraction is not valid bash'; failures=$((failures + 1)); }
+            bash -n "$_o42_tmp/main-fns.sh" || { echo 'FAIL: O4-2 self-test main traffic extraction is not valid bash'; failures=$((failures + 1)); }
+            mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
+            if chgrp 0 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" && chmod 600 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair"; then
+                ( PAIR_STATE="$_o42_tmp/tmpl/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/tmpl-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 template must reject a two-line pair file'; failures=$((failures + 1)); }
+                ( ABOX_TRAFFIC_PAIR_STATE="$_o42_tmp/main/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/main-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 main must reject a two-line pair file'; failures=$((failures + 1)); }
+            else
+                echo 'FAIL: O4-2 self-test pair file setup failed'; failures=$((failures + 1))
+            fi
+            printf 'GOOD\n' > "$_o42_tmp/tmpl-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/tmpl-outside"; ln -s "$_o42_tmp/tmpl-outside" "$_o42_tmp/tmpl-target"
+            ( source "$_o42_tmp/tmpl-fns.sh"; __abox_tm_state_rollback 1 "$_o42_tmp/tmpl-backup" "$_o42_tmp/tmpl-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/tmpl-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/tmpl-target" && "$(cat "$_o42_tmp/tmpl-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 template rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            printf 'GOOD\n' > "$_o42_tmp/main-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/main-outside"; ln -s "$_o42_tmp/main-outside" "$_o42_tmp/main-target"
+            ( source "$_o42_tmp/main-fns.sh"; __abox_traffic_state_rollback 1 "$_o42_tmp/main-backup" "$_o42_tmp/main-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/main-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/main-target" && "$(cat "$_o42_tmp/main-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 main rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            rm -rf -- "$_o42_tmp"
+        fi
+    fi
     # C-1 (Gemini): behaviour-level stop-family check with a fake core
     # process. The drift guard above only proves the two copies match; a
     # helper missing from BOTH sides would still pass it. Source the

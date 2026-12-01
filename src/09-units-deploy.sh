@@ -3161,7 +3161,8 @@ _hy2hop_nft_expected_rules() {
 }
 
 # Status of one nft table, from a ruleset text ($1), family ($2) and
-# table name ($3). Prints absent|match|empty|mismatch.
+# table name ($3). Prints absent|match|empty|mismatch (unknown on
+# inspection failure, with rc 1).
 # rc 0 = inspected, 1 = ruleset unusable (caller: inspection-failed).
 # match = exactly the upstream content (every expected rule in both
 # chains, no extras; duplicate identical rules are allowed -- a
@@ -3177,6 +3178,7 @@ _hy2hop_nft_table_status() {
         printf 'absent\n'; return 0
     fi
     _expected=$(_hy2hop_nft_expected_rules "$_fam")
+    local _awk_rc=0
     _block=$(printf '%s\n' "$_ruleset" | awk -v fam="$_fam" -v tbl="$_tbl" '
         function braces(s,    n, i, ch) { n=0; for (i=1; i<=length(s); i++) { ch=substr(s,i,1); if (ch=="{") n++; else if (ch=="}") n-- } return n }
         /^[[:space:]]*#/ { next }
@@ -3190,7 +3192,16 @@ _hy2hop_nft_table_status() {
             print
             next
         }
-    ')
+    ') || _awk_rc=$?
+    if (( _awk_rc != 0 )); then
+        # Audit 20261201 G6-2: a failed extraction is not an empty
+        # table. An empty _block would have made _rules_total stay 0
+        # and returned `empty`, and the caller deletes `match|empty`
+        # tables -- a populated table could be deleted because the
+        # inspection failed. Report inspection-failed instead; the
+        # caller treats rc 1 as unverifiable and never deletes.
+        printf 'unknown\n'; return 1
+    fi
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         _t="${_line#"${_line%%[![:space:]]*}"}"
         _t="${_t%"${_t##*[![:space:]]}"}"

@@ -662,6 +662,15 @@ EOF_CLASH
 _clash_registry_users_json() {
     local reg="$1"
     [[ -f "$reg" && ! -L "$reg" && -r "$reg" ]] || return 1
+    # G10a-11: validate the document shape BEFORE extracting. jq
+    # without -e exits 0 on empty input, and .users[] iterates an
+    # object's values, so a zero-byte file and an object-form .users
+    # both used to read as a legal (empty) registry and the caller
+    # fell back to the stale single-node credential. The slurp
+    # check enforces exactly one JSON document, a top-level object,
+    # a .users array, and object elements; a legal empty registry
+    # ({"users": []}) still passes with no records.
+    jq -s -e 'length == 1 and (.[0] | type == "object") and (.[0].users | type == "array") and (all(.[0].users[]; type == "object"))' "$reg" >/dev/null 2>&1 || return 1
     jq -c '.users[] | select(.disabled != true and ((.blocked // "") == "")) | {name: (.name // ""), secret: (.secret // ""), login: (.login // .name // "")}' "$reg" 2>/dev/null || return 1
     return 0
 }

@@ -6824,7 +6824,14 @@ finally:
 PY_TRAFFIC
     umask "$_te_umask"
 }
-current_period=$(date +%Y-%m)
+# Audit 20261201 G5-11: validate the period (exit code AND format).
+# An unvalidated `date` failure left current_period empty, which made
+# the cross-month branch below true and lifted an active quota block
+# (MAINTENANCE + restore + RUNNING on a block that should still be
+# active). Fail closed: log and exit before any state transition; the
+# next minute's run retries with a working clock.
+current_period=$(date +%Y-%m) || { traffic_error 'current billing period could not be determined (date failed); leaving prior desired state unchanged'; exit 1; }
+[[ "$current_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || { traffic_error 'current billing period has an unexpected format; leaving prior desired state unchanged'; exit 1; }
 stop_all_owned_services() {
     # Audit 20261201 G5-10 (High, quota-block fail-open): the fallback
     # MUST cover every service the strict path attempted. It used to

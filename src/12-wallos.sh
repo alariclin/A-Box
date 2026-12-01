@@ -7215,7 +7215,13 @@ wallos_abandon_interrupted_upgrade() {
             if [[ "$_pubport" =~ ^[0-9]+$ && "$_port" =~ ^[0-9]+$ ]] && wallos_https_setup "$_pubport" "$_port"; then
                 msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
             else
+                # G9b-15: the transaction IS abandoned (the journal was
+                # deleted above), but the frontend did not converge:
+                # report a partial failure (rc 1) instead of a silent
+                # success. The retry entry stays in the message itself
+                # (re-run the install to repair the frontend).
                 msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
             fi
             ;;
         cftunnel)
@@ -7223,12 +7229,24 @@ wallos_abandon_interrupted_upgrade() {
                 msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
             else
                 msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
             fi
             ;;
         *)
-            wallos_https_teardown >/dev/null 2>&1 || true
-            wallos_cftunnel_teardown >/dev/null 2>&1 || true
-            msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
+            # G9b-15: both teardowns run (no short-circuit) and their
+            # failures are no longer swallowed: a leftover frontend is
+            # a partial failure (rc 1), not "done". Teardown returns 0
+            # when the front is absent, so a failure means a real front
+            # could not be removed.
+            local _td_ok=1
+            wallos_https_teardown >/dev/null 2>&1 || _td_ok=0
+            wallos_cftunnel_teardown >/dev/null 2>&1 || _td_ok=0
+            if (( _td_ok == 1 )); then
+                msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
+            else
+                msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
+            fi
             ;;
     esac
     return 0
@@ -7315,8 +7333,15 @@ wallos_menu() {
                     msg "${RED}$(tr_msg wl_remove_fail)${NC}"
                 fi
                 if (( _wl_removed == 1 )); then
-                    wallos_https_teardown >/dev/null 2>&1 || true
-                    wallos_cftunnel_teardown >/dev/null 2>&1 || true
+                    # G9b-15: the menu uninstall also swallowed both
+                    # teardown failures (|| true) and reported nothing:
+                    # a frontend that could not be stopped stays public
+                    # after the container is gone. Report it loudly
+                    # (same wording as the abort path above) instead of
+                    # swallowing it; teardown returns 0 when the front
+                    # is absent, so a failure is a real leftover.
+                    wallos_https_teardown >/dev/null 2>&1 || msg "${RED}The Wallos HTTPS frontend could not be stopped; it may still be listening.${NC}"
+                    wallos_cftunnel_teardown >/dev/null 2>&1 || msg "${RED}The Wallos tunnel frontend could not be stopped; it may still be listening.${NC}"
                     # R3-NEW-03: the menu delete never reclaimed the firewall
                     # openings. Seed the registry from the live state
                     # first (a pre-fix install never wrote .fw-opened),

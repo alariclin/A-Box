@@ -5281,6 +5281,35 @@ _wallos_fw_rule_live() {
     return 1
 }
 
+# G9b-08(B): print the live managed Wallos container's publicly
+# published HostPorts (one "hostip:hostport" pair per line).
+# Tri-state: 0 = probed (container absent, or present and managed --
+# pairs printed, possibly none); 1 = a container holds the name but
+# is not A-Box-managed (refuse); 2 = unknown (no docker binary, or
+# an inspect error that is not a proven absence).
+# Only non-loopback bindings are printed: a loopback-only HostPort
+# never had a public firewall opening, and its port number alone
+# must never become evidence against another feature's public rule.
+_wallos_fw_container_ports() {
+    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport=''
+    if _err=$(docker container inspect wallos 2>&1 >/dev/null); then
+        _cid=$(_wallos_container_id 2>/dev/null || true)
+        [[ -n "$_cid" ]] || return 2
+        _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_cid" 2>/dev/null || true)
+        [[ "$_lbl" == 'true' ]] || return 1
+        _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null || true)
+        for _pair in $_pairs; do
+            _hip="${_pair%:*}"; _hport="${_pair##*:}"
+            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s\n' "$_hip" "$_hport" ;; *) continue ;; esac
+        done
+        return 0
+    elif _wallos_container_gone "$_err"; then
+        return 0
+    else
+        return 2
+    fi
+}
+
 # Rebuild a missing Wallos firewall registry from live firewall state.
 # M-28 follow-up: installs predating the registry (.fw-opened) opened
 # ports but recorded them nowhere durable, so reclaiming them later was
@@ -5350,13 +5379,42 @@ wallos_fw_import_legacy_registry() {
     # loop keeps it while the challenge still needs it, so importing it
     # here is safe even when another feature opened it.
     _candidates+=('80/tcp')
+    # G9b-08(B): the live container's published ports are Wallos
+    # openings too -- the state PORT can lag the container (a port
+    # change rewrites the state before the container is rebuilt, or
+    # a pre-registry install). Probe them as candidates, label-gated
+    # by the helper above. Unknown container state refuses when
+    # there is no registry to fall back on (the live Wallos ports
+    # cannot be verified, so a success claim would be unverified);
+    # with a registry in place the registry identifies the openings
+    # and the probe gap is skipped.
+    local _cports='' _cprc=0 _cport='' _container_ports_found=0
+    local -a _ccandidates=()
+    _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
+    case "$_cprc" in
+        0)
+            for _cport in $_cports; do
+                _cport="${_cport##*:}"
+                if valid_canonical_port "$_cport" 2>/dev/null; then
+                    # Container-derived candidates are probed in their
+                    # own loop below: their HostIp was already proven
+                    # public by the helper, so the state-BIND gate of
+                    # the state-candidate loop must not skip them.
+                    _ccandidates+=("${_cport}/tcp")
+                    _container_ports_found=1
+                fi
+            done
+            ;;
+        1) return 1 ;;
+        2) (( _reg_exists == 0 )) && return 1 ;;
+    esac
     # A Wallos directory with no readable state port means the install
     # predates state tracking: its openings cannot be identified, so
     # fail loudly rather than claim a verified clean slate - unless the
     # caller already supplied explicit ports to import, or a registry
     # already exists (it identifies openings to reclaim, and 80/tcp
     # is still probed below).
-    if (( _state_known == 0 )) && (( $# == 0 )) && [[ -d "$WALLOS_DIR" ]] && (( _reg_exists == 0 )); then
+    if (( _state_known == 0 )) && (( _container_ports_found == 0 )) && (( $# == 0 )) && [[ -d "$WALLOS_DIR" ]] && (( _reg_exists == 0 )); then
         msg "${YELLOW}[!] Wallos state has no readable port, so pre-registry firewall openings cannot be identified; check the firewall rules manually.${NC}"
         return 1
     fi
@@ -5374,6 +5432,21 @@ wallos_fw_import_legacy_registry() {
                 continue
             fi
         fi
+        _wallos_fw_rule_live "$spec" "$proto"; _rc=$?
+        case "$_rc" in
+            0) wallos_fw_register_opened "$spec" "$proto" || return 1 ;;
+            1) : ;;
+            *) return 1 ;;
+        esac
+    done
+    # G9b-08(B): container-derived candidates (live-managed-container
+    # HostPorts, already proven publicly bound): the same live-check
+    # and register, without the state-BIND gate -- the gate exists to
+    # keep a loopback state PORT from claiming another feature's
+    # public rule, and it cannot apply to a port the managed
+    # container itself publishes publicly.
+    for _entry in "${_ccandidates[@]}"; do
+        spec="${_entry%/*}"; proto="${_entry##*/}"
         _wallos_fw_rule_live "$spec" "$proto"; _rc=$?
         case "$_rc" in
             0) wallos_fw_register_opened "$spec" "$proto" || return 1 ;;
@@ -5490,6 +5563,15 @@ wallos_fw_reclaim_registered() { # $@ = "spec/proto" entries to KEEP
         fi
         _removed=1
     done <<< "$_reg_content"
+    # G9b-08(A): persist BEFORE deregistering. The old order
+    # published the emptied registry first and only then called
+    # save_firewall_rules, so a save failure left the deregistration
+    # durable while the persistence failed: the opening could never
+    # be reclaimed again (and a reboot resurrected the rule with no
+    # record). Now a failed save returns with the ORIGINAL registry
+    # untouched, and the retry converges: the delete helpers treat
+    # an absent rule as success, so the re-run saves and publishes.
+    if (( _removed == 1 )); then save_firewall_rules || return 1; fi
     # 07h1-03: publish the new registry atomically (temp file in the
     # same directory + mv): the old in-place truncate destroyed the
     # original the moment the write failed, deregistering entries
@@ -5499,7 +5581,6 @@ wallos_fw_reclaim_registered() { # $@ = "spec/proto" entries to KEEP
     printf '%s' "$_kept" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     chmod 600 "$_tmp" 2>/dev/null || true
     mv -f -- "$_tmp" "$reg" || { rm -f -- "$_tmp"; return 1; }
-    if (( _removed == 1 )); then save_firewall_rules || return 1; fi
     (( _failed == 0 ))
 }
 

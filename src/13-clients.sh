@@ -2276,8 +2276,11 @@ abox_render_xhttp_cdn_client() {
     [[ -n "$pin" ]] && pin_param="&pinSHA256=$pin"
     # R4-23(c): a failed final stdout write must propagate, not report
     # success with an undelivered link.
+    # G10a-14: the URI authority needs the bracketed form of an IPv6
+    # origin (uri_host); the JSON above keeps the bare address, which
+    # is what the client config needs.
     printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up%s#%s\n' \
-        "${UUID:-}" "$address" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
+        "${UUID:-}" "$(uri_host "$address")" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
     return 0
 }
 

@@ -1289,6 +1289,65 @@ users_hy2_read_users() {
 }
 
 
+# O2-04: per-registry flock for the read-modify-write in
+# users_reg_merge_fresh (same idiom as _abox_fw_state_lock in
+# src/05: root-only lock file, never unlinked, blocking flock with
+# a 30s wait, fail-closed when flock is missing or the wait times
+# out). The lock file lives next to the registry it guards, one
+# per (core, tag); the lock identity is re-entrancy-guarded so a
+# caller that already holds this registry's lock does not deadlock
+# on its own flock. Holders release via a RETURN trap installed by
+# the caller (see users_reg_merge_fresh), so every exit path
+# unlocks; the fd is closed, never the file unlinked (a waiter may
+# already have it open).
+users_reg_lock_file() {
+    local _dir="$1" _core="$2" _tag="$3"
+    printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
+}
+users_reg_lock_acquire() {
+    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0
+    [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
+    # Re-entrant: already holding this registry's lock.
+    [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
+    # A different registry's lock is already held: refuse rather than
+    # clobbering the live fd (no caller nests merges today).
+    [[ -z "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    dir=$(dirname -- "$regfile") || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    lock_file=$(users_reg_lock_file "$dir" "$core" "$tag") || return 1
+    while :; do
+        if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+            [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+            [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+            lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || return 1
+            else
+                return 1
+            fi
+            break
+        fi
+        if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            break
+        fi
+        _tries=$((_tries + 1))
+        (( _tries < 3 )) || return 1
+    done
+    exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
+    flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    ABOX_USERS_REG_LOCK_ID="$core/$tag"
+    return 0
+}
+users_reg_lock_release() {
+    [[ -n "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 0
+    [[ "${ABOX_USERS_REG_LOCK_FD:-}" =~ ^[0-9]+$ ]] || return 0
+    eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"
+    unset ABOX_USERS_REG_LOCK_FD
+    unset ABOX_USERS_REG_LOCK_ID
+    return 0
+}
+
 # Merge a fresh adoption into an existing registry (S2-NEW-04).
 # $1=core $2=tag $3=registry-file $4=fresh-file (users_adopt output).
 # Identity is the user NAME (login for credential-type registries): a
@@ -1304,6 +1363,18 @@ users_hy2_read_users() {
 users_reg_merge_fresh() {
     local core="$1" tag="$2" regfile="$3" freshfile="$4" merged=''
     [[ -f "$regfile" && ! -L "$regfile" && -f "$freshfile" && ! -L "$freshfile" ]] || return 1
+    # O2-04: hold this registry's lock for the whole read (jq below)
+    # -> compute -> write (users_reg_write) sequence. Without it two
+    # concurrent merges both read the pre-merge registry and the last
+    # writer silently discards the other's new user (40/40 rounds
+    # lost). Fail closed when the lock cannot be taken: return 1
+    # without writing anything. The RETURN trap releases the lock on
+    # every exit path (C-2 save/restore pattern, as in
+    # record_native_firewall_rule).
+    users_reg_lock_acquire "$core" "$tag" "$regfile" || return 1
+    local _reg_caller_trap=''
+    _reg_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap 'users_reg_lock_release; if [[ -n "${_reg_caller_trap:-}" ]]; then eval "$_reg_caller_trap"; else trap - RETURN; fi; true' RETURN
     merged=$(jq -c --slurpfile s "$freshfile" '
         def name_matches($f; $u):
             ($f.name == $u.name)
@@ -1331,7 +1402,7 @@ users_reg_merge_fresh() {
                 | {used: ($used + [$c]), out: (.out + [$f + (if ($f.email // "") == ($r.tag + "/" + $f.name) then {name: $c, email: ($r.tag + "/" + $c)} else {name: $c} end)])}
               ) | .out)
           )
-        | .server_secret = ($s[0].server_secret // .server_secret)
+        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret else .server_secret end)
     ' "$regfile" 2>/dev/null) || return 1
     [[ -n "$merged" ]] || return 1
     users_reg_write "$core" "$tag" "$merged"

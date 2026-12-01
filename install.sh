@@ -13958,6 +13958,10 @@ valid_ipv4_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 32 || return 1
+        # O1-1: reject zero-padded masks the same way octets below
+        # reject leading zeroes. A decimal parser reads /00 as /0,
+        # silently widening an SS whitelist entry to allow-all.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS=.
@@ -13981,6 +13985,9 @@ valid_ipv6_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 128 || return 1
+        # O1-1: reject zero-padded masks (see valid_ipv4_cidr above):
+        # /00 reads as /0 to every decimal parser.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" == *:* ]] || return 1
     [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
@@ -25692,7 +25699,9 @@ clean_nat_rules() {
             # with success and left owned rules uncleaned. The whole
             # diagnostic is classified now: a veto word anywhere, or
             # a second failure on a later line, fails closed. The v6
-            # branch below is untouched (P1-12a whitelist stands).
+            # branch below now uses the same strict classifier
+            # (O2-02); only the P1-12a "incompatible" exemption is
+            # kept there, as an anchored pattern alternative.
             local _nat_err
             _nat_err=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>&1 >/dev/null || true)
             local _fw_nat_body="$_nat_err"
@@ -25729,15 +25738,36 @@ clean_nat_rules() {
             done
         else
             ipv6_nat_error=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>&1 >/dev/null || true)
-            # M3-B2 (P1-12a, arbitrated NOT fixed): "incompatible" stays
-            # whitelisted by design -- the self-test requires
-            # clean_nat_rules to tolerate an nft-incompatible v6
-            # NAT table, and F2 G4.5 asserts the same. Unlike
-            # "permission denied" (state may exist unseen), an
-            # incompatible table was not created by the iptables
-            # API, so no iptables-managed v6 NAT rules can be in
-            # it; v4 has no such exemption (F2 G4.6).
-            if ! grep -Eiq "table ['\"]?nat['\"]? does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool" <<< "$ipv6_nat_error"; then
+            # O2-02: the v6 branch used to apply the N-obs-1 loose
+            # substring whitelist here (any diagnostic merely
+            # containing "protocol not supported" read as "no NAT
+            # table", so a mixed diagnostic broke out with success
+            # and left owned v6 NAT rules uncleaned). It now uses
+            # the same R2-14(b) strict classifier as the v4 branch
+            # above: veto words anywhere in the diagnostic, first-
+            # line anchoring, trailing-line discipline, modprobe-
+            # prefix stripping. The P1-12a "incompatible" exemption
+            # is kept, as one anchored pattern alternative -- the
+            # self-test requires clean_nat_rules to tolerate an
+            # nft-incompatible v6 NAT table, and F2 G4.5 asserts
+            # the same. Unlike "permission denied" (state may exist
+            # unseen), an incompatible table was not created by the
+            # iptables API, so no iptables-managed v6 NAT rules can
+            # be in it; v4 has no such exemption (F2 G4.6).
+            local _fw_nat_body="$ipv6_nat_error"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            done
+            local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            local _fw_nat_norm
+            _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+            local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
+            [[ "${IPT6##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$ipv6_nat_error" \
+                && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
+                : # Exempt: genuinely no v6 NAT table (or incompatible table).
+            else
                 failed=1
             fi
         fi
@@ -29148,13 +29178,32 @@ env_set_trojan_port() {
 # Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
 # .env, write failure). The value is written single-quoted via
 # env_quote so a later load_abox_env reads it back verbatim.
+# O1-2: the replace path rewrites the file line-by-line into a temp
+# file and renames it (same model as write_env), never via sed: the
+# quoted value may contain sed-replacement metacharacters (&, \,
+# any delimiter) and env_quote's '\'' splice, all of which sed
+# would reinterpret -- corrupting the value or bricking the file.
 env_set_value() {
     local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
     [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+        local _tmp _mode _line _replaced=0 _nonl=0
+        _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
+        _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
+        [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            if [[ "$_line" == "$_key="* ]]; then
+                printf '%s=%s\n' "$_key" "$_q"; _replaced=1
+            else
+                printf '%s\n' "$_line"
+            fi
+        done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
+        (( _nonl == 1 )) && truncate -s -1 "$_tmp" 2>/dev/null || true
+        chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
         if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
             printf '\n' >> "$_envf" 2>/dev/null || return 1
@@ -29563,9 +29612,19 @@ f2b_port_groups() {
         while [[ "$item" == ' '* || "$item" == *' ' ]]; do item="${item# }"; item="${item% }"; done
         while [[ "$item" == $'\t'* || "$item" == *$'\t' ]]; do item="${item#$'\t'}"; item="${item%$'\t'}"; done
         [[ -n "$item" ]] || continue
+        # O1-5: validate numerically, not just by shape. The old
+        # shape-only check let 0, 99999 and reversed ranges through
+        # although the header promises only multiport-safe values
+        # reach the jail; anything else is logged and skipped, never
+        # failing the whole jail.
         if [[ "$item" =~ ^[0-9]+-[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
             item="${item/-/:}"
-        elif [[ ! "$item" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
+        elif [[ "$item" =~ ^[0-9]+:[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        elif [[ "$item" =~ ^[0-9]+$ ]]; then
+            valid_canonical_port "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        else
             printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2
             continue
         fi
@@ -30843,8 +30902,14 @@ check_socket_or_fail() {
     case "$rc" in
         0) return 0 ;;
         1) failed_srv="$srv"; return 0 ;;
-        2) exit 0 ;;
-        *) exit 0 ;;
+        # O1-4: rc 2 is UNKNOWN (ss missing/failed), never healthy:
+        # record it in probe_unknown and return non-zero so the
+        # caller keeps the failure count instead of clearing it.
+        # The old `exit 0` also aborted the whole probe script here
+        # (this runs in the probe's main shell, not a subshell),
+        # skipping every remaining socket check.
+        2) probe_unknown=1; return 2 ;;
+        *) probe_unknown=1; return 2 ;;
     esac
 }
 # H-04 (Carbon): users_sync removes an inbound from config.json when its
@@ -31262,6 +31327,10 @@ hysteria_official_hop_firewall_ok() {
 }
 case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
 failed_srv=''
+# O1-4: set by check_socket_or_fail when a probe outcome is UNKNOWN
+# (ss missing/failed). Unknown is neither healthy nor failed: the
+# healthy-exit below must not clear the failure count for it.
+probe_unknown=''
 service_active_owned "$MAIN_SRV" || failed_srv="$MAIN_SRV"
 MAIN_PID=${SERVICE_PID:-}
 HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
@@ -31364,7 +31433,7 @@ if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep 
     fi
     unset _b6_drift
 fi
-if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
+if [[ -z "$failed_srv" ]]; then [[ -z "${probe_unknown:-}" ]] && rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks
 # above run without the runtime lock, so a healthy per-minute probe
 # never contends with an interactive session (the occasional
@@ -50882,7 +50951,28 @@ _hy2hop_fetch_ipt_listing() {
     _out=$(_iptables_q "$_bin" -t nat -S 2>/dev/null); _rc=$?
     if (( _rc != 0 )); then
         _err=$(_iptables_q "$_bin" -t nat -S 2>&1 >/dev/null || true)
-        if printf '%s\n' "$_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool"; then
+        # O2-03: the missing-table exemption used to be a loose
+        # substring grep with no veto, no anchoring and no
+        # first-line discipline (the N-obs-1 defect class the v4
+        # strict classifier in clean_nat_rules / clean_chain v8
+        # already fixed). Any diagnostic merely containing
+        # "protocol not supported" returned rc 0 with an empty
+        # listing, and every caller read rc 0 as "no HYSTERIA hop
+        # chains". Classify the whole diagnostic the strict way
+        # instead; only a genuinely missing (or nft-incompatible)
+        # nat table returns rc 0 with an empty listing.
+        local _fw_nat_body="$_err"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+        done
+        local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        local _fw_nat_norm
+        _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+        local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
+        [[ "${_bin##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_err" \
+            && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+            && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             printf '%s' ''; return 0
         fi
         return 2
@@ -55125,6 +55215,65 @@ users_hy2_read_users() {
 }
 
 
+# O2-04: per-registry flock for the read-modify-write in
+# users_reg_merge_fresh (same idiom as _abox_fw_state_lock in
+# src/05: root-only lock file, never unlinked, blocking flock with
+# a 30s wait, fail-closed when flock is missing or the wait times
+# out). The lock file lives next to the registry it guards, one
+# per (core, tag); the lock identity is re-entrancy-guarded so a
+# caller that already holds this registry's lock does not deadlock
+# on its own flock. Holders release via a RETURN trap installed by
+# the caller (see users_reg_merge_fresh), so every exit path
+# unlocks; the fd is closed, never the file unlinked (a waiter may
+# already have it open).
+users_reg_lock_file() {
+    local _dir="$1" _core="$2" _tag="$3"
+    printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
+}
+users_reg_lock_acquire() {
+    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0
+    [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
+    # Re-entrant: already holding this registry's lock.
+    [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
+    # A different registry's lock is already held: refuse rather than
+    # clobbering the live fd (no caller nests merges today).
+    [[ -z "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    dir=$(dirname -- "$regfile") || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    lock_file=$(users_reg_lock_file "$dir" "$core" "$tag") || return 1
+    while :; do
+        if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+            [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+            [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+            lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || return 1
+            else
+                return 1
+            fi
+            break
+        fi
+        if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            break
+        fi
+        _tries=$((_tries + 1))
+        (( _tries < 3 )) || return 1
+    done
+    exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
+    flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    ABOX_USERS_REG_LOCK_ID="$core/$tag"
+    return 0
+}
+users_reg_lock_release() {
+    [[ -n "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 0
+    [[ "${ABOX_USERS_REG_LOCK_FD:-}" =~ ^[0-9]+$ ]] || return 0
+    eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"
+    unset ABOX_USERS_REG_LOCK_FD
+    unset ABOX_USERS_REG_LOCK_ID
+    return 0
+}
+
 # Merge a fresh adoption into an existing registry (S2-NEW-04).
 # $1=core $2=tag $3=registry-file $4=fresh-file (users_adopt output).
 # Identity is the user NAME (login for credential-type registries): a
@@ -55140,6 +55289,18 @@ users_hy2_read_users() {
 users_reg_merge_fresh() {
     local core="$1" tag="$2" regfile="$3" freshfile="$4" merged=''
     [[ -f "$regfile" && ! -L "$regfile" && -f "$freshfile" && ! -L "$freshfile" ]] || return 1
+    # O2-04: hold this registry's lock for the whole read (jq below)
+    # -> compute -> write (users_reg_write) sequence. Without it two
+    # concurrent merges both read the pre-merge registry and the last
+    # writer silently discards the other's new user (40/40 rounds
+    # lost). Fail closed when the lock cannot be taken: return 1
+    # without writing anything. The RETURN trap releases the lock on
+    # every exit path (C-2 save/restore pattern, as in
+    # record_native_firewall_rule).
+    users_reg_lock_acquire "$core" "$tag" "$regfile" || return 1
+    local _reg_caller_trap=''
+    _reg_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap 'users_reg_lock_release; if [[ -n "${_reg_caller_trap:-}" ]]; then eval "$_reg_caller_trap"; else trap - RETURN; fi; true' RETURN
     merged=$(jq -c --slurpfile s "$freshfile" '
         def name_matches($f; $u):
             ($f.name == $u.name)
@@ -55167,7 +55328,7 @@ users_reg_merge_fresh() {
                 | {used: ($used + [$c]), out: (.out + [$f + (if ($f.email // "") == ($r.tag + "/" + $f.name) then {name: $c, email: ($r.tag + "/" + $c)} else {name: $c} end)])}
               ) | .out)
           )
-        | .server_secret = ($s[0].server_secret // .server_secret)
+        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret else .server_secret end)
     ' "$regfile" 2>/dev/null) || return 1
     [[ -n "$merged" ]] || return 1
     users_reg_write "$core" "$tag" "$merged"
@@ -83934,6 +84095,10 @@ PY_SELFTEST_TAR
     assert_bad valid_ipv4_cidr 192.0.2.1/999999999999999999999999999
     assert_bad valid_ipv4_cidr 192.0.2.999999999999999999999999/24
     assert_bad valid_ipv4_cidr '192.0.2.1/'
+    # O1-1: zero-padded masks read as their decimal value (/00 is /0).
+    assert_bad valid_ipv4_cidr 192.0.2.1/00
+    assert_bad valid_ipv4_cidr 192.0.2.1/01
+    assert_ok valid_ipv4_cidr 192.0.2.1/0
     assert_ok valid_ip_address 192.0.2.1
     assert_bad valid_ip_address 192.0.2.1/24
     if selftest_has python3; then
@@ -83978,6 +84143,9 @@ PY_SELFTEST_TAR
         # as allow-all); the old assert_bad encoded the rejected behavior.
         assert_ok valid_ipv6_cidr ::/0
         assert_ok valid_ipv6_cidr 2001:db8::/0
+        # O1-1: zero-padded masks (v6).
+        assert_bad valid_ipv6_cidr 2001:db8::/00
+        assert_bad valid_ipv6_cidr 2001:db8::/01
         assert_ok valid_ip_address 2001:db8::1
         assert_bad valid_ip_address 2001:db8::1/64
     else
@@ -85531,7 +85699,15 @@ EOF_FAKE_CURL
     ( tr_msg() { printf '%s' '%n'; }; tprintf synthetic ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted an unsupported printf conversion'; failures=$((failures + 1)); }
     ( tr_msg() { printf '%s' '%s %s'; }; tprintf synthetic only-one ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted mismatched placeholder arguments'; failures=$((failures + 1)); }
     grep -q 'command -v ss >/dev/null 2>&1 || return 2' "$source_body_file" || { echo 'FAIL: health probe socket checker must distinguish unavailable ss'; failures=$((failures + 1)); }
-    grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    # O1-4: the old `2) exit 0 ;;` treated an UNKNOWN probe (ss
+    # missing/failed) as healthy and cleared the failure count; the
+    # unknown outcome must now return non-zero with probe_unknown
+    # set, and the caller must keep the failure count instead of
+    # clearing it. No restart is triggered either way (unknown never
+    # sets failed_srv).
+    grep -q '2) probe_unknown=1; return 2 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    ! grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not report an unknown probe as healthy'; failures=$((failures + 1)); }
+    grep -q 'probe_unknown:-' "$source_body_file" || { echo 'FAIL: health probe must not clear the failure count on an unknown probe'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_DASH' "$source_body_file" || { echo 'FAIL: main vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_VNSTAT_TOTAL_MONITOR' "$source_body_file" || { echo 'FAIL: traffic monitor vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_COMPARE' "$source_body_file" || { echo 'FAIL: traffic quota comparison must use exact integer arithmetic'; failures=$((failures + 1)); }
@@ -85554,6 +85730,11 @@ EOF_FAKE_CURL
     unset _devfd_pattern
     [[ "$(port_spec_for_firewalld 20000:25000)" == '20000-25000' ]] || { echo 'FAIL: firewalld range conversion'; failures=$((failures + 1)); }
     [[ "$(port_list_for_firewalld '443,2053:2500')" == '443,2053-2500' ]] || { echo 'FAIL: firewalld comma-separated port/range conversion'; failures=$((failures + 1)); }
+    # O1-5: f2b_port_groups must drop out-of-range ports and reversed ranges.
+    [[ "$(f2b_port_groups '99999,443')" == '443' ]] || { echo 'FAIL: f2b_port_groups must drop out-of-range ports'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '0')" ]] || { echo 'FAIL: f2b_port_groups must drop port 0'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '20010-20000')" ]] || { echo 'FAIL: f2b_port_groups must drop reversed ranges'; failures=$((failures + 1)); }
+    [[ "$(f2b_port_groups '20000-20010')" == '20000:20010' ]] || { echo 'FAIL: f2b_port_groups range conversion'; failures=$((failures + 1)); }
     if ! (
         firewall_backend() { printf '%s\n' iptables; }
         mock_iptables() { return 0; }
@@ -85594,6 +85775,18 @@ EOF_FAKE_CURL
         ! clean_nat_rules
     ); then
         echo 'FAIL: clean_nat_rules must remain fail-closed on ip6tables initialization permission errors'; failures=$((failures + 1))
+    fi
+    # O2-02: a mixed v6 diagnostic (veto words + a whitelisted substring)
+    # must fail closed, not read as "no NAT table".
+    if ! (
+        firewall_backend() { printf '%s\n' iptables; }
+        mock_iptables() { return 0; }
+        ip6tables() { printf '%s\n' 'ip6tables: permission denied; protocol not supported by diagnostic helper' >&2; return 1; }
+        IPT=mock_iptables; IPT6=ip6tables
+        has_ipv6() { return 1; }
+        ! clean_nat_rules
+    ); then
+        echo 'FAIL: clean_nat_rules must remain fail-closed on mixed IPv6 NAT diagnostics'; failures=$((failures + 1))
     fi
     mkdir -p "$tmp/atomic-dest-dir"
     printf '%s\n' 'payload' > "$tmp/atomic.src2"

@@ -19525,6 +19525,11 @@ shortcut_custom_menu() {
 stop_abox_service() {
     local srv="$1"
     if abox_owns_service "$srv"; then
+        # N-2 (GPT 2b): mark here, after the ownership check and
+        # immediately before the stop that can change live state.
+        # Marking at the stop_all_managed_services entry armed the
+        # gate even when every service was foreign (all stops no-ops).
+        ABOX_DEPLOY_TX_MUTATED=1
         service_manager stop "$srv"
     else
         msg "${YELLOW}[!] $(tprintf dp_skip_foreign_service "$srv")${NC}"
@@ -19534,11 +19539,10 @@ stop_abox_service() {
 
 stop_all_managed_services() {
     local failed=0
-    # N-2: stopping managed services changes live service state, so a
-    # transaction that reaches this point has mutated -- even when a
-    # particular service was already stopped. The rollback wrapper
-    # consults the flag, not the individual stop results.
-    _tx_mark_mutated 2>/dev/null || true
+    # N-2 (GPT 2b): no entry mark here; the mark lives in
+    # stop_abox_service, after its ownership check. The residual-pid
+    # cleanup below only kills PIDs of owned services, each of which
+    # was already marked by its stop above.
     stop_abox_service xray || failed=1
     stop_abox_service sing-box || failed=1
     stop_abox_service hysteria || failed=1
@@ -32781,7 +32785,10 @@ build_xray_config() {
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bx_commit)"; }
     # N-2: record the mutation BEFORE the generated config commits.
-    _tx_mark_mutated 2>/dev/null || true
+    # GPT review: direct assignment, not a helper call behind a
+    # redirection -- if opening /dev/null ever failed, the helper
+    # would never run and the gate would fail open.
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; die "$(tr_msg bx_commit)"; }
     umask "$_bx_umask"
 }
@@ -34697,7 +34704,9 @@ build_singbox_config() {
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bs2_commit)"; }
     # N-2: record the mutation BEFORE the generated config commits.
-    _tx_mark_mutated 2>/dev/null || true
+    # GPT review: direct assignment, not a helper call behind a
+    # redirection (a failed redirection would fail the gate open).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp_out" "$out" || { rm -f "$tmp_out"; die "$(tr_msg bs2_commit)"; }
     umask "$_bs_umask"
 }
@@ -34849,7 +34858,9 @@ generate_self_signed_cert_atomically() {
     if [[ -e "$key" ]]; then key_bak="$tmp/key.old"; cp -a -- "$key" "$key_bak" || { rm -rf "$tmp"; return 1; }; fi
     if [[ -e "$cert" ]]; then cert_bak="$tmp/cert.old"; cp -a -- "$cert" "$cert_bak" || { rm -rf "$tmp"; return 1; }; fi
     # N-2: record the mutation BEFORE the generated key/cert commit.
-    _tx_mark_mutated 2>/dev/null || true
+    # GPT review: direct assignment (a helper behind a redirection
+    # would fail the gate open if the redirection ever failed).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$key_tmp" "$key" || { rm -rf "$tmp"; return 1; }
     if ! mv -f -- "$cert_tmp" "$cert"; then
         _cert_rb_fail=0
@@ -34917,7 +34928,9 @@ EOF_HY2
     }
 
     # N-2: record the mutation BEFORE the generated config commits.
-    _tx_mark_mutated 2>/dev/null || true
+    # GPT review: direct assignment (a helper behind a redirection
+    # would fail the gate open if the redirection ever failed).
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp" "$out" || {
         rm -f -- "$tmp"
         return 1
@@ -35408,8 +35421,9 @@ install_file_atomically() {
     _abox_sync_file "$staged" || { rm -f -- "$staged"; return 1; }
     # N-2: record the mutation BEFORE the staged file commits, so a
     # signal landing between this mark and the rename takes the
-    # conservative (mutated) rollback path.
-    _tx_mark_mutated 2>/dev/null || true
+    # conservative (mutated) rollback path. GPT review: direct
+    # assignment, not a helper call behind a redirection.
+    ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$staged" "$dest" || { rm -f -- "$staged"; return 1; }
 
     # R10-F08-5: the replacement is committed. Return 0 means installed,
@@ -35495,13 +35509,13 @@ remove_core_family_force() {
     done
     (( failed == 0 )) || return 1
 
-    # N-2: record the mutation BEFORE the first removal, so a signal
-    # landing between this mark and the rm takes the conservative
-    # (mutated) rollback path.
-    _tx_mark_mutated 2>/dev/null || true
     for path in "${paths[@]}"; do
         [[ -n "$path" ]] || continue
         [[ -e "$path" || -L "$path" ]] || continue
+        # N-2 (GPT 2a): mark only when a removal is actually about to
+        # happen. Marking before the loop armed the gate even when every
+        # family path was already absent (nothing removed).
+        ABOX_DEPLOY_TX_MUTATED=1
         rm -rf -- "$path" || failed=1
     done
     (( failed == 0 ))
@@ -35567,9 +35581,12 @@ _tx_arm_rollback_critical_section() {
 # reads this flag in deployment_transaction_rollback_inner: an
 # unmutated transaction rolls back as a no-op, and the signal and EXIT
 # abort paths share that gate (both go through the inner function).
-# Call sites use `_tx_mark_mutated 2>/dev/null || true` so an
-# extraction fixture that lifts a single function without this helper
-# keeps working.
+# Marking is a direct assignment (`ABOX_DEPLOY_TX_MUTATED=1`) at each
+# call site, never a helper call behind a redirection: if opening
+# /dev/null ever failed, the helper would never run and the gate would
+# fail open (GPT review). A direct assignment cannot fail and needs no
+# helper to exist, so extraction fixtures that lift a single function
+# keep working.
 ABOX_DEPLOY_TX_MUTATED=0
 # N-2 (A2): provenance for the no-op gate. Set to 1 only by
 # begin_deployment_transaction, in this process. A rollback that
@@ -35580,10 +35597,6 @@ ABOX_DEPLOY_TX_MUTATED=0
 # under a begin), and no-op'ing them would report success while live
 # state is half-destroyed.
 ABOX_DEPLOY_TX_BEGUN=0
-
-_tx_mark_mutated() {
-    ABOX_DEPLOY_TX_MUTATED=1
-}
 
 deployment_transaction_signal_abort() {
     local signal="$1" code=1

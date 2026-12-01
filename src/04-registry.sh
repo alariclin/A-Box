@@ -2818,6 +2818,11 @@ shortcut_custom_menu() {
 stop_abox_service() {
     local srv="$1"
     if abox_owns_service "$srv"; then
+        # N-2 (GPT 2b): mark here, after the ownership check and
+        # immediately before the stop that can change live state.
+        # Marking at the stop_all_managed_services entry armed the
+        # gate even when every service was foreign (all stops no-ops).
+        ABOX_DEPLOY_TX_MUTATED=1
         service_manager stop "$srv"
     else
         msg "${YELLOW}[!] $(tprintf dp_skip_foreign_service "$srv")${NC}"
@@ -2827,11 +2832,10 @@ stop_abox_service() {
 
 stop_all_managed_services() {
     local failed=0
-    # N-2: stopping managed services changes live service state, so a
-    # transaction that reaches this point has mutated -- even when a
-    # particular service was already stopped. The rollback wrapper
-    # consults the flag, not the individual stop results.
-    _tx_mark_mutated 2>/dev/null || true
+    # N-2 (GPT 2b): no entry mark here; the mark lives in
+    # stop_abox_service, after its ownership check. The residual-pid
+    # cleanup below only kills PIDs of owned services, each of which
+    # was already marked by its stop above.
     stop_abox_service xray || failed=1
     stop_abox_service sing-box || failed=1
     stop_abox_service hysteria || failed=1

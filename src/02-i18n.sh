@@ -11285,6 +11285,12 @@ tr_msg() {
         fa:validate_ota_version_direction_downgrade_refused) echo 'کاهش نسخهٔ OTA رد شد: local=%s(%s) remote=%s(%s). اگر کاهش نسخه ضروری است، ABOX_ALLOW_DOWNGRADE=1 را صریحاً تنظیم کنید و فهرست مجاز SHA256 را پیکربندی کنید.' ;;
         zh-tw:validate_ota_version_direction_downgrade_refused) echo '拒絕 OTA 降版: local=%s(%s) remote=%s(%s)。若確實需要降版，請明確設定 ABOX_ALLOW_DOWNGRADE=1，並設定 SHA256 允許清單。' ;;
         ja:validate_ota_version_direction_downgrade_refused) echo 'OTA ダウングレードを拒否しました: local=%s(%s) remote=%s(%s)。ダウングレードが必要な場合は、ABOX_ALLOW_DOWNGRADE=1 を明示的に設定し、SHA256 許可リストを構成してください。' ;;
+        zh:validate_ota_version_direction_installed_unverifiable) echo '已安装脚本的版本无法验证（缺少可信的 ABOX_BUILD/ABOX_BUILD_EPOCH 元数据），已拒绝 OTA。' ;;
+        en:validate_ota_version_direction_installed_unverifiable) echo 'The installed script version cannot be verified (missing trusted ABOX_BUILD/ABOX_BUILD_EPOCH metadata); OTA refused.' ;;
+        ru:validate_ota_version_direction_installed_unverifiable) echo 'Не удаётся проверить версию установленного скрипта (отсутствуют доверенные метаданные ABOX_BUILD/ABOX_BUILD_EPOCH); обновление OTA отклонено.' ;;
+        fa:validate_ota_version_direction_installed_unverifiable) echo 'نسخهٔ اسکریپت نصب‌شده قابل تأیید نیست (فرادادهٔ قابل اعتماد ABOX_BUILD/ABOX_BUILD_EPOCH وجود ندارد)؛ به‌روزرسانی OTA رد شد.' ;;
+        zh-tw:validate_ota_version_direction_installed_unverifiable) echo '已安裝指令稿的版本無法驗證（缺少可信的 ABOX_BUILD/ABOX_BUILD_EPOCH 中繼資料），已拒絕 OTA。' ;;
+        ja:validate_ota_version_direction_installed_unverifiable) echo 'インストール済みスクリプトのバージョンを確認できません（信頼できる ABOX_BUILD/ABOX_BUILD_EPOCH メタデータがありません）。OTA を拒否しました。' ;;
         zh:validate_ota_version_direction_missing_metadata) echo 'OTA 脚本缺少可信的 ABOX_BUILD/ABOX_BUILD_EPOCH 元数据。' ;;
         en:validate_ota_version_direction_missing_metadata) echo 'The OTA script lacks trusted ABOX_BUILD/ABOX_BUILD_EPOCH metadata.' ;;
         ru:validate_ota_version_direction_missing_metadata) echo 'В скрипте OTA отсутствуют доверенные метаданные ABOX_BUILD/ABOX_BUILD_EPOCH.' ;;

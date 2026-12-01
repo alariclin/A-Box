@@ -2338,7 +2338,7 @@ extract_abox_build_metadata() {
 }
 
 validate_ota_version_direction() {
-    local file="$1" metadata remote_build remote_epoch
+    local file="$1" target="${2:-$ABOX_DIR/A-Box.sh}" metadata remote_build remote_epoch installed_metadata installed_build installed_epoch
     metadata=$(extract_abox_build_metadata "$file") || { printf '%s\n' "$(tr_msg validate_ota_version_direction_missing_metadata)" >&2; return 1; }
     IFS='|' read -r remote_build remote_epoch <<< "$metadata"
     # The metadata travels as build|epoch; a '|' inside build would shift
@@ -2348,8 +2348,22 @@ validate_ota_version_direction() {
         printf '%s\n' "$(tr_msg validate_ota_version_direction_bad_metadata)" >&2
         return 1
     fi
-    if (( 10#$remote_epoch < 10#$ABOX_BUILD_EPOCH )); then
-        [[ "${ABOX_ALLOW_DOWNGRADE:-0}" == 1 ]] || { printf '%s\n' "$(tprintf validate_ota_version_direction_downgrade_refused "${ABOX_BUILD}" "${ABOX_BUILD_EPOCH}" "${remote_build}" "${remote_epoch}")" >&2; return 1; }
+    # G10a-06: compare against the file about to be replaced (the
+    # installed target on disk), not the running process's
+    # ABOX_BUILD_EPOCH. Launched from an older copy, the running
+    # epoch can be lower than the installed one, and a candidate
+    # between the two would silently downgrade the installed file.
+    # An installed target whose version cannot be verified (missing
+    # file, symlink, or unreadable metadata) fails closed.
+    [[ -f "$target" && ! -L "$target" ]] || { printf '%s\n' "$(tr_msg validate_ota_version_direction_installed_unverifiable)" >&2; return 1; }
+    installed_metadata=$(extract_abox_build_metadata "$target") || { printf '%s\n' "$(tr_msg validate_ota_version_direction_installed_unverifiable)" >&2; return 1; }
+    IFS='|' read -r installed_build installed_epoch <<< "$installed_metadata"
+    if [[ -z "$installed_build" || ! "$installed_epoch" =~ ^[0-9]+$ || ${#installed_epoch} -gt 18 ]]; then
+        printf '%s\n' "$(tr_msg validate_ota_version_direction_installed_unverifiable)" >&2
+        return 1
+    fi
+    if (( 10#$remote_epoch < 10#$installed_epoch )); then
+        [[ "${ABOX_ALLOW_DOWNGRADE:-0}" == 1 ]] || { printf '%s\n' "$(tprintf validate_ota_version_direction_downgrade_refused "${installed_build}" "${installed_epoch}" "${remote_build}" "${remote_epoch}")" >&2; return 1; }
         [[ -n "${ABOX_OTA_SHA256_ALLOWLIST:-}" ]] || { printf '%s\n' "$(tr_msg validate_ota_version_direction_allowlist_required)" >&2; return 1; }
     fi
     OTA_REMOTE_BUILD="$remote_build"

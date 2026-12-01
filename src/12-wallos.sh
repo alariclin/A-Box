@@ -2394,10 +2394,28 @@ _wallos_recover_interrupted_upgrade_impl() {
             # H7-F1 self-test asserts the exact substring
             # [[ "$_rc_cid" != "$_journal_new_id" ]]. Semantics are
             # unchanged: refuse only when live matches NEITHER the
-            # journal new ID NOR the transaction cidfile.
+            # journal new ID NOR the transaction cidfile -- except
+            # the G9b-02(B) unrefreshed shape below.
             if [[ "$_rc_cid" != "$_journal_new_id" ]] && [[ "$_rc_cid" != "$_txn_cid" ]]; then
-                msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
-                return 1
+                # G9b-02(B): the journal's new_container_id can still
+                # name the pre-upgrade container when the replacement
+                # was created but the journal refresh never landed
+                # (rebind failed, or the process died in the window):
+                # new == old is exactly that unrefreshed shape. The
+                # live container has already passed the managed-label
+                # AND bind-mounts gate above, so it is this
+                # transaction's own replacement, not a foreign
+                # retaker: adopt it (refresh the journal best-effort)
+                # instead of refusing recovery forever. Any other
+                # mismatch (journal names a real replacement that is
+                # not live) still refuses below.
+                if [[ "$_journal_new_id" == "$_journal_container_id" ]]; then
+                    msg "${YELLOW}Recovery: live container differs from the unrefreshed journal (new==old); adopting the live managed container as this transaction's replacement.${NC}"
+                    wallos_upgrade_journal_write active "$_journal_old_image" "$old_port" "$old_tz" "$old_bind" "$backup" "$was_running" "$old_image_id" "$_journal_container_id" "$_rc_cid" 2>/dev/null || true
+                else
+                    msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
+                    return 1
+                fi
             fi
         elif [[ -n "$_journal_container_id" || -n "$_txn_cid" ]]; then
             if [[ "$_rc_cid" != "$_journal_container_id" && "$_rc_cid" != "$_txn_cid" ]]; then
@@ -4168,14 +4186,21 @@ wallos_stack_teardown() {
         # reports it lowercase) and confirmed by `docker ps -a`.
         if _inspect_err=$(docker inspect wallos 2>&1 >/dev/null); then
             local _lbl='' _tid=''
-            _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' wallos 2>/dev/null || true)
+            # G9b-01: pin the ID FIRST, then read the label BY that ID.
+            # A label read by name and an ID read by a later name query
+            # can belong to two different containers when the name is
+            # retaken between the queries; the rm below addresses the
+            # ID, so the label authorizing it must be that ID's own.
+            _tid=$(_wallos_container_id) || _tid=''
+            if [[ -n "$_tid" ]]; then
+                _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_tid" 2>/dev/null || true)
+            fi
             # R16C15-01: only the managed label authorizes removal;
             # a leftover state file alone is not proof of ownership.
             # H7 (R58b-M1): pin the ID next to the label check; the rm
             # below addresses the ID, and the recheck must also prove
             # that ID gone (a same-name recreation must not pass as
             # the removal of the pinned container).
-            _tid=$(_wallos_container_id) || _tid=''
             if [[ "$_lbl" == 'true' && -n "$_tid" ]]; then
                 if _wallos_rm_id "$_tid"; then
                     # Same three-state classification for the post-rm
@@ -4227,7 +4252,19 @@ wallos_stack_teardown() {
             _unknown=1
         fi
     fi
-    if [[ "$_purge" == 'purge-data' && -f "$WALLOS_DIR/.abox-state" && ! -L "$WALLOS_DIR/.abox-state" ]]; then
+    # G9b-04: purge-data is a three-state decision, not a branch
+    # hidden inside the state-marker gate. Previously the whole purge
+    # block only ran when .abox-state was a regular file, so an
+    # explicit purge request with the marker missing returned 0 with
+    # the data still on disk (and the tail below only refuses
+    # _unknown in keep-data mode). Now: a failed removal refuses;
+    # an unproven container state refuses; a missing/untrusted
+    # marker refuses while any data directory exists (the marker is
+    # the only proof this directory is A-Box-managed Wallos data --
+    # never delete it blindly); only "container proven gone AND
+    # marker present" deletes, and "nothing exists at all" is the
+    # only marker-less success.
+    if [[ "$_purge" == 'purge-data' ]]; then
         # U121: never delete data under a container that may still be alive.
         if (( _rm_failed == 1 )); then
             msg "${RED}$(tr_msg wl_td_rm_fail)${NC}"
@@ -4237,6 +4274,13 @@ wallos_stack_teardown() {
             msg "${RED}$(tr_msg wl_td_purge_refuse)${NC}"
             _wallos_show_docker_err "${_inspect_err:-$_recheck_err}"
             return 1
+        fi
+        if [[ ! -f "$WALLOS_DIR/.abox-state" || -L "$WALLOS_DIR/.abox-state" ]]; then
+            if [[ -e "$WALLOS_DIR" || -L "$WALLOS_DIR" ]]; then
+                msg "${RED}$(tr_msg wl_td_purge_refuse)${NC}"
+                return 1
+            fi
+            return 0
         fi
         # R8C15-01: refuse before deleting when a mount sits at
         # or under the data dir; rm -rf would cross it and destroy
@@ -4302,16 +4346,36 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
         msg "${RED}$(tr_msg wl_cf_not_running)${NC}"
         return 1
     fi
-    # R14-03: accept only the healthy codes (same allowlist as
-    # wallos_wait_healthy); a Cloudflare tunnel error (e.g. 530 Error
-    # 1033) means the tunnel is not connected even if cloudflared runs.
-    # Retry empty/000/5xx briefly: cloudflared can be running while the
-    # tunnel is still registering, so one immediate 530 is a race.
-    local _tries=0
+    # G9b-11: a bare status code proves nothing - any server (a foreign
+    # origin, a parked domain, a Cloudflare Access login page) answers
+    # 200. The probe must fetch the body and require the Wallos page
+    # marker, proving the public request reached THIS Wallos. The marker
+    # is the page title, verified against upstream ellite/Wallos:
+    # login.php, registration.php and includes/header.php (the logged-in
+    # dashboard) all carry "<title>Wallos - Subscription Tracker</title>"
+    # - it is the app's branding, not an invented HTML string. -L follows
+    # the app's own redirect (/ -> login.php / registration.php). curl's
+    # exit status is checked: a failed transfer never passes, even when
+    # it printed a code. An allowed code without the marker is a wrong
+    # origin, not a race, so it fails at once instead of retrying.
+    # Empty/000/5xx are retried briefly: cloudflared can be running
+    # while the tunnel is still registering, so one immediate 530 is a
+    # race. A Cloudflare Access redirect lands on an Access login page,
+    # which carries no Wallos marker and is therefore reported as "not
+    # Wallos", never as verified origin reachability.
+    local _tries=0 _resp='' _body=''
     while (( _tries < 6 )); do
-        _code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)
+        _resp=''
+        if ! _resp=$(curl -sS -L --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
+            sleep 2; _tries=$((_tries + 1)); continue
+        fi
+        _code="${_resp##*$'\n'}"
+        _body="${_resp%$'\n'*}"
         case "$_code" in
-            200|301|302|303|307|308) return 0 ;;
+            200|301|302|303|307|308)
+                if [[ "$_body" == *'Wallos - Subscription Tracker'* ]]; then return 0; fi
+                msg "${RED}The public URL https://${host}/ responded (HTTP ${_code}) but did not serve Wallos (no Wallos page found); the domain may point at a different server.${NC}"
+                return 1 ;;
             ''|000|5*) sleep 2; _tries=$((_tries + 1)); continue ;;
             *) break ;;
         esac
@@ -4476,7 +4540,29 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
-        -e TZ="$3" -p "0.0.0.0:$1:80/tcp" --restart unless-stopped "$2" >/dev/null || { rm -rf -- "$_rbd_cid_dir"; return 1; }
+        -e TZ="$3" -p "0.0.0.0:$1:80/tcp" --restart unless-stopped "$2" >/dev/null || {
+        # G9b-02(A): a docker run that fails AFTER creating the
+        # replacement used to delete the cidfile dir and leave the
+        # global empty, so the live replacement had no recorded ID
+        # anywhere. Capture the cidfile ID first: the caller (and a
+        # later recovery) must see the container this attempt
+        # created instead of the deleted old one. The container
+        # itself is left live for the caller to restore or clean
+        # up by that recorded ID; deleting the evidence here is
+        # what wedged the next recovery.
+        if [[ -f "$_rbd_cid_dir/id" ]]; then
+            IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
+        fi
+        if [[ "$_rbd_created_id" =~ ^[0-9a-f]{64}$ ]]; then
+            WALLOS_CREATED_CONTAINER_ID="$_rbd_created_id"
+        else
+            local _rbd_pin=''
+            _rbd_pin=$(_wallos_container_id 2>/dev/null || true)
+            if [[ -n "$_rbd_pin" ]] && [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rbd_pin" 2>/dev/null || true)" == "true" ]]; then
+                WALLOS_CREATED_CONTAINER_ID="$_rbd_pin"
+            fi
+        fi
+        rm -rf -- "$_rbd_cid_dir"; return 1; }
     if [[ -f "$_rbd_cid_dir/id" ]]; then
         IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
     fi
@@ -4508,8 +4594,30 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
 # untouched. Any extraction failure aborts the install instead of
 # starting a container that is guaranteed to crash-loop.
 wallos_preseed_db() { # $1=image
-    local image="$1" _cid="" _tmp=""
-    [[ -f "$WALLOS_DIR/db/wallos.db" ]] && return 0
+    local image="$1" _cid="" _tmp="" _own=''
+    # G9b-06: the old [[ -f ]] short-circuit trusted ANY pre-existing
+    # file -- an empty seed, or a root-owned seed left by a kill
+    # between the atomic publish and the chown below (the publish
+    # helper installs root-owned, so the chown cannot move before
+    # it). Validate the existing file instead of trusting it: a
+    # symlink refuses; an empty file is not a database -- remove it
+    # and seed fresh below; a non-empty file with the wrong owner is
+    # repaired in place (its content is either the template from an
+    # interrupted seed, or a real database the container could not
+    # write to -- either way chown preserves it); only a non-empty
+    # 82:82 file is trusted as-is. A non-empty file is never
+    # deleted here: only the repair flow may replace real data.
+    if [[ -L "$WALLOS_DIR/db/wallos.db" ]]; then return 1; fi
+    if [[ -f "$WALLOS_DIR/db/wallos.db" ]]; then
+        if [[ ! -s "$WALLOS_DIR/db/wallos.db" ]]; then
+            rm -f -- "$WALLOS_DIR/db/wallos.db" || return 1
+        else
+            _own=$(stat -c %u:%g "$WALLOS_DIR/db/wallos.db" 2>/dev/null || true)
+            [[ "$_own" == "82:82" ]] && return 0
+            chown 82:82 "$WALLOS_DIR/db/wallos.db" || return 1
+            return 0
+        fi
+    fi
     _cid=$(docker create "$image" 2>/dev/null) || return 1
     _tmp=$(mktemp -d) || { docker rm "$_cid" >/dev/null 2>&1 || true; return 1; }
     if ! docker cp "$_cid:/var/www/html/db/wallos.empty.db" "$_tmp/wallos.db" >/dev/null 2>&1; then
@@ -4597,6 +4705,20 @@ PY_WALLOS_TEMPLATE
 # only needed when the core tables are missing).
 wallos_db_diagnose() {
     local image="$1" _db="$WALLOS_DIR/db/wallos.db" _tmp='' _cls='' _side=''
+    # G9b-05: a leftover repair journal means a previous repair was
+    # interrupted (or failed) after the destructive step may have
+    # run: the live db may be the new template with the OLD sidecars
+    # still next to it, and SQLite will happily replay a stale -wal
+    # onto the new db (old rows resurrected, new rows lost) while the
+    # core tables still look complete. A foreign -wal with a
+    # self-consistent header cannot be told apart from the db's own
+    # by SQLite itself, so the journal is the durable signal: while
+    # it exists the state is unclassifiable, never healthy. The
+    # repair entry resumes (and clears) the journal before it calls
+    # this function, so a retry is not deadlocked by this gate.
+    if [[ -e "$WALLOS_DIR/.db-repair-journal" || -L "$WALLOS_DIR/.db-repair-journal" ]]; then
+        printf 'unknown:interrupted database repair (repair journal present); re-run the database repair to resume\n'; return 2
+    fi
     [[ -f "$_db" && ! -L "$_db" ]] || { printf 'unknown:database file missing or not a regular file\n'; return 2; }
     command -v python3 >/dev/null 2>&1 || { printf 'unknown:python3 unavailable\n'; return 2; }
     _tmp=$(mktemp -d) || { printf 'unknown:temp directory creation failed\n'; return 2; }
@@ -4717,6 +4839,67 @@ _wallos_db_repair_abort() {
     return 1
 }
 
+# G9b-05: resume a database repair interrupted (or failed) by an
+# earlier run, before the fresh diagnosis. The journal names the
+# verified pre-repair backup set (db + sidecars, hash-checked when
+# it was made). The live state is exactly one of:
+#  - live db hash == backup db hash: the interrupt hit BEFORE the
+#    swap; nothing to complete -- drop the stale journal and let the
+#    normal flow retry from scratch.
+#  - live db differs from the backup: the new template was installed
+#    and the interrupt hit after the swap, before/during sidecar
+#    cleanup; the old sidecars are preserved in the backup, so
+#    remove them (they must never attach to the new db), drop the
+#    journal, and let the normal flow re-diagnose the cleaned state.
+#  - live db missing: restore the consistent backup set, drop the
+#    journal, and let the normal flow re-diagnose.
+# A journal whose backup is gone or unreadable refuses (journal
+# kept): without the backup the old/new distinction cannot be made
+# and deleting sidecars would destroy the only copy of old WAL rows.
+# Writers are quiesced first (same rule as the main flow); the
+# container's _was_running flag is deliberately NOT clobbered -- the
+# main flow re-stops (a no-op on a stopped container) and still
+# restarts it on failure paths. Returns 0 when there is no journal
+# or the resume completed, 1 when it cannot proceed.
+# Reads the caller's locals _cid/_was_running/_had_container/_db
+# (bash dynamic scope; only called from wallos_db_repair_poisoned).
+_wallos_db_repair_resume_interrupted() {
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side=''
+    [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
+    _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
+        msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
+        return 1
+    fi
+    if (( _had_container == 1 )) && (( _was_running == 1 )); then
+        _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
+    fi
+    _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
+    _bak_hash=$(sha256sum "$_rb/wallos.db" 2>/dev/null | awk '{print $1}')
+    if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
+        msg "${YELLOW}Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.${NC}"
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    if [[ ! -f "$_db" ]]; then
+        msg "${YELLOW}Resuming interrupted database repair: live database missing; restoring the consistent backup set.${NC}"
+        for _side in wallos.db wallos.db-wal wallos.db-shm wallos.db-journal; do
+            [[ -e "$_rb/$_side" ]] || continue
+            [[ -f "$_rb/$_side" && ! -L "$_rb/$_side" ]] || return 1
+            cp -- "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+        done
+        [[ "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
+    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+        rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+    done
+    rm -f -- "$_rj" || return 1
+    return 0
+}
+
 wallos_db_repair_poisoned() {
     local _db="$WALLOS_DIR/db/wallos.db" _image='' _diag='' _drc=0 _image_rc=0 _cid=''
     local _had_container=0 _was_running=0 _backup_dir='' _journal='' _inspect_err='' _managed=''
@@ -4786,6 +4969,10 @@ wallos_db_repair_poisoned() {
     case "$_image" in
         bellamy/wallos:latest|docker.io/bellamy/wallos:latest) _image='' ;;
     esac
+    # G9b-05: a leftover repair journal must be resumed (and cleared)
+    # before the fresh diagnosis, or the diagnose gate above would
+    # refuse every retry of an interrupted repair.
+    _wallos_db_repair_resume_interrupted || return 1
     _diag=$(wallos_db_diagnose "$_image"); _drc=$?
     case "$_drc" in
         1) msg "${GREEN}$(tr_msg wl_repair_healthy)${NC}"; return 0 ;;
@@ -5386,6 +5573,36 @@ wallos_fw_register_opened() { # $1=spec $2=proto
     return 0
 }
 
+# G9b-09: register the Wallos state's PORT/PUBPORT for a later
+# reclaim, applying the same ownership gate the legacy import uses
+# (P2-11): the state PORT is Wallos's only when the container
+# actually published it (a loopback-only or missing BIND means
+# Wallos never opened that port publicly -- a generic live rule for
+# the port belongs to some other feature); PUBPORT is Wallos's only
+# for the https front (the state file only carries PUBPORT in https
+# mode). The menu uninstall used to register both ports directly,
+# so the reclaim below DELETED another feature's rule. A port
+# skipped by the gate is not an error (nothing Wallos-owned to
+# register); a failed registration of a gated-in port returns 1.
+# Deliberately NOT folded into wallos_fw_register_opened itself:
+# the explicit-import path registers caller-verified ports (e.g.
+# the previous port on a mode switch, gated on the OLD bind in the
+# install tail) that the current state would wrongly refuse.
+wallos_fw_register_state_ports() {
+    local _bind='' _mode='' _port='' _pubport='' _rc=0
+    _bind=$(wallos_state_value BIND 2>/dev/null || true)
+    _mode=$(wallos_state_value MODE 2>/dev/null || true)
+    _port=$(wallos_state_value PORT 2>/dev/null || true)
+    _pubport=$(wallos_state_value PUBPORT 2>/dev/null || true)
+    if [[ -n "$_pubport" && "$_mode" == https ]]; then
+        wallos_fw_register_opened "$_pubport" tcp || _rc=1
+    fi
+    if [[ -n "$_port" && -n "$_bind" && "$_bind" != 127.0.0.1 ]]; then
+        wallos_fw_register_opened "$_port" tcp || _rc=1
+    fi
+    return "$_rc"
+}
+
 # Tri-state probe: does a live A-Box-owned rule for spec/proto exist?
 # Returns 0 = yes (iptables v4/v6 or the native ledger), 1 = no,
 # 2 = unknown (a probe errored while the rule could still exist).
@@ -5420,6 +5637,35 @@ _wallos_fw_rule_live() {
         esac
     fi
     return 1
+}
+
+# G9b-08(B): print the live managed Wallos container's publicly
+# published HostPorts (one "hostip:hostport" pair per line).
+# Tri-state: 0 = probed (container absent, or present and managed --
+# pairs printed, possibly none); 1 = a container holds the name but
+# is not A-Box-managed (refuse); 2 = unknown (no docker binary, or
+# an inspect error that is not a proven absence).
+# Only non-loopback bindings are printed: a loopback-only HostPort
+# never had a public firewall opening, and its port number alone
+# must never become evidence against another feature's public rule.
+_wallos_fw_container_ports() {
+    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport=''
+    if _err=$(docker container inspect wallos 2>&1 >/dev/null); then
+        _cid=$(_wallos_container_id 2>/dev/null || true)
+        [[ -n "$_cid" ]] || return 2
+        _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_cid" 2>/dev/null || true)
+        [[ "$_lbl" == 'true' ]] || return 1
+        _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null || true)
+        for _pair in $_pairs; do
+            _hip="${_pair%:*}"; _hport="${_pair##*:}"
+            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s\n' "$_hip" "$_hport" ;; *) continue ;; esac
+        done
+        return 0
+    elif _wallos_container_gone "$_err"; then
+        return 0
+    else
+        return 2
+    fi
 }
 
 # Rebuild a missing Wallos firewall registry from live firewall state.
@@ -5491,13 +5737,42 @@ wallos_fw_import_legacy_registry() {
     # loop keeps it while the challenge still needs it, so importing it
     # here is safe even when another feature opened it.
     _candidates+=('80/tcp')
+    # G9b-08(B): the live container's published ports are Wallos
+    # openings too -- the state PORT can lag the container (a port
+    # change rewrites the state before the container is rebuilt, or
+    # a pre-registry install). Probe them as candidates, label-gated
+    # by the helper above. Unknown container state refuses when
+    # there is no registry to fall back on (the live Wallos ports
+    # cannot be verified, so a success claim would be unverified);
+    # with a registry in place the registry identifies the openings
+    # and the probe gap is skipped.
+    local _cports='' _cprc=0 _cport='' _container_ports_found=0
+    local -a _ccandidates=()
+    _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
+    case "$_cprc" in
+        0)
+            for _cport in $_cports; do
+                _cport="${_cport##*:}"
+                if valid_canonical_port "$_cport" 2>/dev/null; then
+                    # Container-derived candidates are probed in their
+                    # own loop below: their HostIp was already proven
+                    # public by the helper, so the state-BIND gate of
+                    # the state-candidate loop must not skip them.
+                    _ccandidates+=("${_cport}/tcp")
+                    _container_ports_found=1
+                fi
+            done
+            ;;
+        1) return 1 ;;
+        2) (( _reg_exists == 0 )) && return 1 ;;
+    esac
     # A Wallos directory with no readable state port means the install
     # predates state tracking: its openings cannot be identified, so
     # fail loudly rather than claim a verified clean slate - unless the
     # caller already supplied explicit ports to import, or a registry
     # already exists (it identifies openings to reclaim, and 80/tcp
     # is still probed below).
-    if (( _state_known == 0 )) && (( $# == 0 )) && [[ -d "$WALLOS_DIR" ]] && (( _reg_exists == 0 )); then
+    if (( _state_known == 0 )) && (( _container_ports_found == 0 )) && (( $# == 0 )) && [[ -d "$WALLOS_DIR" ]] && (( _reg_exists == 0 )); then
         msg "${YELLOW}[!] Wallos state has no readable port, so pre-registry firewall openings cannot be identified; check the firewall rules manually.${NC}"
         return 1
     fi
@@ -5515,6 +5790,21 @@ wallos_fw_import_legacy_registry() {
                 continue
             fi
         fi
+        _wallos_fw_rule_live "$spec" "$proto"; _rc=$?
+        case "$_rc" in
+            0) wallos_fw_register_opened "$spec" "$proto" || return 1 ;;
+            1) : ;;
+            *) return 1 ;;
+        esac
+    done
+    # G9b-08(B): container-derived candidates (live-managed-container
+    # HostPorts, already proven publicly bound): the same live-check
+    # and register, without the state-BIND gate -- the gate exists to
+    # keep a loopback state PORT from claiming another feature's
+    # public rule, and it cannot apply to a port the managed
+    # container itself publishes publicly.
+    for _entry in "${_ccandidates[@]}"; do
+        spec="${_entry%/*}"; proto="${_entry##*/}"
         _wallos_fw_rule_live "$spec" "$proto"; _rc=$?
         case "$_rc" in
             0) wallos_fw_register_opened "$spec" "$proto" || return 1 ;;
@@ -5631,6 +5921,15 @@ wallos_fw_reclaim_registered() { # $@ = "spec/proto" entries to KEEP
         fi
         _removed=1
     done <<< "$_reg_content"
+    # G9b-08(A): persist BEFORE deregistering. The old order
+    # published the emptied registry first and only then called
+    # save_firewall_rules, so a save failure left the deregistration
+    # durable while the persistence failed: the opening could never
+    # be reclaimed again (and a reboot resurrected the rule with no
+    # record). Now a failed save returns with the ORIGINAL registry
+    # untouched, and the retry converges: the delete helpers treat
+    # an absent rule as success, so the re-run saves and publishes.
+    if (( _removed == 1 )); then save_firewall_rules || return 1; fi
     # 07h1-03: publish the new registry atomically (temp file in the
     # same directory + mv): the old in-place truncate destroyed the
     # original the moment the write failed, deregistering entries
@@ -5640,7 +5939,6 @@ wallos_fw_reclaim_registered() { # $@ = "spec/proto" entries to KEEP
     printf '%s' "$_kept" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     chmod 600 "$_tmp" 2>/dev/null || true
     mv -f -- "$_tmp" "$reg" || { rm -f -- "$_tmp"; return 1; }
-    if (( _removed == 1 )); then save_firewall_rules || return 1; fi
     (( _failed == 0 ))
 }
 
@@ -5720,6 +6018,29 @@ _wallos_abort_started_install() {
     elif [[ "$_wallos_created_id" =~ ^[0-9a-f]{64}$ ]] &&
         [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_wallos_created_id" 2>/dev/null || true)" == "true" ]]; then
         docker rm -f "$_wallos_created_id" >/dev/null 2>&1 || true
+        # G9b-03: a fresh install starts its frontend (HTTPS Caddy /
+        # Cloudflare Tunnel) BEFORE the DB-health gate, so a failure
+        # after setup left the public frontend running against the
+        # container just deleted above. Tear down both fronts
+        # best-effort: each teardown only touches the A-Box-owned
+        # abox-wallos-* unit (a foreign unit refuses via
+        # _wallos_front_unit_owned_or_absent) and returns 0 when the
+        # front is absent, so paths that never started a front are
+        # unaffected. A tunnel token that predates this run was
+        # backed up into .upgrade-transaction.cftoken by the install
+        # flow; the cftunnel teardown deletes the token file, so the
+        # pre-existing token is restored afterwards (a token this run
+        # itself wrote has no backup and is correctly removed with
+        # the front). A failed teardown is reported, never fatal:
+        # the install is already failing and the container is gone.
+        local _ab_tok_backup="$WALLOS_DIR/.upgrade-transaction.cftoken" _ab_tok_restore=0
+        [[ -f "$_ab_tok_backup" && ! -L "$_ab_tok_backup" ]] && _ab_tok_restore=1
+        wallos_https_teardown >/dev/null 2>&1 || msg "${RED}The Wallos HTTPS frontend could not be stopped; it may still be listening.${NC}" >&2
+        wallos_cftunnel_teardown >/dev/null 2>&1 || msg "${RED}The Wallos tunnel frontend could not be stopped; it may still be listening.${NC}" >&2
+        if (( _ab_tok_restore == 1 )); then
+            cp -a "$_ab_tok_backup" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null && chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || msg "${RED}The pre-existing tunnel token could not be restored after the frontend teardown.${NC}" >&2
+        fi
+        return 0
     else
         msg "${YELLOW}No verified container ID for this attempt; not deleting 'wallos' by name.${NC}" >&2
     fi
@@ -5794,7 +6115,7 @@ wallos_install_or_update() {
         # no binding stays empty (nothing published, nothing to
         # preserve); an empty HostIp with a binding present means
         # all interfaces, preserved as 0.0.0.0.
-        local _old_bindings='' _old_hostip=''
+        local _old_bindings=''
         _old_bindings=$(docker inspect -f '{{json .HostConfig.PortBindings}}' wallos 2>/dev/null) || {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
@@ -5807,23 +6128,66 @@ wallos_install_or_update() {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
         }
-        _old_hostip=$(jq -r '.["80/tcp"][0].HostIp // "\u0001none"' <<< "$_old_bindings" 2>/dev/null) || {
+        # G9b-14: read the COMPLETE 80/tcp publication (every binding,
+        # not just [0]) and reconcile it with the state: the live
+        # HostPort is authoritative -- a drifted state PORT must not
+        # silently drop the live publication. Bindings the single
+        # (BIND, PORT) pair cannot represent losslessly (several
+        # distinct host ports, or several distinct non-wildcard
+        # addresses) refuse the upgrade HERE, before any stop or
+        # backup, with the old container still running. An empty
+        # HostIp means all interfaces (P2-9); a 0.0.0.0 binding
+        # subsumes any same-port loopback binding without changing
+        # exposure. F-08: preserve legitimate HostIp verbatim; do NOT
+        # coerce unknown IPs to 0.0.0.0. Invalid values refuse the
+        # upgrade rather than silently expanding exposure.
+        local _old_binds='' _bip='' _bport='' _live_port='' _live_bind=''
+        local _ports_seen='' _ips_seen='' _n_ports=0 _n_ips=0
+        _old_binds=$(jq -r '.["80/tcp"][]? | "\(.HostIp // "")\t\(.HostPort // "")"' <<< "$_old_bindings" 2>/dev/null) || {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
         }
-        case "$_old_hostip" in
-            $'\001none') old_bind='' ;;
-            '') old_bind='0.0.0.0' ;;
-            *) old_bind="$_old_hostip" ;;
-        esac
-        # F-08: preserve legitimate HostIp verbatim; do NOT coerce unknown IPs to 0.0.0.0.
-        # Empty means no port binding — preserve empty (do not invent a publication).
-        # Invalid values refuse the upgrade rather than silently expanding exposure.
-        if [[ -n "$old_bind" ]]; then
-            valid_ip_address "$old_bind" || { msg "${RED}$(tprintf wl_iu_bad_bind "$old_bind")${NC}"; return 1; }
+        while IFS=$'\t' read -r _bip _bport; do
+            [[ -n "$_bip" || -n "$_bport" ]] || continue
+            [[ -z "$_bip" ]] && _bip='0.0.0.0'
+            valid_ip_address "$_bip" || { msg "${RED}$(tprintf wl_iu_bad_bind "$_bip")${NC}"; return 1; }
+            valid_canonical_port "$_bport" || {
+                msg "${RED}Wallos container publishes 80/tcp on a host port that cannot be preserved ('${_bport}'); refusing upgrade.${NC}"
+                return 1
+            }
+            case " ${_ports_seen} " in *" ${_bport} "*) ;; *) _ports_seen+="${_bport} "; _n_ports=$((_n_ports + 1)) ;; esac
+            case " ${_ips_seen} " in *" ${_bip} "*) ;; *) _ips_seen+="${_bip} "; _n_ips=$((_n_ips + 1)) ;; esac
+        done <<< "$_old_binds"
+        if (( _n_ports > 1 )); then
+            msg "${RED}Wallos container publishes 80/tcp on several host ports (${_ports_seen% }); the upgrade keeps a single publication and cannot preserve them all; refusing upgrade.${NC}"
+            return 1
+        fi
+        if (( _n_ports == 1 )); then
+            _live_port="${_ports_seen% }"
+            if (( _n_ips > 1 )); then
+                case " ${_ips_seen} " in
+                    *" 0.0.0.0 "*) _live_bind='0.0.0.0' ;;
+                    *) msg "${RED}Wallos container publishes 80/tcp on several host addresses (${_ips_seen% }); refusing upgrade.${NC}"; return 1 ;;
+                esac
+            else
+                _live_bind="${_ips_seen% }"
+            fi
         fi
         # C-03: Read old_port from state (was never assigned, causing 100% upgrade failure).
         old_port=$(wallos_state_value PORT 2>/dev/null || true)
+        # G9b-14: the live HostPort wins over a drifted state PORT; a
+        # drift is reported, never silently kept. No live binding
+        # leaves old_port at the state value (the unpublished case)
+        # and old_bind empty (nothing published, nothing to preserve).
+        if [[ -n "$_live_port" ]]; then
+            if [[ "$_live_port" != "$old_port" ]]; then
+                msg "${YELLOW}State PORT ${old_port} differs from the live publication ${_live_bind}:${_live_port}; preserving the live publication.${NC}"
+            fi
+            old_port="$_live_port"
+            old_bind="$_live_bind"
+        else
+            old_bind=''
+        fi
         # C-03: Validate port is canonical (1-65535, no leading zeros) BEFORE any
         # destructive step (docker stop / backup / journal). Old check only ^[0-9]+$
         # admitted 0, 080, 70000.
@@ -6091,14 +6455,22 @@ wallos_install_or_update() {
     local _fw_open_out=''
     local _fw_refused=0
     local _fw_open_rc=0
-    if [[ "$bind_address" == 0.0.0.0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    # G9b-10: this question is interactive-only, like the https
+    # question below: confirm_yes_no reads EOF as a refusal, so an
+    # unguarded prompt demoted every non-interactive HTTP install to
+    # local (bind 127.0.0.1, MODE=local) -- a silent, permanent loss
+    # of the public entrance the caller explicitly requested (e.g.
+    # WALLOS_ACCESS_MODE=http). With no terminal there is no refusal
+    # to record: skip the question, keep the requested public bind,
+    # and leave the firewall untouched (same as the https block).
+    if [[ -t 0 ]] && [[ "$bind_address" == 0.0.0.0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
         if confirm_yes_no "$(tprintf wl_iu_ufw_q "$port")"; then
             _fw_open_out=$(wallos_fw_open_once "$port" tcp) || msg "${YELLOW}$(tr_msg wl_iu_ufw_fail)${NC}"
             [[ -n "$_fw_open_out" ]] && mapfile -t -O "${#_fw_added[@]}" _fw_added <<< "$_fw_open_out"
         else
             _fw_refused=1
         fi
-    elif [[ "$bind_address" == 0.0.0.0 ]] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    elif [[ -t 0 ]] && [[ "$bind_address" == 0.0.0.0 ]] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         if confirm_yes_no "$(tprintf wl_iu_fwd_q "$port")"; then
             _fw_open_out=$(wallos_fw_open_once "$port" tcp) || msg "${YELLOW}$(tr_msg wl_iu_fwd_fail)${NC}"
             [[ -n "$_fw_open_out" ]] && mapfile -t -O "${#_fw_added[@]}" _fw_added <<< "$_fw_open_out"
@@ -6593,7 +6965,18 @@ wallos_install_or_update() {
     # fallback branch above: roll the firewall increments back and
     # recover the old container, so the journal stays active for the
     # next run.
-    if ! wallos_write_state "$image" "$port" "$tz" "$bind_address" "$wmode" "$pubport" "$cfhost" "$image_version"; then
+    # G9b-14: an unpublished container must not be recorded as a
+    # loopback publication: when nothing was published (_pub_args
+    # empty) the state keeps BIND empty instead of the 127.0.0.1
+    # default, so the state never claims a publication that does not
+    # exist. wallos_write_state writes $4 verbatim when set, even when
+    # empty (its 127.0.0.1 default only applies when $4 is unset).
+    # Downstream readers treat an empty BIND as "no bind" (the
+    # firewall state-port gate requires a non-empty BIND, and
+    # wallos_state_value returns 1 on an empty value).
+    local _state_bind="$bind_address"
+    (( ${#_pub_args[@]} == 0 )) && _state_bind=''
+    if ! wallos_write_state "$image" "$port" "$tz" "$_state_bind" "$wmode" "$pubport" "$cfhost" "$image_version"; then
         msg "${RED}$(tr_msg wl_iu_state_save_fail)${NC}"
         wallos_fw_rollback_added "${_fw_added[@]}" || true
         _wallos_abort_started_install
@@ -6760,10 +7143,22 @@ wallos_php_gate_warn() {
 }
 
 wallos_status() {
-    local port
-    if ! docker container inspect wallos >/dev/null 2>&1; then
+    local port _wallos_inspect_err=''
+    # G9b-17: reuse the module's three-state container determination
+    # (_wallos_container_gone): confirmed present, confirmed gone,
+    # cannot confirm. A failed inspect is "state unknown", not "not
+    # installed": a down daemon or a permission error must not present
+    # as an absent container. Unknown state shows the reason and
+    # returns non-zero.
+    if _wallos_inspect_err=$(docker container inspect wallos 2>&1 >/dev/null); then
+        :
+    elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
         return 0
+    else
+        msg "${RED}Wallos container state unknown; refusing to report status.${NC}"
+        _wallos_show_docker_err "$_wallos_inspect_err"
+        return 1
     fi
     docker ps -a --filter name='^/wallos$' --format 'Container: {{.Names}} | Status: {{.Status}} | Image: {{.Image}}'
     if wallos_db_health quick; then
@@ -6824,6 +7219,47 @@ wallos_status() {
     fi
 }
 
+# G9b-07: resume a container stopped by an earlier backup run that
+# was killed before it could restart it. The record
+# ($WALLOS_DIR/.backup-resume) is written BEFORE the stop by
+# wallos_backup_now and names the pinned container ID plus the
+# was_running intent; it is removed only after the container is
+# confirmed running again (or when the recorded container is gone).
+# Only the recorded container itself, by ID and with the managed
+# label, is ever started: a retaken 'wallos' name is never resumed.
+# A malformed record refuses (kept for inspection) instead of
+# guessing. Returns 0 when there is nothing to resume or the resume
+# succeeded, 1 when it cannot proceed.
+_wallos_backup_resume_from_record() {
+    local _rec="$WALLOS_DIR/.backup-resume" _rc_id='' _rc_wr='' _lbl='' _run=''
+    [[ -f "$_rec" && ! -L "$_rec" ]] || return 0
+    _rc_id=$(wallos_txn_value "$_rec" container 2>/dev/null || true)
+    _rc_wr=$(wallos_txn_value "$_rec" was_running 2>/dev/null || true)
+    if [[ ! "$_rc_id" =~ ^[0-9a-f]{64}$ || ( "$_rc_wr" != 0 && "$_rc_wr" != 1 ) ]]; then
+        msg "${RED}Wallos backup resume record is malformed; refusing to guess the previous running state (record kept at $_rec).${NC}" >&2
+        return 1
+    fi
+    if [[ "$_rc_wr" != 1 ]]; then
+        rm -f -- "$_rec" 2>/dev/null || true
+        return 0
+    fi
+    _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rc_id" 2>/dev/null || true)
+    if [[ "$_lbl" != 'true' ]]; then
+        if docker container inspect "$_rc_id" >/dev/null 2>&1; then
+            msg "${RED}Wallos backup resume record names a container that is no longer A-Box-managed; refusing to start it (record kept).${NC}" >&2
+            return 1
+        fi
+        rm -f -- "$_rec" 2>/dev/null || true
+        return 0
+    fi
+    _wallos_start_id "$_rc_id" || { msg "${RED}$(tprintf wl_bn_restart_fail "interrupted backup")${NC}" >&2; return 1; }
+    _run=$(docker inspect -f '{{.State.Running}}' "$_rc_id" 2>/dev/null || true)
+    [[ "$_run" == true ]] || { msg "${RED}$(tprintf wl_bn_restart_fail "interrupted backup")${NC}" >&2; return 1; }
+    rm -f -- "$_rec" 2>/dev/null || true
+    msg "${YELLOW}Resumed the Wallos container stopped by an interrupted backup.${NC}"
+    return 0
+}
+
 wallos_resume_after_backup() {
     local was_running="${1:-0}" backup_path="${2:-}" _cid="${3:-}"
     [[ "$was_running" == 0 || "$was_running" == 1 ]] || return 2
@@ -6843,6 +7279,12 @@ wallos_resume_after_backup() {
 wallos_backup_now() {
     local stamp backup was_running=0 _inspect_err _running _managed _cid=''
     [[ -f "$WALLOS_DIR/.A-Box-managed" && ! -L "$WALLOS_DIR/.A-Box-managed" ]] || { msg "$(tr_msg wl_bn_none)"; return 1; }
+    # G9b-07: a previous backup killed after the stop leaves the
+    # container stopped with no record of the intent to restart it;
+    # the next call then infers was_running=0 from the stopped state
+    # and never restarts it. Resume any leftover record FIRST, so
+    # this run starts from the true pre-backup state.
+    _wallos_backup_resume_from_record || return 1
     # R6C15-03: an inspect failure is NOT "stopped". Only a daemon-confirmed
     # absence ("No such container/object", matched case-insensitively by
     # _wallos_container_gone -- Docker 29 reports it lowercase -- and
@@ -6864,6 +7306,20 @@ wallos_backup_now() {
         _cid=$(_wallos_container_id) || { msg "${RED}$(tr_msg wl_bn_docker_unknown)${NC}" >&2; return 1; }
         _running=$(docker inspect -f '{{.State.Running}}' wallos 2>/dev/null) || { msg "${RED}$(tr_msg wl_bn_docker_unknown)${NC}" >&2; return 1; }
         if [[ "$_running" == true ]]; then
+            # G9b-07: persist the restart intent BEFORE the stop, so
+            # a kill during the (slow) backup still leaves a record
+            # the next run resumes from. The record is removed only
+            # after the container is confirmed running again (see the
+            # resume calls below); a stale record is resumed at the
+            # top of the next call. Written via temp+rename so a
+            # torn write never leaves a half record behind.
+            local _rec_tmp=''
+            _rec_tmp=$(umask 077; mktemp "$WALLOS_DIR/.backup-resume.new.XXXXXX") || return 1
+            if ! printf 'container=%s\nwas_running=1\n' "$_cid" > "$_rec_tmp" || ! chmod 600 "$_rec_tmp" || ! mv -f -- "$_rec_tmp" "$WALLOS_DIR/.backup-resume"; then
+                rm -f -- "$_rec_tmp" 2>/dev/null || true
+                msg "${RED}Could not record the backup restart intent; refusing to stop the container.${NC}" >&2
+                return 1
+            fi
             _wallos_stop_id "$_cid" || return 1
             was_running=1
         elif [[ "$_running" != false ]]; then
@@ -6879,13 +7335,19 @@ wallos_backup_now() {
     fi
     stamp=$(date -u '+%Y%m%dT%H%M%SZ')
     if ! backup=$(wallos_create_backup "$stamp"); then
-        wallos_resume_after_backup "$was_running" '' "$_cid" || true
+        # G9b-07: clear the restart record only when the resume
+        # actually restarted the container; a failed resume keeps
+        # the record so the next run retries it.
+        if wallos_resume_after_backup "$was_running" '' "$_cid"; then
+            rm -f -- "$WALLOS_DIR/.backup-resume" 2>/dev/null || true
+        fi
         msg "${RED}$(tr_msg wl_bn_fail)${NC}"
         return 1
     fi
     if ! wallos_resume_after_backup "$was_running" "$backup" "$_cid"; then
         return 1
     fi
+    rm -f -- "$WALLOS_DIR/.backup-resume" 2>/dev/null || true
     case "${ABOX_LANG:-zh}" in
         *) msg "${GREEN}$(tprintf wl_bn_saved "$backup")${NC}" ;;
     esac
@@ -6966,16 +7428,38 @@ _wallos_manual_rollback() {
         msg "${YELLOW}$i. $v${NC}"
         i=$((i + 1))
     done
+    # G9b-19: the prompt suffix depends on whether a default exists.
+    # With no default (_rb_no_default==1) an empty input is rejected
+    # below, so the prompt must not promise an Enter default: it
+    # explicitly asks for a number instead (the choice is still
+    # confirmed afterwards via wl_rb_confirm_target). With a default,
+    # the Enter-default wording is kept byte-identical to before.
     local prompt
     case "${ABOX_LANG:-zh}" in
-        en) prompt="Select version to roll back to [1-${#versions[@]}] (Enter=1): " ;;
-        ru) prompt="Выберите версию для отката [1-${#versions[@]}] (Enter=1): " ;;
-        fa) prompt="نسخه برای بازگشت انتخاب کنید [1-${#versions[@]}] (Enter=1): " ;;
-        zh-tw) prompt="選擇要回滾的版本 [1-${#versions[@]}]（回車=1）： " ;;
-        ja)
-            prompt="ロールバックするバージョンを選択してください [1-${#versions[@]}]（Enter=1）: " ;;
-        *) prompt="选择要回滚的版本 [1-${#versions[@]}]（回车=1）： " ;;
+        en) prompt="Select version to roll back to [1-${#versions[@]}]" ;;
+        ru) prompt="Выберите версию для отката [1-${#versions[@]}]" ;;
+        fa) prompt="نسخه برای بازگشت انتخاب کنید [1-${#versions[@]}]" ;;
+        zh-tw) prompt="選擇要回滾的版本 [1-${#versions[@]}]" ;;
+        ja) prompt="ロールバックするバージョンを選択してください [1-${#versions[@]}]" ;;
+        *) prompt="选择要回滚的版本 [1-${#versions[@]}]" ;;
     esac
+    if (( _rb_no_default == 1 )); then
+        case "${ABOX_LANG:-zh}" in
+            en) prompt+=" (no default -- type a number): " ;;
+            ru) prompt+=" (по умолчанию нет — введите номер): " ;;
+            fa) prompt+=" (پیش‌فرض نیست — عدد وارد کنید): " ;;
+            zh-tw) prompt+="（無預設，請輸入編號）： " ;;
+            ja) prompt+="（デフォルトなし — 番号を入力してください）: " ;;
+            *) prompt+="（无默认，请手动输入编号）： " ;;
+        esac
+    else
+        case "${ABOX_LANG:-zh}" in
+            en|ru|fa) prompt+=" (Enter=1): " ;;
+            zh-tw) prompt+="（回車=1）： " ;;
+            ja) prompt+="（Enter=1）: " ;;
+            *) prompt+="（回车=1）： " ;;
+        esac
+    fi
     read -r -p "$prompt" sel || return 1
     sel=$(normalize_fa_ar_digits "${sel:-}")
     if (( _rb_no_default == 1 )) && [[ -z "$sel" ]]; then
@@ -7073,7 +7557,13 @@ wallos_abandon_interrupted_upgrade() {
             if [[ "$_pubport" =~ ^[0-9]+$ && "$_port" =~ ^[0-9]+$ ]] && wallos_https_setup "$_pubport" "$_port"; then
                 msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
             else
+                # G9b-15: the transaction IS abandoned (the journal was
+                # deleted above), but the frontend did not converge:
+                # report a partial failure (rc 1) instead of a silent
+                # success. The retry entry stays in the message itself
+                # (re-run the install to repair the frontend).
                 msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
             fi
             ;;
         cftunnel)
@@ -7081,12 +7571,24 @@ wallos_abandon_interrupted_upgrade() {
                 msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
             else
                 msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
             fi
             ;;
         *)
-            wallos_https_teardown >/dev/null 2>&1 || true
-            wallos_cftunnel_teardown >/dev/null 2>&1 || true
-            msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
+            # G9b-15: both teardowns run (no short-circuit) and their
+            # failures are no longer swallowed: a leftover frontend is
+            # a partial failure (rc 1), not "done". Teardown returns 0
+            # when the front is absent, so a failure means a real front
+            # could not be removed.
+            local _td_ok=1
+            wallos_https_teardown >/dev/null 2>&1 || _td_ok=0
+            wallos_cftunnel_teardown >/dev/null 2>&1 || _td_ok=0
+            if (( _td_ok == 1 )); then
+                msg "${GREEN}$(tr_msg wl_abandon_done)${NC}"
+            else
+                msg "${RED}$(tr_msg wl_abandon_frontend_fail)${NC}"
+                return 1
+            fi
             ;;
     esac
     return 0
@@ -7173,19 +7675,27 @@ wallos_menu() {
                     msg "${RED}$(tr_msg wl_remove_fail)${NC}"
                 fi
                 if (( _wl_removed == 1 )); then
-                    wallos_https_teardown >/dev/null 2>&1 || true
-                    wallos_cftunnel_teardown >/dev/null 2>&1 || true
+                    # G9b-15: the menu uninstall also swallowed both
+                    # teardown failures (|| true) and reported nothing:
+                    # a frontend that could not be stopped stays public
+                    # after the container is gone. Report it loudly
+                    # (same wording as the abort path above) instead of
+                    # swallowing it; teardown returns 0 when the front
+                    # is absent, so a failure is a real leftover.
+                    wallos_https_teardown >/dev/null 2>&1 || msg "${RED}The Wallos HTTPS frontend could not be stopped; it may still be listening.${NC}"
+                    wallos_cftunnel_teardown >/dev/null 2>&1 || msg "${RED}The Wallos tunnel frontend could not be stopped; it may still be listening.${NC}"
                     # R3-NEW-03: the menu delete never reclaimed the firewall
                     # openings. Seed the registry from the live state
                     # first (a pre-fix install never wrote .fw-opened),
                     # then reclaim everything registered. 80/tcp stays
                     # when the Hysteria HTTP-01 challenge still needs it
                     # (guard inside the reclaim helper).
-                    local _wl_pub='' _wl_port=''
-                    _wl_pub=$(wallos_state_value PUBPORT 2>/dev/null || true)
-                    _wl_port=$(wallos_state_value PORT 2>/dev/null || true)
-                    if [[ -n "$_wl_pub" ]]; then wallos_fw_register_opened "$_wl_pub" tcp || msg "${YELLOW}[!] Failed to record the Wallos firewall opening ${_wl_pub}/tcp; a later uninstall may leave the port open.${NC}"; fi
-                    if [[ -n "$_wl_port" ]]; then wallos_fw_register_opened "$_wl_port" tcp || msg "${YELLOW}[!] Failed to record the Wallos firewall opening ${_wl_port}/tcp; a later uninstall may leave the port open.${NC}"; fi
+                    # G9b-09: seed through the ownership gate, not by
+                    # direct registration: a loopback BIND / non-https
+                    # MODE means the live rule for that port belongs to
+                    # another feature and must not be claimed (and then
+                    # deleted) by the reclaim below.
+                    wallos_fw_register_state_ports || msg "${YELLOW}[!] Failed to record a Wallos firewall opening; a later uninstall may leave the port open.${NC}"
                     wallos_fw_reclaim_registered || msg "${YELLOW}[!] Failed to reclaim a Wallos firewall opening during uninstall; check the firewall rules manually.${NC}"
                     wallos_cleanup_fail2ban_leftovers || msg "${YELLOW}$(tr_msg wl_f2b_cleanup_warn)${NC}"
                     # P2-4: say the leftover cleanup was retried (it
@@ -7555,7 +8065,12 @@ socks5_toolbox_entry() {
     if [[ "${CORE:-}" == "singbox" ]]; then
         _default='2'
     fi
-    read -r -p "$(tr_msg socks5_core_prompt) [${_default}]: " _core_choice || _core_choice=''
+    # G9b-18: EOF (Ctrl-D) is a cancel, never an acceptance of the
+    # default: only a successfully-read empty line takes the default
+    # (same convention as wallos_choose_access_mode / R16-F15-01).
+    if ! read -r -p "$(tr_msg socks5_core_prompt) [${_default}]: " _core_choice; then
+        return 0
+    fi
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
@@ -7642,6 +8157,68 @@ _ss_live_server_key_matches() {
     esac
 }
 
+# G9b-12: live clients-form probe. rc 0 = the live inbound exists and
+# is clients-form (xray .settings.clients array / sing-box .users
+# non-empty); rc 1 = the live inbound exists and is legacy
+# single-password form; rc 2 = unknown (no live config, no ss inbound,
+# unparsable, or an unsupported core) -- fail open, as
+# _ss_live_server_key_matches does.
+_ss_live_clients_form() {
+    local core="$1" cfg='' probe=''
+    cfg=$(users_cfg_of "$core" 2>/dev/null) || return 2
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
+    case "$core" in
+        xray)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' '
+                [.inbounds[]? | select(.tag == $t)][0]
+                | if . == null then "__ABOX_NO_INBOUND__"
+                  elif ((.settings.clients // null) | type) == "array" then "__ABOX_CLIENTS__"
+                  else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
+        sing-box)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' '
+                [.inbounds[]? | select(.tag == $t)][0]
+                | if . == null then "__ABOX_NO_INBOUND__"
+                  elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__"
+                  else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
+        *) return 2 ;;
+    esac
+    case "$probe" in
+        __ABOX_CLIENTS__) return 0 ;;
+        __ABOX_LEGACY__) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# G9b-12: live client key for the named user. Prints the key; rc 0 =
+# found; rc 1 = live is clients-form but the user has no key there;
+# rc 2 = live is not clients-form, or the live state is unknown.
+_ss_live_client_key() {
+    local core="$1" name="$2" cfg='' key='' _rc=0
+    [[ -n "$name" ]] || return 2
+    _ss_live_clients_form "$core"; _rc=$?
+    (( _rc == 0 )) || return 2
+    cfg=$(users_cfg_of "$core" 2>/dev/null) || return 2
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
+    case "$core" in
+        xray)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' --arg n "$name" '
+                [.inbounds[]? | select(.tag == $t)][0].settings.clients[]?
+                | select(.email == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
+        sing-box)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' --arg n "$name" '
+                [.inbounds[]? | select(.tag == $t)][0].users[]?
+                | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
+        *) return 2 ;;
+    esac
+    [[ -n "$key" ]] || return 1
+    printf '%s' "$key"
+    return 0
+}
+
 # Effective SS-2022 client password for the primary (main) node user.
 # OBS-S1-07: once multi-user promotion stores a server_secret, the live
 # inbound is clients-form and a bare server key can never authenticate --
@@ -7650,10 +8227,13 @@ _ss_live_server_key_matches() {
 # Mihomo / shadowsocks-rust document the same form). Before promotion the
 # live password is SS_PASS. $1 (optional) overrides the core
 # ('xray' | 'sing-box'); otherwise ${CORE} decides ('singbox' -> sing-box).
-# Prints the password; rc 1 when no credential can be determined (callers
-# fall back to SS_PASS).
+# Prints the password; rc 1 when no credential can be determined, or
+# when the live inbound is confirmed clients-form and the registry
+# credential is not accepted there (callers fall back to SS_PASS only
+# when live is legacy or unknown -- never in a confirmed clients-form
+# state, where a bare key can never authenticate).
 ss_effective_password() {
-    local want="${1:-}" core='' reg='' ssecret='' main_secret=''
+    local want="${1:-}" core='' reg='' ssecret='' main_secret='' main_name='' _live_key='' _lrc=0
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
         *) core='xray' ;;
@@ -7664,17 +8244,44 @@ ss_effective_password() {
         if [[ -n "$ssecret" ]] && _ss_live_server_key_matches "$core" "$ssecret"; then
             # The credential must belong to a user the server actually
             # has: primary user (main) first, else first enabled user.
+            main_name=$(jq -r '.users[] | select(.name == "main" and .disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null | head -1 || true)
             main_secret=$(jq -r '.users[] | select(.name == "main" and .disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)
             if [[ -z "$main_secret" ]]; then
+                main_name=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null | head -1 || true)
                 main_secret=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)
             fi
             if [[ -n "$main_secret" ]]; then
+                # G9b-12: the server key alone is not proof -- the USER
+                # key must still be accepted by the live inbound too.
+                # When live is clients-form and the registry key differs
+                # from (or is absent on) the live server, refuse:
+                # emitting server:registry-key would be a dead link, and
+                # falling through to a bare SS_PASS would be one too.
+                # Legacy/unknown live state keeps the prior behaviour
+                # (emit the pair).
+                _live_key=''; _lrc=0
+                if _live_key=$(_ss_live_client_key "$core" "$main_name" 2>/dev/null); then
+                    _lrc=0
+                else
+                    _lrc=$?
+                fi
+                case "$_lrc" in
+                    0) [[ "$_live_key" == "$main_secret" ]] || return 1 ;;
+                    1) return 1 ;;
+                esac
                 printf '%s' "${ssecret}:${main_secret}"
                 return 0
             fi
         fi
     fi
+    # G9b-12: never fall back to the bare key in a confirmed
+    # clients-form state: a bare SS_PASS cannot authenticate there, so
+    # the fallback would emit a dead link. Legacy live (the bare key
+    # is the credential) and unknown live keep the prior fallback.
     if [[ -n "${SS_PASS:-}" ]]; then
+        if _ss_live_clients_form "$core" 2>/dev/null; then
+            return 1
+        fi
         printf '%s' "${SS_PASS:-}"
         return 0
     fi
@@ -7690,10 +8297,12 @@ ss_effective_password() {
 # Prints the password; rc 1 when the user is missing/disabled, has
 # no secret, or the live server key positively mismatches the
 # registry key (emitting either form would be a dead node, so the
-# caller skips that user instead of guessing a credential).
+# caller skips that user instead of guessing a credential). G9b-12:
+# the USER key is checked against the live clients list too, and no
+# bare key is emitted in a confirmed clients-form state.
 # $1 = user name; $2 = optional core override (as ss_effective_password).
 ss_effective_password_for_user() {
-    local name="$1" want="${2:-}" core='' reg='' ssecret='' secret=''
+    local name="$1" want="${2:-}" core='' reg='' ssecret='' secret='' _live_key='' _lrc=0
     [[ -n "$name" ]] || return 1
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
@@ -7706,8 +8315,29 @@ ss_effective_password_for_user() {
     ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null || true)
     if [[ -n "$ssecret" ]]; then
         _ss_live_server_key_matches "$core" "$ssecret" || return 1
+        # G9b-12: the registry user key must still be the key the live
+        # inbound has for this user; a stale registry key, or a user
+        # absent from the live clients list, refuses (rc 1) instead of
+        # emitting a dead server:registry-key pair. Legacy/unknown live
+        # state keeps the prior behaviour (emit the pair).
+        _live_key=''; _lrc=0
+        if _live_key=$(_ss_live_client_key "$core" "$name" 2>/dev/null); then
+            _lrc=0
+        else
+            _lrc=$?
+        fi
+        case "$_lrc" in
+            0) [[ "$_live_key" == "$secret" ]] || return 1 ;;
+            1) return 1 ;;
+        esac
         printf '%s' "${ssecret}:${secret}"
         return 0
+    fi
+    # G9b-12: no server secret, so the bare user secret is the only
+    # candidate -- but in a confirmed clients-form state a bare key can
+    # never authenticate; refuse instead of emitting a dead link.
+    if _ss_live_clients_form "$core" 2>/dev/null; then
+        return 1
     fi
     printf '%s' "$secret"
     return 0
@@ -7818,10 +8448,15 @@ build_ss2022_uri() {
     local host="$1" port="$2" pass="$3"
     # SIP002/SIP022: AEAD-2022 userinfo must not be Base64URL encoded;
     # method and password are percent-encoded as RFC3986 userinfo.
-    printf 'ss://%s:%s@%s:%s#SS\n' \
-        "$(urlencode '2022-blake3-aes-128-gcm')" \
-        "$(urlencode "$pass")" \
-        "$host" "$port"
+    # G9b-16: encode FIRST and check both results, then emit the URI in
+    # one go: the old printf with $(urlencode ...) inline swallowed an
+    # encoder failure (the substitution yields empty strings, printf
+    # still succeeds) and emitted a method-less, password-less URI with
+    # rc=0. A failed encode now refuses and emits no half-finished URI.
+    local _method='' _pass=''
+    _method=$(urlencode '2022-blake3-aes-128-gcm') || return 1
+    _pass=$(urlencode "$pass") || return 1
+    printf 'ss://%s:%s@%s:%s#SS\n' "$_method" "$_pass" "$host" "$port"
 }
 
 singbox_hy2_tls_json() {

@@ -5807,7 +5807,7 @@ wallos_install_or_update() {
         # no binding stays empty (nothing published, nothing to
         # preserve); an empty HostIp with a binding present means
         # all interfaces, preserved as 0.0.0.0.
-        local _old_bindings='' _old_hostip=''
+        local _old_bindings=''
         _old_bindings=$(docker inspect -f '{{json .HostConfig.PortBindings}}' wallos 2>/dev/null) || {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
@@ -5820,23 +5820,66 @@ wallos_install_or_update() {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
         }
-        _old_hostip=$(jq -r '.["80/tcp"][0].HostIp // "\u0001none"' <<< "$_old_bindings" 2>/dev/null) || {
+        # G9b-14: read the COMPLETE 80/tcp publication (every binding,
+        # not just [0]) and reconcile it with the state: the live
+        # HostPort is authoritative -- a drifted state PORT must not
+        # silently drop the live publication. Bindings the single
+        # (BIND, PORT) pair cannot represent losslessly (several
+        # distinct host ports, or several distinct non-wildcard
+        # addresses) refuse the upgrade HERE, before any stop or
+        # backup, with the old container still running. An empty
+        # HostIp means all interfaces (P2-9); a 0.0.0.0 binding
+        # subsumes any same-port loopback binding without changing
+        # exposure. F-08: preserve legitimate HostIp verbatim; do NOT
+        # coerce unknown IPs to 0.0.0.0. Invalid values refuse the
+        # upgrade rather than silently expanding exposure.
+        local _old_binds='' _bip='' _bport='' _live_port='' _live_bind=''
+        local _ports_seen='' _ips_seen='' _n_ports=0 _n_ips=0
+        _old_binds=$(jq -r '.["80/tcp"][]? | "\(.HostIp // "")\t\(.HostPort // "")"' <<< "$_old_bindings" 2>/dev/null) || {
             msg "${RED}Wallos container port binding unknown (HostIp query failed); refusing upgrade.${NC}"
             return 1
         }
-        case "$_old_hostip" in
-            $'\001none') old_bind='' ;;
-            '') old_bind='0.0.0.0' ;;
-            *) old_bind="$_old_hostip" ;;
-        esac
-        # F-08: preserve legitimate HostIp verbatim; do NOT coerce unknown IPs to 0.0.0.0.
-        # Empty means no port binding — preserve empty (do not invent a publication).
-        # Invalid values refuse the upgrade rather than silently expanding exposure.
-        if [[ -n "$old_bind" ]]; then
-            valid_ip_address "$old_bind" || { msg "${RED}$(tprintf wl_iu_bad_bind "$old_bind")${NC}"; return 1; }
+        while IFS=$'\t' read -r _bip _bport; do
+            [[ -n "$_bip" || -n "$_bport" ]] || continue
+            [[ -z "$_bip" ]] && _bip='0.0.0.0'
+            valid_ip_address "$_bip" || { msg "${RED}$(tprintf wl_iu_bad_bind "$_bip")${NC}"; return 1; }
+            valid_canonical_port "$_bport" || {
+                msg "${RED}Wallos container publishes 80/tcp on a host port that cannot be preserved ('${_bport}'); refusing upgrade.${NC}"
+                return 1
+            }
+            case " ${_ports_seen} " in *" ${_bport} "*) ;; *) _ports_seen+="${_bport} "; _n_ports=$((_n_ports + 1)) ;; esac
+            case " ${_ips_seen} " in *" ${_bip} "*) ;; *) _ips_seen+="${_bip} "; _n_ips=$((_n_ips + 1)) ;; esac
+        done <<< "$_old_binds"
+        if (( _n_ports > 1 )); then
+            msg "${RED}Wallos container publishes 80/tcp on several host ports (${_ports_seen% }); the upgrade keeps a single publication and cannot preserve them all; refusing upgrade.${NC}"
+            return 1
+        fi
+        if (( _n_ports == 1 )); then
+            _live_port="${_ports_seen% }"
+            if (( _n_ips > 1 )); then
+                case " ${_ips_seen} " in
+                    *" 0.0.0.0 "*) _live_bind='0.0.0.0' ;;
+                    *) msg "${RED}Wallos container publishes 80/tcp on several host addresses (${_ips_seen% }); refusing upgrade.${NC}"; return 1 ;;
+                esac
+            else
+                _live_bind="${_ips_seen% }"
+            fi
         fi
         # C-03: Read old_port from state (was never assigned, causing 100% upgrade failure).
         old_port=$(wallos_state_value PORT 2>/dev/null || true)
+        # G9b-14: the live HostPort wins over a drifted state PORT; a
+        # drift is reported, never silently kept. No live binding
+        # leaves old_port at the state value (the unpublished case)
+        # and old_bind empty (nothing published, nothing to preserve).
+        if [[ -n "$_live_port" ]]; then
+            if [[ "$_live_port" != "$old_port" ]]; then
+                msg "${YELLOW}State PORT ${old_port} differs from the live publication ${_live_bind}:${_live_port}; preserving the live publication.${NC}"
+            fi
+            old_port="$_live_port"
+            old_bind="$_live_bind"
+        else
+            old_bind=''
+        fi
         # C-03: Validate port is canonical (1-65535, no leading zeros) BEFORE any
         # destructive step (docker stop / backup / journal). Old check only ^[0-9]+$
         # admitted 0, 080, 70000.
@@ -6614,7 +6657,18 @@ wallos_install_or_update() {
     # fallback branch above: roll the firewall increments back and
     # recover the old container, so the journal stays active for the
     # next run.
-    if ! wallos_write_state "$image" "$port" "$tz" "$bind_address" "$wmode" "$pubport" "$cfhost" "$image_version"; then
+    # G9b-14: an unpublished container must not be recorded as a
+    # loopback publication: when nothing was published (_pub_args
+    # empty) the state keeps BIND empty instead of the 127.0.0.1
+    # default, so the state never claims a publication that does not
+    # exist. wallos_write_state writes $4 verbatim when set, even when
+    # empty (its 127.0.0.1 default only applies when $4 is unset).
+    # Downstream readers treat an empty BIND as "no bind" (the
+    # firewall state-port gate requires a non-empty BIND, and
+    # wallos_state_value returns 1 on an empty value).
+    local _state_bind="$bind_address"
+    (( ${#_pub_args[@]} == 0 )) && _state_bind=''
+    if ! wallos_write_state "$image" "$port" "$tz" "$_state_bind" "$wmode" "$pubport" "$cfhost" "$image_version"; then
         msg "${RED}$(tr_msg wl_iu_state_save_fail)${NC}"
         wallos_fw_rollback_added "${_fw_added[@]}" || true
         _wallos_abort_started_install

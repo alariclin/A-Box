@@ -6706,6 +6706,47 @@ wallos_status() {
     fi
 }
 
+# G9b-07: resume a container stopped by an earlier backup run that
+# was killed before it could restart it. The record
+# ($WALLOS_DIR/.backup-resume) is written BEFORE the stop by
+# wallos_backup_now and names the pinned container ID plus the
+# was_running intent; it is removed only after the container is
+# confirmed running again (or when the recorded container is gone).
+# Only the recorded container itself, by ID and with the managed
+# label, is ever started: a retaken 'wallos' name is never resumed.
+# A malformed record refuses (kept for inspection) instead of
+# guessing. Returns 0 when there is nothing to resume or the resume
+# succeeded, 1 when it cannot proceed.
+_wallos_backup_resume_from_record() {
+    local _rec="$WALLOS_DIR/.backup-resume" _rc_id='' _rc_wr='' _lbl='' _run=''
+    [[ -f "$_rec" && ! -L "$_rec" ]] || return 0
+    _rc_id=$(wallos_txn_value "$_rec" container 2>/dev/null || true)
+    _rc_wr=$(wallos_txn_value "$_rec" was_running 2>/dev/null || true)
+    if [[ ! "$_rc_id" =~ ^[0-9a-f]{64}$ || ( "$_rc_wr" != 0 && "$_rc_wr" != 1 ) ]]; then
+        msg "${RED}Wallos backup resume record is malformed; refusing to guess the previous running state (record kept at $_rec).${NC}" >&2
+        return 1
+    fi
+    if [[ "$_rc_wr" != 1 ]]; then
+        rm -f -- "$_rec" 2>/dev/null || true
+        return 0
+    fi
+    _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rc_id" 2>/dev/null || true)
+    if [[ "$_lbl" != 'true' ]]; then
+        if docker container inspect "$_rc_id" >/dev/null 2>&1; then
+            msg "${RED}Wallos backup resume record names a container that is no longer A-Box-managed; refusing to start it (record kept).${NC}" >&2
+            return 1
+        fi
+        rm -f -- "$_rec" 2>/dev/null || true
+        return 0
+    fi
+    _wallos_start_id "$_rc_id" || { msg "${RED}$(tprintf wl_bn_restart_fail "interrupted backup")${NC}" >&2; return 1; }
+    _run=$(docker inspect -f '{{.State.Running}}' "$_rc_id" 2>/dev/null || true)
+    [[ "$_run" == true ]] || { msg "${RED}$(tprintf wl_bn_restart_fail "interrupted backup")${NC}" >&2; return 1; }
+    rm -f -- "$_rec" 2>/dev/null || true
+    msg "${YELLOW}Resumed the Wallos container stopped by an interrupted backup.${NC}"
+    return 0
+}
+
 wallos_resume_after_backup() {
     local was_running="${1:-0}" backup_path="${2:-}" _cid="${3:-}"
     [[ "$was_running" == 0 || "$was_running" == 1 ]] || return 2
@@ -6725,6 +6766,12 @@ wallos_resume_after_backup() {
 wallos_backup_now() {
     local stamp backup was_running=0 _inspect_err _running _managed _cid=''
     [[ -f "$WALLOS_DIR/.A-Box-managed" && ! -L "$WALLOS_DIR/.A-Box-managed" ]] || { msg "$(tr_msg wl_bn_none)"; return 1; }
+    # G9b-07: a previous backup killed after the stop leaves the
+    # container stopped with no record of the intent to restart it;
+    # the next call then infers was_running=0 from the stopped state
+    # and never restarts it. Resume any leftover record FIRST, so
+    # this run starts from the true pre-backup state.
+    _wallos_backup_resume_from_record || return 1
     # R6C15-03: an inspect failure is NOT "stopped". Only a daemon-confirmed
     # absence ("No such container/object", matched case-insensitively by
     # _wallos_container_gone -- Docker 29 reports it lowercase -- and
@@ -6746,6 +6793,20 @@ wallos_backup_now() {
         _cid=$(_wallos_container_id) || { msg "${RED}$(tr_msg wl_bn_docker_unknown)${NC}" >&2; return 1; }
         _running=$(docker inspect -f '{{.State.Running}}' wallos 2>/dev/null) || { msg "${RED}$(tr_msg wl_bn_docker_unknown)${NC}" >&2; return 1; }
         if [[ "$_running" == true ]]; then
+            # G9b-07: persist the restart intent BEFORE the stop, so
+            # a kill during the (slow) backup still leaves a record
+            # the next run resumes from. The record is removed only
+            # after the container is confirmed running again (see the
+            # resume calls below); a stale record is resumed at the
+            # top of the next call. Written via temp+rename so a
+            # torn write never leaves a half record behind.
+            local _rec_tmp=''
+            _rec_tmp=$(umask 077; mktemp "$WALLOS_DIR/.backup-resume.new.XXXXXX") || return 1
+            if ! printf 'container=%s\nwas_running=1\n' "$_cid" > "$_rec_tmp" || ! chmod 600 "$_rec_tmp" || ! mv -f -- "$_rec_tmp" "$WALLOS_DIR/.backup-resume"; then
+                rm -f -- "$_rec_tmp" 2>/dev/null || true
+                msg "${RED}Could not record the backup restart intent; refusing to stop the container.${NC}" >&2
+                return 1
+            fi
             _wallos_stop_id "$_cid" || return 1
             was_running=1
         elif [[ "$_running" != false ]]; then
@@ -6761,13 +6822,19 @@ wallos_backup_now() {
     fi
     stamp=$(date -u '+%Y%m%dT%H%M%SZ')
     if ! backup=$(wallos_create_backup "$stamp"); then
-        wallos_resume_after_backup "$was_running" '' "$_cid" || true
+        # G9b-07: clear the restart record only when the resume
+        # actually restarted the container; a failed resume keeps
+        # the record so the next run retries it.
+        if wallos_resume_after_backup "$was_running" '' "$_cid"; then
+            rm -f -- "$WALLOS_DIR/.backup-resume" 2>/dev/null || true
+        fi
         msg "${RED}$(tr_msg wl_bn_fail)${NC}"
         return 1
     fi
     if ! wallos_resume_after_backup "$was_running" "$backup" "$_cid"; then
         return 1
     fi
+    rm -f -- "$WALLOS_DIR/.backup-resume" 2>/dev/null || true
     case "${ABOX_LANG:-zh}" in
         *) msg "${GREEN}$(tprintf wl_bn_saved "$backup")${NC}" ;;
     esac

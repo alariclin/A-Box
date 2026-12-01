@@ -71,12 +71,25 @@ confirm_yes_no() {
 }
 
 detect_lang() {
+    local _raw=''
     if [[ -n "${ABOX_LANG_OVERRIDE:-}" ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG_OVERRIDE")
+        _raw="$ABOX_LANG_OVERRIDE"
     elif [[ -n "${ABOX_LANG:-}" && "${ABOX_LANG:-}" != 'zh' ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG")
+        _raw="$ABOX_LANG"
     elif [[ -r "$LANG_FILE" ]]; then
-        ABOX_LANG=$(normalize_lang "$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)")
+        _raw="$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)"
+    fi
+    if [[ -n "$_raw" ]]; then
+        ABOX_LANG=$(normalize_lang "$_raw")
+        # G11n-1: an unrecognised code falls back to zh; say so once.
+        # (Only the zh aliases are listed here: any other raw value
+        # that normalises to zh is, by construction, unrecognised.)
+        if [[ "$ABOX_LANG" == 'zh' ]]; then
+            case "$_raw" in
+                zh|zh_CN|zh-CN|cn|CN|中文) ;;
+                *) printf '%s\n' "A-Box: unsupported language '$_raw'; falling back to zh." >&2 ;;
+            esac
+        fi
     else
         ABOX_LANG='zh'
     fi

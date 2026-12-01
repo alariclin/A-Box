@@ -5951,7 +5951,9 @@ EOF_ABOX_FW_RESTORE
 # an optional unit-dir argument ($1, default /etc/systemd/system); the
 # OpenRC side has no drop-in mechanism and is unchanged (residual gap,
 # see the arb-a final report).
-__abox_fw_dropin_cores() { printf '%s\n' xray sing-box hysteria xray-latest; }
+__abox_fw_dropin_cores() {
+    printf '%s\n' xray sing-box hysteria xray-latest
+}
 
 # $1=tx_dir $2=unit dir (default /etc/systemd/system).
 # Snapshots each pre-existing A-Box drop-in into $1/dropin-<core>.conf

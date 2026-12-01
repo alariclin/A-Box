@@ -8,6 +8,10 @@
 # Returns 0 = has a "*table" header, 1 = no header, 2 = unreadable.
 _snapshot_has_header() {
     local _f="$1" _rc
+    # r2-24: a missing file has no header (rc 1), not an I/O error:
+    # grep returns 2 for a nonexistent file too, which the R19b-M1
+    # guard would mistake for a live persisted snapshot.
+    [[ -e "$_f" ]] || return 1
     grep -q '^\*' "$_f" 2>/dev/null; _rc=$?
     (( _rc <= 1 )) || return 2
     return "$_rc"

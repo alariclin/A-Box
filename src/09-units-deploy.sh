@@ -272,6 +272,15 @@ capture_traffic_quota_expected_state() {
 
 traffic_quota_transaction_rollback() {
     local tx_dir="$1" rc=0 current_monitor='' expected_monitor='' pre_monitor=0 current_block='' expected_block='' cron_rc=0 vnstat_state='' expected_vnstat='' current_state current_traffic_env current_vnstat
+    # Audit 20261201 G6-5: a missing post file is not a conflict. It
+    # means setup died (or was interrupted) before the first post
+    # capture -- after ensure_vnstat_runtime / xray_latest_legacy_retire
+    # already had side effects -- so refusing to restore leaves the
+    # transaction's own side effects unrecoverable. A missing post file
+    # skips that item's conflict check, sets this flag, and the restores
+    # below run from pre-state; the final return is rc 1 (incomplete,
+    # unverified) so the caller reports it loudly.
+    local _post_missing=0
     [[ -d "$tx_dir" && ! -L "$tx_dir" ]] || return 2
 
     # Establish every expected post-state before changing anything. This prevents
@@ -285,8 +294,8 @@ traffic_quota_transaction_rollback() {
         fi
         rm -f -- "$current_traffic_env"
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected quota environment; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected quota environment was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.desired" ]]; then
         traffic_optional_state_matches_expected "$ABOX_DESIRED_STATE" "$tx_dir/post.desired" || {
@@ -294,8 +303,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected desired state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected desired state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.block" ]]; then
         traffic_optional_state_matches_expected "$ABOX_TRAFFIC_BLOCK_STATE" "$tx_dir/post.block" || {
@@ -303,8 +312,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected block state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected block state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
     if [[ -f "$tx_dir/post.pair" ]]; then
         traffic_optional_state_matches_expected "$ABOX_TRAFFIC_PAIR_STATE" "$tx_dir/post.pair" || {
@@ -312,8 +321,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected pair state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected pair state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     if [[ -f "$tx_dir/post.cron.traffic" ]]; then
@@ -327,8 +336,18 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected TRAFFIC cron state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected TRAFFIC cron state was never captured; restoring the pre-transaction cron block without conflict verification" >&2
+        _post_missing=1
+        # traffic_restore_cron_block below verifies the current block
+        # against the expected one; with no captured post-state there
+        # is nothing to verify against, so take the current block as
+        # the expected value (the check becomes a no-op) and let the
+        # restore proceed. The unverified restore is reported via
+        # _post_missing at the end.
+        current=$(umask 077; mktemp /tmp/A-Box-traffic-current-cron.XXXXXX) || return 2
+        if ! read_crontab_to_file "$current"; then rm -f -- "$current"; return 2; fi
+        expected_block=$(awk 'BEGIN{p=0} $0=="# A-Box TRAFFIC BEGIN"{p=1} p{print} $0=="# A-Box TRAFFIC END"{exit}' "$current")
+        rm -f -- "$current"
     fi
 
     if [[ -s "$tx_dir/post.monitor.hash" ]]; then
@@ -346,8 +365,8 @@ traffic_quota_transaction_rollback() {
             }
         fi
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected monitor state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected monitor state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     if [[ -s "$tx_dir/post.vnstat" ]]; then
@@ -380,8 +399,8 @@ traffic_quota_transaction_rollback() {
             return 2
         }
     else
-        printf '%s\n' "A-Box traffic rollback could not establish the expected vnStat state; recovery state preserved at $tx_dir" >&2
-        return 2
+        printf '%s\n' "A-Box traffic rollback: expected vnStat state was never captured; restoring pre-transaction state without conflict verification for this item" >&2
+        _post_missing=1
     fi
 
     # Restore only A-Box-owned traffic state after the complete conflict preflight.
@@ -461,16 +480,36 @@ traffic_quota_transaction_rollback() {
             restore_vnstat_runtime_state "$vnstat_state" || { printf '%s\n' "A-Box traffic rollback incomplete: vnStat state restore failed; recovery state preserved at $tx_dir" >&2; rc=1; }
         elif [[ "$vnstat_state" == absent ]]; then
             # FINAL-AUDIT: pre-state was absent. If the transaction installed
-            # vnstat (post.vnstat shows it present), undo the installation:
-            # stop/disable the service, and uninstall the package only if
-            # this transaction installed it (pre.vnstat.binary == 0).
-            local _post_vnstat=""
+            # vnstat, undo the installation: stop/disable the service, and
+            # uninstall the package only if this transaction installed it
+            # (pre.vnstat.binary == 0).
+            # Audit 20261201 G6-10: the old gate fired only when
+            # post.vnstat showed a present unit -- but the capture prints
+            # `absent` whenever no unit is registered, even when the
+            # package IS installed, so a transaction that installed the
+            # package without a unit ever registering left the package
+            # behind. pre.vnstat.binary == 0 is itself proof this
+            # transaction installed it, so it fires the cleanup even when
+            # post.vnstat is absent (or was never captured -- see G6-5).
+            # The helper re-checks the binary flag before uninstalling,
+            # so a pre-existing package is never removed.
+            local _post_vnstat="" _pre_vnstat_binary=1
             [[ -s "$tx_dir/post.vnstat" ]] && IFS= read -r _post_vnstat < "$tx_dir/post.vnstat" 2>/dev/null || true
-            if [[ -n "$_post_vnstat" && "$_post_vnstat" != absent ]]; then
+            [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || _pre_vnstat_binary=1
+            if [[ ( -n "$_post_vnstat" && "$_post_vnstat" != absent ) || "$_pre_vnstat_binary" == 0 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
             fi
         fi
     else
+        rc=1
+    fi
+    # Audit 20261201 G6-5: when at least one post file was never
+    # captured, the restores above ran from pre-state without conflict
+    # verification for those items. Report incomplete (rc 1) instead
+    # of full success, so the caller reports the unverified restore
+    # loudly; the recovery state is preserved at $tx_dir either way.
+    if (( _post_missing == 1 )); then
+        printf '%s\n' "A-Box traffic rollback incomplete: expected post-transaction state was never captured for at least one item; recovery state preserved at $tx_dir" >&2
         rc=1
     fi
     return "$rc"

@@ -717,7 +717,7 @@ PY_WALLOS_ARCHIVE_ID
 }
 
 wallos_check_loaded_image() {
-    local load_out="${1:-}" image_tag="${2:-}" loaded_id
+    local load_out="${1:-}" image_tag="${2:-}" loaded_id _prev_id='' _tag_id=''
     # R13-07: exactly one recognized load-result record, total.
     # Each branch below counts only its own kind, so a mixed
     # tag+ID output used to pass either branch; the total count
@@ -725,11 +725,33 @@ wallos_check_loaded_image() {
     [[ "$(grep -Ec '^Loaded image( ID)?:' <<< "$load_out")" == 1 ]] || return 1
     if [[ "$(grep -c '^Loaded image:' <<< "$load_out")" == 1 ]] &&
        grep -Fqx "Loaded image: bellamy/wallos:$image_tag" <<< "$load_out"; then
+        # G9a-8: the load already applied the tag, so the previous
+        # binding cannot be recovered here — the callers snapshot it
+        # before loading (see _wallos_pull_versioned_image /
+        # wallos_pull_or_restore_image) and refuse before the load
+        # when it names a foreign image. Here, at least verify the
+        # tag now resolves to a well-formed image.
+        _tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+        [[ "$_tag_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
         return 0
     fi
     if [[ "$(grep -c '^Loaded image ID:' <<< "$load_out")" == 1 ]]; then
         loaded_id=$(grep '^Loaded image ID:' <<< "$load_out" | awk '{print $NF}')
         [[ "$loaded_id" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+        # G9a-8: never steal a tag. If bellamy/wallos:$image_tag is
+        # already bound to a different image (e.g. an administrator's
+        # own build under A-Box's version tag), refuse instead of
+        # silently replacing the binding; the old image itself is not
+        # deleted and stays recoverable by digest. An unbound tag, or
+        # one already bound to this very image, proceeds.
+        _prev_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+        if [[ -n "$_prev_id" ]]; then
+            [[ "$_prev_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            if [[ "${_prev_id,,}" != "${loaded_id,,}" ]]; then
+                msg "${RED}Refusing to re-tag bellamy/wallos:$image_tag: it is currently bound to ${_prev_id}, not the loaded image ${loaded_id}. Remove or re-tag the existing image first.${NC}"
+                return 1
+            fi
+        fi
         docker tag "$loaded_id" "bellamy/wallos:$image_tag" >/dev/null 2>&1 || return 1
         docker image inspect "bellamy/wallos:$image_tag" >/dev/null 2>&1 || return 1
         return 0
@@ -1092,6 +1114,20 @@ _wallos_pull_versioned_image() {
     local _manifest_digest=''
     _manifest_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/$ver_manifest" 2>/dev/null || true)
     _manifest_digest=$(wallos_normalize_digest "$_manifest_digest" 2>/dev/null || true)
+    # G9a-8: snapshot the tag's current binding BEFORE the load: a
+    # tag-form load applies the tag itself, so after the load the
+    # previous binding is unrecoverable. Refuse before loading when
+    # the tag names a foreign image (anything but the very image this
+    # authenticated archive carries). wallos_loaded_id_matches_archive
+    # is the store-aware identity rule (config digest under the Docker
+    # store, manifest digest under the containerd store).
+    local _pre_tag_id=''
+    _pre_tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+    if [[ -n "$_pre_tag_id" ]] && ! wallos_loaded_id_matches_archive "$_pre_tag_id" "$_archive_id" "$_manifest_digest"; then
+        rm -rf -- "$work"
+        msg "${RED}Refusing to load bellamy/wallos:$image_tag: the tag is currently bound to ${_pre_tag_id}, not the verified ${tag} image. Remove or re-tag the existing image first.${NC}"
+        return 1
+    fi
     load_out=$(gzip -dc "$work/$asset" | docker load 2>&1) || { rm -rf -- "$work"; return 1; }
     if ! wallos_check_loaded_image "$load_out" "$image_tag"; then
         rm -rf -- "$work"; return 1
@@ -1352,6 +1388,23 @@ wallos_pull_or_restore_image() {
     local _archive_id
     _archive_id=$(wallos_image_id_from_archive "$work/$asset") || { rm -rf -- "$work"; return 1; }
     [[ "$_archive_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { rm -rf -- "$work"; return 1; }
+    # G9a-8: the manifest digest is needed BEFORE the load, not only
+    # for the post-load R54-M1 check below: the tag's current binding
+    # is snapshotted before loading (a tag-form load applies the tag
+    # itself, so after the load the previous binding is unrecoverable).
+    # Moved up from below; the later use is unchanged.
+    local expected_digest
+    expected_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/wallos-manifest.txt")
+    # PR #161: the manifest carries bare digests (sha256:<hex>); normalize
+    # to the canonical prefixed form before the format check below.
+    expected_digest=$(wallos_normalize_digest "$expected_digest" 2>/dev/null || true)
+    local _pre_tag_id=''
+    _pre_tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:${tag#v}" 2>/dev/null || true)
+    if [[ -n "$_pre_tag_id" ]] && ! wallos_loaded_id_matches_archive "$_pre_tag_id" "$_archive_id" "$expected_digest"; then
+        rm -rf -- "$work"
+        msg "${RED}Refusing to load bellamy/wallos:${tag#v}: the tag is currently bound to ${_pre_tag_id}, not the verified ${tag} image. Remove or re-tag the existing image first.${NC}"
+        return 1
+    fi
     local load_out
     load_out=$(gzip -dc "$work/$asset" | docker load 2>&1) || { rm -rf -- "$work"; return 1; }
     if ! wallos_check_loaded_image "$load_out" "${tag#v}"; then
@@ -1373,11 +1426,7 @@ wallos_pull_or_restore_image() {
     # NOTE: docker load does NOT populate .RepoDigests (only docker pull does),
     # so RepoDigest comparison is skipped for loaded images. The tarball SHA
     # (verified above) + verified manifest together authenticate the image.
-    local expected_digest
-    expected_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/wallos-manifest.txt")
-    # PR #161: the manifest carries bare digests (sha256:<hex>); normalize
-    # to the canonical prefixed form before the format check below.
-    expected_digest=$(wallos_normalize_digest "$expected_digest" 2>/dev/null || true)
+    # (G9a-8: expected_digest is computed before the load now; see above.)
     # Require digest present and format-valid (fail-closed if missing/malformed).
     # Allow optional docker.io/ prefix (containerd image store).
     if [[ ! "$expected_digest" =~ ^(docker\.io/)?bellamy/wallos@sha256:[A-Fa-f0-9]{64}$ ]]; then

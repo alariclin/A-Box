@@ -3801,10 +3801,22 @@ hysteria_binary_smoke_test() {
 }
 
 restore_core_upgrade_transaction_traps() {
-    restore_saved_trap EXIT "$ABOX_CORE_TX_PREV_TRAP_EXIT"
-    restore_saved_trap INT "$ABOX_CORE_TX_PREV_TRAP_INT"
-    restore_saved_trap TERM "$ABOX_CORE_TX_PREV_TRAP_TERM"
-    restore_saved_trap HUP "$ABOX_CORE_TX_PREV_TRAP_HUP"
+    # G10a-01: NEVER restore the saved (parent) traps into this
+    # subshell. The saved EXIT trap is the parent's
+    # `runtime_lock_cleanup`, and the subshell's exit would run it:
+    # `flock -u 9` unlocks the open file description the parent still
+    # holds, and the fallback validation used to pass with $$ (the
+    # parent PID), deleting the parent's fallback lock dir. The
+    # transaction is over here (commit), or the rollback re-arms its
+    # own recording traps right after this call, so clear all four
+    # traps instead of reinstalling the parent's. The parent's own
+    # trap table is untouched: traps are per-process, and this
+    # function only ever runs in the attempt subshell (commit and
+    # rollback callers). The saved values are dropped, not restored.
+    trap - EXIT
+    trap - INT
+    trap - TERM
+    trap - HUP
     ABOX_CORE_TX_PREV_TRAP_EXIT=''; ABOX_CORE_TX_PREV_TRAP_INT=''; ABOX_CORE_TX_PREV_TRAP_TERM=''; ABOX_CORE_TX_PREV_TRAP_HUP=''
 }
 
@@ -3932,14 +3944,16 @@ core_upgrade_transaction_rollback() {
     ABOX_CORE_UPGRADE_ACTIVE=0
     ABOX_DIE_HOOK=''
     restore_core_upgrade_transaction_traps
-    # The restore above returns traps to their pre-transaction state,
-    # which would let a second signal kill the rollback (default
-    # disposition) or re-enter a handler. Re-arm the recording traps
-    # immediately: further INT/TERM/HUP only record a pending request
-    # (see _core_tx_record_terminate_request) for the rest of the
-    # rollback. This is the ignore the GPT Q3 verdict prescribes
-    # (`trap ''`, not `trap -`); the recording form additionally
-    # retains the first pending request instead of dropping it.
+    # The restore above clears the transaction traps (it must not
+    # reinstall the parent's traps into this subshell -- see
+    # restore_core_upgrade_transaction_traps), which leaves default
+    # dispositions: a second signal would kill the rollback outright.
+    # Re-arm the recording traps immediately: further INT/TERM/HUP only
+    # record a pending request (see _core_tx_record_terminate_request)
+    # for the rest of the rollback. This is the ignore the GPT Q3
+    # verdict prescribes (`trap ''`, not `trap -`); the recording form
+    # additionally retains the first pending request instead of
+    # dropping it.
     _core_tx_arm_rollback_critical_section
     msg "${YELLOW}[!] Core upgrade failed or was interrupted; restoring the exact pre-upgrade snapshot.${NC}"
     # R5C16-03: verify the restore archive BEFORE any destructive step.
@@ -4441,10 +4455,32 @@ validate_owned_fallback_runtime_lock() {
     [[ -f "$LOCK_FALLBACK_DIR/pid" && ! -L "$LOCK_FALLBACK_DIR/pid" && -f "$LOCK_FALLBACK_DIR/starttime" && ! -L "$LOCK_FALLBACK_DIR/starttime" ]] || return 1
     IFS= read -r pid < "$LOCK_FALLBACK_DIR/pid" || return 1
     IFS= read -r start < "$LOCK_FALLBACK_DIR/starttime" || return 1
-    [[ -n "$start" && "$pid" == "$$" && "$start" == "$(runtime_lock_proc_starttime $$)" ]] || return 1
+    # G10a-01: $$ is the PARENT pid in a subshell, so a subshell
+    # passed this check and deleted the parent's lock dir. BASHPID is
+    # this (sub)shell's own pid: the owner passes, any subshell or
+    # forked inheritor fails. In the owning process BASHPID == $$, so
+    # the pid check is unchanged there. NOTE the asymmetry in the
+    # starttime probe: inside $(...) BASHPID is the substitution
+    # subshell's own pid, while $$ stays the main shell's pid -- so
+    # the probe must use $$ (the recorded owner), only the comparison
+    # uses $BASHPID. The subshell still fails via the pid comparison.
+    [[ -n "$start" && "$pid" == "$BASHPID" && "$start" == "$(runtime_lock_proc_starttime $$)" ]] || return 1
 }
 
 runtime_lock_cleanup() {
+    # G10a-01: only the recorded lock-owner process may release the
+    # lock. A subshell inherits both fd 9 and the EXIT trap; its
+    # `flock -u 9` would unlock the open file description the parent
+    # still holds (and the fallback branch is now also BASHPID-gated
+    # in validate_owned_fallback_runtime_lock). The owner is recorded
+    # by acquire_runtime_lock in ABOX_RUNTIME_LOCK_OWNER_BASHPID
+    # ($BASHPID at acquisition, or the 'inherited' sentinel for a
+    # forked lock inheritor that must never unlock the ancestor's
+    # lock). When no owner was recorded (a lock taken without
+    # acquire_runtime_lock), keep the old behaviour.
+    if [[ -n "${ABOX_RUNTIME_LOCK_OWNER_BASHPID:-}" && "${ABOX_RUNTIME_LOCK_OWNER_BASHPID}" != "$BASHPID" ]]; then
+        return 0
+    fi
     # M-03 (Carbon audit): explicitly release the flock as well. A plain
     # close on process exit releases it, but an explicit unlock also
     # covers children that inherited a copy of fd 9.
@@ -4734,6 +4770,26 @@ acquire_runtime_lock() {
             esac
         fi
     fi
+    # G10a-01: record the lock-owner process for runtime_lock_cleanup
+    # (see its owner gate). A fresh acquisition is owned by this
+    # process ($BASHPID). An inherited lock is owned by this process
+    # only when it is the same process re-exec'd (OTA exec: the
+    # fallback pid file names this pid); a forked inheritor (e.g. the
+    # geo_update autorecover child) must never unlock the ancestor's
+    # lock, so it records the 'inherited' sentinel instead. For an
+    # inherited flock lock there is no pid record: never claim it --
+    # an exec'd owner still releases it by closing fd 9 on exit, and
+    # a forked inheritor must not release the ancestor's lock.
+    case "${ABOX_INHERITED_LOCK_MODE:-}" in
+        flock) ABOX_RUNTIME_LOCK_OWNER_BASHPID='inherited' ;;
+        fallback)
+            if [[ "$(cat "$LOCK_FALLBACK_DIR/pid" 2>/dev/null || true)" == "$BASHPID" ]]; then
+                ABOX_RUNTIME_LOCK_OWNER_BASHPID="$BASHPID"
+            else
+                ABOX_RUNTIME_LOCK_OWNER_BASHPID='inherited'
+            fi ;;
+        *) ABOX_RUNTIME_LOCK_OWNER_BASHPID="$BASHPID" ;;
+    esac
     unset ABOX_INHERITED_LOCK_MODE
     trap 'runtime_lock_cleanup' EXIT
     trap 'runtime_lock_cleanup; exit 129' HUP

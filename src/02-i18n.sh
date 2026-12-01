@@ -1031,6 +1031,12 @@ tr_msg() {
         fa:wl_pu_url_http) echo 'نشانی Wallos (HTTP، بازیابی بحران): http://%s:%s/' ;;
         zh-tw:wl_pu_url_http) echo 'Wallos 網址（HTTP 容災）：http://%s:%s/' ;;
         ja:wl_pu_url_http) echo 'Wallos URL（HTTP、災害復旧）: http://%s:%s/' ;;
+        zh:wl_pu_url_http6) echo 'Wallos 网址（HTTP 容灾）：http://[%s]:%s/' ;;
+        en:wl_pu_url_http6) echo 'Wallos URL (HTTP, disaster recovery): http://[%s]:%s/' ;;
+        ru:wl_pu_url_http6) echo 'Адрес Wallos (HTTP, аварийный режим): http://[%s]:%s/' ;;
+        fa:wl_pu_url_http6) echo 'نشانی Wallos (HTTP، بازیابی بحران): http://[%s]:%s/' ;;
+        zh-tw:wl_pu_url_http6) echo 'Wallos 網址（HTTP 容災）：http://[%s]:%s/' ;;
+        ja:wl_pu_url_http6) echo 'Wallos URL（HTTP、災害復旧）: http://[%s]:%s/' ;;
         zh:wl_pu_guide_http_t) echo '── Wallos 使用教程（HTTP 容灾）──' ;;
         en:wl_pu_guide_http_t) echo '-- Wallos quick guide (HTTP fallback) --' ;;
         ru:wl_pu_guide_http_t) echo '-- Краткое руководство Wallos (HTTP, аварийный режим) --' ;;

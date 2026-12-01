@@ -3251,7 +3251,14 @@ wallos_public_urls() {
     fi
     if [[ "$_hmode" == http ]]; then
         local _pip=''; _pip=$(get_public_ip 2>/dev/null || true); [[ -n "$_pip" ]] || _pip="${GLOBAL_PUBLIC_IP:-<VPS public IP>}"
-        msg "${GREEN}$(tprintf wl_pu_url_http "$_pip" "$port")${NC}"
+        # G9a-12: an IPv6 public IP printed through wl_pu_url_http
+        # (http://%s:%s/) renders malformed (http://2001:db8::1:8080/).
+        # Bracket it via wl_pu_url_http6, mirroring wl_pu_url6.
+        if [[ "$_pip" == *:* ]]; then
+            msg "${GREEN}$(tprintf wl_pu_url_http6 "$_pip" "$port")${NC}"
+        else
+            msg "${GREEN}$(tprintf wl_pu_url_http "$_pip" "$port")${NC}"
+        fi
         msg ''
         msg "${BOLD}$(tr_msg wl_pu_guide_http_t)${NC}"
         msg "$(tr_msg wl_pu_guide_http_1)"
@@ -3278,8 +3285,25 @@ wallos_public_urls() {
         msg "${CYAN}$(tr_msg wl_pu_ssh_t)${NC}"; msg "  ssh -L $port:127.0.0.1:$port $_who@$_pub"; msg "${CYAN}$(tprintf wl_pu_ssh_then "$port")${NC}"
         return 0
     fi
-    ipv4=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
-    ipv6=$(curl -6fsS --connect-timeout 3 --max-time 5 https://api64.ipify.org 2>/dev/null || true)
+    # G9a-12: only fetch and print the address families the container
+    # actually published. PortBindings "80/tcp" can hold several entries
+    # (e.g. 0.0.0.0 and ::); the old code read only index 0 (an IPv4
+    # binding) and still curled + printed both families. A range query
+    # lists every HostIp; an empty answer (query failed) falls back to
+    # v4 only, since index 0 above already proved an IPv4 binding exists.
+    local _pub_ips='' _pub_v4=0 _pub_v6=0 _one=''
+    _pub_ips=$(docker inspect -f '{{range (index .HostConfig.PortBindings "80/tcp")}}{{.HostIp}} {{end}}' wallos 2>/dev/null || true)
+    if [[ -z "${_pub_ips//[[:space:]]/}" ]]; then
+        _pub_v4=1
+    else
+        for _one in $_pub_ips; do
+            if [[ "$_one" == *:* ]]; then _pub_v6=1;
+            elif [[ "$_one" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then _pub_v4=1; fi
+        done
+    fi
+    ipv4=''; ipv6=''
+    if (( _pub_v4 == 1 )); then ipv4=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true); fi
+    if (( _pub_v6 == 1 )); then ipv6=$(curl -6fsS --connect-timeout 3 --max-time 5 https://api64.ipify.org 2>/dev/null || true); fi
     [[ -z "$ipv4" ]] || msg "${GREEN}$(tprintf wl_pu_url "$ipv4" "$port")${NC}"
     [[ -z "$ipv6" ]] || msg "${GREEN}$(tprintf wl_pu_url6 "$ipv6" "$port")${NC}"
     [[ -n "$ipv4" || -n "$ipv6" ]] || msg "${YELLOW}$(tprintf wl_pu_no_pub "$port")${NC}"

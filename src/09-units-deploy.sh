@@ -2030,6 +2030,14 @@ _remove_inbounds_from_config() {
     info=$(_protocol_cfg_of "$core") || return 1
     IFS='|' read -r cfg bin svc <<< "$info"
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    # Audit 20261201 G6-1: file existence is not ownership. A
+    # third-party core sharing this fixed config path must keep its
+    # inbounds: refuse the rewrite unless the service's unit file
+    # exists and carries the A-Box marker (abox_owns_service).
+    # Callers (single-protocol removal, clear-all, Argo temp cleanup)
+    # all operate on A-Box-deployed cores, so a managed unit is
+    # present on every legitimate path.
+    abox_owns_service "$svc" || return 1
     # Delete through the same JSONC-stripped view the inventory
     # uses. Prepare backup + stripped input BEFORE reading tags,
     # so all three jq reads share one input snapshot; the live

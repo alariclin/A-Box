@@ -792,6 +792,10 @@ valid_ipv4_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 32 || return 1
+        # O1-1: reject zero-padded masks the same way octets below
+        # reject leading zeroes. A decimal parser reads /00 as /0,
+        # silently widening an SS whitelist entry to allow-all.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS=.
@@ -815,6 +819,9 @@ valid_ipv6_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 128 || return 1
+        # O1-1: reject zero-padded masks (see valid_ipv4_cidr above):
+        # /00 reads as /0 to every decimal parser.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" == *:* ]] || return 1
     [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1

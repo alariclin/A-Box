@@ -620,6 +620,10 @@ PY_SELFTEST_TAR
     assert_bad valid_ipv4_cidr 192.0.2.1/999999999999999999999999999
     assert_bad valid_ipv4_cidr 192.0.2.999999999999999999999999/24
     assert_bad valid_ipv4_cidr '192.0.2.1/'
+    # O1-1: zero-padded masks read as their decimal value (/00 is /0).
+    assert_bad valid_ipv4_cidr 192.0.2.1/00
+    assert_bad valid_ipv4_cidr 192.0.2.1/01
+    assert_ok valid_ipv4_cidr 192.0.2.1/0
     assert_ok valid_ip_address 192.0.2.1
     assert_bad valid_ip_address 192.0.2.1/24
     if selftest_has python3; then
@@ -664,6 +668,9 @@ PY_SELFTEST_TAR
         # as allow-all); the old assert_bad encoded the rejected behavior.
         assert_ok valid_ipv6_cidr ::/0
         assert_ok valid_ipv6_cidr 2001:db8::/0
+        # O1-1: zero-padded masks (v6).
+        assert_bad valid_ipv6_cidr 2001:db8::/00
+        assert_bad valid_ipv6_cidr 2001:db8::/01
         assert_ok valid_ip_address 2001:db8::1
         assert_bad valid_ip_address 2001:db8::1/64
     else
@@ -2217,7 +2224,15 @@ EOF_FAKE_CURL
     ( tr_msg() { printf '%s' '%n'; }; tprintf synthetic ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted an unsupported printf conversion'; failures=$((failures + 1)); }
     ( tr_msg() { printf '%s' '%s %s'; }; tprintf synthetic only-one ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted mismatched placeholder arguments'; failures=$((failures + 1)); }
     grep -q 'command -v ss >/dev/null 2>&1 || return 2' "$source_body_file" || { echo 'FAIL: health probe socket checker must distinguish unavailable ss'; failures=$((failures + 1)); }
-    grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    # O1-4: the old `2) exit 0 ;;` treated an UNKNOWN probe (ss
+    # missing/failed) as healthy and cleared the failure count; the
+    # unknown outcome must now return non-zero with probe_unknown
+    # set, and the caller must keep the failure count instead of
+    # clearing it. No restart is triggered either way (unknown never
+    # sets failed_srv).
+    grep -q '2) probe_unknown=1; return 2 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    ! grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not report an unknown probe as healthy'; failures=$((failures + 1)); }
+    grep -q 'probe_unknown:-' "$source_body_file" || { echo 'FAIL: health probe must not clear the failure count on an unknown probe'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_DASH' "$source_body_file" || { echo 'FAIL: main vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_VNSTAT_TOTAL_MONITOR' "$source_body_file" || { echo 'FAIL: traffic monitor vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_COMPARE' "$source_body_file" || { echo 'FAIL: traffic quota comparison must use exact integer arithmetic'; failures=$((failures + 1)); }
@@ -2240,6 +2255,11 @@ EOF_FAKE_CURL
     unset _devfd_pattern
     [[ "$(port_spec_for_firewalld 20000:25000)" == '20000-25000' ]] || { echo 'FAIL: firewalld range conversion'; failures=$((failures + 1)); }
     [[ "$(port_list_for_firewalld '443,2053:2500')" == '443,2053-2500' ]] || { echo 'FAIL: firewalld comma-separated port/range conversion'; failures=$((failures + 1)); }
+    # O1-5: f2b_port_groups must drop out-of-range ports and reversed ranges.
+    [[ "$(f2b_port_groups '99999,443')" == '443' ]] || { echo 'FAIL: f2b_port_groups must drop out-of-range ports'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '0')" ]] || { echo 'FAIL: f2b_port_groups must drop port 0'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '20010-20000')" ]] || { echo 'FAIL: f2b_port_groups must drop reversed ranges'; failures=$((failures + 1)); }
+    [[ "$(f2b_port_groups '20000-20010')" == '20000:20010' ]] || { echo 'FAIL: f2b_port_groups range conversion'; failures=$((failures + 1)); }
     if ! (
         firewall_backend() { printf '%s\n' iptables; }
         mock_iptables() { return 0; }
@@ -2280,6 +2300,18 @@ EOF_FAKE_CURL
         ! clean_nat_rules
     ); then
         echo 'FAIL: clean_nat_rules must remain fail-closed on ip6tables initialization permission errors'; failures=$((failures + 1))
+    fi
+    # O2-02: a mixed v6 diagnostic (veto words + a whitelisted substring)
+    # must fail closed, not read as "no NAT table".
+    if ! (
+        firewall_backend() { printf '%s\n' iptables; }
+        mock_iptables() { return 0; }
+        ip6tables() { printf '%s\n' 'ip6tables: permission denied; protocol not supported by diagnostic helper' >&2; return 1; }
+        IPT=mock_iptables; IPT6=ip6tables
+        has_ipv6() { return 1; }
+        ! clean_nat_rules
+    ); then
+        echo 'FAIL: clean_nat_rules must remain fail-closed on mixed IPv6 NAT diagnostics'; failures=$((failures + 1))
     fi
     mkdir -p "$tmp/atomic-dest-dir"
     printf '%s\n' 'payload' > "$tmp/atomic.src2"

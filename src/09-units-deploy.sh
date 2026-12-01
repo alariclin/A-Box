@@ -3397,7 +3397,28 @@ _hy2hop_fetch_ipt_listing() {
     _out=$(_iptables_q "$_bin" -t nat -S 2>/dev/null); _rc=$?
     if (( _rc != 0 )); then
         _err=$(_iptables_q "$_bin" -t nat -S 2>&1 >/dev/null || true)
-        if printf '%s\n' "$_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool"; then
+        # O2-03: the missing-table exemption used to be a loose
+        # substring grep with no veto, no anchoring and no
+        # first-line discipline (the N-obs-1 defect class the v4
+        # strict classifier in clean_nat_rules / clean_chain v8
+        # already fixed). Any diagnostic merely containing
+        # "protocol not supported" returned rc 0 with an empty
+        # listing, and every caller read rc 0 as "no HYSTERIA hop
+        # chains". Classify the whole diagnostic the strict way
+        # instead; only a genuinely missing (or nft-incompatible)
+        # nat table returns rc 0 with an empty listing.
+        local _fw_nat_body="$_err"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+        done
+        local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        local _fw_nat_norm
+        _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+        local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
+        [[ "${_bin##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_err" \
+            && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+            && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             printf '%s' ''; return 0
         fi
         return 2

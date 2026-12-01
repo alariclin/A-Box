@@ -269,13 +269,32 @@ env_set_trojan_port() {
 # Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
 # .env, write failure). The value is written single-quoted via
 # env_quote so a later load_abox_env reads it back verbatim.
+# O1-2: the replace path rewrites the file line-by-line into a temp
+# file and renames it (same model as write_env), never via sed: the
+# quoted value may contain sed-replacement metacharacters (&, \,
+# any delimiter) and env_quote's '\'' splice, all of which sed
+# would reinterpret -- corrupting the value or bricking the file.
 env_set_value() {
     local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
     [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+        local _tmp _mode _line _replaced=0 _nonl=0
+        _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
+        _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
+        [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            if [[ "$_line" == "$_key="* ]]; then
+                printf '%s=%s\n' "$_key" "$_q"; _replaced=1
+            else
+                printf '%s\n' "$_line"
+            fi
+        done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
+        (( _nonl == 1 )) && truncate -s -1 "$_tmp" 2>/dev/null || true
+        chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
         if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
             printf '\n' >> "$_envf" 2>/dev/null || return 1
@@ -684,9 +703,19 @@ f2b_port_groups() {
         while [[ "$item" == ' '* || "$item" == *' ' ]]; do item="${item# }"; item="${item% }"; done
         while [[ "$item" == $'\t'* || "$item" == *$'\t' ]]; do item="${item#$'\t'}"; item="${item%$'\t'}"; done
         [[ -n "$item" ]] || continue
+        # O1-5: validate numerically, not just by shape. The old
+        # shape-only check let 0, 99999 and reversed ranges through
+        # although the header promises only multiport-safe values
+        # reach the jail; anything else is logged and skipped, never
+        # failing the whole jail.
         if [[ "$item" =~ ^[0-9]+-[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
             item="${item/-/:}"
-        elif [[ ! "$item" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
+        elif [[ "$item" =~ ^[0-9]+:[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        elif [[ "$item" =~ ^[0-9]+$ ]]; then
+            valid_canonical_port "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        else
             printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2
             continue
         fi
@@ -1964,8 +1993,14 @@ check_socket_or_fail() {
     case "$rc" in
         0) return 0 ;;
         1) failed_srv="$srv"; return 0 ;;
-        2) exit 0 ;;
-        *) exit 0 ;;
+        # O1-4: rc 2 is UNKNOWN (ss missing/failed), never healthy:
+        # record it in probe_unknown and return non-zero so the
+        # caller keeps the failure count instead of clearing it.
+        # The old `exit 0` also aborted the whole probe script here
+        # (this runs in the probe's main shell, not a subshell),
+        # skipping every remaining socket check.
+        2) probe_unknown=1; return 2 ;;
+        *) probe_unknown=1; return 2 ;;
     esac
 }
 # H-04 (Carbon): users_sync removes an inbound from config.json when its
@@ -2383,6 +2418,10 @@ hysteria_official_hop_firewall_ok() {
 }
 case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
 failed_srv=''
+# O1-4: set by check_socket_or_fail when a probe outcome is UNKNOWN
+# (ss missing/failed). Unknown is neither healthy nor failed: the
+# healthy-exit below must not clear the failure count for it.
+probe_unknown=''
 service_active_owned "$MAIN_SRV" || failed_srv="$MAIN_SRV"
 MAIN_PID=${SERVICE_PID:-}
 HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
@@ -2485,7 +2524,7 @@ if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep 
     fi
     unset _b6_drift
 fi
-if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
+if [[ -z "$failed_srv" ]]; then [[ -z "${probe_unknown:-}" ]] && rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks
 # above run without the runtime lock, so a healthy per-minute probe
 # never contends with an interactive session (the occasional

@@ -3141,7 +3141,7 @@ Authentication: ML-KEM-768, Post-Quantum
     printf '%s' '{"steps": ["vision-mutated"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
     printf '%s' '{"core": "xray", "tag": "xhttp-enc", "protocol": "vless", "server_secret": "", "users": []}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json"
     _vless_enc_reg_restore "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_restore must restore the ENC registries'; failures=$((failures + 1)); }
-    cmp -s -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 restore must return the registry to its pre-attempt bytes'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 restore must return the registry to its pre-attempt bytes'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null)" == '640' ]] || { echo 'FAIL: F-S1-02 restore must keep the pre-existing 0640 mode'; failures=$((failures + 1)); }
     # F-S1-02 v7: fd-pinned verification accepts the restored registry.
     ( _vless_enc_reg_verify_fd "$_enc_snap_dir/vision-enc.json" "$ABOX_USERS_DIR/xray__vision-enc.json" ) || { echo 'FAIL: _vless_enc_reg_verify_fd must accept the restored registry'; failures=$((failures + 1)); }
@@ -3158,7 +3158,7 @@ Authentication: ML-KEM-768, Post-Quantum
     cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
     printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
     ( _vless_enc_reg_restore "$_enc_contra_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_restore must refuse contradictory snapshot records'; failures=$((failures + 1)); }
-    cmp -s -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
     # F-S1-02 v5: absence proof trusts stat exit status + ENOENT only.
     ( _vless_enc_reg_absent "$ABOX_USERS_DIR/xray__vision-enc.json" ) && { echo 'FAIL: _vless_enc_reg_absent must report an existing registry as present'; failures=$((failures + 1)); }
     ( _vless_enc_reg_absent "$tmp/enc-reg-no-such.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a missing registry as absent'; failures=$((failures + 1)); }

@@ -1649,6 +1649,19 @@ _vless_enc_reg_snapshot() { # $1=dir $2...=tags
 # window: a swap after the final cmp, in the single statement before
 # the caller returns, is undetectable in bash; the users directory
 # is trusted storage, and an actor with write access there already
+# Byte-compare two files. cmp when present; otherwise cat equality
+# (diffutils is absent from minimal RHEL-family images and from the
+# L0 harness install list -- a missing cmp must not fail a restore
+# whose bytes are correct; same fallback as restore_file_or_remove
+# and the atomic-install self-test check).
+_vless_enc_reg_files_equal() { # $1 $2
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s -- "$1" "$2"
+    else
+        [[ "$(cat -- "$1" 2>/dev/null)" == "$(cat -- "$2" 2>/dev/null)" ]]
+    fi
+}
+
 # owns the registries outright. The open, the checks and the read
 # all run in a subshell, so the fd can neither leak nor redirect the
 # caller's stderr (a bare exec with a redirection would persist it).
@@ -1660,13 +1673,13 @@ _vless_enc_reg_verify_fd() { # $1=src $2=dest
       [[ -e "/proc/$BASHPID/fd/$_vfd" ]] || exit 2
       [[ -f "/proc/$BASHPID/fd/$_vfd" ]] || exit 1
       [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
-      cmp -s -- "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      _vless_enc_reg_files_equal "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
       _vmode=$(LC_ALL=C stat -L -c %a -- "/proc/$BASHPID/fd/$_vfd" 2>/dev/null) || exit 1
       _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || exit 1
       [[ -n "$_vmode" && "$_vmode" == "$_smode" ]] || exit 1
       [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
       [[ ! -L "$_dest" ]] || exit 1
-      cmp -s -- "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      _vless_enc_reg_files_equal "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
       exit 0 )
 }
 
@@ -1711,13 +1724,13 @@ _vless_enc_reg_restore_file() { # $1=src $2=dest
         # with /proc). A mode mismatch fails closed (see the helper).
         if [[ -f "$_dest" && ! -L "$_dest" ]]; then
             _di=$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null) || _di=''
-            if [[ -n "$_di" ]] && cmp -s -- "$_src" "$_dest" \
+            if [[ -n "$_di" ]] && _vless_enc_reg_files_equal "$_src" "$_dest" \
                 && [[ -f "$_dest" && ! -L "$_dest" ]] \
                 && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
                 _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || _smode=''
                 _dmode=$(LC_ALL=C stat -c %a -- "$_dest" 2>/dev/null) || _dmode=''
                 if [[ -n "$_smode" && "$_smode" == "$_dmode" ]] \
-                    && cmp -s -- "$_src" "$_dest" \
+                    && _vless_enc_reg_files_equal "$_src" "$_dest" \
                     && [[ -f "$_dest" && ! -L "$_dest" ]] \
                     && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
                     return 0

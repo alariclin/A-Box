@@ -6084,14 +6084,22 @@ wallos_install_or_update() {
     local _fw_open_out=''
     local _fw_refused=0
     local _fw_open_rc=0
-    if [[ "$bind_address" == 0.0.0.0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    # G9b-10: this question is interactive-only, like the https
+    # question below: confirm_yes_no reads EOF as a refusal, so an
+    # unguarded prompt demoted every non-interactive HTTP install to
+    # local (bind 127.0.0.1, MODE=local) -- a silent, permanent loss
+    # of the public entrance the caller explicitly requested (e.g.
+    # WALLOS_ACCESS_MODE=http). With no terminal there is no refusal
+    # to record: skip the question, keep the requested public bind,
+    # and leave the firewall untouched (same as the https block).
+    if [[ -t 0 ]] && [[ "$bind_address" == 0.0.0.0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
         if confirm_yes_no "$(tprintf wl_iu_ufw_q "$port")"; then
             _fw_open_out=$(wallos_fw_open_once "$port" tcp) || msg "${YELLOW}$(tr_msg wl_iu_ufw_fail)${NC}"
             [[ -n "$_fw_open_out" ]] && mapfile -t -O "${#_fw_added[@]}" _fw_added <<< "$_fw_open_out"
         else
             _fw_refused=1
         fi
-    elif [[ "$bind_address" == 0.0.0.0 ]] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    elif [[ -t 0 ]] && [[ "$bind_address" == 0.0.0.0 ]] && command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         if confirm_yes_no "$(tprintf wl_iu_fwd_q "$port")"; then
             _fw_open_out=$(wallos_fw_open_once "$port" tcp) || msg "${YELLOW}$(tr_msg wl_iu_fwd_fail)${NC}"
             [[ -n "$_fw_open_out" ]] && mapfile -t -O "${#_fw_added[@]}" _fw_added <<< "$_fw_open_out"

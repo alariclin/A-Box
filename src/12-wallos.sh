@@ -7735,7 +7735,12 @@ socks5_toolbox_entry() {
     if [[ "${CORE:-}" == "singbox" ]]; then
         _default='2'
     fi
-    read -r -p "$(tr_msg socks5_core_prompt) [${_default}]: " _core_choice || _core_choice=''
+    # G9b-18: EOF (Ctrl-D) is a cancel, never an acceptance of the
+    # default: only a successfully-read empty line takes the default
+    # (same convention as wallos_choose_access_mode / R16-F15-01).
+    if ! read -r -p "$(tr_msg socks5_core_prompt) [${_default}]: " _core_choice; then
+        return 0
+    fi
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in

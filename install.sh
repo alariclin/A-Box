@@ -23041,9 +23041,29 @@ nftables_native_rules_present() {
         function is_compat_table(f, n) {
             return ((f == "ip" || f == "ip6") && (n == "filter" || n == "nat" || n == "mangle" || n == "raw" || n == "security"))
         }
+        function parse_hook_type(line,    a, n, i) {
+            pend_hook = ""; pend_type = ""
+            n = split(line, a, /[ \t\r;]+/)
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "type" && i + 1 <= n) pend_type = tolower(a[i+1])
+                if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
+            }
+        }
         function eval_chain() {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
+            # G3-03 (arb-B): an UPPERCASE standard name inside a compat
+            # table is iptables-nft evidence ONLY when its hook matches
+            # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
+            # PREROUTING->prerouting, POSTROUTING->postrouting) and its
+            # type matches the table (filter->filter, nat->nat, ...). A
+            # mismatched hook/type, or a header that cannot be parsed,
+            # is native nftables evidence: never downgrade it to
+            # "iptables-compatible".
+            if (is_compat_table(pend_family, pend_name)) {
+                if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
+                if (pend_type == "" || pend_type != tolower(pend_name)) { native = 1; return }
+            }
         }
         /^[ \t\r]*table[ \t\r]+/ {
             family=$2
@@ -23064,8 +23084,10 @@ nftables_native_rules_present() {
             pend_cname = cname
             pend_family = family
             pend_name = name
+            pend_hook = ""; pend_type = ""
             # Single-line declaration: base-chain header on the same line.
             if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/) {
+                parse_hook_type($0)
                 eval_chain()
                 pend = 0
             }
@@ -23075,8 +23097,10 @@ nftables_native_rules_present() {
         # base-chain header; skip it without judging its content.
         pend && /^[ \t\r]*comment/ { next }
         pend && /^[ \t\r]*type[ \t\r]+/ {
-            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/)
+            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/) {
+                parse_hook_type($0)
                 eval_chain()
+            }
             pend = 0
             next
         }

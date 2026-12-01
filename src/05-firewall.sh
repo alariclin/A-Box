@@ -3624,10 +3624,21 @@ setup_shortcut() {
     else
         # A piped invocation has no readable $0 file to persist.
         if [[ -f "$ABOX_DIR/A-Box.sh" && ! -L "$ABOX_DIR/A-Box.sh" ]]; then
+            # G3-01 (arb-B): the installed leaf is only worth keeping
+            # when it is root-owned and not group/other-writable. A
+            # leaf writable by a non-root user has no provenance:
+            # keeping it would turn attacker-influenced bytes into
+            # the trusted root entry (the tail chown/chmod below
+            # repairs owner/perms, it does not prove origin). An
+            # untrusted leaf is re-downloaded instead of kept.
             local installed_epoch=''
-            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
-            if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
-                msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
+            if [[ "$(stat -c %u:%g "$ABOX_DIR/A-Box.sh" 2>/dev/null || echo '')" == '0:0' ]] && path_mode_has_no_group_other_write "$ABOX_DIR/A-Box.sh"; then
+                installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
+                if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
+                    msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
+                else
+                    install_remote_abox_script_guarded "$SCRIPT_URL" "$ABOX_DIR/A-Box.sh"
+                fi
             else
                 install_remote_abox_script_guarded "$SCRIPT_URL" "$ABOX_DIR/A-Box.sh"
             fi

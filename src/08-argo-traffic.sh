@@ -765,6 +765,45 @@ argo_temp_cleanup_on_failure() {
     return 0
 }
 
+# Audit 20261201 G5-2(b): EXIT trap for the temp-direction switch.
+# deploy_argo_temp tears down the fixed unit and deletes its token
+# BEFORE _argo_state_write commits mode=temp, and the state write
+# dies (exits) on failure, so no code after it can roll back. This
+# trap -- armed only once the fixed unit file and token are backed
+# up, disarmed once the new state commits -- restores both from
+# backup and restarts the fixed tunnel, so a failed switch leaves
+# the kept mode=fixed state describing a real deployment.
+_argo_temp_switch_exit_restore() {
+    local _code=$? _prev_cmd='' _ufile=''
+    trap - EXIT
+    if [[ "${_argo_temp_switch_armed:-0}" == '1' && "${_argo_temp_switch_committed:-0}" != '1' ]]; then
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _ufile='/etc/systemd/system/argo.service'; else _ufile='/etc/init.d/argo'; fi
+        if [[ -n "${_argo_temp_switch_unit_bak:-}" && -f "${_argo_temp_switch_unit_bak}" && ! -e "$_ufile" && ! -L "$_ufile" ]]; then
+            cp -a -- "${_argo_temp_switch_unit_bak}" "$_ufile" 2>/dev/null || msg "${RED}[!] Argo switch rollback: the fixed unit file could not be restored; inspect it manually.${NC}"
+        fi
+        if [[ -n "${_argo_temp_switch_token_bak:-}" && -f "${_argo_temp_switch_token_bak}" ]]; then
+            cp -a -- "${_argo_temp_switch_token_bak}" /etc/ddr/.argo-token 2>/dev/null || msg "${RED}[!] Argo switch rollback: the fixed token could not be restored; inspect it manually.${NC}"
+            chmod 600 /etc/ddr/.argo-token 2>/dev/null || true
+        fi
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if [[ -f "$_ufile" ]]; then
+                systemctl enable argo.service >/dev/null 2>&1 || true
+                systemctl restart argo.service >/dev/null 2>&1 || msg "${RED}[!] Argo switch rollback: the fixed tunnel could not be restarted; the token and unit were restored, start it manually.${NC}"
+            fi
+        else
+            if [[ -f "$_ufile" ]]; then rc-service argo restart >/dev/null 2>&1 9>&- 10>&- || msg "${RED}[!] Argo switch rollback: the fixed tunnel could not be restarted; the token and unit were restored, start it manually.${NC}"; fi
+        fi
+        rm -rf -- "${_argo_temp_switch_bak_dir:-}" 2>/dev/null || true
+    fi
+    if [[ -n "${_argo_temp_switch_prev_trap:-}" ]]; then
+        _prev_cmd="${_argo_temp_switch_prev_trap#trap -- }"
+        _prev_cmd="${_prev_cmd% *}"
+        (exit "$_code")
+        eval "eval $_prev_cmd" || true
+    fi
+}
+
 deploy_argo_temp() {
     clear; msg "${BOLD}${GREEN}$(tr_msg argo_title)${NC}"
     init_system_environment
@@ -903,6 +942,19 @@ EOF_SVC
     # Switching to temp mode: tear down any fixed deployment.
     # R14-F09-02: a failed teardown must not be papered over: the token
     # and the new mode are committed only after the old unit is gone.
+    # Audit 20261201 G5-2(b): back up the fixed unit file and the token
+    # BEFORE tearing either down, and arm an EXIT trap that restores
+    # them if the switch dies before the new state commits (the state
+    # write itself dies on failure, so no code after it can roll
+    # back). The trap is disarmed once the state write succeeds.
+    local _argo_temp_switch_bak_dir='' _argo_temp_switch_unit_bak='' _argo_temp_switch_token_bak='' _argo_temp_switch_armed=0 _argo_temp_switch_committed=0 _argo_temp_switch_prev_trap='' _upath=''
+    _argo_temp_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; fixed deployment kept.'
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath='/etc/systemd/system/argo.service'; else _upath='/etc/init.d/argo'; fi
+    if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_temp_switch_bak_dir/argo" 2>/dev/null && _argo_temp_switch_unit_bak="$_argo_temp_switch_bak_dir/argo" || die 'Failed to back up the fixed Argo unit; fixed deployment kept.'; fi
+    if [[ -f /etc/ddr/.argo-token ]]; then cp -a -- /etc/ddr/.argo-token "$_argo_temp_switch_bak_dir/.argo-token" 2>/dev/null && _argo_temp_switch_token_bak="$_argo_temp_switch_bak_dir/.argo-token" || die 'Failed to back up the fixed Argo token; fixed deployment kept.'; fi
+    _argo_temp_switch_prev_trap=$(trap -p EXIT || true)
+    trap '_argo_temp_switch_exit_restore' EXIT
+    _argo_temp_switch_armed=1
     argo_remove_unit argo || die 'Failed to remove the fixed Argo unit; fixed deployment kept.'
     rm -f /etc/ddr/.argo-token
     _argo_state_write "mode=temp
@@ -911,6 +963,10 @@ vmess_port=${ARGO_VMESS_PORT}
 vless_port=${ARGO_VLESS_PORT}
 vmess_domain=${d1}
 vless_domain=${d2}"
+    # Switch committed: disarm the rollback trap and drop the backups.
+    _argo_temp_switch_committed=1
+    restore_saved_trap EXIT "$_argo_temp_switch_prev_trap"
+    rm -rf -- "$_argo_temp_switch_bak_dir" 2>/dev/null || true
     # M-20(3): record the expected state like the other standalone
     # deployers, so the health probe and the manual start/stop paths
     # supervise this stack (without it the desired gate never runs).
@@ -1171,8 +1227,44 @@ EOF_SVC
     fi
     # R14-F09-02: both temp units must be gone before the fixed mode is
     # committed; a failed removal keeps the temp state, never a lie.
-    argo_remove_unit argo-vmess || die 'Failed to remove the temp Argo VMess unit; temp deployment kept.'
-    argo_remove_unit argo-vless || die 'Failed to remove the temp Argo VLESS unit; temp deployment kept.'
+    # Audit 20261201 G5-2(a): back up both temp unit files BEFORE
+    # removing either, and attempt BOTH removals before deciding: a
+    # partial removal is rolled back (any removed leg is restored
+    # from backup, re-enabled and restarted) so the kept mode=temp
+    # state still describes a real deployment instead of a
+    # half-torn-down one. (Temp tunnels are tokenless quick tunnels,
+    # so a restarted leg re-registers and the refresh loop picks up
+    # its fresh domain within a minute.)
+    local _argo_switch_bak_dir='' _argo_switch_fail=0 _argo_switch_restore_fail=0 _u='' _upath=''
+    local -a _argo_switch_restored=()
+    _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
+    for _u in argo-vmess argo-vless; do
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
+        if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || true; fi
+    done
+    argo_remove_unit argo-vmess || _argo_switch_fail=1
+    argo_remove_unit argo-vless || _argo_switch_fail=1
+    if (( _argo_switch_fail != 0 )); then
+        for _u in argo-vmess argo-vless; do
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
+            if [[ -f "$_argo_switch_bak_dir/${_u}" && ! -e "$_upath" && ! -L "$_upath" ]]; then
+                if cp -a -- "$_argo_switch_bak_dir/${_u}" "$_upath" 2>/dev/null; then _argo_switch_restored+=("$_u"); else _argo_switch_restore_fail=1; fi
+            fi
+        done
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _argo_switch_restore_fail=1; fi
+        for _u in "${_argo_switch_restored[@]}"; do
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+                systemctl enable "${_u}.service" >/dev/null 2>&1 || _argo_switch_restore_fail=1
+                systemctl restart "${_u}.service" >/dev/null 2>&1 || _argo_switch_restore_fail=1
+            else
+                rc-service "$_u" restart >/dev/null 2>&1 || _argo_switch_restore_fail=1
+            fi
+        done
+        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+        if (( _argo_switch_restore_fail != 0 )); then die 'Failed to remove the temp Argo units and the temp deployment could not be fully restored; inspect the temp units manually before retrying.'; fi
+        die 'Failed to remove the temp Argo units; the temp deployment was restored and is kept.'
+    fi
+    rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
     _argo_state_write "mode=fixed
 uuid=${ARGO_UUID}
 vmess_port=${ARGO_VMESS_PORT}

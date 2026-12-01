@@ -1795,7 +1795,16 @@ do_cleanup() {
             local _resolved_restarted=0
             if command -v systemctl >/dev/null 2>&1; then
                 systemctl daemon-reload >/dev/null 2>&1 || msg "${YELLOW}[!] systemd daemon-reload failed during uninstall; DNS drop-in removal may not have taken effect.${NC}"
-                if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
+                # Audit 20261201 G6-7: restart the socket only when it
+                # is actually RUNNING. The old `is-enabled || is-active`
+                # gate restarted (i.e. STARTED) an enabled-but-inactive
+                # socket -- a user-owned proxy this branch says to leave
+                # alone. An inactive socket needs no restart: nothing is
+                # listening on it, and a later start reads the drop-in
+                # directory fresh. (systemd-resolved below stays an
+                # unconditional restart: the drop-in removal above only
+                # takes effect once resolved re-reads its config.)
+                if systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
                     systemctl restart dnscrypt-proxy.socket >/dev/null 2>&1 || true
                 fi
                 if systemctl restart systemd-resolved >/dev/null 2>&1; then

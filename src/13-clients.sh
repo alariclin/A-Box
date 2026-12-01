@@ -3850,23 +3850,32 @@ PY_HY2_STAGED
     return "$rc"
 }
 
-# N-04: smoke-test a Hysteria binary against the current config by doing a
-# temporary start, waiting for the port, then stopping. Used when the service
-# was not active before upgrade (no restart-based validation available).
-# FINAL-AUDIT fix: the temporary start must NOT change the service's
-# enablement state. start_abox_service_soft() runs `systemctl enable` /
-# `rc-update add`, which would silently flip a deliberately disabled/stopped
-# service to enabled. Snapshot active+enabled before, start without enable,
-# and restore the original enablement afterwards; a failed restore is an
-# error, not a silent pass.
+# G10a-07: smoke-test a Hysteria binary against the current config WITHOUT
+# starting the production unit. The old body ran `systemctl start hysteria`
+# (or `rc-service restart`) with the production config on the production
+# port and stopped it again afterwards -- for a deliberately stopped
+# service (manual stop / traffic ban) that transiently exposed the
+# service, and enablement bookkeeping could not make the start itself
+# safe. Delegate to hysteria_staged_binary_smoke_test instead: the new
+# binary directly, staged config on an ephemeral loopback port, killed
+# afterwards; the production unit is never touched and no enablement
+# state is read or restored. A masked service still refuses (rc 1, the
+# caller rolls the upgrade back), and an unreadable enablement state
+# still fails closed -- those guards are about the service, not the
+# check mechanism. ACME profiles are skipped by the staged check
+# (rc 0 with a warning, per its established policy: starting one would
+# run certmagic synchronously); the upgrade then proceeds on the
+# pre-install staged result and the post-install checks, as before.
 hysteria_binary_smoke_test() {
     local cfg='/etc/hysteria/config.yaml'
-    local was_enabled_state='' ok=0 waited=0 rc=1 restore_failed=0 cur_state='' rc_out='' rc_status=0 stop_rc=0 stop_state='' stop_unknown=0
+    local was_enabled_state='' rc_out='' rc_status=0
     [[ -x /usr/local/bin/hysteria && -f "$cfg" ]] || return 1
     abox_owns_service hysteria || return 1
     # Snapshot enablement state with full granularity. systemctl is-enabled
     # can return: enabled, disabled, masked, enabled-runtime, static,
-    # indirect, generated, transient, etc. We must restore exactly.
+    # indirect, generated, transient, etc. Only masked/unknown gate the
+    # check now; the staged run never starts the unit, so no state is
+    # changed or restored.
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         # U229: is-enabled prints the state word AND exits non-zero
         # for disabled/masked, so $(... || printf 'unknown') produced
@@ -3886,113 +3895,10 @@ hysteria_binary_smoke_test() {
         # state is unknown, so fail instead of recording a lie.
         rc_out=$(rc-update show default 2>/dev/null); rc_status=$?
         (( rc_status == 0 )) || return 1
-        if printf '%s\n' "$rc_out" | grep -Eq '(^|[[:space:]])hysteria([[:space:]]|$)'; then
-            was_enabled_state='enabled'
-        else
-            was_enabled_state='disabled'
-        fi
     else
         return 1
     fi
-    # --- Test body: start WITHOUT changing enablement, then probe. ---
-    # (`systemctl start` / `rc-service start` never touch enablement.)
-    # Every path below falls through to the unified cleanup; there are no
-    # early returns after this point.
-    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-        if systemctl daemon-reload >/dev/null 2>&1; then
-            if systemctl start hysteria >/dev/null 2>&1 || systemctl restart hysteria >/dev/null 2>&1; then
-                # U230: the port check joins the wait loop; a port that
-                # is not ready yet must retry while budget remains,
-                # not fail on a single post-active check.
-                while (( waited < 10 )); do
-                    sleep 1; waited=$((waited + 1))
-                    if is_service_running hysteria 2>/dev/null && core_ports_listening hysteria "$cfg" 2>/dev/null; then
-                        ok=1; break
-                    fi
-                done
-            fi
-        fi
-    else
-        if rc-service hysteria restart >/dev/null 2>&1 9>&- 10>&-; then
-            # U230: same loop-join as the systemd branch.
-            while (( waited < 10 )); do
-                sleep 1; waited=$((waited + 1))
-                if is_service_running hysteria 2>/dev/null && core_ports_listening hysteria "$cfg" 2>/dev/null; then
-                    ok=1; break
-                fi
-            done
-        fi
-    fi
-    (( ok == 1 )) && rc=0
-    # --- Unified cleanup: ALWAYS runs (success, start failure, probe timeout).
-    # Stop the service first.
-    # R7-F16-4: distinguish "stopped" from "unknown". A failed stop
-    # command or an unreadable service state must not be read as
-    # "stopped": the temporary service may still be running. Only a
-    # confirmed stopped state (service_active_state_value rc 0, output
-    # 0) clears the stop; an unknown state fails the restore. A
-    # non-zero stop alone is not a failure when the service is
-    # confirmed stopped (it may already have been stopped).
-    stop_abox_service_soft hysteria >/dev/null 2>&1 || stop_rc=$?
-    waited=0
-    while (( waited < 10 )); do
-        if stop_state=$(service_active_state_value hysteria 2>/dev/null); then
-            [[ "$stop_state" == 0 ]] && break
-        else
-            stop_unknown=1
-            break
-        fi
-        sleep 1; waited=$((waited + 1))
-    done
-    if (( stop_unknown == 1 )); then
-        msg "${RED}[!] Hysteria smoke test could not determine whether the temporary service stopped; manual check required.${NC}" >&2
-        restore_failed=1
-    elif [[ "$stop_state" != 0 ]]; then
-        msg "${RED}[!] Hysteria smoke test could not stop the temporary service; manual check required.${NC}" >&2
-        restore_failed=1
-    fi
-    # Restore the exact original enablement state. A changed state here would
-    # mean the temporary start leaked a state change; report loudly.
-    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-        cur_state=$(systemctl is-enabled hysteria 2>/dev/null || true)
-        [[ -n "$cur_state" ]] || cur_state='unknown'
-        # S164: an unreadable current state cannot prove restoration.
-        [[ "$cur_state" != 'unknown' ]] || restore_failed=1
-        if [[ "$cur_state" != "$was_enabled_state" ]]; then
-            case "$was_enabled_state" in
-                enabled)
-                    systemctl enable hysteria >/dev/null 2>&1 || restore_failed=1
-                    [[ "$(systemctl is-enabled hysteria 2>/dev/null)" == enabled ]] || restore_failed=1 ;;
-                enabled-runtime) systemctl disable hysteria >/dev/null 2>&1 || restore_failed=1; systemctl enable --runtime hysteria >/dev/null 2>&1 || restore_failed=1; [[ "$(systemctl is-enabled hysteria 2>/dev/null)" == enabled-runtime ]] || restore_failed=1 ;;
-                masked)
-                    systemctl mask hysteria >/dev/null 2>&1 || restore_failed=1 ;;
-                disabled)
-                    case "$cur_state" in
-                        enabled|enabled-runtime)
-                            systemctl disable hysteria >/dev/null 2>&1 || restore_failed=1 ;;
-                    esac ;;
-                # static, indirect, generated, etc.: informational states tied
-                # to the unit file; `start` cannot change them. Do not touch.
-            esac
-        fi
-    else
-        # S164: a failed cleanup query must fail the restore, not
-        # be swallowed (the old `|| true` hid it and restore_failed
-        # stayed 0 while restoration was unverified).
-        rc_out=$(rc-update show default 2>/dev/null); rc_status=$?
-        if (( rc_status != 0 )); then
-            restore_failed=1
-        elif [[ "$was_enabled_state" == 'enabled' ]]; then
-            printf '%s\n' "$rc_out" | grep -Eq '(^|[[:space:]])hysteria([[:space:]]|$)' || { rc-update add hysteria default >/dev/null 2>&1 || restore_failed=1; }
-        else
-            printf '%s\n' "$rc_out" | grep -Eq '(^|[[:space:]])hysteria([[:space:]]|$)' && { rc-update del hysteria default >/dev/null 2>&1 || restore_failed=1; }
-        fi
-    fi
-    if (( restore_failed == 1 )); then
-        msg "${RED}[!] Hysteria smoke test could not restore the original service enablement state; manual check required.${NC}" >&2
-        return 1
-    fi
-    return "$rc"
+    hysteria_staged_binary_smoke_test /usr/local/bin/hysteria "$cfg"
 }
 
 restore_core_upgrade_transaction_traps() {

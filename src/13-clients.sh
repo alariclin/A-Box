@@ -2125,7 +2125,7 @@ show_usage() {
             cat <<'EOF_USAGE'
 [Deployment]
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  Official Hysteria 2
 5  Xray + Hysteria 2 combined deployment
@@ -2159,7 +2159,7 @@ EOF_USAGE
             cat <<'EOF_USAGE'
 [Развёртывание]
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  Официальный Hysteria 2
 5  Комбинированная установка Xray + Hysteria 2
@@ -2193,7 +2193,7 @@ EOF_USAGE
             cat <<'EOF_USAGE'
 [نصب]
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  Hysteria 2 رسمی
 5  نصب ترکیبی Xray + Hysteria 2
@@ -2227,7 +2227,7 @@ EOF_USAGE
             cat <<'EOF_USAGE'
 【部署類】
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  官方 Hysteria 2
 5  Xray + 官方 Hysteria 2 組合部署
@@ -2261,7 +2261,7 @@ EOF_USAGE
             cat <<'EOF_USAGE'
 【デプロイ】
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  公式 Hysteria 2
 5  Xray + 公式 Hysteria 2 の組み合わせデプロイ
@@ -2295,7 +2295,7 @@ EOF_USAGE
             cat <<'EOF_USAGE'
 【部署类】
 1  Xray VLESS Vision REALITY
-2  Xray VLESS XHTTP REALITY
+2  Xray VLESS + Shadowsocks-2022
 3  Xray Shadowsocks-2022
 4  官方 Hysteria 2
 5  Xray + 官方 Hysteria 2 组合部署
@@ -5138,7 +5138,7 @@ EOF_HELP
 
 check_i18n_parity_file() {
     local _f="$1" _keys _out _bad
-    _keys=$(grep -oE '^        (zh|en|ru|fa|zh-tw|ja):[a-z0-9_]+\)' "$_f" | sed 's/^.*://; s/)$//' | sort -u)
+    _keys=$(grep -oE '^        (zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+\)' "$_f" | sed 's/^.*://; s/)$//' | sort -u)
     [[ -n "$_keys" ]] || { echo 'FAIL: i18n key enumeration empty'; return 1; }
     # S172: single-pass count. S167 counted PER language (a total of 6
     # can hide one missing arm cancelled by one duplicate arm, so the
@@ -5147,7 +5147,7 @@ check_i18n_parity_file() {
     # grep at ~43ms/scan that is ~300s and blows the 180s harness cap,
     # while GNU grep at ~1ms hides it elsewhere. One grep extracts
     # every lang:key arm, one awk counts per pair; verdicts unchanged.
-    _out=$(grep -oE '^        (zh|en|ru|fa|zh-tw|ja):[a-z0-9_]+\)' "$_f" | sed 's/^        //; s/)$//' | awk -v keys="$_keys" '
+    _out=$(grep -oE '^        (zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+\)' "$_f" | sed 's/^        //; s/)$//' | awk -v keys="$_keys" '
         BEGIN { n = split(keys, ka, "\n"); }
         { cnt[$0]++ }
         END {
@@ -5166,6 +5166,26 @@ check_i18n_parity_file() {
     _out=${_out%BAD=*}
     _out=${_out%$'\n'}
     [[ -n "$_out" ]] && printf '%s\n' "$_out"
+    # O6-02: the table check above cannot see a call site. Scan the
+    # same file for literal tr_msg/tprintf key usages and fail on any
+    # key with no table arms (a dangling key used to pass this guard
+    # and surface to the user as a raw key). Extraction covers the
+    # two real call shapes only: $(tr_msg KEY ...) / $(tprintf KEY
+    # ...) and a bare tr_msg/tprintf command at line start. Full-line
+    # comments, tr_msg() { stub definitions, and "$var" dynamic keys
+    # are excluded; the dynamic keys (tprintf's own "$key", bk_op_*,
+    # upgrade_*_ownership_update_fail*) were verified in-table.
+    # Single awk pass (S172): no per-key grep, so the check stays
+    # fast on BusyBox grep hosts too.
+    local _used _uout _ubad
+    _used=$( { grep -vE '^[[:space:]]*#' "$_f" | grep -vE 'tr_msg\(\) \{' | grep -oE '\$\((tr_msg|tprintf)[[:space:]]+[A-Za-z0-9_]+' | sed -E 's/.*[[:space:]]//'; grep -vE '^[[:space:]]*#' "$_f" | grep -vE 'tr_msg\(\) \{' | grep -oE '^[[:space:]]*(tr_msg|tprintf)[[:space:]]+[A-Za-z0-9_]+' | sed -E 's/.*(tr_msg|tprintf)[[:space:]]+//'; } | sort -u )
+    _uout=$(awk -v keys="$_keys" -v used="$_used" '
+        BEGIN { n = split(keys, ka, "\n"); for (i = 1; i <= n; i++) have[ka[i]] = 1; m = split(used, ua, "\n"); bad = 0; for (i = 1; i <= m; i++) { if (ua[i] != "" && !(ua[i] in have)) { printf "FAIL: i18n key %s is used by tr_msg/tprintf but has no table arms\n", ua[i]; bad++; } } printf "UBAD=%d\n", bad; }')
+    _ubad=${_uout##*UBAD=}
+    _uout=${_uout%UBAD=*}
+    _uout=${_uout%$'\n'}
+    [[ -n "$_uout" ]] && printf '%s\n' "$_uout"
+    _bad=$((_bad + _ubad))
     # R16-06: bash return codes are 8 bits; returning $_bad raw wraps
     # 256/512 to 0 and the self-test would still print SELF_TEST_OK.
     # Clamp to 255 (preserves the 1..255 contribution to the caller's

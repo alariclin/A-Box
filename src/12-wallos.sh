@@ -3944,7 +3944,19 @@ wallos_stack_teardown() {
             _unknown=1
         fi
     fi
-    if [[ "$_purge" == 'purge-data' && -f "$WALLOS_DIR/.abox-state" && ! -L "$WALLOS_DIR/.abox-state" ]]; then
+    # G9b-04: purge-data is a three-state decision, not a branch
+    # hidden inside the state-marker gate. Previously the whole purge
+    # block only ran when .abox-state was a regular file, so an
+    # explicit purge request with the marker missing returned 0 with
+    # the data still on disk (and the tail below only refuses
+    # _unknown in keep-data mode). Now: a failed removal refuses;
+    # an unproven container state refuses; a missing/untrusted
+    # marker refuses while any data directory exists (the marker is
+    # the only proof this directory is A-Box-managed Wallos data --
+    # never delete it blindly); only "container proven gone AND
+    # marker present" deletes, and "nothing exists at all" is the
+    # only marker-less success.
+    if [[ "$_purge" == 'purge-data' ]]; then
         # U121: never delete data under a container that may still be alive.
         if (( _rm_failed == 1 )); then
             msg "${RED}$(tr_msg wl_td_rm_fail)${NC}"
@@ -3954,6 +3966,13 @@ wallos_stack_teardown() {
             msg "${RED}$(tr_msg wl_td_purge_refuse)${NC}"
             _wallos_show_docker_err "${_inspect_err:-$_recheck_err}"
             return 1
+        fi
+        if [[ ! -f "$WALLOS_DIR/.abox-state" || -L "$WALLOS_DIR/.abox-state" ]]; then
+            if [[ -e "$WALLOS_DIR" || -L "$WALLOS_DIR" ]]; then
+                msg "${RED}$(tr_msg wl_td_purge_refuse)${NC}"
+                return 1
+            fi
+            return 0
         fi
         # R8C15-01: refuse before deleting when a mount sits at
         # or under the data dir; rm -rf would cross it and destroy

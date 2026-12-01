@@ -1471,6 +1471,14 @@ xray_config_autorecover() {
     local abox="${ABOX_DIR:-/etc/ddr}"
     local marker="$abox/.xray-cfg-autorecover" statusf="$abox/.xray-cfg-autorecover.status"
     local now test_rc bad_sha gate _desired _xrc_rc _latched _cur_sha _cov_rc
+    # G1-02 (20261201): never act on a foreign xray unit. Autorecover
+    # stops, restores and restarts the service, so it must verify the
+    # unit is A-Box-managed BEFORE any side effect. Destructive
+    # ownership decisions require the exact '# Managed by A-Box'
+    # marker in the unit file (service_is_abox_managed); a stale
+    # .env file is state, not proof. An unmanaged unit is "not
+    # applicable" (rc 2), the same as no xray at all.
+    service_is_abox_managed xray || return 2
     [[ -x "$bin" ]] || return 2
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
     # Desired state must still be RUNNING; a stopped stack is never pulled up.

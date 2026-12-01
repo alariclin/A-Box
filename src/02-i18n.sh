@@ -10343,6 +10343,12 @@ tr_msg() {
         fa:dns_rollback_failed_staging_removed) echo 'بازگشت DNS ناموفق بود؛ پوشه موقت نسخه این تلاش حذف شد. نسخه پایه حفظ شده است؛ برای بازگشت از منوی DNS استفاده کنید.' ;;
         zh-tw:dns_rollback_failed_staging_removed) echo 'DNS 回滾失敗；本次快照暫存目錄已刪除。基線快照仍保留，可用 DNS 選單回滾。' ;;
         ja:dns_rollback_failed_staging_removed) echo 'DNS のロールバックに失敗しました。今回のスナップショット用一時ディレクトリは削除されました。ベースラインのスナップショットは保持されています。ロールバックするには DNS メニューを使用してください。' ;;
+        zh:dns_rollback_failed_staging_kept) echo 'DNS 回滚失败；本次快照暂存目录已保留，可手动回滚。基线快照仍保留。' ;;
+        en:dns_rollback_failed_staging_kept) echo 'DNS rollback failed; the per-attempt snapshot staging directory was kept for a manual rollback. The baseline snapshot is preserved.' ;;
+        ru:dns_rollback_failed_staging_kept) echo 'Откат DNS не удался; временный каталог снимка этой попытки сохранён для отката вручную. Базовый снимок сохранён.' ;;
+        fa:dns_rollback_failed_staging_kept) echo 'بازگشت DNS ناموفق بود؛ پوشه موقت نسخه این تلاش برای بازگشت دستی حفظ شد. نسخه پایه حفظ شده است.' ;;
+        zh-tw:dns_rollback_failed_staging_kept) echo 'DNS 回滾失敗；本次快照暫存目錄已保留，可手動回滾。基線快照仍保留。' ;;
+        ja:dns_rollback_failed_staging_kept) echo 'DNS のロールバックに失敗しました。今回のスナップショット用一時ディレクトリは手動ロールバック用に保持されています。ベースラインのスナップショットは保持されています。' ;;
         zh:backup_current_config_retention_invalid) echo 'BACKUP_RETENTION_COUNT 无效；必须是 0-1000 的整数。' ;;
         en:backup_current_config_retention_invalid) echo 'Invalid BACKUP_RETENTION_COUNT; it must be an integer in the range 0-1000.' ;;
         ru:backup_current_config_retention_invalid) echo 'Недопустимое значение BACKUP_RETENTION_COUNT; требуется целое число в диапазоне 0-1000.' ;;

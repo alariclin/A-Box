@@ -2842,6 +2842,36 @@ wallos_fail2ban_jail_active() {
     fail2ban-client status A-Box-wallos >/dev/null 2>&1
 }
 
+# G9a-10: create the parent chain of $1 one level at a time,
+# refusing a symlink at any level. A bare `mkdir -p` follows a
+# pre-placed symlink (e.g. var/log inside the container's merged
+# root pointing at a host directory) and the leaf create then lands
+# the file on the symlink target. Each level is created with a single
+# mkdir, which is atomic: it either creates a real directory or
+# fails when the name is already taken (including by a symlink), so
+# a pre-placed symlink can never be followed here.
+_wallos_mkdir_parents_safe() {
+    local _target="$1" _parent='' _acc='' _part='' _rest=''
+    [[ "$_target" == /* ]] || return 1
+    _parent=$(dirname -- "$_target") || return 1
+    [[ -n "$_parent" ]] || return 1
+    _acc='/'
+    _rest="${_parent#/}"
+    while [[ -n "$_rest" ]]; do
+        _part="${_rest%%/*}"
+        if [[ "$_rest" == */* ]]; then _rest="${_rest#*/}"; else _rest=''; fi
+        _acc="${_acc%/}/$_part"
+        if [[ -L "$_acc" ]]; then return 1; fi
+        if [[ -e "$_acc" ]]; then
+            [[ -d "$_acc" ]] || return 1
+        else
+            mkdir -- "$_acc" 2>/dev/null || return 1
+            [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
+        fi
+    done
+    return 0
+}
+
 wallos_bruteforce_protection() {
     local port="$1" bind_address="$2" wmode="${3:-}"
     local filter='/etc/fail2ban/filter.d/A-Box-wallos.conf'
@@ -2950,7 +2980,13 @@ wallos_bruteforce_protection() {
         # do a proper copy-up; through the upperdir it lands in the
         # writable layer directly).
         if [[ ! -e "$logpath" ]]; then
-            mkdir -p -- "$(dirname -- "$logpath")" 2>/dev/null || true
+            # G9a-10: per-level safe parent creation (see helper):
+            # a bare mkdir -p follows a pre-placed symlink in the
+            # parent chain and lands the log file on its target.
+            if ! _wallos_mkdir_parents_safe "$logpath"; then
+                msg "${YELLOW}[!] Wallos fail2ban jail NOT created: the log directory chain under $logpath contains a symlink or a non-directory. Login brute-force protection is OFF.${NC}"
+                return 1
+            fi
             # R14-F15-01: create atomically (noclobber) and never
             # through a symlink: the -e check and the truncate were
             # not atomic, so a symlink swapped in after the check (or

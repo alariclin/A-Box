@@ -5601,6 +5601,12 @@ stop_owned() {
 
 clear_all_protocols() {
     local answer='' core='' info='' cfg='' wipe_ok=1 _tags_tmp='' _tags_stripped='' _cmv='' _freed_tmp='' _hy2port=''
+    # Audit 20261201 G6-6: per-core wipe tracking + whether any
+    # wiped core's stop failed. The old code ran the stops only inside
+    # `if (( wipe_ok == 1 ))`, so a partial wipe left a wiped core
+    # still serving its OLD (in-memory) config while the desired state
+    # was already MANUAL_STOPPED.
+    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _clr_stop_failed=0
     local -a all_tags=()
     read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
@@ -5626,7 +5632,13 @@ clear_all_protocols() {
             wipe_ok=0
             continue
         fi
-        [[ -f "$cfg" ]] || continue
+        if [[ ! -f "$cfg" ]]; then
+            # No config file: the core has nothing to serve, so it
+            # counts as wiped (its service is stopped below, as on a
+            # full wipe). Only a FAILED wipe keeps the service running.
+            case "$core" in xray) _wiped_xray=1 ;; sing-box) _wiped_singbox=1 ;; esac
+            continue
+        fi
         # R15-F11-01: enumerate through the JSONC-stripped view,
         # like _remove_inbounds_from_config does: raw jq on a
         # commented config fails and the process substitution hides
@@ -5653,11 +5665,13 @@ clear_all_protocols() {
             wipe_ok=0
             continue
         fi
+        case "$core" in xray) _wiped_xray=1 ;; sing-box) _wiped_singbox=1 ;; esac
         (( ${#all_tags[@]} )) && _protocol_removed_side_effects "$core" "${all_tags[@]}"
     done
     if [[ -f /etc/hysteria/config.yaml ]]; then
         _hy2port=$(xl_hy2_port 2>/dev/null || true)
         if _remove_hy2_official; then
+            _wiped_hy2=1
             # R1-11-F09 (SYD-B E4 mirror): Hy2 removal must run side effects
             # (notably .env port reconciliation) just like the JSON cores.
             _protocol_removed_side_effects hy2 hy2-official
@@ -5665,6 +5679,9 @@ clear_all_protocols() {
         else
             wipe_ok=0
         fi
+    else
+        # No Hy2 config: nothing to serve, counts as wiped (see above).
+        _wiped_hy2=1
     fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an
     # empty stack that still listens (e.g. a self-heal-restored
@@ -5676,6 +5693,32 @@ clear_all_protocols() {
             clear_all_remove_sole_api_inbound "$core" || wipe_ok=0
         done
     fi
+    # Audit 20261201 G6-6: stop each core whose config was actually
+    # wiped, even when another core failed to wipe. A wiped core left
+    # running keeps serving its OLD (in-memory) config under a
+    # MANUAL_STOPPED desired state. A core that FAILED to wipe keeps
+    # running (its nodes survive); only wiped cores are stopped.
+    # A stop failure does not set wipe_ok here: the registries block
+    # below still runs (as before -- it ran before the stops), and the
+    # failure is folded into the verdict at the end. It does gate the
+    # WARP scrub (a core that keeps listening must not lose its WARP
+    # routing).
+    for _clr_svc in xray sing-box hysteria; do
+        case "$_clr_svc" in
+            xray) (( _wiped_xray == 1 )) || continue ;;
+            sing-box) (( _wiped_singbox == 1 )) || continue ;;
+            hysteria) (( _wiped_hy2 == 1 )) || continue ;;
+        esac
+        # R3-NEW-04: a stop failure used to be swallowed by `|| true`
+        # while the wipe still reported success, so a cleared stack
+        # could keep running as an empty shell with no warning at all.
+        # Report it visibly and fail the clear: the stack is not fully
+        # cleared while a core service keeps listening.
+        if ! stop_owned "$_clr_svc" >/dev/null 2>&1; then
+            msg "${YELLOW}[!] ${_clr_svc}: $(tr_msg cl_stop_fail)${NC}"
+            _clr_stop_failed=1
+        fi
+    done
     # Wipe the user registries, standalone links and the shared Argo
     # tunnel only when every core was actually cleared; otherwise
     # surviving nodes would lose their user policies, links and tunnel.
@@ -5755,29 +5798,14 @@ clear_all_protocols() {
             rm -f -- "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/uri-list.txt" "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/subscription.base64" 2>/dev/null || wipe_ok=0
         fi
         # H-23 (Carbon R3): the stack is now empty (all inbounds gone,
-        # registries wiped, CORE/MODE cleared above); stop + disable
-        # the core services explicitly so a cleared stack does not
-        # keep running as an empty shell. Only on a full wipe
-        # (wipe_ok still 1): a partial wipe leaves surviving nodes
-        # that must keep running. Best-effort: a never-deployed
-        # service reports success (already stopped) via stop_owned.
-        # R3-NEW-04: a stop failure is no longer swallowed (see the loop
-        # below): stop_owned refuses a running service whose family is
-        # not registered, and clear_all must say so and fail instead of
-        # reporting success while the service keeps listening.
+        # registries wiped, CORE/MODE cleared above). The core services
+        # were already stopped above (Audit 20261201 G6-6: per-core,
+        # so a partial wipe still stops its wiped cores); what remains
+        # here is the WARP scrub, still gated on a full wipe (a partial
+        # wipe leaves surviving nodes whose WARP routing must stay) and
+        # on every stop having succeeded (a core that keeps listening
+        # must not lose its WARP routing).
         if (( wipe_ok == 1 )); then
-            for _clr_svc in xray sing-box hysteria; do
-                # R3-NEW-04: a stop failure used to be swallowed by
-                # `|| true` while the wipe still reported success, so a
-                # cleared stack could keep running as an empty shell
-                # with no warning at all. Report it visibly and fail
-                # the clear: the stack is not fully cleared while a
-                # core service keeps listening.
-                if ! stop_owned "$_clr_svc" >/dev/null 2>&1; then
-                    msg "${YELLOW}[!] ${_clr_svc}: $(tr_msg cl_stop_fail)${NC}"
-                    wipe_ok=0
-                fi
-            done
             # L6-NEW-01: WARP routing state + live residue survive a
             # clear-all: _remove_inbounds_from_config only strips
             # rules referencing removed inbounds, and nothing else
@@ -5788,8 +5816,10 @@ clear_all_protocols() {
             # the state entry (gated on wipe_ok: a partial wipe leaves
             # surviving nodes whose WARP routing must stay). Either
             # failure fails the clear instead of reporting success
-            # over a residue.
-            if (( wipe_ok == 1 )); then
+            # over a residue. Also gated on the stops above having
+            # succeeded (Audit 20261201 G6-6): a core that keeps
+            # listening must not lose its WARP routing.
+            if (( wipe_ok == 1 && _clr_stop_failed == 0 )); then
                 # S1-NEW-06: scrub BEFORE dropping the state entry
                 # (same order as warp_undeploy's no-core path): a
                 # scrub failure keeps the state flag, so the menu
@@ -5815,6 +5845,9 @@ clear_all_protocols() {
     fi
     rm -f -- "$_freed_tmp"
     ( setup_active_defense ) >/dev/null 2>&1 || true
+    # Audit 20261201 G6-6: fold the stop failures (recorded above so
+    # the registries block still ran, as before) into the verdict.
+    (( _clr_stop_failed == 1 )) && wipe_ok=0
     if (( wipe_ok == 1 )); then
         msg "${GREEN}$(tr_msg cl_all_done)${NC}"
         return 0

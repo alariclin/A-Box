@@ -3458,6 +3458,38 @@ wallos_https_80_rollback() {
 # F15-1: true (0) only when the live Caddy config already proxies
 # public port $1 to internal 127.0.0.1:$2. A missing/unreadable file,
 # missing jq, bad JSON, or any mismatch returns 1 (setup must run).
+# G9a-5: the disk config alone cannot prove the RUNNING Caddy serves
+# it. wallos_https_setup writes the config and only then restarts
+# Caddy, so an interrupt in between leaves disk-new / running-old;
+# a disk-only match would skip the recovery setup and leave the old
+# proxy in place. Caddy loads its config once at start (no watch mode
+# in `caddy run`, and the admin API is disabled in our config), so the
+# running process must have started at or after the config file's
+# last write. Returns 0 iff a Caddy process serving
+# /etc/ddr/wallos-caddy.json can be found and its start time is not
+# older than the config file. Any lookup failure fails closed (the
+# caller re-runs setup, which is idempotent).
+_wallos_caddy_config_live() {
+    local cfg='/etc/ddr/wallos-caddy.json' _pid='' _cfg_mtime='' _proc_start='' _cmdline=''
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    _cfg_mtime=$(stat -c %Y "$cfg" 2>/dev/null || true)
+    [[ "$_cfg_mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        _pid=$(systemctl show abox-wallos-caddy.service --property=MainPID --value 2>/dev/null || true)
+    elif [[ -f /run/abox-wallos-caddy.pid ]]; then
+        _pid=$(head -n 1 /run/abox-wallos-caddy.pid 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+    [[ "$_pid" =~ ^[0-9]+$ ]] && (( _pid > 0 )) || return 1
+    # A stale pidfile / recycled PID must not stand in for Caddy: the
+    # process must actually be caddy serving this config file.
+    _cmdline=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null || true)
+    [[ "$_cmdline" == *caddy* && "$_cmdline" == *"$cfg"* ]] || return 1
+    # /proc/<pid> mtime is the process start time (seconds).
+    _proc_start=$(stat -c %Y "/proc/$_pid" 2>/dev/null || true)
+    [[ "$_proc_start" =~ ^[0-9]+$ ]] || return 1
+    (( _proc_start >= _cfg_mtime ))
+}
+
 _wallos_caddy_config_matches() { # $1=public port $2=internal port
     local pubport="${1:-}" internal="${2:-}" cfg='/etc/ddr/wallos-caddy.json' listen='' dial='' _jq_caddy=''
     [[ "$pubport" =~ ^[0-9]+$ ]] || return 1
@@ -3471,7 +3503,11 @@ _wallos_caddy_config_matches() { # $1=public port $2=internal port
     _jq_caddy=$(jsonc_strip_comments "$cfg" 2>/dev/null || true)
     listen=$(printf '%s' "$_jq_caddy" | jq -r '.apps.http.servers.wallos.listen[0] // empty' 2>/dev/null) || return 1
     dial=$(printf '%s' "$_jq_caddy" | jq -r '.apps.http.servers.wallos.routes[0].handle[0].upstreams[0].dial // empty' 2>/dev/null) || return 1
-    [[ "$listen" == ":$pubport" && "$dial" == "127.0.0.1:$internal" ]]
+    [[ "$listen" == ":$pubport" && "$dial" == "127.0.0.1:$internal" ]] || return 1
+    # G9a-5: a disk match is not a live match. The running Caddy must
+    # have started after this file was last written, or it is still
+    # proxying the previous config.
+    _wallos_caddy_config_live
 }
 
 # M-28: public-IPv4 lookup that ignores the user's IP preference

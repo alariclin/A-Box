@@ -38,6 +38,7 @@ for fn in valid_domain valid_sni valid_public_ip valid_ip_address valid_ipv4_cid
     sni_probe_domain sni_openssl_check sni_verify_raw_report _sni_pad_unverified_rows \
     sni_resolve_public_ip sni_san_matches_domain sni_probe_candidate_tier \
     sni_auto_select_default sni_verified_amazon_fallback _sni_auto_restore_exit_trap \
+    _sni_auto_fwd_exit _sni_auto_install_fwd_exit \
     sni_save_last_successful sni_load_last_successful sni_seed_freshness_warning \
     sni_mainland_verify_guide sni_record_mainland_result sni_mainland_status \
     asn_lookup_ip; do
@@ -262,6 +263,226 @@ if sed '/^run_self_tests() {$/,/^main() {$/d' "$INSTALL_SH" | grep -qi 'amazon f
 # the self-test region mentions the number only in its removal assertion) ----
 if sed -n '/^sni_domain_penalty() {$/,/^}/p' "$INSTALL_SH" | grep -q 'XTLS #2256'; then fail 'T14 XTLS #2256 citation must be downgraded'; else pass 'T14 XTLS #2256 citation gone'; fi
 if grep -q '\[无法核实\]' "$INSTALL_SH"; then pass 'T14b unverifiable marker present'; else fail 'T14b unverifiable marker present'; fi
+
+# ---- T15: F-S1-01 -- a subshell must never execute the caller's EXIT cleanup ----
+# Shape: the self-test's SNI `( )` block calls the selector directly in a
+# subshell that inherits the main shell's lone `rm -rf $tmp` EXIT trap.
+# The old forwarder (installed by the R3-14 gate whenever the caller
+# also had an INT/TERM trap) executed that cleanup at subshell exit,
+# deleting the temp dir mid-run (SELF_TEST_FAILED=124). The gate could
+# not hold because trap presence cannot prove ownership: a
+# backgrounded run inherits SIGINT ignored, which `trap -p` reports
+# as the non-empty `trap -- '' SIGINT`, so the gate opened on every
+# backgrounded `--self-test`; an inherited RETURN trap opens it the
+# same way (`trap -p RETURN` inside a function called in a `( )`
+# subshell shows the inherited trap; it reads empty only in the main
+# shell). T15-fg is the lone-EXIT control (passes on old code too);
+# T15-bg/int/term/return/g fail on the old code and pass on the fix.
+# T15-bg runs through a driver script that the fixture backgrounds as
+# a whole: that is the leg3 shape. Backgrounding only the `( )` block
+# inside a foreground script does NOT trigger the old code -- the
+# selector's `$(trap -p INT)` capture reads empty there even though a
+# direct `trap -p INT` in the same shell shows the pseudo-trap -- so
+# a `( )`-only backgrounded test would pass on old code for the wrong
+# reason and is not used.
+_t15_saved_exit_trap=$(trap -p EXIT || true)
+_t15_saved_int_trap=$(trap -p INT || true)
+_t15_saved_term_trap=$(trap -p TERM || true)
+_t15_saved_return_trap=$(trap -p RETURN || true)
+_t15_restore_traps() { # restore the dispositions this section found, not `trap -`
+    if [[ -n "$_t15_saved_int_trap" ]]; then eval "$_t15_saved_int_trap"; else trap - INT; fi
+    if [[ -n "$_t15_saved_term_trap" ]]; then eval "$_t15_saved_term_trap"; else trap - TERM; fi
+    if [[ -n "$_t15_saved_return_trap" ]]; then eval "$_t15_saved_return_trap"; else trap - RETURN; fi
+    if [[ -n "$_t15_saved_exit_trap" ]]; then eval "$_t15_saved_exit_trap"; else trap - EXIT; fi
+}
+_t15_run_block() { # $1 = mode (fg|int|term|return), $2 = victim dir
+    local _mode="$1" _d="$2" _t15_block_rc=0
+    trap "rm -rf -- '$_d'" EXIT
+    FX_PASS_DOMAINS=''
+    rm -f -- "$ABOX_DIR/A-Box-sni-last-successful"
+    case "$_mode" in
+        int) trap 'true' INT ;;
+        term) trap 'true' TERM ;;
+        return) trap 'true' RETURN ;;
+    esac
+    # NOTE: the stdout/stderr redirect sits OUTSIDE the parens so it
+    # applies to the whole subshell INCLUDING its exit-trap execution.
+    # A redirect inside the parens binds only to the selector call,
+    # leaving the ( ) exit stdout as the fixture's stdout -- under
+    # `| tee` that is a pipe, and the forwarder's pipe backstop would
+    # suppress a reintroduced forwarder, passing T15 for the wrong
+    # reason (GPT r1 finding 5, verified: int/term/return passed
+    # under tee on the old build before this fix).
+    ( ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$TMP/fx-seed.txt" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null ) >/dev/null 2>&1 || _t15_block_rc=$?
+    # Positive witness: the selector must have run and returned 1 (all
+    # batches fail with FX_PASS_DOMAINS empty). Any other rc means the
+    # exercised path did not run as designed (a silent early failure
+    # would otherwise pass by leaving the victim untouched).
+    [[ "$_t15_block_rc" == '1' ]] || fail "T15-$_mode selector call returned $_t15_block_rc, expected 1"
+    _t15_restore_traps
+}
+_t15_run_bg_driver() { # $1 = victim dir: background the whole driver script
+    local _d="$1"
+    cat > "$TMP/t15bg-driver.sh" <<'EOF_T15BG'
+#!/usr/bin/env bash
+# T15-bg driver: foreground ( ) block inside a script the fixture runs
+# BACKGROUNDED (the leg3 shape). Reads FNS_PATH, SEED_PATH, ABOX_DIR,
+# VICTIM from the environment. Stubs are redefined here AFTER sourcing
+# $FNS, so they win over the real network functions.
+set -u
+source "$FNS_PATH"
+# Positive witness: a stale FNS_PATH must fail loudly here instead of
+# silently skipping the selector call and passing on an untouched
+# victim (the driver has no `set -e`, so the check is explicit).
+command -v sni_auto_select_default >/dev/null || exit 2
+export ABOX_LANG=en ABOX_DIR="$ABOX_DIR"
+ABOX_SNI_CANDIDATE_URL_DEFAULT='https://raw.githubusercontent.com/alariclin/A-Box/main/data/sni-candidates.txt'
+ABOX_SNI_CANDIDATE_MAX_BYTES=1048576
+ABOX_SNI_CANDIDATE_MAX_ROWS=12000
+ABOX_SNI_CANDIDATE_MIN_ROWS=100
+ABOX_SNI_DEFAULT_MAX=8192
+ABOX_SNI_HARD_MAX=16384
+ABOX_CURL_TLS13_SUPPORTED=1
+ABOX_CURL_HTTP2_SUPPORTED=1
+FX_PASS_DOMAINS=''
+sni_probe_domain() {
+    local domain="$1" raw="$2"
+    case " $FX_PASS_DOMAINS " in *" $domain "*) printf '%s\t%s\tapp=0.04s\tttfb=0.1s\ttotal=0.11s\thttp=2\tcode=200\tip=1.1.1.1\n' '1000' "$domain" >> "$raw" ;; esac
+    return 0
+}
+sni_verify_raw_report() {
+    local raw_sorted="$1" verified="$2" line score domain c3 c4 c5 c6 c7 c8
+    : > "$verified" || return 1
+    while IFS=$'\t' read -r score domain c3 c4 c5 c6 c7 c8; do
+        [[ -n "$domain" ]] || continue
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\ttls13=1\talpn=h2\tsan=1\tasn=unknown\tcountry=unknown\tasnmatch=0\tsamecountry=0\torg=unknown\tcdnpenalty=0\n' \
+            "$score" "$domain" "$c3" "$c4" "$c5" "$c6" "$c7" "$c8" >> "$verified"
+    done < "$raw_sorted"
+    return 0
+}
+rm -f -- "$ABOX_DIR/A-Box-sni-last-successful"
+trap "rm -rf -- '$VICTIM'" EXIT
+# Redirect outside the parens (same reason as _t15_run_block: the
+# forwarder's pipe check must see a file at ( ) exit, not the
+# fixture's stdout).
+( ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$SEED_PATH" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null ) >/dev/null 2>&1
+printf '%s\n' "$?" > "$VICTIM/witness-rc"
+: > "$VICTIM/witness-ran"
+# Clear this shell's own EXIT trap before exiting: the fixture checks
+# the victim dir afterwards, and this trap firing at driver exit would
+# delete it and mask the result either way.
+trap - EXIT
+EOF_T15BG
+    local _t15_driver_rc=0
+    FNS_PATH="$FNS" SEED_PATH="$TMP/fx-seed.txt" ABOX_DIR="$ABOX_DIR" VICTIM="$_d" bash "$TMP/t15bg-driver.sh" >/dev/null 2>&1 &
+    wait "$!" 2>/dev/null || _t15_driver_rc=$?
+    # Witnesses are returned through globals for the caller's checks.
+    _T15_BG_DRIVER_RC="$_t15_driver_rc"
+}
+for _t15_mode in fg bg int term return; do
+    _t15_d=$(mktemp -d /tmp/A-Box-fx-sni-t15.XXXXXX) || exit 1
+    if [[ "$_t15_mode" == 'bg' ]]; then
+        _t15_run_bg_driver "$_t15_d"
+        if [[ -d "$_t15_d" ]]; then
+            pass "T15-$_t15_mode subshell selector call must not delete the caller's temp dir"
+            if [[ "$_T15_BG_DRIVER_RC" == '0' ]] && [[ -e "$_t15_d/witness-ran" ]] && [[ "$(cat "$_t15_d/witness-rc" 2>/dev/null)" == '1' ]]; then
+                pass 'T15-bg driver witness: selector ran and returned 1'
+            else
+                fail 'T15-bg driver witness: selector ran and returned 1'
+            fi
+        else
+            fail "T15-$_t15_mode subshell selector call must not delete the caller's temp dir"
+        fi
+    else
+        _t15_run_block "$_t15_mode" "$_t15_d"
+        if [[ -d "$_t15_d" ]]; then pass "T15-$_t15_mode subshell selector call must not delete the caller's temp dir"; else fail "T15-$_t15_mode subshell selector call must not delete the caller's temp dir"; fi
+    fi
+    rm -rf -- "$_t15_d"
+done
+
+# T15f: main-shell reinstall preserved -- a direct selector call in the
+# main shell must leave the caller's EXIT trap installed afterwards
+# (not executed by the call itself).
+_t15f_d=$(mktemp -d /tmp/A-Box-fx-sni-t15f.XXXXXX) || exit 1
+trap "touch '$_t15f_d/fired'" EXIT
+FX_PASS_DOMAINS=''
+ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$TMP/fx-seed.txt" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null >/dev/null 2>&1 || true
+if trap -p EXIT | grep -q 'fired' && [[ ! -e "$_t15f_d/fired" ]]; then pass 'T15f main-shell selector call reinstalls (not runs) the caller EXIT trap'; else fail 'T15f main-shell selector call reinstalls (not runs) the caller EXIT trap'; fi
+_t15_restore_traps
+rm -rf -- "$_t15f_d"
+
+# T15g: die() inside the selector in a subshell must NOT run the
+# caller's EXIT action (same invariant as the forwarder). The stub
+# leaves an entry marker and the ( ) block writes `nodie` only if the
+# selector returns normally, so a test that never reaches the stub
+# cannot pass silently; the workdir snapshot proves the selector's OWN
+# cleanup still ran in the subshell.
+_t15g_d=$(mktemp -d /tmp/A-Box-fx-sni-t15g.XXXXXX) || exit 1
+_t15g_marker="$_t15g_d/fired"
+_t15g_stub="$_t15g_d/stub-ran"
+_t15g_wd_before=$(ls -d /tmp/A-Box-sni-auto.* 2>/dev/null | sort || true)
+( trap "touch '$_t15g_marker'" EXIT
+  sni_load_candidate_seed() { touch "$_t15g_stub"; die 't15g-boom'; }
+  FX_PASS_DOMAINS=''
+  ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$TMP/fx-seed.txt" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null >/dev/null 2>&1
+  printf 't15g-nodie\n' > "$_t15g_d/nodie" ) 2>/dev/null || true
+source "$TMP/fn-sni_load_candidate_seed.sh"
+_t15g_wd_after=$(ls -d /tmp/A-Box-sni-auto.* 2>/dev/null | sort || true)
+if [[ -e "$_t15g_marker" ]]; then fail 'T15g subshell die() must not run the caller EXIT action'; else pass 'T15g subshell die() must not run the caller EXIT action'; fi
+if [[ -e "$_t15g_stub" ]] && [[ ! -e "$_t15g_d/nodie" ]]; then pass 'T15g die stub was reached (no normal return)'; else fail 'T15g die stub was reached (no normal return)'; fi
+if [[ "$_t15g_wd_before" == "$_t15g_wd_after" ]]; then pass 'T15g selector workdir was cleaned up in the subshell'; else fail 'T15g selector workdir was cleaned up in the subshell'; fi
+rm -rf -- "$_t15g_d"
+
+# T15h: die() inside the selector in the MAIN shell MUST still run the
+# caller's EXIT action (R3-15 preserved). Runs in a child so the
+# fixture shell itself is not exited. The stub leaves an entry marker,
+# so a child that never reaches the stub cannot pass on the ordinary
+# exit-time trap alone. NOTE: this runs WITHOUT errexit, matching
+# install.sh (which sets -u but not -e). Under `bash -e` a stub that
+# exits nonzero can terminate the EXIT handler at the standalone
+# `(exit "$_sni_auto_rc")` before the saved action runs -- verified
+# on the old build too, i.e. a pre-existing R3-15 limitation, not a
+# regression of this fix, and unreachable in production.
+_t15h_d=$(mktemp -d /tmp/A-Box-fx-sni-t15h.XXXXXX) || exit 1
+FNS_PATH="$FNS" SEED_PATH="$TMP/fx-seed.txt" MARKER_PATH="$_t15h_d/fired" STUB_PATH="$_t15h_d/stub-ran" ABOX_DIR="$ABOX_DIR" bash -c '
+  source "$FNS_PATH"
+  trap "touch '\''$MARKER_PATH'\''" EXIT
+  sni_load_candidate_seed() { touch "$STUB_PATH"; die "t15h-boom"; }
+  ABOX_SNI_CANDIDATE_SOURCE_OVERRIDE="$SEED_PATH" ABOX_SNI_ROTATE_OFFSET=0 sni_auto_select_default </dev/null >/dev/null 2>&1
+' 2>/dev/null || true
+if [[ -e "$_t15h_d/fired" ]] && [[ -e "$_t15h_d/stub-ran" ]]; then pass 'T15h main-shell die() still runs the caller EXIT action (R3-15)'; else fail 'T15h main-shell die() still runs the caller EXIT action (R3-15)'; fi
+rm -rf -- "$_t15h_d"
+
+# T15i/T15j: the shared forwarder guard, tested directly. The selector
+# path no longer installs a forwarder, so without these tests a revert
+# of the guard alone would pass every other T15 test while a
+# radar-installed forwarder could again execute the ancestor's
+# cleanup. Both install a forwarder with a saved caller action via the
+# real installer; stdout is a file (not a pipe) so the pipe backstop
+# cannot mask the result.
+_t15i_d=$(mktemp -d /tmp/A-Box-fx-sni-t15i.XXXXXX) || exit 1
+( trap "touch '$_t15i_d/fired'" EXIT
+  _SNI_AUTO_EXIT_STACK_N=1
+  _SNI_AUTO_EXIT_STACK[1]="$(trap -p EXIT)"
+  trap - EXIT
+  _sni_auto_install_fwd_exit 1 ) >/dev/null 2>&1 || true
+if [[ -e "$_t15i_d/fired" ]]; then fail 'T15i forwarder in a subshell must not run the saved caller action'; else pass 'T15i forwarder in a subshell must not run the saved caller action'; fi
+rm -rf -- "$_t15i_d"
+
+# T15j: the same forwarder in the OWNER shell must still run the saved
+# action at owner exit (the guard allows BASHPID == $$). Child process
+# so the fixture shell itself is not exited.
+_t15j_d=$(mktemp -d /tmp/A-Box-fx-sni-t15j.XXXXXX) || exit 1
+FNS_PATH="$FNS" MARKER_PATH="$_t15j_d/fired" bash -c '
+  source "$FNS_PATH"
+  trap "touch '\''$MARKER_PATH'\''" EXIT
+  _SNI_AUTO_EXIT_STACK_N=1
+  _SNI_AUTO_EXIT_STACK[1]="$(trap -p EXIT)"
+  trap - EXIT
+  _sni_auto_install_fwd_exit 1
+' >/dev/null 2>&1 || true
+if [[ -e "$_t15j_d/fired" ]]; then pass 'T15j forwarder in the owner shell still runs the saved action'; else fail 'T15j forwarder in the owner shell still runs the saved action'; fi
+rm -rf -- "$_t15j_d"
 
 printf 'fx-sni-20261129: %s failure(s)\n' "$FAILURES"
 [[ "$FAILURES" == '0' ]]

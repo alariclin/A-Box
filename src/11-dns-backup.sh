@@ -1554,6 +1554,27 @@ _sni_auto_fwd_exit() {
     _t="${_SNI_AUTO_EXIT_STACK[$_idx]:-}"
     [[ -n "$_t" ]] || return 0
     unset "_SNI_AUTO_EXIT_STACK[$_idx]"
+    # F-S1-01: a subshell must never execute a saved caller EXIT action.
+    # The action belongs to an ancestor shell that is still alive: in
+    # the self-test's `( )` block the saved action is the main shell's
+    # `rm -rf $tmp`, and running it at subshell exit deletes state the
+    # main shell still uses (SELF_TEST_FAILED=124 cascade). The R3-14
+    # gate could not tell an inherited trap from a locally-owned one:
+    # a backgrounded run inherits SIGINT ignored, which `trap -p`
+    # reports as the non-empty `trap -- '' SIGINT`, so the gate opened
+    # and the forwarder fired. Only the owner shell itself, exiting
+    # (BASHPID == $$), may run the saved action. This is the single
+    # enforcement point for the forwarder, the radar's direct call,
+    # and nested chains alike. The `${BASHPID:-}` form is deliberate:
+    # a bare `$BASHPID` aborts under `set -u` if some caller ever
+    # unsets it (verified: `bash -u` exits 127); unset reads as
+    # "not the owner", which fails closed (skips the action).
+    # Trade-off (GPT r1, accepted): a forwarder installed for a
+    # subshell that genuinely owns its EXIT action (R3-14's intended
+    # case) is suppressed too. No caller in the tree does this -- the
+    # radar's callers are main-shell only, the selector's are
+    # main-shell or $( ) -- so the blanket rule stands.
+    [[ "${BASHPID:-}" == "$$" ]] || return 0
     # A command-substitution subshell exits with stdout a pipe: the
     # caller's EXIT action must not run there (its output would pollute
     # the capture, and a cleanup action would delete the caller's temp
@@ -1593,27 +1614,34 @@ _sni_auto_install_fwd_exit() {
     trap "_sni_auto_fwd_exit $1 \"\$?\" \"\$@\"" EXIT
 }
 # _sni_auto_restore_exit_trap (R3-14 (8)): reinstall the selector's
-# saved caller EXIT trap, or defer it through the forwarder when the
-# caller cannot be reinstalled directly. No locals: it reads the
-# selector's locals via dynamic scoping, so it must be called only
+# saved caller EXIT trap in the main shell only. No locals: it reads
+# the selector's locals via dynamic scoping, so it must be called only
 # from inside sni_auto_select_default (RETURN/INT/TERM handlers).
-# Main shell (BASHPID == $$): eval the saved trap directly. Subshell
-# with a RETURN/INT/TERM trap of its own: push the saved text onto
-# the exit stack and install the forwarder, which decides at shell
-# exit (pipe check) whether the action may run. Any other context:
-# leave EXIT cleared -- the action belongs to a caller that is not
-# this shell, and running it here (e.g. inside a command
-# substitution) would pollute the capture.
+# Main shell (BASHPID == $$): eval the saved trap directly.
+# F-S1-01: in a subshell, NEVER reinstall the saved action and NEVER
+# install the forwarder. The action belongs to an ancestor shell that
+# is still alive, so running it at subshell exit deletes/rolls back
+# state the ancestor still uses. The old R3-14 gate (install the
+# forwarder when the caller also has a RETURN/INT/TERM trap) could not
+# hold this path: a trap cannot be told apart from an inherited one.
+# A backgrounded run inherits SIGINT ignored, which `trap -p`
+# reports as the non-empty `trap -- '' SIGINT`, so the gate opened on
+# every backgrounded `--self-test` and the forwarder deleted the
+# self-test temp dir (F-S1-01). An inherited RETURN trap opens the
+# gate the same way: `trap -p RETURN` inside a function called in a
+# `( )` subshell DOES show the inherited trap (it reads empty only in
+# the main shell, so the RETURN leg is dead there but live in
+# subshells).
+# The EXIT slot therefore stays cleared in a subshell; the enforcement
+# point is _sni_auto_fwd_exit, which runs a saved action only when
+# BASHPID == $$. The forwarder installer below stays for the radar
+# twin, whose direct call is covered by the same guard.
 _sni_auto_restore_exit_trap() {
     [[ -n "${_sni_auto_caller_exit_trap:-}" ]] || return 0
-    if [[ "$BASHPID" == "$$" ]]; then
+    if [[ "${BASHPID:-}" == "$$" ]]; then
         eval "$_sni_auto_caller_exit_trap"
-    elif [[ -n "${_sni_auto_caller_trap:-}" || -n "${_sni_auto_caller_int_trap:-}" || -n "${_sni_auto_caller_term_trap:-}" ]]; then
-        _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
-        _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1))
-        _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_auto_caller_exit_trap"
-        _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"
     fi
+    # Subshell: leave EXIT cleared (see F-S1-01 note above).
 }
 # _sni_radar_restore_exit_trap (R3-14 (8), radar twin): same logic
 # with the radar's saved traps. The radar saves no RETURN trap, so
@@ -1621,7 +1649,7 @@ _sni_auto_restore_exit_trap() {
 # handlers; reads the radar's locals via dynamic scoping.
 _sni_radar_restore_exit_trap() {
     [[ -n "${_sni_radar_caller_exit_trap:-}" ]] || return 0
-    if [[ "$BASHPID" == "$$" ]]; then
+    if [[ "${BASHPID:-}" == "$$" ]]; then
         eval "$_sni_radar_caller_exit_trap"
     elif [[ -n "${_sni_radar_caller_int_trap:-}" || -n "${_sni_radar_caller_term_trap:-}" ]]; then
         _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}
@@ -1742,6 +1770,27 @@ sni_auto_select_default() {
     # is kept. For a $( ) capture the forwarder's pipe check is the
     # backstop even when the gate holds (a deploy transaction sets
     # INT/TERM too).
+    # F-S1-01 (2026-12-01): the gate above did NOT hold in practice
+    # and is no longer the enforcement point. The forwarder is no
+    # longer installed in a subshell at all
+    # (_sni_auto_restore_exit_trap), and _sni_auto_fwd_exit runs a
+    # saved action only when BASHPID == $$. The gate's defect: trap
+    # presence cannot prove ownership. A backgrounded run inherits
+    # SIGINT ignored, which `trap -p` reports as the non-empty
+    # `trap -- '' SIGINT`, so the gate opened on every backgrounded
+    # `--self-test` and the forwarder deleted the temp dir at the
+    # `( )` block's exit (first failing case: (a)). An inherited
+    # RETURN trap opens it the same way (`trap -p RETURN` inside a
+    # function called in a `( )` subshell shows the inherited trap;
+    # it reads empty only in the main shell). Note the trigger needs
+    # the whole script backgrounded: backgrounding only the `( )`
+    # block leaves the selector's `$(trap -p INT)` capture empty
+    # even though a direct `trap -p INT` in the same shell shows the
+    # pseudo-trap. The R3-14 "subshell owns its EXIT trap" case has
+    # no caller in the tree (the selector is called in the main
+    # shell or in $( ) only, plus the self-test `( )` block), so
+    # dropping subshell forwarding loses no real behaviour. See
+    # fx-sni-20261129 T15.
     # AP-04 (CI gate): re-save the caller RETURN trap adjacent to the
     # trap below. The save at the top of this function is correct, but
     # the R3-14 comment above pushes it past the gate's 15-line window;
@@ -1762,7 +1811,13 @@ sni_auto_select_default() {
     # captures `local code=$?` at entry) would see success on a
     # failed exit. Capture $? first and restore it with (exit "$rc"),
     # the same idiom deployment_transaction_exit_abort uses.
-    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    # F-S1-01: run the saved caller EXIT action only when this shell
+    # is the owner shell exiting (BASHPID == $$, e.g. die()/exit in
+    # the main shell -- the R3-15 case above). In a subshell the
+    # action belongs to an ancestor that is still alive and must not
+    # run here. The selector's own workdir/pid cleanup above always
+    # runs; only the caller's action is gated.
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]] && [[ "${BASHPID:-}" == "$$" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
     trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 130' INT
     trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 143' TERM
     # R3-14 (3): save the TERM/INT trap text now (our own handlers,

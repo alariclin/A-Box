@@ -185,14 +185,24 @@ wallos_install_runtime() {
             for pkg in docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate docker-logrotate docker-engine docker.io containerd podman podman-docker runc; do
                 rpm -q "$pkg" >/dev/null 2>&1 && docker_conflicts+=("$pkg")
             done
+            # G9a-4: the conflicting packages are NOT removed in a
+            # standalone step. A failed docker-ce install after a
+            # standalone remove leaves the host with neither runtime
+            # and no recovery path. Instead the removal rides the
+            # install transaction (--allowerasing): dnf resolves the
+            # conflicts and the install atomically, so a failed
+            # transaction changes nothing and the old runtime stays
+            # installed. The consent prompt above still lists exactly
+            # the packages the transaction may erase.
+            local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
                 msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"
                 conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
                 read -r -p "$conflict_prompt" answer || return 1
                 is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
-                dnf -y remove "${docker_conflicts[@]}" || return 1
+                _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
             fi
-            dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin || {
+            dnf -y install "${_wallos_dnf_install[@]}" || {
                 msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
                 return 1
             }
@@ -480,6 +490,34 @@ _wallos_rollback_recover_impl() {
     # container to clear is the failed new one, so remove by ID only;
     # a foreign holder refuses instead of being removed by name.
     _wallos_rm_named_id "${9:-}" || return 1
+    # G9a-1: move the rescued pre-rollback tree back into place BEFORE
+    # starting the previous image. The live tree currently holds the
+    # TARGET backup's data: mounting it would "recover" the wrong
+    # database. $10 is the rescue dir wallos_restore_backup published
+    # in WALLOS_RESTORE_RESCUE. A rescue that was named but is gone
+    # refuses (fail closed) instead of silently recovering the target
+    # data; no rescue at all keeps the legacy behaviour (mount the
+    # current tree) for callers that never captured one.
+    local _rescue="${10:-}" _rb_name=''
+    if [[ -n "$_rescue" ]]; then
+        if [[ ! -d "$_rescue" || -L "$_rescue" ]]; then
+            msg "${RED}Rollback recovery refused: the pre-rollback rescue copy ${_rescue} is missing; refusing to recover to the restored backup data.${NC}" >&2
+            return 1
+        fi
+        for _rb_name in db logos .abox-state; do
+            if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
+                if path_tree_has_mountpoint "$WALLOS_DIR/$_rb_name"; then
+                    msg "${RED}Rollback recovery refused: $WALLOS_DIR/$_rb_name contains a mountpoint; refusing to replace it with the rescued copy.${NC}" >&2
+                    return 1
+                fi
+                rm -rf -- "$WALLOS_DIR/$_rb_name" || return 1
+            fi
+            if [[ -e "$_rescue/$_rb_name" || -L "$_rescue/$_rb_name" ]]; then
+                mv -- "$_rescue/$_rb_name" "$WALLOS_DIR/$_rb_name" || return 1
+            fi
+        done
+        rm -rf -- "$_rescue" 2>/dev/null || true
+    fi
     docker run -d --name wallos --label com.alariclin.abox.managed=true \
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
@@ -679,7 +717,7 @@ PY_WALLOS_ARCHIVE_ID
 }
 
 wallos_check_loaded_image() {
-    local load_out="${1:-}" image_tag="${2:-}" loaded_id
+    local load_out="${1:-}" image_tag="${2:-}" loaded_id _prev_id='' _tag_id=''
     # R13-07: exactly one recognized load-result record, total.
     # Each branch below counts only its own kind, so a mixed
     # tag+ID output used to pass either branch; the total count
@@ -687,11 +725,33 @@ wallos_check_loaded_image() {
     [[ "$(grep -Ec '^Loaded image( ID)?:' <<< "$load_out")" == 1 ]] || return 1
     if [[ "$(grep -c '^Loaded image:' <<< "$load_out")" == 1 ]] &&
        grep -Fqx "Loaded image: bellamy/wallos:$image_tag" <<< "$load_out"; then
+        # G9a-8: the load already applied the tag, so the previous
+        # binding cannot be recovered here — the callers snapshot it
+        # before loading (see _wallos_pull_versioned_image /
+        # wallos_pull_or_restore_image) and refuse before the load
+        # when it names a foreign image. Here, at least verify the
+        # tag now resolves to a well-formed image.
+        _tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+        [[ "$_tag_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
         return 0
     fi
     if [[ "$(grep -c '^Loaded image ID:' <<< "$load_out")" == 1 ]]; then
         loaded_id=$(grep '^Loaded image ID:' <<< "$load_out" | awk '{print $NF}')
         [[ "$loaded_id" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+        # G9a-8: never steal a tag. If bellamy/wallos:$image_tag is
+        # already bound to a different image (e.g. an administrator's
+        # own build under A-Box's version tag), refuse instead of
+        # silently replacing the binding; the old image itself is not
+        # deleted and stays recoverable by digest. An unbound tag, or
+        # one already bound to this very image, proceeds.
+        _prev_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+        if [[ -n "$_prev_id" ]]; then
+            [[ "$_prev_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            if [[ "${_prev_id,,}" != "${loaded_id,,}" ]]; then
+                msg "${RED}Refusing to re-tag bellamy/wallos:$image_tag: it is currently bound to ${_prev_id}, not the loaded image ${loaded_id}. Remove or re-tag the existing image first.${NC}"
+                return 1
+            fi
+        fi
         docker tag "$loaded_id" "bellamy/wallos:$image_tag" >/dev/null 2>&1 || return 1
         docker image inspect "bellamy/wallos:$image_tag" >/dev/null 2>&1 || return 1
         return 0
@@ -768,8 +828,17 @@ wallos_rollback_to_version() {
     # X-04: rollback's purpose IS downgrade; do not reuse the install-path
     # anti-downgrade gate (wallos_candidate_version_allowed) here. Instead
     # require the target to be strictly older than the installed version.
+    # G9a-9: read the installed image from the PINNED container ID,
+    # never by name: a concurrent operator re-occupying the 'wallos'
+    # name between the pin above and this read would hand the version
+    # gate a foreign image. An empty pin (confirmed absent) leaves
+    # the value empty, and the state-VERSION fallback below applies
+    # exactly as before.
     local _installed_img _installed_ver
-    _installed_img=$(docker inspect -f '{{.Config.Image}}' wallos 2>/dev/null || true)
+    _installed_img=''
+    if [[ -n "$_rb_cid" ]]; then
+        _installed_img=$(docker inspect -f '{{.Config.Image}}' "$_rb_cid" 2>/dev/null || true)
+    fi
     _installed_img="${_installed_img#docker.io/}"
     _installed_ver="${_installed_img##*:}"
     # U115: containers created by digest have no parseable version in
@@ -876,7 +945,7 @@ wallos_rollback_to_version() {
     # the pre-validation and the restore would restore a different
     # (newer, incompatible) archive. All later steps consume the pinned
     # copy only, and it is deleted on every exit path (success included).
-    local _rb_stage_dir='' _rb_pinned=''
+    local _rb_stage_dir='' _rb_pinned='' _rb_rescue=''
     _rb_stage_dir=$(umask 077; mktemp -d /tmp/A-Box-rollback.XXXXXX) || { msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1; }
     _rb_pinned="$_rb_stage_dir/wallos-rollback.tar.gz"
     cp -- "$backup" "$_rb_pinned" || { rm -rf -- "$_rb_stage_dir"; msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1; }
@@ -906,8 +975,18 @@ wallos_rollback_to_version() {
     if [[ -n "$_rb_cid" ]]; then _wallos_stop_id "$_rb_cid" || true; fi
     # N-11: capture the pre-rollback image BEFORE removing the container,
     # so the prune step can retain 2 images (new current + previous). (NEW-1)
+    # G9a-9: read it from the PINNED container ID, never by name: the
+    # stop above leaves a window in which a concurrent operator can
+    # re-occupy the 'wallos' name, and a by-name re-read would hand
+    # recovery (and the prune) the FOREIGN container's image. The
+    # pinned ID names the container this rollback owns, whatever the
+    # name currently points at. An empty pin (confirmed absent) leaves
+    # the value empty and the format gate below refuses, as before.
     local prev_image
-    prev_image=$(docker inspect -f '{{.Image}}' wallos 2>/dev/null || true)
+    prev_image=''
+    if [[ -n "$_rb_cid" ]]; then
+        prev_image=$(docker inspect -f '{{.Image}}' "$_rb_cid" 2>/dev/null || true)
+    fi
     # Normalize docker.io/ prefix (matches _installed_img and old_image handling).
     prev_image="${prev_image#docker.io/}"
     # R14-F14-02: the captured reference is the immutable image ID
@@ -932,10 +1011,16 @@ wallos_rollback_to_version() {
         }
     fi
     wallos_restore_backup "$_rb_pinned" || { msg "${RED}$(tr_msg wl_rb_restore_fail)${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         rm -rf -- "$_rb_stage_dir"
         return 1; }
+    # G9a-1: the restore kept the pre-rollback rescue copy (see
+    # WALLOS_RESTORE_RESCUE): it is deleted only after the rolled-back
+    # container is proven healthy below, and handed to recovery on any
+    # later failure. The variable is unset when no restore has run in
+    # this process (e.g. the N-11 self-test path), so read it guarded.
+    _rb_rescue="${WALLOS_RESTORE_RESCUE:-}"
     # The pinned copy has been consumed by the restore; delete it now so
     # no later exit path can mistake it for a live backup.
     rm -rf -- "$_rb_stage_dir"
@@ -952,7 +1037,7 @@ wallos_rollback_to_version() {
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
         -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image" >/dev/null || {
         msg "${RED}$(tprintf wl_rb_start_fail "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # U217: an omitted -p means the rolled-back container is
@@ -960,11 +1045,25 @@ wallos_rollback_to_version() {
     local _health_mode=published
     (( ${#_pub_args[@]} == 0 )) && _health_mode=unpublished
     wallos_wait_healthy "$port" "$_health_mode" || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     wallos_write_state "$run_image" "$port" "$tz" "$bind_address" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${target_tag#v}" 1 || {
-        msg "${RED}$(tr_msg wl_rb_state_fail)${NC}"; return 1; }
+        msg "${RED}$(tr_msg wl_rb_state_fail)${NC}"
+        # G9a-1: a state-write failure is a failed rollback, not a
+        # successful one: recover to the pre-rollback container and
+        # data instead of leaving the new image running with the
+        # target data and stale state.
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
+            msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
+        return 1; }
+    # G9a-1: the container is healthy and the state is committed: only
+    # now is the pre-rollback rescue safe to delete. Best-effort: a
+    # leftover rescue is harmless (it is the pre-rollback data, kept
+    # for manual recovery) and must not fail a good rollback.
+    if [[ -n "$_rb_rescue" ]]; then
+        rm -rf -- "$_rb_rescue" 2>/dev/null || msg "${YELLOW}[!] Pre-rollback rescue copy ${_rb_rescue} could not be removed; it is kept for manual recovery.${NC}" >&2
+    fi
     # N-11: prune to 2 images (new current + previous).
     wallos_prune_local_images "$run_image" "$prev_image"
     # R5C15-02: refresh the fail2ban jail after rebuild; the
@@ -1035,6 +1134,20 @@ _wallos_pull_versioned_image() {
     local _manifest_digest=''
     _manifest_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/$ver_manifest" 2>/dev/null || true)
     _manifest_digest=$(wallos_normalize_digest "$_manifest_digest" 2>/dev/null || true)
+    # G9a-8: snapshot the tag's current binding BEFORE the load: a
+    # tag-form load applies the tag itself, so after the load the
+    # previous binding is unrecoverable. Refuse before loading when
+    # the tag names a foreign image (anything but the very image this
+    # authenticated archive carries). wallos_loaded_id_matches_archive
+    # is the store-aware identity rule (config digest under the Docker
+    # store, manifest digest under the containerd store).
+    local _pre_tag_id=''
+    _pre_tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:$image_tag" 2>/dev/null || true)
+    if [[ -n "$_pre_tag_id" ]] && ! wallos_loaded_id_matches_archive "$_pre_tag_id" "$_archive_id" "$_manifest_digest"; then
+        rm -rf -- "$work"
+        msg "${RED}Refusing to load bellamy/wallos:$image_tag: the tag is currently bound to ${_pre_tag_id}, not the verified ${tag} image. Remove or re-tag the existing image first.${NC}"
+        return 1
+    fi
     load_out=$(gzip -dc "$work/$asset" | docker load 2>&1) || { rm -rf -- "$work"; return 1; }
     if ! wallos_check_loaded_image "$load_out" "$image_tag"; then
         rm -rf -- "$work"; return 1
@@ -1295,6 +1408,23 @@ wallos_pull_or_restore_image() {
     local _archive_id
     _archive_id=$(wallos_image_id_from_archive "$work/$asset") || { rm -rf -- "$work"; return 1; }
     [[ "$_archive_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { rm -rf -- "$work"; return 1; }
+    # G9a-8: the manifest digest is needed BEFORE the load, not only
+    # for the post-load R54-M1 check below: the tag's current binding
+    # is snapshotted before loading (a tag-form load applies the tag
+    # itself, so after the load the previous binding is unrecoverable).
+    # Moved up from below; the later use is unchanged.
+    local expected_digest
+    expected_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/wallos-manifest.txt")
+    # PR #161: the manifest carries bare digests (sha256:<hex>); normalize
+    # to the canonical prefixed form before the format check below.
+    expected_digest=$(wallos_normalize_digest "$expected_digest" 2>/dev/null || true)
+    local _pre_tag_id=''
+    _pre_tag_id=$(docker image inspect --format '{{.Id}}' "bellamy/wallos:${tag#v}" 2>/dev/null || true)
+    if [[ -n "$_pre_tag_id" ]] && ! wallos_loaded_id_matches_archive "$_pre_tag_id" "$_archive_id" "$expected_digest"; then
+        rm -rf -- "$work"
+        msg "${RED}Refusing to load bellamy/wallos:${tag#v}: the tag is currently bound to ${_pre_tag_id}, not the verified ${tag} image. Remove or re-tag the existing image first.${NC}"
+        return 1
+    fi
     local load_out
     load_out=$(gzip -dc "$work/$asset" | docker load 2>&1) || { rm -rf -- "$work"; return 1; }
     if ! wallos_check_loaded_image "$load_out" "${tag#v}"; then
@@ -1316,11 +1446,7 @@ wallos_pull_or_restore_image() {
     # NOTE: docker load does NOT populate .RepoDigests (only docker pull does),
     # so RepoDigest comparison is skipped for loaded images. The tarball SHA
     # (verified above) + verified manifest together authenticate the image.
-    local expected_digest
-    expected_digest=$(awk -F= -v a="$arch" '$1==("image_digest." a) {print $2; exit}' "$work/wallos-manifest.txt")
-    # PR #161: the manifest carries bare digests (sha256:<hex>); normalize
-    # to the canonical prefixed form before the format check below.
-    expected_digest=$(wallos_normalize_digest "$expected_digest" 2>/dev/null || true)
+    # (G9a-8: expected_digest is computed before the load now; see above.)
     # Require digest present and format-valid (fail-closed if missing/malformed).
     # Allow optional docker.io/ prefix (containerd image store).
     if [[ ! "$expected_digest" =~ ^(docker\.io/)?bellamy/wallos@sha256:[A-Fa-f0-9]{64}$ ]]; then
@@ -1803,7 +1929,8 @@ wallos_validate_backup() {
     if ! tar -xzf "$backup" -C "$_vstage" ||
        [[ ! -d "$_vstage/db" || -L "$_vstage/db" ||
           ! -d "$_vstage/logos" || -L "$_vstage/logos" ||
-          ! -f "$_vstage/.abox-state" || -L "$_vstage/.abox-state" ]]; then
+          ! -f "$_vstage/.abox-state" || -L "$_vstage/.abox-state" ||
+          ! -s "$_vstage/db/wallos.db" || -L "$_vstage/db/wallos.db" ]]; then
         rm -rf -- "$_vstage"
         return 1
     fi
@@ -1817,6 +1944,12 @@ wallos_validate_backup() {
 
 wallos_restore_backup() {
     local backup="$1" stamp stage rescue name restore_name
+    # G9a-1: the rescue copy is the only copy of the pre-restore data;
+    # its path is published in WALLOS_RESTORE_RESCUE so the caller can
+    # hand it to recovery or delete it once the restored container is
+    # proven healthy. Cleared here so a failed restore never leaves a
+    # stale path behind.
+    WALLOS_RESTORE_RESCUE=''
     wallos_validate_backup "$backup" stage || return 1
     # S139: the archive's recorded owner/mode are attacker-controlled
     # (validate checks type/size only) and root extraction preserves
@@ -1827,8 +1960,11 @@ wallos_restore_backup() {
     chmod -R a-s,go-w -- "$stage" 2>/dev/null || { rm -rf -- "$stage"; return 1; }
     chmod 600 -- "$stage/.abox-state" 2>/dev/null || { rm -rf -- "$stage"; return 1; }
     stamp=$(date -u '+%Y%m%dT%H%M%SZ')
-    rescue="$WALLOS_DIR/.restore-preserve-$stamp-$$"
-    mkdir -m 700 "$rescue" || { rm -rf -- "$stage"; return 1; }
+    # G9a-1: mktemp naming (not $$): the rescue now survives a
+    # successful restore, so a second restore in the same second by
+    # the same process must not collide on the name.
+    rescue=$(umask 077; mktemp -d "$WALLOS_DIR/.restore-preserve-$stamp-XXXXXX") || { rm -rf -- "$stage"; return 1; }
+    [[ -n "$rescue" && -d "$rescue" && ! -L "$rescue" ]] || { rm -rf -- "$stage"; return 1; }
     # R7C15-01: refuse live trees that contain a mountpoint before moving
     # them into rescue; mv would carry a nested bind mount along and the
     # final rm -rf would delete shared backing data while reporting success.
@@ -1873,7 +2009,17 @@ wallos_restore_backup() {
             return 1
         fi
     done
-    rm -rf -- "$stage" "$rescue"
+    rm -rf -- "$stage"
+    # G9a-1: the rescue copy is the ONLY copy of the pre-restore data.
+    # It must survive until the caller has proven the restored
+    # container healthy: deleting it here strands a live-but-broken
+    # restore with no way back. Keep it, record it in
+    # WALLOS_RESTORE_RESCUE, and delete only the stage; the caller
+    # deletes the rescue on its success path and hands it to
+    # _wallos_rollback_recover on failure. (A rescue left behind by a
+    # failed or crashed operation is kept deliberately: it is the only
+    # copy of that operation's pre-restore data.)
+    WALLOS_RESTORE_RESCUE="$rescue"
     return 0
 }
 
@@ -2232,10 +2378,24 @@ _wallos_recover_interrupted_upgrade_impl() {
         # (crash window: docker ran, journal refresh never landed).
         # With neither record, legacy behavior applies (no ID check).
         # A foreign retaker matches none of them and still refuses.
+        # G9a-3: the cidfile is consulted even when the journal names
+        # a created container. The crash window is exactly this: the
+        # journal still names the PREVIOUS attempt's B1 while docker
+        # already ran B2 (cidfile names B2) and the journal refresh
+        # never landed. Accepting only the journal's new ID wedges
+        # every retry on the same gate; the cidfile is docker's own
+        # --cidfile record (root-owned, normalized ID), trusted as
+        # fallback evidence already when new is empty.
         local _rc_cid=''
         _rc_cid=$(_wallos_container_id) || return 1
         if [[ -n "$_journal_new_id" ]]; then
-            if [[ "$_rc_cid" != "$_journal_new_id" ]]; then
+            # Two bracket tests (not one combined test) so the
+            # journal-new-ID comparison stays literally visible: the
+            # H7-F1 self-test asserts the exact substring
+            # [[ "$_rc_cid" != "$_journal_new_id" ]]. Semantics are
+            # unchanged: refuse only when live matches NEITHER the
+            # journal new ID NOR the transaction cidfile.
+            if [[ "$_rc_cid" != "$_journal_new_id" ]] && [[ "$_rc_cid" != "$_txn_cid" ]]; then
                 msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
                 return 1
             fi
@@ -2328,6 +2488,13 @@ EOF_B15_SIDECAR
         msg "${RED}$(tprintf wl_rc_restore_fail "$journal" "$backup")${NC}"
         return 1
     }
+    # G9a-1: the restore kept the pre-restore rescue copy (see
+    # WALLOS_RESTORE_RESCUE). It is deleted only on the success path
+    # at the end of this function; every failure return above and
+    # below keeps it (and the journal) so a retry -- or the operator --
+    # still has the pre-restore data. Guarded read: the variable is
+    # set by wallos_restore_backup just above, but never assume it.
+    local _rc_rescue="${WALLOS_RESTORE_RESCUE:-}"
     # B15-1: re-apply the preserved target frontend (sidecar or live
     # snapshot) BEFORE R1-15-01 reads MODE. The tuple is compared, not
     # just MODE: a same-mode endpoint change (e.g. a new PUBPORT) must
@@ -2586,15 +2753,29 @@ EOF_B15_SIDECAR
             wallos_cftunnel_teardown || return 1
             ;;
     esac
+    # G9a-11: remove the cftoken sidecar BEFORE the journal, with a
+    # hard failure (same order as the committed branch above): the
+    # journal is the only record that could ever trigger this cleanup,
+    # and a failure here must keep the journal so a retry can remove
+    # it. Deleting the journal first orphaned a failed sidecar delete
+    # (the next run saw no journal, returned 0 at once, and the stale
+    # token stayed on disk forever).
+    rm -f -- "$WALLOS_DIR/.upgrade-transaction.cftoken" || return 1
     rm -f -- "$journal" || return 1
     rm -f -- "$WALLOS_DIR/.upgrade-transaction.frontend" 2>/dev/null || true
-    rm -f -- "$WALLOS_DIR/.upgrade-transaction.cftoken" 2>/dev/null || true
     # H7-F1: recovery succeeded; any transaction cidfile left by an
     # interrupted retry is spent (best-effort).
     rm -f -- "$WALLOS_DIR/.upgrade-transaction.cid" 2>/dev/null || true
     # R5C15-02: refresh the fail2ban jail after rebuild; see
     # the rollback path. _rec_mode is the recovered mode.
     wallos_bruteforce_protection "$old_port" "$old_bind" "$_rec_mode" 2>/dev/null || true
+    # G9a-1: recovery succeeded (journal deleted above, frontend
+    # aligned): only now is the pre-restore rescue safe to delete.
+    # Best-effort: a leftover rescue is harmless (it is the
+    # pre-restore data, kept for manual recovery).
+    if [[ -n "$_rc_rescue" ]]; then
+        rm -rf -- "$_rc_rescue" 2>/dev/null || msg "${YELLOW}[!] Pre-restore rescue copy ${_rc_rescue} could not be removed; it is kept for manual recovery.${NC}" >&2
+    fi
     msg "${YELLOW}$(tr_msg wl_rc_done)${NC}"
 }
 
@@ -2676,6 +2857,36 @@ wallos_fail2ban_jail_active() {
     fail2ban-client status A-Box-wallos >/dev/null 2>&1
 }
 
+# G9a-10: create the parent chain of $1 one level at a time,
+# refusing a symlink at any level. A bare `mkdir -p` follows a
+# pre-placed symlink (e.g. var/log inside the container's merged
+# root pointing at a host directory) and the leaf create then lands
+# the file on the symlink target. Each level is created with a single
+# mkdir, which is atomic: it either creates a real directory or
+# fails when the name is already taken (including by a symlink), so
+# a pre-placed symlink can never be followed here.
+_wallos_mkdir_parents_safe() {
+    local _target="$1" _parent='' _acc='' _part='' _rest=''
+    [[ "$_target" == /* ]] || return 1
+    _parent=$(dirname -- "$_target") || return 1
+    [[ -n "$_parent" ]] || return 1
+    _acc='/'
+    _rest="${_parent#/}"
+    while [[ -n "$_rest" ]]; do
+        _part="${_rest%%/*}"
+        if [[ "$_rest" == */* ]]; then _rest="${_rest#*/}"; else _rest=''; fi
+        _acc="${_acc%/}/$_part"
+        if [[ -L "$_acc" ]]; then return 1; fi
+        if [[ -e "$_acc" ]]; then
+            [[ -d "$_acc" ]] || return 1
+        else
+            mkdir -- "$_acc" 2>/dev/null || return 1
+            [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
+        fi
+    done
+    return 0
+}
+
 wallos_bruteforce_protection() {
     local port="$1" bind_address="$2" wmode="${3:-}"
     local filter='/etc/fail2ban/filter.d/A-Box-wallos.conf'
@@ -2731,6 +2942,23 @@ wallos_bruteforce_protection() {
     # U119: container-mode bans are iptables DOCKER-USER rules (see below);
     # without the iptables binary such a jail could never bite.
     if [[ "$wmode" != https ]]; then command -v iptables >/dev/null 2>&1 || return 0; fi
+    # G9a-7: the DOCKER-USER ban only bites when Docker's firewall
+    # backend is iptables. Docker 26+ reports its backend (docker info
+    # FirewallBackend); on the nftables backend the iptables
+    # DOCKER-USER chain is not the chain Docker consults, so installing
+    # the jail would pretend protection that cannot bite. Refuse loudly
+    # instead (same fail-loud rule as a missing log path). An empty
+    # answer means a pre-26 Docker, which only ever used iptables;
+    # any other non-iptables backend fails closed the same way.
+    if [[ "$wmode" != https ]]; then
+        local _docker_fw_backend=''
+        _docker_fw_backend=$(docker info -f '{{.FirewallBackend}}' 2>/dev/null || true)
+        _docker_fw_backend=$(printf '%s' "$_docker_fw_backend" | tr -d '[:space:]')
+        if [[ -n "$_docker_fw_backend" && "$_docker_fw_backend" != iptables ]]; then
+            msg "${YELLOW}[!] Wallos fail2ban jail NOT created: Docker uses the ${_docker_fw_backend} firewall backend, and the iptables DOCKER-USER ban cannot take effect there. Login brute-force protection is OFF.${NC}"
+            return 1
+        fi
+    fi
     local upperdir logpath
     if [[ "$wmode" == https ]]; then
         logpath="$WALLOS_CADDY_LOG"
@@ -2767,7 +2995,13 @@ wallos_bruteforce_protection() {
         # do a proper copy-up; through the upperdir it lands in the
         # writable layer directly).
         if [[ ! -e "$logpath" ]]; then
-            mkdir -p -- "$(dirname -- "$logpath")" 2>/dev/null || true
+            # G9a-10: per-level safe parent creation (see helper):
+            # a bare mkdir -p follows a pre-placed symlink in the
+            # parent chain and lands the log file on its target.
+            if ! _wallos_mkdir_parents_safe "$logpath"; then
+                msg "${YELLOW}[!] Wallos fail2ban jail NOT created: the log directory chain under $logpath contains a symlink or a non-directory. Login brute-force protection is OFF.${NC}"
+                return 1
+            fi
             # R14-F15-01: create atomically (noclobber) and never
             # through a symlink: the -e check and the truncate were
             # not atomic, so a symlink swapped in after the check (or
@@ -2900,9 +3134,11 @@ EOF_WF2B_FILTER
     if [[ "$wmode" != https ]]; then
         # R5C15-03: custom DOCKER-USER action. ban/unban are
         # exact inverses (only -I vs -D differs) so unban
-        # removes precisely what ban added. actioncheck only
-        # verifies the chain exists; DOCKER-USER is owned by
-        # Docker and must never be created or flushed here.
+        # removes precisely what ban added. actioncheck verifies
+        # BOTH the v4 and v6 DOCKER-USER chains exist (the ban has
+        # an ip6tables branch too — G9a-7: checking only the v4
+        # chain left the v6 half unverified); DOCKER-USER is owned
+        # by Docker and must never be created or flushed here.
         # Unquoted heredoc: <port>/<ip> stay literal for fail2ban
         # to substitute from the jail action line; only the two
         # R55b-M1 destination fragments are interpolated.
@@ -2923,7 +3159,7 @@ EOF_WF2B_FILTER
 [Definition]
 actionstart =
 actionstop =
-actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1
+actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1
 actionban = case "<ip>" in *:*) ip6tables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 actionunban = case "<ip>" in *:*) ip6tables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 
@@ -3023,7 +3259,14 @@ wallos_public_urls() {
     fi
     if [[ "$_hmode" == http ]]; then
         local _pip=''; _pip=$(get_public_ip 2>/dev/null || true); [[ -n "$_pip" ]] || _pip="${GLOBAL_PUBLIC_IP:-<VPS public IP>}"
-        msg "${GREEN}$(tprintf wl_pu_url_http "$_pip" "$port")${NC}"
+        # G9a-12: an IPv6 public IP printed through wl_pu_url_http
+        # (http://%s:%s/) renders malformed (http://2001:db8::1:8080/).
+        # Bracket it via wl_pu_url_http6, mirroring wl_pu_url6.
+        if [[ "$_pip" == *:* ]]; then
+            msg "${GREEN}$(tprintf wl_pu_url_http6 "$_pip" "$port")${NC}"
+        else
+            msg "${GREEN}$(tprintf wl_pu_url_http "$_pip" "$port")${NC}"
+        fi
         msg ''
         msg "${BOLD}$(tr_msg wl_pu_guide_http_t)${NC}"
         msg "$(tr_msg wl_pu_guide_http_1)"
@@ -3050,8 +3293,25 @@ wallos_public_urls() {
         msg "${CYAN}$(tr_msg wl_pu_ssh_t)${NC}"; msg "  ssh -L $port:127.0.0.1:$port $_who@$_pub"; msg "${CYAN}$(tprintf wl_pu_ssh_then "$port")${NC}"
         return 0
     fi
-    ipv4=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
-    ipv6=$(curl -6fsS --connect-timeout 3 --max-time 5 https://api64.ipify.org 2>/dev/null || true)
+    # G9a-12: only fetch and print the address families the container
+    # actually published. PortBindings "80/tcp" can hold several entries
+    # (e.g. 0.0.0.0 and ::); the old code read only index 0 (an IPv4
+    # binding) and still curled + printed both families. A range query
+    # lists every HostIp; an empty answer (query failed) falls back to
+    # v4 only, since index 0 above already proved an IPv4 binding exists.
+    local _pub_ips='' _pub_v4=0 _pub_v6=0 _one=''
+    _pub_ips=$(docker inspect -f '{{range (index .HostConfig.PortBindings "80/tcp")}}{{.HostIp}} {{end}}' wallos 2>/dev/null || true)
+    if [[ -z "${_pub_ips//[[:space:]]/}" ]]; then
+        _pub_v4=1
+    else
+        for _one in $_pub_ips; do
+            if [[ "$_one" == *:* ]]; then _pub_v6=1;
+            elif [[ "$_one" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then _pub_v4=1; fi
+        done
+    fi
+    ipv4=''; ipv6=''
+    if (( _pub_v4 == 1 )); then ipv4=$(curl -4fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true); fi
+    if (( _pub_v6 == 1 )); then ipv6=$(curl -6fsS --connect-timeout 3 --max-time 5 https://api64.ipify.org 2>/dev/null || true); fi
     [[ -z "$ipv4" ]] || msg "${GREEN}$(tprintf wl_pu_url "$ipv4" "$port")${NC}"
     [[ -z "$ipv6" ]] || msg "${GREEN}$(tprintf wl_pu_url6 "$ipv6" "$port")${NC}"
     [[ -n "$ipv4" || -n "$ipv6" ]] || msg "${YELLOW}$(tprintf wl_pu_no_pub "$port")${NC}"
@@ -3314,8 +3574,17 @@ wallos_tls_handshake_check() { # $1=port $2=ip
     return 1
 }
 
-# R14C15-02: true (0) iff an A-Box-owned 80/tcp rule already exists;
-# 1 iff certainly absent; 2 iff the state cannot be determined.
+# R14C15-02: true (0) iff an A-Box-owned 80/tcp rule already exists
+# in FULL: both address families (iptables) or both scopes
+# (firewalld runtime + permanent). 1 iff certainly not fully owned
+# (absent or only partially present); 2 iff the state cannot be
+# determined.
+# G9a-6: the old code collapsed a partial holding to "owned" (a v4
+# hit returned 0 without ever consulting v6; a runtime-only or
+# permanent-only firewalld record returned 0), so the setup's
+# pre/post accounting could not see a family/scope that allowPort
+# newly added alongside a pre-existing one: it was neither
+# registered nor revoked on failure.
 wallos_https_80_owned() {
     local backend rc rc6
     backend=$(firewall_backend 2>/dev/null) || return 2
@@ -3326,7 +3595,7 @@ wallos_https_80_owned() {
         firewalld)
             [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]] || return 1
             validate_native_firewall_state_file "$ABOX_FW_STATE" 2>/dev/null || return 2
-            if grep -qF 'firewalld|80|tcp|runtime' "$ABOX_FW_STATE" 2>/dev/null || grep -qF 'firewalld|80|tcp|permanent' "$ABOX_FW_STATE" 2>/dev/null; then
+            if grep -qF 'firewalld|80|tcp|runtime' "$ABOX_FW_STATE" 2>/dev/null && grep -qF 'firewalld|80|tcp|permanent' "$ABOX_FW_STATE" 2>/dev/null; then
                 return 0
             fi
             return 1
@@ -3334,16 +3603,18 @@ wallos_https_80_owned() {
         iptables)
             # NOTE: never capture rc after a bare if without else: such an
             # if returns 0 when the condition is false, masking the real rc.
+            # G9a-6: consult BOTH families; a v4 hit alone is a partial
+            # holding, not ownership.
             iptables_rule_check "$IPT" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
             rc=$?
-            [[ "$rc" == 0 ]] && return 0
-            [[ "$rc" == 1 ]] || return 2
+            [[ "$rc" == 0 || "$rc" == 1 ]] || return 2
+            rc6=1
             if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
                 iptables_rule_check "$IPT6" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
                 rc6=$?
-                [[ "$rc6" == 0 ]] && return 0
-                [[ "$rc6" == 1 ]] || return 2
+                [[ "$rc6" == 0 || "$rc6" == 1 ]] || return 2
             fi
+            (( rc == 0 && rc6 == 0 )) && return 0
             return 1
             ;;
         *) return 2 ;;
@@ -3360,6 +3631,38 @@ wallos_https_80_rollback() {
 # F15-1: true (0) only when the live Caddy config already proxies
 # public port $1 to internal 127.0.0.1:$2. A missing/unreadable file,
 # missing jq, bad JSON, or any mismatch returns 1 (setup must run).
+# G9a-5: the disk config alone cannot prove the RUNNING Caddy serves
+# it. wallos_https_setup writes the config and only then restarts
+# Caddy, so an interrupt in between leaves disk-new / running-old;
+# a disk-only match would skip the recovery setup and leave the old
+# proxy in place. Caddy loads its config once at start (no watch mode
+# in `caddy run`, and the admin API is disabled in our config), so the
+# running process must have started at or after the config file's
+# last write. Returns 0 iff a Caddy process serving
+# /etc/ddr/wallos-caddy.json can be found and its start time is not
+# older than the config file. Any lookup failure fails closed (the
+# caller re-runs setup, which is idempotent).
+_wallos_caddy_config_live() {
+    local cfg='/etc/ddr/wallos-caddy.json' _pid='' _cfg_mtime='' _proc_start='' _cmdline=''
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    _cfg_mtime=$(stat -c %Y "$cfg" 2>/dev/null || true)
+    [[ "$_cfg_mtime" =~ ^[0-9]+$ ]] || return 1
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        _pid=$(systemctl show abox-wallos-caddy.service --property=MainPID --value 2>/dev/null || true)
+    elif [[ -f /run/abox-wallos-caddy.pid ]]; then
+        _pid=$(head -n 1 /run/abox-wallos-caddy.pid 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+    [[ "$_pid" =~ ^[0-9]+$ ]] && (( _pid > 0 )) || return 1
+    # A stale pidfile / recycled PID must not stand in for Caddy: the
+    # process must actually be caddy serving this config file.
+    _cmdline=$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null || true)
+    [[ "$_cmdline" == *caddy* && "$_cmdline" == *"$cfg"* ]] || return 1
+    # /proc/<pid> mtime is the process start time (seconds).
+    _proc_start=$(stat -c %Y "/proc/$_pid" 2>/dev/null || true)
+    [[ "$_proc_start" =~ ^[0-9]+$ ]] || return 1
+    (( _proc_start >= _cfg_mtime ))
+}
+
 _wallos_caddy_config_matches() { # $1=public port $2=internal port
     local pubport="${1:-}" internal="${2:-}" cfg='/etc/ddr/wallos-caddy.json' listen='' dial='' _jq_caddy=''
     [[ "$pubport" =~ ^[0-9]+$ ]] || return 1
@@ -3373,7 +3676,11 @@ _wallos_caddy_config_matches() { # $1=public port $2=internal port
     _jq_caddy=$(jsonc_strip_comments "$cfg" 2>/dev/null || true)
     listen=$(printf '%s' "$_jq_caddy" | jq -r '.apps.http.servers.wallos.listen[0] // empty' 2>/dev/null) || return 1
     dial=$(printf '%s' "$_jq_caddy" | jq -r '.apps.http.servers.wallos.routes[0].handle[0].upstreams[0].dial // empty' 2>/dev/null) || return 1
-    [[ "$listen" == ":$pubport" && "$dial" == "127.0.0.1:$internal" ]]
+    [[ "$listen" == ":$pubport" && "$dial" == "127.0.0.1:$internal" ]] || return 1
+    # G9a-5: a disk match is not a live match. The running Caddy must
+    # have started after this file was last written, or it is still
+    # proxying the previous config.
+    _wallos_caddy_config_live
 }
 
 # M-28: public-IPv4 lookup that ignores the user's IP preference

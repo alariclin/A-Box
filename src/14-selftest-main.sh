@@ -4229,6 +4229,7 @@ EOF_SVC_TEST_RCUPDATE
         WALLOS_DIR="$tmp/wallos-fixture"
         mkdir -p "$WALLOS_DIR/db" "$WALLOS_DIR/logos" "$WALLOS_DIR/backups" || exit 31
         printf 'before-upgrade\n' > "$WALLOS_DIR/db/state.txt" || exit 32
+        printf 'test-db\n' > "$WALLOS_DIR/db/wallos.db" || exit 49
         printf 'old-logo\n' > "$WALLOS_DIR/logos/logo.txt" || exit 33
         printf 'IMAGE=bellamy/wallos:1.2.3\nPORT=8282\nTZ=UTC\n' > "$WALLOS_DIR/.abox-state" || exit 34
         backup=$(wallos_create_backup selftest) || exit 35
@@ -4240,6 +4241,7 @@ EOF_SVC_TEST_RCUPDATE
         printf 'IMAGE=bellamy/wallos:1.2.4\nPORT=8282\nTZ=UTC\n' > "$WALLOS_DIR/.abox-state" || exit 38
         wallos_restore_backup "$backup" || exit 39
         grep -Fxq 'before-upgrade' "$WALLOS_DIR/db/state.txt" || exit 40
+        grep -Fxq 'test-db' "$WALLOS_DIR/db/wallos.db" || exit 49
         grep -Fxq 'old-logo' "$WALLOS_DIR/logos/logo.txt" || exit 41
         grep -Fxq 'IMAGE=bellamy/wallos:1.2.3' "$WALLOS_DIR/.abox-state" || exit 42
         printf 'not-a-valid-gzip\n' > "$WALLOS_DIR/backups/wallos-corrupt.tar.gz" || exit 43

@@ -185,14 +185,24 @@ wallos_install_runtime() {
             for pkg in docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate docker-logrotate docker-engine docker.io containerd podman podman-docker runc; do
                 rpm -q "$pkg" >/dev/null 2>&1 && docker_conflicts+=("$pkg")
             done
+            # G9a-4: the conflicting packages are NOT removed in a
+            # standalone step. A failed docker-ce install after a
+            # standalone remove leaves the host with neither runtime
+            # and no recovery path. Instead the removal rides the
+            # install transaction (--allowerasing): dnf resolves the
+            # conflicts and the install atomically, so a failed
+            # transaction changes nothing and the old runtime stays
+            # installed. The consent prompt above still lists exactly
+            # the packages the transaction may erase.
+            local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
                 msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"
                 conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
                 read -r -p "$conflict_prompt" answer || return 1
                 is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
-                dnf -y remove "${docker_conflicts[@]}" || return 1
+                _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
             fi
-            dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin || {
+            dnf -y install "${_wallos_dnf_install[@]}" || {
                 msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
                 return 1
             }
@@ -2299,10 +2309,18 @@ _wallos_recover_interrupted_upgrade_impl() {
         # (crash window: docker ran, journal refresh never landed).
         # With neither record, legacy behavior applies (no ID check).
         # A foreign retaker matches none of them and still refuses.
+        # G9a-3: the cidfile is consulted even when the journal names
+        # a created container. The crash window is exactly this: the
+        # journal still names the PREVIOUS attempt's B1 while docker
+        # already ran B2 (cidfile names B2) and the journal refresh
+        # never landed. Accepting only the journal's new ID wedges
+        # every retry on the same gate; the cidfile is docker's own
+        # --cidfile record (root-owned, normalized ID), trusted as
+        # fallback evidence already when new is empty.
         local _rc_cid=''
         _rc_cid=$(_wallos_container_id) || return 1
         if [[ -n "$_journal_new_id" ]]; then
-            if [[ "$_rc_cid" != "$_journal_new_id" ]]; then
+            if [[ "$_rc_cid" != "$_journal_new_id" && "$_rc_cid" != "$_txn_cid" ]]; then
                 msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
                 return 1
             fi

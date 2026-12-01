@@ -3412,8 +3412,17 @@ wallos_tls_handshake_check() { # $1=port $2=ip
     return 1
 }
 
-# R14C15-02: true (0) iff an A-Box-owned 80/tcp rule already exists;
-# 1 iff certainly absent; 2 iff the state cannot be determined.
+# R14C15-02: true (0) iff an A-Box-owned 80/tcp rule already exists
+# in FULL: both address families (iptables) or both scopes
+# (firewalld runtime + permanent). 1 iff certainly not fully owned
+# (absent or only partially present); 2 iff the state cannot be
+# determined.
+# G9a-6: the old code collapsed a partial holding to "owned" (a v4
+# hit returned 0 without ever consulting v6; a runtime-only or
+# permanent-only firewalld record returned 0), so the setup's
+# pre/post accounting could not see a family/scope that allowPort
+# newly added alongside a pre-existing one: it was neither
+# registered nor revoked on failure.
 wallos_https_80_owned() {
     local backend rc rc6
     backend=$(firewall_backend 2>/dev/null) || return 2
@@ -3424,7 +3433,7 @@ wallos_https_80_owned() {
         firewalld)
             [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]] || return 1
             validate_native_firewall_state_file "$ABOX_FW_STATE" 2>/dev/null || return 2
-            if grep -qF 'firewalld|80|tcp|runtime' "$ABOX_FW_STATE" 2>/dev/null || grep -qF 'firewalld|80|tcp|permanent' "$ABOX_FW_STATE" 2>/dev/null; then
+            if grep -qF 'firewalld|80|tcp|runtime' "$ABOX_FW_STATE" 2>/dev/null && grep -qF 'firewalld|80|tcp|permanent' "$ABOX_FW_STATE" 2>/dev/null; then
                 return 0
             fi
             return 1
@@ -3432,16 +3441,18 @@ wallos_https_80_owned() {
         iptables)
             # NOTE: never capture rc after a bare if without else: such an
             # if returns 0 when the condition is false, masking the real rc.
+            # G9a-6: consult BOTH families; a v4 hit alone is a partial
+            # holding, not ownership.
             iptables_rule_check "$IPT" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
             rc=$?
-            [[ "$rc" == 0 ]] && return 0
-            [[ "$rc" == 1 ]] || return 2
+            [[ "$rc" == 0 || "$rc" == 1 ]] || return 2
+            rc6=1
             if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
                 iptables_rule_check "$IPT6" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
                 rc6=$?
-                [[ "$rc6" == 0 ]] && return 0
-                [[ "$rc6" == 1 ]] || return 2
+                [[ "$rc6" == 0 || "$rc6" == 1 ]] || return 2
             fi
+            (( rc == 0 && rc6 == 0 )) && return 0
             return 1
             ;;
         *) return 2 ;;

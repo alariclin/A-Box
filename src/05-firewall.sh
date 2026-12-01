@@ -7,7 +7,19 @@
 # as no-header deletes a live old snapshot or removes persistence.
 # Returns 0 = has a "*table" header, 1 = no header, 2 = unreadable.
 _snapshot_has_header() {
-    local _f="$1" _rc
+    local _f="$1" _rc _d
+    # r2-24: a missing file has no header (rc 1), not an I/O error:
+    # grep returns 2 for a nonexistent file too, which the R19b-M1
+    # guard would mistake for a live persisted snapshot.
+    # GPT review (r224): -e alone conflates genuine absence with
+    # unstatable paths — a dangling symlink / loop, or an untraversable
+    # or non-directory parent, is unknown (rc 2), not "no header".
+    if [[ ! -e "$_f" ]]; then
+        [[ -L "$_f" ]] && return 2
+        if [[ "$_f" == */* ]]; then _d="${_f%/*}"; [[ -n "$_d" ]] || _d='/'; else _d='.'; fi
+        [[ -d "$_d" && -x "$_d" ]] || return 2
+        return 1
+    fi
     grep -q '^\*' "$_f" 2>/dev/null; _rc=$?
     (( _rc <= 1 )) || return 2
     return "$_rc"
@@ -132,6 +144,11 @@ save_firewall_rules() {
     chown root:root "$tmp4" "$tmp6" || { rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
     _snapshot_has_header "$tmp4"; _h4=$?
     _snapshot_has_header "$tmp6"; _h6=$?
+    # GPT review (r224-C): a tmp snapshot that vanishes mid-save is an
+    # error, not "no rules" — mktemp just created it, so force rc 2 and
+    # let the existing refuse paths below preserve the old pair.
+    [[ -e "$tmp4" ]] || _h4=2
+    [[ -e "$tmp6" ]] || _h6=2
     if (( _h4 == 2 || _h6 == 2 )); then
         rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
         return 1
@@ -143,6 +160,7 @@ save_firewall_rules() {
     fi
 
     _snapshot_has_header "$tmp4"; _h4=$?
+    [[ -e "$tmp4" ]] || _h4=2
     if (( _h4 == 2 )); then
         rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
         return 1
@@ -157,6 +175,7 @@ save_firewall_rules() {
         rm -f -- "$tmp4"
     fi
     _snapshot_has_header "$tmp6"; _h6=$?
+    [[ -e "$tmp6" ]] || _h6=2
     if (( _h6 == 2 )); then
         if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
         rm -f -- "$tmp6"
@@ -2937,9 +2956,30 @@ clean_nat_rules() {
             # iptable_nat) means "no NAT rules to clean", not a
             # failure -- same exemption as clean_chain. Any other
             # probe failure still fails the cleanup.
+            # N-obs-1: the exemption below is the R2-14(b) strict
+            # classifier, same as clean_chain (v8 rationale there).
+            # The old substring grep treated ANY diagnostic containing
+            # "protocol not supported" as "no NAT table", so the mixed
+            # diagnostic "permission denied; protocol not supported by
+            # diagnostic helper" (table EXISTS but unread) broke out
+            # with success and left owned rules uncleaned. The whole
+            # diagnostic is classified now: a veto word anywhere, or
+            # a second failure on a later line, fails closed. The v6
+            # branch below is untouched (P1-12a whitelist stands).
             local _nat_err
             _nat_err=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>&1 >/dev/null || true)
-            if printf '%s\n' "$_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+            local _fw_nat_body="$_nat_err"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            done
+            local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            local _fw_nat_norm
+            _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+            local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+            [[ "${IPT##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+                && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 break
             fi
             failed=1; break

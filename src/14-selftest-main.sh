@@ -1098,7 +1098,7 @@ PY_SELFTEST_TAR
         arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
         *) echo 'FAIL: cf test arch unsupported'; failures=$((failures + 1)) ;;
     esac
-    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE=''
+    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
     _cf_make_fake_bin() { # $1=path $2=version
         { printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1" || return 1
         chmod 755 "$1" || return 1
@@ -1137,11 +1137,47 @@ PY_SELFTEST_TAR
         fi
         return 1
     }
+    # G4-01 (arb-B): the sha stub is CONTENT-AWARE. The old stub
+    # returned _CF_STUB_SHA for EVERY file, so an unidentified
+    # binary identified as whatever version the stub stood for --
+    # exactly the confusion digest-first identification must end.
+    # Now a file is faked only when its bytes are the release
+    # _CF_STUB_SHA stands for: the served/mirror fixture, a
+    # known-version fixture (its version's trusted digest), or a
+    # path listed in _CF_STUB_SHA_PATHS (Q4-4 round-3 test: a
+    # logging binary whose bytes match no fixture but must identify
+    # as the stubbed version). Anything else hashes for real, so
+    # tampered/unknown bytes stay unidentified.
     sha256sum() {
         if [[ -n "${_CF_STUB_SHA_FAIL:-}" ]]; then return 1; fi
-        if [[ -n "${_CF_STUB_SHA:-}" ]]; then
-            printf '%s  %s\n' "$_CF_STUB_SHA" "${1:-}"
-            return 0
+        if [[ -n "${_CF_STUB_SHA:-}" && -n "${1:-}" && -f "${1:-}" ]]; then
+            if [[ " ${_CF_STUB_SHA_PATHS:-} " == *" ${1:-} "* ]]; then
+                printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                return 0
+            fi
+            local _cf_real='' _cf_serve='' _cf_ver='' _cf_fx='' _cf_t=''
+            _cf_real=$(command sha256sum "$1" 2>/dev/null | awk '{print $1}') || return 1
+            for _cf_serve in ${_CF_STUB_SERVE:-} ${_CF_STUB_MIRROR_SERVE:-}; do
+                if [[ -f "$_cf_serve" ]] && [[ "$(command sha256sum "$_cf_serve" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                    return 0
+                fi
+            done
+            for _cf_ver in $CLOUDFLARED_KNOWN_VERSIONS; do
+                # NOTE: the fixture dir comes from _CF_STUB_FIXTURE_DIR,
+                # NOT $tmp: install_cloudflared declares a `tmp` local
+                # (its staging dir), which shadows the self-test $tmp
+                # under dynamic scoping and would make every fixture
+                # path resolve to /cf-fixture-<ver> (never a match).
+                _cf_fx="${_CF_STUB_FIXTURE_DIR:-}/cf-fixture-$_cf_ver"
+                if [[ -f "$_cf_fx" ]] && [[ "$(command sha256sum "$_cf_fx" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    _cf_t=$(_cf_trusted_sha256 "$_cf_ver" "$SB_ARCH" 2>/dev/null || true)
+                    if [[ -n "$_cf_t" ]]; then
+                        printf '%s  %s\n' "$_cf_t" "$1"
+                        return 0
+                    fi
+                fi
+            done
         fi
         command sha256sum "$@"
     }
@@ -1511,15 +1547,17 @@ PY_SELFTEST_TAR
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    # installed version unparsable: explicitly refused (Q4-5, fail
-    # closed), never silently replaced. The warning is kept as the
-    # refusal message; the binary is left untouched.
+    # G4-01 (arb-B): an unauthenticated installed binary is NEVER
+    # executed; it is replaced by the verified pin release, loudly.
+    # Q4-5's refusal is superseded -- no execution can distinguish
+    # "old release" from "unparsable", and the arbitration fixture
+    # requires the unidentified case to reach the download path.
+    # (Behaviour change for coordinator adjudication: see G4-01.)
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
-    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must refuse'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'Cannot determine'* ]] || { echo 'FAIL: cf install must report an undeterminable installed version'; failures=$((failures + 1)); }
-    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf unparsable refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unauthenticated installed binary with the verified pin'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf install must warn loudly when replacing an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
     # Q4-5: a comparator error must fail closed, never install over
     # the newer binary (the old `|| _cmp=''` read every error as
     # "not a downgrade").
@@ -1574,10 +1612,15 @@ PY_SELFTEST_TAR
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA="$_cf_112_sha"
+    # G4-01 (arb-B): this logging binary's bytes match no fixture,
+    # so the content-aware sha stub needs the explicit path
+    # designation to fake its digest as the 2026.11.2 release.
+    _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
     [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
     [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_PATHS=''
     # Q4-10: an empty trusted digest never equals anything, even when
     # the digest computation itself fails with no output.
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
@@ -1655,7 +1698,7 @@ PY_SELFTEST_TAR
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL
+    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }

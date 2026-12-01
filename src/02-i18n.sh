@@ -9737,6 +9737,12 @@ tr_msg() {
         fa:cf_installed_unparsable) echo 'نسخه نصب‌شده cloudflared قابل تشخیص نیست (خروجی --version قابل تجزیه نیست)؛ جایگزینی فایل باینری تأییدنشده رد می‌شود. آن را به‌صورت دستی حذف و نسخه ثابت را دوباره نصب کنید.' ;;
         zh-tw:cf_installed_unparsable) echo '無法判定已裝 cloudflared 版本（--version 輸出無法解析），拒絕替換該未經核實的二進位。請手動移除它並重新安裝釘版。' ;;
         ja:cf_installed_unparsable) echo 'インストール済み cloudflared のバージョンを判定できません（--version 出力が解析不能）。未検証のバイナリの置換を拒否します。手動で削除し、固定版を再インストールしてください。' ;;
+        zh:cf_installed_unverified_replace) echo '已装 cloudflared 二进制无法验证（版本未知或摘要不符），不会执行它；将用已校验的 %s 版本替换。' ;;
+        en:cf_installed_unverified_replace) echo 'Installed cloudflared binary could not be authenticated (unknown version or digest mismatch); it will not be executed and will be replaced with the verified %s release.' ;;
+        ru:cf_installed_unverified_replace) echo 'Установленный бинарный файл cloudflared не удалось проверить (неизвестная версия или несовпадение дайджеста); он не будет запущен и будет заменён проверенным выпуском %s.' ;;
+        fa:cf_installed_unverified_replace) echo 'باینری نصب‌شدهٔ cloudflared قابل احراز هویت نیست (نسخهٔ نامشخص یا عدم تطابق خلاصه)؛ اجرا نمی‌شود و با نسخهٔ تأییدشدهٔ %s جایگزین خواهد شد.' ;;
+        zh-tw:cf_installed_unverified_replace) echo '已裝 cloudflared 二進位無法驗證（版本未知或摘要不符），不會執行它；將用已校驗的 %s 版本替換。' ;;
+        ja:cf_installed_unverified_replace) echo 'インストール済み cloudflared バイナリを認証できませんでした（バージョン不明またはダイジェスト不一致）。実行せず、検証済みの %s リリースで置き換えます。' ;;
         zh:cf_upa_restart_digest) echo '已装 cloudflared %s 的摘要与可信值不符，跳过隧道重启。请先验证或重新安装该二进制。' ;;
         en:cf_upa_restart_digest) echo 'Installed cloudflared %s does not match its trusted digest; skipping the tunnel restart. Verify or reinstall the binary first.' ;;
         ru:cf_upa_restart_digest) echo 'Установленный cloudflared %s не совпадает с доверенным дайджестом; перезапуск туннелей пропущен. Сначала проверьте или переустановите бинарный файл.' ;;

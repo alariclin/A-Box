@@ -11334,6 +11334,12 @@ tr_msg() {
         fa:cf_installed_unparsable) echo 'نسخه نصب‌شده cloudflared قابل تشخیص نیست (خروجی --version قابل تجزیه نیست)؛ جایگزینی فایل باینری تأییدنشده رد می‌شود. آن را به‌صورت دستی حذف و نسخه ثابت را دوباره نصب کنید.' ;;
         zh-tw:cf_installed_unparsable) echo '無法判定已裝 cloudflared 版本（--version 輸出無法解析），拒絕替換該未經核實的二進位。請手動移除它並重新安裝釘版。' ;;
         ja:cf_installed_unparsable) echo 'インストール済み cloudflared のバージョンを判定できません（--version 出力が解析不能）。未検証のバイナリの置換を拒否します。手動で削除し、固定版を再インストールしてください。' ;;
+        zh:cf_installed_unverified_replace) echo '已装 cloudflared 二进制无法验证（版本未知或摘要不符），不会执行它；将用已校验的 %s 版本替换。' ;;
+        en:cf_installed_unverified_replace) echo 'Installed cloudflared binary could not be authenticated (unknown version or digest mismatch); it will not be executed and will be replaced with the verified %s release.' ;;
+        ru:cf_installed_unverified_replace) echo 'Установленный бинарный файл cloudflared не удалось проверить (неизвестная версия или несовпадение дайджеста); он не будет запущен и будет заменён проверенным выпуском %s.' ;;
+        fa:cf_installed_unverified_replace) echo 'باینری نصب‌شدهٔ cloudflared قابل احراز هویت نیست (نسخهٔ نامشخص یا عدم تطابق خلاصه)؛ اجرا نمی‌شود و با نسخهٔ تأییدشدهٔ %s جایگزین خواهد شد.' ;;
+        zh-tw:cf_installed_unverified_replace) echo '已裝 cloudflared 二進位無法驗證（版本未知或摘要不符），不會執行它；將用已校驗的 %s 版本替換。' ;;
+        ja:cf_installed_unverified_replace) echo 'インストール済み cloudflared バイナリを認証できませんでした（バージョン不明またはダイジェスト不一致）。実行せず、検証済みの %s リリースで置き換えます。' ;;
         zh:cf_upa_restart_digest) echo '已装 cloudflared %s 的摘要与可信值不符，跳过隧道重启。请先验证或重新安装该二进制。' ;;
         en:cf_upa_restart_digest) echo 'Installed cloudflared %s does not match its trusted digest; skipping the tunnel restart. Verify or reinstall the binary first.' ;;
         ru:cf_upa_restart_digest) echo 'Установленный cloudflared %s не совпадает с доверенным дайджестом; перезапуск туннелей пропущен. Сначала проверьте или переустановите бинарный файл.' ;;
@@ -40284,42 +40290,50 @@ install_cloudflared() {
     # success on top of a refused install.
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' want='' url='' tmp='' got=''
+    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' _cf_identified='' want='' url='' tmp='' got=''
     _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
     read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
-    _cf_installed=$(_cf_installed_version); _cf_installed_rc=$?
-    # Q4-5: an installed binary whose version cannot be determined is
-    # EXPLICITLY refused (fail closed), never silently replaced. The
-    # operator removes the unverifiable binary and reinstalls the
-    # pinned release. (Choice recorded per the Q4 verdict: explicit
-    # refusal, not an interactive confirmation, because this path
-    # also runs non-interactively.)
-    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" != 0 ]]; then
-        die "$(tr_msg cf_installed_unparsable)"
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    # G4-01 (arb-B): NEVER execute the installed binary to learn its
+    # version -- a pre-verification execution with deploy privileges
+    # is the defect. Identify it purely from its bytes (digest match
+    # against the vetted table): an identified version equal to the
+    # target is already the verified install (early return, no
+    # execution); an identified different version goes through the
+    # existing downgrade guard; an unidentified binary (unknown
+    # version, tampered bytes) is NOT trusted and NOT executed -- it
+    # is replaced by the verified download below, loudly. Q4-5's
+    # refusal for an unparsable binary is superseded: no execution
+    # can distinguish "old release" from "unparsable", and the
+    # arbitration fixture requires the unidentified case to reach
+    # the download path.
+    if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
+        _cf_identified=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
     fi
-    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" == 0 && "$_cf_installed" == "$_cf_want" ]]; then
-        msg "$(tprintf cf_version "$_cf_installed")"
+    if [[ -x "$ABOX_CF_BIN" && -n "$_cf_identified" && "$_cf_identified" == "$_cf_want" ]]; then
+        msg "$(tprintf cf_version "$_cf_identified")"
         _cf_lock_release
         return 0
     fi
-    if [[ "$_cf_installed_rc" == 0 ]]; then
+    if [[ -n "$_cf_identified" ]]; then
         # Q4-5: fail closed. A comparator error (or an unrecognised
         # result) refuses the replacement: only an explicit -1 (older
         # than target, upgrade) or 0 (equal) may proceed; 1 refuses
         # as a downgrade. The old `|| _cf_cmp=''` read every error
         # as "not a downgrade" and installed over the newer binary.
-        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")"
+        _cf_cmp=$(core_version_compare "$_cf_identified" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_identified" "$_cf_want")"
         case "$_cf_cmp" in
             -1|0) ;;
             1)
                 if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
-                die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
+                die "$(tprintf cf_downgrade_refuse "$_cf_identified" "$_cf_want" "$_cf_src_disp")"
                 ;;
-            *) die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")" ;;
+            *) die "$(tprintf cf_compare_fail "$_cf_identified" "$_cf_want")" ;;
         esac
+    elif [[ -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ]]; then
+        msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_cf_want")${NC}" >&2
     fi
-    get_architecture
-    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
     # Q4-10 (round 2): an empty trusted digest never equals anything.
     # Without this, an empty pin digest AND a failing sha256sum left
@@ -40374,12 +40388,6 @@ argo_update_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
-    _upa_installed=$(_cf_installed_version 2>/dev/null || true)
-    # Q4-5: as in install_cloudflared, an unparsable installed binary
-    # is explicitly refused, never silently replaced.
-    if [[ -x "$ABOX_CF_BIN" && -z "$_upa_installed" ]]; then
-        die "$(tr_msg cf_installed_unparsable)"
-    fi
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
     if [[ "$_upa_latest" != "$_upa_eff" ]]; then
@@ -40394,6 +40402,19 @@ argo_update_cloudflared() {
     [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    # G4-01 (arb-B): NEVER execute the installed binary to learn its
+    # version (same defect as install_cloudflared). Identify it
+    # purely from its bytes; an unidentified binary is not trusted
+    # and not executed -- the update proceeds and replaces it with
+    # verified bytes, loudly. (Q4-5's refusal is superseded here
+    # too: an old release and an unparsable binary are
+    # indistinguishable without execution.)
+    if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
+        _upa_installed=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
+    fi
+    if [[ -z "$_upa_installed" && ( -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ) ]]; then
+        msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_upa_latest")${NC}" >&2
+    fi
     # Already at the latest release: register the target in place when it
     # is missing (the same shared register step as cf-register), never
     # reinstall or restart.
@@ -84574,7 +84595,7 @@ PY_SELFTEST_TAR
         arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
         *) echo 'FAIL: cf test arch unsupported'; failures=$((failures + 1)) ;;
     esac
-    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE=''
+    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
     _cf_make_fake_bin() { # $1=path $2=version
         { printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1" || return 1
         chmod 755 "$1" || return 1
@@ -84613,11 +84634,47 @@ PY_SELFTEST_TAR
         fi
         return 1
     }
+    # G4-01 (arb-B): the sha stub is CONTENT-AWARE. The old stub
+    # returned _CF_STUB_SHA for EVERY file, so an unidentified
+    # binary identified as whatever version the stub stood for --
+    # exactly the confusion digest-first identification must end.
+    # Now a file is faked only when its bytes are the release
+    # _CF_STUB_SHA stands for: the served/mirror fixture, a
+    # known-version fixture (its version's trusted digest), or a
+    # path listed in _CF_STUB_SHA_PATHS (Q4-4 round-3 test: a
+    # logging binary whose bytes match no fixture but must identify
+    # as the stubbed version). Anything else hashes for real, so
+    # tampered/unknown bytes stay unidentified.
     sha256sum() {
         if [[ -n "${_CF_STUB_SHA_FAIL:-}" ]]; then return 1; fi
-        if [[ -n "${_CF_STUB_SHA:-}" ]]; then
-            printf '%s  %s\n' "$_CF_STUB_SHA" "${1:-}"
-            return 0
+        if [[ -n "${_CF_STUB_SHA:-}" && -n "${1:-}" && -f "${1:-}" ]]; then
+            if [[ " ${_CF_STUB_SHA_PATHS:-} " == *" ${1:-} "* ]]; then
+                printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                return 0
+            fi
+            local _cf_real='' _cf_serve='' _cf_ver='' _cf_fx='' _cf_t=''
+            _cf_real=$(command sha256sum "$1" 2>/dev/null | awk '{print $1}') || return 1
+            for _cf_serve in ${_CF_STUB_SERVE:-} ${_CF_STUB_MIRROR_SERVE:-}; do
+                if [[ -f "$_cf_serve" ]] && [[ "$(command sha256sum "$_cf_serve" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                    return 0
+                fi
+            done
+            for _cf_ver in $CLOUDFLARED_KNOWN_VERSIONS; do
+                # NOTE: the fixture dir comes from _CF_STUB_FIXTURE_DIR,
+                # NOT $tmp: install_cloudflared declares a `tmp` local
+                # (its staging dir), which shadows the self-test $tmp
+                # under dynamic scoping and would make every fixture
+                # path resolve to /cf-fixture-<ver> (never a match).
+                _cf_fx="${_CF_STUB_FIXTURE_DIR:-}/cf-fixture-$_cf_ver"
+                if [[ -f "$_cf_fx" ]] && [[ "$(command sha256sum "$_cf_fx" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    _cf_t=$(_cf_trusted_sha256 "$_cf_ver" "$SB_ARCH" 2>/dev/null || true)
+                    if [[ -n "$_cf_t" ]]; then
+                        printf '%s  %s\n' "$_cf_t" "$1"
+                        return 0
+                    fi
+                fi
+            done
         fi
         command sha256sum "$@"
     }
@@ -84987,15 +85044,17 @@ PY_SELFTEST_TAR
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    # installed version unparsable: explicitly refused (Q4-5, fail
-    # closed), never silently replaced. The warning is kept as the
-    # refusal message; the binary is left untouched.
+    # G4-01 (arb-B): an unauthenticated installed binary is NEVER
+    # executed; it is replaced by the verified pin release, loudly.
+    # Q4-5's refusal is superseded -- no execution can distinguish
+    # "old release" from "unparsable", and the arbitration fixture
+    # requires the unidentified case to reach the download path.
+    # (Behaviour change for coordinator adjudication: see G4-01.)
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
-    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must refuse'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'Cannot determine'* ]] || { echo 'FAIL: cf install must report an undeterminable installed version'; failures=$((failures + 1)); }
-    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf unparsable refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unauthenticated installed binary with the verified pin'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf install must warn loudly when replacing an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
     # Q4-5: a comparator error must fail closed, never install over
     # the newer binary (the old `|| _cmp=''` read every error as
     # "not a downgrade").
@@ -85050,10 +85109,15 @@ PY_SELFTEST_TAR
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA="$_cf_112_sha"
+    # G4-01 (arb-B): this logging binary's bytes match no fixture,
+    # so the content-aware sha stub needs the explicit path
+    # designation to fake its digest as the 2026.11.2 release.
+    _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
     [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
     [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_PATHS=''
     # Q4-10: an empty trusted digest never equals anything, even when
     # the digest computation itself fails with no output.
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
@@ -85131,7 +85195,7 @@ PY_SELFTEST_TAR
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL
+    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }

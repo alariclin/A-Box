@@ -11244,6 +11244,18 @@ tr_msg() {
         fa:vless_enc_rollback_partial) echo 'بازگشت رمزگذاری بومی ناقص ماند (rollback failed)؛ وضعیت باقی‌مانده: %s' ;;
         zh-tw:vless_enc_rollback_partial) echo '原生加密回滾未完成 (rollback failed)；殘留狀態：%s' ;;
         ja:vless_enc_rollback_partial) echo 'ネイティブ暗号化のロールバックは完了しませんでした (rollback failed)。残りの状態：%s' ;;
+        zh:vless_enc_reg_fail) echo '原生加密启用失败：用户注册表登记失败（%s），已回滚。' ;;
+        en:vless_enc_reg_fail) echo 'Native-encryption enable failed: user registry registration failed (%s); rolled back.' ;;
+        ru:vless_enc_reg_fail) echo 'Не удалось включить нативное шифрование: не удалось зарегистрировать пользователя в реестре (%s); выполнен откат.' ;;
+        fa:vless_enc_reg_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: ثبت کاربر در رجیستری ناموفق بود (%s)؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_fail) echo '原生加密啟用失敗：使用者註冊表登記失敗（%s），已回滾。' ;;
+        ja:vless_enc_reg_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリへの登録に失敗しました（%s）。ロールバックしました。' ;;
+        zh:vless_enc_reg_backup_fail) echo '原生加密启用失败：无法备份用户注册表，已回滚。' ;;
+        en:vless_enc_reg_backup_fail) echo 'Native-encryption enable failed: could not back up the user registries; rolled back.' ;;
+        ru:vless_enc_reg_backup_fail) echo 'Не удалось включить нативное шифрование: не удалось создать резервную копию реестра пользователей; выполнен откат.' ;;
+        fa:vless_enc_reg_backup_fail) echo 'فعال‌سازی رمزگذاری بومی ناموفق بود: تهیه نسخه پشتیبان از رجیستری کاربران ممکن نشد؛ بازگشت انجام شد.' ;;
+        zh-tw:vless_enc_reg_backup_fail) echo '原生加密啟用失敗：無法備份使用者註冊表，已回滾。' ;;
+        ja:vless_enc_reg_backup_fail) echo 'ネイティブ暗号化の有効化に失敗しました：ユーザーレジストリをバックアップできませんでした。ロールバックしました。' ;;
         zh:vless_enc_disabled) echo '原生加密已停用：加密入站已删除，密钥对已保留（可随时重新启用），兼容链接不受影响。' ;;
         en:vless_enc_disabled) echo 'Native encryption disabled: the encrypted inbounds were removed, the key pair is kept (re-enable any time), and the compatible links are unaffected.' ;;
         ru:vless_enc_disabled) echo 'Нативное шифрование отключено: зашифрованные inbound удалены, пара ключей сохранена (можно включить снова в любой момент), совместимые ссылки не затронуты.' ;;
@@ -33371,6 +33383,324 @@ _vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
     return 0
 }
 
+# F-S1-02: snapshot / restore the ENC user registries around the
+# registry step of vless_enc_enable. users_reg_ensure OVERWRITES a
+# pre-existing registry (merge adopts the new live secret), so a
+# failed enable that only rolls the live config back leaves the
+# registry holding the failed attempt's credentials -- a dangling
+# entry once the config rollback removes the inbound. Snapshot the
+# pre-attempt bytes; restore them on any failure after the registry
+# step, and remove a registry the attempt created from nothing.
+# $1 = snapshot dir (must exist), $2... = tags. rc 1 on any failure.
+# A tag whose registry is absent gets an .absent marker, so restore
+# can tell "confirmed absent" from "could not be backed up". The
+# .sync-pending sidecar is snapshotted with its registry. Anything
+# that is not a regular file (directory, fifo, symlink) at a registry
+# or sidecar path -- or a symlinked registry directory -- fails the
+# snapshot closed instead of being silently treated as absent. A
+# parent directory that cannot even be read proves nothing about
+# absence either (a transient EACCES must fail, never be recorded
+# as .absent: a later restore would delete a registry that was
+# there all along); absence is established with a C-locale stat
+# (_vless_enc_reg_absent), which trusts only stat's exit status
+# (0 = exists) and the ENOENT message, anchored on stat's own error
+# prefix -- every other failure means existence is unknown. Directory components are split with
+# ${var%/*}, never $(dirname): command substitution strips a
+# trailing newline that may legitimately end a directory name;
+# trailing slashes and trailing "/." components are stripped so
+# [[ -L ]] tests the link itself, and an empty split means "/".
+# A trailing "/.." is refused outright: [[ -L ]] on such a path
+# tests the parent directory, not the link.
+# rc 0 = the path is positively absent; rc 1 = it exists, is
+# inaccessible, or absence cannot be established (e.g. no stat
+# binary). Only two facts are trusted: stat's EXIT STATUS (0 means
+# the path exists, whatever stderr says -- a loader warning on stderr
+# must not be misread as absence) and, on failure, the C-locale
+# ENOENT message "No such file or directory". Every other failure
+# (EACCES, EIO, ENOTDIR, ...) means existence is unknown and must
+# fail closed -- never record .absent. The errno string is matched,
+# never the pathname: a directory literally named "Permission
+# denied" puts those words into an ENOENT diagnostic, and that must
+# still count as absent. `stat` is already used elsewhere in this
+# codebase (src/01-bootstrap.sh); GNU and BusyBox both report ENOENT
+# with that exact substring under LC_ALL=C.
+_vless_enc_reg_absent() { # $1=path
+    local _err='' _rc=0 _last=''
+    command -v stat >/dev/null 2>&1 || return 1
+    _err=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null) || _rc=$?
+    [[ "$_rc" == 0 ]] && return 1
+    # Match the LAST line only, anchored on stat's own error prefix:
+    # a loader failure (or a pathname) can contain the same words,
+    # but only stat itself reports "stat: cannot stat" (GNU) or
+    # "stat: can't stat" (BusyBox) as the final line.
+    _last=${_err##*$'\n'}
+    if [[ "$_last" == 'stat: cannot stat'*'No such file or directory' ]] \
+        || [[ "$_last" == 'stat: can'"'"'t stat'*'No such file or directory' ]]; then
+        return 0
+    fi
+    return 1
+}
+
+_vless_enc_reg_snapshot() { # $1=dir $2...=tags
+    local _dir="$1"; shift
+    local _t='' _reg='' _sc='' _udir=''
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    for _t in "$@"; do
+        _reg=$(users_reg_file xray "$_t" 2>/dev/null) || return 1
+        [[ "$_reg" == */* ]] || return 1
+        _udir="${_reg%/*}"
+        while [[ "$_udir" != "/" ]]; do
+            case "$_udir" in
+                */) _udir="${_udir%/}" ;;
+                */.) _udir="${_udir%/.}" ;;
+                *) break ;;
+            esac
+        done
+        [[ -n "$_udir" ]] || _udir='/'
+        [[ "$_udir" != *'/..' ]] || return 1
+        [[ ! -L "$_udir" ]] || return 1
+        [[ ! -L "$_reg" ]] || return 1
+        _sc="$_reg.sync-pending"
+        [[ ! -L "$_sc" ]] || return 1
+        if [[ -f "$_reg" ]]; then
+            cp -a -- "$_reg" "$_dir/$_t.json" || return 1
+        elif [[ -e "$_reg" ]]; then
+            return 1
+        else
+            # -e is false for both "missing" and "inaccessible": only
+            # a C-locale stat can tell ENOENT (genuinely absent) from
+            # EACCES (unknown -- must fail, never record .absent).
+            _vless_enc_reg_absent "$_reg" || return 1
+            : > "$_dir/$_t.absent" || return 1
+        fi
+        if [[ -f "$_sc" ]]; then
+            cp -a -- "$_sc" "$_dir/$_t.sync-pending" || return 1
+        elif [[ -e "$_sc" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Atomic single-file restore: $1 = snapshot file, $2 = live path.
+# Verify that the file at $2 holds the snapshot bytes ($1) with the
+# snapshot mode. Content and mode are both read through a single
+# open fd, so no swap between the checks can make cmp read one file
+# and the mode come from another (plain stat on a /proc fd link
+# reports the proc entry, not the target -- only stat -L follows
+# the link to the target's mode). The content is compared twice,
+# once before and once after the mode comparison, so an in-place
+# overwrite between the two reads is caught. A mode mismatch fails
+# closed: the restore never chmods a file whose identity is
+# uncertain, and a filesystem that cannot hold the snapshot mode
+# (e.g. a fixed-mode CIFS mount) cannot hold a live secret either.
+# rc 0 = verified, rc 1 = failed, rc 2 = cannot verify (/proc
+# unavailable, or the fd link is missing -- e.g. a PID namespace
+# whose procfs belongs to another namespace -- so the caller falls
+# back to pathname checks). The opened object must be a regular
+# file (a FIFO swapped in before the open is rejected). Residual
+# window: a swap after the final cmp, in the single statement before
+# the caller returns, is undetectable in bash; the users directory
+# is trusted storage, and an actor with write access there already
+# owns the registries outright. The open, the checks and the read
+# all run in a subshell, so the fd can neither leak nor redirect the
+# caller's stderr (a bare exec with a redirection would persist it).
+_vless_enc_reg_verify_fd() { # $1=src $2=dest
+    local _src="$1" _dest="$2"
+    [[ -f "$_dest" && ! -L "$_dest" ]] || return 1
+    [[ -d /proc/$BASHPID/fd ]] || return 2
+    ( { exec {_vfd}<"$_dest"; } 2>/dev/null || exit 1
+      [[ -e "/proc/$BASHPID/fd/$_vfd" ]] || exit 2
+      [[ -f "/proc/$BASHPID/fd/$_vfd" ]] || exit 1
+      [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
+      cmp -s -- "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      _vmode=$(LC_ALL=C stat -L -c %a -- "/proc/$BASHPID/fd/$_vfd" 2>/dev/null) || exit 1
+      _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || exit 1
+      [[ -n "$_vmode" && "$_vmode" == "$_smode" ]] || exit 1
+      [[ "/proc/$BASHPID/fd/$_vfd" -ef "$_dest" ]] || exit 1
+      [[ ! -L "$_dest" ]] || exit 1
+      cmp -s -- "$_src" "/proc/$BASHPID/fd/$_vfd" || exit 1
+      exit 0 )
+}
+
+# The live file is replaced by rename, never truncated in place, so
+# a failed copy (e.g. ENOSPC) leaves the previous bytes intact. The
+# snapshot's mode is preserved (cp -a): a 0640 registry stays 0640.
+# A symlink, directory, or other non-regular object at the live path
+# is refused without touching it. The rename is verified by
+# _vless_enc_reg_verify_fd (fd-pinned content + mode); without /proc
+# it falls back to pathname checks with a final re-verification
+# before success. Cleanup of our own temp file goes through
+# _vless_enc_reg_rm_tmp, which is bound to the checked directory by
+# an open fd, so a pathname swap cannot redirect the removal.
+_vless_enc_reg_restore_file() { # $1=src $2=dest
+    local _src="$1" _dest="$2" _dir='' _tmp='' _tmpbase='' _di='' _smode='' _dmode='' _vrc=''
+    [[ -f "$_src" && ! -L "$_src" ]] || return 1
+    [[ ! -L "$_dest" ]] || return 1
+    if [[ -e "$_dest" && ! -f "$_dest" ]]; then return 1; fi
+    [[ "$_dest" == */* ]] || return 1
+    _dir="${_dest%/*}"
+    while [[ "$_dir" != "/" ]]; do
+        case "$_dir" in
+            */) _dir="${_dir%/}" ;;
+            */.) _dir="${_dir%/.}" ;;
+            *) break ;;
+        esac
+    done
+    [[ -n "$_dir" ]] || _dir='/'
+    [[ "$_dir" != *'/..' ]] || return 1
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    _tmp=$(mktemp "$_dir/.reg-restore.XXXXXX") || return 1
+    _tmpbase="${_tmp##*/}"
+    if ! cp -a -- "$_src" "$_tmp"; then rm -f -- "$_tmp"; return 1; fi
+    if ! mv -f -- "$_tmp" "$_dest"; then rm -f -- "$_tmp"; return 1; fi
+    _vless_enc_reg_verify_fd "$_src" "$_dest"; _vrc=$?
+    if [[ "$_vrc" == 0 ]]; then return 0; fi
+    if [[ "$_vrc" == 2 ]]; then
+        # /proc is unavailable: fall back to pathname checks. Content
+        # and identity are sampled separately here, so a swap between
+        # two observations can still fool this path -- it exists only
+        # for systems without /proc (all supported systems are Linux
+        # with /proc). A mode mismatch fails closed (see the helper).
+        if [[ -f "$_dest" && ! -L "$_dest" ]]; then
+            _di=$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null) || _di=''
+            if [[ -n "$_di" ]] && cmp -s -- "$_src" "$_dest" \
+                && [[ -f "$_dest" && ! -L "$_dest" ]] \
+                && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
+                _smode=$(LC_ALL=C stat -c %a -- "$_src" 2>/dev/null) || _smode=''
+                _dmode=$(LC_ALL=C stat -c %a -- "$_dest" 2>/dev/null) || _dmode=''
+                if [[ -n "$_smode" && "$_smode" == "$_dmode" ]] \
+                    && cmp -s -- "$_src" "$_dest" \
+                    && [[ -f "$_dest" && ! -L "$_dest" ]] \
+                    && [[ "$(LC_ALL=C stat -c '%d:%i' -- "$_dest" 2>/dev/null)" == "$_di" ]]; then
+                    return 0
+                fi
+            fi
+        fi
+    fi
+    _vless_enc_reg_rm_tmp "$_dest" "$_tmpbase"
+    return 1
+}
+
+# Remove our own temp file from inside a directory at $1, bound to the
+# directory we checked: the removal goes through an fd opened on that
+# directory, and [[ -ef ]] re-verifies (after the open) that the fd
+# still refers to the same object as the pathname, so a symlink
+# swapped in between the check and the rm cannot redirect it into
+# somebody else's directory. (stat %d:%i on a /proc fd link reports
+# the proc entry, not the target -- -ef is the reliable identity
+# test here; /proc/self/fd would resolve in the rm child, so the
+# shell's own /proc/$BASHPID/fd is used.) The open, the -ef
+# re-check and the removal all run in a subshell, so the fd can
+# neither leak (subshell exit closes it, however the subshell is
+# left) nor redirect the caller's stderr (a bare exec with a
+# redirection would persist it in the calling shell). Any failure
+# leaves the temp file in place -- the restore still reports failure
+# and the snapshot is kept. No-op when /proc is unavailable.
+# Residual windows, documented: a swap between the [[ -L ]]
+# pre-check and the open itself (a single open call) is
+# undetectable in bash; a FIFO swapped in during that same gap
+# would block the open (the pre-check already excludes a FIFO
+# present at check time); and the fd pins the directory, not the
+# entry -- a replacement file planted under the same mktemp-random
+# basename after -ef would be unlinked instead of our temp, which
+# is the attacker's own file and gains them nothing.
+_vless_enc_reg_rm_tmp() { # $1=dest-dir $2=tmpbase
+    local _dest="$1" _tmpbase="$2"
+    [[ -n "$_tmpbase" ]] || return 0
+    [[ -d "$_dest" && ! -L "$_dest" ]] || return 0
+    ( { exec {_dfd}<"$_dest"; } 2>/dev/null || exit 1
+      [[ -d "/proc/$BASHPID/fd/$_dfd" ]] || exit 0
+      [[ "/proc/$BASHPID/fd/$_dfd" -ef "$_dest" ]] || exit 0
+      rm -f -- "/proc/$BASHPID/fd/$_dfd/$_tmpbase" 2>/dev/null || true ) || true
+    return 0
+}
+
+# Restore one tag's sidecar from the snapshot: a snapshotted sidecar
+# is put back; a sidecar that appeared during the attempt is removed.
+# A backup entry that is present but unusable (non-regular object)
+# is a failure, never proof of original absence: the live sidecar is
+# left alone. $1 = snapshot dir, $2 = tag. rc 1 on any failure.
+_vless_enc_reg_restore_sidecar() { # $1=dir $2=tag
+    local _dir="$1" _t="$2" _sc=''
+    _sc=$(users_reg_file xray "$_t" 2>/dev/null) || return 1
+    _sc="$_sc.sync-pending"
+    if [[ -f "$_dir/$_t.sync-pending" && ! -L "$_dir/$_t.sync-pending" ]]; then
+        _vless_enc_reg_restore_file "$_dir/$_t.sync-pending" "$_sc" || return 1
+    elif [[ -e "$_dir/$_t.sync-pending" || -L "$_dir/$_t.sync-pending" ]]; then
+        return 1
+    elif [[ -L "$_sc" || -f "$_sc" ]]; then
+        rm -f -- "$_sc" || return 1
+    elif [[ -e "$_sc" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# $1 = snapshot dir, $2... = tags. Restores each tag's pre-attempt
+# registry bytes when a snapshot exists; removes a registry the
+# attempt created when the snapshot records it as absent. A tag with
+# no usable snapshot record at all -- or with contradictory records
+# (both a snapshot file and an .absent marker) -- is left untouched
+# and reported as a failure. The sidecar is handled only when the
+# registry step for that tag succeeded: its marker belongs to the
+# live state, and deleting it while the registry itself was not
+# restored would destroy state the retained snapshot does not hold.
+# Returns 1 if any tag could not be restored / removed (the caller
+# reports it as rollback residue and KEEPS the snapshot dir for
+# manual recovery).
+_vless_enc_reg_restore() { # $1=dir $2...=tags
+    local _dir="$1"; shift
+    local _t='' _reg='' _udir='' _rc=0 _tag_ok=1
+    [[ -n "$_dir" && -d "$_dir" && ! -L "$_dir" ]] || return 1
+    for _t in "$@"; do
+        _tag_ok=1
+        _reg=$(users_reg_file xray "$_t" 2>/dev/null) || { _rc=1; continue; }
+        [[ "$_reg" == */* ]] || { _rc=1; continue; }
+        _udir="${_reg%/*}"
+        while [[ "$_udir" != "/" ]]; do
+            case "$_udir" in
+                */) _udir="${_udir%/}" ;;
+                */.) _udir="${_udir%/.}" ;;
+                *) break ;;
+            esac
+        done
+        [[ -n "$_udir" ]] || _udir='/'
+        if [[ "$_udir" == *'/..' ]]; then _rc=1; continue; fi
+        if [[ -L "$_udir" ]]; then _rc=1; continue; fi
+        if [[ -f "$_dir/$_t.json" && ! -L "$_dir/$_t.json" ]]; then
+            if [[ -e "$_dir/$_t.absent" || -L "$_dir/$_t.absent" ]]; then
+                # Contradictory records: trust neither, touch nothing.
+                _rc=1; continue
+            fi
+            _vless_enc_reg_restore_file "$_dir/$_t.json" "$_reg" || _tag_ok=0
+        elif [[ -f "$_dir/$_t.absent" && ! -L "$_dir/$_t.absent" ]]; then
+            # Registry absent at snapshot: remove only a regular file
+            # the attempt created; anything else is left alone. When
+            # nothing is found at the path, absence must be positive
+            # (a raced-in file or an inaccessible path fails closed).
+            if [[ -f "$_reg" && ! -L "$_reg" ]]; then
+                rm -f -- "$_reg" || _tag_ok=0
+            elif [[ -e "$_reg" || -L "$_reg" ]]; then
+                _tag_ok=0
+            elif ! _vless_enc_reg_absent "$_reg"; then
+                _tag_ok=0
+            fi
+        else
+            # No usable record of the pre-attempt state (unexpected
+            # object at the snapshot path, or a snapshot that never
+            # ran for this tag): touch nothing, report failure.
+            _rc=1; continue
+        fi
+        if (( _tag_ok == 1 )); then
+            _vless_enc_reg_restore_sidecar "$_dir" "$_t" || _rc=1
+        else
+            _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
 # Enable the opt-in: pair + ports + live-config merge + firewall +
 # .env flag + registries + subscription refresh. Prints the enabled
 # ENC port(s) and the Xray-only note. rc 0 = enabled, rc 1 = failed (the
@@ -33446,11 +33776,54 @@ vless_enc_enable() {
     env_set_value VLESS_ENC_XHTTP_PORT "${VLESS_ENC_XHTTP_PORT:-}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
     # Adopt the new inbounds into the user registries and refresh the
     # subscription export so the ENC links are issued.
+    # F-S1-02: register ONLY the legs actually built (the _has_* guards,
+    # like the readiness/firewall steps above): a default ALL deploy has
+    # no XHTTP leg, so an unconditional xhttp-enc ensure always failed
+    # and rolled the whole enable back. Snapshot the registries first:
+    # users_reg_ensure overwrites a pre-existing registry, so a later
+    # failure must restore the pre-attempt bytes, not leave the failed
+    # attempt's credentials behind as a dangling entry. A registry
+    # failure is reported by name (never swallowed): the helper's own
+    # diagnostics are no longer redirected to /dev/null. Diagnostics
+    # are printed AFTER the rollback runs, so no message can claim a
+    # rollback that has not happened yet. A failed registry restore
+    # keeps the snapshot dir and names it, instead of deleting the
+    # only recovery copy. Only tags this attempt actually tried are
+    # restored: a tag never attempted must be left alone.
+    local -a _reg_tags=()
+    (( _has_vision_enc == 1 )) && _reg_tags+=('vision-enc')
+    (( _has_xhttp_enc == 1 )) && _reg_tags+=('xhttp-enc')
+    local _reg_bak_dir='' _reg_restore_ok=1
+    _reg_bak_dir=$(mktemp -d /tmp/A-Box-vless-enc-reg.XXXXXX) || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; msg "${RED}$(tr_msg vless_enc_reg_backup_fail)${NC}"; return 1; }
+    _vless_enc_reg_snapshot "$_reg_bak_dir" "${_reg_tags[@]}" || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; rm -rf -- "$_reg_bak_dir"; msg "${RED}$(tr_msg vless_enc_reg_backup_fail)${NC}"; return 1; }
     local _t=''
-    for _t in vision-enc xhttp-enc; do
-        users_reg_ensure xray "$_t" >/dev/null 2>&1 || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    local -a _attempted_tags=()
+    for _t in "${_reg_tags[@]}"; do
+        _attempted_tags+=("$_t")
+        if ! users_reg_ensure xray "$_t"; then
+            _reg_restore_ok=1
+            _vless_enc_reg_restore "$_reg_bak_dir" "${_attempted_tags[@]}" || _reg_restore_ok=0
+            _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"
+            if (( _reg_restore_ok == 1 )); then
+                rm -rf -- "$_reg_bak_dir"
+            else
+                msg "${RED}$(tprintf vless_enc_rollback_partial "user registry not restored; snapshot kept at $_reg_bak_dir")${NC}"
+            fi
+            msg "${RED}$(tprintf vless_enc_reg_fail "$_t")${NC}"
+            return 1
+        fi
     done
-    refresh_subscription_after_deploy || { _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"; return 1; }
+    refresh_subscription_after_deploy || {
+        _reg_restore_ok=1
+        _vless_enc_reg_restore "$_reg_bak_dir" "${_reg_tags[@]}" || _reg_restore_ok=0
+        _vless_enc_rollback_enable "$_enc_bak" "${_allowed_ports[@]:-}"
+        if (( _reg_restore_ok == 1 )); then
+            rm -rf -- "$_reg_bak_dir"
+        else
+            msg "${RED}$(tprintf vless_enc_rollback_partial "user registry not restored; snapshot kept at $_reg_bak_dir")${NC}"
+        fi
+        return 1
+    }
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -33467,6 +33840,7 @@ vless_enc_enable() {
         msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
     fi
     rm -f -- "$_enc_bak"
+    rm -rf -- "$_reg_bak_dir"
     return 0
 }
 
@@ -85652,6 +86026,60 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "$_enc_new_nobak" && "$_enc_new_nobak" == *'/tmp/A-Box-xray-enc-bak.TEST'* && "$_enc_new_nobak" != *'kept at'* ]] || { echo "FAIL: vless_enc_rollback_no_backup must render in $_enc_new_lang without claiming a copy was kept"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_partial" && "$_enc_new_partial" == *'port 41200 remains'* ]] || { echo "FAIL: vless_enc_rollback_partial must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
+    # F-S1-02: the registry-failure diagnostics render in all six
+    # languages; the enable path registers only the legs actually built
+    # and restores only the tags it attempted; and the registry
+    # snapshot/restore helpers round-trip exactly (pre-existing bytes
+    # restored, attempt-created registry removed, 0640 mode kept,
+    # sidecars restored, directory-at-path refused).
+    local _enc_reg_lang='' _enc_reg_fail='' _enc_reg_bakfail=''
+    for _enc_reg_lang in zh en ru fa zh-tw ja; do
+        _enc_reg_fail=$(ABOX_LANG="$_enc_reg_lang" tprintf vless_enc_reg_fail vision-enc 2>/dev/null)
+        [[ -n "$_enc_reg_fail" && "$_enc_reg_fail" == *'vision-enc'* ]] || { echo "FAIL: vless_enc_reg_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+        _enc_reg_bakfail=$(ABOX_LANG="$_enc_reg_lang" tr_msg vless_enc_reg_backup_fail 2>/dev/null)
+        [[ -n "$_enc_reg_bakfail" ]] || { echo "FAIL: vless_enc_reg_backup_fail must render in $_enc_reg_lang"; failures=$((failures + 1)); }
+    done
+    grep -Fq 'for _t in "${_reg_tags[@]}"; do' "$source_body_file" || { echo 'FAIL: vless_enc_enable must register only the legs actually built'; failures=$((failures + 1)); }
+    grep -Fq 'for _t in vision-enc xhttp-enc; do' "$source_body_file" && { echo 'FAIL: unconditional two-leg registry loop must be gone'; failures=$((failures + 1)); }
+    grep -Fq '_vless_enc_reg_restore "$_reg_bak_dir" "${_attempted_tags[@]}"' "$source_body_file" || { echo 'FAIL: loop-failure restore must cover only the tags actually attempted'; failures=$((failures + 1)); }
+    local _enc_snap_dir="$tmp/enc-reg-snap"
+    mkdir -p "$_enc_snap_dir" || { echo 'FAIL: F-S1-02 snapshot dir must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 must snapshot the pre-attempt registry'; failures=$((failures + 1)); }
+    chmod 640 -- "$ABOX_USERS_DIR/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 fixture must set 0640 on the registry'; failures=$((failures + 1)); }
+    printf '%s' '{"steps": ["vision-before"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"steps": ["xhttp-orphan"]}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_snapshot must snapshot the ENC registries'; failures=$((failures + 1)); }
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "22222222-2222-4222-8222-222222222222"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s' '{"steps": ["vision-mutated"]}' > "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending"
+    printf '%s' '{"core": "xray", "tag": "xhttp-enc", "protocol": "vless", "server_secret": "", "users": []}' > "$ABOX_USERS_DIR/xray__xhttp-enc.json"
+    _vless_enc_reg_restore "$_enc_snap_dir" vision-enc xhttp-enc || { echo 'FAIL: _vless_enc_reg_restore must restore the ENC registries'; failures=$((failures + 1)); }
+    cmp -s -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-before.json" || { echo 'FAIL: F-S1-02 restore must return the registry to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ "$(stat -c %a "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null)" == '640' ]] || { echo 'FAIL: F-S1-02 restore must keep the pre-existing 0640 mode'; failures=$((failures + 1)); }
+    # F-S1-02 v7: fd-pinned verification accepts the restored registry.
+    ( _vless_enc_reg_verify_fd "$_enc_snap_dir/vision-enc.json" "$ABOX_USERS_DIR/xray__vision-enc.json" ) || { echo 'FAIL: _vless_enc_reg_verify_fd must accept the restored registry'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["vision-before"]}' ]] || { echo 'FAIL: F-S1-02 restore must return the sidecar to its pre-attempt bytes'; failures=$((failures + 1)); }
+    [[ ! -e "$ABOX_USERS_DIR/xray__xhttp-enc.json" ]] || { echo 'FAIL: F-S1-02 restore must remove a registry created by the failed attempt'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending" 2>/dev/null)" == '{"steps": ["xhttp-orphan"]}' ]] || { echo 'FAIL: F-S1-02 restore must keep a pre-existing orphan sidecar'; failures=$((failures + 1)); }
+    local _enc_dir_users="$tmp/enc-users-dir"
+    mkdir -p "$_enc_dir_users/xray__vision-enc.json" || { echo 'FAIL: F-S1-02 dir fixture must be creatable'; failures=$((failures + 1)); }
+    ( ABOX_USERS_DIR="$_enc_dir_users" _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a directory at the registry pathname'; failures=$((failures + 1)); }
+    local _enc_contra_dir="$tmp/enc-reg-contra"
+    mkdir -p "$_enc_contra_dir" || { echo 'FAIL: F-S1-02 contra fixture must be creatable'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$_enc_contra_dir/vision-enc.json" || { echo 'FAIL: F-S1-02 contra fixture must copy the registry'; failures=$((failures + 1)); }
+    : > "$_enc_contra_dir/vision-enc.absent" || { echo 'FAIL: F-S1-02 contra fixture must write the marker'; failures=$((failures + 1)); }
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
+    printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    ( _vless_enc_reg_restore "$_enc_contra_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_restore must refuse contradictory snapshot records'; failures=$((failures + 1)); }
+    cmp -s -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
+    # F-S1-02 v5: absence proof trusts stat exit status + ENOENT only.
+    ( _vless_enc_reg_absent "$ABOX_USERS_DIR/xray__vision-enc.json" ) && { echo 'FAIL: _vless_enc_reg_absent must report an existing registry as present'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a missing registry as absent'; failures=$((failures + 1)); }
+    ( _vless_enc_reg_absent "$tmp/enc-reg-no-such-dir/x.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a registry under a missing dir as absent'; failures=$((failures + 1)); }
+    # F-S1-02 v6: a trailing "/.." in the registry dir is refused.
+    ( ABOX_USERS_DIR="$ABOX_USERS_DIR/child/.." _vless_enc_reg_snapshot "$_enc_snap_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_snapshot must refuse a trailing /.. registry dir'; failures=$((failures + 1)); }
+    cp -a -- "$tmp/enc-reg-before.json" "$ABOX_USERS_DIR/xray__vision-enc.json"
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json.sync-pending" "$ABOX_USERS_DIR/xray__xhttp-enc.json.sync-pending"
+    chmod 600 -- "$ABOX_USERS_DIR/xray__vision-enc.json" 2>/dev/null || true
     # Vision-only live config builds exactly one ENC inbound.
     jq 'del(.inbounds[] | select(.tag == "xhttp"))' "$tmp/xray/config-enc.json" > "$tmp/xray/config-vision-only.json" 2>/dev/null || { echo 'FAIL: fixture must build a Vision-only config'; failures=$((failures + 1)); }
     local _enc_vision_only=''

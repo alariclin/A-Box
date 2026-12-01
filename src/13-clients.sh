@@ -2416,10 +2416,84 @@ ota_local_sha_matches() {
     [[ -n "$_local" && "$_local" == "$_sha" ]]
 }
 
+# G10a-05: OTA transaction record. update_script publishes two files
+# from one pinned commit -- the script and the SNI candidate cache --
+# and a signal between the two publishes used to leave a
+# new-generation cache with the old-generation script, with nothing
+# recording the split. The record below is written BEFORE the script
+# swap (the commit point): the marker names the old and new script
+# generations, and the pending SNI copy is the normalized cache the
+# new script belongs with. Both live under $ABOX_DIR (durable across
+# reboots, unlike the /tmp snapshots) and are installed atomically.
+# ota_resume_pending_update resolves a record left behind: script
+# still old -> the swap never committed, discard it (the cache was
+# never published); script already new -> complete the SNI publish;
+# anything else -> report and keep the record for manual handling.
+# The recovery is idempotent, so a record that cannot be cleared is
+# safe to retry at the next startup.
+ota_write_transaction_record() {
+    local sni_normalized="$1" new_sha="$2" old_sha='' tmp_marker=''
+    local marker="$ABOX_DIR/.ota-transaction" pending="$ABOX_DIR/.ota-pending-sni"
+    [[ -n "$new_sha" && "$new_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    old_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}') || return 1
+    [[ "$old_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    # Pending SNI first, marker second: the marker is what makes the
+    # record exist, so a kill between the two leaves only an orphaned
+    # pending file, which the resume step drops.
+    install_file_atomically "$sni_normalized" "$pending" 600 || return 1
+    tmp_marker=$(umask 077; mktemp /tmp/A-Box-ota-transaction.XXXXXX) || { rm -f -- "$pending"; return 1; }
+    printf 'old_script_sha=%s\nnew_script_sha=%s\n' "$old_sha" "$new_sha" > "$tmp_marker" || { rm -f -- "$tmp_marker" "$pending"; return 1; }
+    install_file_atomically "$tmp_marker" "$marker" 600 || { rm -f -- "$tmp_marker" "$pending"; return 1; }
+    rm -f -- "$tmp_marker"
+    return 0
+}
+
+ota_clear_transaction_record() {
+    rm -f -- "$ABOX_DIR/.ota-transaction" "$ABOX_DIR/.ota-pending-sni" 2>/dev/null || true
+    return 0
+}
+
+ota_resume_pending_update() {
+    # Runs under the runtime lock (enter_runtime, update_script entry).
+    # Never dies: an unresolvable record is reported and left for
+    # manual handling; startup continues.
+    local marker="$ABOX_DIR/.ota-transaction" pending="$ABOX_DIR/.ota-pending-sni"
+    local old_sha='' new_sha='' cur_sha=''
+    if [[ ! -f "$marker" || -L "$marker" ]]; then
+        [[ -e "$pending" || -L "$pending" ]] && rm -f -- "$pending"
+        return 0
+    fi
+    old_sha=$(grep '^old_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
+    new_sha=$(grep '^new_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
+    if [[ ! "$old_sha" =~ ^[0-9a-f]{64}$ || ! "$new_sha" =~ ^[0-9a-f]{64}$ || ! -f "$pending" || -L "$pending" ]]; then
+        msg "${RED}[!] Interrupted OTA update left an unreadable transaction record ($marker); the SNI cache was not touched. Remove it by hand after checking the script and SNI cache generations.${NC}" >&2
+        return 1
+    fi
+    cur_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}')
+    if [[ "$cur_sha" == "$new_sha" ]]; then
+        if sni_store_candidate_cache "$pending"; then
+            ota_clear_transaction_record
+            msg "${GREEN}[*] Interrupted OTA update resumed: the SNI cache for the new script generation was published.${NC}"
+            return 0
+        fi
+        msg "${RED}[!] Interrupted OTA update could not publish its SNI cache; the transaction record was kept and will be retried at the next startup.${NC}" >&2
+        return 1
+    elif [[ "$cur_sha" == "$old_sha" ]]; then
+        ota_clear_transaction_record
+        return 0
+    fi
+    msg "${RED}[!] Interrupted OTA update left a script matching neither the old nor the new generation; the transaction record ($marker) was kept for manual handling.${NC}" >&2
+    return 1
+}
+
 update_script() {
     clear
+    # G10a-05: resolve any OTA interrupted by a signal before
+    # downloading anything new; a stale record is superseded by the
+    # fresh update below in any case.
+    ota_resume_pending_update || true
     local OTA_URL OTA_SNI_URL tmp_update tmp_sni_download tmp_sni_normalized tmp_old_script='' tmp_old_sni_cache=''
-    local sni_cache old_cache_exists=0 sha script_restore_ok=1 cache_restore_ok=1
+    local sni_cache old_cache_exists=0 sha script_restore_ok=1
     OTA_URL=$(resolve_abox_main_commit_url) || die "$(tr_msg update_script_resolve_main_commit_failed)"
     [[ "$OTA_URL" =~ ^https://raw\.githubusercontent\.com/alariclin/A-Box/[0-9a-f]{40}/install\.sh$ ]] || die "$(tr_msg update_script_ota_url_not_immutable)"
     OTA_SNI_URL="${OTA_URL%/install.sh}/data/sni-candidates.txt"
@@ -2512,32 +2586,55 @@ update_script() {
         old_cache_exists=1
     fi
 
-    if ! sni_store_candidate_cache "$tmp_sni_normalized"; then
+    # G10a-05: the script swap is the commit point and the SNI cache
+    # is published only after it. The durable transaction record is
+    # written first (marker + pending SNI under $ABOX_DIR): a signal
+    # during the swap leaves the old script with the old cache (the
+    # update simply did not happen) and a record the next
+    # lock-holding startup resumes; a signal after the swap leaves
+    # the new script with the old cache and the same record, which
+    # the resume step completes by publishing the pending SNI. The
+    # old /tmp snapshots below are still used by the explicit-failure
+    # rollbacks; the SNI snapshot is no longer restored anywhere
+    # because the cache is never published before the swap, and
+    # sni_store_candidate_cache itself is atomic (a failed publish
+    # leaves the old cache intact).
+    if ! ota_write_transaction_record "$tmp_sni_normalized" "$sha"; then
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-        die "$(tr_msg update_script_commit_sni_cache_failed)"
+        die "OTA transaction record could not be written; the script and SNI cache were not changed."
     fi
     if ! install_binary_atomically "$tmp_update" "$ABOX_DIR/A-Box.sh"; then
-        restore_sni_candidate_cache_snapshot "$tmp_old_sni_cache" "$old_cache_exists" || cache_restore_ok=0
-        if (( cache_restore_ok == 1 )); then
-            rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-            die "$(tr_msg update_script_atomic_write_failed_rolled_back)"
-        fi
-        # U226: incomplete rollback keeps the snapshots for manual
-        # recovery (only the throwaway downloads are removed here).
-        rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized"
-        die "$(tr_msg update_script_atomic_write_failed_rollback_incomplete)"
+        ota_clear_transaction_record
+        rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
+        die "Atomic writing of the OTA script failed; the old script was retained and the SNI cache was not changed."
     fi
     if ! validate_abox_script_file "$ABOX_DIR/A-Box.sh" "$(tr_msg ss2_ctx_persisted)"; then
         rollback_binary_install "$ABOX_DIR/A-Box.sh" "$tmp_old_script" || script_restore_ok=0
-        restore_sni_candidate_cache_snapshot "$tmp_old_sni_cache" "$old_cache_exists" || cache_restore_ok=0
-        if (( script_restore_ok == 1 && cache_restore_ok == 1 )); then
+        if (( script_restore_ok == 1 )); then
+            ota_clear_transaction_record
             rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-            die "$(tr_msg update_script_persist_verify_failed_restored)"
+            die "OTA persistence verification failed; the old script was restored and the SNI cache was not changed."
         fi
-        # U226: incomplete rollback keeps the snapshots for manual recovery.
+        # U226: incomplete rollback keeps the snapshots for manual
+        # recovery -- and the transaction record, so the next startup
+        # can still complete the SNI publish for the new script.
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized"
-        die "$(tr_msg update_script_persist_verify_failed_rollback_incomplete)"
+        die "OTA persistence verification failed and the old script could not be restored; the interrupted-update record is retained under $ABOX_DIR/.ota-transaction and will be resumed at the next startup. Check A-Box.sh first."
     fi
+    if ! sni_store_candidate_cache "$tmp_sni_normalized"; then
+        rollback_binary_install "$ABOX_DIR/A-Box.sh" "$tmp_old_script" || script_restore_ok=0
+        if (( script_restore_ok == 1 )); then
+            ota_clear_transaction_record
+            rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
+            die "Cannot safely commit the SNI data cache from the same commit as the OTA update; the old script was restored and the SNI cache was not changed."
+        fi
+        # U226: incomplete rollback keeps the snapshots for manual
+        # recovery -- and the transaction record, so the next startup
+        # can still complete the SNI publish for the new script.
+        rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized"
+        die "Cannot safely commit the SNI data cache from the same commit as the OTA update, and the old script could not be restored; the interrupted-update record is retained under $ABOX_DIR/.ota-transaction and will be resumed at the next startup. Check A-Box.sh first."
+    fi
+    ota_clear_transaction_record
     rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
     msg "${GREEN}$(tr_msg update_script_core_sni_synced)${NC}"
     sleep 2
@@ -4920,6 +5017,11 @@ enter_runtime() {
     mkdir -p /var/run || die "$(tr_msg enter_runtime_var_run_failed)"
     ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
     acquire_runtime_lock
+    # G10a-05: resume an OTA interrupted between the script swap and
+    # the SNI publish (or discard a record whose swap never happened).
+    # Best-effort: an unresolvable record is reported by the function
+    # itself and left for manual handling; startup continues.
+    ota_resume_pending_update || true
     # Registry rewrites (default-name normalization) must run under
     # the runtime lock, not before it.
     users_normalize_all_default_names >/dev/null 2>&1 || true

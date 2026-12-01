@@ -1302,15 +1302,21 @@ EOF_CLASH
     # proxy was emitted; the groups file is written only when a real
     # node is emitted.
     if (( _vision_emit == 0 )) && (( _xhttp_emit == 0 )) && (( _hy2_emit == 0 )) && (( _ss_emit == 0 )) && [[ ! -s "$_clash_standalone_groups_tmp" ]]; then
-        # L4: one exception to the refusal -- when the Hy2 node was
-        # withheld by the live-inbound gate above and a stale YAML
-        # already sits at $out, discarding tmp_out would leave that
-        # file publishing the ghost node. Install the generated
-        # (Hy2-less) file instead so the refresh actually removes the
-        # old node. A fresh path with no file keeps the refusal: there
-        # is nothing stale to replace.
-        if (( _hy2_sb_live == 0 )) && [[ -f "$out" ]]; then
-            msg "${YELLOW}[!] All protocols were skipped; replacing the stale Clash YAML with the current (Hy2-less) output so the removed node stops being published.${NC}" >&2
+        # G10a-08: the stale-file exception is no longer Hy2-only.
+        # Every skip that reaches this point is a deliberate gate
+        # decision, not a read failure: an unreadable UUID list or
+        # registry and a standalone-YAML failure all return 1 before
+        # the render, and the live gates (SS inbound confirmed gone,
+        # empty registry list, bad port, missing fingerprint) are
+        # authoritative state. So when a stale YAML already sits at
+        # $out, discarding tmp_out would leave that file publishing
+        # ghost nodes: install the generated (empty) file instead so
+        # the refresh actually removes them. A fresh path with no
+        # file keeps the refusal: there is nothing stale to replace.
+        # (The Hy2/sing-box live gate that used to be the only
+        # exception is now one instance of this rule.)
+        if [[ -f "$out" ]]; then
+            msg "${YELLOW}[!] All protocols were skipped; replacing the stale Clash YAML with the current (empty) output so the removed node stops being published.${NC}" >&2
         else
             msg "${YELLOW}[!] All protocols were skipped; refusing to emit a Clash YAML with no proxies.${NC}" >&2
             rm -f -- "$tmp_out" "$_clash_uuid_list_tmp" \
@@ -1341,7 +1347,12 @@ EOF_CLASH
 # deliver (preflight: nothing to write, no file is left behind).
 # No public subscription service is created; the file is local-only, 600.
 # R60-M2: is this UUID deliverable as an XHTTP node in the
-# single-user file? Returns 0 when it may be emitted.
+# single-user file? Tri-state: 0 deliverable, 1 authoritatively
+# absent (live list readable and the UUID is not in it, or the
+# merged-registry fallback readable and the UUID is not in it),
+# 2 unverifiable (live unreadable AND the registry unreadable).
+# Callers must not treat 2 as "absent": a read failure must not
+# withdraw the stale file (G10a-08).
 _mihomo_xhttp_uuid_deliverable() {
     local _uuid="$1" _live='' _reg_tmp=''
     if _live=$(list_xhttp_live_uuids 2>/dev/null); then
@@ -1350,10 +1361,10 @@ _mihomo_xhttp_uuid_deliverable() {
         if grep -qxF -- "$_uuid" <<< "$_live"; then return 0; else return 1; fi
     fi
     # Live unreadable / no inbound: merged-registry fallback.
-    _reg_tmp=$(umask 077; mktemp /tmp/A-Box-mihomo-single-uuid.XXXXXX) || return 1
+    _reg_tmp=$(umask 077; mktemp /tmp/A-Box-mihomo-single-uuid.XXXXXX) || return 2
     if ! write_full_uuid_list_to_file "$_reg_tmp" 2>/dev/null; then
         rm -f -- "$_reg_tmp"
-        return 1
+        return 2
     fi
     if grep -qxF -- "$_uuid" "$_reg_tmp"; then
         rm -f -- "$_reg_tmp"
@@ -1367,6 +1378,7 @@ write_mihomo_user_yaml() {
     local _uuid="${1:-${UUID:-}}" out="${2:-${MIHOMO_USER_YAML_PATH:-$ABOX_DIR/A-Box-mihomo-single.yaml}}"
     local clash_mlkem=false clash_mlkem_rc tmp_out out_real base_real
     local _has_vision=0 _has_xhttp=0 _emit_rc=0
+    local _xhttp_veto_unverifiable=0 _dx_rc=0
     # S1-NEW-06: the UUID gate lives below the stale-file removal, not
     # here: a UUID-less node (Hy2-only .env has UUID="") must still reach
     # the removal branch, or its dead single-user file is never cleaned.
@@ -1428,12 +1440,34 @@ PY_CLASH_REALPATH
     [[ -n "$_uuid" ]] || return 1
     [[ "$_uuid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
     # R60-M2: the XHTTP leg follows the full export's live-list
-    # authority (E62-NEW-01 in write_clash_yaml).
-    if (( _has_xhttp == 1 )) && ! _mihomo_xhttp_uuid_deliverable "$_uuid"; then
-        msg "${YELLOW}[!] XHTTP client is not in the live XHTTP inbound; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
-        _has_xhttp=0
+    # authority (E62-NEW-01 in write_clash_yaml). The check is
+    # tri-state: 0 deliverable, 1 authoritatively absent, 2
+    # unverifiable. Only the authoritative veto withdraws the stale
+    # file below: a read failure must not delete the last good copy.
+    if (( _has_xhttp == 1 )); then
+        _mihomo_xhttp_uuid_deliverable "$_uuid"; _dx_rc=$?
+        if (( _dx_rc == 1 )); then
+            msg "${YELLOW}[!] XHTTP client is not in the live XHTTP inbound; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            _has_xhttp=0
+        elif (( _dx_rc != 0 )); then
+            msg "${YELLOW}[!] XHTTP client list unverifiable; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            _has_xhttp=0
+            _xhttp_veto_unverifiable=1
+        fi
     fi
-    (( _has_vision == 1 || _has_xhttp == 1 )) || return 2
+    if (( _has_vision == 0 && _has_xhttp == 0 )); then
+        # G10a-08: the member check above can clear the last leg
+        # after the S1-Low-1 removal already ran (it only runs when
+        # no leg was configured at all). With no leg left, any
+        # content in the file is dead: remove it so the return-2
+        # header promise ("no file is left behind") holds. An
+        # unverifiable veto is the exception: keep the stale file,
+        # it may still be the last good copy.
+        if (( _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
+            rm -f -- "$out" 2>/dev/null || true
+        fi
+        return 2
+    fi
     tmp_out=$(mktemp "$base_real/.A-Box-mihomo-single-new.XXXXXX") || return 1
     {
         cat <<EOF_MIHOMO_SINGLE

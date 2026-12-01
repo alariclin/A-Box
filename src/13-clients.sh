@@ -753,7 +753,13 @@ _clash_hy2_user_password() {
     fi
     _eff=$(hy2_effective_password_for_user "$login" "${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}" 2>/dev/null || true)
     if [[ -n "$_eff" ]]; then
-        _eff=${_eff%__ABOX_TRAILING_NL_KEEP__}
+        # G10a-13: do NOT strip the __ABOX_TRAILING_NL_KEEP__
+        # sentinel here. The producer appends it precisely so the
+        # value survives $(...), and stripping it here lets the
+        # caller's $(...) strip the secret's real trailing newline
+        # instead. The sentinel travels through this function's
+        # output and is removed by the caller, after the last
+        # command substitution (see write_clash_yaml).
         printf '%s' "$_eff"
         return 0
     fi
@@ -1105,6 +1111,12 @@ PY_CLASH_REALPATH
                     msg "${YELLOW}[!] Skipping Hy2 user '$_uname': no usable credential.${NC}" >&2
                     continue
                 fi
+                # G10a-13: the sentinel is stripped HERE, after the
+                # last command substitution above -- stripping it
+                # inside _clash_hy2_user_password let $(...) eat the
+                # secret's real trailing newline. A no-op on the
+                # branches that never carry a sentinel.
+                _upass=${_upass%__ABOX_TRAILING_NL_KEEP__}
                 _hy2_names+=("$_uname")
                 _hy2_passes+=("$_upass")
             done <<< "$_hy2_users_json"

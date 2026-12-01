@@ -24160,6 +24160,17 @@ _ufw_rollback_first_creation() {
 
 apply_native_firewall_rules_from_state() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # G3-07 (arb-B): hold the state lock for the whole replay -- read,
+    # validate, apply, final verify -- like the three writers do. A
+    # replay that reads the state file and then applies from stale
+    # input while a cleanup deletes the rules and the records leaves a
+    # live rule with no record.
+    _abox_fw_state_lock || return 1
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec failed=0 _orc=0 _rrc=0 backend_out=''
     # R2-34: capture the replay input now (before the probe, which is

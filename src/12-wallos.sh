@@ -6835,10 +6835,22 @@ wallos_php_gate_warn() {
 }
 
 wallos_status() {
-    local port
-    if ! docker container inspect wallos >/dev/null 2>&1; then
+    local port _wallos_inspect_err=''
+    # G9b-17: reuse the module's three-state container determination
+    # (_wallos_container_gone): confirmed present, confirmed gone,
+    # cannot confirm. A failed inspect is "state unknown", not "not
+    # installed": a down daemon or a permission error must not present
+    # as an absent container. Unknown state shows the reason and
+    # returns non-zero.
+    if _wallos_inspect_err=$(docker container inspect wallos 2>&1 >/dev/null); then
+        :
+    elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
         return 0
+    else
+        msg "${RED}Wallos container state unknown; refusing to report status.${NC}"
+        _wallos_show_docker_err "$_wallos_inspect_err"
+        return 1
     fi
     docker ps -a --filter name='^/wallos$' --format 'Container: {{.Names}} | Status: {{.Status}} | Image: {{.Image}}'
     if wallos_db_health quick; then

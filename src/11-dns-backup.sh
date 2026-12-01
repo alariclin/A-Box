@@ -8044,11 +8044,14 @@ PY_RB_ENUM
 
     ABOX_LAST_BACKUP=''
     backup_current_config "$backup_dir"
-    [[ -n "$ABOX_LAST_BACKUP" && -f "$ABOX_LAST_BACKUP" ]] || { rm -rf "$work"; die "$(tr_msg rb_snapshot_fail)"; }
-    # G8-1: pre-validate the safety backup in restore mode before it
-    # becomes the transaction rollback point; a binary-missing-managed
-    # safety backup passes backup-mode validation but cannot be restored.
-    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die 'Safety backup failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.'; }
+    # G8-1: the safety backup becomes the transaction rollback point
+    # only if it passes restore-mode validation. The precheck subsumes
+    # the old existence-only gate (a missing file cannot validate:
+    # validate_safety_backup_restorable requires a non-empty regular
+    # file), so there is a single gate here. A binary-missing-managed
+    # safety backup passes backup-mode validation but cannot be
+    # restored, and must refuse before any destructive step.
+    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.'; }
     # SYD-B6m: snapshot the live manifest BEFORE any destructive step;
     # clear + directory restore replace it with the backup manifest.
     local _manifest_snapshot="$work/live-manifest.tsv"

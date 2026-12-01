@@ -2236,8 +2236,25 @@ _wallos_recover_interrupted_upgrade_impl() {
         _rc_cid=$(_wallos_container_id) || return 1
         if [[ -n "$_journal_new_id" ]]; then
             if [[ "$_rc_cid" != "$_journal_new_id" ]]; then
-                msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
-                return 1
+                # G9b-02(B): the journal's new_container_id can still
+                # name the pre-upgrade container when the replacement
+                # was created but the journal refresh never landed
+                # (rebind failed, or the process died in the window):
+                # new == old is exactly that unrefreshed shape. The
+                # live container has already passed the managed-label
+                # AND bind-mounts gate above, so it is this
+                # transaction's own replacement, not a foreign
+                # retaker: adopt it (refresh the journal best-effort)
+                # instead of refusing recovery forever. Any other
+                # mismatch (journal names a real replacement that is
+                # not live) still refuses below.
+                if [[ "$_journal_new_id" == "$_journal_container_id" ]]; then
+                    msg "${YELLOW}Recovery: live container differs from the unrefreshed journal (new==old); adopting the live managed container as this transaction's replacement.${NC}"
+                    wallos_upgrade_journal_write active "$_journal_old_image" "$old_port" "$old_tz" "$old_bind" "$backup" "$was_running" "$old_image_id" "$_journal_container_id" "$_rc_cid" 2>/dev/null || true
+                else
+                    msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
+                    return 1
+                fi
             fi
         elif [[ -n "$_journal_container_id" || -n "$_txn_cid" ]]; then
             if [[ "$_rc_cid" != "$_journal_container_id" && "$_rc_cid" != "$_txn_cid" ]]; then
@@ -3861,14 +3878,21 @@ wallos_stack_teardown() {
         # reports it lowercase) and confirmed by `docker ps -a`.
         if _inspect_err=$(docker inspect wallos 2>&1 >/dev/null); then
             local _lbl='' _tid=''
-            _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' wallos 2>/dev/null || true)
+            # G9b-01: pin the ID FIRST, then read the label BY that ID.
+            # A label read by name and an ID read by a later name query
+            # can belong to two different containers when the name is
+            # retaken between the queries; the rm below addresses the
+            # ID, so the label authorizing it must be that ID's own.
+            _tid=$(_wallos_container_id) || _tid=''
+            if [[ -n "$_tid" ]]; then
+                _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_tid" 2>/dev/null || true)
+            fi
             # R16C15-01: only the managed label authorizes removal;
             # a leftover state file alone is not proof of ownership.
             # H7 (R58b-M1): pin the ID next to the label check; the rm
             # below addresses the ID, and the recheck must also prove
             # that ID gone (a same-name recreation must not pass as
             # the removal of the pinned container).
-            _tid=$(_wallos_container_id) || _tid=''
             if [[ "$_lbl" == 'true' && -n "$_tid" ]]; then
                 if _wallos_rm_id "$_tid"; then
                     # Same three-state classification for the post-rm
@@ -4169,7 +4193,29 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
-        -e TZ="$3" -p "0.0.0.0:$1:80/tcp" --restart unless-stopped "$2" >/dev/null || { rm -rf -- "$_rbd_cid_dir"; return 1; }
+        -e TZ="$3" -p "0.0.0.0:$1:80/tcp" --restart unless-stopped "$2" >/dev/null || {
+        # G9b-02(A): a docker run that fails AFTER creating the
+        # replacement used to delete the cidfile dir and leave the
+        # global empty, so the live replacement had no recorded ID
+        # anywhere. Capture the cidfile ID first: the caller (and a
+        # later recovery) must see the container this attempt
+        # created instead of the deleted old one. The container
+        # itself is left live for the caller to restore or clean
+        # up by that recorded ID; deleting the evidence here is
+        # what wedged the next recovery.
+        if [[ -f "$_rbd_cid_dir/id" ]]; then
+            IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
+        fi
+        if [[ "$_rbd_created_id" =~ ^[0-9a-f]{64}$ ]]; then
+            WALLOS_CREATED_CONTAINER_ID="$_rbd_created_id"
+        else
+            local _rbd_pin=''
+            _rbd_pin=$(_wallos_container_id 2>/dev/null || true)
+            if [[ -n "$_rbd_pin" ]] && [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rbd_pin" 2>/dev/null || true)" == "true" ]]; then
+                WALLOS_CREATED_CONTAINER_ID="$_rbd_pin"
+            fi
+        fi
+        rm -rf -- "$_rbd_cid_dir"; return 1; }
     if [[ -f "$_rbd_cid_dir/id" ]]; then
         IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
     fi

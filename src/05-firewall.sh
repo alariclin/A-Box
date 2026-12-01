@@ -7,7 +7,19 @@
 # as no-header deletes a live old snapshot or removes persistence.
 # Returns 0 = has a "*table" header, 1 = no header, 2 = unreadable.
 _snapshot_has_header() {
-    local _f="$1" _rc
+    local _f="$1" _rc _d
+    # r2-24: a missing file has no header (rc 1), not an I/O error:
+    # grep returns 2 for a nonexistent file too, which the R19b-M1
+    # guard would mistake for a live persisted snapshot.
+    # GPT review (r224): -e alone conflates genuine absence with
+    # unstatable paths — a dangling symlink / loop, or an untraversable
+    # or non-directory parent, is unknown (rc 2), not "no header".
+    if [[ ! -e "$_f" ]]; then
+        [[ -L "$_f" ]] && return 2
+        if [[ "$_f" == */* ]]; then _d="${_f%/*}"; [[ -n "$_d" ]] || _d='/'; else _d='.'; fi
+        [[ -d "$_d" && -x "$_d" ]] || return 2
+        return 1
+    fi
     grep -q '^\*' "$_f" 2>/dev/null; _rc=$?
     (( _rc <= 1 )) || return 2
     return "$_rc"
@@ -132,6 +144,11 @@ save_firewall_rules() {
     chown root:root "$tmp4" "$tmp6" || { rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"; return 1; }
     _snapshot_has_header "$tmp4"; _h4=$?
     _snapshot_has_header "$tmp6"; _h6=$?
+    # GPT review (r224-C): a tmp snapshot that vanishes mid-save is an
+    # error, not "no rules" — mktemp just created it, so force rc 2 and
+    # let the existing refuse paths below preserve the old pair.
+    [[ -e "$tmp4" ]] || _h4=2
+    [[ -e "$tmp6" ]] || _h6=2
     if (( _h4 == 2 || _h6 == 2 )); then
         rm -f "$tmp4" "$tmp6" "$backup4" "$backup6"
         return 1
@@ -143,6 +160,7 @@ save_firewall_rules() {
     fi
 
     _snapshot_has_header "$tmp4"; _h4=$?
+    [[ -e "$tmp4" ]] || _h4=2
     if (( _h4 == 2 )); then
         rm -f -- "$tmp4" "$tmp6" "$backup4" "$backup6"
         return 1
@@ -157,6 +175,7 @@ save_firewall_rules() {
         rm -f -- "$tmp4"
     fi
     _snapshot_has_header "$tmp6"; _h6=$?
+    [[ -e "$tmp6" ]] || _h6=2
     if (( _h6 == 2 )); then
         if [[ -n "$backup4" ]]; then cp -a -- "$backup4" "$target4" || restore_failed=1; else rm -f -- "$target4" || restore_failed=1; fi
         rm -f -- "$tmp6"

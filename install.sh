@@ -32891,7 +32891,7 @@ build_xray_config() {
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
-        --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --rawfile enc_dec <(printf '%s' "${VLESS_ENC_DECRYPTION:-}") \
         --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
@@ -33483,7 +33483,7 @@ _vless_enc_build_inbounds() { # $1 = live config path
         # parse failure fails the build instead of silently dropping the
         # inbound. An absent template still yields empty output with
         # rc 0 and is skipped, not an error.
-        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --rawfile dec <(printf '%s' "$_dec") '
             [(.inbounds[]? | select(.tag == "vision"))] | .[0] // empty
             | .tag = "vision-enc" | .port = $p
             | .settings.decryption = $dec
@@ -33491,14 +33491,20 @@ _vless_enc_build_inbounds() { # $1 = live config path
         ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
-        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --rawfile dec <(printf '%s' "$_dec") '
             [(.inbounds[]? | select(.tag == "xhttp"))] | .[0] // empty
             | .tag = "xhttp-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "xhttp-enc/main"
         ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
-    jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
+    # G4-06 (arb-B): the assembled inbounds carry the decryption key,
+    # so they must not travel on the jq command line either: --argjson
+    # ve/xe put the whole key-bearing JSON in argv. Pass both through
+    # --rawfile (same file-descriptor pattern as the --arg dec sites
+    # above) and parse them inside jq; 'null' still parses to null
+    # and is filtered out below.
+    jq -n --rawfile ve <(printf '%s' "${_ve:-null}") --rawfile xe <(printf '%s' "${_xe:-null}") '[ ($ve | fromjson), ($xe | fromjson) ] | map(select(. != null))'
 }
 
 # Restore the pre-apply live config from a backup file (R5-07/R5-09).

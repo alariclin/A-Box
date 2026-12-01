@@ -4236,6 +4236,18 @@ remove_abox_firewall_persistence() {
         grep -Fxq '# Managed by A-Box' "$fw_file" 2>/dev/null || return 1
     done
 
+    # G2-02 (20261201): the drop-in preflight, same rule as the unit
+    # preflight above -- a foreign same-name drop-in fails the removal
+    # before any mutation, instead of being discovered after the unit
+    # is already gone.
+    local _fw_core _fw_dropin
+    for _fw_core in $(__abox_fw_dropin_cores); do
+        _fw_dropin="/etc/systemd/system/${_fw_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_fw_dropin" || -L "$_fw_dropin" ]] || continue
+        [[ -f "$_fw_dropin" && ! -L "$_fw_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_fw_dropin" 2>/dev/null || return 1
+    done
+
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
         grep -Fxq '# Managed by A-Box' /etc/systemd/system/A-Box-firewall.service 2>/dev/null || return 1
@@ -4246,6 +4258,16 @@ remove_abox_firewall_persistence() {
         [[ "$enabled_state" == disabled ]] || return 1
         rm -f -- /etc/systemd/system/A-Box-firewall.service || return 1
         [[ ! -e /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
+        systemctl daemon-reload >/dev/null 2>&1 || return 1
+    fi
+
+    # G2-02 (20261201): dropping the firewall service must also drop
+    # the core drop-ins that Require it, or the cores would fail to
+    # start against a unit that no longer exists. Runs even when the
+    # firewall unit itself is already gone, so orphaned drop-ins are
+    # cleaned too.
+    if systemd_available; then
+        __abox_fw_dropins_remove || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
     fi
 
@@ -5917,6 +5939,105 @@ EOF_ABOX_FW_RESTORE
     mv -f "$tmp" "$ABOX_DIR/firewall_restore.sh" || { rm -f "$tmp"; return 1; }
 }
 
+# G2-02 (20261201): the firewall unit only orders itself Before= the core
+# units; a failed restore never blocked core start (confirmed on S1:
+# A-Box-firewall failed, xray still listened on 443/8443). Each
+# A-Box-managed core therefore gets a drop-in that REQUIRES the firewall
+# service, so a failed restore blocks the core at boot. Foreign units
+# are never touched: a drop-in is written only for a unit that is a
+# regular file carrying the A-Box marker (the same ownership rule as
+# service_is_abox_managed, re-checked here against the given unit dir
+# so the helpers stay testable without a live systemd). The helpers take
+# an optional unit-dir argument ($1, default /etc/systemd/system); the
+# OpenRC side has no drop-in mechanism and is unchanged (residual gap,
+# see the arb-a final report).
+__abox_fw_dropin_cores() { printf '%s\n' xray sing-box hysteria xray-latest; }
+
+# $1=tx_dir $2=unit dir (default /etc/systemd/system).
+# Snapshots each pre-existing A-Box drop-in into $1/dropin-<core>.conf
+# and lists present cores in $1/dropins-present (one per line). A
+# same-name foreign file fails before any mutation (fail closed).
+__abox_fw_dropins_snapshot() {
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin
+    : > "$tx_dir/dropins-present" || return 1
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_dropin" || -L "$_dropin" ]] || continue
+        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
+        cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
+        printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+    done
+    return 0
+}
+
+# $1=unit dir (default /etc/systemd/system).
+# Writes the Requires/After drop-in for every core whose unit in the
+# given dir is A-Box-managed. Cores with no unit, or a foreign unit,
+# are skipped: every core deploy re-runs this installer via
+# save_firewall_rules, so a core deployed after the firewall service
+# still gets its drop-in on its own deploy.
+__abox_fw_dropins_write() {
+    local unit_dir="${1:-/etc/systemd/system}" _core _unit _dropdir _dropin
+    for _core in $(__abox_fw_dropin_cores); do
+        _unit="$unit_dir/${_core}.service"
+        [[ -f "$_unit" && ! -L "$_unit" ]] || continue
+        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
+        _dropdir="$unit_dir/${_core}.service.d"
+        _dropin="$_dropdir/10-abox-firewall.conf"
+        install -d -m 755 "$_dropdir" || return 1
+        write_file_atomically_from_stdin "$_dropin" 644 <<EOF_ABOX_FW_DROPIN || return 1
+# Managed by A-Box
+[Unit]
+Requires=A-Box-firewall.service
+After=A-Box-firewall.service
+EOF_ABOX_FW_DROPIN
+    done
+    return 0
+}
+
+# $1=tx_dir $2=unit dir (default /etc/systemd/system).
+# Restores the drop-in set to the snapshotted state: cores listed in
+# $1/dropins-present get their old file back, the rest get any new
+# drop-in removed (plus the now-empty .d dir). A missing snapshot file
+# fails closed instead of deleting files it cannot account for.
+__abox_fw_dropins_rollback() {
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0
+    [[ -f "$tx_dir/dropins-present" ]] || return 1
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        if grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; then
+            cp -a -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
+        else
+            rm -f -- "$_dropin" || _fail=1
+            _dropdir="$unit_dir/${_core}.service.d"
+            rmdir -- "$_dropdir" 2>/dev/null || true
+        fi
+    done
+    return "$_fail"
+}
+
+# $1=unit dir (default /etc/systemd/system).
+# Removes every A-Box-managed drop-in (and the .d dir when it becomes
+# empty). A foreign same-name file fails closed. Used by
+# remove_abox_firewall_persistence: dropping the firewall service must
+# also drop the Requires, or the cores would fail to start against a
+# unit that no longer exists.
+__abox_fw_dropins_remove() {
+    local unit_dir="${1:-/etc/systemd/system}" _core _dropin _dropdir
+    for _core in $(__abox_fw_dropin_cores); do
+        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        [[ -e "$_dropin" || -L "$_dropin" ]] || continue
+        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
+        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
+        rm -f -- "$_dropin" || return 1
+        [[ ! -e "$_dropin" && ! -L "$_dropin" ]] || return 1
+        _dropdir="$unit_dir/${_core}.service.d"
+        rmdir -- "$_dropdir" 2>/dev/null || true
+    done
+    return 0
+}
+
 # BUG-28: hoisted from install_abox_firewall_persistence_service().
 # $1=old_restore $2=tx_dir $3=old_unit $4=old_unit_path $5=old_unit_enabled
 __abox_firewall_persistence_rollback() {
@@ -6034,6 +6155,9 @@ install_abox_firewall_persistence_service() {
                 old_unit=1
                 old_unit_enabled=$(service_enabled_state_value A-Box-firewall.service) || { rm -rf -- "$tx_dir"; return 1; }
             fi
+            # G2-02 (20261201): snapshot the core drop-ins before any
+            # mutation, so a later failure restores them exactly.
+            __abox_fw_dropins_snapshot "$tx_dir" || { rm -rf -- "$tx_dir"; return 1; }
             ;;
         openrc)
             old_unit_path=/etc/init.d/A-Box-firewall
@@ -6063,7 +6187,7 @@ install_abox_firewall_persistence_service() {
 [Unit]
 Description=A-Box isolated firewall rule restore
 After=network-pre.target iptables.service ip6tables.service nftables.service ufw.service firewalld.service
-Before=xray.service sing-box.service hysteria.service
+Before=xray.service sing-box.service hysteria.service xray-latest.service
 
 [Service]
 Type=oneshot
@@ -6081,6 +6205,16 @@ EOF_ABOX_FW_UNIT
             return 1
         fi
         if ! systemctl daemon-reload >/dev/null 2>&1 || ! systemctl enable A-Box-firewall.service >/dev/null 2>&1; then
+            __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
+            if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
+            return 1
+        fi
+        # G2-02 (20261201): give each managed core a drop-in that
+        # REQUIRES the firewall service, so a failed restore blocks
+        # the core at boot instead of merely ordering before it. A
+        # failure here rolls the whole install back, drop-ins included.
+        if ! __abox_fw_dropins_write || ! systemctl daemon-reload >/dev/null 2>&1; then
+            __abox_fw_dropins_rollback "$tx_dir" || rollback_rc=1
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
             return 1

@@ -7731,6 +7731,68 @@ _ss_live_server_key_matches() {
     esac
 }
 
+# G9b-12: live clients-form probe. rc 0 = the live inbound exists and
+# is clients-form (xray .settings.clients array / sing-box .users
+# non-empty); rc 1 = the live inbound exists and is legacy
+# single-password form; rc 2 = unknown (no live config, no ss inbound,
+# unparsable, or an unsupported core) -- fail open, as
+# _ss_live_server_key_matches does.
+_ss_live_clients_form() {
+    local core="$1" cfg='' probe=''
+    cfg=$(users_cfg_of "$core" 2>/dev/null) || return 2
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
+    case "$core" in
+        xray)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' '
+                [.inbounds[]? | select(.tag == $t)][0]
+                | if . == null then "__ABOX_NO_INBOUND__"
+                  elif ((.settings.clients // null) | type) == "array" then "__ABOX_CLIENTS__"
+                  else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
+        sing-box)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' '
+                [.inbounds[]? | select(.tag == $t)][0]
+                | if . == null then "__ABOX_NO_INBOUND__"
+                  elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__"
+                  else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
+        *) return 2 ;;
+    esac
+    case "$probe" in
+        __ABOX_CLIENTS__) return 0 ;;
+        __ABOX_LEGACY__) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# G9b-12: live client key for the named user. Prints the key; rc 0 =
+# found; rc 1 = live is clients-form but the user has no key there;
+# rc 2 = live is not clients-form, or the live state is unknown.
+_ss_live_client_key() {
+    local core="$1" name="$2" cfg='' key='' _rc=0
+    [[ -n "$name" ]] || return 2
+    _ss_live_clients_form "$core"; _rc=$?
+    (( _rc == 0 )) || return 2
+    cfg=$(users_cfg_of "$core" 2>/dev/null) || return 2
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
+    case "$core" in
+        xray)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' --arg n "$name" '
+                [.inbounds[]? | select(.tag == $t)][0].settings.clients[]?
+                | select(.email == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
+        sing-box)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg t 'ss' --arg n "$name" '
+                [.inbounds[]? | select(.tag == $t)][0].users[]?
+                | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
+        *) return 2 ;;
+    esac
+    [[ -n "$key" ]] || return 1
+    printf '%s' "$key"
+    return 0
+}
+
 # Effective SS-2022 client password for the primary (main) node user.
 # OBS-S1-07: once multi-user promotion stores a server_secret, the live
 # inbound is clients-form and a bare server key can never authenticate --
@@ -7739,10 +7801,13 @@ _ss_live_server_key_matches() {
 # Mihomo / shadowsocks-rust document the same form). Before promotion the
 # live password is SS_PASS. $1 (optional) overrides the core
 # ('xray' | 'sing-box'); otherwise ${CORE} decides ('singbox' -> sing-box).
-# Prints the password; rc 1 when no credential can be determined (callers
-# fall back to SS_PASS).
+# Prints the password; rc 1 when no credential can be determined, or
+# when the live inbound is confirmed clients-form and the registry
+# credential is not accepted there (callers fall back to SS_PASS only
+# when live is legacy or unknown -- never in a confirmed clients-form
+# state, where a bare key can never authenticate).
 ss_effective_password() {
-    local want="${1:-}" core='' reg='' ssecret='' main_secret=''
+    local want="${1:-}" core='' reg='' ssecret='' main_secret='' main_name='' _live_key='' _lrc=0
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
         *) core='xray' ;;
@@ -7753,17 +7818,44 @@ ss_effective_password() {
         if [[ -n "$ssecret" ]] && _ss_live_server_key_matches "$core" "$ssecret"; then
             # The credential must belong to a user the server actually
             # has: primary user (main) first, else first enabled user.
+            main_name=$(jq -r '.users[] | select(.name == "main" and .disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null | head -1 || true)
             main_secret=$(jq -r '.users[] | select(.name == "main" and .disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)
             if [[ -z "$main_secret" ]]; then
+                main_name=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null | head -1 || true)
                 main_secret=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)
             fi
             if [[ -n "$main_secret" ]]; then
+                # G9b-12: the server key alone is not proof -- the USER
+                # key must still be accepted by the live inbound too.
+                # When live is clients-form and the registry key differs
+                # from (or is absent on) the live server, refuse:
+                # emitting server:registry-key would be a dead link, and
+                # falling through to a bare SS_PASS would be one too.
+                # Legacy/unknown live state keeps the prior behaviour
+                # (emit the pair).
+                _live_key=''; _lrc=0
+                if _live_key=$(_ss_live_client_key "$core" "$main_name" 2>/dev/null); then
+                    _lrc=0
+                else
+                    _lrc=$?
+                fi
+                case "$_lrc" in
+                    0) [[ "$_live_key" == "$main_secret" ]] || return 1 ;;
+                    1) return 1 ;;
+                esac
                 printf '%s' "${ssecret}:${main_secret}"
                 return 0
             fi
         fi
     fi
+    # G9b-12: never fall back to the bare key in a confirmed
+    # clients-form state: a bare SS_PASS cannot authenticate there, so
+    # the fallback would emit a dead link. Legacy live (the bare key
+    # is the credential) and unknown live keep the prior fallback.
     if [[ -n "${SS_PASS:-}" ]]; then
+        if _ss_live_clients_form "$core" 2>/dev/null; then
+            return 1
+        fi
         printf '%s' "${SS_PASS:-}"
         return 0
     fi
@@ -7779,10 +7871,12 @@ ss_effective_password() {
 # Prints the password; rc 1 when the user is missing/disabled, has
 # no secret, or the live server key positively mismatches the
 # registry key (emitting either form would be a dead node, so the
-# caller skips that user instead of guessing a credential).
+# caller skips that user instead of guessing a credential). G9b-12:
+# the USER key is checked against the live clients list too, and no
+# bare key is emitted in a confirmed clients-form state.
 # $1 = user name; $2 = optional core override (as ss_effective_password).
 ss_effective_password_for_user() {
-    local name="$1" want="${2:-}" core='' reg='' ssecret='' secret=''
+    local name="$1" want="${2:-}" core='' reg='' ssecret='' secret='' _live_key='' _lrc=0
     [[ -n "$name" ]] || return 1
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
@@ -7795,8 +7889,29 @@ ss_effective_password_for_user() {
     ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null || true)
     if [[ -n "$ssecret" ]]; then
         _ss_live_server_key_matches "$core" "$ssecret" || return 1
+        # G9b-12: the registry user key must still be the key the live
+        # inbound has for this user; a stale registry key, or a user
+        # absent from the live clients list, refuses (rc 1) instead of
+        # emitting a dead server:registry-key pair. Legacy/unknown live
+        # state keeps the prior behaviour (emit the pair).
+        _live_key=''; _lrc=0
+        if _live_key=$(_ss_live_client_key "$core" "$name" 2>/dev/null); then
+            _lrc=0
+        else
+            _lrc=$?
+        fi
+        case "$_lrc" in
+            0) [[ "$_live_key" == "$secret" ]] || return 1 ;;
+            1) return 1 ;;
+        esac
         printf '%s' "${ssecret}:${secret}"
         return 0
+    fi
+    # G9b-12: no server secret, so the bare user secret is the only
+    # candidate -- but in a confirmed clients-form state a bare key can
+    # never authenticate; refuse instead of emitting a dead link.
+    if _ss_live_clients_form "$core" 2>/dev/null; then
+        return 1
     fi
     printf '%s' "$secret"
     return 0

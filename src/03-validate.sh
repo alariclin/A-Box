@@ -528,12 +528,20 @@ default_sni_for_port() {
 # getent is preferred; python3 (already a hard dependency) is the fallback
 # for hosts without it (e.g. musl-based systems).
 sni_dns_resolvable() {
-    local domain="${1:-}"
+    local domain="${1:-}" _sni_rc=0
     [[ -n "$domain" ]] || return 1
     valid_domain "$domain" || return 1
     if command -v getent >/dev/null 2>&1; then
         if command -v timeout >/dev/null 2>&1; then
-            if timeout 10 getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
+            # G1-11 (20261201): a stalled lookup (timeout rc 124) is
+            # "cannot be tested", not "positively unresolvable".
+            # Collapsing 124 into rc 1 made the caller reject a
+            # possibly-valid SNI after a transient DNS stall.
+            timeout 10 getent ahosts "$domain" >/dev/null 2>&1
+            _sni_rc=$?
+            (( _sni_rc == 0 )) && return 0
+            (( _sni_rc == 124 )) && return 2
+            return 1
         fi
         if getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
     fi
@@ -1159,7 +1167,7 @@ PY_PUBLIC_IP
 # the round stops when the budget is spent. Empty $1 keeps the old
 # per-endpoint-only behaviour (standalone callers).
 __abox_try_v4() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1169,7 +1177,17 @@ __abox_try_v4() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        # G1-09 (20261201): the transfer's exit status must gate the
+        # result. A failed transfer (e.g. curl rc 28) can still emit
+        # a partial body that parses as a different, valid, global
+        # IPv6 address (a full address truncated right after "::").
+        # NOTE: the curl must run WITHOUT a pipe here -- `x=$(a | b)`
+        # reports the assignment's status, not the pipeline's, so
+        # PIPESTATUS would be lost. Capture the body, then strip it.
+        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -1180,7 +1198,7 @@ __abox_try_v4() {
 # BUG-28: hoisted from get_public_ip_fresh().
 # $1 (optional): deadline epoch seconds; see __abox_try_v4.
 __abox_try_v6() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api64.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1190,7 +1208,10 @@ __abox_try_v6() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0

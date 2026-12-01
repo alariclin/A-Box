@@ -1569,21 +1569,24 @@ argo_uninstall() {
 # rc 2 = nothing managed to rewrite. Each rewrite runs in a subshell
 # so a die() inside a writer fails only that unit (the ( ... ) ||
 # idiom used by the standalone deploy tails), not the whole switch.
+# Audit 20261201 G5-5: attempt EVERY managed unit even after a
+# failure -- returning on the first failure left the later units on
+# the old protocol while the saved value was already the new one,
+# a mixed-protocol state the menu could not repair.
 argo_rewrite_managed_units() {
-    local _name='' _unit='' _rewrote=0
+    local _name='' _unit='' _rewrote=0 _failed=0
     for _name in argo-vmess argo-vless argo; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit="/etc/systemd/system/${_name}.service"; else _unit="/etc/init.d/${_name}"; fi
         if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
-            ( argo_write_unit "$_name" "$(argo_unit_args "$_name")" ) || return 1
-            _rewrote=1
+            if ( argo_write_unit "$_name" "$(argo_unit_args "$_name")" ); then _rewrote=1; else _failed=1; fi
         fi
     done
     # Wallos front: same treatment (its writer restarts too).
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _unit='/etc/systemd/system/abox-wallos-cftunnel.service'; else _unit='/etc/init.d/abox-wallos-cftunnel'; fi
     if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
-        ( wallos_cftunnel_write_unit ) || return 1
-        _rewrote=1
+        if ( wallos_cftunnel_write_unit ); then _rewrote=1; else _failed=1; fi
     fi
+    (( _failed == 1 )) && return 1
     (( _rewrote == 1 )) && return 0
     return 2
 }
@@ -1604,8 +1607,13 @@ argo_set_cf_protocol() {
         0|'') return 0 ;;
         *) msg "${RED}$(tr_msg invalid_choice)${NC}"; sleep 1; return 0 ;;
     esac
-    if [[ "$_new" == "$_cur" ]]; then msg "$(tprintf argo_cfproto_current "$_cur")"; return 0; fi
-    _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'
+    # Audit 20261201 G5-5: a same-value choice must NOT early-return.
+    # After a partial switch the saved value is already the new
+    # protocol while some units still run the old one; re-selecting
+    # the same protocol is the menu path that repairs that mixed
+    # state, so fall through to the rewrite below. The save itself
+    # is skipped (the value is already stored).
+    if [[ "$_new" == "$_cur" ]]; then msg "$(tprintf argo_cfproto_current "$_cur")"; else _cf_protocol_set "$_new" || die 'Failed to save the cloudflared protocol selection.'; fi
     argo_rewrite_managed_units; _rc=$?
     case "$_rc" in
         0) msg "${GREEN}$(tprintf argo_cfproto_done "$_new")${NC}"

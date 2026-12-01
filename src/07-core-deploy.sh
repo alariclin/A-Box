@@ -3534,6 +3534,15 @@ _tx_arm_rollback_critical_section() {
 # extraction fixture that lifts a single function without this helper
 # keeps working.
 ABOX_DEPLOY_TX_MUTATED=0
+# N-2 (A2): provenance for the no-op gate. Set to 1 only by
+# begin_deployment_transaction, in this process. A rollback that
+# reaches inner without a begin -- the manual restore
+# (restore_from_backup) and hand-constructed extraction fixtures
+# (fx-restore-shortcut-d7) set ACTIVE=1 themselves -- must take the
+# full path: their flag is meaningless (no marked primitive ever ran
+# under a begin), and no-op'ing them would report success while live
+# state is half-destroyed.
+ABOX_DEPLOY_TX_BEGUN=0
 
 _tx_mark_mutated() {
     ABOX_DEPLOY_TX_MUTATED=1
@@ -4381,7 +4390,11 @@ deployment_transaction_rollback_inner() {
     # exactly as it was. The state file still records the no-op and the
     # terminal `rollback: complete` line, so a later idle call sees a
     # completed rollback, never an unresolved one.
-    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" != 1 && "${ABOX_DEPLOY_TX_MUTATED:-0}" != 1 ]]; then
+    # N-2 (A2): the gate needs begin provenance as well as the flag.
+    # Without BEGUN, a hand-constructed transaction (manual restore,
+    # extraction fixture) that never ran a marked primitive would also
+    # no-op -- and report success -- while its restore is failing.
+    if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" != 1 && "${ABOX_DEPLOY_TX_MUTATED:-0}" != 1 && "${ABOX_DEPLOY_TX_BEGUN:-0}" == 1 ]]; then
         msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
         {
             printf 'rollback: noop (unmutated)\n'
@@ -4403,6 +4416,7 @@ deployment_transaction_rollback_inner() {
         ABOX_DEPLOY_TX_OWNER=''
         ABOX_DEPLOY_TX_RESUMING=0
         ABOX_DEPLOY_TX_MUTATED=0
+        ABOX_DEPLOY_TX_BEGUN=0
         standalone_preserve_cleanup
         return 0
     fi
@@ -4556,6 +4570,7 @@ deployment_transaction_rollback_inner() {
     ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DEPLOY_TX_RESUMING=0
+    ABOX_DEPLOY_TX_BEGUN=0
     # Carbon H-11(4): a deploy that reached rollback may have left a
     # preserve snapshot behind; reap it now that the pre-operation
     # state is restored (diagnostics copy first, then remove).
@@ -4704,6 +4719,7 @@ begin_deployment_transaction() {
     ABOX_DEPLOY_TX_RETRY_COUNT=0
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
+    ABOX_DEPLOY_TX_BEGUN=0
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0
@@ -4720,6 +4736,7 @@ begin_deployment_transaction() {
     deployment_transaction_snapshot_services_state "$ABOX_LAST_BACKUP" || return 1
     ABOX_DEPLOY_TX_BACKUP_DIR="$backup_dir"
     ABOX_DEPLOY_TX_ACTIVE=1
+    ABOX_DEPLOY_TX_BEGUN=1
     ABOX_DEPLOY_TX_REASON="$reason"
     ABOX_DEPLOY_TX_TARGETS="$*"
     ABOX_DEPLOY_TX_BACKUP="$ABOX_LAST_BACKUP"
@@ -4790,6 +4807,7 @@ commit_deployment_transaction() {
     ABOX_DEPLOY_TX_RETRY_COUNT=0
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
+    ABOX_DEPLOY_TX_BEGUN=0
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0

@@ -468,7 +468,13 @@ _argo_refresh_log() { # $1 = one outcome line (already timestamped by caller)
     chmod 600 "$_log" 2>/dev/null || true
     _n=$(wc -l < "$_log" 2>/dev/null || printf '0')
     if [[ "$_n" =~ ^[0-9]+$ ]] && (( _n > 200 )); then
-        tail -n 200 "$_log" > "${_log}.tmp" 2>/dev/null && mv -f -- "${_log}.tmp" "$_log" 2>/dev/null || rm -f -- "${_log}.tmp" 2>/dev/null || true
+        # Audit 20261201 G5-6: chmod the rotated file explicitly. The
+        # tmp file's mode comes from the caller umask (cron defaults
+        # to 022 -> 644), and mv preserves it, so a UUID-bearing log
+        # was group/other-readable until the next append re-chmodded
+        # it. The append path above already chmods 600; the rotation
+        # path must do the same.
+        tail -n 200 "$_log" > "${_log}.tmp" 2>/dev/null && chmod 600 "${_log}.tmp" 2>/dev/null && mv -f -- "${_log}.tmp" "$_log" 2>/dev/null || rm -f -- "${_log}.tmp" 2>/dev/null || true
     fi
     return 0
 }

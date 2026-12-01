@@ -302,7 +302,18 @@ _prune_standalone_link_file() {
             # must be on the title line (line 1 -- a bare grep also
             # matches the URI lines), and the per-core replacement
             # link must already exist in the same directory.
-            _title=$(head -n 1 -- "$link" 2>/dev/null || true)
+            # G2-06 (20261201): only a regular file has a title line.
+            # A FIFO planted at this path (no writer) blocks `head`
+            # forever on open, and 2>/dev/null cannot fix a read
+            # block. Skip the title read for anything that is not a
+            # regular file (-f follows symlinks, so a link to a real
+            # file still reads; a link to a FIFO does not). The
+            # survivor check below still applies; only the migration
+            # is skipped.
+            _title=''
+            if [[ -f "$link" ]]; then
+                _title=$(head -n 1 -- "$link" 2>/dev/null || true)
+            fi
             if { [[ "$srv" == xray ]] && [[ "$_title" == *'(Xray)'* ]]; } ||
                { [[ "$srv" == sing-box ]] && [[ "$_title" == *'(sing-box)'* ]]; }; then
                 case "$srv" in

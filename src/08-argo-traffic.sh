@@ -6358,6 +6358,28 @@ core_process_matches() {
     [[ -n "$cfg" ]] || return 1
     _cmdline_has_arg "$pid" "$cfg"
 }
+
+# Audit 20261201 G6-3: bind a live process to its unit before a
+# name-based stop is allowed. exe + config path are shared by every
+# same-core install (standard paths), so they prove the process is a
+# core process, never that it belongs to THIS unit -- a foreign
+# same-name service's process passes core_process_matches too.
+# systemd runs every service process in the unit's cgroup, so the
+# cgroup path is the binding: the process's /proc/<pid>/cgroup must
+# name the unit's ControlGroup (the unit cgroup itself, or a child
+# of it). An unbound process, or an unreadable ControlGroup, refuses
+# (rc 1, fail-closed). rc 0 = the process belongs to this unit.
+_core_pid_in_unit_cgroup() {
+    local _srv="$1" _pid="$2" _cg='' _line='' _path=''
+    [[ "$_pid" =~ ^[0-9]+$ && "$_pid" -gt 1 ]] || return 1
+    _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
+    [[ -n "$_cg" ]] || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _path="${_line##*:}"
+        [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
+    done < "/proc/$_pid/cgroup" 2>/dev/null
+    return 1
+}
 find_core_residual_pid() {
     local srv="$1" exe='' cfg='' pid='' cmdline=''
     { IFS= read -r exe; IFS= read -r cfg; } <<< "$(_core_exe_and_config "$srv")" || return 1
@@ -6467,6 +6489,18 @@ stop_owned() {
                             _live_pid=$(find_core_residual_pid "$srv" 2>/dev/null || true)
                             core_process_matches "$srv" "$_live_pid" || return 1
                         fi
+                        # Audit 20261201 G6-3: a matching process is
+                        # not proof it belongs to THIS unit -- any
+                        # foreign same-core install shares the exe +
+                        # config path. Bind the process to the unit
+                        # through its cgroup before the name-based
+                        # stop below; an unbound process means the
+                        # unit is foreign (or unprovable) -- refuse
+                        # instead of stopping it. This keeps the
+                        # H-23 ghost recovery (a genuinely A-Box
+                        # process IS in the unit's cgroup) while
+                        # closing the foreign-stop hole.
+                        _core_pid_in_unit_cgroup "$srv" "$_live_pid" || return 1
                         ;;
                     *) return 1 ;;
                 esac

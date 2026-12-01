@@ -35570,6 +35570,46 @@ EOF_SVC
         IFS=$'\t' read -r _hy2_port _ < <(build_hy2_uri_endpoint 2>/dev/null || true)
         [[ -n "$_hy2_port" ]] && register_standalone_link "${ABOX_DEPLOY_STEM:-hy2}" "$(tprintf sl_node_port 'Hysteria 2' "$_hy2_port")" "$_hy2_url"
     fi
+    # G4-05 (arb-B): the registry reconcile + running-config resync
+    # MUST run BEFORE commit_deployment_transaction, in BOTH modes.
+    # They used to run after the NORMAL-only commit: a failed resync
+    # then returned 1 with the transaction already committed and no
+    # rollback, leaving a (possibly stale-config) service live while
+    # the deploy reported failure. The resync is the fail-closed
+    # deploy gate: in NORMAL mode a failure rolls the transaction
+    # back here; in SILENT mode this function began no transaction
+    # of its own, so the failure is returned to the caller, whose
+    # transaction rolls back. The reconcile itself stays best-effort
+    # (warn-only): the resync below is what verifies the running
+    # state, and a reconcile failure must not fail a deploy whose
+    # live config the resync still verifies.
+    # S2-NEW-04: reconcile the hy2 registry like the xray/sing-box
+    # deployers do (OBS-S1-08 pattern): an overwrite redeploy writes a
+    # fresh password-mode config, and without this the registry keeps
+    # stale credentials until a menu visit -- where the merge used to
+    # duplicate main as main-2.
+    # S2-NEW-06: capture the config sha before the
+    # reconcile so the resync below can tell whether the reconcile
+    # rewrote the config under the running service without
+    # restarting it. (No PID is captured: R28-M1 -- a changed PID
+    # does not prove the process started after the rewrite.)
+    local _hy2_recon_cfg_sha=''
+    _hy2_recon_cfg_sha=$(sha256sum -- /etc/hysteria/config.yaml 2>/dev/null | awk '{print $1}') || _hy2_recon_cfg_sha=''
+    users_reg_reconcile_after_deploy hy2 || msg "S2-NEW-04: user registry reconcile after deploy failed; issued links may carry pre-redeploy credentials until the next user-management visit." >&2
+    # S2-NEW-06: if the reconcile rewrote the config after the
+    # service started (preserved multi-user restore switches auth
+    # password -> userpass on disk) and nothing restarted the service
+    # onto it, restart now and verify -- otherwise the deploy ends
+    # with every Hy2 chain 404ing until a manual restart. Fail
+    # closed: in SILENT mode the caller turns this into a deploy
+    # failure (and transaction rollback); in NORMAL mode the
+    # transaction is rolled back here instead of committing.
+    if ! hy2_resync_running_config "$_hy2_recon_cfg_sha"; then
+        if [[ "$IS_SILENT" != 'SILENT' ]]; then
+            deployment_transaction_rollback
+        fi
+        return 1
+    fi
     if [[ "$IS_SILENT" != 'SILENT' ]]; then
         write_env hysteria HY2
         set_desired_state RUNNING || die "$(tr_msg hy2b_desired)"
@@ -35588,29 +35628,6 @@ EOF_SVC
         refresh_subscription_after_deploy || true
         view_config deploy
     fi
-    # S2-NEW-04: reconcile the hy2 registry like the xray/sing-box
-    # deployers do (OBS-S1-08 pattern): an overwrite redeploy writes a
-    # fresh password-mode config, and without this the registry keeps
-    # stale credentials until a menu visit -- where the merge used to
-    # duplicate main as main-2. Best-effort: the deploy already
-    # committed, so a failure warns but must not fail it.
-    # S2-NEW-06: capture the config sha before the
-    # reconcile so the resync below can tell whether the reconcile
-    # rewrote the config under the running service without
-    # restarting it. (No PID is captured: R28-M1 -- a changed PID
-    # does not prove the process started after the rewrite.)
-    local _hy2_recon_cfg_sha=''
-    _hy2_recon_cfg_sha=$(sha256sum -- /etc/hysteria/config.yaml 2>/dev/null | awk '{print $1}') || _hy2_recon_cfg_sha=''
-    users_reg_reconcile_after_deploy hy2 || msg "S2-NEW-04: user registry reconcile after deploy failed; issued links may carry pre-redeploy credentials until the next user-management visit." >&2
-    # S2-NEW-06: if the reconcile rewrote the config after the
-    # service started (preserved multi-user restore switches auth
-    # password -> userpass on disk) and nothing restarted the service
-    # onto it, restart now and verify -- otherwise the deploy ends
-    # with every Hy2 chain 404ing until a manual restart. Fail
-    # closed: in SILENT mode the caller turns this into a deploy
-    # failure (and transaction rollback); in NORMAL mode the menu
-    # reports the failure instead of a false success.
-    hy2_resync_running_config "$_hy2_recon_cfg_sha" || return 1
 }
 
 install_file_atomically() {

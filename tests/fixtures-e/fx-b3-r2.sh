@@ -117,7 +117,7 @@ iptables_rule_check() {
     local _cmd="$1"; shift
     local _spec='' _proto='' _a
     while (( $# > 0 )); do case "$1" in --dport) _spec="$2"; shift 2;; -p) _proto="$2"; shift 2;; *) shift;; esac; done
-    local _f="$RULES4"; [[ "$_cmd" == *6* ]] && _f="$RULES6"
+    local _f="$RULES4"; [[ "${_cmd##*/}" == *6* ]] && _f="$RULES6"
     if grep -qx -- "$_spec $_proto" "$_f" 2>/dev/null; then return 0; else return 1; fi
 }
 _iptables_q() {
@@ -134,8 +134,8 @@ _iptables_do() {
     local _op="$1"; shift
     local _spec='' _proto='' _a
     while (( $# > 0 )); do case "$1" in --dport) _spec="$2"; shift 2;; -p) _proto="$2"; shift 2;; *) shift;; esac; done
-    local _f="$RULES4"; [[ "$_cmd" == *6* ]] && _f="$RULES6"
-    if [[ "$_cmd" == *6* && "${ALLOW_V6_FAIL:-0}" == 1 && "$_op" == -I ]]; then return 1; fi
+    local _f="$RULES4"; [[ "${_cmd##*/}" == *6* ]] && _f="$RULES6"
+    if [[ "${_cmd##*/}" == *6* && "${ALLOW_V6_FAIL:-0}" == 1 && "$_op" == -I ]]; then return 1; fi
     case "$_op" in
         -I) grep -qx -- "$_spec $_proto" "$_f" 2>/dev/null || printf '%s %s\n' "$_spec" "$_proto" >> "$_f"; return 0 ;;
         -D) grep -vx -- "$_spec $_proto" "$_f" > "$_f.tmp" 2>/dev/null || true; command mv -- "$_f.tmp" "$_f"; return 0 ;;

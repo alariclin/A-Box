@@ -28763,6 +28763,14 @@ traffic_pair_file_exists() {
 set_desired_state() {
     local state="$1" period='' _pair
     desired_state_valid "$state" || return 1
+    # G3-09 (arb-B): hold the state lock for the whole read-merge-
+    # publish below (same pattern as the native-firewall writers):
+    # without it, two concurrent setters can each read the other's
+    # field stale and write it back, losing the other's update.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
         msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
@@ -28826,6 +28834,12 @@ get_traffic_block_period() {
 set_traffic_block_period() {
     local period="$1" state
     traffic_period_valid "$period" || return 1
+    # G3-09 (arb-B): hold the state lock for the whole read-merge-
+    # publish below; see set_desired_state.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
         msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
@@ -28836,6 +28850,13 @@ set_traffic_block_period() {
 
 clear_traffic_block_period() {
     local state pair_fields _second
+    # G3-09 (arb-B): hold the state lock for the whole read-decide-
+    # publish below; see set_desired_state. The early returns below
+    # release it via the RETURN trap.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     # B-03 fix: if the block file is absent AND the pair state exists but is
     # unreadable/corrupt, that is an error, not "nothing to clean".
     # If neither file ever existed (fresh box / never configured), there is

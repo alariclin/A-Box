@@ -2310,7 +2310,11 @@ _menu_info_collect() {
         _dnsmode=$(awk -F';' '{for(i=1;i<=NF;i++){if($i ~ /^[ \t]*mode=/){sub(/^[ \t]*mode=/, "", $i); gsub(/["'"'"'\r\t ]/, "", $i); print $i; exit}}}' "$DNS_STATE_FILE" 2>/dev/null || true)
     fi
     if [[ -z "$_dnsmode" ]]; then
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[ \t]*nameserver[ \t]+127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
+        # Audit 20261201 G5-13: the nameserver match needs an end
+        # boundary. Without one, 127.0.0.11 / 127.0.0.10 (Docker's
+        # embedded resolver and friends) prefix-matched 127.0.0.1
+        # and the panel misreported them as dnscrypt-proxy DoH.
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[ \t]*nameserver[ \t]+127\.0\.0\.1([[:space:];#]|$)' /etc/resolv.conf 2>/dev/null; then
             _dnsmode='doh'
         elif grep -qs '^DNSOverTLS=yes' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf 2>/dev/null; then
             _dnsmode='dot'

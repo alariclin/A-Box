@@ -752,24 +752,34 @@ _ss_node_publishable() {
 }
 
 _hy2_node_publishable() {
-    local _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}" _users='' _rc=0
-    local _sb_cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}" _stripped=''
-    local _any_readable=0 _any_usable=0
-    if [[ -f "$_cfg" && ! -L "$_cfg" ]]; then
-        _any_readable=1
-        _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
-        [[ -n "$_users" && "$_users" != '[]' ]] && _any_usable=1
-    fi
-    if [[ -f "$_sb_cfg" && ! -L "$_sb_cfg" ]]; then
-        _any_readable=1
-        _stripped=$(jsonc_strip_comments "$_sb_cfg" 2>/dev/null || true)
-        if [[ -n "${_stripped//[[:space:]]/}" ]]; then
-            if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then _any_usable=1; fi
-        fi
-    fi
-    (( _any_readable == 0 )) && return 0 # nothing readable: fail open (.env-driven contexts)
-    (( _any_usable == 1 )) && return 0
-    return 1
+    # G10a-09: the check consults ONLY the implementation that serves
+    # the current CORE. The old code accepted EITHER implementation
+    # (official yaml has users, OR sing-box hysteria2 inbound has
+    # users), but the export emits the current core's address, port,
+    # credentials and certificate policy -- so the other
+    # implementation's users could endorse a node the serving core
+    # cannot authenticate. A missing config file for the serving
+    # implementation still fails open (nothing readable: .env-driven
+    # contexts); a present file with no usable users refuses.
+    local _cfg='' _users='' _rc=0 _stripped=''
+    case "${CORE:-}" in
+        sing-box|singbox)
+            _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
+            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null || true)
+            if [[ -n "${_stripped//[[:space:]]/}" ]]; then
+                if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 0; fi
+            fi
+            return 1
+            ;;
+        *)
+            _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
+            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
+            [[ -n "$_users" && "$_users" != '[]' ]] && return 0
+            return 1
+            ;;
+    esac
 }
 
 write_clash_yaml() {

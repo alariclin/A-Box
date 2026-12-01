@@ -481,7 +481,19 @@ prune_owned_core_families_except() {
         # before anything irreversible is deleted, and a retry
         # re-runs this step).
         if [[ "$srv" == 'hysteria' ]]; then
-            remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            # G2-07 (20261201): only reclaim hop rules when hysteria is
+            # confirmed stopped. A ledger-only family whose hysteria is
+            # foreign (or absent) passes the debt gate above, and
+            # stop_abox_service no-ops on it; the locked remover then
+            # refuses at step 0 (service still active or unqueryable)
+            # and `die` here would abort an unrelated deploy. Warn and
+            # skip instead, exactly like the tail F1 block: the rules
+            # are reclaimed when the service is confirmed stopped.
+            if _hy2hop_service_stopped_quiet; then
+                remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            else
+                msg "${YELLOW}[!] $(tr_msg hy2hop_prune_skipped_running)${NC}"
+            fi
         fi
         remove_owned_core_family "$srv" 0 1 || die "$(tprintf pr_remove "$srv")"
         # M-18 (supplement): pruning hysteria leaves no consumer of

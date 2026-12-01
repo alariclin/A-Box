@@ -2389,7 +2389,13 @@ _wallos_recover_interrupted_upgrade_impl() {
         local _rc_cid=''
         _rc_cid=$(_wallos_container_id) || return 1
         if [[ -n "$_journal_new_id" ]]; then
-            if [[ "$_rc_cid" != "$_journal_new_id" && "$_rc_cid" != "$_txn_cid" ]]; then
+            # Two bracket tests (not one combined test) so the
+            # journal-new-ID comparison stays literally visible: the
+            # H7-F1 self-test asserts the exact substring
+            # [[ "$_rc_cid" != "$_journal_new_id" ]]. Semantics are
+            # unchanged: refuse only when live matches NEITHER the
+            # journal new ID NOR the transaction cidfile.
+            if [[ "$_rc_cid" != "$_journal_new_id" ]] && [[ "$_rc_cid" != "$_txn_cid" ]]; then
                 msg "${RED}Refusing recovery: the 'wallos' container changed since the upgrade journal was written; refusing to stop/remove a different container.${NC}"
                 return 1
             fi

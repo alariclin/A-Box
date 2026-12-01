@@ -3892,20 +3892,36 @@ abox_mktemp_exec_dir() {
 validate_core_asset_binary_version() {
     local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output=''
     [[ -s "$f" && -n "$expected_ref" ]] || return 1
+    # G3-08 (arb-B): the version probe must never run unbounded: a
+    # hanging staged binary stalled the foreground forever. Hard cap
+    # 10s, tightened to the remaining fetch budget when one is armed
+    # (min(10, remaining)); an armed-but-spent or malformed budget
+    # fails closed (rc 2). No budget armed is NOT a failure -- the
+    # argo minimal-install paths fetch with no guard, so they get the
+    # plain 10s cap. A missing `timeout` binary also fails closed
+    # instead of running uncapped.
+    local _probe_timeout=10 _remaining='' _rrc=0
+    command -v timeout >/dev/null 2>&1 || return 2
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 2 )); then return 2; fi
+    if (( _rrc == 0 )); then
+        (( _remaining <= 0 )) && return 2
+        (( _remaining < _probe_timeout )) && _probe_timeout="$_remaining"
+    fi
     workdir=$(abox_mktemp_exec_dir A-Box-core-version) || return 1
     case "$asset_name" in
         xray_core.zip)
             binary="$workdir/xray"
             if ! extract_zip_member_safely "$f" xray "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
             binary="$workdir/sing-box"
             if ! extract_tar_regular_basename_safely "$f" sing-box "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -3918,7 +3934,7 @@ validate_core_asset_binary_version() {
             binary="$workdir/hysteria"
             cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;

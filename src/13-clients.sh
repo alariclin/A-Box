@@ -3988,12 +3988,25 @@ core_upgrade_transaction_rollback() {
         core_upgrade_transaction_set_status failed
         return 1
     fi
+    # G10a-02: a failed target removal must NOT abort the rollback
+    # here. The services are already stopped; returning now leaves
+    # the whole stack down (including cores this upgrade never
+    # touched) with the backup unrestored. Record the failure and
+    # proceed to the restore: restore_latest_backup_silent re-does
+    # the removal under its own ownership gates
+    # (remove_owned_core_families_for_restore) and restarts the
+    # services from the snapshot's service state, so a removal
+    # failure degrades to "state restored, target needs a manual
+    # check" instead of a full-stack outage. If the restore also
+    # fails, the bundle is retained and the failure is reported as
+    # before.
+    local _remove_failed=''
     for srv in $targets; do
         case "$srv" in singbox) srv='sing-box' ;; esac
         if ! remove_core_family_force "$srv"; then
-            msg "${RED}[!] Core-upgrade rollback aborted: unable to remove ${srv} safely. Recovery bundle retained: $_pinned_archive${NC}" >&2
-            core_upgrade_transaction_set_status failed
-            return 1
+            msg "${RED}[!] Core-upgrade rollback: unable to remove ${srv} safely; attempting the backup restore anyway so the stopped services are not left down. Recovery bundle retained: $_pinned_archive${NC}" >&2
+            _remove_failed="$srv"
+            break
         fi
     done
     if ! restore_latest_backup_silent "$_pinned_dir" "$_pinned_archive"; then
@@ -4009,6 +4022,11 @@ core_upgrade_transaction_rollback() {
     ABOX_CORE_UPGRADE_BACKUP=''
     ABOX_CORE_UPGRADE_TARGETS=''
     ABOX_CORE_UPGRADE_TMP=''
+    if [[ -n "$_remove_failed" ]]; then
+        msg "${RED}[!] Prior core state restored and services restarted, but ${_remove_failed} could not be removed safely during the rollback; verify that core family by hand.${NC}" >&2
+        core_upgrade_transaction_set_status failed
+        return 1
+    fi
     core_upgrade_transaction_set_status ok
     return 0
 }

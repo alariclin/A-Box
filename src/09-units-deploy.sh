@@ -5868,12 +5868,22 @@ check_virgin_state() {
     remove_abox_log_files || die "$(tr_msg cl_log_files)"
     # Argo units/binary, WARP/Argo/traffic state and the Wallos fail2ban
     # pair are outside the managed-path lists; remove them best-effort.
-    argo_remove_unit argo || true
-    argo_remove_unit argo-vmess || true
-    argo_remove_unit argo-vless || true
+    # Audit 20261201 G6-4 (mirror do_cleanup R15-F10-02 and this
+    # function's own R39-M1 _vg_reg_failed): a removal failure must
+    # never be swallowed (|| true) and then followed by destroying the
+    # binary, token and state. Track it; on any failure the Argo assets
+    # are kept for retry and the reset reports incomplete instead of
+    # vg_done.
+    local _vg_argo_rm_failed=0
+    argo_remove_unit argo || _vg_argo_rm_failed=1
+    argo_remove_unit argo-vmess || _vg_argo_rm_failed=1
+    argo_remove_unit argo-vless || _vg_argo_rm_failed=1
     # R12C11-02: cloudflared is deleted only when A-Box ownership is recorded
     # and no Wallos cftunnel consumer remains; a foreign binary is kept.
-    if [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
+    # On an Argo removal failure the binary is kept for retry as well.
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Argo unit removal incomplete; cloudflared binary, token and Argo state are kept for retry.${NC}"
+    elif [[ -f /etc/ddr/.abox-cloudflared-owned && ! -e /etc/systemd/system/abox-wallos-cftunnel.service && ! -e /etc/init.d/abox-wallos-cftunnel ]]; then
         # Q4-2: the target is cleared first, under the same lock hold
         # as the binary removal (see _cf_remove_owned_binary); a
         # failed clear leaves the binary intact instead of stranding
@@ -5886,7 +5896,14 @@ check_virgin_state() {
             die "$_cf_die_msg"
         fi
     fi
-    rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true; path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'
+    if (( _vg_argo_rm_failed == 1 )); then
+        # Keep the Argo token + state for retry; the non-Argo state
+        # files are still reset.
+        rm -f "$ROUTING_STATE_FILE" /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true
+    else
+        rm -f "$ROUTING_STATE_FILE" "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/.extra-uuids /etc/ddr/.traffic-pair-state /etc/ddr/.desired_state /etc/ddr/.traffic-block-state 2>/dev/null || true
+    fi
+    path_tree_has_mountpoint /etc/ddr/standalone-links.d && die 'Refusing to delete /etc/ddr/standalone-links.d: mountpoint present in its tree.'; rm -rf -- /etc/ddr/standalone-links.d || die 'Failed to delete /etc/ddr/standalone-links.d.'
     # L-07: the same runtime-state sweep as do_cleanup (shared helper):
     # runner, .applied records, pre-block snapshots, rollover marker,
     # autorecover marker, Argo logs.
@@ -5914,6 +5931,11 @@ check_virgin_state() {
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _vg_reg_failed == 1 )); then
         msg "${YELLOW}[!] Environment reset finished with user registry cleanup incomplete; credentials may remain on disk.${NC}"
+        pause_return
+        return 1
+    fi
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
         pause_return
         return 1
     fi

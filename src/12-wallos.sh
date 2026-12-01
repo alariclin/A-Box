@@ -5245,6 +5245,36 @@ wallos_fw_register_opened() { # $1=spec $2=proto
     return 0
 }
 
+# G9b-09: register the Wallos state's PORT/PUBPORT for a later
+# reclaim, applying the same ownership gate the legacy import uses
+# (P2-11): the state PORT is Wallos's only when the container
+# actually published it (a loopback-only or missing BIND means
+# Wallos never opened that port publicly -- a generic live rule for
+# the port belongs to some other feature); PUBPORT is Wallos's only
+# for the https front (the state file only carries PUBPORT in https
+# mode). The menu uninstall used to register both ports directly,
+# so the reclaim below DELETED another feature's rule. A port
+# skipped by the gate is not an error (nothing Wallos-owned to
+# register); a failed registration of a gated-in port returns 1.
+# Deliberately NOT folded into wallos_fw_register_opened itself:
+# the explicit-import path registers caller-verified ports (e.g.
+# the previous port on a mode switch, gated on the OLD bind in the
+# install tail) that the current state would wrongly refuse.
+wallos_fw_register_state_ports() {
+    local _bind='' _mode='' _port='' _pubport='' _rc=0
+    _bind=$(wallos_state_value BIND 2>/dev/null || true)
+    _mode=$(wallos_state_value MODE 2>/dev/null || true)
+    _port=$(wallos_state_value PORT 2>/dev/null || true)
+    _pubport=$(wallos_state_value PUBPORT 2>/dev/null || true)
+    if [[ -n "$_pubport" && "$_mode" == https ]]; then
+        wallos_fw_register_opened "$_pubport" tcp || _rc=1
+    fi
+    if [[ -n "$_port" && -n "$_bind" && "$_bind" != 127.0.0.1 ]]; then
+        wallos_fw_register_opened "$_port" tcp || _rc=1
+    fi
+    return "$_rc"
+}
+
 # Tri-state probe: does a live A-Box-owned rule for spec/proto exist?
 # Returns 0 = yes (iptables v4/v6 or the native ledger), 1 = no,
 # 2 = unknown (a probe errored while the rule could still exist).
@@ -7211,11 +7241,12 @@ wallos_menu() {
                     # then reclaim everything registered. 80/tcp stays
                     # when the Hysteria HTTP-01 challenge still needs it
                     # (guard inside the reclaim helper).
-                    local _wl_pub='' _wl_port=''
-                    _wl_pub=$(wallos_state_value PUBPORT 2>/dev/null || true)
-                    _wl_port=$(wallos_state_value PORT 2>/dev/null || true)
-                    if [[ -n "$_wl_pub" ]]; then wallos_fw_register_opened "$_wl_pub" tcp || msg "${YELLOW}[!] Failed to record the Wallos firewall opening ${_wl_pub}/tcp; a later uninstall may leave the port open.${NC}"; fi
-                    if [[ -n "$_wl_port" ]]; then wallos_fw_register_opened "$_wl_port" tcp || msg "${YELLOW}[!] Failed to record the Wallos firewall opening ${_wl_port}/tcp; a later uninstall may leave the port open.${NC}"; fi
+                    # G9b-09: seed through the ownership gate, not by
+                    # direct registration: a loopback BIND / non-https
+                    # MODE means the live rule for that port belongs to
+                    # another feature and must not be claimed (and then
+                    # deleted) by the reclaim below.
+                    wallos_fw_register_state_ports || msg "${YELLOW}[!] Failed to record a Wallos firewall opening; a later uninstall may leave the port open.${NC}"
                     wallos_fw_reclaim_registered || msg "${YELLOW}[!] Failed to reclaim a Wallos firewall opening during uninstall; check the firewall rules manually.${NC}"
                     wallos_cleanup_fail2ban_leftovers || msg "${YELLOW}$(tr_msg wl_f2b_cleanup_warn)${NC}"
                     # P2-4: say the leftover cleanup was retried (it

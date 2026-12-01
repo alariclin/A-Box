@@ -21053,10 +21053,153 @@ clean_chain() {
                 # must be root)"), which used to be misread as "no NAT
                 # table" and returned success without reading or
                 # cleaning any rule. A genuinely missing table says
-                # "Table does not exist", already matched above, so
-                # dropping the initialize alternatives only turns the
-                # permission case from false success into failure.
-                if printf '%s\n' "$_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+                # "Table does not exist".
+                # R2-14(b): strict "NAT table missing" classifier.
+                # The old substring match treated ANY diagnostic
+                # containing "protocol not supported" as "no NAT
+                # table", so the mixed diagnostic "permission denied;
+                # protocol not supported by diagnostic helper" (table
+                # EXISTS but unread) returned success with owned rules
+                # uncleaned. Fail closed: any permission/access/lock/
+                # timeout signal refuses the exemption, and the rest of
+                # the diagnostic must BE a table-missing statement,
+                # not merely contain one. A bare "protocol not
+                # supported" (sole diagnostic, e.g. IPv6-disabled
+                # kernel) stays exempt.
+                # v2 (GPT re-review arbitration, 20261130): (1) the
+                # prefix strip matches ONLY an explicit binary prefix
+                # (`iptables|ip6tables` + non-colon tail) or the legacy
+                # `can't/cannot initialize iptables table 'nat':`
+                # prefix -- a generic `[^:]*: ` strip discarded the
+                # real failure in `xtables lock timeout: Protocol not
+                # supported`; (2) only the FIRST line is classified,
+                # so a multi-line lock warning + trailing
+                # `ip6tables: Protocol not supported` cannot pass;
+                # (3) the veto uses a herestring, not a `printf |
+                # grep` pipeline: the generated restore script runs
+                # under `set -o pipefail`, where an early `grep -q`
+                # exit can SIGPIPE the producer and flip the veto;
+                # (4) the table-name words are narrowed to ip/ip6/nat
+                # (`table 'filter' does not exist` is not evidence
+                # about nat). The versioned legacy form
+                # `iptables v1.8.7 (legacy): can't initialize iptables
+                # table 'nat': Table does not exist ...` stays exempt
+                # (binary strip, then init strip).
+                # v3 (GPT round-2 arbitration, 20261130): (1) the
+                # legacy init strip also accepts the backtick quote
+                # (`` `nat' ``) and `ip6tables table` (the stock
+                # legacy forms); quotes are stripped before the init
+                # strip, so `can't`/`cannot` match as `can(t|not)`;
+                # (2) the grammar requires the `nat` word
+                # (`table 'ip6' does not exist` is not evidence about
+                # nat); (3) the first line is taken by parameter
+                # expansion (`${D%%$'\n'*}`), not `head -n 1`: under
+                # pipefail a huge diagnostic could SIGPIPE the
+                # producer and falsely reject a genuine exemption;
+                # (4) trailing lines must be empty or the known
+                # legacy advisory (`Perhaps iptables or your kernel
+                # needs to be upgraded.`), so a second failure on a
+                # later line cannot hide behind a clean first line;
+                # (5) `LC_ALL=C` pins the classifier's greps/sed
+                # (tr_TR-style case folding must not reject `TABLE
+                # ...`). Not adopted: treating a herestring setup
+                # error as a veto bypass (bash here-strings are
+                # pipe-backed -- verified with a bad TMPDIR -- so the
+                # ENOSPC premise does not apply), and POSIX-BRE
+                # worries about `\|` (already pervasive in this file).
+                # v4 (GPT round-3 arbitration, 20261130): (1) the
+                # trailing check drops `-q` (no early exit, so `tail`
+                # never SIGPIPEs under pipefail; grep reads all input,
+                # output to /dev/null): `!` on a 141 pipeline had
+                # falsely accepted; (2) the trailing advisory
+                # allowlist also accepts `Perhaps ip6tables or your
+                # kernel needs to be upgraded.`; (3) `Address family
+                # not supported by protocol` is an anchored
+                # alternative (bare form, same discipline as bare
+                # `protocol not supported`); (4) global quote
+                # stripping is gone: the init strip is quote-aware
+                # (`can(not|'t|t)`, quote class with BRE `\?` -- a
+                # bare `?` is literal in BRE) and the anchored
+                # grammar takes each token bare or balanced-quoted,
+                # with the LAST word required to be `nat` (family
+                # `ip`/`ip6` only immediately before `nat`), so
+                # `table "ip6 nat" does not exist` is rejected.
+                # v5 (GPT round-4 arbitration, 20261130): (1) the
+                # bare `Address family not supported by protocol`
+                # exemption applies ONLY when the querying binary is
+                # ip6tables: the diagnostic text cannot distinguish
+                # "family absent" from "caller restricted" (a systemd
+                # RestrictAddressFamilies unit makes the legacy
+                # backend's socket() fail with EAFNOSUPPORT and prints
+                # the identical stock form while the table EXISTS), so
+                # the exemption is gated on the binary -- AF_INET is
+                # never legitimately absent in practice, so an IPv4 AF
+                # error means restriction and must fail closed, while
+                # AF_INET6 absence is common (IPv6-disabled hosts).
+                # Residual: an IPv6 query under an AF restriction
+                # still exempts -- unreachable in A-Box's context
+                # (installer/restore run from shell/cron as root,
+                # never under a systemd AF restriction). (2)
+                # `ip6?tables who[?]` is an anchored alternative:
+                # libiptc prints it when getsockopt(IPT_SO_GET_INFO)
+                # returns ENOPROTOOPT, i.e. the legacy backend is
+                # absent and the table genuinely cannot exist
+                # (independent user reports: openSUSE 2009, Gentoo
+                # 2012, same stock form).
+                # v6 (GPT round-5 arbitration, 20261130): the legacy
+                # frontend retries init via `modprobe <module>` without
+                # quieting its stderr, so a genuinely missing backend
+                # prints a stock `modprobe: FATAL: Module ip_tables
+                # not found in directory /lib/modules/...` preamble
+                # line BEFORE the iptables error (documented stock
+                # form, e.g. Raspberry Pi 6.18). The classifier
+                # strips leading `modprobe: FATAL: Module *` lines
+                # from a copy of the diagnostic (pure-bash loop, no
+                # pipeline) and classifies the first remaining line;
+                # the veto still reads the FULL raw diagnostic, so a
+                # preamble cannot launder a permission/lock failure,
+                # and the trailing check reads the same stripped body
+                # so line numbering stays consistent.
+                # v7 (GPT round-6 arbitration, 20261130; review via
+                # gpt-6.2-sol after 5 consecutive astra 503s, no
+                # channel for astra in the default group): (1) the
+                # BusyBox modprobe form `modprobe: module ip_tables
+                # not found in modules.dep` (BusyBox modprobe.c,
+                # do_modprobe; Alpine stock form) is also a strippable
+                # preamble -- v6 only matched kmod's `FATAL: Module`
+                # form; (2) the nft frontend wraps the errno:
+                # `iptables v1.8.4 (nf_tables): Failed to initialize
+                # nft: Protocol not supported` (kernel without
+                # NETLINK_NETFILTER) -- the norm strips the
+                # `Failed to initialize nft: ` wrapper after the
+                # binary prefix strip, so it reaches the bare
+                # `protocol not supported` alternative. The veto still
+                # reads the full raw diagnostic, so an EPERM/ENOMEM
+                # nft failure (`Operation not permitted`, `Cannot
+                # allocate memory`) fails closed.
+                # v8 (GPT round-7 arbitration, 20261130; review via
+                # gpt-6.2-sol, astra channel still down): stock
+                # module-init-tools (pre-kmod) prints the missing-
+                # module error WITHOUT the `modprobe:` prefix --
+                # `FATAL: Module ip_tables not found.` (openSUSE 2009
+                # report shows this exact stock form) -- so the
+                # preamble strip also matches unprefixed
+                # `FATAL: Module * not found*`.
+                # Inline (not a helper): clean_chain is extracted
+                # alone by fixtures, so a helper defined elsewhere in
+                # this file would be undefined there.
+                local _fw_nat_body="$_nat_err"
+                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                done
+                local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                local _fw_nat_norm
+                _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+                local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+                [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+                    && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                    && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                     return 0
                 fi
             fi
@@ -21889,7 +22032,27 @@ _fw_nat_guard() {
         # for permission errors, which used to be misread as "no NAT
         # table" and returned success without reading or cleaning any
         # rule. A genuinely missing table says "Table does not exist".
-        if printf '%s' "$err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+        # R2-14(b): strict classifier, same as clean_chain -- a mixed
+        # diagnostic ("permission denied; protocol not supported by
+        # diagnostic helper") must fail closed, never read as "no NAT
+        # table". See clean_chain for the full rationale (v8:
+        # bare-AF exemption gated on the ip6tables binary, `who?`
+        # alternative, modprobe preambles incl. BusyBox and
+        # unprefixed FATAL, nft-init wrapper strip);
+        # inline here because _fw_nat_guard is
+        # extracted alone by fixtures.
+        local _fw_nat_body="$err"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+        done
+        local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        local _fw_nat_norm
+        _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+        local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+        [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$err" \
+            && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+            && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             return 0
         fi
         echo "A-Box firewall restore: $label NAT query failed; refusing to delete." >&2
@@ -22070,7 +22233,23 @@ _fw_restore_leg() {
         fi
         _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
             _leg_nat_err=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>&1 >/dev/null || true)
-            if printf '%s' "$_leg_nat_err" | grep -qiE "table .* does not exist|table does not exist|table nat is not supported|protocol not supported"; then
+            # R2-14(b): strict classifier, same as clean_chain /
+            # _fw_nat_guard -- a mixed diagnostic must fail closed,
+            # never read as "no NAT table" (v8 rationale at
+            # clean_chain). Inline: the leg is extracted alone by
+            # fixtures.
+            local _fw_nat_body="$_leg_nat_err"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            done
+            local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            local _fw_nat_norm
+            _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+            local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
+            [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_leg_nat_err" \
+                && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 _leg_nat=''
             else
                 echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2

@@ -1247,7 +1247,7 @@ EOF_SVC
     _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
     for _u in argo-vmess argo-vless; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
-        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u"; fi
+        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u "; fi
         if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || _argo_switch_backup_fail=1; fi
     done
     # R-A G-N7: a failed backup used to be swallowed (`|| true`) and
@@ -1258,7 +1258,7 @@ EOF_SVC
     # deployment untouched.
     if (( _argo_switch_backup_fail != 0 )); then
         rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
-        die 'Failed to back up the temp Argo units; temp deployment kept.'
+        die "$(tr_msg argo_switch_backup_fail)"
     fi
     argo_remove_unit argo-vmess || _argo_switch_fail=1
     argo_remove_unit argo-vless || _argo_switch_fail=1
@@ -3190,14 +3190,21 @@ routing_apply_live() {
             # helper reads this file ($6). The RETURN trap installed
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_xray" --argjson absorbed "$absorbed_xray" '
-                ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
-                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+            # q07-N2 (audit-20261201): same defect class as R-A G-N10
+            # above -- rule history on the jq argv is readable from
+            # /proc/PID/cmdline and can hit E2BIG. Pass via --rawfile
+            # and fromjson, like the commit helper. Same for the merge
+            # call below and the sing-box twin.
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --rawfile prevr_j <(printf '%s' "$prev_rules_xray") --rawfile absorbed_j <(printf '%s' "$absorbed_xray") '
+                (($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
+                | ($absorbed + $newly | unique))' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
             printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_xray" --argjson absorbed "$_absorbed_all" '
-                ($st[0].outbounds | map(.tag)) as $managed
+            jq --slurpfile st "$ROUTING_STATE_FILE" --rawfile prev_j <(printf '%s' "$prev_applied") --rawfile force_j <(printf '%s' "$force_json") --rawfile prevr_j <(printf '%s' "$prev_rules_xray") --rawfile absorbed_j <(printf '%s' "$_absorbed_all") '
+                ($prev_j | fromjson) as $prev | ($force_j | fromjson) as $force | ($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | .outbounds |= (((. // []) as $orig
                     | ($orig | map(.tag as $t | ($managed + $retired) | index($t) | . != null) | index(true) // ($orig | length)) as $splice
@@ -3206,7 +3213,7 @@ routing_apply_live() {
                 | .routing.rules = (((.routing.rules // []) as $orig
                     | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
+                        | $kept[0:$splice] + [$st[0].rules[]? | (.xray_rule // empty) | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
@@ -3259,18 +3266,20 @@ routing_apply_live() {
             # helper reads this file ($6). The RETURN trap installed
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$absorbed_singbox" '
-                ($st[0].rules | map(.singbox_rule
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --rawfile prevr_j <(printf '%s' "$prev_rules_singbox") --rawfile absorbed_j <(printf '%s' "$absorbed_singbox") '
+                (($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].rules | map((.singbox_rule // empty)
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
                 | ((.route.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (($srules | index($r)) != null)))) as $newly
-                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+                | ($absorbed + $newly | unique))' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
             printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$_absorbed_all" '
-                ($st[0].outbounds | map(.tag)) as $managed
+            jq --slurpfile st "$ROUTING_STATE_FILE" --rawfile prev_j <(printf '%s' "$prev_applied") --rawfile force_j <(printf '%s' "$force_json") --rawfile prevr_j <(printf '%s' "$prev_rules_singbox") --rawfile absorbed_j <(printf '%s' "$_absorbed_all") '
+                ($prev_j | fromjson) as $prev | ($force_j | fromjson) as $force | ($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | ($st[0].outbounds | map(.singbox
                     | if (.type == "wireguard" and has("server")) then
@@ -3284,7 +3293,7 @@ routing_apply_live() {
                       else . end)) as $frag
                 | ($frag | map(select(.type == "wireguard"))) as $eps
                 | ($frag | map(select(.type != "wireguard"))) as $obs
-                | ($st[0].rules | map(.singbox_rule
+                | ($st[0].rules | map((.singbox_rule // empty)
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
@@ -5856,7 +5865,21 @@ EOF_SVC
 ensure_vnstat_runtime() {
     if ! command -v vnstat >/dev/null 2>&1; then
         msg "${YELLOW}[*] $(tr_msg ensure_vnstat_runtime_installing)${NC}"
-        install_optional_package vnstat || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
+        install_optional_package vnstat || {
+            # q07-N4 (audit-20261201): apt can land the files and
+            # then fail in postinst, returning non-zero -- but the
+            # marker below only runs on success, so marker-keyed
+            # rollback would skip a package this transaction just
+            # installed. Record the marker on the failure path too:
+            # the rollback's remove is a no-op when nothing landed.
+            # (Narrow R-N30 residual: a package an admin installs in
+            # the seconds between this failed install and the
+            # rollback would also be removed; apt-lock serialisation
+            # keeps that window negligible.)
+            if [[ -n "${ABOX_TRAFFIC_TX_DIR:-}" && -d "$ABOX_TRAFFIC_TX_DIR" ]]; then
+                printf '1\n' > "$ABOX_TRAFFIC_TX_DIR/vnstat.installed_by_txn" 2>/dev/null || true
+            fi
+            msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
         # R-N30: record the event "THIS transaction installed vnstat"
         # itself, in the transaction dir. Rollback must key on this
         # marker, not on pre.vnstat.binary == 0: absence at pre time
@@ -6511,7 +6534,7 @@ core_process_matches() {
 # of it). An unbound process, or an unreadable ControlGroup, refuses
 # (rc 1, fail-closed). rc 0 = the process belongs to this unit.
 _core_pid_in_unit_cgroup() {
-    local _srv="$1" _pid="$2" _cg='' _line='' _path=''
+    local _srv="$1" _pid="$2" _cg='' _line='' _path='' _hier='' _ctrl=''
     [[ "$_pid" =~ ^[0-9]+$ && "$_pid" -gt 1 ]] || return 1
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
@@ -6522,6 +6545,17 @@ _core_pid_in_unit_cgroup() {
         # 0::/system.slice/foo:bar.service -- splitting on the last
         # colon truncated that to "bar.service" and the unit never
         # matched.
+        # q07-N5 (audit-20261201): the path alone does not prove
+        # membership -- a non-systemd v1 controller (e.g. cpu) with
+        # the same path matched. Only the systemd hierarchy binds a
+        # process to a unit: cgroup v2 ("0::/path", no controllers)
+        # or the v1 name=systemd controller.
+        _hier="${_line%%:*}"
+        _ctrl="${_line#*:}"; _ctrl="${_ctrl%%:*}"
+        case ",${_ctrl}," in
+            *,name=systemd,*) ;;
+            *) [[ "$_hier" == "0" && -z "$_ctrl" ]] || continue ;;
+        esac
         _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null

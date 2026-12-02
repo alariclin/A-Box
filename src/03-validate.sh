@@ -62,34 +62,48 @@ pause_return() {
             # rc (e.g. 65 on a closed/invalid fd 9) is permanent and
             # can never recover, so it aborts loudly with the flock
             # error instead of spinning forever in silence. Even
-            # contention is bounded (12 x ~6 s): past that the session
-            # also aborts with a diagnostic rather than hanging
-            # without the lock. (M-03 "must not kill the session"
-            # still holds for transient contention -- it is retried,
-            # not fatal; only a lock that can never come back, or a
-            # contention that never clears, ends the session.)
+            # contention is bounded: past that the session also aborts
+            # with a diagnostic rather than hanging without the lock.
+            # (M-03 "must not kill the session" still holds for
+            # transient contention -- it is retried, not fatal; only
+            # a lock that can never come back, or a contention that
+            # never clears, ends the session.)
+            # q02-N1 (audit-20261201): the old bound was 12 x ~6 s
+            # (~87 s nominal), so ~87 s of ordinary contention
+            # killed the menu session. A/B/C comparison (same test
+            # set: clear at retry 20/150, permanent rc, never clears,
+            # clear at once): A unbounded survives everything but
+            # hangs forever on a stuck holder; B 120 retries (~12 min)
+            # still dies when a second session holds the lock through
+            # a long deploy (~15 min); C 600 retries (~60 min) passes
+            # all five. C wins: it covers any realistic holder while
+            # keeping the q01b-N1 bounded property. A progress notice
+            # every 10 retries keeps a long wait visible, not silent.
             # NOTE: flock runs inside $(...) so its stderr is captured;
             # it still locks the shared fd 9 open file description,
             # so the lock survives the subshell.
             _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
             if (( _relock_rc != 0 )); then
                 if (( _relock_rc != 1 )); then
-                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
-                    die 'runtime lock re-acquire failed'
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                    die "$(tr_msg lock_reacquire_failed)"
                 fi
-                while (( _relock_tries < 12 )); do
+                while (( _relock_tries < 600 )); do
                     _relock_tries=$(( _relock_tries + 1 ))
                     _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
                     if (( _relock_rc == 0 )); then break; fi
                     if (( _relock_rc != 1 )); then
-                        printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
-                        die 'runtime lock re-acquire failed'
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                        die "$(tr_msg lock_reacquire_failed)"
+                    fi
+                    if (( _relock_tries % 10 == 0 )); then
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_waiting "$_relock_tries")" >&2
                     fi
                     sleep 1
                 done
                 if (( _relock_rc != 0 )); then
-                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock after ${_relock_tries} retries (still contended); refusing to continue without the lock." >&2
-                    die 'runtime lock re-acquire timed out'
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_timeout "$_relock_tries")" >&2
+                    die "$(tr_msg lock_reacquire_timeout_die)"
                 fi
             fi
         fi

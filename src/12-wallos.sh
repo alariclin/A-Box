@@ -5040,10 +5040,13 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
 #    own backup restore -- db copied, WAL not yet -- and a bare
 #    journal drop would accept that half-restored set as complete
 #    and lose the WAL's committed rows), drop the stale journal,
-#    and let the normal flow retry from scratch. A sidecar live
-#    already has is left alone: it may hold newer committed rows
-#    than the backup, and the fresh repair backs it up before
-#    replacing anything.
+#    and let the normal flow retry from scratch. q13-N1: the
+#    backup must still hash to the live db (and to the recorded
+#    pre-repair hash when one exists) -- a rotated/replaced backup's
+#    WAL belongs to another snapshot and must never be copied next
+#    to the live db. A sidecar live already has is left alone: it
+#    may hold newer committed rows than the backup, and the fresh
+#    repair backs it up before replacing anything.
 #  - live db missing: restore the consistent backup set, drop the
 #    journal, and let the normal flow re-diagnose.
 #  - anything else (hashes merely differ, a hash read failed, the
@@ -5065,6 +5068,17 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
 _wallos_db_repair_resume_interrupted() {
     local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash=''
     [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
+    # q13-N2: a journal already marked resumed had its new-db sidecar
+    # cleanup done; only the journal drop is left. Never delete
+    # sidecars twice: a container restarted after a failed drop may
+    # have committed a fresh WAL since, and deleting it would lose
+    # committed rows. Checked before the backup gate on purpose: the
+    # drop needs no backup, and a pruned backup must not wedge the
+    # journal forever.
+    if grep -q '^phase=resumed$' "$_rj" 2>/dev/null; then
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
     _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
         msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
@@ -5094,10 +5108,24 @@ _wallos_db_repair_resume_interrupted() {
         for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
             rm -f -- "$WALLOS_DIR/db/$_side" || return 1
         done
+        # q13-N2: record that the new-db sidecar cleanup already ran
+        # BEFORE dropping the journal. If the drop fails, the caller
+        # restarts the container and it may commit a fresh WAL; the
+        # marker stops a later resume from deleting that WAL again.
+        # Best-effort: a failed append still leaves the journal, and
+        # the drop below still decides this run's outcome.
+        printf '%s\n' "phase=resumed" >> "$_rj" 2>/dev/null || true
         rm -f -- "$_rj" || return 1
         return 0
     fi
-    if [[ -n "$_live_hash" && ( ( -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ) || ( -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ) ) ]]; then
+    # q13-N1: live == pre_repair_hash alone must not authorise copying
+    # sidecars: the backup may have been rotated/replaced since the
+    # journal was written, and its WAL would then belong to another
+    # snapshot. Require the backup db to still hash to the live db --
+    # and, when a pre-repair hash is recorded, to that hash as well.
+    # (For journals that predate the hash records, live == backup
+    # hash is the only available proof and stays sufficient.)
+    if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" && ( -z "$_pre_hash" || "$_bak_hash" == "$_pre_hash" ) ]]; then
         msg "${YELLOW}$(tr_msg wl_repair_resume_stale)${NC}"
         for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
             [[ -e "$_rb/$_side" ]] || continue
@@ -5910,7 +5938,13 @@ _wallos_fw_container_ports() {
             _proto="${_pair%%|*}"; _proto="${_proto##*/}"
             _hip="${_pair#*|}"; _hip="${_hip%:*}"; _hport="${_pair##*:}"
             case "$_proto" in tcp|udp) ;; *) continue ;; esac
-            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s/%s\n' "$_hip" "$_hport" "$_proto" ;; *) continue ;; esac
+            # q13-N5: only loopback bindings are skipped. A port
+            # published on a specific non-loopback address (a public
+            # IP, or a specific IPv6 address) had a public firewall
+            # opening exactly like a wildcard bind; the old
+            # ''|0.0.0.0|:: whitelist silently dropped it from the
+            # migration candidates, so its legacy rules leaked.
+            case "$_hip" in 127.*|::1) continue ;; *) printf '%s:%s/%s\n' "$_hip" "$_hport" "$_proto" ;; esac
         done
         return 0
     elif _wallos_container_gone "$_err"; then
@@ -7042,12 +7076,19 @@ wallos_install_or_update() {
                     _wallos_abort_started_install
                     return 1
                 fi
-                # a16-N2: the HTTP fallback republishes v4-only by
-                # design (wallos_http_rebind hardcodes 0.0.0.0), so the
-                # preserved v6 wildcard is spent: the journal refresh
-                # below must not claim a :: publication the live
-                # container no longer has.
-                old_bind6=''; _bind_address6=''
+                # q13-N3: the journal's old_* fields describe the OLD
+                # container (the rollback target), not the live one.
+                # The fallback republishes v4-only by design
+                # (wallos_http_rebind hardcodes 0.0.0.0), but that
+                # spends nothing of the old container's record: the
+                # new container's v4-only publication is recorded in
+                # state (wallos_write_state below passes ''), while
+                # the journal must keep the old container's v6 bind
+                # so a later rollback can republish it. Blanked here
+                # (a16-N2), the rollback reader saw no v6 publication
+                # and the IPv6 entry was lost. Only _bind_address6
+                # (the NEW container's v6 bind) is cleared.
+                _bind_address6=''
                 if (( running == 1 )) && ! wallos_upgrade_journal_write active "$old_image" "$old_port" "$old_tz" "$old_bind" "$backup" "$was_running" "$old_image_id" "$old_container_id" "$_wallos_created_id" "$old_bind6"; then
                     msg "${RED}$(tr_msg wl_iu_health_meta_fail)${NC}"
                     wallos_fw_rollback_added "${_fw_added[@]}" || true
@@ -7094,11 +7135,13 @@ wallos_install_or_update() {
                 if [[ "$WALLOS_CREATED_CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]]; then
                     _wallos_created_id="$WALLOS_CREATED_CONTAINER_ID"
                     if (( running == 1 )); then
-                        # a16-N2: the restore rebuilds from bind_address
-                        # (v4-only), so the preserved v6 wildcard is
-                        # spent here too; the journal must match the
-                        # restored container's actual publication.
-                        old_bind6=''
+                        # q13-N3: same as the fallback refresh above --
+                        # the journal's old_bind6 is the OLD container's
+                        # v6 bind (the rollback target), not the
+                        # restored container's publication. The restore
+                        # rebuilds v4-only from bind_address, but the
+                        # journal must keep the old binding so a later
+                        # rollback can republish IPv6.
                         wallos_upgrade_journal_write active "$old_image" "$old_port" "$old_tz" "$old_bind" "$backup" "$was_running" "$old_image_id" "$old_container_id" "$_wallos_created_id" "$old_bind6" || true
                     fi
                 fi
@@ -7577,7 +7620,7 @@ _wallos_backup_resume_from_record() {
             rm -f -- "$_rec" 2>/dev/null || true
             return 0
         fi
-        msg "${RED}Wallos backup resume record names a container whose state cannot be determined (Docker inspect failed); refusing to guess (record kept at $_rec).${NC}" >&2
+        msg "${RED}$(tprintf wl_bn_resume_inspect_fail "$_rec")${NC}" >&2
         return 1
     fi
     _wallos_start_id "$_rc_id" || { msg "${RED}$(tprintf wl_bn_restart_fail "interrupted backup")${NC}" >&2; return 1; }
@@ -7650,12 +7693,16 @@ wallos_backup_now() {
             # wallos_write_state directory guard.
             if [[ -d "$WALLOS_DIR/.backup-resume" ]]; then
                 rm -f -- "$_rec_tmp" 2>/dev/null || true
-                msg "${RED}Could not record the backup restart intent; refusing to stop the container.${NC}" >&2
+                msg "${RED}$(tr_msg wl_bn_record_fail)${NC}" >&2
                 return 1
             fi
-            if ! printf 'container=%s\nwas_running=1\n' "$_cid" > "$_rec_tmp" || ! chmod 600 "$_rec_tmp" || ! mv -f -- "$_rec_tmp" "$WALLOS_DIR/.backup-resume"; then
+            # q13-N6: fsync the temp record before the rename (the S37
+            # _abox_sync_file idiom, shared with the firewall config
+            # publish): without it a power loss after the rename could
+            # leave a directory entry pointing at unwritten content.
+            if ! printf 'container=%s\nwas_running=1\n' "$_cid" > "$_rec_tmp" || ! chmod 600 "$_rec_tmp" || ! _abox_sync_file "$_rec_tmp" || ! mv -f -- "$_rec_tmp" "$WALLOS_DIR/.backup-resume"; then
                 rm -f -- "$_rec_tmp" 2>/dev/null || true
-                msg "${RED}Could not record the backup restart intent; refusing to stop the container.${NC}" >&2
+                msg "${RED}$(tr_msg wl_bn_record_fail)${NC}" >&2
                 return 1
             fi
             # a16-N5 (post-commit check, same idiom as
@@ -7665,7 +7712,16 @@ wallos_backup_now() {
             # stray file is removed so no record is left behind.
             if [[ ! -f "$WALLOS_DIR/.backup-resume" ]]; then
                 rm -f -- "$WALLOS_DIR/.backup-resume/$(basename -- "$_rec_tmp")" 2>/dev/null || true
-                msg "${RED}Could not record the backup restart intent; refusing to stop the container.${NC}" >&2
+                msg "${RED}$(tr_msg wl_bn_record_fail)${NC}" >&2
+                return 1
+            fi
+            # q13-N6: fsync the parent directory after the rename, so
+            # the rename itself is durable before the container is
+            # stopped. A real I/O failure refuses the stop: without a
+            # durable record a power loss would leave a stopped
+            # container with no resume record.
+            if ! _abox_sync_file "$WALLOS_DIR"; then
+                msg "${RED}$(tr_msg wl_bn_record_fail)${NC}" >&2
                 return 1
             fi
             _wallos_stop_id "$_cid" || return 1
@@ -8598,10 +8654,26 @@ ss_effective_password() {
             # \x1f separator (not a tab: IFS whitespace would strip a
             # leading empty field) keeps the pair aligned.
             _main_pair=$(jq -r '.users[] | select(.name == "main" and .disabled != true and ((.blocked // "") == "")) | "\(.name)\u001f\(.secret // "")"' "$reg" 2>/dev/null | head -1 || true)
-            IFS=$'\x1f' read -r main_name main_secret <<< "$_main_pair"
+            # q13-N7: split on the FIRST U+001F with parameter expansion,
+            # not `read`: read discards a trailing delimiter, so a secret
+            # ending in U+001F lost its last character. ${var%%SEP*} takes
+            # everything before the first separator; ${var#*SEP} keeps
+            # everything after it, including a trailing separator.
+            if [[ "$_main_pair" == *$'\x1f'* ]]; then
+                main_name="${_main_pair%%$'\x1f'*}"
+                main_secret="${_main_pair#*$'\x1f'}"
+            else
+                main_name="$_main_pair"; main_secret=''
+            fi
             if [[ -z "$main_secret" ]]; then
                 _main_pair=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | "\(.name)\u001f\(.secret // "")"' "$reg" 2>/dev/null | head -1 || true)
-                IFS=$'\x1f' read -r main_name main_secret <<< "$_main_pair"
+                # q13-N7: same first-separator split as above.
+                if [[ "$_main_pair" == *$'\x1f'* ]]; then
+                    main_name="${_main_pair%%$'\x1f'*}"
+                    main_secret="${_main_pair#*$'\x1f'}"
+                else
+                    main_name="$_main_pair"; main_secret=''
+                fi
             fi
             if [[ -n "$main_secret" ]]; then
                 # G9b-12: the server key alone is not proof -- the USER

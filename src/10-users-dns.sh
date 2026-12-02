@@ -6814,21 +6814,23 @@ resolved_global_dns_check() {
     line="${line#Global:}"
     IFS=$' \t\n' read -ra exp <<< "$expected" || true
     IFS=$' \t\n' read -ra gottok <<< "$line" || true
-    # G7b-04 (audit-20261201): liveness-probe the ACTUAL endpoints
-    # (the Global line just read), not the expected ones, and probe
-    # them BEFORE the comparison returns: the old code probed the
-    # expected 127.0.0.1:5353 while the box was really on
-    # 127.0.0.1:53, and the port-stripped comparison passed first so
-    # the real endpoint was never probed at all. For DoT the probe
-    # likewise targets the actual host (with the caller TLS name).
-    if ! _resolved_dns_probe_any "$line" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
-    # Compare canonical host:port[#tls-name] on both sides: ports and
-    # TLS names are significant (see _resolved_dns_canon_token). For a
-    # DoT check the expected side carries the caller TLS name, since
-    # the expected value itself has no # suffix.
+    # Compare canonical host:port[#tls-name] on both sides FIRST:
+    # ports and TLS names are significant (see
+    # _resolved_dns_canon_token). For a DoT check the expected side
+    # carries the caller TLS name, since the expected value itself
+    # has no # suffix.
     for tok in "${exp[@]}"; do _ctok=$(_resolved_dns_canon_token "$tok"); [[ -n "$dot_host" ]] && _ctok="${_ctok}#${dot_host}"; norm_exp+=("$_ctok"); done
     for tok in "${gottok[@]}"; do norm_got+=("$(_resolved_dns_canon_token "$tok")"); done
     [[ "$(printf '%s\n' "${norm_exp[@]}" | sort -u | tr '\n' ' ')" == "$(printf '%s\n' "${norm_got[@]}" | sort -u | tr '\n' ' ')" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
+    # r10b-N8 (audit-20261201): liveness-probe ONLY after the actual
+    # set is verified to equal the expected set. The old order probed
+    # the actual endpoints first, sending probe traffic to endpoints
+    # not yet validated as expected. The probe still targets the
+    # actual endpoints (which now equal the expected ones): a matching
+    # value can still be dead (127.0.0.1:53 with the proxy on :5353),
+    # and only probing the real path catches that. For DoT the probe
+    # likewise targets the actual host (with the caller TLS name).
+    if ! _resolved_dns_probe_any "$line" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
     # F06/R11-15: a global DNS list alone does not keep link DHCP
     # resolvers out of the query path, and a global route domain
     # of ~. alone does not either: any link domain (route-only
@@ -6873,7 +6875,7 @@ resolved_global_dns_check() {
             done
             if (( _has_route == 0 )); then
                 # H-25(1) / G7b-04: liveness was already probed above,
-                # on the ACTUAL endpoints (a matching value can still
+                # on the verified endpoints (a matching value can still
                 # be dead: 127.0.0.1:53 with the proxy on :5353).
                 RESOLVED_DNS_CHECK_WARN="$_fail_domains"
                 return 0
@@ -6883,7 +6885,7 @@ resolved_global_dns_check() {
         return 1
     fi
     # H-25(1) / G7b-04: liveness was already probed above, on the
-    # ACTUAL endpoints; nothing left to probe here.
+    # verified endpoints; nothing left to probe here.
     return 0
 }
 

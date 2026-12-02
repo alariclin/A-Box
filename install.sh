@@ -3111,12 +3111,12 @@ tr_msg() {
         fa:wl_rt_declined) echo '[!] کاربر حذف بسته‌های متعارض را تأیید نکرد؛ نصب Docker CE ادامه نیافت.' ;;
         zh-tw:wl_rt_declined) echo '[!] 使用者未授權刪除衝突套件；未繼續安裝 Docker CE。' ;;
         ja:wl_rt_declined) echo '[!] 競合パッケージの削除が承認されませんでした。Docker CE のインストールを続行しません。' ;;
-        zh:wl_rt_ce_fail) echo '[!] Docker CE 安装失败；冲突包未被移除（安装与移除在同一事务内执行，失败时系统保持不变）。' ;;
-        en:wl_rt_ce_fail) echo '[!] Docker CE installation failed; the conflicting packages were left untouched (install and removal run as a single transaction, so a failure changes nothing).' ;;
-        ru:wl_rt_ce_fail) echo '[!] Установка Docker CE не удалась; конфликтующие пакеты не тронуты (установка и удаление выполняются одной транзакцией, поэтому при сбое ничего не меняется).' ;;
-        fa:wl_rt_ce_fail) echo '[!] نصب Docker CE ناموفق بود؛ بسته‌های متعارض دست‌نخورده باقی ماندند (نصب و حذف در یک تراکنش انجام می‌شوند، پس در صورت شکست چیزی تغییر نمی‌کند).' ;;
-        zh-tw:wl_rt_ce_fail) echo '[!] Docker CE 安裝失敗；衝突套件未被移除（安裝與移除在同一交易內執行，失敗時系統保持不變）。' ;;
-        ja:wl_rt_ce_fail) echo '[!] Docker CE のインストールに失敗しました。競合パッケージは削除されていません（インストールと削除は単一のトランザクションで実行されるため、失敗しても何も変わりません）。' ;;
+        zh:wl_rt_ce_fail) echo '[!] Docker CE 安装失败；冲突包是否被移除取决于失败的阶段：解析／下载阶段失败则未被移除，运行期失败可能已写入部分变更，请用 dnf history 检查并按需回滚。' ;;
+        en:wl_rt_ce_fail) echo '[!] Docker CE installation failed; whether the conflicting packages were removed depends on when it failed: a resolve/download failure leaves them untouched, but a run-time failure may have partially applied -- check with `dnf history` and roll back if needed.' ;;
+        ru:wl_rt_ce_fail) echo '[!] Установка Docker CE не удалась; были ли удалены конфликтующие пакеты, зависит от этапа сбоя: сбой на этапе разрешения/загрузки их не трогает, а сбой во время выполнения может частично примениться -- проверьте `dnf history` и при необходимости откатите.' ;;
+        fa:wl_rt_ce_fail) echo '[!] نصب Docker CE ناموفق بود؛ اینکه بسته‌های متعارض حذف شده‌اند یا نه به مرحلهٔ شکست بستگی دارد: شکست در مرحلهٔ حل/دانلود آن‌ها را دست‌نخورده می‌گذارد، اما شکست هنگام اجرا ممکن است بخشی را اعمال کرده باشد -- با `dnf history` بررسی و در صورت نیاز بازگردانید.' ;;
+        zh-tw:wl_rt_ce_fail) echo '[!] Docker CE 安裝失敗；衝突套件是否被移除取決於失敗階段：解析／下載失敗則未動，執行期失敗可能已部分變更，請用 dnf history 檢查並按需回復。' ;;
+        ja:wl_rt_ce_fail) echo '[!] Docker CE のインストールに失敗しました。競合パッケージが削除されたかどうかは失敗した段階によります。解決／ダウンロード段階での失敗なら変更はありませんが、実行時の失敗では部分的に適用されている可能性があります。`dnf history` で確認し、必要に応じてロールバックしてください。' ;;
         zh:wl_rt_unsupported) echo '当前系统 %s 暂不支持自动安装 Docker，未修改系统。' ;;
         en:wl_rt_unsupported) echo 'OS %s does not support automatic Docker installation; no system changes made.' ;;
         ru:wl_rt_unsupported) echo 'ОС %s не поддерживается автоматической установкой Docker; системные изменения не выполнены.' ;;
@@ -13241,7 +13241,7 @@ proto_label() {
 pause_return() {
     # Piped-menu automation: skip pause when stdin is not a TTY (non-interactive).
     [[ ! -t 0 ]] && return 0
-    local released=0
+    local released=0 _relock_rc=0 _relock_err='' _relock_tries=0
     if [[ -t 0 ]]; then
         # Briefly release exclusive flock during idle prompt so cron helpers can run.
         if [[ "${ABOX_RUNTIME_LOCK_MODE:-}" == flock ]] && [[ -e /proc/$$/fd/9 ]]; then
@@ -13254,15 +13254,42 @@ pause_return() {
             # returned anyway, and the next menu step (e.g.
             # language_menu -> save_lang) writes state with no
             # re-acquire on its path -- so a lost lock meant silent
-            # unprotected writes. Keep retrying until the lock is
-            # re-acquired; the holder is normally a short-lived cron
-            # helper. No warning is printed for the transient wait:
-            # a warning plus a return would be the old bug in a new
-            # shape (callers do not check pause_return's status).
-            # M-03's "must not kill the session" still holds: this
-            # waits instead of dying.
-            if ! flock -w 15 9 2>/dev/null; then
-                until flock -w 5 9 2>/dev/null; do sleep 1; done
+            # unprotected writes.
+            # q01b-N1 (audit-20261201): the old retry loop treated
+            # every flock failure alike. A contention timeout
+            # (flock rc 1) is transient and worth retrying; any other
+            # rc (e.g. 65 on a closed/invalid fd 9) is permanent and
+            # can never recover, so it aborts loudly with the flock
+            # error instead of spinning forever in silence. Even
+            # contention is bounded (12 x ~6 s): past that the session
+            # also aborts with a diagnostic rather than hanging
+            # without the lock. (M-03 "must not kill the session"
+            # still holds for transient contention -- it is retried,
+            # not fatal; only a lock that can never come back, or a
+            # contention that never clears, ends the session.)
+            # NOTE: flock runs inside $(...) so its stderr is captured;
+            # it still locks the shared fd 9 open file description,
+            # so the lock survives the subshell.
+            _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
+            if (( _relock_rc != 0 )); then
+                if (( _relock_rc != 1 )); then
+                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
+                    die 'runtime lock re-acquire failed'
+                fi
+                while (( _relock_tries < 12 )); do
+                    _relock_tries=$(( _relock_tries + 1 ))
+                    _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
+                    if (( _relock_rc == 0 )); then break; fi
+                    if (( _relock_rc != 1 )); then
+                        printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
+                        die 'runtime lock re-acquire failed'
+                    fi
+                    sleep 1
+                done
+                if (( _relock_rc != 0 )); then
+                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock after ${_relock_tries} retries (still contended); refusing to continue without the lock." >&2
+                    die 'runtime lock re-acquire timed out'
+                fi
             fi
         fi
     fi
@@ -13280,7 +13307,7 @@ confirm_yes_no() {
 }
 
 detect_lang() {
-    local _raw=''
+    local _raw='' _safe_raw=''
     if [[ -n "${ABOX_LANG_OVERRIDE:-}" ]]; then
         _raw="$ABOX_LANG_OVERRIDE"
     elif [[ -n "${ABOX_LANG:-}" && "${ABOX_LANG:-}" != 'zh' ]]; then
@@ -13296,7 +13323,11 @@ detect_lang() {
         if [[ "$ABOX_LANG" == 'zh' ]]; then
             case "$_raw" in
                 zh|zh_CN|zh-CN|cn|CN|中文) ;;
-                *) printf '%s\n' "A-Box: unsupported language '$_raw'; falling back to zh." >&2 ;;
+                # q01b-N3 (audit-20261201): never print the raw value
+                # to stderr -- it is untrusted input and may carry
+                # newlines/control characters that forge extra log
+                # lines. Print the control-stripped form only.
+                *) _safe_raw=$(printf '%s' "$_raw" | tr -d '[:cntrl:]'); printf '%s\n' "A-Box: unsupported language '$_safe_raw'; falling back to zh." >&2 ;;
             esac
         fi
     else
@@ -14413,7 +14444,12 @@ __abox_try_v4() {
         # NOTE: the curl must run WITHOUT a pipe here -- `x=$(a | b)`
         # reports the assignment's status, not the pipeline's, so
         # PIPESTATUS would be lost. Capture the body, then strip it.
-        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        # q01b-N4 (audit-20261201): `-m` bounds time only, not bytes,
+        # so an unbounded body was collected into a shell variable.
+        # `--max-filesize 4096` bounds the body (an IP answer is tens
+        # of bytes); oversize aborts with curl rc 63, which the rc
+        # gate below already treats as a failed transfer.
+        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
@@ -14437,7 +14473,9 @@ __abox_try_v6() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        # q01b-N4 (audit-20261201): same byte bound as __abox_try_v4
+        # (see above) -- `-m` alone bounds time, not bytes.
+        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
@@ -62200,21 +62238,23 @@ resolved_global_dns_check() {
     line="${line#Global:}"
     IFS=$' \t\n' read -ra exp <<< "$expected" || true
     IFS=$' \t\n' read -ra gottok <<< "$line" || true
-    # G7b-04 (audit-20261201): liveness-probe the ACTUAL endpoints
-    # (the Global line just read), not the expected ones, and probe
-    # them BEFORE the comparison returns: the old code probed the
-    # expected 127.0.0.1:5353 while the box was really on
-    # 127.0.0.1:53, and the port-stripped comparison passed first so
-    # the real endpoint was never probed at all. For DoT the probe
-    # likewise targets the actual host (with the caller TLS name).
-    if ! _resolved_dns_probe_any "$line" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
-    # Compare canonical host:port[#tls-name] on both sides: ports and
-    # TLS names are significant (see _resolved_dns_canon_token). For a
-    # DoT check the expected side carries the caller TLS name, since
-    # the expected value itself has no # suffix.
+    # Compare canonical host:port[#tls-name] on both sides FIRST:
+    # ports and TLS names are significant (see
+    # _resolved_dns_canon_token). For a DoT check the expected side
+    # carries the caller TLS name, since the expected value itself
+    # has no # suffix.
     for tok in "${exp[@]}"; do _ctok=$(_resolved_dns_canon_token "$tok"); [[ -n "$dot_host" ]] && _ctok="${_ctok}#${dot_host}"; norm_exp+=("$_ctok"); done
     for tok in "${gottok[@]}"; do norm_got+=("$(_resolved_dns_canon_token "$tok")"); done
     [[ "$(printf '%s\n' "${norm_exp[@]}" | sort -u | tr '\n' ' ')" == "$(printf '%s\n' "${norm_got[@]}" | sort -u | tr '\n' ' ')" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
+    # r10b-N8 (audit-20261201): liveness-probe ONLY after the actual
+    # set is verified to equal the expected set. The old order probed
+    # the actual endpoints first, sending probe traffic to endpoints
+    # not yet validated as expected. The probe still targets the
+    # actual endpoints (which now equal the expected ones): a matching
+    # value can still be dead (127.0.0.1:53 with the proxy on :5353),
+    # and only probing the real path catches that. For DoT the probe
+    # likewise targets the actual host (with the caller TLS name).
+    if ! _resolved_dns_probe_any "$line" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
     # F06/R11-15: a global DNS list alone does not keep link DHCP
     # resolvers out of the query path, and a global route domain
     # of ~. alone does not either: any link domain (route-only
@@ -62259,7 +62299,7 @@ resolved_global_dns_check() {
             done
             if (( _has_route == 0 )); then
                 # H-25(1) / G7b-04: liveness was already probed above,
-                # on the ACTUAL endpoints (a matching value can still
+                # on the verified endpoints (a matching value can still
                 # be dead: 127.0.0.1:53 with the proxy on :5353).
                 RESOLVED_DNS_CHECK_WARN="$_fail_domains"
                 return 0
@@ -62269,7 +62309,7 @@ resolved_global_dns_check() {
         return 1
     fi
     # H-25(1) / G7b-04: liveness was already probed above, on the
-    # ACTUAL endpoints; nothing left to probe here.
+    # verified endpoints; nothing left to probe here.
     return 0
 }
 
@@ -73040,15 +73080,21 @@ wallos_install_runtime() {
             for pkg in docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate docker-logrotate docker-engine docker.io containerd podman podman-docker runc; do
                 rpm -q "$pkg" >/dev/null 2>&1 && docker_conflicts+=("$pkg")
             done
-            # G9a-4: the conflicting packages are NOT removed in a
-            # standalone step. A failed docker-ce install after a
-            # standalone remove leaves the host with neither runtime
-            # and no recovery path. Instead the removal rides the
-            # install transaction (--allowerasing): dnf resolves the
-            # conflicts and the install atomically, so a failed
-            # transaction changes nothing and the old runtime stays
-            # installed. The consent prompt above still lists exactly
-            # the packages the transaction may erase.
+            # G9a-4 (corrected audit-20261201): the conflicting
+            # packages are NOT removed in a standalone step. A failed
+            # docker-ce install after a standalone remove leaves the
+            # host with neither runtime and no recovery path. Instead
+            # the removal rides the install transaction
+            # (--allowerasing). NOTE: a failed transaction does NOT
+            # guarantee nothing changed -- rpm/dnf transactions are
+            # not atomic, so a run-time failure can leave a partial
+            # state (recover with `dnf history undo`); only a
+            # resolve/download-stage failure leaves the conflicting
+            # packages untouched, and the prerequisite packages and
+            # the repo file above are already written by then. The
+            # wl_rt_ce_fail message says so. The consent prompt above
+            # still lists exactly the packages the transaction may
+            # erase.
             local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
                 msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"
@@ -86910,6 +86956,21 @@ check_i18n_parity_file() {
     (( _bad > 255 )) && _bad=255
     return "$_bad"
 }
+# a21-N4 (audit-20261201): kill a C-1 fake core AND its children. The
+# fake core runs `-c 'sleep 120; :'`, which forks a `sleep 120` child
+# that inherits fd 9 (the runtime lock); killing only the fake bash
+# leaves the sleep alive holding the lock until it exits. pgrep -P
+# lists children by parent pid (no -f pattern, so no self-match
+# hazard -- see AGENTS.md pgrep note).
+_c1_kill_tree() {
+    local _c1_pid="${1:-}" _c1_child=''
+    [[ -n "$_c1_pid" ]] || return 0
+    for _c1_child in $(pgrep -P "$_c1_pid" 2>/dev/null); do
+        kill -KILL "$_c1_child" 2>/dev/null || true
+    done
+    kill -KILL "$_c1_pid" 2>/dev/null || true
+    wait "$_c1_pid" 2>/dev/null || true
+}
 run_self_tests() {
     # E-2-FIX: Disable Xray binary version probe for all self-tests.
     # effective_xray_version() prefers installed /usr/local/bin/xray over ABOX_XRAY_VERSION,
@@ -88095,7 +88156,8 @@ PY_SELFTEST_TAR
             fi
             local _cf_real='' _cf_serve='' _cf_ver='' _cf_fx='' _cf_t=''
             _cf_real=$(command sha256sum "$1" 2>/dev/null | awk '{print $1}') || return 1
-            for _cf_serve in ${_CF_STUB_SERVE:-} ${_CF_STUB_MIRROR_SERVE:-}; do
+            for _cf_serve in "${_CF_STUB_SERVE:-}" "${_CF_STUB_MIRROR_SERVE:-}"; do
+                [[ -n "$_cf_serve" ]] || continue
                 if [[ -f "$_cf_serve" ]] && [[ "$(command sha256sum "$_cf_serve" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
                     printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
                     return 0
@@ -90215,6 +90277,11 @@ Authentication: ML-KEM-768, Post-Quantum
     printf '%s' '{"core":"xray","tag":"xhttp","protocol":"vless","users":[{"name":"main","secret":"33333333-3333-4333-8333-333333333333","uuid":"33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__xhttp.json"
     _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must still succeed when one user link fails'; failures=$((failures + 1)); }
     [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must still export exactly 1 link with a dead xhttp registry present'; failures=$((failures + 1)); }
+    # a20-N2 (audit-20261201): assert the file is readable BEFORE the
+    # `! grep` absence check -- a missing/unreadable file makes grep
+    # exit 2, which `!` turns into a pass, conflating "dead link
+    # absent" with "file gone".
+    [[ -r "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 uri-list.txt must be readable before asserting the dead-xhttp link is absent'; failures=$((failures + 1)); }
     ! grep -Fq '33333333-3333-4333-8333-333333333333' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the dead-xhttp link'; failures=$((failures + 1)); }
     # Zero links: stale files must be cleared, not left serving.
     printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
@@ -90599,7 +90666,7 @@ PY_SELFTEST_YAML
     # only: the pair gate requires root:root ownership.
     if (( EUID == 0 )); then
         local _o42_tmp='' _o42_ok=1
-        _o42_tmp=$(mktemp -d /tmp/A-Box-o42-selftest.XXXXXX) || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
+        _o42_tmp=$(mktemp -d "$tmp/A-Box-o42-selftest.XXXXXX") || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
         if [[ -n "$_o42_tmp" && "$_o42_ok" == 1 ]]; then
             : > "$_o42_tmp/tmpl-fns.sh"
             for _sf in read_traffic_pair_fields __abox_tm_state_rollback; do
@@ -90611,6 +90678,14 @@ PY_SELFTEST_YAML
             done
             bash -n "$_o42_tmp/tmpl-fns.sh" || { echo 'FAIL: O4-2 self-test traffic template extraction is not valid bash'; failures=$((failures + 1)); }
             bash -n "$_o42_tmp/main-fns.sh" || { echo 'FAIL: O4-2 self-test main traffic extraction is not valid bash'; failures=$((failures + 1)); }
+            # a21-N2 (audit-20261201): `bash -n` only proves the file
+            # parses -- it never proves the functions were actually
+            # extracted. A missing read_traffic_pair_fields makes the
+            # subshell exit 127, which the `... && { echo FAIL; }`
+            # assertions below never see (vacuous pass). Assert the
+            # functions exist as functions after sourcing.
+            ( source "$_o42_tmp/tmpl-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_tm_state_rollback 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test traffic template extraction missed a function'; failures=$((failures + 1)); }
+            ( source "$_o42_tmp/main-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_traffic_state_rollback 2>/dev/null)" == 'function' ]] && [[ "$(type -t desired_state_valid 2>/dev/null)" == 'function' ]] && [[ "$(type -t traffic_period_valid 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test main extraction missed a function'; failures=$((failures + 1)); }
             mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
@@ -90626,7 +90701,10 @@ PY_SELFTEST_YAML
             printf 'GOOD\n' > "$_o42_tmp/main-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/main-outside"; ln -s "$_o42_tmp/main-outside" "$_o42_tmp/main-target"
             ( source "$_o42_tmp/main-fns.sh"; __abox_traffic_state_rollback 1 "$_o42_tmp/main-backup" "$_o42_tmp/main-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
             [[ "$(cat "$_o42_tmp/main-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/main-target" && "$(cat "$_o42_tmp/main-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 main rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
-            rm -rf -- "$_o42_tmp"
+            # a21-N3 (audit-20261201): the O4-2 dir now lives inside the
+            # self-test $tmp tree (same as C-1), so the unified cleanup
+            # covers it; a failed cleanup is a FAIL, not silent litter.
+            rm -rf -- "$_o42_tmp" || { echo 'FAIL: O4-2 self-test temp dir cleanup failed'; failures=$((failures + 1)); }
         fi
     fi
     # C-1 (Gemini): behaviour-level stop-family check with a fake core
@@ -90678,31 +90756,42 @@ PY_SELFTEST_YAML
             cp -f "$_c1_bash" "$_c1_tmp/xray" || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
             if [[ -e "$_c1_tmp/xray" ]]; then
                 _c1_fake=1
-                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-traffic.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
+                # a21-N1 (audit-20261201): the fake core must be alive
+                # before any match assertion runs. On a noexec tmp
+                # mount the exec fails (rc 126) and the old
+                # `>/dev/null 2>&1` swallowed it, so a dead fake was
+                # misreported as an implementation miss. Fail here,
+                # with the spawn error, instead.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-traffic.err" ]] && sed 's/^/FAIL: C-1 traffic spawn stderr: /' "$_c1_tmp/spawn-traffic.err" || true; fi
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
                 _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 traffic find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-main.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
+                # a21-N1 (audit-20261201): same alive check as the
+                # traffic spawn above -- a dead fake must fail here
+                # with its spawn error, not downstream as a miss.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-main.err" ]] && sed 's/^/FAIL: C-1 main spawn stderr: /' "$_c1_tmp/spawn-main.err" || true; fi
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
                 _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 main find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
                 wait "$_c1_pid" 2>/dev/null || true
                 rm -f "$_c1_tmp/xray"
                 _c1_fake=0
             fi
         fi
-        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && { kill -KILL "$_c1_pid" 2>/dev/null || true; wait "$_c1_pid" 2>/dev/null || true; }; rm -f "$_c1_tmp/xray"; fi
+        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && _c1_kill_tree "$_c1_pid"; rm -f "$_c1_tmp/xray"; fi
         rm -rf "$_c1_tmp"
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }

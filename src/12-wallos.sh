@@ -185,15 +185,21 @@ wallos_install_runtime() {
             for pkg in docker docker-client docker-client-latest docker-common docker-latest docker-latest-logrotate docker-logrotate docker-engine docker.io containerd podman podman-docker runc; do
                 rpm -q "$pkg" >/dev/null 2>&1 && docker_conflicts+=("$pkg")
             done
-            # G9a-4: the conflicting packages are NOT removed in a
-            # standalone step. A failed docker-ce install after a
-            # standalone remove leaves the host with neither runtime
-            # and no recovery path. Instead the removal rides the
-            # install transaction (--allowerasing): dnf resolves the
-            # conflicts and the install atomically, so a failed
-            # transaction changes nothing and the old runtime stays
-            # installed. The consent prompt above still lists exactly
-            # the packages the transaction may erase.
+            # G9a-4 (corrected audit-20261201): the conflicting
+            # packages are NOT removed in a standalone step. A failed
+            # docker-ce install after a standalone remove leaves the
+            # host with neither runtime and no recovery path. Instead
+            # the removal rides the install transaction
+            # (--allowerasing). NOTE: a failed transaction does NOT
+            # guarantee nothing changed -- rpm/dnf transactions are
+            # not atomic, so a run-time failure can leave a partial
+            # state (recover with `dnf history undo`); only a
+            # resolve/download-stage failure leaves the conflicting
+            # packages untouched, and the prerequisite packages and
+            # the repo file above are already written by then. The
+            # wl_rt_ce_fail message says so. The consent prompt above
+            # still lists exactly the packages the transaction may
+            # erase.
             local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
                 msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"

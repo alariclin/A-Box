@@ -2,6 +2,21 @@
 #   Source: install.sh lines 69270-72525 @ baseline 800a419bab03e7448533eb99072b3f07c8abba18
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
+# a21-N4 (audit-20261201): kill a C-1 fake core AND its children. The
+# fake core runs `-c 'sleep 120; :'`, which forks a `sleep 120` child
+# that inherits fd 9 (the runtime lock); killing only the fake bash
+# leaves the sleep alive holding the lock until it exits. pgrep -P
+# lists children by parent pid (no -f pattern, so no self-match
+# hazard -- see AGENTS.md pgrep note).
+_c1_kill_tree() {
+    local _c1_pid="${1:-}" _c1_child=''
+    [[ -n "$_c1_pid" ]] || return 0
+    for _c1_child in $(pgrep -P "$_c1_pid" 2>/dev/null); do
+        kill -KILL "$_c1_child" 2>/dev/null || true
+    done
+    kill -KILL "$_c1_pid" 2>/dev/null || true
+    wait "$_c1_pid" 2>/dev/null || true
+}
 run_self_tests() {
     # E-2-FIX: Disable Xray binary version probe for all self-tests.
     # effective_xray_version() prefers installed /usr/local/bin/xray over ABOX_XRAY_VERSION,
@@ -1187,7 +1202,8 @@ PY_SELFTEST_TAR
             fi
             local _cf_real='' _cf_serve='' _cf_ver='' _cf_fx='' _cf_t=''
             _cf_real=$(command sha256sum "$1" 2>/dev/null | awk '{print $1}') || return 1
-            for _cf_serve in ${_CF_STUB_SERVE:-} ${_CF_STUB_MIRROR_SERVE:-}; do
+            for _cf_serve in "${_CF_STUB_SERVE:-}" "${_CF_STUB_MIRROR_SERVE:-}"; do
+                [[ -n "$_cf_serve" ]] || continue
                 if [[ -f "$_cf_serve" ]] && [[ "$(command sha256sum "$_cf_serve" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
                     printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
                     return 0
@@ -3307,6 +3323,11 @@ Authentication: ML-KEM-768, Post-Quantum
     printf '%s' '{"core":"xray","tag":"xhttp","protocol":"vless","users":[{"name":"main","secret":"33333333-3333-4333-8333-333333333333","uuid":"33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__xhttp.json"
     _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must still succeed when one user link fails'; failures=$((failures + 1)); }
     [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must still export exactly 1 link with a dead xhttp registry present'; failures=$((failures + 1)); }
+    # a20-N2 (audit-20261201): assert the file is readable BEFORE the
+    # `! grep` absence check -- a missing/unreadable file makes grep
+    # exit 2, which `!` turns into a pass, conflating "dead link
+    # absent" with "file gone".
+    [[ -r "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 uri-list.txt must be readable before asserting the dead-xhttp link is absent'; failures=$((failures + 1)); }
     ! grep -Fq '33333333-3333-4333-8333-333333333333' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the dead-xhttp link'; failures=$((failures + 1)); }
     # Zero links: stale files must be cleared, not left serving.
     printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
@@ -3691,7 +3712,7 @@ PY_SELFTEST_YAML
     # only: the pair gate requires root:root ownership.
     if (( EUID == 0 )); then
         local _o42_tmp='' _o42_ok=1
-        _o42_tmp=$(mktemp -d /tmp/A-Box-o42-selftest.XXXXXX) || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
+        _o42_tmp=$(mktemp -d "$tmp/A-Box-o42-selftest.XXXXXX") || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
         if [[ -n "$_o42_tmp" && "$_o42_ok" == 1 ]]; then
             : > "$_o42_tmp/tmpl-fns.sh"
             for _sf in read_traffic_pair_fields __abox_tm_state_rollback; do
@@ -3703,6 +3724,14 @@ PY_SELFTEST_YAML
             done
             bash -n "$_o42_tmp/tmpl-fns.sh" || { echo 'FAIL: O4-2 self-test traffic template extraction is not valid bash'; failures=$((failures + 1)); }
             bash -n "$_o42_tmp/main-fns.sh" || { echo 'FAIL: O4-2 self-test main traffic extraction is not valid bash'; failures=$((failures + 1)); }
+            # a21-N2 (audit-20261201): `bash -n` only proves the file
+            # parses -- it never proves the functions were actually
+            # extracted. A missing read_traffic_pair_fields makes the
+            # subshell exit 127, which the `... && { echo FAIL; }`
+            # assertions below never see (vacuous pass). Assert the
+            # functions exist as functions after sourcing.
+            ( source "$_o42_tmp/tmpl-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_tm_state_rollback 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test traffic template extraction missed a function'; failures=$((failures + 1)); }
+            ( source "$_o42_tmp/main-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_traffic_state_rollback 2>/dev/null)" == 'function' ]] && [[ "$(type -t desired_state_valid 2>/dev/null)" == 'function' ]] && [[ "$(type -t traffic_period_valid 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test main extraction missed a function'; failures=$((failures + 1)); }
             mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
@@ -3718,7 +3747,10 @@ PY_SELFTEST_YAML
             printf 'GOOD\n' > "$_o42_tmp/main-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/main-outside"; ln -s "$_o42_tmp/main-outside" "$_o42_tmp/main-target"
             ( source "$_o42_tmp/main-fns.sh"; __abox_traffic_state_rollback 1 "$_o42_tmp/main-backup" "$_o42_tmp/main-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
             [[ "$(cat "$_o42_tmp/main-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/main-target" && "$(cat "$_o42_tmp/main-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 main rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
-            rm -rf -- "$_o42_tmp"
+            # a21-N3 (audit-20261201): the O4-2 dir now lives inside the
+            # self-test $tmp tree (same as C-1), so the unified cleanup
+            # covers it; a failed cleanup is a FAIL, not silent litter.
+            rm -rf -- "$_o42_tmp" || { echo 'FAIL: O4-2 self-test temp dir cleanup failed'; failures=$((failures + 1)); }
         fi
     fi
     # C-1 (Gemini): behaviour-level stop-family check with a fake core
@@ -3770,31 +3802,42 @@ PY_SELFTEST_YAML
             cp -f "$_c1_bash" "$_c1_tmp/xray" || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
             if [[ -e "$_c1_tmp/xray" ]]; then
                 _c1_fake=1
-                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-traffic.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
+                # a21-N1 (audit-20261201): the fake core must be alive
+                # before any match assertion runs. On a noexec tmp
+                # mount the exec fails (rc 126) and the old
+                # `>/dev/null 2>&1` swallowed it, so a dead fake was
+                # misreported as an implementation miss. Fail here,
+                # with the spawn error, instead.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-traffic.err" ]] && sed 's/^/FAIL: C-1 traffic spawn stderr: /' "$_c1_tmp/spawn-traffic.err" || true; fi
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
                 _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 traffic find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-main.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
+                # a21-N1 (audit-20261201): same alive check as the
+                # traffic spawn above -- a dead fake must fail here
+                # with its spawn error, not downstream as a miss.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-main.err" ]] && sed 's/^/FAIL: C-1 main spawn stderr: /' "$_c1_tmp/spawn-main.err" || true; fi
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
                 _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 main find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
                 wait "$_c1_pid" 2>/dev/null || true
                 rm -f "$_c1_tmp/xray"
                 _c1_fake=0
             fi
         fi
-        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && { kill -KILL "$_c1_pid" 2>/dev/null || true; wait "$_c1_pid" 2>/dev/null || true; }; rm -f "$_c1_tmp/xray"; fi
+        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && _c1_kill_tree "$_c1_pid"; rm -f "$_c1_tmp/xray"; fi
         rm -rf "$_c1_tmp"
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }

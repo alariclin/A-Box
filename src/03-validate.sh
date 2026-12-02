@@ -42,7 +42,7 @@ proto_label() {
 pause_return() {
     # Piped-menu automation: skip pause when stdin is not a TTY (non-interactive).
     [[ ! -t 0 ]] && return 0
-    local released=0
+    local released=0 _relock_rc=0 _relock_err='' _relock_tries=0
     if [[ -t 0 ]]; then
         # Briefly release exclusive flock during idle prompt so cron helpers can run.
         if [[ "${ABOX_RUNTIME_LOCK_MODE:-}" == flock ]] && [[ -e /proc/$$/fd/9 ]]; then
@@ -55,15 +55,42 @@ pause_return() {
             # returned anyway, and the next menu step (e.g.
             # language_menu -> save_lang) writes state with no
             # re-acquire on its path -- so a lost lock meant silent
-            # unprotected writes. Keep retrying until the lock is
-            # re-acquired; the holder is normally a short-lived cron
-            # helper. No warning is printed for the transient wait:
-            # a warning plus a return would be the old bug in a new
-            # shape (callers do not check pause_return's status).
-            # M-03's "must not kill the session" still holds: this
-            # waits instead of dying.
-            if ! flock -w 15 9 2>/dev/null; then
-                until flock -w 5 9 2>/dev/null; do sleep 1; done
+            # unprotected writes.
+            # q01b-N1 (audit-20261201): the old retry loop treated
+            # every flock failure alike. A contention timeout
+            # (flock rc 1) is transient and worth retrying; any other
+            # rc (e.g. 65 on a closed/invalid fd 9) is permanent and
+            # can never recover, so it aborts loudly with the flock
+            # error instead of spinning forever in silence. Even
+            # contention is bounded (12 x ~6 s): past that the session
+            # also aborts with a diagnostic rather than hanging
+            # without the lock. (M-03 "must not kill the session"
+            # still holds for transient contention -- it is retried,
+            # not fatal; only a lock that can never come back, or a
+            # contention that never clears, ends the session.)
+            # NOTE: flock runs inside $(...) so its stderr is captured;
+            # it still locks the shared fd 9 open file description,
+            # so the lock survives the subshell.
+            _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
+            if (( _relock_rc != 0 )); then
+                if (( _relock_rc != 1 )); then
+                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
+                    die 'runtime lock re-acquire failed'
+                fi
+                while (( _relock_tries < 12 )); do
+                    _relock_tries=$(( _relock_tries + 1 ))
+                    _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
+                    if (( _relock_rc == 0 )); then break; fi
+                    if (( _relock_rc != 1 )); then
+                        printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
+                        die 'runtime lock re-acquire failed'
+                    fi
+                    sleep 1
+                done
+                if (( _relock_rc != 0 )); then
+                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock after ${_relock_tries} retries (still contended); refusing to continue without the lock." >&2
+                    die 'runtime lock re-acquire timed out'
+                fi
             fi
         fi
     fi
@@ -81,7 +108,7 @@ confirm_yes_no() {
 }
 
 detect_lang() {
-    local _raw=''
+    local _raw='' _safe_raw=''
     if [[ -n "${ABOX_LANG_OVERRIDE:-}" ]]; then
         _raw="$ABOX_LANG_OVERRIDE"
     elif [[ -n "${ABOX_LANG:-}" && "${ABOX_LANG:-}" != 'zh' ]]; then
@@ -97,7 +124,11 @@ detect_lang() {
         if [[ "$ABOX_LANG" == 'zh' ]]; then
             case "$_raw" in
                 zh|zh_CN|zh-CN|cn|CN|中文) ;;
-                *) printf '%s\n' "A-Box: unsupported language '$_raw'; falling back to zh." >&2 ;;
+                # q01b-N3 (audit-20261201): never print the raw value
+                # to stderr -- it is untrusted input and may carry
+                # newlines/control characters that forge extra log
+                # lines. Print the control-stripped form only.
+                *) _safe_raw=$(printf '%s' "$_raw" | tr -d '[:cntrl:]'); printf '%s\n' "A-Box: unsupported language '$_safe_raw'; falling back to zh." >&2 ;;
             esac
         fi
     else
@@ -1214,7 +1245,12 @@ __abox_try_v4() {
         # NOTE: the curl must run WITHOUT a pipe here -- `x=$(a | b)`
         # reports the assignment's status, not the pipeline's, so
         # PIPESTATUS would be lost. Capture the body, then strip it.
-        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        # q01b-N4 (audit-20261201): `-m` bounds time only, not bytes,
+        # so an unbounded body was collected into a shell variable.
+        # `--max-filesize 4096` bounds the body (an IP answer is tens
+        # of bytes); oversize aborts with curl rc 63, which the rc
+        # gate below already treats as a failed transfer.
+        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
@@ -1238,7 +1274,9 @@ __abox_try_v6() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null)
+        # q01b-N4 (audit-20261201): same byte bound as __abox_try_v4
+        # (see above) -- `-m` alone bounds time, not bytes.
+        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')

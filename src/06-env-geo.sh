@@ -742,7 +742,8 @@ f2b_port_groups() {
 # file with no backup) -- but still reports rc 1, because no previous
 # config existed to restore; the caller must verify the target is
 # gone instead of treating rc 1 as a failed rollback. Symlinks are
-# never followed.
+# never followed. r04-N4: a failed copy with a backup present is rc 2,
+# so the caller can tell it apart from the strict rc 1 above.
 _f2b_backup_file() {
     local src="$1" bak="$2"
     if [[ -f "$src" && ! -L "$src" ]]; then
@@ -755,7 +756,10 @@ _f2b_backup_file() {
 _f2b_restore_file() {
     local src="$1" bak="$2" mode="${3:-strict}"
     if [[ -f "$bak" && ! -L "$bak" ]]; then
-        cp -p -- "$bak" "$src" || return 1
+        # r04-N4 (20261201): a failed copy is rc 2, distinct from the
+        # strict no-backup rollback-to-absent below (rc 1): the caller
+        # must not delete the backup when the restore never landed.
+        cp -p -- "$bak" "$src" || return 2
         return 0
     fi
     # No backup exists, so the target is new this round (first install).
@@ -781,9 +785,14 @@ _f2b_restore_file() {
 # Backups are deleted only if BOTH restores succeed; otherwise they are kept
 # with a warning so the old configs are not lost on a failed build.
 _f2b_restore_backups_or_keep() {
-    local filter_bak="$1" jail_bak="$2" ok=1
-    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || ok=0
-    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || ok=0
+    local filter_bak="$1" jail_bak="$2" ok=1 _frc=0 _jrc=0
+    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _frc=$?
+    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jrc=$?
+    # r04-N4 (20261201): rc 2 is a failed copy (keep the backups);
+    # strict rc 1 with the target gone is a successful rollback to
+    # absent, not a failure -- only a target left behind fails.
+    if (( _frc == 2 )) || { (( _frc == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then ok=0; fi
+    if (( _jrc == 2 )) || { (( _jrc == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then ok=0; fi
     if (( ok == 1 )); then
         rm -f -- "$filter_bak" "$jail_bak"
     else
@@ -1040,10 +1049,13 @@ EOF_F2B_UDP
                     # with the target gone means "no backup existed;
                     # rolled back to absent", which IS the rollback;
                     # only a target left behind is a real failure.
-                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || _fr=1
-                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || _jr=1
-                    if (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; then f2b_restore_ok=0; fi
-                    if (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; then f2b_restore_ok=0; fi
+                    # r04-N4 (20261201): rc 2 means the copy failed
+                    # with a backup present -- that IS a real failure
+                    # (the backup must be kept, never deleted).
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _fr=$?
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jr=$?
+                    if (( _fr == 2 )) || { (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then f2b_restore_ok=0; fi
+                    if (( _jr == 2 )) || { (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then f2b_restore_ok=0; fi
                 else
                     # M-23: restart failure -- the new config may be
                     # valid, so keep a new file with no backup.
@@ -1100,9 +1112,14 @@ hysteria_official_hop_firewall_ok() {
         # loopback, never external hop traffic. A negated `! -i lo` /
         # `! -d 127.0.0.1` is broad (everything except loopback) and
         # still counts, so the filter requires a non-`!` predecessor.
-        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+        # r04-N5 (20261201): strip --comment "..." segments before
+        # the filters below: a comment merely mentioning '-i lo' /
+        # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+        # real redirect rule. The strip runs after the REDIRECT
+        # match, so only the two exclusion filters see comment-free lines.
+        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
             if has_ipv6; then
-                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
             fi
             return 0
         fi
@@ -2445,9 +2462,14 @@ hysteria_official_hop_firewall_ok() {
     # loopback, never external hop traffic. A negated `! -i lo` /
     # `! -d 127.0.0.1` is broad (everything except loopback) and
     # still counts, so the filter requires a non-`!` predecessor.
-    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+    # r04-N5 (20261201): strip --comment "..." segments before
+    # the filters below: a comment merely mentioning '-i lo' /
+    # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+    # real redirect rule. The strip runs after the REDIRECT
+    # match, so only the two exclusion filters see comment-free lines.
+    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
         if has_ipv6; then
-            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
         fi
         return 0
     fi

@@ -17317,8 +17317,23 @@ prune_owned_core_families_except() {
             # and `die` here would abort an unrelated deploy. Warn and
             # skip instead, exactly like the tail F1 block: the rules
             # are reclaimed when the service is confirmed stopped.
+            # r02-N4 (20261201): that skip is only safe for a FOREIGN
+            # or absent service. When the service is A-Box-managed
+            # (abox_owns_service) and the stop cannot be confirmed --
+            # the query failed, or the service restarted after the
+            # stop above -- retry once, then die: deleting the family
+            # while hop rules may still be live strands them. (The
+            # tail F1 block needs no such branch: its guard already
+            # requires the service to be neither owned nor
+            # config-only, so a managed service cannot reach it.)
             if _hy2hop_service_stopped_quiet; then
                 remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            elif abox_owns_service hysteria; then
+                if _hy2hop_service_stopped_quiet; then
+                    remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+                else
+                    die "$(tprintf pr_remove "$srv")"
+                fi
             else
                 msg "${YELLOW}[!] $(tr_msg hy2hop_prune_skipped_running)${NC}"
             fi
@@ -22787,16 +22802,37 @@ __abox_fw_dropin_cores() {
 # Snapshots each pre-existing A-Box drop-in into $1/dropin-<core>.conf
 # and lists present cores in $1/dropins-present (one per line). A
 # same-name foreign file fails before any mutation (fail closed).
+# r02-N7 (20261201): strictness applies only to cores the write would
+# target (A-Box-managed unit). For any other core a foreign same-name
+# file is recorded in $1/dropins-skipped and left alone, so one
+# unrelated foreign core cannot block the whole install; an A-Box
+# file is still snapshotted whatever the unit state, so a later
+# rollback can restore it. r02-N8: $1/dropins-dirs-present records
+# the cores whose .service.d dir already existed, so rollback only
+# removes dirs this write created.
 __abox_fw_dropins_snapshot() {
-    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _unit _target
     : > "$tx_dir/dropins-present" || return 1
+    : > "$tx_dir/dropins-skipped" || return 1
+    : > "$tx_dir/dropins-dirs-present" || return 1
     for _core in $(__abox_fw_dropin_cores); do
-        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        _unit="$unit_dir/${_core}.service"
+        _dropdir="$unit_dir/${_core}.service.d"
+        if [[ -e "$_dropdir" || -L "$_dropdir" ]]; then
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-dirs-present" || return 1
+        fi
+        _dropin="$_dropdir/10-abox-firewall.conf"
         [[ -e "$_dropin" || -L "$_dropin" ]] || continue
-        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
-        cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
-        printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+        _target=0
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then _target=1; fi
+        if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+            cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+        elif [[ "$_target" == 1 ]]; then
+            return 1
+        else
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-skipped" || return 1
+        fi
     done
     return 0
 }
@@ -22812,9 +22848,24 @@ __abox_fw_dropins_write() {
     for _core in $(__abox_fw_dropin_cores); do
         _unit="$unit_dir/${_core}.service"
         [[ -f "$_unit" && ! -L "$_unit" ]] || continue
-        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
         _dropdir="$unit_dir/${_core}.service.d"
         _dropin="$_dropdir/10-abox-firewall.conf"
+        if ! grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            # r02-N6 (20261201): the unit went foreign -- remove this
+            # core's stale A-Box drop-in instead of bare-continue, or
+            # systemd keeps loading Requires=A-Box-firewall.service
+            # for a foreign-managed core. Only an A-Box-marked file
+            # is removed; a foreign same-name file is left alone.
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+                rm -f -- "$_dropin" || return 1
+            fi
+            continue
+        fi
+        # r02-N3 (20261201): never let install -d follow a symlinked
+        # drop-in dir into foreign ground. (The atomic writer below
+        # would refuse a symlinked parent dir as well; this asserts
+        # the invariant here, before any mutation.)
+        [[ -L "$_dropdir" ]] && return 1
         install -d -m 755 "$_dropdir" || return 1
         write_file_atomically_from_stdin "$_dropin" 644 <<EOF_ABOX_FW_DROPIN || return 1
 # Managed by A-Box
@@ -22831,17 +22882,33 @@ EOF_ABOX_FW_DROPIN
 # $1/dropins-present get their old file back, the rest get any new
 # drop-in removed (plus the now-empty .d dir). A missing snapshot file
 # fails closed instead of deleting files it cannot account for.
+# r02-N5 (20261201): a grep read error (rc 2) on dropins-present is
+# unknown, not "absent" -- that core is refused, never deleted.
+# r02-N8: only a .service.d dir absent from dropins-dirs-present
+# (i.e. created by this write) is removed; a pre-existing dir stays.
+# r02-N7: cores listed in dropins-skipped are left completely alone.
+# r02-N3: a symlinked drop-in dir is never written or deleted through.
 __abox_fw_dropins_rollback() {
-    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0 _grc=0 _drc=0
     [[ -f "$tx_dir/dropins-present" ]] || return 1
     for _core in $(__abox_fw_dropin_cores); do
         _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
-        if grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; then
+        _dropdir="$unit_dir/${_core}.service.d"
+        if [[ -f "$tx_dir/dropins-skipped" ]] && grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; then continue; fi
+        if [[ -L "$_dropdir" ]]; then _fail=1; continue; fi
+        grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; _grc=$?
+        if (( _grc == 0 )); then
             cp -a -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
+        elif (( _grc == 1 )); then
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+                rm -f -- "$_dropin" || _fail=1
+            fi
+            grep -Fxq "$_core" "$tx_dir/dropins-dirs-present" 2>/dev/null; _drc=$?
+            if [[ -d "$_dropdir" && ! -L "$_dropdir" ]] && (( _drc == 1 )); then
+                rmdir -- "$_dropdir" 2>/dev/null || true
+            fi
         else
-            rm -f -- "$_dropin" || _fail=1
-            _dropdir="$unit_dir/${_core}.service.d"
-            rmdir -- "$_dropdir" 2>/dev/null || true
+            _fail=1
         fi
     done
     return "$_fail"
@@ -23387,14 +23454,30 @@ nftables_native_rules_present() {
             return ((f == "ip" || f == "ip6") && (n == "filter" || n == "nat" || n == "mangle" || n == "raw" || n == "security"))
         }
         function parse_hook_type(line,    a, n, i) {
-            pend_hook = ""; pend_type = ""
+            pend_hook = ""; pend_type = ""; pend_priority = ""
             n = split(line, a, /[ \t\r;]+/)
             for (i = 1; i <= n; i++) {
                 if (a[i] == "type" && i + 1 <= n) pend_type = tolower(a[i+1])
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
+                if (a[i] == "priority" && i + 1 <= n) pend_priority = a[i+1]
             }
         }
-        function eval_chain() {
+        # r03-N2 (20261201): the iptables-nft standard priority for a
+        # (table, hook) pair (wiki.nftables.org, Configuring chains):
+        # raw -300, mangle -150, nat dst -100 / src 100, filter 0,
+        # security 50. "" means the pair has no standard priority.
+        function std_priority(tbl, hk) {
+            if (tbl == "raw") return -300
+            if (tbl == "mangle") return -150
+            if (tbl == "filter") return 0
+            if (tbl == "security") return 50
+            if (tbl == "nat") {
+                if (hk == "prerouting" || hk == "input") return -100
+                if (hk == "postrouting" || hk == "output") return 100
+            }
+            return ""
+        }
+        function eval_chain(    _std) {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
             # G3-03 (arb-B): an UPPERCASE standard name inside a compat
@@ -23408,6 +23491,13 @@ nftables_native_rules_present() {
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
                 if (pend_type == "" || pend_type != tolower(pend_name)) { native = 1; return }
+                # r03-N2 (20261201): a same-name/hook/type chain is
+                # iptables-nft evidence ONLY when its priority is the
+                # standard one for the pair. A missing, non-numeric,
+                # or different priority (or a pair with no standard,
+                # e.g. nat FORWARD) is native nftables evidence.
+                _std = std_priority(tolower(pend_name), pend_hook)
+                if (pend_priority == "" || pend_priority !~ /^-?[0-9]+$/ || _std == "" || pend_priority + 0 != _std) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {
@@ -30161,7 +30251,8 @@ f2b_port_groups() {
 # file with no backup) -- but still reports rc 1, because no previous
 # config existed to restore; the caller must verify the target is
 # gone instead of treating rc 1 as a failed rollback. Symlinks are
-# never followed.
+# never followed. r04-N4: a failed copy with a backup present is rc 2,
+# so the caller can tell it apart from the strict rc 1 above.
 _f2b_backup_file() {
     local src="$1" bak="$2"
     if [[ -f "$src" && ! -L "$src" ]]; then
@@ -30174,7 +30265,10 @@ _f2b_backup_file() {
 _f2b_restore_file() {
     local src="$1" bak="$2" mode="${3:-strict}"
     if [[ -f "$bak" && ! -L "$bak" ]]; then
-        cp -p -- "$bak" "$src" || return 1
+        # r04-N4 (20261201): a failed copy is rc 2, distinct from the
+        # strict no-backup rollback-to-absent below (rc 1): the caller
+        # must not delete the backup when the restore never landed.
+        cp -p -- "$bak" "$src" || return 2
         return 0
     fi
     # No backup exists, so the target is new this round (first install).
@@ -30200,9 +30294,14 @@ _f2b_restore_file() {
 # Backups are deleted only if BOTH restores succeed; otherwise they are kept
 # with a warning so the old configs are not lost on a failed build.
 _f2b_restore_backups_or_keep() {
-    local filter_bak="$1" jail_bak="$2" ok=1
-    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || ok=0
-    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || ok=0
+    local filter_bak="$1" jail_bak="$2" ok=1 _frc=0 _jrc=0
+    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _frc=$?
+    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jrc=$?
+    # r04-N4 (20261201): rc 2 is a failed copy (keep the backups);
+    # strict rc 1 with the target gone is a successful rollback to
+    # absent, not a failure -- only a target left behind fails.
+    if (( _frc == 2 )) || { (( _frc == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then ok=0; fi
+    if (( _jrc == 2 )) || { (( _jrc == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then ok=0; fi
     if (( ok == 1 )); then
         rm -f -- "$filter_bak" "$jail_bak"
     else
@@ -30459,10 +30558,13 @@ EOF_F2B_UDP
                     # with the target gone means "no backup existed;
                     # rolled back to absent", which IS the rollback;
                     # only a target left behind is a real failure.
-                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || _fr=1
-                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || _jr=1
-                    if (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; then f2b_restore_ok=0; fi
-                    if (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; then f2b_restore_ok=0; fi
+                    # r04-N4 (20261201): rc 2 means the copy failed
+                    # with a backup present -- that IS a real failure
+                    # (the backup must be kept, never deleted).
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _fr=$?
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jr=$?
+                    if (( _fr == 2 )) || { (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then f2b_restore_ok=0; fi
+                    if (( _jr == 2 )) || { (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then f2b_restore_ok=0; fi
                 else
                     # M-23: restart failure -- the new config may be
                     # valid, so keep a new file with no backup.
@@ -30519,9 +30621,14 @@ hysteria_official_hop_firewall_ok() {
         # loopback, never external hop traffic. A negated `! -i lo` /
         # `! -d 127.0.0.1` is broad (everything except loopback) and
         # still counts, so the filter requires a non-`!` predecessor.
-        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+        # r04-N5 (20261201): strip --comment "..." segments before
+        # the filters below: a comment merely mentioning '-i lo' /
+        # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+        # real redirect rule. The strip runs after the REDIRECT
+        # match, so only the two exclusion filters see comment-free lines.
+        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
             if has_ipv6; then
-                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
             fi
             return 0
         fi
@@ -31864,9 +31971,14 @@ hysteria_official_hop_firewall_ok() {
     # loopback, never external hop traffic. A negated `! -i lo` /
     # `! -d 127.0.0.1` is broad (everything except loopback) and
     # still counts, so the filter requires a non-`!` predecessor.
-    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+    # r04-N5 (20261201): strip --comment "..." segments before
+    # the filters below: a comment merely mentioning '-i lo' /
+    # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+    # real redirect rule. The strip runs after the REDIRECT
+    # match, so only the two exclusion filters see comment-free lines.
+    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
         if has_ipv6; then
-            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
         fi
         return 0
     fi

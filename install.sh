@@ -30017,10 +30017,19 @@ env_set_value() {
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        local _tmp _mode _line _replaced=0 _nonl=0 _write_ok=1
+        local _tmp _mode _line _replaced=0 _nonl=0 _write_ok=1 _expected_lines=0 _lines_read=0
         _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
         _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
         [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        # q05-N3 (20261201): count the source lines before the loop:
+        # bash read returns rc 1 for BOTH EOF and a mid-file I/O
+        # error, so the loop cannot tell them apart, and its exit
+        # status is the last printf's rc 0. The pre-publish line
+        # count below is the integrity check that catches a
+        # truncated temp file (a read error loses every later line).
+        _expected_lines=$(wc -l < "$_envf" 2>/dev/null) || { rm -f -- "$_tmp"; return 1; }
+        [[ "$_expected_lines" =~ ^[0-9]+$ ]] || { rm -f -- "$_tmp"; return 1; }
+        _expected_lines=$(( _expected_lines + _nonl ))
         # R-N14 (20261201): check every printf. The loop's exit status
         # is its body's last command, so a failed printf on a matching
         # (last) line used to be masked by the `_replaced=1`
@@ -30028,6 +30037,7 @@ env_set_value() {
         # mv a truncated temp file over .env. A failed write now
         # deletes the temp file and keeps the original.
         while IFS= read -r _line || [[ -n "$_line" ]]; do
+            _lines_read=$((_lines_read + 1))
             if [[ "$_line" == "$_key="* ]]; then
                 printf '%s=%s\n' "$_key" "$_q" || _write_ok=0
                 _replaced=1
@@ -30036,6 +30046,12 @@ env_set_value() {
             fi
         done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         (( _write_ok == 1 )) || { rm -f -- "$_tmp"; return 1; }
+        # q05-N3 (20261201): publish only a complete temp file: a
+        # mid-file read error truncates it, and the loop exit status
+        # above cannot see it (last printf rc 0). Fewer lines read
+        # than the source holds means data was lost: drop the temp
+        # file and keep the original .env.
+        (( _lines_read == _expected_lines )) || { rm -f -- "$_tmp"; return 1; }
         (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
         # R-N14 (20261201): the old `&& truncate ... || true` masked a
         # truncate failure the same way. Fail instead of publishing a
@@ -30507,7 +30523,15 @@ _f2b_restore_file() {
         # r04-N4 (20261201): a failed copy is rc 2, distinct from the
         # strict no-backup rollback-to-absent below (rc 1): the caller
         # must not delete the backup when the restore never landed.
-        cp -p -- "$bak" "$src" || return 2
+        # q05-N4 (20261201): copy to a temp file in the same directory
+        # and rename it over the live target. cp straight onto the
+        # target truncates it first, so a mid-copy failure leaves a
+        # truncated live config; the rename is atomic, so the live
+        # file is either the whole backup or the whole old config.
+        local _tmp
+        _tmp=$(mktemp "$(dirname -- "$src")/.f2b-restore.XXXXXX") || return 2
+        cp -p -- "$bak" "$_tmp" || { rm -f -- "$_tmp"; return 2; }
+        mv -f -- "$_tmp" "$src" || { rm -f -- "$_tmp"; return 2; }
         return 0
     fi
     # No backup exists, so the target is new this round (first install).
@@ -30860,14 +30884,18 @@ hysteria_official_hop_firewall_ok() {
         # loopback, never external hop traffic. A negated `! -i lo` /
         # `! -d 127.0.0.1` is broad (everything except loopback) and
         # still counts, so the filter requires a non-`!` predecessor.
-        # r04-N5 (20261201): strip --comment "..." segments before
+        # r04-N5 (20261201): strip --comment "..." segments before the REDIRECT match and
         # the filters below: a comment merely mentioning '-i lo' /
         # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
-        # real redirect rule. The strip runs after the REDIRECT
-        # match, so only the two exclusion filters see comment-free lines.
-        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+        # real redirect rule. The strip runs before the REDIRECT
+        # match, so the REDIRECT match and both exclusion filters see
+        # comment-free lines.
+        # q05-N1 (20261201): the strip MUST precede the match: a
+        # comment merely mentioning the redirect pattern used to
+        # satisfy it while the real action was ACCEPT.
+        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
             if has_ipv6; then
-                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
             fi
             return 0
         fi
@@ -30887,7 +30915,7 @@ hysteria_official_hop_firewall_ok() {
         # table still does not count.
         local _nft_need6=0
         has_ipv6 && _nft_need6=1
-        if nft list ruleset 2>/dev/null | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
+        if nft list ruleset 2>/dev/null | sed -E 's/comment "([^"\\]|\\.)*"//g' | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
             BEGIN { depth = 0; fam = ""; tbl = ""; chain = ""; hookok = 0; hit4 = 0; hit6 = 0 }
             /^[[:space:]]*table[[:space:]]/ { fam = $2; tbl = $3 }
             /^[[:space:]]*chain[[:space:]]/ { chain = $2; hookok = 0 }
@@ -32213,14 +32241,18 @@ hysteria_official_hop_firewall_ok() {
     # loopback, never external hop traffic. A negated `! -i lo` /
     # `! -d 127.0.0.1` is broad (everything except loopback) and
     # still counts, so the filter requires a non-`!` predecessor.
-    # r04-N5 (20261201): strip --comment "..." segments before
+    # r04-N5 (20261201): strip --comment "..." segments before the REDIRECT match and
     # the filters below: a comment merely mentioning '-i lo' /
     # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
-    # real redirect rule. The strip runs after the REDIRECT
-    # match, so only the two exclusion filters see comment-free lines.
-    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
+    # real redirect rule. The strip runs before the REDIRECT
+    # match, so the REDIRECT match and both exclusion filters see
+    # comment-free lines.
+    # q05-N1 (20261201): the strip MUST precede the match: a
+    # comment merely mentioning the redirect pattern used to
+    # satisfy it while the real action was ACCEPT.
+    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
         if has_ipv6; then
-            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
+            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
         fi
         return 0
     fi
@@ -32239,7 +32271,7 @@ hysteria_official_hop_firewall_ok() {
         # table still does not count.
         local _nft_need6=0
         has_ipv6 && _nft_need6=1
-        if nft list ruleset 2>/dev/null | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
+        if nft list ruleset 2>/dev/null | sed -E 's/comment "([^"\\]|\\.)*"//g' | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
             BEGIN { depth = 0; fam = ""; tbl = ""; chain = ""; hookok = 0; hit4 = 0; hit6 = 0 }
             /^[[:space:]]*table[[:space:]]/ { fam = $2; tbl = $3 }
             /^[[:space:]]*chain[[:space:]]/ { chain = $2; hookok = 0 }
@@ -32296,7 +32328,8 @@ failed_srv=''
 # asking whether the service process is alive: socket =
 # check_socket_or_fail (failed_proto/failed_port name the socket),
 # service = service_active_owned, firewall = hop-firewall check.
-# Non-socket kinds keep the legacy liveness re-verify.
+# q05-N2 (20261201): every kind re-verifies its own check;
+# liveness alone clears nothing anymore.
 failed_kind=''
 failed_proto=''
 failed_port=''
@@ -32341,15 +32374,31 @@ fi
 # key-gated exactly as before.
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
+# q05-N2 (20261201): the Hy2 hop-firewall check, shared by the initial
+# detection below and the R-N5 re-verify in the probe tail. A firewall
+# failure must re-test the RULE, not the process: official impl runs
+# hysteria_official_hop_firewall_ok, manual impl re-runs the -C
+# existence checks (v4, plus v6 when usable). Returns 0 only when the
+# redirect rule(s) are present; any other impl returns 1.
+_probe_hy2_firewall_ok() {
+    if [[ "${HY2_HOP_IMPL:-}" == official ]]; then
+        hysteria_official_hop_firewall_ok
+        return $?
+    elif [[ "${HY2_HOP_IMPL:-}" == manual ]]; then
+        local _redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
+        _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$_redirect_port" 2>/dev/null || return 1
+        if has_ipv6 && ipv6_nat_redirect_usable; then
+            _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$_redirect_port" 2>/dev/null || return 1
+        fi
+        return 0
+    fi
+    return 1
+}
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == official && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" ]]; then
-    hysteria_official_hop_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
+    _probe_hy2_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == manual && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" && -n "${INGRESS_IF:-}" ]]; then
-    redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
-    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
-    if has_ipv6 && ipv6_nat_redirect_usable; then
-        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
-    fi
+    _probe_hy2_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || -z "${XHTTP_PORT:-}" ]] || check_socket_or_fail tcp "$XHTTP_PORT" "$MAIN_PID" "$MAIN_SRV"
@@ -32476,7 +32525,13 @@ fi
 # liveness alone used to clear the count forever while the port
 # stayed silent. Socket re-test rc 2 (ss failed) keeps the count and
 # yields this round; rc 1 (still not listening) falls through to the
-# restart below. Non-socket kinds keep the legacy liveness re-verify.
+# restart below.
+# q05-N2 (20261201): every kind re-verifies its own check now;
+# liveness alone clears nothing. firewall = the Hy2 hop redirect
+# rule(s) (official or manual impl, via _probe_hy2_firewall_ok);
+# service = the service being active again, which IS that kind's
+# check. Any other kind falls through to the restart below instead
+# of clearing the count on a live process.
 if [[ "${failed_kind:-}" == socket ]]; then
     if service_active_owned "$failed_srv"; then
         socket_owned_by_pid "${failed_proto:-}" "${failed_port:-}" "${SERVICE_PID:-}"
@@ -32487,7 +32542,11 @@ if [[ "${failed_kind:-}" == socket ]]; then
             *) exit 0 ;;
         esac
     fi
-elif service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+elif [[ "${failed_kind:-}" == firewall ]]; then
+    if service_active_owned "$failed_srv" && _probe_hy2_firewall_ok; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+elif [[ "${failed_kind:-}" == service ]]; then
+    if service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+fi
 if restart_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; else printf '%s %s\n' "$count" "$now" > "$STATE"; fi
 # F3: orphan diagnostic (read-only report; never rebuilds). Runs only
 # after the failure-count (>=3) and 600s gates above, so a transient

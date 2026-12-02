@@ -342,9 +342,18 @@ fi
 # Drive the real wallos_db_repair_poisoned with a running container
 # and a journal that makes resume stop the container and then refuse
 # (terminal branch: phase=failed, live==new, double hit, no swap
-# record, backup gone). The resume failure must reach the shared
-# abort, which restarts the container: docker.log must show stop
-# BEFORE start, the container ends running, and the journal is kept.
+# record, backup gone).
+# FU3-Q1b-1 (supersedes the pre-FU3 expectation below): a resume
+# refusal proves nothing about the live set -- the double hit with
+# no swap record cannot tell the pre-repair db from the new db --
+# so the resume failure now reaches the shared abort with
+# _no_restart=1: docker.log must show the stop with NO start, the
+# container ends STOPPED, and the journal is kept for the next run
+# (or a human) to resume from a known state. Restarting here would
+# hand an unverified live set to a running container. The abort
+# helper's own restart behaviour is still pinned by the
+# FU-Q2-4-ABORT helper unit test above (direct abort call, default
+# _no_restart=0).
 setup_db plain; docker_running
 live_h=$(sha256sum "$WALLOS_DIR/db/wallos.db" | awk '{print $1}')
 rm -rf -- "$WALLOS_DIR/backups"
@@ -354,8 +363,8 @@ write_journal 'phase=failed' "$live_h" "$live_h" '' ''
 _rc_wiring=$(cat "$TMP/rc-q24wiring")
 _stop_line=$(grep -n '^stop ' "$TMP/docker.log" | head -1 | cut -d: -f1)
 _start_line=$(grep -n '^start ' "$TMP/docker.log" | head -1 | cut -d: -f1)
-if [[ "$_rc_wiring" == 1 && -n "$_stop_line" && -n "$_start_line" ]] && (( _stop_line < _start_line )) && [[ "$(cat "$TMP/dstate/running")" == 1 ]] && [[ -e "$WALLOS_DIR/.db-repair-journal" ]]; then
-    good "FU-Q2-4-WIRING: real caller: resume fails after stopping (rc=1) and abort restarts the container (stop #$_stop_line before start #$_start_line, running=1, journal kept)"
+if [[ "$_rc_wiring" == 1 && -n "$_stop_line" && -z "$_start_line" ]] && [[ "$(cat "$TMP/dstate/running")" == 0 ]] && [[ -e "$WALLOS_DIR/.db-repair-journal" ]]; then
+    good "FU-Q2-4-WIRING: real caller: resume fails after stopping (rc=1) and abort leaves the container STOPPED (stop #$_stop_line, no start, running=0, journal kept) -- FU3-Q1b-1: an unproven live set is never restarted"
 else
     bad "FU-Q2-4-WIRING: rc=$_rc_wiring stop=#$_stop_line start=#$_start_line running=$(cat "$TMP/dstate/running") journal=$([ -e "$WALLOS_DIR/.db-repair-journal" ] && echo kept || echo dropped) docker=[$(tr '\n' ' ' < "$TMP/docker.log")] log=$(cat "$TMP/repair-q24wiring.log" | tr '\n' ' ')"
 fi

@@ -275,9 +275,14 @@ ok_rc 'P2-1 snapshot rc is 0' 0 "$_rc"
 ok_str 'P2-1 snapshot uses tprintf dp_preserved_inbounds' "$MSGLOG" 'tprintf:dp_preserved_inbounds 1 tuic-in'
 ok_not_str 'P2-1 snapshot has no English literal' "$MSGLOG" 'Preserved standalone inbounds'
 [[ -n "${ABOX_PRESERVE_DIR:-}" ]] && command rm -rf -- "$ABOX_PRESERVE_DIR"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_DROP_PORTS=''; ABOX_PRESERVE_STANDALONE=0
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_DROP_PORTS=''; ABOX_PRESERVE_STANDALONE=0; ABOX_PRESERVE_TOKEN=''
 P6D=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 printf '%s' '{"inbounds":[]}' > "$P6D/preserve.json"
+# RES-LEG1 (P0-4): plant the ownership proof so cleanup reaches
+# the diag-copy path (an unowned dir is refused before any copy).
+P6TOK="p21-token-$$-$RANDOM"
+printf '%s' "$P6TOK" > "$P6D/.abox-preserve-owner"; chmod 600 "$P6D/.abox-preserve-owner"
+ABOX_PRESERVE_TOKEN="$P6TOK"
 ABOX_PRESERVE_DIR="$P6D"; ABOX_PRESERVE_FILE="$P6D/preserve.json"
 printf 'x' > "$T/blocker"
 ABOX_PRESERVE_DIAG_DIR="$T/blocker/sub"
@@ -287,7 +292,7 @@ ok_rc 'P2-1 diag-copy-fail cleanup rc is 0 (dir itself removed)' 0 "$_rc"
 ok_str 'P2-1 diag failure uses tr_msg dp_preserve_diag_copy_fail' "$MSGLOG" 'tr_msg:dp_preserve_diag_copy_fail'
 ok_not_str 'P2-1 diag failure has no English literal' "$MSGLOG" 'preserve diagnostics copy failed'
 [[ -d "$P6D" ]] && command rm -rf -- "$P6D"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_DIAG_DIR=''
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_DIAG_DIR=''; ABOX_PRESERVE_TOKEN=''
 
 echo '=== P2-2 static + runtime: status report labels go through tr_msg ==='
 ok_not_str 'P2-2 static: IP preference label gone' "$MOD04" 'IP preference:'

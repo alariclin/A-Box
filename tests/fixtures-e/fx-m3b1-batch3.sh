@@ -167,7 +167,7 @@ mkdir -p "$LOCKD"; mkfifo "$LOCKD/pid"
 rc19a=$(drive_acquire)
 ok 'F19A fresh FIFO pid: acquire returns 1 (bounded ~30 s wait)' test "$rc19a" = "1"
 ok 'F19A fresh FIFO pid: lock dir still present' test -d "$LOCKD"
-command rm -rf -- "$LOCKD"
+fx_rm -rf -- "$LOCKD"
 # Old FIFO dir (130 s): the age branch reclaims it (only a pid entry).
 # This MUST also run via the background driver: on the baseline a
 # direct acquire blocks forever in `cat` on the FIFO pid (the F19
@@ -187,7 +187,7 @@ if [[ -f "$LOCKD/pid" ]]; then
 else
     ok 'F19A old FIFO pid: fresh pid file holds our pid' false
 fi
-command rm -rf -- "$LOCKD"
+fx_rm -rf -- "$LOCKD"
 
 # ================= F19B: release reports failure, keeps HELD =================
 shortcut_lock_acquire; rc19b0=$?
@@ -215,7 +215,7 @@ ok 'F19B+ lock dir is gone after a clean release' test ! -e "$LOCKD"
 # mismatch release above already cleared HELD while leaving the dir
 # (live pid) behind, which would time out every later acquire in
 # this fixture. Then prove a clean acquire+release from scratch.
-command rm -rf -- "$LOCKD"; SHORTCUT_LOCK_HELD=0
+fx_rm -rf -- "$LOCKD"; SHORTCUT_LOCK_HELD=0
 shortcut_lock_acquire; rc19b4=$?
 ok 'F19B+ fresh acquire after the force-clean succeeds' test "$rc19b4" -eq 0
 shortcut_lock_release; rc19b5=$?
@@ -226,7 +226,7 @@ ok 'F19B+ lock dir is gone after the fresh release' test ! -e "$LOCKD"
 mkdir -p "$MIG"
 ok_rc 'F20 directory at the record path: clear returns 1' 1 shortcut_migrate_clear
 ok 'F20 directory at the record path survives the clear' test -d "$MIG"
-command rmdir -- "$MIG"
+fx_rmdir -- "$MIG"
 # Transaction step 10: only rm calls targeting the record fail.
 shortcut_write_state "aa" || { fx_fail 'F20 write_state failed'; exit 1; }
 rm() { case "$*" in *".shortcut-migrate"*) return 1 ;; *) command rm "$@" ;; esac; }
@@ -238,7 +238,7 @@ ok 'F20 record is retained after the failed clear' test -e "$MIG"
 ok 'F20 lock is released after the failed clear' test ! -d "$LOCKD"
 ok 'F20 wrapper is installed (transaction reached step 10)' test -e /usr/local/bin/m3tx1
 ok 'F20 state was committed before the clear' grep -Fq 'names=m3tx1' "$ABOX_DIR/.shortcut"
-command rm -f -- /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F21A: duplicate names rejected before any side effect =================
 shortcut_change_transaction "m3tx1 m3tx1"; rc21a=$?
@@ -246,7 +246,7 @@ ok 'F21A duplicate set returns 1' test "$rc21a" -eq 1
 ok 'F21A failure reason is dup_name' test "${SHORTCUT_ERR:-}" = "dup_name:m3tx1"
 ok 'F21A no wrapper is installed' test ! -e /usr/local/bin/m3tx1
 ok 'F21A no migration record is left' test ! -e "$MIG"
-command rm -f -- "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F21B: tab-separated set is canonicalised =================
 shortcut_write_state "aa bb" || { fx_fail 'F21B write_state failed'; exit 1; }
@@ -254,14 +254,14 @@ for _w in aa bb; do
     TMPW=$(umask 077; command mktemp /tmp/m3b-wrap.XXXXXX)
     shortcut_build_wrapper "$TMPW" || { fx_fail 'F21B build_wrapper failed'; exit 1; }
     install_binary_atomically "$TMPW" "/usr/local/bin/$_w"
-    command rm -f -- "$TMPW"
+    fx_rm -f -- "$TMPW"
 done
 shortcut_change_transaction "$(printf 'aa\tbb')"; rc21b=$?
 ok 'F21B tab-separated set returns 0' test "$rc21b" -eq 0
 ok 'F21B still-desired wrapper aa survives' test -e /usr/local/bin/aa
 ok 'F21B still-desired wrapper bb survives' test -e /usr/local/bin/bb
 ok 'F21B state is canonicalised to single spaces' grep -Fq 'names=aa bb' "$ABOX_DIR/.shortcut"
-command rm -f -- /usr/local/bin/aa /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/aa /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F23: second mktemp failure rolls back =================
 MKCOUNT="$T/mkcount"; echo 0 > "$MKCOUNT"
@@ -282,7 +282,7 @@ LEFTTMP=$(ls /tmp/A-Box-shortcut.* 2>/dev/null | head -1)
 ok 'F23 first temp file is removed' test -z "${LEFTTMP:-}"
 ok 'F23 call 2 was the record temp (ordering pin)' grep -Fq 'MKTEMP-CALL:2:' "$SPY"
 has_str 'F23 call 2 args name the record temp' "$SPY" '.shortcut-migrate.'
-command rm -f -- /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG" $LEFTTMP
+fx_rm -f -- /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG" $LEFTTMP
 
 # ================= F24: ensure re-resolves when the state moves =================
 shortcut_change_transaction "ab abox" >/dev/null 2>&1 || { fx_fail 'F24 setup transaction failed'; exit 1; }
@@ -299,7 +299,7 @@ shortcut_resolve_desired() {
         local _tw
         _tw=$(umask 077; command mktemp /tmp/m3b-wrap.XXXXXX)
         shortcut_build_wrapper "$_tw" && install_binary_atomically "$_tw" /usr/local/bin/bb
-        command rm -f -- "$_tw"
+        fx_rm -f -- "$_tw"
     fi
     return "$_rrc"
 }
@@ -311,7 +311,56 @@ ok 'F24 repaired state bb is kept (not overwritten by the stale set)' grep -Fq '
 ok 'F24 repaired wrapper bb exists' test -e /usr/local/bin/bb
 ok 'F24 repaired wrapper bb is managed' shortcut_is_abox_managed /usr/local/bin/bb
 ok 'F24 stale wrapper ab was NOT deleted as cleanup' test -e /usr/local/bin/ab
-command rm -f -- /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
+
+# ================= F24b (RES-LEG1 follow-up): repair landing between ensure's re-read and the transaction's lock =================
+# Batch 3's re-read catches a repair that lands during resolve; the
+# window AFTER the re-read (before the transaction's lock) still
+# lost the update: the transaction adopted the repaired set as old
+# but committed the stale desired set. The fix records the state
+# the resolve was based on (SHORTCUT_TX_EXPECT_NAMES); the
+# transaction compares it in-lock and refuses with state_moved,
+# and ensure re-resolves and retries. Stub the lock acquire (not
+# the resolve): the repair fires when the transaction takes the
+# lock, i.e. after ensure's re-read. SHORTCUT_RESOLVED is reset
+# first -- ensure's migrate step also takes the lock, before the
+# resolve, and a leftover value would fire the repair too early
+# (before the re-read, which batch 3 already covers).
+shortcut_change_transaction "ab abox" >/dev/null 2>&1 || { fx_fail 'F24b setup transaction failed'; exit 1; }
+SHORTCUT_RESOLVED=''
+REAL_ACQUIRE=$(declare -f shortcut_lock_acquire)
+eval "${REAL_ACQUIRE/shortcut_lock_acquire/real_shortcut_lock_acquire}"
+REPAIRED24B=''
+shortcut_lock_acquire() {
+    real_shortcut_lock_acquire "$@"
+    local _arc=$?
+    # Concurrent repair, once only: state becomes bb with a bb wrapper.
+    # Fires on the transaction's acquire (SHORTCUT_RESOLVED is set by
+    # then); the migrate step's acquire runs while it is still empty.
+    # NOTE: the repair runs AFTER the real acquire returns, so the
+    # transaction's in-lock re-read (step 4) sees the moved state.
+    # Only when the acquire succeeded: a failed acquire aborts the
+    # transaction before any re-read, and a repair there would
+    # confuse the failure path.
+    if (( _arc == 0 )) && [[ -n "${SHORTCUT_RESOLVED:-}" && -z "${REPAIRED24B:-}" ]]; then
+        REPAIRED24B=1
+        shortcut_write_state "bb"
+        local _tw
+        _tw=$(umask 077; command mktemp /tmp/m3b-wrap.XXXXXX)
+        shortcut_build_wrapper "$_tw" && install_binary_atomically "$_tw" /usr/local/bin/bb
+        fx_rm -f -- "$_tw"
+    fi
+    return "$_arc"
+}
+shortcut_ensure; rc24b=$?
+unset -f shortcut_lock_acquire
+eval "$REAL_ACQUIRE"
+ok 'F24b ensure succeeds after the retry (rc 0)' test "$rc24b" -eq 0
+ok 'F24b repaired state bb is kept (not overwritten by the stale set)' grep -Fq 'names=bb' "$ABOX_DIR/.shortcut"
+ok 'F24b repaired wrapper bb exists' test -e /usr/local/bin/bb
+ok 'F24b repaired wrapper bb is managed' shortcut_is_abox_managed /usr/local/bin/bb
+ok 'F24b stale wrapper ab was NOT deleted as cleanup' test -e /usr/local/bin/ab
+fx_rm -f -- /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F25: menu defaults fast path respects migration debt =================
 shortcut_change_transaction "ab abox" >/dev/null 2>&1 || { fx_fail 'F25 setup transaction failed'; exit 1; }
@@ -319,13 +368,13 @@ shortcut_migrate_write "ab abox" "ab abox" "committed" "m3tx1" || { fx_fail 'F25
 TMPW2=$(umask 077; command mktemp /tmp/m3b-wrap.XXXXXX)
 shortcut_build_wrapper "$TMPW2" || { fx_fail 'F25 build_wrapper failed'; exit 1; }
 install_binary_atomically "$TMPW2" /usr/local/bin/m3tx1
-command rm -f -- "$TMPW2"
+fx_rm -f -- "$TMPW2"
 printf '2\n0\n' | shortcut_custom_menu 2> "$T/menu25.err"
 not_str 'F25 option 2 does NOT report noop while debt is outstanding' "$T/menu25.err" 'sc_tb_noop'
 has_str 'F25 option 2 runs the transaction to completion' "$T/menu25.err" 'sc_tb_done'
 ok 'F25 pending wrapper m3tx1 is removed by the transaction' test ! -e /usr/local/bin/m3tx1
 ok 'F25 migration record is cleared by the transaction' test ! -e "$MIG"
-command rm -f -- /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/ab /usr/local/bin/abox /usr/local/bin/m3tx1 "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F26: restore loop visits xray-latest =================
 : > "$SPY"
@@ -341,7 +390,7 @@ chmod 600 "$ABOX_DIR/.shortcut"; chown root:root "$ABOX_DIR/.shortcut"
 printf '0\n' | shortcut_custom_menu 2> "$T/menu28a.err"
 has_str 'F28A corrupt state shows the corrupt notice' "$T/menu28a.err" 'sc_state_corrupt'
 not_str 'F28A corrupt state is NOT shown as current' "$T/menu28a.err" 'sc_tb_current'
-command rm -f -- "$ABOX_DIR/.shortcut"
+fx_rm -f -- "$ABOX_DIR/.shortcut"
 
 # ================= F28B: removing a nonexistent name reports not-found =================
 shortcut_write_state "aa  bb" || { fx_fail 'F28B write_state failed'; exit 1; }
@@ -352,7 +401,7 @@ printf '3\naa\n0\n' | shortcut_custom_menu 2> "$T/menu28b2.err"
 has_str 'F28B+ removing an existing name runs the transaction' "$T/menu28b2.err" 'sc_tb_done'
 ok 'F28B+ state is bb after removing aa' grep -Fq 'names=bb' "$ABOX_DIR/.shortcut"
 ok 'F28B+ bb wrapper is installed by the removal transaction' test -e /usr/local/bin/bb
-command rm -f -- /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/bb "$ABOX_DIR/.shortcut" "$MIG"
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 (( FAIL == 0 ))

@@ -9,7 +9,8 @@
 # paths /usr/local/bin/xray, /etc/sing-box/config.json and
 # /usr/local/share/xray are created and removed again here; no live
 # service is touched. `rm` is stubbed only inside the F12 section and
-# restored right after (fixture cleanup always uses `command rm`).
+# restored right after (fixture cleanup uses fx_rm, fx-lib.sh, which
+# refuses paths that pre-existed the run).
 set -u
 source "$(dirname "$0")/fx-lib.sh"
 
@@ -144,13 +145,43 @@ printf '#!/usr/bin/env bash\n# Managed by A-Box\n# harmless non-wrapper helper b
 chmod 755 "$HELPER"; chown root:root "$HELPER"
 ok_rc 'F1 marker-only helper is NOT managed' 1 shortcut_is_abox_managed "$HELPER"
 ok_rc 'F1 marker-only helper is NOT a usable candidate' 1 shortcut_check_candidate abox-hy2-xtables-lock-grant
-command rm -f -- "$HELPER"
+fx_rm -f -- "$HELPER"
 # positive: a real wrapper built by shortcut_build_wrapper IS managed
 shortcut_build_wrapper "$T/wrapper.sh" || { fx_fail 'F1 shortcut_build_wrapper failed'; exit 1; }
 ok_rc 'F1 genuine wrapper is managed' 0 shortcut_is_abox_managed "$T/wrapper.sh"
 cp -- "$T/wrapper.sh" /usr/local/bin/abx-test; chmod 755 /usr/local/bin/abx-test; chown root:root /usr/local/bin/abx-test
 ok_rc 'F1 genuine wrapper is a usable candidate' 0 shortcut_check_candidate abx-test
-command rm -f -- /usr/local/bin/abx-test
+fx_rm -f -- /usr/local/bin/abx-test
+
+# ================= F1 (RES-LEG1 design pins): arbitrary-path /A-Box.sh delegation is accepted as managed =================
+# Design decision (see REPORT.md): shortcut_is_abox_managed is a
+# classifier, not a runtime guard. Only root can create a
+# root-owned, non-group-writable, owner-executable file carrying
+# the marker, so an exec line delegating to ANY path ending in
+# /A-Box.sh (e.g. /tmp/evil/A-Box.sh) is accepted as a managed
+# wrapper -- the check never executes the target. The safety is
+# in the ownership/mode gates below, not in the path. These pins
+# document the decision and its gates; they PASS on the baseline
+# (no src change for F1).
+printf '#!/usr/bin/env bash\n# Managed by A-Box\nexec bash /tmp/evil/A-Box.sh "$@"\n' > "$HELPER"
+chmod 755 "$HELPER"; chown root:root "$HELPER"
+ok_rc 'F1c arbitrary-path delegation is managed (design: classifier, not a runtime guard)' 0 shortcut_is_abox_managed "$HELPER"
+ok_rc 'F1c arbitrary-path delegation is a usable candidate' 0 shortcut_check_candidate abox-hy2-xtables-lock-grant
+fx_rm -f -- "$HELPER"
+# The gates that make (c) safe: the same file, but group-writable,
+# non-root-owned, or not owner-executable, is NOT managed.
+printf '#!/usr/bin/env bash\n# Managed by A-Box\nexec bash /tmp/evil/A-Box.sh "$@"\n' > "$HELPER"
+chmod 775 "$HELPER"; chown root:root "$HELPER"
+ok_rc 'F1d1 group-writable delegation is NOT managed' 1 shortcut_is_abox_managed "$HELPER"
+fx_rm -f -- "$HELPER"
+printf '#!/usr/bin/env bash\n# Managed by A-Box\nexec bash /tmp/evil/A-Box.sh "$@"\n' > "$HELPER"
+chmod 755 "$HELPER"; chown nobody:nogroup "$HELPER"
+ok_rc 'F1d2 non-root-owned delegation is NOT managed' 1 shortcut_is_abox_managed "$HELPER"
+fx_rm -f -- "$HELPER"
+printf '#!/usr/bin/env bash\n# Managed by A-Box\nexec bash /tmp/evil/A-Box.sh "$@"\n' > "$HELPER"
+chmod 644 "$HELPER"; chown root:root "$HELPER"
+ok_rc 'F1d3 non-owner-executable delegation is NOT managed' 1 shortcut_is_abox_managed "$HELPER"
+fx_rm -f -- "$HELPER"
 
 # ================= F2: sb legacy fingerprint =================
 SBF="$T/sb-comment"; SBG="$T/sb-genuine"; SBS="$T/sb-sudo"; SBB="$T/sb-both"; SBM="$T/sb-marker"
@@ -168,17 +199,17 @@ ok_rc 'F2 marker-only file is managed' 0 auxiliary_content_is_abox_managed "$SBM
 # legacy sb as a managed shortcut: real wrapper at the sb path passes
 cp -- "$SBG" /usr/local/bin/sb; chmod 755 /usr/local/bin/sb; chown root:root /usr/local/bin/sb
 ok_rc 'F2 genuine sb wrapper passes shortcut_is_abox_managed' 0 shortcut_is_abox_managed /usr/local/bin/sb
-command rm -f -- /usr/local/bin/sb
+fx_rm -f -- /usr/local/bin/sb
 
 # ================= F3: linked parents are not traversed =================
 mkdir -p "$ABOX_DIR/standalone-links.d"
 # (a) standalone-links.d itself is a directory symlink: sweep refuses
 REALD="$T/real-links"; mkdir -p "$REALD"
 printf 'tuic link\n' > "$REALD/tuic.link"
-command rm -rf -- "$ABOX_DIR/standalone-links.d"; ln -s "$REALD" "$ABOX_DIR/standalone-links.d"
+fx_rm -rf -- "$ABOX_DIR/standalone-links.d"; ln -s "$REALD" "$ABOX_DIR/standalone-links.d"
 ok_rc 'F3a sweep under symlinked dir refuses (rc 0, no deletion)' 0 _prune_standalone_links sing-box
 ok 'F3a entry inside symlinked dir survives' test -e "$REALD/tuic.link"
-command rm -f -- "$ABOX_DIR/standalone-links.d"; mkdir -p "$ABOX_DIR/standalone-links.d"
+fx_rm -f -- "$ABOX_DIR/standalone-links.d"; mkdir -p "$ABOX_DIR/standalone-links.d"
 printf 'tuic link\n' > "$ABOX_DIR/standalone-links.d/tuic.link"
 ok_rc 'F3a+ real dir + confirmed-absent entry is pruned' 0 _prune_standalone_links sing-box
 ok 'F3a+ entry in a real dir is deleted' test ! -e "$ABOX_DIR/standalone-links.d/tuic.link"
@@ -190,7 +221,7 @@ ok_rc 'F3b leaf under symlinked parent is refused' 1 remove_owned_auxiliary_path
 ok 'F3b leaf under symlinked parent survives' test -e "$REALP/leaf"
 ok_rc 'F3b+ leaf under a real parent is removed' 0 remove_owned_auxiliary_path "$REALP/leaf"
 ok 'F3b+ leaf under a real parent is gone' test ! -e "$REALP/leaf"
-command rm -f -- "$LINKP"
+fx_rm -f -- "$LINKP"
 
 # ================= F4: M-02 migration needs title + replacement =================
 export XRAY_SLOT_CFG="$T/xray-config.json"
@@ -204,13 +235,13 @@ printf 'replacement carrier\n' > "$ABOX_DIR/standalone-links.d/trojan-landing-2-
 ok_rc 'F4 replacement exists: legacy shared file is migrated' 0 _prune_standalone_link_file xray trojan-landing-2 "$LINK4"
 ok 'F4 replacement exists: legacy file is gone' test ! -e "$LINK4"
 ok 'F4 replacement carrier itself is untouched' test -e "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
-command rm -f -- "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
+fx_rm -f -- "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
 # (c) (Xray) only on the URI line, not the title line: kept even with a replacement
 printf 'trojan://user@host:443\nnote: this link is (Xray) flavored\n' > "$LINK4"
 printf 'replacement carrier\n' > "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
 ok_rc 'F4 marker outside title line: kept' 0 _prune_standalone_link_file xray trojan-landing-2 "$LINK4"
 ok 'F4 marker outside title line: file survives' test -e "$LINK4"
-command rm -f -- "$LINK4" "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
+fx_rm -f -- "$LINK4" "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
 
 # ================= F5: structurally invalid config keeps argo.link =================
 mkdir -p /etc/sing-box
@@ -225,7 +256,7 @@ printf '{"inbounds":[{"tag":"vmess-ws-in","protocol":"vmess"}]}' > /etc/sing-box
 printf 'argo link\n' > "$ABOX_DIR/standalone-links.d/argo.link"
 ok_rc 'F5+ live ws inbound: argo.link kept' 0 _prune_standalone_links sing-box
 ok 'F5+ live ws inbound: argo.link survives' test -e "$ABOX_DIR/standalone-links.d/argo.link"
-command rm -rf -- /etc/sing-box
+fx_rm -rf -- /etc/sing-box
 
 # ================= F7: manifest ambiguity + deletion recheck =================
 printf 'x' > /usr/local/bin/xray; chmod 755 /usr/local/bin/xray
@@ -272,7 +303,7 @@ ok 'F7b phase2 (unit appeared): binary survives' test -e /usr/local/bin/xray
 not_str 'F7b phase2 (unit appeared): no deletion attempted' "$SPY" 'RM:-f -- /usr/local/bin/xray'
 unset -f rm list_foreign_core_conflicts same_name_service_unit_path
 same_name_service_unit_path() { printf '%s' "${UNIT_PATH:-}"; return 0; }
-command rm -f -- /usr/local/bin/xray; : > "$SPY"; export UNIT_PATH=''
+fx_rm -f -- /usr/local/bin/xray; : > "$SPY"; export UNIT_PATH=''
 
 # ================= F8: orphan binary must not trigger family-force =================
 mkdir -p /usr/local/share/xray; printf 'user geo data\n' > /usr/local/share/xray/geoip.dat
@@ -283,7 +314,7 @@ ok 'F8 orphan binary removal succeeds' test "$rc8" -eq 0
 not_str 'F8 family-force is NOT called' "$SPY" 'FORCE:xray'
 ok 'F8 orphan binary itself is gone' test ! -e /usr/local/bin/xray
 ok 'F8 shared data dir is untouched' test -e /usr/local/share/xray/geoip.dat
-command rm -rf -- /usr/local/share/xray; : > "$SPY"
+fx_rm -rf -- /usr/local/share/xray; : > "$SPY"
 
 # ================= F11: numbered-stem guard validates the original stem =================
 mkdir -p /etc/sing-box
@@ -302,7 +333,7 @@ export XRAY_SLOT_CFG="$T/xray-missing.json"
 printf 'trojan landing 2 xray\n' > "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
 ok_rc 'F11+ suffixed landing stem is pruned when its tag is gone' 0 _prune_standalone_link_file xray trojan-landing-2-xray "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
 ok 'F11+ suffixed landing link is gone' test ! -e "$ABOX_DIR/standalone-links.d/trojan-landing-2-xray.link"
-command rm -rf -- /etc/sing-box
+fx_rm -rf -- /etc/sing-box
 
 # ================= F12: failed unlink is reported =================
 # The real _standalone_link_tag_survivor reports rc 1 (confirmed absent)

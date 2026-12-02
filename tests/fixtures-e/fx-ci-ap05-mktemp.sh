@@ -25,7 +25,19 @@ TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP" /tmp/A-Box-preserve.?????? 2>/dev/null; true' EXIT
 fx_extract_func "$INSTALL_SH" standalone_preserve_cleanup "$TMP/cleanup.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _preserve_dir_is_genuine "$TMP/genuine.sh" || exit 1
-cat "$TMP/cleanup.sh" "$TMP/genuine.sh" > "$TMP/fns.sh"
+# RES-LEG1 (P0-4): cleanup now gates on ownership, not just the
+# mktemp identity -- extract the new helpers too when they exist.
+# Baseline code has no _preserve_dir_is_owned (it lands with the
+# src fix); the token planting in make_genuine is inert there, so
+# the cases still pass on the baseline and prove the planting is
+# behavior-preserving.
+if grep -q '^_preserve_dir_is_owned() {' "$INSTALL_SH"; then
+    fx_extract_func "$INSTALL_SH" _preserve_dir_is_owned "$TMP/owned.sh" || exit 1
+    fx_extract_func "$INSTALL_SH" _file_contains_nul "$TMP/nul.sh" || exit 1
+    cat "$TMP/cleanup.sh" "$TMP/genuine.sh" "$TMP/owned.sh" "$TMP/nul.sh" > "$TMP/fns.sh"
+else
+    cat "$TMP/cleanup.sh" "$TMP/genuine.sh" > "$TMP/fns.sh"
+fi
 fx_extract_colors "$TMP/colors.sh"
 fx_msg_stub > "$TMP/stubs.sh"
 # shellcheck disable=SC1091
@@ -37,10 +49,16 @@ source "$TMP/fns.sh"
 tr_msg() { printf 'tr_msg:%s' "$*"; }
 failures=0; total=0
 
-make_genuine() { # $1=label-content; sets PDIR
+make_genuine() { # $1=label-content; sets PDIR (+ PTOK)
     PDIR=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
     chmod 700 "$PDIR"
     printf '%s' "$1" > "$PDIR/preserve.json"
+    # RES-LEG1 (P0-4): cleanup only deletes an owned dir; plant
+    # the ownership marker + token so both cases below still
+    # reach the diagnostics-copy path.
+    PTOK="ap05-token-$$-$RANDOM"
+    printf '%s' "$PTOK" > "$PDIR/.abox-preserve-owner"; chmod 600 "$PDIR/.abox-preserve-owner"
+    ABOX_PRESERVE_TOKEN="$PTOK"
 }
 check_saved() { # $1=label $2=expected-content
     total=$((total+1))
@@ -87,6 +105,7 @@ if command -v busybox >/dev/null 2>&1; then
     ABOX_PRESERVE_DIAG_DIR="$TMP/diag-bb"; mkdir -p "$ABOX_PRESERVE_DIAG_DIR"
     make_genuine 'SECRET-BB'
     ( ABOX_PRESERVE_DIR="$PDIR" ABOX_PRESERVE_FILE="$PDIR/preserve.json" \
+      ABOX_PRESERVE_TOKEN="$PTOK" \
       ABOX_PRESERVE_DIAG_DIR="$TMP/diag-bb" \
       PATH="$TMP/bin:$PATH" \
       standalone_preserve_cleanup > "$TMP/bb.out" 2>&1; echo "$?" > "$TMP/bb.rc"; printf '%s' "${ABOX_PRESERVE_DIAG_SAVED:-}" > "$TMP/bb.savedpath" )

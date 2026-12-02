@@ -60,7 +60,7 @@ _fx_extract_leg() {
     [[ -n "$e" ]] || return 1
     sed -n "${s},${e}p" "$INSTALL_SH" > "$T/fn-_fw_restore_leg.sh"
 }
-for _fn in clean_chain snapshot_valid snapshot_owned snapshot_test_valid restore_one _fw_foreign_rules_match _fw_foreign_rules _iptables_q _iptables_do _iptables_probe_w _iptables_cmd_approved host_has_usable_ipv6; do
+for _fn in clean_chain snapshot_valid snapshot_owned snapshot_test_valid restore_one _fw_foreign_rules_match _fw_foreign_rules _fw_live_matches_backup _iptables_q _iptables_do _iptables_probe_w _iptables_cmd_approved host_has_usable_ipv6; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"
@@ -235,6 +235,22 @@ setup_model DROP "$D6"
 clean_chain ip6tables filter INPUT; _rc=$?
 check 'R2-21 clean_chain rc 0 with a working awk' test "$_rc" == 0
 check 'R2-21 clean_chain removes the owned rule with a working awk' test "$(grep -c 'A-Box-9443' "$T/model/filter.rules" 2>/dev/null || true)" == 0
+
+# ---- RES-LEG1 (item 6): clean_chain must not delete a foreign rule whose comment starts with an owned tag ----
+# A foreign admin note "A-Box-444-tcp maintenance note" shares the
+# tag prefix but is not an A-Box rule (the closing quote is not
+# right after the tag). The loose `"?([ \t\r]|$)` tail let the
+# space after the tag satisfy the terminator, so clean_chain
+# deleted it. The genuine 443 rule (listed second, distinct port
+# so the fake -D's first-token match cannot collide) must still
+# be deleted. The note rule is listed FIRST: the loose awk picks
+# the first owned-looking rule, so the baseline deletes the note.
+setup_model DROP '-A INPUT -p tcp -m tcp --dport 444 -m comment --comment "A-Box-444-tcp maintenance note" -j ACCEPT'
+printf '%s\n' '-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT' >> "$T/model/filter.rules"
+clean_chain ip6tables filter INPUT; _rc=$?
+check 'RES-LEG1 clean_chain rc 0' test "$_rc" == 0
+check 'RES-LEG1 foreign maintenance-note rule survives clean_chain' grep -q 'A-Box-444-tcp maintenance note' "$T/model/filter.rules"
+check 'RES-LEG1 genuine owned rule is still deleted by clean_chain' test "$(grep -c 'A-Box-443-tcp' "$T/model/filter.rules" 2>/dev/null || true)" == 0
 
 # ---- R2-15: snapshot passes the OUTER view, fails the leg's view ----
 # Counting-grep shim: the 2nd+ grep mentioning the snapshot path fails,

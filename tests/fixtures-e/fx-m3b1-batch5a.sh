@@ -240,6 +240,13 @@ ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
 echo '=== P1-9: cleanup rm failure returns 1 and keeps the path ==='
 P9D=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 printf 'SECRET' > "$P9D/preserve.json"
+# RES-LEG1 (P0-4): cleanup only deletes a dir this operation
+# created (ownership marker + token). Plant the proof so the
+# rm-failure path below is reached; an unowned dir is refused
+# before any rm (covered by the new P0-4c section).
+P9TOK="p19-token-$$-$RANDOM"
+printf '%s' "$P9TOK" > "$P9D/.abox-preserve-owner"; chmod 600 "$P9D/.abox-preserve-owner"
+ABOX_PRESERVE_TOKEN="$P9TOK"
 mkdir -p "$T/diag9"
 ABOX_PRESERVE_DIR="$P9D"; ABOX_PRESERVE_FILE="$P9D/preserve.json"
 ABOX_PRESERVE_DIAG_DIR="$T/diag9"
@@ -259,7 +266,7 @@ if [[ -d "$P9D" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9 plaintext dir still 
 else FAIL=$((FAIL+1)); echo 'FAIL: P1-9 dir was actually removed'; fi
 unset -f rm
 command rm -rf -- "$P9D"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
 
 echo '=== P1-10: two cleanups in the same second produce two diagnostics files ==='
 ABOX_PRESERVE_DIAG_DIR="$T/diag10"
@@ -268,13 +275,20 @@ P10A=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 P10B=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 printf 'SECRET-ONE' > "$P10A/preserve.json"
 printf 'SECRET-TWO' > "$P10B/preserve.json"
+# RES-LEG1 (P0-4): each dir needs its own ownership proof; the
+# token is set inside each subshell (a distinct token per dir, so
+# a crossed token would refuse instead of deleting the sibling).
+P10ATOK="p10a-token-$$-$RANDOM"
+P10BTOK="p10b-token-$$-$RANDOM"
+printf '%s' "$P10ATOK" > "$P10A/.abox-preserve-owner"; chmod 600 "$P10A/.abox-preserve-owner"
+printf '%s' "$P10BTOK" > "$P10B/.abox-preserve-owner"; chmod 600 "$P10B/.abox-preserve-owner"
 # M3-P1-10 (GPT arbitration, 20261130): the collision needs sibling
 # subshells -- they share $$ and inherit the same counter copy -- plus
 # a frozen timestamp, or the old code passes whenever the two calls
 # straddle a second boundary. The date stub is scoped to this section.
 date() { printf '20261130-120000\n'; }
-( ABOX_PRESERVE_DIR="$P10A"; ABOX_PRESERVE_FILE="$P10A/preserve.json"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
-( ABOX_PRESERVE_DIR="$P10B"; ABOX_PRESERVE_FILE="$P10B/preserve.json"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
+( ABOX_PRESERVE_DIR="$P10A"; ABOX_PRESERVE_FILE="$P10A/preserve.json"; ABOX_PRESERVE_TOKEN="$P10ATOK"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
+( ABOX_PRESERVE_DIR="$P10B"; ABOX_PRESERVE_FILE="$P10B/preserve.json"; ABOX_PRESERVE_TOKEN="$P10BTOK"; standalone_preserve_cleanup >/dev/null 2>&1 ) &
 wait
 unset -f date
 _n10=$(ls "$T/diag10" 2>/dev/null | wc -l | tr -d '[:space:]')
@@ -451,6 +465,86 @@ if [[ "${ABOX_PRESERVE_DIR:-}" == /tmp/A-Box-preserve.evil9 ]]; then PASS=$((PAS
 else FAIL=$((FAIL+1)); echo "FAIL: P1-9c dir reference was overwritten (orphaned): [${ABOX_PRESERVE_DIR:-}]"; fi
 command rm -rf -- /tmp/A-Box-preserve.evil9
 ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+
+echo '=== P0-4c (RES-LEG1 follow-up): metadata similarity is not proof this operation created the dir ==='
+# A lookalike dir (right mktemp name, root-owned, mode 0700) planted
+# by another process passes _preserve_dir_is_genuine, so the old
+# cleanup deleted it. The fix requires an ownership marker planted
+# by the snapshot (a random token only this operation knows, mode
+# 0600 root:root) matching ABOX_PRESERVE_TOKEN.
+P4C1=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+printf 'LOOKALIKE' > "$P4C1/preserve.json"
+mkdir -p "$T/diag4c1"
+ABOX_PRESERVE_DIR="$P4C1"; ABOX_PRESERVE_FILE="$P4C1/preserve.json"; ABOX_PRESERVE_TOKEN=''
+ABOX_PRESERVE_DIAG_DIR="$T/diag4c1"
+: > "$MSGLOG"
+standalone_preserve_cleanup > "$T/p04c1.out" 2>&1; _rc=$?
+ok_rc 'P0-4c1 cleanup rc is 1 (genuine-pattern dir without a token is refused)' 1 "$_rc"
+if [[ -d "$P4C1" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c1 lookalike dir survived';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c1 lookalike dir was deleted'; fi
+if grep -rq 'LOOKALIKE' "$T/diag4c1" 2>/dev/null; then FAIL=$((FAIL+1)); echo 'FAIL: P0-4c1 its preserve.json was copied to diagnostics (treated as owned)';
+else PASS=$((PASS+1)); echo 'PASS: P0-4c1 no diagnostics copy of the lookalike dir'; fi
+ok_str 'P0-4c1 refusal warning printed' "$MSGLOG" 'Refusing to remove non-preserve dir'
+command rm -rf -- "$P4C1"
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
+# (c2) a forged marker with the WRONG token is refused too.
+P4C2=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+printf 'FORGED' > "$P4C2/preserve.json"
+printf '%s' "forged-token-$$-$RANDOM" > "$P4C2/.abox-preserve-owner"; chmod 600 "$P4C2/.abox-preserve-owner"
+mkdir -p "$T/diag4c2"
+ABOX_PRESERVE_DIR="$P4C2"; ABOX_PRESERVE_FILE="$P4C2/preserve.json"
+ABOX_PRESERVE_TOKEN="real-token-$$-$RANDOM"
+ABOX_PRESERVE_DIAG_DIR="$T/diag4c2"
+: > "$MSGLOG"
+standalone_preserve_cleanup > "$T/p04c2.out" 2>&1; _rc=$?
+ok_rc 'P0-4c2 cleanup rc is 1 (forged wrong-token marker is refused)' 1 "$_rc"
+if [[ -d "$P4C2" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c2 forged-marker dir survived';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c2 forged-marker dir was deleted'; fi
+ok_str 'P0-4c2 refusal warning printed' "$MSGLOG" 'Refusing to remove non-preserve dir'
+command rm -rf -- "$P4C2"
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
+# (c3) control: a dir WITH the matching token is still deleted.
+P4C3=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+printf 'OWNED' > "$P4C3/preserve.json"
+P4C3TOK="p4c3-token-$$-$RANDOM"
+printf '%s' "$P4C3TOK" > "$P4C3/.abox-preserve-owner"; chmod 600 "$P4C3/.abox-preserve-owner"
+mkdir -p "$T/diag4c3"
+ABOX_PRESERVE_DIR="$P4C3"; ABOX_PRESERVE_FILE="$P4C3/preserve.json"; ABOX_PRESERVE_TOKEN="$P4C3TOK"
+ABOX_PRESERVE_DIAG_DIR="$T/diag4c3"
+: > "$MSGLOG"
+standalone_preserve_cleanup > "$T/p04c3.out" 2>&1; _rc=$?
+ok_rc 'P0-4c3 control: owned dir cleanup rc is 0' 0 "$_rc"
+if [[ ! -e "$P4C3" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c3 control: owned dir removed';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c3 control: owned dir still on disk'; command rm -rf -- "$P4C3"; fi
+if [[ -n "${ABOX_PRESERVE_DIAG_SAVED:-}" && -f "${ABOX_PRESERVE_DIAG_SAVED:-}" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c3 control: diagnostics copy still made for an owned dir';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c3 control: no diagnostics copy for the owned dir'; fi
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
+# (c4) the REAL snapshot plants the marker: a fresh snapshot must
+# set the token, write a mode-600 marker with the same content,
+# and its dir must then clean up normally.
+ABOX_PRESERVE_STANDALONE=1
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
+ABOX_PRESERVE_DIAG_DIR="$T/diag4c4"; mkdir -p "$T/diag4c4"
+printf '%s' '{"inbounds":[{"tag":"trojan-landing","protocol":"trojan","port":8443}]}' > "$T/cfg4c4.json"
+: > "$MSGLOG"
+standalone_preserve_snapshot xray "$T/cfg4c4.json" > "$T/p04c4.out" 2>&1; _rc=$?
+ok_rc 'P0-4c4 snapshot rc is 0' 0 "$_rc"
+if [[ -n "${ABOX_PRESERVE_TOKEN:-}" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4 snapshot set a token';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c4 snapshot set no token'; fi
+if [[ -f "${ABOX_PRESERVE_DIR:-}/.abox-preserve-owner" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4 snapshot planted the ownership marker';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c4 no ownership marker in the snapshot dir'; fi
+if [[ "$(stat -c %a "${ABOX_PRESERVE_DIR:-}/.abox-preserve-owner" 2>/dev/null || echo '?')" == 600 ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4 marker is mode 600';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c4 marker mode is not 600'; fi
+if [[ "$(cat "${ABOX_PRESERVE_DIR:-}/.abox-preserve-owner" 2>/dev/null || echo '?')" == "${ABOX_PRESERVE_TOKEN:-}" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4 marker content equals the recorded token';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c4 marker content does not match the token'; fi
+P4C4D="${ABOX_PRESERVE_DIR:-}"
+standalone_preserve_cleanup > "$T/p04c4b.out" 2>&1; _rc=$?
+ok_rc 'P0-4c4b snapshot dir cleanup rc is 0' 0 "$_rc"
+if [[ -n "$P4C4D" && ! -e "$P4C4D" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4b snapshot dir removed by cleanup';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-4c4b snapshot dir still on disk'; [[ -n "$P4C4D" ]] && command rm -rf -- "$P4C4D"; fi
+if [[ -z "${ABOX_PRESERVE_TOKEN:-}" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4c4b token cleared together with the dir';
+else FAIL=$((FAIL+1)); echo "FAIL: P0-4c4b token leaked after cleanup: [${ABOX_PRESERVE_TOKEN:-}]"; fi
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; ABOX_PRESERVE_STANDALONE=0
 
 echo '=== i18n: the two new keys resolve in the real tables ==='
 fx_extract_i18n "$T/i18n.sh"

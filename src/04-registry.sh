@@ -1458,6 +1458,17 @@ SHORTCUT_RESERVED_NAMES='xray sing-box hysteria bash sh sudo env xray-latest'
 
 # SHORTCUT_ERR: machine-readable reason set by the validators/checkers.
 SHORTCUT_ERR=''
+# M3-F24 (follow-up, 20261202): the state-derived name set that a
+# state-following caller (shortcut_ensure) resolved its desired set
+# from. The transaction compares it, inside the lock, against the
+# in-lock re-read: a mismatch means another operation repaired or
+# renamed the shortcuts between the caller's read and the lock, and
+# the transaction refuses (SHORTCUT_ERR='state_moved') instead of
+# committing a stale desired set over the repaired state. Only
+# shortcut_ensure sets it; it is cleared after each transaction
+# call. Explicit menu/installer requests never set it, so an
+# explicit request still wins over a concurrent repair.
+SHORTCUT_TX_EXPECT_NAMES=''
 # Migration-record parse results (set by shortcut_parse_migrate_file).
 SHORTCUT_MIGRATE_OLD=''
 SHORTCUT_MIGRATE_NEW=''
@@ -2201,6 +2212,19 @@ shortcut_change_transaction() {
         # the caller's (already confirmed) new set.
         _old_names="$SHORTCUT_NAMES"
     fi
+    # M3-F24 (follow-up, 20261202): a state-following caller (ensure)
+    # resolved its desired set FROM the state it read. If the state
+    # moved between that read and this lock, the desired set is
+    # stale: committing it would undo the concurrent repair/rename
+    # that produced the new state. Refuse (SHORTCUT_ERR='state_moved')
+    # so the caller can re-read and retry from the new state. An
+    # explicit caller never sets SHORTCUT_TX_EXPECT_NAMES, so an
+    # explicit request still wins over a concurrent repair.
+    if [[ -n "${SHORTCUT_TX_EXPECT_NAMES:-}" && "$SHORTCUT_NAMES" != "$SHORTCUT_TX_EXPECT_NAMES" ]]; then
+        shortcut_lock_release
+        SHORTCUT_ERR='state_moved'
+        return 1
+    fi
     for _n in $_new_names; do
         if ! shortcut_check_candidate "$_n"; then
             _rc=$?
@@ -2647,7 +2671,7 @@ shortcut_migrate_legacy_xray_latest() {
 
 
 shortcut_ensure() {
-    local _desired='' _rc=0 _reset_confirmed=0
+    local _desired='' _rc=0 _reset_confirmed=0 _ensure_attempt=0
     SHORTCUT_ERR=''
     # C2 (D5): migrate the retired xray-latest name before the strict read.
     shortcut_migrate_legacy_xray_latest || true
@@ -2697,16 +2721,48 @@ shortcut_ensure() {
             return 1
         fi
     fi
-    shortcut_change_transaction $SHORTCUT_RESOLVED
-    _rc=$?
-    if (( _rc == 0 )); then
-        printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
-        return 0
-    elif (( _rc == 2 )); then
-        printf '%s\n' "$(tprintf sc_cleanup_blocked "$SHORTCUT_ERR")" >&2
-        printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
-        return 0
-    fi
+    # M3-F24 (follow-up, 20261202): the re-read above is a fast
+    # path only -- a repair can still land between it and the
+    # transaction's lock, and the transaction then refuses with
+    # SHORTCUT_ERR='state_moved' (see step 4). Retry from the new
+    # state instead of committing the stale set: re-read, re-resolve,
+    # re-attempt. Three attempts bound a live-locking repair loop;
+    # after the third failure the generic path below reports it.
+    # The basis is set per attempt (the state the resolve used) and
+    # cleared right after the transaction call, so no stale basis
+    # can leak into a later call.
+    while (( _ensure_attempt < 3 )); do
+        _ensure_attempt=$(( _ensure_attempt + 1 ))
+        SHORTCUT_TX_EXPECT_NAMES="$_desired"
+        shortcut_change_transaction $SHORTCUT_RESOLVED
+        _rc=$?
+        SHORTCUT_TX_EXPECT_NAMES=''
+        if (( _rc == 0 )); then
+            printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
+            return 0
+        elif (( _rc == 2 )); then
+            printf '%s\n' "$(tprintf sc_cleanup_blocked "$SHORTCUT_ERR")" >&2
+            printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
+            return 0
+        fi
+        if [[ "$SHORTCUT_ERR" != 'state_moved' ]]; then
+            break
+        fi
+        shortcut_read_state
+        _rc=$?
+        if (( _rc == 1 )); then
+            printf '%s\n' "$(tprintf sc_state_corrupt "$SHORTCUT_ERR")" >&2
+            return 1
+        elif (( _rc == 2 )); then
+            _desired='ab abox'
+        else
+            _desired="$SHORTCUT_NAMES"
+        fi
+        if ! shortcut_resolve_desired $_desired; then
+            printf '%s\n' "$(tr_msg sc_none_installed)" >&2
+            return 1
+        fi
+    done
     printf '%s\n' "$(tr_msg sc_none_installed)" >&2
     return 1
 }
@@ -3620,6 +3676,22 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
         # is visible at snapshot time instead of surfacing as a
         # silent loss at restore time.
         msg "[*] $(tprintf dp_preserved_inbounds "$n" "$(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)")"
+        # P0-4 (follow-up, 20261202): plant the ownership marker
+        # BEFORE publishing the reference -- without it the dir is
+        # indistinguishable from a lookalike and can never be
+        # deleted. A marker failure fails the snapshot closed (no
+        # globals are published, the temp dir is removed).
+        local _ptok
+        _ptok=$(_preserve_new_token)
+        ABOX_PRESERVE_TOKEN="$_ptok"
+        export ABOX_PRESERVE_TOKEN
+        if [[ -z "$_ptok" ]] || ! printf '%s' "$_ptok" > "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chmod 600 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! _preserve_dir_is_owned "$tmpd"; then
+            ABOX_PRESERVE_TOKEN=''
+            export ABOX_PRESERVE_TOKEN
+            rm -f -- "$out" "$tmpd/.abox-preserve-owner"; rm -rf -- "$tmpd"
+            msg "${YELLOW}[!] $(tr_msg dp_preserve_snapshot_fail)${NC}"
+            return 1
+        fi
         ABOX_PRESERVE_FILE="$out"
         export ABOX_PRESERVE_FILE
         ABOX_PRESERVE_DIR="$tmpd"
@@ -3676,6 +3748,14 @@ _preserve_sync_env_ports() {
 # directory (never a symlink), owned by root, mode 0700 (mktemp -d).
 # Anything else is refused, never deleted: ABOX_PRESERVE_DIR is a
 # path variable, not proof of mktemp identity.
+# P0-4 (follow-up, 20261202): genuineness is still not ownership --
+# a lookalike dir (right name, root-owned, mode 0700) planted by
+# another process passes the checks above. The snapshot plants an
+# ownership marker (.abox-preserve-owner: a random token only this
+# operation knows, mode 0600 root:root) and records the token in
+# ABOX_PRESERVE_TOKEN; a dir is deletable only when the marker
+# matches the recorded token (_preserve_dir_is_owned). A dir
+# without a matching marker is refused, never deleted.
 _preserve_dir_is_genuine() {
     local _d="${1:-}" _uid='' _mode=''
     [[ -n "$_d" ]] || return 1
@@ -3687,14 +3767,54 @@ _preserve_dir_is_genuine() {
     return 0
 }
 
+# P0-4 (follow-up, 20261202): a fresh random ownership token for
+# one snapshot. /dev/urandom, 16 bytes as 32 hex chars (the od
+# idiom src/05-firewall.sh already uses); the $$-$RANDOM fallback
+# only covers a missing /dev/urandom, and the shape check rejects
+# a short/failed read instead of publishing a weak token.
+_preserve_new_token() {
+    local _t=''
+    if [[ -r /dev/urandom ]]; then
+        _t=$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' 2>/dev/null || true)
+    fi
+    if [[ ! "$_t" =~ ^[0-9a-f]{32}$ ]]; then
+        _t="$$-$RANDOM$RANDOM"
+    fi
+    printf '%s' "$_t"
+}
+
+# P0-4 (follow-up, 20261202): the dir is deletable only when it
+# is genuine AND carries an ownership marker whose content equals
+# this operation's recorded ABOX_PRESERVE_TOKEN. The marker must
+# be a regular non-symlink file, root:root, mode 0600, with no NUL
+# (a NUL cannot survive command substitution, so a NUL-bearing
+# marker is refused outright instead of compared after silent
+# alteration).
+_preserve_dir_is_owned() {
+    local _d="${1:-}" _tok="${ABOX_PRESERVE_TOKEN:-}" _m=''
+    [[ -n "$_tok" ]] || return 1
+    _preserve_dir_is_genuine "$_d" || return 1
+    _m="$_d/.abox-preserve-owner"
+    [[ -f "$_m" && ! -L "$_m" ]] || return 1
+    [[ "$(stat -c %u:%g "$_m" 2>/dev/null || echo -1:-1)" == '0:0' ]] || return 1
+    [[ "$(stat -c %a "$_m" 2>/dev/null || echo 999)" == '600' ]] || return 1
+    _file_contains_nul "$_m" && return 1
+    [[ "$(cat -- "$_m" 2>/dev/null)" == "$_tok" ]]
+}
+
 standalone_preserve_cleanup() {
     local _diag_dir="${ABOX_PRESERVE_DIAG_DIR:-/etc/ddr/diagnostics}" _diag_tmp=''
     ABOX_PRESERVE_DIAG_SAVED=''
     if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
-        if ! _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
-            # P0-4: not a genuine mktemp preserve dir: refuse to
-            # delete it and keep the path variables, so the
-            # suspicious path is not silently forgotten.
+        if ! _preserve_dir_is_owned "$ABOX_PRESERVE_DIR"; then
+            # P0-4 (follow-up, 20261202): not a preserve dir this
+            # operation created -- either it fails the mktemp
+            # identity checks or it carries no ownership marker
+            # matching this run's token. Refuse to delete it and
+            # keep the path variables (and the token), so the
+            # suspicious path is not silently forgotten. The
+            # plaintext preserve.json stays on disk for the
+            # operator; /tmp reaps it eventually.
             msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
             return 1
         fi
@@ -3736,6 +3856,11 @@ standalone_preserve_cleanup() {
     fi
     ABOX_PRESERVE_FILE=''
     ABOX_PRESERVE_DIR=''
+    # P0-4 (follow-up, 20261202): the token is set and cleared
+    # together with the dir -- a stale token must never authorise
+    # the deletion of a later dir.
+    ABOX_PRESERVE_TOKEN=''
+    export ABOX_PRESERVE_TOKEN
     # M-5: drops belong to one deploy only; a stale value must never
     # survive into the next snapshot/restore in this process.
     ABOX_PRESERVE_DROP_PORTS=''
@@ -4076,8 +4201,9 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             return 1
         fi
     fi
-    # P0-4: the snapshot file/dir are only unlinked when they are the
-    # genuine mktemp-created preserve pair; a tampered path variable
+    # P0-4: the snapshot file/dir are only unlinked when they are
+    # the preserve pair this operation created (ownership marker +
+    # token, not just the mktemp identity); a tampered path variable
     # must never turn this into an arbitrary delete. The restore
     # itself already succeeded, so a refusal warns and keeps rc 0.
     # P0-4 (second half, GPT arbitration, 20261130): a refused file
@@ -4088,7 +4214,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     # its own removal succeeded; a retained path keeps its handle
     # for retry instead of being silently forgotten.
     local _file_refused=0 _dir_kept=0
-    if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_genuine "${ABOX_PRESERVE_DIR:-}"; then
+    if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_owned "${ABOX_PRESERVE_DIR:-}"; then
         rm -f -- "$ABOX_PRESERVE_FILE"
     elif [[ -n "${ABOX_PRESERVE_FILE:-}" ]]; then
         msg "${YELLOW}[!] Refusing to remove non-preserve snapshot file: ${ABOX_PRESERVE_FILE}${NC}" >&2 || true
@@ -4100,7 +4226,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         if (( _file_refused == 1 )); then
             msg "${YELLOW}[!] preserve dir retained: the snapshot file was refused, so the directory is not removed: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
             _dir_kept=1
-        elif _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
+        elif _preserve_dir_is_owned "$ABOX_PRESERVE_DIR"; then
             rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || { msg "${YELLOW}[!] preserve dir removal failed; path retained: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true; _dir_kept=1; }
         else
             msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
@@ -4108,7 +4234,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         fi
     fi
     if (( _file_refused == 0 )); then ABOX_PRESERVE_FILE=''; fi
-    if (( _dir_kept == 0 )); then ABOX_PRESERVE_DIR=''; fi
+    if (( _dir_kept == 0 )); then ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; export ABOX_PRESERVE_TOKEN; fi
     # P1-5: the drops were consumed by this restore; clear them so a
     # stale value cannot leak into the next deploy's snapshot.
     ABOX_PRESERVE_DROP_PORTS=''
@@ -4473,7 +4599,12 @@ _iptables_do() {
 }
 clean_chain() {
     local cmd="$1" table="$2" chain="$3" output rule
-    local owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    local owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # RES-LEG1 (item 6): the quoted-or-unquoted owned grammar,
+    # ported from snapshot_owned / _fw_foreign_rules (M3-P0-6).
+    # The old `"?([ \t\r]|$)` tail let the space after the tag
+    # satisfy the terminator, so "A-Box-444-tcp maintenance note"
+    # counted as owned and clean_chain deleted a foreign rule.
     local -a argv=()
     if ! command -v "$cmd" >/dev/null 2>&1; then
         # N-04: use objective host_has_usable_ipv6 (not preference-aware has_ipv6)
@@ -4711,7 +4842,11 @@ __abox_normalize_managed_rule_line() {
 reorder_one() {
     local cmd="$1" port="$2" proto="$3" wl_suffix="$4" drop_suffix="$5"
     local wl_comment="A-Box-${port}-${proto}-${wl_suffix}" drop_comment="A-Box-${port}-${proto}-${drop_suffix}"
-    local wl_re="--comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="--comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
+    # RES-LEG1 (item 6): quoted-or-unquoted owned grammar (same as
+    # snapshot_owned) -- the loose `"?([[:space:]]|$)` tail let a
+    # foreign "A-Box-443-tcp-DROP maintenance note" count as a
+    # target rule, so the rebuild deleted it.
+    local wl_re="--comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="--comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -5225,6 +5360,10 @@ reorder_one() {
 # ACCEPT before the first terminal rule.
 reorder_plain_accepts() {
     local cmd="$1" line terminal_idx accept_idx i spec rule_no iter accept_line_idx max_moves _qout _rc=0
+    # P0-1 (follow-up, 20261202): the clamp exclusion is the exact
+    # comment token, quoted or unquoted -- the same anchored form as
+    # _fw_restore_leg's _clamp_re.
+    local _clamp_re='--comment "?A-Box-restore-clamp"?([[:space:]]|$)'
     local _fresh='' _fline='' _frule_no=0 _spec=''
     local -A _seen_before=()
     local lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
@@ -5288,11 +5427,22 @@ reorder_plain_accepts() {
                 # clamp is removed the ACCEPT would precede and
                 # shadow that deny. Only a real terminal rule below
                 # the clamp counts.
-                [[ "$line" == *'A-Box-restore-clamp'* ]] && continue
+                # P0-1 (follow-up, 20261202): the exclusion must be
+                # the exact clamp comment, not a substring -- a
+                # foreign rule whose comment merely contains the
+                # token (e.g. '...-stale') is a real terminal rule
+                # and must count (anchored _clamp_re above).
+                [[ "$line" =~ $_clamp_re ]] && continue
                 [[ "$terminal_idx" == 0 ]] && terminal_idx=$rule_no
                 continue
             fi
-            if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"?([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
+            # RES-LEG1 (item 6): the ACCEPT matcher must use the
+            # quoted-or-unquoted owned grammar (same as
+            # snapshot_owned) -- the loose `"?([[:space:]]|$)`
+            # tail let "A-Box-444-tcp maintenance note" count as a
+            # managed ACCEPT, and it was then moved before the
+            # terminal DROP (fail-open).
+            if [[ "$line" =~ --comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
                 # R19a-01: record the normalised spec (same transform
                 # as the delete below) of every A-Box ACCEPT seen
                 # before the terminal rule. A post-terminal candidate
@@ -5374,7 +5524,13 @@ reorder_policy() {
         # reorder_plain_accepts already do. The old
         # `A-Box-([0-9]{1,5})-...` pattern missed range pairs, so a
         # -WL/-DROP range pair was never dispatched to reorder_one.
-        if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$) ]]; then
+        # RES-LEG1 (item 6): quoted-or-unquoted owned grammar (same
+        # as snapshot_owned) -- the loose tail let a foreign
+        # "A-Box-443-tcp-DROP maintenance note" dispatch reorder_one,
+        # which then deleted it as an owned rule. Two branches (not
+        # one alternation group) so BASH_REMATCH[1] stays the port
+        # and [3] the proto in both branches.
+        if [[ "$line" =~ --comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ --comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
             port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[3]}"; key="${port}|${proto}"
             [[ -n "${seen[$key]:-}" ]] && continue
             seen[$key]=1
@@ -5518,6 +5674,12 @@ _fw_foreign_rules() {
     # terminator, so "A-Box-443-tcp maintenance note" counted as
     # owned instead of foreign.
     local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # P0-1 (follow-up, 20261202): the clamp exclusion must be the
+    # exact comment token, not a substring -- a foreign rule whose
+    # comment merely contains it (e.g. '...-stale') is foreign and
+    # must be listed, or the P0-3 comparison would never see it.
+    # Same anchored form as _fw_restore_leg's _clamp_re.
+    local _clamp_re='--comment "?A-Box-restore-clamp"?([ \t\r]|$)'
     # M3-P0-3(b) (GPT arbitration, 20261130): the comparison must
     # also cover the table structure -- a foreign policy or chain
     # change is invisible if only -A lines are compared. Counters
@@ -5525,7 +5687,7 @@ _fw_foreign_rules() {
     # filter :INPUT policy is normalised to a bare :INPUT because
     # the leg itself sets it to DROP (its value cannot distinguish
     # a foreign change from our own clamp step).
-    awk -v re="$_owned_re" '
+    awk -v re="$_owned_re" -v clamp_re="$_clamp_re" '
         /^\*/ { print; next }
         /^COMMIT[ \t\r]*$/ { print "COMMIT"; next }
         /^:INPUT[ \t]/ { print ":INPUT"; next }
@@ -5535,7 +5697,7 @@ _fw_foreign_rules() {
             print
             next
         }
-        /^-A / && $0 !~ re && $0 !~ /A-Box-restore-clamp/ { print }
+        /^-A / && $0 !~ re && $0 !~ clamp_re { print }
     ' "$_f" 2>/dev/null
 }
 _fw_foreign_rules_match() {
@@ -5564,6 +5726,29 @@ _fw_foreign_rules_match() {
 # Only after restore + reorder fully succeed is the snapshot's own
 # policy restored explicitly. On any failure the leg re-enforces DROP
 # and keeps the pre-delete backup for manual recovery.
+# P0-3 (follow-up, 20261202): save the live rules right now and
+# compare the foreign part against a reference snapshot (the
+# pre-operation backup). Returns 0 only when the save succeeded
+# and the foreign rules match; any failure (mktemp, save, compare)
+# fails closed (returns 1), so a caller that cannot prove the live
+# rules are unchanged must refuse to flush-restore over them.
+# Used twice in the rollback below: before the flush retry, and
+# after a successful flush (a foreign rule can survive the flush
+# when it is added mid-restore to an already-processed table).
+_fw_live_matches_backup() {
+    local _save_cmd="$1" _ref="$2" _live=''
+    _live=$(mktemp /run/A-Box-firewall-restore-live.XXXXXX 2>/dev/null) || return 1
+    if [[ -z "$_live" ]] || ! "$_save_cmd" > "$_live" 2>/dev/null; then
+        rm -f -- "$_live" 2>/dev/null
+        return 1
+    fi
+    if _fw_foreign_rules_match "$_ref" "$_live"; then
+        rm -f -- "$_live"
+        return 0
+    fi
+    rm -f -- "$_live"
+    return 1
+}
 _fw_restore_leg() {
     local cmd="$1" save_cmd="$2" restore_cmd="$3"
     local snapshot="$4" wl_tag="$5" drop_tag="$6"
@@ -5831,8 +6016,46 @@ _fw_restore_leg() {
                 # recovery and report failure instead.
                 _rb_src=''
             fi
-            if [[ -n "$_rb_src" ]] && { "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1 || "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; }; then
-                _rb_ok=1
+            if [[ -n "$_rb_src" ]]; then
+                # P0-3 (follow-up, 20261202): the flush is two
+                # attempts (-w, then plain), and the live rules can
+                # move between them or during the flush itself.
+                # (d) When attempt 1 fails, a foreign rule may
+                # have been added after the failure; retrying the
+                # flush would wipe it. Re-compare before attempt 2
+                # and refuse the retry on a mismatch. A partial
+                # apply moves live toward the backup, so a
+                # matching re-compare does not block a legitimate
+                # retry; only a detected concurrent change does.
+                # (c) After a successful flush, a foreign rule can
+                # still have survived it (added mid-restore to an
+                # already-processed table). Re-save live and
+                # compare before claiming the backup was restored;
+                # a mismatch reports a recovery conflict instead.
+                # Undetectable residual: a foreign rule added
+                # between the last compare and the flush, then
+                # wiped by the flush, leaves live-after equal to
+                # the backup -- no two snapshots can observe it.
+                # (No cross-manager serialisation exists, and the
+                # xtables lock cannot be held across the
+                # save-compare-restore window: our own iptables
+                # children open the lock file fresh and would
+                # deadlock.) The window is a mktemp+awk compare
+                # (milliseconds), so this is accepted and
+                # documented, not silently assumed away.
+                if "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1; then
+                    _rb_ok=1
+                elif _fw_live_matches_backup "$save_cmd" "$backup"; then
+                    if "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; then
+                        _rb_ok=1
+                    fi
+                else
+                    echo "A-Box firewall restore: $cmd live rules changed during rollback; refusing flush-restore retry (recovery conflict). Pre-delete backup preserved: $backup (restore manually)" >&2
+                fi
+                if (( _rb_ok == 1 )) && ! _fw_live_matches_backup "$save_cmd" "$backup"; then
+                    _rb_ok=0
+                    echo "A-Box firewall restore: $cmd live rules changed during rollback; flush-restore result does not match the backup (recovery conflict). Pre-delete backup preserved: $backup (restore manually)" >&2
+                fi
             fi
             if [[ -n "$_rb_clamped" ]]; then rm -f -- "$_rb_clamped"; fi
         else

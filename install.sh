@@ -44214,6 +44214,25 @@ argo_uninstall() {
             return 1
         fi
     fi
+    # S1-O1: the live-config rewrite above drops the vmess-ws-in /
+    # vless-ws-in inbounds, but their users.d registries survive:
+    # any protocol_inventory + users_reg_ensure pass (deploy tail,
+    # user-management menu, guard tick) adopts them while Argo is
+    # live, and nothing on the uninstall path ever removed them --
+    # users_reg_prune_stale_after_deploy was only ever wired into
+    # the deploy tails. Prune them now that the rewrite is committed
+    # and every gate passed; the prune keeps live tags (e.g. a
+    # socks5-landing inbound still serving) and snapshot-carrying
+    # registries, so only genuinely stale Argo WS registries go.
+    # Best-effort: a prune failure warns but never fails an
+    # otherwise complete uninstall. Only when this uninstall
+    # actually owned Argo units (the rewrite ran); with zero
+    # managed units the ws-in inbounds may be an admin's own config
+    # and the rewrite above was skipped, so there is nothing of
+    # ours to prune.
+    if (( ${#_argo_remove_targets[@]} > 0 )); then
+        users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
+    fi
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 
@@ -91361,6 +91380,7 @@ PY_SELFTEST_TAR
     grep -Fq '_cf_target_clear' "$source_body_file" || { echo 'FAIL: cf target clear helper missing'; failures=$((failures + 1)); }
     if awk '/^argo_remove_unit\(\) \{/{f=1; next} f && /^}/{f=0} f && /ABOX_CF_VERSION_FILE/{found=1} END{exit !found}' "$source_body_file"; then echo 'FAIL: cf single-unit removal must not touch the shared target'; failures=$((failures + 1)); fi
     if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
+    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /users_reg_prune_stale_after_deploy sing-box/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: S1-O1 argo_uninstall must prune stale sing-box registries'; failures=$((failures + 1)); fi
     if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
     if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"

@@ -25,6 +25,17 @@ _apply_ss_whitelist_txn() {
     fi
     ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
     _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
+    # O3-01 (audit-20261201): this function mutates LIVE firewall rules
+    # (removes the open SS ACCEPT rules, adds per-IP ACCEPT + DROP
+    # rules, persisted by save_firewall_rules in pre_install_setup)
+    # inside an active deployment transaction, so it must mark the
+    # transaction mutated BEFORE the first live change. Without the
+    # mark a signal abort in the window before the first mark
+    # (install_binary_atomically, after fetch) takes the unmutated
+    # no-op rollback and the DROP rules survive, blocking the
+    # still-running old SS service. Direct assignment (N-2 rule),
+    # never behind a redirection.
+    ABOX_DEPLOY_TX_MUTATED=1
     remove_ss_open_accept_rules || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_old_accept)"; }
     read -r -a ss_whitelist_ips <<< "$1"
     for ip in "${ss_whitelist_ips[@]}"; do
@@ -146,7 +157,17 @@ _rebuild_load_live_port_defaults() {
                         # port, so it yields no VLESS evidence; a plain
                         # vless (untagged tcp, no enc tag) still maps
                         # to VLESS, as before.
-                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
+                        # G4-09 (arb-B): the enc test MUST run before
+                        # the xhttp test. An "xhttp-enc" tag matches
+                        # the xhttp pattern too (xhttp- followed by
+                        # "-"), so testing xhttp first filed the ENC
+                        # leg under XHTTP: with both legs live the
+                        # XHTTP evidence went ambiguous (two values)
+                        # and the main port was lost; with only the
+                        # ENC leg live its port was claimed as the
+                        # main XHTTP port. Enc-first, an -enc leg
+                        # yields no evidence of any class.
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
                         # Q1-4: protocol + flow first, tag auxiliary.
                         # The old test required "vision" in the tag, so
@@ -642,7 +663,7 @@ build_xray_config() {
         --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") \
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
-        --arg enc_dec "${VLESS_ENC_DECRYPTION:-}" \
+        --rawfile enc_dec <(printf '%s' "${VLESS_ENC_DECRYPTION:-}") \
         --arg enc_enabled "${VLESS_ENC:-0}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
@@ -1234,7 +1255,7 @@ _vless_enc_build_inbounds() { # $1 = live config path
         # parse failure fails the build instead of silently dropping the
         # inbound. An absent template still yields empty output with
         # rc 0 and is skipped, not an error.
-        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --arg dec "$_dec" '
+        _ve=$(jq -c --argjson p "$VLESS_ENC_PORT" --rawfile dec <(printf '%s' "$_dec") '
             [(.inbounds[]? | select(.tag == "vision"))] | .[0] // empty
             | .tag = "vision-enc" | .port = $p
             | .settings.decryption = $dec
@@ -1242,14 +1263,20 @@ _vless_enc_build_inbounds() { # $1 = live config path
         ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
     if [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
-        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --arg dec "$_dec" '
+        _xe=$(jq -c --argjson p "$VLESS_ENC_XHTTP_PORT" --rawfile dec <(printf '%s' "$_dec") '
             [(.inbounds[]? | select(.tag == "xhttp"))] | .[0] // empty
             | .tag = "xhttp-enc" | .port = $p
             | .settings.decryption = $dec
             | .settings.clients[0].email = "xhttp-enc/main"
         ' <<< "$_stripped" 2>/dev/null) || return 1
     fi
-    jq -n --argjson ve "${_ve:-null}" --argjson xe "${_xe:-null}" '[ $ve, $xe ] | map(select(. != null))'
+    # G4-06 (arb-B): the assembled inbounds carry the decryption key,
+    # so they must not travel on the jq command line either: --argjson
+    # ve/xe put the whole key-bearing JSON in argv. Pass both through
+    # --rawfile (same file-descriptor pattern as the --arg dec sites
+    # above) and parse them inside jq; 'null' still parses to null
+    # and is filtered out below.
+    jq -n --rawfile ve <(printf '%s' "${_ve:-null}") --rawfile xe <(printf '%s' "${_xe:-null}") '[ ($ve | fromjson), ($xe | fromjson) ] | map(select(. != null))'
 }
 
 # Restore the pre-apply live config from a backup file (R5-07/R5-09).
@@ -2228,6 +2255,8 @@ xray_ensure_stats() {
         def abox_api_rule($t):
             {type:"field", inboundTag:[$t], outboundTag:$t};
         (.api.tag // "api") as $t
+        | abox_loopback_rule as $guard
+        | abox_api_rule($t) as $control
         | (.policy.levels // {}) as $levels
         | (([.. | objects | .level? // empty] | unique) as $reflevels
            | (.stats != null)
@@ -2243,7 +2272,13 @@ xray_ensure_stats() {
                    and ([.routing.rules[]? | select(.outboundTag == $t)] | length > 0) )
                  or (.api.listen == ("127.0.0.1:" + ($ap | tostring))) )
            and ($t != "block")
-           and (.routing.domainStrategy == "IPOnDemand")
+           # q06-N2 (R-P): same guard property as
+           # xray_apply_loopback_guard -- IPOnDemand, or IPIfNonMatch
+           # with no surviving rule that can match a domain
+           # destination in the first pass (no ip condition).
+           and (((.routing.domainStrategy // "AsIs") == "IPOnDemand")
+                or (((.routing.domainStrategy // "AsIs") == "IPIfNonMatch")
+                    and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) == 0))
            and (
                [.outbounds[]? | select(.tag == "block")] as $blocks
                | (($blocks | length) == 1
@@ -2311,7 +2346,6 @@ xray_ensure_stats() {
         | (.api.listen == null) as $legacy_api
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
-        | .routing.domainStrategy = "IPOnDemand"
         | .routing.rules = (
               (if $legacy_api then [$control, $guard] else [$guard] end)
               + (
@@ -2322,6 +2356,14 @@ xray_ensure_stats() {
                   ))
               )
           )
+        # q06-N2/N4 (R-P): same conditional strategy normalisation
+        # as xray_apply_loopback_guard (see there): AsIs / "" always
+        # to IPOnDemand; IPIfNonMatch only when a surviving rule
+        # without an ip condition could shadow the guard in pass 1.
+        | ((.routing.domainStrategy | if . == null or . == "" then "AsIs" else . end)) as $ds
+        | if $ds == "AsIs" then .routing.domainStrategy = "IPOnDemand"
+          elif $ds == "IPIfNonMatch" and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) > 0 then .routing.domainStrategy = "IPOnDemand"
+          else . end
     ' > "$tmp"; then rm -f "$tmp"; return 1; fi
     # A stripped-to-empty input makes jq emit nothing with rc 0, and
     # `jq empty` also passes on an empty file: refuse an empty
@@ -2387,6 +2429,20 @@ PY_HOT_BIND
     # position (first, or second after the API control rule for a
     # legacy dokodemo-door API; first when .api.listen is set). Any
     # other layout reads as unguarded (fail closed: restart).
+    # G4-02 (arb-B): the predicate also requires a resolving
+    # domainStrategy. With AsIs -- or an absent field, whose Xray
+    # default is AsIs -- a domain destination is never resolved for
+    # routing, so the guard rule cannot match it and the config reads
+    # as unguarded. R-A G-N2: only IPOnDemand counts as resolving.
+    # IPIfNonMatch resolves ONLY when no rule matches the first pass,
+    # so any later domain rule wins pass 1 and the guard never sees
+    # the resolved loopback IP; it must not be treated as equivalent.
+    # q06-N2 (R-P): except when no surviving rule can match a domain
+    # destination in the first pass (every other rule carries an ip
+    # condition): then pass 2 re-evaluates from the top and the
+    # first-placed guard still wins for loopback IPs, so IPIfNonMatch
+    # counts as guarded too -- the same conditional property
+    # xray_apply_loopback_guard enforces.
     if jsonc_strip_comments "$cfg" 2>/dev/null | jq -e '
         def abox_loopback_rule:
             {type: "field", ip: ["127.0.0.0/8", "::1/128"], outboundTag: "block"};
@@ -2396,6 +2452,9 @@ PY_HOT_BIND
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
         | ($t != "block")
+          and (((.routing.domainStrategy // "AsIs") == "IPOnDemand")
+               or (((.routing.domainStrategy // "AsIs") == "IPIfNonMatch")
+                   and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) == 0)))
           and (([.outbounds[]? | select(.tag == "block")] as $blocks
                 | ($blocks | length) == 1 and $blocks[0].protocol == "blackhole")
           and (if .api.listen != null then (.routing.rules[0] == $guard)
@@ -2521,6 +2580,34 @@ singbox_apply_loopback_guard() {
 # whose first rule lets the api inbound through). Refuses non-object
 # configs and non-array routing.rules/outbounds. The input file is
 # never modified on failure.
+# q06-N2 (R-P): the domainStrategy rewrite below is conditional,
+# not global. IPIfNonMatch is preserved when no surviving rule can
+# match a domain destination in the first pass (every other rule
+# carries an ip condition, so the second pass re-evaluates from the
+# top and the guard -- now first -- wins for loopback IPs). It is
+# rewritten to IPOnDemand only when a rule without an ip condition
+# (domain/geosite/port/inboundTag/...) could win pass 1 and shadow
+# the guard; there the precedence change is unavoidable -- under
+# IPOnDemand an ip rule above a domain rule matches first, where
+# under IPIfNonMatch the domain rule won -- and is accepted as the
+# cost of an effective guard. AsIs (and "" / absent, which Xray reads
+# as AsIs -- q06-N4) never resolves domains for routing, so it is
+# always rewritten: otherwise the guard IP rule could never match a
+# domain destination.
+# q06-N3 (R-P): scope limit -- this guard constrains ROUTING-TIME
+# resolution only. domainStrategy (even IPOnDemand) tells Xray when
+# to resolve a domain to match routing rules; it does not bind the
+# address the outbound dials. Per Xray routing docs, "Regardless of
+# whether resolution occurs, the routing system will not affect the
+# actual destination address"; app/dispatcher PickRoute returns only
+# the outbound tag and the handler re-resolves the original domain at
+# dial time. A domain cleared as public at routing time can therefore
+# still resolve to loopback at dial time (rebinding / split
+# resolvers). Xray exposes no knob to pin the routing-time answer to
+# the dial, so no code in this function can close that window; the
+# guard is a routing check, not a dial-time guarantee. (Arb
+# fx-q06-n3 demonstrates the bypass with a two-hop setup; a
+# single-Xray TOCTOU could not be reproduced in the sandbox.)
 xray_apply_loopback_guard() {
     local src="$1" _tmp _dir
     [[ -f "$src" && ! -L "$src" ]] || return 1
@@ -2556,6 +2643,33 @@ xray_apply_loopback_guard() {
               (if $has_control then [$control, $rule] else [$rule] end)
               + (.routing.rules | map(select(. != $rule and (if $has_control then . != $control else true end))))
           )
+        # G4-02 (arb-B), q06-N2/N4 (R-P): normalize
+        # .routing.domainStrategy. With AsIs (the Xray default when
+        # the field is absent -- and, per Xray-core
+        # infra/conf/router.go getDomainStrategy(), when it is the
+        # empty string "", which the jq `//` operator does NOT replace), a domain
+        # destination is never resolved for routing, so the loopback
+        # IP rule above never matches it and the domain can resolve
+        # to loopback at the outbound stage; "" is therefore treated
+        # exactly like AsIs here. R-A G-N2: IPIfNonMatch is NOT
+        # equally safe -- it resolves only when no rule matches the
+        # first pass, so any later rule that can match a domain
+        # destination without an IP (domain/geosite/port/inboundTag/
+        # ...) wins pass 1 and the guard never sees the resolved
+        # loopback IP. But rewriting it globally also changes the
+        # precedence of the user-supplied rules (an ip rule above a
+        # domain rule matches first under IPOnDemand, where the
+        # domain rule won under IPIfNonMatch). Rewrite IPIfNonMatch
+        # only when such a shadowing rule survives after the guard
+        # prepend (the API control rule excepted: it matches only
+        # the loopback-local API inbound); otherwise preserve it --
+        # with no shadowing rule, pass 2 re-evaluates from the top
+        # and the first-placed guard still wins for loopback IPs.
+        # Any other explicit value is preserved, as before.
+        | ((.routing.domainStrategy | if . == null or . == "" then "AsIs" else . end)) as $ds
+        | if $ds == "AsIs" then .routing.domainStrategy = "IPOnDemand"
+          elif $ds == "IPIfNonMatch" and ([.routing.rules[]? | select(. != $rule and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) > 0 then .routing.domainStrategy = "IPOnDemand"
+          else . end
     ' "$src" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     # R27b-M2: a stripped-to-empty input makes jq emit nothing with rc
     # 0, and `jq empty` also passes on an empty file: refuse an empty
@@ -3307,6 +3421,46 @@ EOF_SVC
         IFS=$'\t' read -r _hy2_port _ < <(build_hy2_uri_endpoint 2>/dev/null || true)
         [[ -n "$_hy2_port" ]] && register_standalone_link "${ABOX_DEPLOY_STEM:-hy2}" "$(tprintf sl_node_port 'Hysteria 2' "$_hy2_port")" "$_hy2_url"
     fi
+    # G4-05 (arb-B): the registry reconcile + running-config resync
+    # MUST run BEFORE commit_deployment_transaction, in BOTH modes.
+    # They used to run after the NORMAL-only commit: a failed resync
+    # then returned 1 with the transaction already committed and no
+    # rollback, leaving a (possibly stale-config) service live while
+    # the deploy reported failure. The resync is the fail-closed
+    # deploy gate: in NORMAL mode a failure rolls the transaction
+    # back here; in SILENT mode this function began no transaction
+    # of its own, so the failure is returned to the caller, whose
+    # transaction rolls back. The reconcile itself stays best-effort
+    # (warn-only): the resync below is what verifies the running
+    # state, and a reconcile failure must not fail a deploy whose
+    # live config the resync still verifies.
+    # S2-NEW-04: reconcile the hy2 registry like the xray/sing-box
+    # deployers do (OBS-S1-08 pattern): an overwrite redeploy writes a
+    # fresh password-mode config, and without this the registry keeps
+    # stale credentials until a menu visit -- where the merge used to
+    # duplicate main as main-2.
+    # S2-NEW-06: capture the config sha before the
+    # reconcile so the resync below can tell whether the reconcile
+    # rewrote the config under the running service without
+    # restarting it. (No PID is captured: R28-M1 -- a changed PID
+    # does not prove the process started after the rewrite.)
+    local _hy2_recon_cfg_sha=''
+    _hy2_recon_cfg_sha=$(sha256sum -- /etc/hysteria/config.yaml 2>/dev/null | awk '{print $1}') || _hy2_recon_cfg_sha=''
+    users_reg_reconcile_after_deploy hy2 || msg "S2-NEW-04: user registry reconcile after deploy failed; issued links may carry pre-redeploy credentials until the next user-management visit." >&2
+    # S2-NEW-06: if the reconcile rewrote the config after the
+    # service started (preserved multi-user restore switches auth
+    # password -> userpass on disk) and nothing restarted the service
+    # onto it, restart now and verify -- otherwise the deploy ends
+    # with every Hy2 chain 404ing until a manual restart. Fail
+    # closed: in SILENT mode the caller turns this into a deploy
+    # failure (and transaction rollback); in NORMAL mode the
+    # transaction is rolled back here instead of committing.
+    if ! hy2_resync_running_config "$_hy2_recon_cfg_sha"; then
+        if [[ "$IS_SILENT" != 'SILENT' ]]; then
+            deployment_transaction_rollback
+        fi
+        return 1
+    fi
     if [[ "$IS_SILENT" != 'SILENT' ]]; then
         write_env hysteria HY2
         set_desired_state RUNNING || die "$(tr_msg hy2b_desired)"
@@ -3323,31 +3477,14 @@ EOF_SVC
         # dead links until menu E. Best-effort (see helper): the deploy
         # already committed, so an export failure warns but must not fail it.
         refresh_subscription_after_deploy || true
-        view_config deploy
+        # R-G a05-N5: the display must never fail the deploy. This is
+        # the last command of the NORMAL tail, so a bare `view_config
+        # deploy` would report its rc (and view_config has die paths
+        # in load_abox_env / write_env) as the deployment rc even
+        # though the deployment already committed. A display failure
+        # still prints its own error; it only stops being fatal here.
+        view_config deploy || true
     fi
-    # S2-NEW-04: reconcile the hy2 registry like the xray/sing-box
-    # deployers do (OBS-S1-08 pattern): an overwrite redeploy writes a
-    # fresh password-mode config, and without this the registry keeps
-    # stale credentials until a menu visit -- where the merge used to
-    # duplicate main as main-2. Best-effort: the deploy already
-    # committed, so a failure warns but must not fail it.
-    # S2-NEW-06: capture the config sha before the
-    # reconcile so the resync below can tell whether the reconcile
-    # rewrote the config under the running service without
-    # restarting it. (No PID is captured: R28-M1 -- a changed PID
-    # does not prove the process started after the rewrite.)
-    local _hy2_recon_cfg_sha=''
-    _hy2_recon_cfg_sha=$(sha256sum -- /etc/hysteria/config.yaml 2>/dev/null | awk '{print $1}') || _hy2_recon_cfg_sha=''
-    users_reg_reconcile_after_deploy hy2 || msg "S2-NEW-04: user registry reconcile after deploy failed; issued links may carry pre-redeploy credentials until the next user-management visit." >&2
-    # S2-NEW-06: if the reconcile rewrote the config after the
-    # service started (preserved multi-user restore switches auth
-    # password -> userpass on disk) and nothing restarted the service
-    # onto it, restart now and verify -- otherwise the deploy ends
-    # with every Hy2 chain 404ing until a manual restart. Fail
-    # closed: in SILENT mode the caller turns this into a deploy
-    # failure (and transaction rollback); in NORMAL mode the menu
-    # reports the failure instead of a false success.
-    hy2_resync_running_config "$_hy2_recon_cfg_sha" || return 1
 }
 
 install_file_atomically() {
@@ -3536,7 +3673,10 @@ _tx_arm_rollback_critical_section() {
 # commit still takes the conservative (mutated) path. Pre-prompt
 # firewall preparation (residue_takeover_clear, clean_nat_rules,
 # clean_input_rules, save_firewall_rules) does NOT mark: it only
-# touches A-Box-owned rules the deploy itself recreates. The rollback
+# touches A-Box-owned rules the deploy itself recreates. The SS
+# whitelist apply (_apply_ss_whitelist_txn) DOES mark (O3-01): it runs
+# after the wizard prompts and its DROP rules are not recreated by a
+# deploy that never happens, so an abort must take the full rollback. The rollback
 # reads this flag in deployment_transaction_rollback_inner: an
 # unmutated transaction rolls back as a no-op, and the signal and EXIT
 # abort paths share that gate (both go through the inner function).
@@ -3708,21 +3848,27 @@ verify_backup_restorable() {
 # snapshot marks active=1 are started, and only the three managed
 # families; anything else is ignored.
 _rollback_start_snapshot_services() {
-    local state_file="$1" _srv _active _enabled _extra
+    local state_file="$1" _srv _active _enabled _extra _failed=0
     [[ -r "$state_file" && -f "$state_file" && ! -L "$state_file" ]] || return 1
     while IFS='|' read -r _srv _active _enabled _extra || [[ -n "$_srv" ]]; do
         [[ -n "$_srv" ]] || continue
         [[ "$_active" == 1 ]] || continue
         case "$_srv" in xray|sing-box|hysteria|xray-latest) ;; *) continue ;; esac
         abox_owns_service "$_srv" || { msg "[!] Rollback fallback: skipping ${_srv} from snapshot (not A-Box-owned)."; continue; }
+        # q06-N5 (R-P): a failed start attempt counts. The old code
+        # swallowed every start failure (|| true) and always returned
+        # 0, so callers could not tell "services back" from "services
+        # still down". Skipped services (not owned / not active) are
+        # not failures; only an attempted start that fails sets the
+        # failure flag. The two || true callers are unaffected.
         if [[ "${INIT_SYS:-}" == systemd ]]; then
-            systemctl start "$_srv" >/dev/null 2>&1 || true
+            systemctl start "$_srv" >/dev/null 2>&1 || _failed=1
         elif command -v rc-service >/dev/null 2>&1; then
-            rc-service "$_srv" start >/dev/null 2>&1 9>&- 10>&- || true
+            rc-service "$_srv" start >/dev/null 2>&1 9>&- 10>&- || _failed=1
         fi
         msg "[!] Rollback fallback: attempted to start ${_srv} from snapshot (strict service-state restore failed)."
     done < "$state_file"
-    return 0
+    return "$_failed"
 }
 
 # N6-A: pre-deployment snapshot of services.state, kept OUTSIDE the
@@ -3773,47 +3919,87 @@ deployment_transaction_snapshot_services_state() {
 }
 
 rollback_restart_services_from_backup() {
-    local backup="${1:-}" work state rc=0
-    [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-    work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
-    # N6: do not gate on tar's exit code. A damaged compressed stream
-    # can still yield an intact meta/services.state (tar reports the
-    # gzip CRC error only at the end of the stream, rc=2); the state
-    # file's presence is the gate, not tar's rc. The state must also
-    # pass validate_services_state_file: the strict restore validates
-    # too, but the fallback below parses loosely and would otherwise
-    # start a service from a corrupt/truncated state line.
-    tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-    if [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
-        state="$work/meta/services.state"
-        if restore_managed_service_state "$state"; then
-            rc=0
-        else
-            rc=$?
-            # SYD-B2 E13/E14: strict restore failed; still bring back
-            # whatever the snapshot marks active, best-effort, so a
-            # failed deployment never leaves services down.
-            _rollback_start_snapshot_services "$state" || true
+    # $2=trust flag (default 0): 1 only when the caller verified this
+    # archive (verify_backup_restorable / _tx_reverify_pinned_archive).
+    # G4-03 (arb-B): a merely format-valid archive state must never
+    # decide which services start -- an unverified archive's state is
+    # skipped outright and the pre-deployment snapshot (N6-A) is used
+    # instead. The wrapper's fallback runs after an inner failure
+    # that may be a pre-verify failure, so it passes 0; the inner
+    # retry and resume paths verified the pin first and pass 1.
+    local backup="${1:-}" trusted="${2:-0}" work='' state rc=0
+    # R-G a05-N3: a missing archive must not block the N6-A snapshot
+    # fallback below. The snapshot was extracted and validated at
+    # transaction begin, independent of the archive, so the old gate
+    # (missing archive -> return 1 up front) defeated the fallback's
+    # purpose. Only when NEITHER the archive NOR the snapshot can
+    # restart services does this return 1 (at the end).
+    # q06-N6 (R-P): the extraction work dir is allocated ONLY when
+    # the archive will actually be used -- that is, when the caller
+    # verified it ($2 == 1). With trusted=0 the archive state is
+    # ignored by design (G4-03), so allocating the work dir first
+    # meant a mktemp failure returned 1 before the snapshot fallback
+    # was ever tried. A mktemp failure on the trusted path likewise
+    # falls through to the snapshot below instead of returning 1:
+    # the snapshot is the fallback for an unusable archive state,
+    # and an unallocatable work dir is one more way the archive
+    # state is unusable.
+    if [[ -n "$backup" && -f "$backup" && ! -L "$backup" && "$trusted" == 1 ]]; then
+        if work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX); then
+            # N6: do not gate on tar's exit code. A damaged compressed stream
+            # can still yield an intact meta/services.state (tar reports the
+            # gzip CRC error only at the end of the stream, rc=2); the state
+            # file's presence is the gate, not tar's rc. The state must also
+            # pass validate_services_state_file: the strict restore validates
+            # too, but the fallback below parses loosely and would otherwise
+            # start a service from a corrupt/truncated state line.
+            tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
+            # G4-03: the archive state is used ONLY when the caller verified
+            # this archive ($2 == 1). Otherwise the extracted state -- however
+            # format-valid -- is ignored and the N6-A snapshot fallback below
+            # decides, so an unverified archive can never start services.
+            if [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
+                state="$work/meta/services.state"
+                if restore_managed_service_state "$state"; then
+                    rc=0
+                else
+                    rc=$?
+                    # SYD-B2 E13/E14: strict restore failed; still bring back
+                    # whatever the snapshot marks active, best-effort, so a
+                    # failed deployment never leaves services down.
+                    _rollback_start_snapshot_services "$state" || true
+                fi
+                rm -rf -- "$work"
+                return $rc
+            fi
         fi
-        rm -rf -- "$work"
-        return $rc
     fi
     # N6-A: the archive's state could not be recovered (S2: gzip damage
-    # before the state member, or a corrupt in-archive state). Fall back
-    # to the pre-deployment snapshot taken at transaction begin.
+    # before the state member, a corrupt in-archive state, or no
+    # archive at all). Fall back to the pre-deployment snapshot taken
+    # at transaction begin.
     # Restart-only: _rollback_start_snapshot_services only starts
     # services the snapshot marks active=1, never restores files, and
     # the snapshot itself must pass validate_services_state_file, so a
-    # corrupt/truncated snapshot starts nothing. The archive file must
-    # still exist (gate above): a missing archive fails closed.
+    # corrupt/truncated snapshot starts nothing. Only when the snapshot
+    # is missing or invalid too does this fail (return 1 below).
     if [[ -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" && ! -L "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" ]] \
         && validate_services_state_file "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
         msg "[!] Rollback fallback: archive state unrecoverable; restarting services from the pre-deployment snapshot."
-        _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" || true
-        rm -rf -- "$work"
-        return 0
+        # q06-N5 (R-P): report the snapshot start's result. The old
+        # code ran the start with `|| true` and then unconditionally
+        # returned 0, so a snapshot whose services all failed to start
+        # was reported as a successful rollback (and the wrapper
+        # recorded ABOX_ROLLBACK_FALLBACK_RC='0' for it). Return the
+        # start's rc: 0 only when every attempted start succeeded.
+        if _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
+            [[ -n "$work" ]] && rm -rf -- "$work"
+            return 0
+        fi
+        [[ -n "$work" ]] && rm -rf -- "$work"
+        return 1
     fi
-    rm -rf -- "$work"
+    [[ -n "$work" ]] && rm -rf -- "$work"
     return 1
 }
 
@@ -4142,15 +4328,26 @@ _tx_resume_cleanup_only() {
     # fail the resume -- the files are restored -- matching the N6-A
     # fallback's best-effort semantics. When the restore already ran,
     # this is a no-op restart of already-running services.
-    rollback_restart_services_from_backup "$_pinned_archive" || true
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
-    ABOX_VERIFY_PINNED_WORK=''
+    # G4-03: pass 1 -- _tx_resume_run re-verified this pin
+    # (_tx_reverify_pinned_archive) before dispatching here.
+    rollback_restart_services_from_backup "$_pinned_archive" 1 || true
     if [[ -n "$_tx_tmp" ]]; then
         rm -rf -- "$_tx_tmp" || { msg "${RED}[!] Prior state restored, but transaction staging cleanup failed: $_tx_tmp${NC}" >&2; _rollback_record_abort 'tx-tmp-cleanup' 1; return 1; }
     fi
     if [[ -n "$_eph" && "$_eph" == /run/A-Box-uninstall-tx.* && "$_eph" != /run/ ]]; then
         rm -rf -- "$_eph" 2>/dev/null || { msg "${RED}[!] Prior state restored, but ephemeral transaction cleanup failed: $_eph${NC}" >&2; _rollback_record_abort 'ephemeral-cleanup' 1; return 1; }
     fi
+    # G4-08 (arb-B): delete the pinned recovery bundle LAST, after
+    # the tx-tmp and ephemeral cleanups (same reasoning as
+    # deployment_transaction_rollback_inner): a cleanup failure
+    # above must leave the pin in place so the serial retry can
+    # still establish its context and re-attempt the cleanup.
+    # R-G a05-N4: record bundle-cleaned BEFORE the rm (same crash
+    # window as the inner function: rm first, record after, strands
+    # a resume whose pin re-verification then fails on the gone pin).
+    printf 'stage: bundle-cleaned\n' >> "$_state" 2>/dev/null || true
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''
     ABOX_DEPLOY_TX_BACKUP=''
@@ -4284,6 +4481,55 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
+    # R-G a05-N4: a recorded 'stage: bundle-cleaned' means the restore
+    # already completed AND the bundle cleanup was recorded as done, so
+    # the pin is EXPECTED to be gone. (With the stage-first order, a
+    # crash after the record but before the rm leaves the pin in place;
+    # re-attempting the rm here covers that too.) Only when no
+    # 'bundle-cleanup' abort was recorded: an rm failure records that
+    # abort-stage, and then the pin is still present and must go
+    # through the normal reverify + cleanup-only dispatch below
+    # instead of this fast path. 'stage: restored' must also be
+    # present: bundle-cleaned is only ever written after it, so its
+    # absence means a state file that cannot be trusted.
+    # q06-N1 (R-P): the re-attempted rm below must NOT run on an
+    # unverified path. Between the interruption and this resume the
+    # pinned-work path may have been replaced or reused, and the old
+    # code deleted whatever was there on the strength of the stage
+    # record alone. When the path is already gone there is nothing to
+    # verify and the rm is a no-op, so proceed; when it still exists,
+    # re-verify the pinned archive first (checksum + auth + archive
+    # validity, the same gate as below) and refuse -- bundle retained
+    # -- when it fails. A legitimately surviving pin still verifies
+    # (its archive and sidecars are intact), so the crash window the
+    # stage-first order exists for is still covered.
+    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
+    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    if [[ "$last_stage" == bundle-cleaned && "$abort_stage" != bundle-cleanup ]] && grep -qxF 'stage: restored' "$state" 2>/dev/null; then
+        if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" && -e "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
+            if ! _tx_reverify_pinned_archive "$pinned_archive" "${ABOX_DEPLOY_TX_KEY_FILE:-}"; then
+                msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification before the recorded bundle cleanup. Recovery bundle retained: $pinned_archive${NC}" >&2
+                _rollback_record_abort 'pinned-verify' 1
+                ABOX_DEPLOY_TX_RESUMING=0
+                return 1
+            fi
+            rm -rf -- "${ABOX_VERIFY_PINNED_WORK}" 2>/dev/null || { msg "${RED}[!] Rollback resume failed: recorded bundle cleanup could not remove the retained bundle: ${ABOX_VERIFY_PINNED_WORK}${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; ABOX_DEPLOY_TX_RESUMING=0; return 1; }
+        fi
+        ABOX_VERIFY_PINNED_WORK=''
+        ABOX_DEPLOY_TX_TARGETS=''
+        ABOX_DEPLOY_TX_REASON=''
+        ABOX_DEPLOY_TX_BACKUP=''
+        ABOX_DEPLOY_TX_TMP=''
+        ABOX_DEPLOY_TX_BACKUP_DIR=''
+        ABOX_DEPLOY_TX_KEY_FILE=''
+        ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
+        ABOX_DEPLOY_TX_OWNER=''
+        ABOX_DEPLOY_TX_RESUMING=0
+        standalone_preserve_cleanup
+        _tx_clear_services_state_snapshot
+        printf '%s\n' 'rollback: complete' >> "$state" 2>/dev/null || true
+        return 0
+    fi
     # GPT re-review (R1-21d gap): the cleanup-only dispatches below
     # compare live files against the REUSED pin without consulting its
     # sidecars, so a pin rebuilt since the first attempt (flipped bytes,
@@ -4298,8 +4544,8 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
-    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
-    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    # (abort_stage / last_stage were read above, before the R-G a05-N4
+    # fast path; the state file is unchanged since, so reuse them.)
     if [[ "$last_stage" == restored ]] || [[ "$abort_stage" == bundle-cleanup || "$abort_stage" == tx-tmp-cleanup || "$abort_stage" == ephemeral-cleanup ]]; then
         _tx_resume_cleanup_only "${ABOX_VERIFY_PINNED_WORK:-}" "$pinned_archive"
         _rrc=$?
@@ -4547,7 +4793,10 @@ deployment_transaction_rollback_inner() {
             msg "${RED}[!] Automatic rollback could not restore the exact pre-operation backup: ${_pinned_archive}. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
             _rollback_abort_cron_best_effort "$_pinned_dir"
             _rollback_record_abort 'restore' 1
-            rollback_restart_services_from_backup "$_pinned_archive" || true
+            # G4-03: pass 1 -- the pin was pre-verified above
+            # (verify_backup_restorable / _tx_reverify_pinned_archive)
+            # before any destructive step.
+            rollback_restart_services_from_backup "$_pinned_archive" 1 || true
             return 1
         fi
     else
@@ -4555,21 +4804,38 @@ deployment_transaction_rollback_inner() {
             msg "${RED}[!] Automatic rollback could not restore the exact pre-operation backup: ${_pinned_archive}. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
             _rollback_abort_cron_best_effort "$_pinned_dir"
             _rollback_record_abort 'restore' 1
-            rollback_restart_services_from_backup "$_pinned_archive" || true
+            # G4-03: pass 1 -- the pin was pre-verified above
+            # (verify_backup_restorable / _tx_reverify_pinned_archive)
+            # before any destructive step.
+            rollback_restart_services_from_backup "$_pinned_archive" 1 || true
             return 1
         fi
     fi
     printf 'stage: restored\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
-    printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
-    ABOX_VERIFY_PINNED_WORK=''
-
     if [[ -n "$tx_tmp" ]]; then
         rm -rf -- "$tx_tmp" || { msg "${RED}[!] Prior state restored, but transaction staging cleanup failed: $tx_tmp${NC}" >&2; _rollback_record_abort 'tx-tmp-cleanup' 1; return 1; }
     fi
     if [[ -n "$tx_ephemeral_dir" && "$tx_ephemeral_dir" == /run/A-Box-uninstall-tx.* && "$tx_ephemeral_dir" != /run/ ]]; then
         rm -rf -- "$tx_ephemeral_dir" 2>/dev/null || { msg "${RED}[!] Prior state restored, but ephemeral transaction cleanup failed: $tx_ephemeral_dir${NC}" >&2; _rollback_record_abort 'ephemeral-cleanup' 1; return 1; }
     fi
+    # G4-08 (arb-B): delete the pinned recovery bundle LAST, after
+    # the tx-tmp and ephemeral cleanups. The pin is what a serial
+    # retry re-establishes its context from; deleting it first meant
+    # a later cleanup failure left the state file naming a deleted
+    # bundle, with no way to retry the failed cleanup from the log.
+    # A failure here still records 'bundle-cleanup' and returns 1,
+    # but the earlier cleanups are already done, so the retry only
+    # has the bundle deletion left to do.
+    # R-G a05-N4: record bundle-cleaned BEFORE deleting the bundle.
+    # The old order (rm first, record after) left a crash window in
+    # which the pin was gone but no stage recorded it, so a resume's
+    # pin re-verification failed and the resume refused forever.
+    # A stage written first also means a crash between the record and
+    # the rm leaves the pin in place, where re-verification still
+    # passes and the resume's cleanup-only path re-attempts the rm.
+    printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''
     ABOX_DEPLOY_TX_BACKUP=''
@@ -4676,8 +4942,11 @@ deployment_transaction_rollback() {
     # best-effort restart from the transaction backup (starts only
     # A-Box-owned services the snapshot marks active=1; restores no
     # files). The failure rc is never masked.
+    # G4-03: pass 0 -- the inner may have failed at pre-verify, so
+    # this archive's state is untrusted; the snapshot fallback inside
+    # the helper decides instead.
     if (( _rc != 0 )); then
-        if rollback_restart_services_from_backup "${ABOX_DEPLOY_TX_BACKUP:-}"; then
+        if rollback_restart_services_from_backup "${ABOX_DEPLOY_TX_BACKUP:-}" 0; then
             ABOX_ROLLBACK_FALLBACK_RC='0'
         else
             ABOX_ROLLBACK_FALLBACK_RC='1'
@@ -5856,6 +6125,11 @@ check_merged_inbounds_no_port_conflict() {
                 elif .type == "direct" then ["tcp", "udp"]
                 elif .type == "hysteria2" or .type == "tuic" then ["udp"]
                 elif .type == "shadowsocks" then ["tcp", "udp"]
+                # G4-07 (arb-B): a snell inbound without an explicit
+                # .network listens on UDP on the same port too
+                # (deploy_singbox_snell opens tcp AND udp), so its
+                # default is dual-stack like shadowsocks, not tcp-only.
+                elif .type == "snell" then ["tcp", "udp"]
                 else ["tcp"] end;
             .inbounds[]?
             | (.tag // "?") as $tag
@@ -8041,42 +8315,50 @@ install_cloudflared() {
     # success on top of a refused install.
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' want='' url='' tmp='' got=''
+    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' _cf_identified='' want='' url='' tmp='' got=''
     _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
     read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
-    _cf_installed=$(_cf_installed_version); _cf_installed_rc=$?
-    # Q4-5: an installed binary whose version cannot be determined is
-    # EXPLICITLY refused (fail closed), never silently replaced. The
-    # operator removes the unverifiable binary and reinstalls the
-    # pinned release. (Choice recorded per the Q4 verdict: explicit
-    # refusal, not an interactive confirmation, because this path
-    # also runs non-interactively.)
-    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" != 0 ]]; then
-        die "$(tr_msg cf_installed_unparsable)"
+    get_architecture
+    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    # G4-01 (arb-B): NEVER execute the installed binary to learn its
+    # version -- a pre-verification execution with deploy privileges
+    # is the defect. Identify it purely from its bytes (digest match
+    # against the vetted table): an identified version equal to the
+    # target is already the verified install (early return, no
+    # execution); an identified different version goes through the
+    # existing downgrade guard; an unidentified binary (unknown
+    # version, tampered bytes) is NOT trusted and NOT executed -- it
+    # is replaced by the verified download below, loudly. Q4-5's
+    # refusal for an unparsable binary is superseded: no execution
+    # can distinguish "old release" from "unparsable", and the
+    # arbitration fixture requires the unidentified case to reach
+    # the download path.
+    if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
+        _cf_identified=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
     fi
-    if [[ -x "$ABOX_CF_BIN" && "$_cf_installed_rc" == 0 && "$_cf_installed" == "$_cf_want" ]]; then
-        msg "$(tprintf cf_version "$_cf_installed")"
+    if [[ -x "$ABOX_CF_BIN" && -n "$_cf_identified" && "$_cf_identified" == "$_cf_want" ]]; then
+        msg "$(tprintf cf_version "$_cf_identified")"
         _cf_lock_release
         return 0
     fi
-    if [[ "$_cf_installed_rc" == 0 ]]; then
+    if [[ -n "$_cf_identified" ]]; then
         # Q4-5: fail closed. A comparator error (or an unrecognised
         # result) refuses the replacement: only an explicit -1 (older
         # than target, upgrade) or 0 (equal) may proceed; 1 refuses
         # as a downgrade. The old `|| _cf_cmp=''` read every error
         # as "not a downgrade" and installed over the newer binary.
-        _cf_cmp=$(core_version_compare "$_cf_installed" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")"
+        _cf_cmp=$(core_version_compare "$_cf_identified" "$_cf_want") || die "$(tprintf cf_compare_fail "$_cf_identified" "$_cf_want")"
         case "$_cf_cmp" in
             -1|0) ;;
             1)
                 if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
-                die "$(tprintf cf_downgrade_refuse "$_cf_installed" "$_cf_want" "$_cf_src_disp")"
+                die "$(tprintf cf_downgrade_refuse "$_cf_identified" "$_cf_want" "$_cf_src_disp")"
                 ;;
-            *) die "$(tprintf cf_compare_fail "$_cf_installed" "$_cf_want")" ;;
+            *) die "$(tprintf cf_compare_fail "$_cf_identified" "$_cf_want")" ;;
         esac
+    elif [[ -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ]]; then
+        msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_cf_want")${NC}" >&2
     fi
-    get_architecture
-    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
     # Q4-10 (round 2): an empty trusted digest never equals anything.
     # Without this, an empty pin digest AND a failing sha256sum left
@@ -8131,12 +8413,6 @@ argo_update_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
-    _upa_installed=$(_cf_installed_version 2>/dev/null || true)
-    # Q4-5: as in install_cloudflared, an unparsable installed binary
-    # is explicitly refused, never silently replaced.
-    if [[ -x "$ABOX_CF_BIN" && -z "$_upa_installed" ]]; then
-        die "$(tr_msg cf_installed_unparsable)"
-    fi
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
     if [[ "$_upa_latest" != "$_upa_eff" ]]; then
@@ -8151,6 +8427,19 @@ argo_update_cloudflared() {
     [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    # G4-01 (arb-B): NEVER execute the installed binary to learn its
+    # version (same defect as install_cloudflared). Identify it
+    # purely from its bytes; an unidentified binary is not trusted
+    # and not executed -- the update proceeds and replaces it with
+    # verified bytes, loudly. (Q4-5's refusal is superseded here
+    # too: an old release and an unparsable binary are
+    # indistinguishable without execution.)
+    if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
+        _upa_installed=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
+    fi
+    if [[ -z "$_upa_installed" && ( -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ) ]]; then
+        msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_upa_latest")${NC}" >&2
+    fi
     # Already at the latest release: register the target in place when it
     # is missing (the same shared register step as cf-register), never
     # reinstall or restart.
@@ -8259,6 +8548,17 @@ argo_update_cloudflared() {
     # Commit the target BEFORE swapping the binary; a failed commit aborts
     # with the old binary still in place.
     _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_upa_latest")"; }
+    # G4-04 (arb-B): persist the restart intent BEFORE swapping the
+    # binary. If the process is killed between the swap and the
+    # post-swap pre-record below, the next already-current upa still
+    # finds this record and retries the restarts instead of silently
+    # running the old binary forever. A save that fails refuses the
+    # update with the OLD binary still in place -- never swap first
+    # and record later.
+    _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
+    if ! _cf_restart_pending_save; then
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"
+    fi
     install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
     touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$_upa_tmp"

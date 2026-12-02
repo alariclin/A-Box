@@ -54,6 +54,11 @@ Design notes (see also the roadmap step-3 G1 leg notes):
 * Known static-analysis limits (documented, not silent): ``eval`` /
   ``bash -c`` / variable-indirect calls cannot be resolved; a
   ``case`` pattern word is never treated as a call.
+* A call that follows a ``source`` (or ``.``) command on the same
+  line is skipped: the sourced file may define the callee (H-7/1:
+  self-test pattern ``( source <extracted-fns>; fn … )``).  This is
+  line-level, not subshell-precise, and is a documented limit, not
+  proof the call resolves.
 
 Usage: python3 scripts/ci-check-cross-boundary.py [install.sh] [--verbose]
 Exit: 0 pass, 1 violations found, 2 checker error.
@@ -255,6 +260,14 @@ def _is_case_pattern(cleaned, word):
 
 def calls_in_cleaned(cleaned, lineno, region, out):
     """Record first-word calls from already-cleaned code."""
+    # H-7/1: a call that follows a `source` (or `.`) command on the
+    # same line runs after the sourced file is loaded, so the checker
+    # cannot know the callee is unavailable -- the sourced file may
+    # define it (self-test pattern: `( source <extracted-fns>; fn … )`
+    # where the file was extracted from a heredoc body).  Such calls
+    # are skipped, not flagged; this is a documented static-analysis
+    # limit, not proof the call resolves.
+    sourced = False
     for seg in re.split(r"[;&|(){}]+", cleaned):
         seg = seg.strip()
         if not seg:
@@ -278,6 +291,22 @@ def calls_in_cleaned(cleaned, lineno, region, out):
                 continue
             break
         if not seg:
+            continue
+        if re.match(r"(source|\.)(\s|$)", seg):
+            sourced = True
+            continue
+        if sourced:
+            continue
+        # H-7/4: a segment whose first word is followed by `=` or
+        # `==` (e.g. awk `start = 0`, `start == 0` inside a
+        # single-quoted program) is an assignment/comparison in an
+        # embedded language, never a shell function call -- a real
+        # call has no spaces around `=` (`name=value` is already
+        # stripped as an assignment above).  Without this, awk
+        # locals colliding with heredoc-only function names are
+        # misread as calls (canon6's `start` vs EOF_ZRAM_RC's
+        # `start()`).
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*==?", seg):
             continue
         if seg.startswith("command"):
             rest = seg[len("command"):].strip()

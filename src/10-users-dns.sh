@@ -125,7 +125,7 @@ ux_mode_menu() {
         1) save_fast_mode 0; pause_return ;;
         2) save_fast_mode 1; pause_return ;;
         3) show_core_pin_docs ;;
-        0) return 0 ;;
+        0|'') return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac
     done
@@ -202,6 +202,15 @@ list_usersd_uuids() {
         # users_sync SYNC-05 and _clash_registry_users_json). Without it
         # a disabled user's UUID was re-emitted into the merged list
         # (and, by the sync below, into every VLESS inbound's clients).
+        # G7a-07 (audit-20261201): the merged list is emitted ONLY as
+        # VLESS identities (Vision / XHTTP vless:// links and the
+        # Clash VLESS proxies), so only vless registries contribute:
+        # a TUIC (or VMess) registry UUID emitted as a vless:// link
+        # is a dead node by construction. Other protocols keep their
+        # own link paths (users_link builds tuic:// / vmess:// links
+        # from the registry directly). The fail-closed file checks
+        # above still run for every registry file.
+        [[ "$_proto" == 'vless' ]] || continue
         _u=$(jq -r --arg proto "$_proto" '.users[]? | select(.disabled != true and ((.blocked // "") == "")) | [(.uuid // ""), (if ($proto == "vless" or $proto == "vmess") then (.secret // "") else "" end)] | map(select(test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))) | .[0] // empty' "$f" 2>/dev/null) || return 1
         printf '%s\n' "$_u"
     done
@@ -235,8 +244,39 @@ list_xhttp_live_uuids() {
     # protocol gate matters too: a Shadowsocks inbound tagged
     # "xhttp-cdn" is SS to the loader and must not count here. A
     # missing protocol defaults to vless (same as the guard).
-    jq -e '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
-    jq -r '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp"))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    # G7a-07 (audit-20261201): the callers emit these UUIDs against
+    # ONE endpoint (XHTTP_PORT, one SNI/path), but xhttp-cdn listens
+    # on its own ABOX_CDN_PORT and xhttp-enc on VLESS_ENC_XHTTP_PORT,
+    # so their UUIDs are not reachable at the XHTTP endpoint at all.
+    # Scope the list to the canonical xhttp endpoint: the port of the
+    # inbound tagged exactly "xhttp" when one exists; sibling xhttp
+    # inbounds on other ports are different endpoints and stay out.
+    # With no exact-tag xhttp inbound the port gate is left open
+    # (the Q1-1 untagged-network case still works).
+    local _xhttp_port=''
+    _xhttp_port=$(jq -r '[.inbounds[]? | select(((.protocol // "vless") == "vless") and ((.tag // "") == "xhttp")) | (.port // empty)] | .[0] // empty' "$_jq_cfg" 2>/dev/null || true)
+    [[ "$_xhttp_port" =~ ^[0-9]+$ ]] || _xhttp_port=''
+    jq -e --arg xp "$_xhttp_port" '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")) and (($xp == "") or (((.port // "") | tostring) == $xp)))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -r --arg xp "$_xhttp_port" '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp")) and (($xp == "") or (((.port // "") | tostring) == $xp))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    rm -f -- "$_jq_cfg"
+    return 0
+}
+# G10a-10: the Vision counterpart of list_xhttp_live_uuids. A Vision
+# inbound is a VLESS inbound serving the Reality Vision link: TCP
+# transport with Reality security, or carrying a vision tag (the
+# codebase itself selects the vision port by tag test "vision").
+# Returns 1 when no such inbound exists or the config cannot be read;
+# a readable inbound is authoritative even when its client list is
+# empty (same rule as the XHTTP reader).
+list_vision_live_uuids() {
+    local cfg='' _jq_cfg=''
+    cfg=$(users_cfg_of xray 2>/dev/null) || return 1
+    [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _jq_cfg=$(mktemp /tmp/A-Box-vision-live.XXXXXX) || return 1
+    jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -e '[.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("vision")) or (((.streamSettings.network // "tcp") == "tcp") and ((.streamSettings.security // "") == "reality"))))] | length > 0' "$_jq_cfg" >/dev/null 2>&1 || { rm -f -- "$_jq_cfg"; return 1; }
+    jq -r '.inbounds[]? | select(((.protocol // "vless") == "vless") and (((.tag // "") | test("vision")) or (((.streamSettings.network // "tcp") == "tcp") and ((.streamSettings.security // "") == "reality")))) | .settings.clients[]?.id // empty' "$_jq_cfg" 2>/dev/null || { rm -f -- "$_jq_cfg"; return 1; }
     rm -f -- "$_jq_cfg"
     return 0
 }
@@ -268,126 +308,6 @@ write_full_uuid_list_to_file() {
     }' "$_tmp" > "$out" || { rm -f -- "$_tmp"; return 1; }
     rm -f -- "$_tmp"
     return 0
-}
-
-export_lightweight_subscription() {
-    local CALLER=${1:-manual} F_IP VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E uri_file b64_file clash_file u url client_uuid proxy_name
-    ensure_abox_dir_owned "$ABOX_DIR" || die 'subscribe dir prepare failed'
-    mkdir -p "$SUBSCRIBE_DIR" || die 'subscribe dir create failed'
-    # A-05c-FIX: Directory chmod failure is fatal (was || true, fail-open).
-    chmod 700 "$SUBSCRIBE_DIR" || return 1
-    [[ -f "$ABOX_ENV" ]] || { msg "${RED}No deployment env.${NC}"; pause_return; return 1; }
-    load_abox_env "$ABOX_ENV" || die 'env invalid'
-    F_IP=$(uri_host "${LINK_IP:-}")
-    VISION_SNI=${VISION_SNI:-${VLESS_SNI:-}}
-    XHTTP_SNI=${XHTTP_SNI:-${VLESS_SNI:-}}
-    VISION_SNI_E=$(urlencode "${VISION_SNI:-}")
-    XHTTP_SNI_E=$(urlencode "${XHTTP_SNI:-}")
-    PUBLIC_KEY_E=$(urlencode "${PUBLIC_KEY:-}")
-    SHORT_ID_E=$(urlencode "${SHORT_ID:-}")
-    uri_file="$SUBSCRIBE_DIR/uri-list.txt"
-    b64_file="$SUBSCRIBE_DIR/subscription.base64"
-    # A-05c-FIX: Build URI content in temp file (umask 077), then atomic install 600.
-    # Previously: ": > uri_file" created 0644 under umask 022, then chmod 600 (window).
-    local uri_tmp
-    uri_tmp=$(umask 077; mktemp "$SUBSCRIBE_DIR/.uri-list.XXXXXX") || return 1
-    # TRAP-7: capture UUID list to temp file with explicit status check.
-    # Process substitution would swallow a list_extra_uuids failure.
-    local _uuid_list_tmp
-    _uuid_list_tmp=$(umask 077; mktemp /tmp/A-Box-uuid-list.XXXXXX) || { rm -f -- "$uri_tmp"; return 1; }
-    if ! write_full_uuid_list_to_file "$_uuid_list_tmp"; then
-        rm -f -- "$uri_tmp" "$_uuid_list_tmp"
-        msg "${RED}UUID list unreadable or untrusted; refusing to generate incomplete subscription.${NC}" >&2
-        return 1
-    fi
-    # R9C11-03: a stale MODE (e.g. ALL after Vision deletion) with a
-    # cleared VLESS_PORT must not emit vless://...@host:? malformed URLs.
-    if [[ -n "${VLESS_PORT:-}" && "${VLESS_PORT:-}" =~ ^[0-9]+$ ]] && [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
-        while IFS= read -r client_uuid; do
-            [[ -n "$client_uuid" ]] || continue
-            if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision'; else proxy_name="Vision-$client_uuid"; fi
-            url="vless://$client_uuid@$F_IP:${VLESS_PORT:-}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
-            printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
-        done < "$_uuid_list_tmp"
-        # D-leg (VLESS native encryption, opt-in): the encrypted Vision
-        # profile beside the compatible one (same UUIDs, ENC port,
-        # client descriptor). Xray-only; never emitted to Clash.
-        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_PORT:-}" && "${VLESS_ENC_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
-            local _enc_e=''
-            _enc_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _enc_e=''
-            if [[ -n "$_enc_e" ]]; then
-                while IFS= read -r client_uuid; do
-                    [[ -n "$client_uuid" ]] || continue
-                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision-ENC'; else proxy_name="Vision-ENC-$client_uuid"; fi
-                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_PORT:-}?encryption=$_enc_e&flow=xtls-rprx-vision&security=reality&sni=$VISION_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=tcp#$proxy_name"
-                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
-                done < "$_uuid_list_tmp"
-            fi
-        fi
-    fi
-    # R9C11-03 (same mechanism): skip XHTTP when its port is gone.
-    if [[ -n "${XHTTP_PORT:-}" && "${XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-        # 05g-M1 (E62-NEW-01 parity, same as write_clash_yaml):
-        # XHTTP links are emitted only for UUIDs the live XHTTP
-        # inbound actually has. list_xhttp_live_uuids rc 0 is
-        # authoritative even when the list is empty; only an
-        # unreadable live state (or no xhttp inbound) falls back
-        # to the merged registry list.
-        local _xhttp_uuid_list_tmp=''
-        _xhttp_uuid_list_tmp=$(umask 077; mktemp /tmp/A-Box-xhttp-uuid-list.XXXXXX) || { rm -f -- "$uri_tmp" "$_uuid_list_tmp"; return 1; }
-        if list_xhttp_live_uuids > "$_xhttp_uuid_list_tmp" 2>/dev/null; then
-            : # live list is authoritative (it may be empty)
-        else
-            cp -f -- "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
-        fi
-        while IFS= read -r client_uuid; do
-            [[ -n "$client_uuid" ]] || continue
-            if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='XHTTP'; else proxy_name="XHTTP-$client_uuid"; fi
-            url="vless://$client_uuid@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
-            printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
-        done < "$_xhttp_uuid_list_tmp"
-        # D-leg (VLESS native encryption, opt-in): the encrypted XHTTP
-        # profile beside the compatible one. Xray-only.
-        if [[ "${VLESS_ENC:-0}" == '1' && -n "${VLESS_ENC_XHTTP_PORT:-}" && "${VLESS_ENC_XHTTP_PORT:-}" =~ ^[0-9]+$ ]] && vless_enc_load_pair 2>/dev/null; then
-            local _encx_e=''
-            _encx_e=$(urlencode "${VLESS_ENC_ENCRYPTION:-}") || _encx_e=''
-            if [[ -n "$_encx_e" ]]; then
-                while IFS= read -r client_uuid; do
-                    [[ -n "$client_uuid" ]] || continue
-                    if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='XHTTP-ENC'; else proxy_name="XHTTP-ENC-$client_uuid"; fi
-                    url="vless://$client_uuid@$F_IP:${VLESS_ENC_XHTTP_PORT:-}?encryption=$_encx_e&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#$proxy_name"
-                    printf '%s\n' "$url" >> "$uri_tmp" || { rm -f -- "$uri_tmp" "$_uuid_list_tmp" "$_xhttp_uuid_list_tmp"; return 1; }
-                done < "$_xhttp_uuid_list_tmp"
-            fi
-        fi
-        rm -f -- "$_xhttp_uuid_list_tmp"
-    fi
-    rm -f -- "$_uuid_list_tmp"
-    # FIX: If neither VISION nor XHTTP branch ran (e.g. HY2-only or SS-only
-    # deployment), no URIs were written. Do NOT install an empty subscription
-    # file and claim success — report clearly instead.
-    if [[ ! -s "$uri_tmp" ]]; then
-        rm -f -- "$uri_tmp"
-        msg "${YELLOW}[!] No subscription URIs generated: current MODE (${MODE:-}) has no VLESS/VISION/XHTTP inbound. Subscription files were not written.${NC}" >&2
-        return 1
-    fi
-    # A-05c-FIX: Atomic install of URI list (600). Temp file cleaned up.
-    install_file_atomically "$uri_tmp" "$uri_file" 600 || { rm -f -- "$uri_tmp"; return 1; }
-    rm -f -- "$uri_tmp"
-    if command -v base64 >/dev/null 2>&1; then
-        # A-05c-FIX: Pipe base64 through atomic writer (600). Previously: redirect
-        # created 0644, then chmod 600 with || true (fail-open, window).
-        ( base64 -w0 < "$uri_file" 2>/dev/null || base64 < "$uri_file" | tr -d '\n' ) \
-            | write_file_atomically_from_stdin "$b64_file" 600 || return 1
-    fi
-    clash_file=$(write_clash_yaml 2>/dev/null || true)
-    msg "${GREEN}URI list: ${uri_file}${NC}"
-    [[ -f "$b64_file" ]] && msg "${GREEN}Base64 subscription: ${b64_file}${NC}"
-    [[ -n "${clash_file:-}" ]] && msg "${GREEN}Clash YAML: ${clash_file}${NC}"
-    if [[ "$CALLER" != 'quiet' ]]; then
-        msg "${YELLOW}Host these files via HTTPS for remote import; this is not a full panel.${NC}"
-        pause_return
-    fi
 }
 
 # ================= Multi-user manager (fix47) =================
@@ -995,10 +915,15 @@ users_hy2_yaml_scalar() {
         return 0
     fi
     # Plain: cut at the first ' #' (YAML comment) and trim trailing space.
+    # G7a-08 (audit-20261201): also trim a trailing CR: a CRLF Hy2
+    # config fed the CR into the plain password (and userpass secrets,
+    # which flow through this function), while the block-scalar body
+    # and the type line already strip \r. Without this the adopted
+    # credential differs from the one the core reads.
     case "$v" in
         *' #'*) v=${v%%' #'*} ;;
     esac
-    while [[ "$v" == *' ' || "$v" == *$'\t' ]]; do v=${v%?}; done
+    while [[ "$v" == *' ' || "$v" == *$'\t' || "$v" == *$'\r' ]]; do v=${v%?}; done
     printf '%s__ABOX_TRAILING_NL_KEEP__' "$v"
 }
 
@@ -1083,6 +1008,14 @@ _hy2_decode_block_scalar_lines() {
     return 0
 }
 
+# users_hy2_read_users prints the live Hy2 user list as JSON and
+# returns 0. rc 1 = the live config could not be read or parsed
+# (missing/symlinked file, awk/jq/scalar failure): the live state is
+# unverifiable. rc 2 (q14-N2) = the file parsed but configures no
+# usable credential (no auth: block, password type with no password,
+# userpass section yielding nothing): authoritative, not a read
+# failure. Callers that only need "usable users?" treat any nonzero
+# rc alike; publishability callers fail open on rc 1 only.
 users_hy2_read_users() {
     local cfg="$1" block='' type='' pw='' out='[]' _bs_folded=0 _bs_chomp='' _bs_ind='' _bs_count=0 _bs_line='' _bs_re='' _bs_lines=()
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
@@ -1091,7 +1024,7 @@ users_hy2_read_users() {
     # block scalar needs them); the sentinel ends parsing like a
     # following top-level key would.
     block=$(awk '/^auth:/{f=1} f && /^[^[:space:]#]/{if ($0 !~ /^auth:/) exit} f{print} END { print "__ABOX_HY2_BLOCK_END__" }' "$cfg" 2>/dev/null) || return 1
-    [[ -n "$block" ]] || return 1
+    [[ -n "$block" ]] || return 2 # q14-N2: no auth: block: the file parsed, it just configures no credential
         # R41a-M3: strip a trailing ' #' comment before comparing:
         # tr only deletes quotes/spaces, so 'type: userpass # x'
         # became 'userpass#x' and fell through to the password path
@@ -1228,12 +1161,12 @@ users_hy2_read_users() {
         # R6C11-03 fail-closed: a userpass section that yields nothing is
         # an unrecognized mapping, not an empty user list. Returning []
         # would let adoption revoke the live credentials.
-        if [[ "$list" == '[]' ]]; then return 1; fi
+        if [[ "$list" == '[]' ]]; then return 2; fi # q14-N2: userpass section yields nothing (R6C11-03: still not '[]')
         printf '%s' "$list"
         return 0
     fi
     pw=$(printf '%s\n' "$block" | sed -n 's/^[[:space:]]*password:[[:space:]]*//p' | head -1)
-    [[ -n "$pw" ]] || return 1
+    [[ -n "$pw" ]] || return 2 # q14-N2: password type with no password value: parsed, no credential
     # R15-F11-03: a block-scalar password is read from the block body.
     # The header marker itself ('|-', '|', '>-', ...) is not a password:
     # adopting it would rewrite the server secret to a public constant.
@@ -1289,6 +1222,116 @@ users_hy2_read_users() {
 }
 
 
+# O2-04: per-registry flock for the read-modify-write in
+# users_reg_merge_fresh (same idiom as _abox_fw_state_lock in
+# src/05: root-only lock file, never unlinked, blocking flock with
+# a 30s wait, fail-closed when flock is missing or the wait times
+# out). The lock file lives next to the registry it guards, one
+# per (core, tag); the lock identity is re-entrancy-guarded so a
+# caller that already holds this registry's lock does not deadlock
+# on its own flock. Holders release via a RETURN trap installed by
+# the caller (see users_reg_merge_fresh), so every exit path
+# unlocks; the fd is closed, never the file unlinked (a waiter may
+# already have it open).
+users_reg_lock_file() {
+    local _dir="$1" _core="$2" _tag="$3"
+    printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
+}
+users_reg_lock_acquire() {
+    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
+    [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
+    # Re-entrant: already holding this registry's lock.
+    [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
+    # A different registry's lock is already held: refuse rather than
+    # clobbering the live fd (no caller nests merges today).
+    [[ -z "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    dir=$(dirname -- "$regfile") || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    lock_file=$(users_reg_lock_file "$dir" "$core" "$tag") || return 1
+    while :; do
+        if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+            [[ -f "$lock_file" && ! -L "$lock_file" ]] || return 1
+            [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+            lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || return 1
+            else
+                return 1
+            fi
+            break
+        fi
+        # R-S N2 (audit-20261201): create the lock holding the fd open
+        # and harden it through the fd, never through the path. The
+        # old code created with noclobber in a subshell (which closed
+        # the file at once) and then ran chown/chmod by path, so a
+        # swapped-in symlink in between redirected those calls onto
+        # another file. The fd is inherited by the chown/chmod/stat
+        # children, so /proc/self/fd/N inside the child still names
+        # this exact inode however the directory entry changes.
+        # Creation keeps umask 077 (saved/restored around the open) so
+        # the file is 0600 even for a non-root caller; chmod 600
+        # through the fd is unconditional for the same reason. The
+        # caller's noclobber setting is saved/restored likewise.
+        # G-N12 (audit-20261201): same pin as G3-06 in
+        # _abox_fw_state_lock (src/05): creation inherits the
+        # caller's effective gid (e.g. an SGID registry dir, or
+        # sudo -g <non-root-group>), so without this the first
+        # call leaves a 0:<non-root> lock that every later call
+        # rejects on the stat 0:0 check. Only forced as root; a
+        # non-root caller keeps the existing behaviour. On
+        # failure: close the fd and return 1 without locking (the
+        # file is left in place, like G3-06).
+        if [[ -o noclobber ]]; then _noclobber_was_set=1; fi
+        _old_umask=$(umask)
+        umask 077
+        set -o noclobber
+        exec {_create_fd}>"$lock_file" 2>/dev/null
+        _create_rc=$?
+        (( _noclobber_was_set == 1 )) || set +o noclobber
+        umask "$_old_umask"
+        # A failed open may still have assigned _create_fd: clear it so
+        # a later exists-branch break never flocks a stale fd.
+        (( _create_rc == 0 )) || _create_fd=''
+        if (( _create_rc == 0 )); then
+            chmod 600 "/proc/self/fd/$_create_fd" 2>/dev/null || { eval "exec ${_create_fd}>&-"; return 1; }
+            if [[ "$EUID" == 0 ]]; then
+                chown 0:0 "/proc/self/fd/$_create_fd" 2>/dev/null || { eval "exec ${_create_fd}>&-"; return 1; }
+                [[ "$(stat -c %u:%g "/proc/self/fd/$_create_fd" 2>/dev/null || true)" == 0:0 ]] || { eval "exec ${_create_fd}>&-"; return 1; }
+            fi
+            lock_mode=$(stat -c %a "/proc/self/fd/$_create_fd" 2>/dev/null) || { eval "exec ${_create_fd}>&-"; return 1; }
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || { eval "exec ${_create_fd}>&-"; return 1; }
+            else
+                eval "exec ${_create_fd}>&-"; return 1
+            fi
+            break
+        fi
+        _tries=$((_tries + 1))
+        (( _tries < 3 )) || return 1
+    done
+    # A lock created by this call is already held open on _create_fd:
+    # flock it directly instead of re-opening by path (a swapped
+    # directory entry must not redirect the lock onto another file).
+    # A pre-existing lock takes the old path open.
+    if [[ -n "$_create_fd" ]]; then
+        ABOX_USERS_REG_LOCK_FD="$_create_fd"
+    else
+        exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
+    fi
+    flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    ABOX_USERS_REG_LOCK_ID="$core/$tag"
+    return 0
+}
+users_reg_lock_release() {
+    [[ -n "${ABOX_USERS_REG_LOCK_FD:-}" ]] || return 0
+    [[ "${ABOX_USERS_REG_LOCK_FD:-}" =~ ^[0-9]+$ ]] || return 0
+    eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"
+    unset ABOX_USERS_REG_LOCK_FD
+    unset ABOX_USERS_REG_LOCK_ID
+    return 0
+}
+
 # Merge a fresh adoption into an existing registry (S2-NEW-04).
 # $1=core $2=tag $3=registry-file $4=fresh-file (users_adopt output).
 # Identity is the user NAME (login for credential-type registries): a
@@ -1304,16 +1347,52 @@ users_hy2_read_users() {
 users_reg_merge_fresh() {
     local core="$1" tag="$2" regfile="$3" freshfile="$4" merged=''
     [[ -f "$regfile" && ! -L "$regfile" && -f "$freshfile" && ! -L "$freshfile" ]] || return 1
+    # O2-04: hold this registry's lock for the whole read (jq below)
+    # -> compute -> write (users_reg_write) sequence. Without it two
+    # concurrent merges both read the pre-merge registry and the last
+    # writer silently discards the other's new user (40/40 rounds
+    # lost). Fail closed when the lock cannot be taken: return 1
+    # without writing anything. The RETURN trap releases the lock on
+    # every exit path (C-2 save/restore pattern, as in
+    # record_native_firewall_rule).
+    users_reg_lock_acquire "$core" "$tag" "$regfile" || return 1
+    local _reg_caller_trap=''
+    _reg_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap 'users_reg_lock_release; if [[ -n "${_reg_caller_trap:-}" ]]; then eval "$_reg_caller_trap"; else trap - RETURN; fi; true' RETURN
     merged=$(jq -c --slurpfile s "$freshfile" '
         def name_matches($f; $u):
             ($f.name == $u.name)
             or ((($f.login // "") != "") and ($f.login == ($u.login // $u.name)))
             or ((($u.login // "") != "") and ($f.name == $u.login));
+        # O5-01 (audit-20261201): claim($fresh; $u) is the ONE fresh
+        # user that is a rotation of registry user $u, or null. Name
+        # wins first (adopt makes fresh names unique); login is only
+        # a fallback, and only when exactly one fresh user matches
+        # by login. The old code took (name_matches | .[0]): with
+        # two registry users sharing one login, both claimed the
+        # same first fresh user -- one ended up with the other secret and
+        # the second fresh secret was lost from the registry
+        # entirely (the append branch excluded it by the same
+        # login match). An ambiguous login match now claims
+        # nothing: the registry value is kept, and the unclaimed
+        # fresh users are appended instead of dropped.
+        def claim($fresh; $u):
+            ([$fresh[] | select(.name == $u.name)] | .[0])
+            // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
         . as $r | ($s[0].users // []) as $fresh
+        # G-N11 (audit-20261201): claim() scans $fresh once per
+        # registry user, and the append branch below re-ran it for
+        # every (fresh, registry) pair -- O(R x F^2), ~580s at n=500
+        # (half-rotation scenario). Compute the claim of each
+        # registry user ONCE into $claims; the main loop and the
+        # append exclusion both read that list, so the merge is
+        # O(R x F). Claim results are compared by value (.c == $f):
+        # claim returns the fresh object itself, so equality holds
+        # exactly when the fresh user was claimed.
+        | ([$r.users[] | {u: ., c: (claim($fresh; .))}]) as $claims
         | .users = (
-            [.users[] | . as $u
+            [$claims[] | .u as $u | .c as $nm
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
-             | ([$fresh[] | select(name_matches(.; $u))] | .[0]) as $nm
              # R41a-M4: the $m branch must also take password_only
              # from fresh: a mode switch with the same secret kept the
              # stale mode (the header comment already promises this
@@ -1323,7 +1402,7 @@ users_reg_merge_fresh() {
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
                 ([$r.users[] | select(.secret == $f.secret and (if ($f.password_only // false) then true else (.name == $f.name) end) and (.uuid // "") == ($f.uuid // ""))] | length == 0)
-                and ([$r.users[] | select(name_matches($f; .))] | length == 0)
+                and ([$claims[] | select(.c == $f)] | length == 0)
               )])[] as $f (
                 {used: [.users[].name], out: []};
                 (.used) as $used
@@ -1331,7 +1410,7 @@ users_reg_merge_fresh() {
                 | {used: ($used + [$c]), out: (.out + [$f + (if ($f.email // "") == ($r.tag + "/" + $f.name) then {name: $c, email: ($r.tag + "/" + $c)} else {name: $c} end)])}
               ) | .out)
           )
-        | .server_secret = ($s[0].server_secret // .server_secret)
+        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret else .server_secret end)
     ' "$regfile" 2>/dev/null) || return 1
     [[ -n "$merged" ]] || return 1
     users_reg_write "$core" "$tag" "$merged"
@@ -1374,8 +1453,21 @@ users_reg_reconcile_after_deploy() {
                 # committed): a sync failure warns but never fails
                 # the deploy.
                 _preserved=$(jq -r --slurpfile s "$_scratch" '[.users[] | .name] - ($s[0].users // [] | map(.name)) | length' "$f" 2>/dev/null || echo 0)
-                if [[ "$_preserved" =~ ^[0-9]+$ ]] && (( _preserved > 0 )); then
-                    users_sync "$core" "$t" >/dev/null 2>&1 || msg "S2-NEW-04: preserved ${_preserved} user(s) in ${core}/${t} could not be restored into the live config; their links stay dead until the next user-management sync." >&2
+                # G7a-02 (audit-20261201): the merge above keeps the
+                # registry disabled/blocked flag, so a user who is
+                # disabled in the registry but enabled in the rebuilt
+                # live config is served until the next sync -- with
+                # _preserved == 0 the gate below never fires. Count
+                # such users too: any registry user who is disabled
+                # or blocked while the fresh live config still
+                # carries them (enabled) also needs a sync to push
+                # the registry state into live.
+                local _disabled_live=0
+                _disabled_live=$(jq -r --slurpfile s "$_scratch" '[.users[] | .name as $n | select(((.disabled // false) == true) or ((.blocked // "") != "")) | select([($s[0].users // [])[] | select(.name == $n)] | length > 0)] | length' "$f" 2>/dev/null || echo 0)
+                [[ "$_disabled_live" =~ ^[0-9]+$ ]] || _disabled_live=0
+                [[ "$_preserved" =~ ^[0-9]+$ ]] || _preserved=0
+                if (( _preserved > 0 )) || (( _disabled_live > 0 )); then
+                    users_sync "$core" "$t" >/dev/null 2>&1 || msg "S2-NEW-04: preserved ${_preserved} user(s) / disabled-in-live ${_disabled_live} user(s) in ${core}/${t} could not be restored into the live config; their links stay dead until the next user-management sync." >&2
                 fi
             else
                 rc=1
@@ -1579,6 +1671,27 @@ _users_cleanup_todo_write() { # $1=core $2=tag $3=proto $4=kind $5=config-sha $6
     case "$4" in inbound-removed|hy2-deny|inbound-rebuilt) ;; *) return 1 ;; esac
     [[ -n "$6" ]] || return 1
     _tmp=$(mktemp "${_todo}.tmp.XXXXXX" 2>/dev/null) || return 1
+    # G7a-05 (audit-20261201): a single todo slot must never silently
+    # discard unfinished work. A sync that writes a new todo before
+    # its commit used to overwrite a pending inbound-removed todo;
+    # when the commit then failed, the guard deleted the new
+    # inbound-rebuilt todo as moot and the removal steps never ran.
+    # A valid pending todo is therefore kept as-is; only a
+    # corrupt/unreadable todo is replaced.
+    # R-N1 (audit-20261201): keeping the old todo must NOT report
+    # success. The old code returned 0 here and users_sync read rc 0
+    # as "todo recorded" (_cleanup_todo_ok=1), committed, and let
+    # complete_cleanup delete the old inbound-removed todo as moot --
+    # while the rebuilt sync's steps were never recorded and never
+    # ran, yet users_sync returned 0. Return 2 ("not saved: an older
+    # valid todo is still pending") so the caller can tell "kept old
+    # work" apart from "recorded new work" (rc 0) and from a hard
+    # failure (rc 1); users_sync runs the new steps synchronously on
+    # rc 2 instead of believing they are durably recorded.
+    if [[ -f "$_todo" && ! -L "$_todo" ]] && _users_cleanup_todo_read "$_todo" >/dev/null 2>&1; then
+        rm -f -- "$_tmp"
+        return 2
+    fi
     if ! jq -cn --arg core "$1" --arg tag "$2" --arg proto "$3" --arg kind "$4" --arg sha "$5" --arg steps "$6" \
         '{core:$core,tag:$tag,proto:$proto,kind:$kind,config_sha:$sha,steps:($steps|split(","))}' > "$_tmp" 2>/dev/null; then
         rm -f -- "$_tmp"; return 1
@@ -1867,7 +1980,15 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
             _users_live_inbound_exists "$_core" "$_tag" || _rc=$?
             case "$_rc" in
                 0) : ;;
-                1) rm -f -- "$_todo"; return 0 ;;
+                # G7a-05 (audit-20261201): rc 1 means the rebuild never
+                # landed in live config, so the post-commit steps (which
+                # assume a live rebuilt inbound) must not run -- but the
+                # record must not be dropped either: the rebuild is
+                # still pending. Keep the todo for the next tick instead
+                # of deleting it as moot. (The mirror case,
+                # inbound-removed with the inbound live again, IS moot:
+                # the removal was undone, so nothing is owed.)
+                1) return 1 ;;
                 *) return 1 ;;
             esac
             ;;
@@ -2002,22 +2123,16 @@ users_sync() {
                         .settings.clients = [$users[0][] | {id: .secret, email: .email} + (if (.alterId // 0) > 0 then {alterId: .alterId} else {} end)]
                      else . end)
                 else . end)
-                # E62-NEW-01 (candidate A): Vision and XHTTP serve the
-                # same VLESS identity on two transports, and the YAML
-                # generator advertises every registry UUID on both. A
-                # Vision-only sync therefore left the live XHTTP inbound
-                # with just main while YAML advertised XHTTP-<mu UUID>:
-                # a dead chain by construction. Mirror the same enabled
-                # users into the XHTTP inbound (when it exists; the map
-                # is a no-op when it does not). No flow: XHTTP carries
-                # no xtls-rprx-vision flow. Email is rewritten into the
-                # xhttp/ namespace so stats attribution stays
-                # per-inbound. The xhttp registry itself catches up on
-                # the next users_reg_ensure via users_reg_merge_fresh
-                # (live -> registry merge from the adopted inbound).
-                | .inbounds |= map(if $t == "vision" and $proto == "vless" and .tag == "xhttp" then
-                    .settings.clients = [$users[0][] | {id: .secret, email: ("xhttp/" + (.name // "main"))}]
-                else . end)
+                # G7a-01 (audit-20261201): the Vision->XHTTP mirror below
+                # is removed. Vision and XHTTP keep independent
+                # registries (xray__vision.json vs xray__xhttp.json),
+                # independent menus and independent disable switches,
+                # so a Vision sync must not rewrite the live XHTTP
+                # client list: it dropped XHTTP-only users from live
+                # XHTTP and resurrected users disabled in the XHTTP
+                # registry. The live XHTTP inbound is owned solely by
+                # an XHTTP sync (users_sync xray/xhttp), which rewrites
+                # it from the XHTTP registry own enabled list.
             ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
                 msg "users_sync stage SYNC-15: xray config rewrite failed" >&2; 
                 rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
@@ -2106,10 +2221,29 @@ users_sync() {
         fi
     fi
     if (( _cleanup_needed == 1 )); then
-        local _new_sha=''
+        local _new_sha='' _todo_rc=0
         _new_sha=$(sha256sum -- "$tmp" 2>/dev/null | awk '{print $1}') || _new_sha=''
-        if [[ "$_new_sha" =~ ^[0-9a-f]{64}$ ]] && _users_cleanup_todo_write "$core" "$tag" "$proto" "$_cleanup_kind" "$_new_sha" "$_cleanup_steps"; then
-            _cleanup_todo_ok=1
+        if [[ "$_new_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            _users_cleanup_todo_write "$core" "$tag" "$proto" "$_cleanup_kind" "$_new_sha" "$_cleanup_steps"; _todo_rc=$?
+            if (( _todo_rc == 0 )); then
+                _cleanup_todo_ok=1
+            elif (( _todo_rc == 2 )); then
+                # R-N1 (audit-20261201): an older valid todo is still
+                # pending, so the new todo was NOT recorded. Leave
+                # _cleanup_todo_ok=0: after the commit the new steps
+                # run synchronously (the _cleanup_needed path below),
+                # exactly as when no todo could be recorded at all.
+                # The older todo stays for the guard to finish; when
+                # complete_cleanup later deletes it as moot, the new
+                # steps have already run, so nothing is lost.
+                # R-S N6 (audit-20261201): this notice is user-facing
+                # and must go through the translation table like the
+                # other users_sync messages (new key
+                # users_sync_todo_older_pending, six arms).
+                msg "$(tprintf users_sync_todo_older_pending "$core" "$tag" "$_cleanup_kind")" >&2
+            else
+                msg "users_sync stage SYNC-21: post-commit cleanup todo could not be recorded for ${core}/${tag}; the commit below still proceeds, and cleanup will be attempted synchronously" >&2
+            fi
         else
             msg "users_sync stage SYNC-21: post-commit cleanup todo could not be recorded for ${core}/${tag}; the commit below still proceeds, and cleanup will be attempted synchronously" >&2
         fi
@@ -2309,17 +2443,41 @@ _users_live_inbound_exists() {
     if [[ "$_core" == hy2 ]] || { [[ "$_core" == xray ]] && [[ "$_tag" == hy2* ]]; }; then
         _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
         [[ -L "$_cfg" ]] && return 2
-        [[ -f "$_cfg" ]] || return 1
+        # G7a-06 (audit-20261201): a config path that exists but is
+        # not a regular file (e.g. a directory) is unverifiable (rc
+        # 2), not confirmed-absent (rc 1): callers delete registries
+        # on rc 1. Only a wholly absent path is a confirmed absence.
+        [[ -e "$_cfg" ]] || return 1
+        [[ -f "$_cfg" ]] || return 2
         [[ -s "$_cfg" ]] || return 2
         return 0
     fi
     _cfg=$(users_cfg_of "$_core" 2>/dev/null || echo '')
     [[ -n "$_cfg" ]] || return 2
     [[ -L "$_cfg" ]] && return 2
-    [[ -f "$_cfg" ]] || return 1
+    [[ -e "$_cfg" ]] || return 1
+    [[ -f "$_cfg" ]] || return 2
     [[ -s "$_cfg" ]] || return 2
     _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
     [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+    # G7a-06 (audit-20261201): a well-formed JSON config whose
+    # .inbounds is not an array (false, a string, ...) is
+    # unverifiable (rc 2): the selector below yields zero matches
+    # and used to report confirmed-absent (rc 1). A missing
+    # .inbounds key is still a legitimate absence (rc 1).
+    # R-N7 (audit-20261201): the array check alone is not enough --
+    # a corrupt config like {"inbounds":[null]} passes it, and the
+    # selector then reads null as "no tag" and reports confirmed
+    # absence (rc 1), so callers delete a registry that must be
+    # kept. Every element must be an object; anything else is
+    # unverifiable (rc 2).
+    # R-S N3 (audit-20261201): the object check alone is not enough
+    # either -- a corrupt tag like {"tag":123} is an object element,
+    # but the selector compares (.tag // "") == $t, so a numeric tag
+    # yields zero matches and again reports confirmed absence (rc 1).
+    # A present tag must be a string; a missing tag stays tolerated
+    # (it reads as "" and simply never matches).
+    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object" and ((has("tag") | not) or (.tag | type == "string"))))))' >/dev/null 2>&1 || return 2
     printf '%s' "$_stripped" | jq -s -e --arg t "$_tag" '([.[] | (.inbounds[]? | select((.tag // "") == $t))] | length) > 0' >/dev/null 2>&1 || _jq_rc=$?
     case "$_jq_rc" in
         0) return 0 ;;
@@ -2969,11 +3127,12 @@ users_apply_reg() {
         return 1
     fi
     rm -f -- "${_reg}.sync-pending"
-    # D-leg OBS-02: the xray E62-NEW-01 mirror writes a newly added
-    # Vision user into the live xhttp inbound, but the xhttp registry
-    # only catches up on the next multi_user_menu render (users_reg_
-    # ensure), while the subscription export below is built purely
-    # from the registries -- so the export lags by one chain and only
+    # D-leg OBS-02 (G7a-01: the xray Vision->XHTTP live mirror is
+    # removed, so a Vision apply no longer writes Vision users into
+    # the live xhttp inbound): the xhttp registry still catches up
+    # on the next multi_user_menu render (users_reg_ensure), while
+    # the subscription export below is built purely from the
+    # registries -- so the export lags by one chain and only
     # self-heals on the next menu render. Pull that merge forward
     # here (best-effort, sync already committed): users_reg_ensure is
     # exactly the merge the menu already performs, so the registry /
@@ -3330,6 +3489,11 @@ multi_user_menu() {
 user_guard_installed() {
     local runner="${ABOX_DIR:-/etc/ddr}/user-guard-runner.sh"
     [[ -f "$runner" && ! -L "$runner" && -x "$runner" ]] || return 1
+    # G7a-03 (audit-20261201): a runner owned by a non-root UID must
+    # not count as installed: root cron executes it every 5 minutes,
+    # so only a root-owned runner is trusted here (setup_user_guard
+    # below replaces a foreign-owned one).
+    [[ "$(stat -c %u "$runner" 2>/dev/null || true)" == '0' ]] || return 1
     crontab -l 2>/dev/null | grep -q '# A-Box USERGUARD BEGIN' || return 1
     return 0
 }
@@ -3360,7 +3524,15 @@ setup_user_guard() {
     # branches require a regular file -- yet user_guard_installed
     # rejects any symlink. Replace a symlink runner outright (mv
     # onto the link replaces the link itself with a regular file).
-    if [[ -L "$runner" || -z "$sha_new" || "$sha_new" != "$sha_old" ]]; then
+    # G7a-03 (audit-20261201): the sha256 comparison above cannot see
+    # ownership: a runner owned by a non-root UID with identical
+    # content was kept in place, and root cron executes it every 5
+    # minutes. A foreign-owned runner is replaced outright, like a
+    # hash mismatch (the replace below writes a fresh root-owned
+    # copy from the running script).
+    local _runner_uid=''
+    _runner_uid=$(stat -c %u "$runner" 2>/dev/null || true)
+    if [[ -L "$runner" || -z "$sha_new" || "$sha_new" != "$sha_old" || ( -f "$runner" && "$_runner_uid" != '0' ) ]]; then
         local tmp=''
         tmp=$(mktemp "$(dirname -- "$runner")/.guard-runner.XXXXXX") || return 1
         cp -f -- "$_src" "$tmp" || { rm -f -- "$tmp"; return 1; }
@@ -4261,7 +4433,7 @@ _nsni_apply() {
     [[ "$_nsni_count" == 1 ]] || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; }
     case "$kind" in
         reality-xray) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .streamSettings.realitySettings | if type == "object" then (.serverNames[0] // "") else error("nsni: no realitySettings") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
-        reality-sb) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .tls | if (.reality | type) == "object" then (.server_name // "") else error("nsni: no tls.reality") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
+        reality-sb) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .tls | if (.reality | type) == "object" then (if (.server_name // "") != "" then .server_name else (.reality.handshake.server // "") end) else error("nsni: no tls.reality") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
         tuic) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .tls | if type == "object" then (.server_name // "") else error("nsni: no tls") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
         shadowtls) _nsni_cur=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .handshake | if type == "object" then (.server // "") else error("nsni: no handshake") end' "$_jq_cfg" 2>/dev/null) || { rm -f "$tmp" "$bak"; rm -rf -- "$_nsni_d"; return 1; } ;;
     esac
@@ -4405,11 +4577,24 @@ _nsni_apply() {
             if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "" "" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
             return 1
         fi
-        local _st_b64='' _st_json='' _st_pass='' _st_new=''
+        local _st_b64='' _st_json='' _st_new=''
         _st_b64=$(grep -o 'shadow-tls=[^#&]*' "$_ldir/$_lf" 2>/dev/null | cut -d= -f2- | head -1)
         _st_json=$(users_b64url_dec "$_st_b64" 2>/dev/null)
-        _st_pass=$(printf '%s' "$_st_json" | jq -r '.password // ""' 2>/dev/null)
-        if [[ -z "$_st_b64" || -z "$_st_json" || -z "$_st_pass" ]] || ! _st_new=$(jq -cn --arg h "$new" --arg p "$_st_pass" '{version:"3", host:$h, password:$p}' 2>/dev/null | base64 | tr -d '\n\r') || [[ -z "$_st_new" ]]; then
+        # G7a-09 (audit-20261201): the password must never travel on
+        # an external process argv (jq --arg p): it is visible to any
+        # local user via ps / /proc/*/cmdline. Feed it on stdin and
+        # let jq read it with --rawfile /dev/stdin instead; only the
+        # host name (public) stays in argv.
+        # R-N9 (audit-20261201): --rawfile did not go far enough --
+        # the password was first pulled OUT of the JSON into a shell
+        # variable with `$(... jq -r ...)`, and command substitution
+        # strips its trailing LFs, so a password ending in LF was
+        # re-encoded truncated and ShadowTLS auth failed after the
+        # rotation. Keep the password inside jq throughout: read the
+        # original JSON on stdin, update only .host, and let jq
+        # re-encode it. An empty/missing password still fails the
+        # rotation (error() -> empty _st_new -> rollback below).
+        if [[ -z "$_st_b64" || -z "$_st_json" ]] || ! _st_new=$(printf '%s' "$_st_json" | jq -cn --arg h "$new" 'input | ((.password // "") | if type == "string" then . else tostring end) as $p | if $p == "" then error("nsni: empty shadowtls password") else {version:"3", host:$h, password:$p} end' 2>/dev/null | base64 | tr -d '\n\r') || [[ -z "$_st_new" ]]; then
             if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "$_ldir/$_lf" "$_lbak" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
             return 1
         fi
@@ -4618,9 +4803,13 @@ user_guard_tick() {
     # the stderr redirect used to swallow every later diagnostic in
     # this tick — including the flock-failure error the comment below
     # requires to stay visible. The open failure itself is still
-    # caught by `|| return 0` (a failed exec redirect does not exit
+    # caught by the || list (a failed exec redirect does not exit
     # the shell when it is part of an || list).
-    exec 9>>/run/A-Box-user-guard.lock || return 0
+    # G7b-08 (audit-20261201): an unopenable guard lock must fail
+    # the tick (return 1 with a diagnostic), like the fd 8 main-lock
+    # open failure below. The old `|| return 0` reported success
+    # while skipping the whole round of quota/expiry/window checks.
+    exec 9>>/run/A-Box-user-guard.lock || { msg "${RED}A-Box: cannot open user guard lock /run/A-Box-user-guard.lock.${NC}" >&2; return 1; }
     flock -n 9; _flock_rc=$?
     if (( _flock_rc != 0 )); then
         # rc 1 is contention: another tick holds the lock, skip silently.
@@ -4861,7 +5050,7 @@ ip_preference_menu() {
             fi
             save_ip_pref ipv6 ;;
         3) save_ip_pref dual ;;
-        0) return 0 ;;
+        0|'') return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1; continue ;;
     esac
     case "${ABOX_LANG:-zh}" in
@@ -4940,7 +5129,7 @@ host_network_menu() {
         2) dns_menu ;;
         3) timezone_menu ;;
         4) ux_mode_menu ;;
-        0) return 0 ;;
+        0|'') return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac
     done
@@ -5090,8 +5279,7 @@ restore_timezone_snapshot() {
     # zone name. This also covers systems without timedatectl and localtime files
     # that have no discoverable IANA name.
     if [[ -e "$dir/localtime" || -L "$dir/localtime" ]]; then
-        rm -f /etc/localtime || return 1
-        cp -a "$dir/localtime" /etc/localtime || return 1
+        _tz_restore_file "$dir/localtime" /etc/localtime || return 1
     elif [[ -f "$dir/localtime.absent" ]]; then
         rm -f /etc/localtime || return 1
     else
@@ -5101,8 +5289,7 @@ restore_timezone_snapshot() {
     # site above): a snapshot symlink with a relative target
     # dangles inside the snap dir.
     if [[ -e "$dir/etc-timezone" || -L "$dir/etc-timezone" ]]; then
-        rm -f /etc/timezone || return 1
-        cp -a "$dir/etc-timezone" /etc/timezone || return 1
+        _tz_restore_file "$dir/etc-timezone" /etc/timezone || return 1
         # 06c1-M1: if the snapshot held a symlink, also write the
         # saved target content back THROUGH the link (plain cp
         # follows it), or the apply's write to the target survives.
@@ -5131,15 +5318,25 @@ restore_timezone_snapshot() {
         # regular file. The apply above still runs (its kernel/RTC
         # side effects are wanted), but the filesystem
         # representation must then be put back: re-copy the snapshot
-        # files over whatever set-timezone just wrote. A symlink
-        # snapshot needs no repair; a snapshot with no localtime
-        # (R16-F12-04) or no /etc/timezone must be deleted again
-        # after the apply, or set-timezone recreates what the first
-        # restore removed.
-        if [[ -e "$dir/localtime" || -L "$dir/localtime" ]] && [[ ! -L "$dir/localtime" ]]; then
-            rm -f /etc/localtime || return 1
-            cp -a "$dir/localtime" /etc/localtime || return 1
-            [[ ! -L /etc/localtime ]] || return 1
+        # files over whatever set-timezone just wrote.
+        # G7b-11 (audit-20261201): a symlink snapshot needs repair
+        # too -- the old "needs no repair" claim only holds when the
+        # original link target is exactly the canonical absolute
+        # path timedatectl rebuilds. A relative (or otherwise
+        # non-canonical) target is rewritten by set-timezone, so
+        # re-copy the snapshot link as well and verify the target
+        # matches the snapshot byte for byte. A snapshot with no
+        # localtime (R16-F12-04) or no /etc/timezone must be deleted
+        # again after the apply, or set-timezone recreates what the
+        # first restore removed.
+        if [[ -e "$dir/localtime" || -L "$dir/localtime" ]]; then
+            _tz_restore_file "$dir/localtime" /etc/localtime || return 1
+            if [[ -L "$dir/localtime" ]]; then
+                [[ -L /etc/localtime ]] || return 1
+                [[ "$(readlink /etc/localtime 2>/dev/null || true)" == "$(readlink "$dir/localtime" 2>/dev/null || true)" ]] || return 1
+            else
+                [[ ! -L /etc/localtime ]] || return 1
+            fi
         elif [[ -f "$dir/localtime.absent" ]]; then
             # R16-F12-04: the snapshot records no localtime at all,
             # but the apply above rebuilt one: remove it again, or
@@ -5151,8 +5348,7 @@ restore_timezone_snapshot() {
         # sites above): a snapshot symlink with a relative target
         # dangles inside the snap dir.
         if [[ -e "$dir/etc-timezone" || -L "$dir/etc-timezone" ]]; then
-            rm -f /etc/timezone || return 1
-            cp -a "$dir/etc-timezone" /etc/timezone || return 1
+            _tz_restore_file "$dir/etc-timezone" /etc/timezone || return 1
             # 06c1-M1: same target-content write-back as the initial
             # restore above: set-timezone just wrote through the
             # link, so the saved target content must be put back.
@@ -5163,6 +5359,31 @@ restore_timezone_snapshot() {
             rm -f /etc/timezone || return 1
         fi
     fi
+    return 0
+}
+
+# R-N8 (audit-20261201): restore one snapshot file over a live
+# /etc file WITHOUT rm-then-cp. The old order deleted the live file
+# first, so a failed copy left /etc/localtime (or /etc/timezone)
+# missing -- after timedatectl had just rebuilt /etc/localtime as a
+# working symlink, the rollback made things worse than before it
+# ran. Stage the snapshot copy next to the target and publish it
+# with mv (same filesystem: atomic rename); a failed stage or move
+# leaves the live file untouched. $1=snapshot path $2=live path.
+# R-S N1 (audit-20261201): the publish must be `mv -f -T`: without
+# -T a target that is (or points at) a directory swallows the staged
+# file and mv still returns 0, so the rollback silently "succeeded"
+# while the live path stayed a directory. -T makes that a failure.
+# R-S N5 (audit-20261201): the staging name must be unique per
+# process, not $$: subshells of one bash share $$, so two parallel
+# restores of the same target staged over each other (one's rm -f
+# deleted the other's copy; 91/100 parallel rounds failed). $BASHPID
+# differs per subshell and $RANDOM guards against PID reuse.
+_tz_restore_file() {
+    local _src="$1" _dst="$2" _stage="${2}.abox-restore.$BASHPID.$RANDOM"
+    rm -f -- "$_stage" 2>/dev/null || return 1
+    cp -a -- "$_src" "$_stage" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
+    mv -f -T -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
     return 0
 }
 
@@ -5278,19 +5499,62 @@ timezone_apply_with_rollback() {
     # single rollback step is kept by design. Multi-step rollback
     # would need a separate design (retention + selection); out of
     # scope for this batch, recorded as a design limitation.
-    # 06c1-M2: the old rollback dir's removal must be checked: if it
-    # cannot be deleted, an unchecked mv would nest the new snapshot
-    # inside the old directory and report success. Roll back and fail
-    # instead; mv -T below is the second line of defence.
-    rm -rf -- "$ABOX_DIR/.tz-rollback" || {
-        if ! restore_timezone_snapshot "$snap"; then
-            msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
-        else
-            rm -rf -- "$snap" "$stage"
-        fi
-        return 1
-    }
+    # G7b-09 (audit-20261201): the old rollback point must never be
+    # deleted before the new one is published: move it aside first,
+    # publish the new point with mv -T, and only then delete the
+    # aside copy. If either mv fails, the aside copy is moved back
+    # and the timezone is restored, so the previous rollback point
+    # survives the failure. The old order (rm -rf then mv -T) lost
+    # the previous rollback point whenever the mv failed.
+    local _rb_old="$ABOX_DIR/.tz-rollback" _rb_aside=''
+    if [[ -e "$_rb_old" || -L "$_rb_old" ]]; then
+        _rb_aside=$(mktemp -d "$ABOX_DIR/.tz-rollback-aside.XXXXXX") || {
+            if ! restore_timezone_snapshot "$snap"; then
+                msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
+            else
+                rm -rf -- "$snap" "$stage"
+            fi
+            return 1
+        }
+        rmdir -- "$_rb_aside" || {
+            if ! restore_timezone_snapshot "$snap"; then
+                msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
+            else
+                rm -rf -- "$snap" "$stage" "$_rb_aside"
+            fi
+            return 1
+        }
+        mv -T -- "$_rb_old" "$_rb_aside" || {
+            if ! restore_timezone_snapshot "$snap"; then
+                msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
+            else
+                rm -rf -- "$snap" "$stage"
+            fi
+            return 1
+        }
+    fi
     mv -T -- "$stage" "$ABOX_DIR/.tz-rollback" || {
+        if [[ -n "$_rb_aside" ]]; then
+            # R-N15 (audit-20261201): a failed move-back must not be
+            # swallowed with `|| true`. The old rollback point then
+            # survives ONLY in the aside directory, which the standard
+            # rollback path never looks at -- report its path loudly
+            # (and keep the directory) instead of treating the
+            # rollback point as restored.
+            if ! mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null; then
+                # q10-N6: the manual-recovery hint was hard-coded
+                # English; same inline ABOX_LANG case block as the
+                # other messages in this function.
+                case "${ABOX_LANG:-zh}" in
+                    en) msg "${RED}Timezone rollback failed; previous rollback point kept at $_rb_aside (move it back to $ABOX_DIR/.tz-rollback manually)${NC}" ;;
+                    ru) msg "${RED}Не удалось выполнить откат часового пояса; предыдущая точка отката сохранена в $_rb_aside (верните её в $ABOX_DIR/.tz-rollback вручную)${NC}" ;;
+                    fa) msg "${RED}بازگردانی منطقه زمانی شکست خورد؛ نقطه بازگردانی قبلی در $_rb_aside نگه داشته شد (آن را به‌صورت دستی به $ABOX_DIR/.tz-rollback برگردانید)${NC}" ;;
+                    zh-tw) msg "${RED}時區回滾失敗；先前的回滾點保留在 $_rb_aside（請手動移回 $ABOX_DIR/.tz-rollback）${NC}" ;;
+                    ja) msg "${RED}タイムゾーンのロールバックに失敗しました。以前のロールバックポイントは $_rb_aside に残っています（$ABOX_DIR/.tz-rollback に手動で戻してください）${NC}" ;;
+                    *) msg "${RED}时区回滚失败；先前的回滚点保留在 $_rb_aside（请手动移回 $ABOX_DIR/.tz-rollback）${NC}" ;;
+                esac
+            fi
+        fi
         if ! restore_timezone_snapshot "$snap"; then
             msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
         else
@@ -5298,13 +5562,16 @@ timezone_apply_with_rollback() {
         fi
         return 1
     }
+    [[ -n "$_rb_aside" ]] && rm -rf -- "$_rb_aside"
     # B-05 fix: timezone state metadata write failure is no longer ignored.
-    # The system timezone was already changed at this point, so we warn
-    # loudly instead of claiming rollback state is available.
+    # G7b-09 (audit-20261201): the new timezone is already live and the
+    # new rollback point is published at this point, so reporting
+    # failure is a misreport -- the change is committed and manually
+    # rollbackable from .tz-rollback. Warn loudly and report success;
+    # the metadata is rewritten on the next timezone change.
     if ! write_file_atomically_from_stdin "$TZ_STATE_FILE" 600 <<< "applied=$target"; then
         rm -rf -- "$snap"
         msg "${RED}$(tprintf tz_meta_fail "$target")${NC}" >&2
-        return 1
     fi
     rm -rf -- "$snap"
     case "${ABOX_LANG:-zh}" in
@@ -5577,8 +5844,99 @@ systemd_major_version() {
     printf '%s\n' "$version"
 }
 
+# R-N27 (audit-20261201): NM connection names are stored line-wise
+# in the snapshot (nm-connection), but a name may contain CR/LF --
+# `nmcli --offline connection add` accepts such a name (keyfile
+# `id=Wired\nconn`, verified with nmcli 1.46.0), and `nmcli --escape
+# no` prints it with a real newline. Reading it back with
+# `tr -d '\r\n'` rewrote `Wired\nconn` to `Wiredconn`, so the
+# rollback looked up a connection that does not exist. Store the name
+# percent-encoded (only %, CR, LF are encoded -- everything else
+# passes through byte-identical) with a marker file, and decode on
+# read. Decode order matters: %0A/%0D BEFORE %25, so a literal "%0A"
+# in a name round-trips instead of becoming a newline.
+_nm_conn_encode() { # $1=name -> prints percent-encoded name
+    local _s="$1"
+    _s=${_s//%/%25}
+    _s=${_s//$'\r'/%0D}
+    _s=${_s//$'\n'/%0A}
+    printf '%s' "$_s"
+}
+_nm_conn_decode() { # $1=encoded -> prints original name
+    local _s="$1"
+    _s=${_s//%0A/$'\n'}
+    _s=${_s//%0a/$'\n'}
+    _s=${_s//%0D/$'\r'}
+    _s=${_s//%0d/$'\r'}
+    _s=${_s//%25/%}
+    printf '%s' "$_s"
+}
+_nm_conn_read_snapshot() { # $1=snapshot dir -> prints connection name
+    local _dir="$1" _enc=''
+    if [[ -f "$_dir/nm-connection-encoded" ]]; then
+        _enc=$(cat "$_dir/nm-connection" 2>/dev/null || true)
+        _nm_conn_decode "$_enc"
+    else
+        # Legacy snapshot (raw name, no marker): plain cat preserves
+        # an embedded newline -- the old `tr -d '\r\n'` read here
+        # mangled it. A trailing newline in the name is still lost
+        # (command substitution strips it); only encoded snapshots
+        # preserve that.
+        cat "$_dir/nm-connection" 2>/dev/null || true
+    fi
+}
+
+# R-N16 (audit-20261201): tell a definite systemd state apart from a
+# QUERY FAILURE before recording it in a snapshot. `is-enabled`
+# answers offline and prints a state word; an empty stdout means the
+# query itself failed (verified: an invalid unit name yields empty
+# output, rc 1) -- recording `${out:-disabled}` would turn that
+# failure into an actionable "disabled". `is-active --quiet` returns
+# 0 = active, 3 = inactive, 4 = unit not found (certainly not active,
+# so inactive is truthful); any other rc (rc 1 = no bus and no runtime
+# state, verified in a mount namespace with /run overmounted) is a
+# query failure. Both helpers print the state and return 1 when the
+# state cannot be determined, so the snapshot aborts instead of
+# writing an executable default.
+# q10-N1 (audit-20261201): the enabled probe must tell "unit not
+# installed" apart from "query failed". Both used to yield empty
+# output and rc 1, so snapshot_dns_state aborted on either and a host
+# without the optional dnscrypt-proxy unit could never snapshot. The
+# probe now returns rc 2 when the unit is absent (an offline
+# list-unit-files existence check answers that even with no bus) and
+# rc 1 only for a genuine query failure; callers record `disabled`
+# for rc 2 and abort for rc 1.
+_dns_probe_enabled() { # $1=unit -> prints raw is-enabled output; rc 0 ok, rc 2 unit not installed, rc 1 query failure
+    local _out='' _list='' _list_rc=0
+    _out=$(systemctl is-enabled "$1" 2>/dev/null || true)
+    [[ -n "$_out" ]] || {
+        # Empty output: the unit may not exist, or the query itself
+        # may have failed. list-unit-files is an offline operation,
+        # so it answers the existence question even with no bus. A
+        # filtered listing exits 1 when the unit does not exist, so
+        # the rc alone cannot distinguish either; match the unit name
+        # exactly (bare, .service, .socket) in the listing output.
+        _list=$(systemctl list-unit-files --no-legend --no-pager "$1*" 2>/dev/null) || _list_rc=$?
+        if awk -v u="$1" '$1 == u || $1 == u ".service" || $1 == u ".socket" { found=1 } END { exit !found }' <<< "$_list"; then
+            return 1
+        fi
+        (( _list_rc == 0 || _list_rc == 1 )) || return 1
+        return 2
+    }
+    printf '%s' "$_out"
+}
+_dns_probe_active() { # $1=unit -> prints active|inactive
+    local _rc=0
+    systemctl is-active --quiet "$1" 2>/dev/null || _rc=$?
+    case "$_rc" in
+        0) printf 'active'; return 0 ;;
+        3|4) printf 'inactive'; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 snapshot_dns_state() {
-    local dir="$1" backend iface connection key value _ens _link_target='' _dnscrypt_dir_mode=''
+    local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode='' _ens_rc=0
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" || return 1
     backend=$(dns_backend_detect) || return 1
@@ -5655,10 +6013,19 @@ snapshot_dns_state() {
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null || true)
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null; then printf active > "$dir/dnscrypt-service-state"; else printf inactive > "$dir/dnscrypt-service-state"; fi
     if command -v systemctl >/dev/null 2>&1; then
-        _ens=$(systemctl is-enabled dnscrypt-proxy 2>/dev/null || true)
-        printf '%s\n' "${_ens:-disabled}" > "$dir/dnscrypt-service-enabled" || return 1
+        _act=$(_dns_probe_active dnscrypt-proxy) || return 1
+        printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
+    else printf inactive > "$dir/dnscrypt-service-state"; fi
+    if command -v systemctl >/dev/null 2>&1; then
+        # q10-N1: a missing optional unit (rc 2) is not a query
+        # failure: record disabled and continue the snapshot; only a
+        # genuine query failure (rc 1) aborts it.
+        _ens=''; _ens_rc=0
+        _ens=$(_dns_probe_enabled dnscrypt-proxy) || _ens_rc=$?
+        if (( _ens_rc == 2 )); then _ens='disabled'
+        elif (( _ens_rc != 0 )); then return 1; fi
+        printf '%s\n' "$_ens" > "$dir/dnscrypt-service-enabled" || return 1
         # R15-F12-04: a `linked` enablement is a symlink created by
         # `systemctl link`; record its target now, while it still
         # exists, so rollback can re-create it. Without the target
@@ -5688,6 +6055,25 @@ snapshot_dns_state() {
     # disabled; without this record the decision can only see the
     # service state. Same exit-code predicate as the socket-in-play
     # checks elsewhere in this file.
+    # G7b-03 (audit-20261201): the merged inplay flag cannot tell an
+    # active socket from an enabled-but-inactive one, and restore
+    # never read it at all. Record enabled and active separately
+    # (inplay is kept: dns_disable_doh still reads it as the
+    # ownership proof); restore applies both below.
+    if command -v systemctl >/dev/null 2>&1; then
+        # q10-N1: see the service block above -- a missing optional
+        # socket unit records disabled instead of aborting the snapshot.
+        _ens=''; _ens_rc=0
+        _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || _ens_rc=$?
+        if (( _ens_rc == 2 )); then _ens='disabled'
+        elif (( _ens_rc != 0 )); then return 1; fi
+        printf '%s\n' "$_ens" > "$dir/dnscrypt-socket-enabled" || return 1
+        _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        printf '%s' "$_act" > "$dir/dnscrypt-socket-active" || return 1
+    else
+        printf disabled > "$dir/dnscrypt-socket-enabled" || return 1
+        printf inactive > "$dir/dnscrypt-socket-active" || return 1
+    fi
     if command -v systemctl >/dev/null 2>&1 && { systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; }; then
         printf yes > "$dir/dnscrypt-socket-inplay" || return 1
     else
@@ -5726,7 +6112,11 @@ snapshot_dns_state() {
         [[ -n "$iface" ]] || return 1
         connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null) || return 1
         [[ -n "$connection" && "$connection" != '--' ]] || return 1
-        printf '%s\n' "$connection" > "$dir/nm-connection" || return 1
+        # R-N27 (audit-20261201): store the name percent-encoded (see
+        # _nm_conn_encode): a raw newline in the name would be stored
+        # multi-line and mangled back by the old `tr -d` reads.
+        printf '%s\n' "$(_nm_conn_encode "$connection")" > "$dir/nm-connection" || return 1
+        printf present > "$dir/nm-connection-encoded" || return 1
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(nmcli --escape no -g "$key" connection show "$connection" 2>/dev/null) || return 1
             value=${value%%$'\n'*}
@@ -5745,6 +6135,103 @@ nm_reapply_connection() {
     iface=$(printf '%s\n' "$out" | head -1)
     if [[ -z "$iface" || "$iface" == '--' ]]; then return 0; fi
     nmcli device reapply "$iface" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# G7b-03 (audit-20261201): restore the dnscrypt-proxy.socket
+# enabled/active state recorded by snapshot_dns_state
+# (dnscrypt-socket-enabled / dnscrypt-socket-active). Snapshots that
+# predate those records are skipped (no knowledge, not "inactive").
+# A missing socket unit is skipped too (same W5-FAIL-1 reasoning as
+# the service block in restore_dns_snapshot_body). Any other failure
+# propagates (return 1, snapshot preserved for retry). The active
+# state is verified after applying it.
+_dns_restore_socket_state() {
+    local dir="$1" _ens='' _act='' _list='' _cur_ens='' _got_ens=''
+    [[ -f "$dir/dnscrypt-socket-enabled" && -f "$dir/dnscrypt-socket-active" ]] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    # q10-N5: an empty snapshot value must fail closed, not compare
+    # equal to an empty live query and skip the enabled-state branch.
+    # Read and validate the snapshot BEFORE the enumeration, so the
+    # absent-unit decision below can see what the snapshot requires
+    # (q10-N3).
+    _ens=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-enabled" 2>/dev/null || true)
+    _act=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-active" 2>/dev/null || true)
+    [[ -n "$_ens" && -n "$_act" ]] || return 1
+    case "$_act" in
+        active|inactive) ;;
+        *) return 1 ;;
+    esac
+    # R-N18 (audit-20261201): tell enumeration failure apart from
+    # "the unit really does not exist". The old pipeline
+    # `list-unit-files ... | grep -q ... || return 0` sent both down
+    # the same success path, so a failed enumeration reported the
+    # socket state restored while it was never touched. Check the
+    # enumeration's own exit status first; only a successful
+    # enumeration that finds no such unit may skip the restore.
+    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null) || return 1
+    if ! printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket'; then
+        # q10-N3: a successful enumeration that finds no such unit
+        # may only skip the restore when the snapshot asks for
+        # nothing the missing unit could provide. A snapshot that had
+        # the socket enabled or active cannot be honoured without the
+        # unit, so fail instead of reporting success; disabled +
+        # inactive (or a mask, i.e. deliberately not running) is
+        # already satisfied by the unit being absent.
+        case "$_ens" in
+            enabled|enabled-runtime) return 1 ;;
+        esac
+        [[ "$_act" == active ]] && return 1
+        return 0
+    fi
+    # R-N17 (audit-20261201): the snapshot records the raw is-enabled
+    # output, but systemd has more legal states than the three this
+    # function knew (masked, static, linked, ...). A state that needs
+    # no change must not abort the rollback: when the live state
+    # already equals the snapshot, skip the enable/disable step
+    # entirely -- in particular for states no enable/disable call
+    # can produce. Only when the states differ is an operation
+    # attempted (masked/masked-runtime via mask; static/linked and
+    # other unproducible states still fail loudly when a change is
+    # actually owed, since there is no operation that creates them).
+    _cur_ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
+    # q10-N5: an empty live query means the enabled state is unknown;
+    # it must not compare equal to anything (in particular not to an
+    # empty snapshot value, already rejected above).
+    [[ -n "$_cur_ens" ]] || return 1
+    if [[ "$_cur_ens" != "$_ens" ]]; then
+        case "$_ens" in
+            enabled) systemctl enable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            disabled) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            enabled-runtime) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; systemctl enable --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            masked) systemctl mask dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            # q10-N2: a persistent mask survives `mask --runtime`, so
+            # a masked-runtime target on a persistently masked socket
+            # needs the persistent mask removed first; without the
+            # unmask the socket stays `masked` while restore reports
+            # success.
+            masked-runtime)
+                if [[ "$_cur_ens" == masked ]]; then systemctl unmask dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; fi
+                systemctl mask --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            *) return 1 ;;
+        esac
+        # q10-N2: verify the enabled state actually landed. A
+        # mask/enable that silently left the old state behind (e.g. a
+        # persistent mask surviving a runtime mask) must fail instead
+        # of reporting the snapshot restored.
+        _got_ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
+        [[ "$_got_ens" == "$_ens" ]] || return 1
+    fi
+    case "$_act" in
+        active) systemctl start dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+        inactive) systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+        *) return 1 ;;
+    esac
+    if [[ "$_act" == active ]]; then
+        systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null || return 1
+    else
+        systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null && return 1
+    fi
     return 0
 }
 
@@ -5902,7 +6389,7 @@ restore_dns_snapshot_body() {
     # hosts too. The systemctl gate stays only on steps that truly need
     # the bus (resolved restart / socket reload below).
     if [[ "$backend" == networkmanager && -f "$dir/nm-connection" ]] && command -v nmcli >/dev/null 2>&1; then
-        connection=$(cat "$dir/nm-connection")
+        connection=$(_nm_conn_read_snapshot "$dir")
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(cat "$dir/nm-${key//./-}" 2>/dev/null || true)
             [[ "$value" == '--' ]] && value=''
@@ -5971,6 +6458,14 @@ restore_dns_snapshot_body() {
         _sock_listen_now=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null || true)
         _sock_listen_want=$(cat "$dir/dnscrypt-socket-listen" 2>/dev/null || true)
         [[ "$_sock_listen_now" == "$_sock_listen_want" ]] || return 1
+    fi
+    # G7b-03 (audit-20261201): restore the socket enabled/active
+    # state the snapshot recorded (separate records). The old code
+    # verified only the Listen endpoints (configuration, not the
+    # actual binding state) and never applied the socket record at
+    # all, so an active socket came back inactive and vice versa.
+    if (( _dns_no_systemd == 0 )); then
+        _dns_restore_socket_state "$dir" || return 1
     fi
     if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         local _dnscrypt_units='' _dnscrypt_list_rc=0
@@ -6253,8 +6748,13 @@ dns_rollback_drop_staging() {
     if restore_dns_snapshot "$_dir"; then
         rm -rf -- "$_dir" 2>/dev/null || true
     else
-        msg "${RED}[!] $(tr_msg dns_rollback_failed_staging_removed): $_dir${NC}"
-        rm -rf -- "$_dir" 2>/dev/null || true
+        # G7b-10 (audit-20261201): on restore failure the staging
+        # directory is this run's ONLY copy of the pre-change DNS
+        # state -- deleting it (the old behaviour) destroyed the
+        # precise rollback point and left only older COMPLETE
+        # baselines. Keep it for manual rollback and say so; the
+        # caller already reports the failure.
+        msg "${RED}[!] $(tr_msg dns_rollback_failed_staging_kept): $_dir${NC}"
     fi
     return 0
 }
@@ -6274,10 +6774,13 @@ _nm_dns_norm_set() {
 
 # R6C12-02: the connection whose DNS is actually effective (the
 # one providing the first nameserver in /etc/resolv.conf).
-# apply_host_dns and snapshot_dns_state MUST agree on this device,
-# or rollback would restore a different connection than the one
-# modified. Falls back to the first connected device when no
-# device matches (loopback-only resolv.conf, or DNS from elsewhere).
+# G7b-06 (audit-20261201): apply_host_dns no longer calls this a
+# second time to pick its write target -- it reuses the connection
+# snapshot_dns_state recorded in the staging snapshot, so a link
+# change between the snapshot and the write cannot split them.
+# This function remains the single selection point at snapshot
+# time. Falls back to the first connected device when no device
+# matches (loopback-only resolv.conf, or DNS from elsewhere).
 nm_effective_device() {
     local first_ns='' dev='' _st='' d4='' d6='' tok='' _n_conn=0
     first_ns=$(awk '/^nameserver[[:space:]]/{print $2; exit}' /etc/resolv.conf 2>/dev/null || true)
@@ -6451,6 +6954,38 @@ nm_dns_verify_applied() {
     local _first_ns='' _req_tok=''
     _first_ns=$(awk '/^nameserver[[:space:]]/{print $2; exit}' "$rc" 2>/dev/null || true)
     [[ -n "$_first_ns" ]] || return 1
+    # G7b-05 (audit-20261201): the first nameserver is necessary,
+    # not sufficient. Every NON-loopback nameserver in resolv.conf
+    # must be one of the requested servers: a stale second entry
+    # (e.g. the old 8.8.8.8 behind a new 1.1.1.1) still answers
+    # queries as a fallback. Loopback stubs (127.0.0.1/127.0.0.53,
+    # ::1) are exempt here: their upstreams are what
+    # _nm_dns_verify_effective_upstream checks below (and the
+    # first-entry loopback trust gate above), not this list.
+    local -a _req_toks_all=()
+    IFS=$', \t' read -ra _req_toks_all <<< "$v4${v6:+,$v6}" || true
+    local _ns_line='' _ns_norm='' _tok_norm='' _ns_ok=0
+    # R-N19 (audit-20261201): `read` fails on a final line without a
+    # trailing newline, so the loop body never saw it -- a stale last
+    # nameserver passed verification while still usable as a fallback.
+    # The `|| [[ -n ... ]]` guard processes data read before EOF.
+    while IFS= read -r _ns_line || [[ -n "$_ns_line" ]]; do
+        _ns_line=$(printf '%s' "$_ns_line" | awk '/^nameserver[[:space:]]/{print $2}' 2>/dev/null || true)
+        [[ -n "$_ns_line" ]] || continue
+        # R-N20 (audit-20261201): the loopback exemption used to match
+        # the literal spelling before normalization, so an expanded
+        # ::1 (0:0:0:0:0:0:0:1) was compared against the requested
+        # servers and a valid config was rejected. Normalize first,
+        # then exempt on the canonical form.
+        _ns_norm=$(normalize_ip_literal "$_ns_line")
+        case "$_ns_norm" in 127.0.0.1|127.0.0.53|::1) continue ;; esac
+        _ns_ok=0
+        for _req_tok in "${_req_toks_all[@]}"; do
+            _tok_norm=$(normalize_ip_literal "$_req_tok")
+            if [[ "$_tok_norm" == "$_ns_norm" ]]; then _ns_ok=1; break; fi
+        done
+        (( _ns_ok == 1 )) || return 1
+    done < "$rc"
     if [[ "$_first_ns" =~ ^127\.0\.0\.(1|53)$ ]]; then
         if _nm_dns_loopback_trusted "$_first_ns"; then
             # H5: a trusted stub only proves the backend provenance; the
@@ -6547,6 +7082,26 @@ resolved_strip_global_dns_sources() {
 # the proxy on :5353 matches no value yet resolves nothing. Send one
 # real query to each expected server; at least one must answer.
 # Returns 0 if any server answers.
+# G7b-04 (audit-20261201): canonical form of one resolved DNS token
+# for comparison: host:port[#tls-name], the port defaulting to 53
+# when the token carries none. The old comparison stripped the port
+# and the # TLS authentication name on BOTH sides, so an actual
+# 127.0.0.1 (port 53) passed as the expected 127.0.0.1:5353. Prints
+# the canonical token on stdout.
+_resolved_dns_canon_token() {
+    local _tok="$1" _name='' _host='' _port=53
+    case "$_tok" in *'#'*) _name="${_tok##*#}"; _tok="${_tok%%#*}" ;; esac
+    case "$_tok" in
+        \[*\]:*) _host="${_tok#\[}"; _host="${_host%%\]*}"; _port="${_tok##*:}" ;;
+        *.*:*) _host="${_tok%:*}"; _port="${_tok##*:}" ;;
+        *) _host="$_tok" ;;
+    esac
+    [[ "$_port" =~ ^[0-9]+$ ]] || _port=53
+    _host=$(normalize_ip_literal "$_host" 2>/dev/null || printf '%s' "$_host")
+    printf '%s:%s' "$_host" "$_port"
+    [[ -n "$_name" ]] && printf '#%s' "$_name"
+}
+
 _resolved_dns_probe_any() {
     local _tok='' _host='' _port=53 _dot_host="${2:-}"
     local -a _toks=()
@@ -6576,7 +7131,7 @@ _resolved_dns_probe_any() {
 }
 
 resolved_global_dns_check() {
-    local expected="$1" policy="${2:-strict}" dot_host="${3:-}" line='' tok='' got='' dline='' _dom_out='' _lline='' _ltoks='' _fail_domains=''
+    local expected="$1" policy="${2:-strict}" dot_host="${3:-}" line='' tok='' got='' dline='' _dom_out='' _lline='' _ltoks='' _fail_domains='' _ctok='' _left_sorted='' _right_sorted=''
     local -a exp=() gottok=() norm_exp=() norm_got=()
     # OBS-S1-06: record WHY the check failed so the caller can say it.
     # The verdict itself is unchanged (still fail-closed, F06/R11-15);
@@ -6598,9 +7153,31 @@ resolved_global_dns_check() {
     line="${line#Global:}"
     IFS=$' \t\n' read -ra exp <<< "$expected" || true
     IFS=$' \t\n' read -ra gottok <<< "$line" || true
-    for tok in "${exp[@]}"; do tok="${tok%%#*}"; case "$tok" in *.*:*) tok="${tok%:*}";; esac; norm_exp+=("$(normalize_ip_literal "$tok")"); done
-    for tok in "${gottok[@]}"; do tok="${tok%%#*}"; case "$tok" in *.*:*) tok="${tok%:*}";; esac; norm_got+=("$(normalize_ip_literal "$tok")"); done
-    [[ "$(printf '%s\n' "${norm_exp[@]}" | sort -u | tr '\n' ' ')" == "$(printf '%s\n' "${norm_got[@]}" | sort -u | tr '\n' ' ')" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
+    # Compare canonical host:port[#tls-name] on both sides FIRST:
+    # ports and TLS names are significant (see
+    # _resolved_dns_canon_token). For a DoT check the expected side
+    # carries the caller TLS name, since the expected value itself
+    # has no # suffix.
+    for tok in "${exp[@]}"; do _ctok=$(_resolved_dns_canon_token "$tok"); [[ -n "$dot_host" ]] && _ctok="${_ctok}#${dot_host}"; norm_exp+=("$_ctok"); done
+    for tok in "${gottok[@]}"; do norm_got+=("$(_resolved_dns_canon_token "$tok")"); done
+    # q10-N4: the old comparison checked only the sorted-output
+    # strings and never the sort exit status, so a sort failure on
+    # both sides collapsed two different endpoint sets to identical
+    # empty strings and compared equal. sort is now the last command
+    # of its pipeline, so the assignment's exit status is sort's own;
+    # any sort failure fails closed instead of comparing empties.
+    _left_sorted=$(printf '%s\n' "${norm_exp[@]}" | LC_ALL=C sort -u) || { RESOLVED_DNS_CHECK_FAIL='dns_sort_failed'; return 1; }
+    _right_sorted=$(printf '%s\n' "${norm_got[@]}" | LC_ALL=C sort -u) || { RESOLVED_DNS_CHECK_FAIL='dns_sort_failed'; return 1; }
+    [[ "${_left_sorted//$'\n'/ }" == "${_right_sorted//$'\n'/ }" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
+    # r10b-N8 (audit-20261201): liveness-probe ONLY after the actual
+    # set is verified to equal the expected set. The old order probed
+    # the actual endpoints first, sending probe traffic to endpoints
+    # not yet validated as expected. The probe still targets the
+    # actual endpoints (which now equal the expected ones): a matching
+    # value can still be dead (127.0.0.1:53 with the proxy on :5353),
+    # and only probing the real path catches that. For DoT the probe
+    # likewise targets the actual host (with the caller TLS name).
+    if ! _resolved_dns_probe_any "$line" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
     # F06/R11-15: a global DNS list alone does not keep link DHCP
     # resolvers out of the query path, and a global route domain
     # of ~. alone does not either: any link domain (route-only
@@ -6644,10 +7221,9 @@ resolved_global_dns_check() {
                 done
             done
             if (( _has_route == 0 )); then
-                # H-25(1): values match, but a matching value can still
-                # be dead (127.0.0.1:53 with the proxy on :5353).
-                # Probe liveness before passing the check.
-                if ! _resolved_dns_probe_any "$expected" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
+                # H-25(1) / G7b-04: liveness was already probed above,
+                # on the verified endpoints (a matching value can still
+                # be dead: 127.0.0.1:53 with the proxy on :5353).
                 RESOLVED_DNS_CHECK_WARN="$_fail_domains"
                 return 0
             fi
@@ -6655,8 +7231,8 @@ resolved_global_dns_check() {
         RESOLVED_DNS_CHECK_FAIL="link_domain:${_fail_domains}"
         return 1
     fi
-    # H-25(1): same liveness probe as the warn path above.
-    if ! _resolved_dns_probe_any "$expected" "$dot_host"; then RESOLVED_DNS_CHECK_FAIL='dns_unreachable'; return 1; fi
+    # H-25(1) / G7b-04: liveness was already probed above, on the
+    # verified endpoints; nothing left to probe here.
     return 0
 }
 
@@ -6901,9 +7477,25 @@ EOF_DNS
             ;;
         networkmanager)
             local iface connection
-            iface=$(nm_effective_device 2>/dev/null || true)
-            [[ -n "$iface" ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
-            connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)
+            # G7b-06 (audit-20261201): the snapshot taken at the top
+            # of this function already selected the effective device
+            # and recorded its connection in $dns_snap_tmp/nm-
+            # connection. Reuse that pinned connection: re-selecting
+            # the device here races a link/DHCP change between the
+            # snapshot and the write, so the snapshot and the write
+            # could target different connections (and rollback would
+            # restore the wrong one). Only when the snapshot has no
+            # connection record (old snapshot layout) fall back to a
+            # fresh selection.
+            connection=$(_nm_conn_read_snapshot "$dns_snap_tmp")
+            if [[ -n "$connection" && "$connection" != '--' ]]; then
+                iface=$(nmcli -g GENERAL.DEVICES connection show "$connection" 2>/dev/null | head -1 || true)
+                [[ -n "$iface" && "$iface" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
+            else
+                iface=$(nm_effective_device 2>/dev/null || true)
+                [[ -n "$iface" ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
+                connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)
+            fi
             [[ -n "$connection" && "$connection" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_conn)"; }
             # M-26(1): NetworkManager verify() refuses dns/dns-search
             # on a family whose method is disabled/link-local/shared
@@ -7157,26 +7749,58 @@ try:
     conn.settimeout(4)
     req = (f"POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n").encode('ascii') + query
     conn.sendall(req)
-    chunks = []
-    while True:
+    # O5-02 (audit-20261201): read by framing, not to EOF. A server
+    # that keeps the connection open (or ignores Connection: close)
+    # used to stall the probe until the 4s timeout even after a
+    # complete valid response had arrived. Read headers first, then
+    # the body by Content-Length, by chunked framing, or (no framing
+    # at all) to EOF as a last resort.
+    buf = b''
+    while b'\r\n\r\n' not in buf:
         data = conn.recv(65536)
-        if not data: break
-        chunks.append(data)
-    elapsed = (time.monotonic() - start) * 1000
-    conn.close()
-    resp = b''.join(chunks)
-    head, _, body = resp.partition(b'\r\n\r\n')
+        if not data: raise RuntimeError('eof before headers')
+        buf += data
+    head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')
     if int(parts[1]) != 200: raise RuntimeError('http status')
     if b'transfer-encoding: chunked' in head.lower():
-        out = b''; rest = body
+        out = b''
         while True:
-            line, _, rest = rest.partition(b'\r\n')
-            n = int(line.strip(), 16)
+            while b'\r\n' not in body:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunked body')
+                body += data
+            line, _, body = body.partition(b'\r\n')
+            # Chunk extensions (RFC 9112, e.g. '21;foo=bar') are
+            # legal; strip them before parsing the size.
+            n = int(line.split(b';', 1)[0].strip(), 16)
             if n == 0: break
-            out += rest[:n]; rest = rest[n + 2:]
+            while len(body) < n + 2:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in chunk')
+                body += data
+            out += body[:n]; body = body[n + 2:]
         body = out
+    else:
+        clen = None
+        for hline in head.split(b'\r\n')[1:]:
+            if hline.lower().startswith(b'content-length:'):
+                clen = int(hline.split(b':', 1)[1].strip())
+                break
+        if clen is not None:
+            while len(body) < clen:
+                data = conn.recv(65536)
+                if not data: raise RuntimeError('eof in body')
+                body += data
+            body = body[:clen]
+        else:
+            while True:
+                data = conn.recv(65536)
+                if not data: break
+                body += data
+    elapsed = (time.monotonic() - start) * 1000
+    conn.close()
     if len(body) < 12: raise RuntimeError('short response')
     rid, flags, qd, an, ns, ar = struct.unpack('!HHHHHH', body[:12])
     if rid != ident or not (flags & 0x8000) or (flags & 15) != 0 or an < 1: raise RuntimeError('query failed')
@@ -7508,10 +8132,18 @@ dns_normalize_dnscrypt_socket() {
 #     residue is removed). $2: 1 if this run wrote the socket
 #     drop-in (remove it). Best effort throughout; always returns 0.
 dns_doh_cleanup_fresh_proxy() {
-    local _pre_installed="${1:-0}" _dropin_written="${2:-0}"
+    local _pre_installed="${1:-0}" _dropin_written="${2:-0}" _restored="${3:-0}"
     if [[ "$_dropin_written" == 1 ]]; then
-        rm -f -- /etc/systemd/system/dnscrypt-proxy.socket.d/abox-listen.conf 2>/dev/null || true
-        rmdir /etc/systemd/system/dnscrypt-proxy.socket.d 2>/dev/null || true
+        # G7b-01 (audit-20261201): when the caller just restored the
+        # pre-change snapshot, the drop-in on disk is the RESTORED
+        # old one, not this run's fresh file: deleting it would drop
+        # the socket back to the distro default endpoint. Keep it;
+        # the daemon-reload + rebind below still run so the restored
+        # endpoint takes effect.
+        if [[ "$_restored" != 1 ]]; then
+            rm -f -- /etc/systemd/system/dnscrypt-proxy.socket.d/abox-listen.conf 2>/dev/null || true
+            rmdir /etc/systemd/system/dnscrypt-proxy.socket.d 2>/dev/null || true
+        fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         # H-25(3): rebind the socket to the distro default: the running
         # socket still holds 127.0.0.1:5353 until restarted. Only when
@@ -7567,11 +8199,49 @@ dns_enable_doh() {
     # dnscrypt-proxy present even on "N", skewing the rollback snapshot.
     # OBS-S1-02: record whether the proxy predates this run, so a
     # pre-snapshot failure can clean up only what this run installed.
-    local _doh_pre_installed=0 _doh_dropin_written=0
+    local _doh_pre_installed=0 _doh_dropin_written=0 _doh_dropin_restored=0
     command -v dnscrypt-proxy >/dev/null 2>&1 && _doh_pre_installed=1
-    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
+    # G7b-02 (audit-20261201): snapshot BEFORE the install below.
+    # The old order installed dnscrypt-proxy first (whose postinst
+    # enables the service and the socket) and snapshotted after, so
+    # the rollback baseline recorded a freshly installed proxy as
+    # enabled/in-play and dns_disable_doh later treated it as a
+    # foreign proxy and left it running. The pre-install state is
+    # the only true rollback baseline.
+    # FINAL-AUDIT fix: stage the new snapshot in a temp dir and verify it
+    # is COMPLETE before replacing the old one. The old code ran
+    # `rm -rf $DNS_BACKUP_DIR` first, so a mkdir/snapshot failure destroyed
+    # the previous rollback snapshot with no way to recover it.
+    local _doh_snap_new=""
+    _doh_snap_new=$(mktemp -d "${DNS_BACKUP_DIR}.new.XXXXXX") || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${RED}$(tr_msg dh_snap_staging)${NC}"; return 1; }
+    chmod 700 "$_doh_snap_new" || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new"; msg "${RED}$(tr_msg dh_snap_staging)${NC}"; return 1; }
+    if ! snapshot_dns_state "$_doh_snap_new" || [[ ! -f "$_doh_snap_new/COMPLETE" ]]; then
+        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        rm -rf -- "$_doh_snap_new"
+        msg "${RED}$(tr_msg dh_snap_rollback)${NC}"
+        return 1
+    fi
+    # R11-09: retain a copy of THIS run's pre-change snapshot before
+    # the install primitive runs: when a COMPLETE baseline already
+    # exists it preserves the baseline and discards the staging dir,
+    # so restoring from $DNS_BACKUP_DIR on failure would undo the
+    # previous successful DNS change instead of this run's pre-state.
+    # Removed after a successful restore and on success; retained
+    # (and reported) only when a restore fails.
+    local _doh_snap_keep=''
+    _doh_snap_keep=$(mktemp -d /tmp/A-Box-doh-snap.XXXXXX) || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new"; msg "${RED}$(tr_msg dh_snap_install)${NC}"; return 1; }
+    if ! chmod 700 "$_doh_snap_keep" 2>/dev/null || ! cp -a "$_doh_snap_new/." "$_doh_snap_keep/" 2>/dev/null || [[ ! -f "$_doh_snap_keep/COMPLETE" ]]; then dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new" "$_doh_snap_keep"; msg "${RED}$(tr_msg dh_snap_install)${NC}"; return 1; fi
+    # TRAP-5: use the unified snapshot primitive (POSIX mv + pre-move-aside, idempotency,
+    # crash-safe pending-swap). Preserves an existing COMPLETE baseline.
+    if ! dns_snapshot_install_new "$_doh_snap_new"; then
+        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        rm -rf -- "$_doh_snap_keep" 2>/dev/null || true
+        msg "${RED}$(tr_msg dh_snap_install)${NC}"
+        return 1
+    fi
+    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
     config='/etc/dnscrypt-proxy/dnscrypt-proxy.toml'
-    [[ -f "$config" && ! -L "$config" ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${RED}$(tr_msg dh_cfg_missing)${NC}"; return 1; }
+    [[ -f "$config" && ! -L "$config" ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${RED}$(tr_msg dh_cfg_missing)${NC}"; return 1; }
     # R10-F12-4: a top-level forwarding_rules entry would keep some
     # queries on plaintext forwarding after DoH is enabled. Warn
     # before anything is changed; declining leaves the config
@@ -7592,6 +8262,7 @@ dns_enable_doh() {
         # never warn-and-continue on an unverifiable config.
         msg "${RED}[!] Cannot parse $config as TOML; refusing to enable DoH on an unverifiable config.${NC}"
         dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        rm -rf -- "$_doh_snap_keep" 2>/dev/null || true
         return 1
     elif python3 -I - "$config" <<'PY_DOH_FR_SCAN' 2>/dev/null; then
 import re, sys
@@ -7848,51 +8519,19 @@ PY_DOH_FR_SCAN
             msg "${YELLOW}Keeping the forwarding_rules entry; DoH will not apply to the domains listed there. Remove the entry by hand to route them through DoH.${NC}"
         fi
     fi
-    # M-09: snapshot BEFORE normalize rebinds the socket: the
-    # snapshot must capture the pre-change socket Listen list,
-    # drop-in, and service state (normalize stops the service and
-    # rewrites the socket). Install is already done above, so the
-    # snapshot can still restore the proxy itself.
+    # M-09: the snapshot (taken before the install above, G7b-02)
+    # already captured the pre-change socket Listen list, drop-in,
+    # and service state before normalize rebinds the socket
+    # (normalize stops the service and rewrites the socket).
     # R11-11: capture owner/mode BEFORE any work touches the config.
     local _cfg_meta='' _cfg_uid='' _cfg_gid='' _cfg_mode=''
-    _cfg_meta=$(stat -c '%u %g %a' "$config" 2>/dev/null) || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${RED}[!] Cannot read ownership/mode of $config; refusing to replace it.${NC}"; return 1; }
+    _cfg_meta=$(stat -c '%u %g %a' "$config" 2>/dev/null) || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${RED}[!] Cannot read ownership/mode of $config; refusing to replace it.${NC}"; return 1; }
     read -r _cfg_uid _cfg_gid _cfg_mode <<< "$_cfg_meta"
-    [[ "$_cfg_uid" =~ ^[0-9]+$ && "$_cfg_gid" =~ ^[0-9]+$ && "$_cfg_mode" =~ ^[0-7]{3,4}$ ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${RED}[!] Cannot read ownership/mode of $config; refusing to replace it.${NC}"; return 1; }
-    # FINAL-AUDIT fix: stage the new snapshot in a temp dir and verify it
-    # is COMPLETE before replacing the old one. The old code ran
-    # `rm -rf $DNS_BACKUP_DIR` first, so a mkdir/snapshot failure destroyed
-    # the previous rollback snapshot with no way to recover it.
-    local _doh_snap_new=""
-    _doh_snap_new=$(mktemp -d "${DNS_BACKUP_DIR}.new.XXXXXX") || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${RED}$(tr_msg dh_snap_staging)${NC}"; return 1; }
-    chmod 700 "$_doh_snap_new" || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new"; msg "${RED}$(tr_msg dh_snap_staging)${NC}"; return 1; }
-    if ! snapshot_dns_state "$_doh_snap_new" || [[ ! -f "$_doh_snap_new/COMPLETE" ]]; then
-        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
-        rm -rf -- "$_doh_snap_new"
-        msg "${RED}$(tr_msg dh_snap_rollback)${NC}"
-        return 1
-    fi
-    # R11-09: retain a copy of THIS run's pre-change snapshot before
-    # the install primitive runs: when a COMPLETE baseline already
-    # exists it preserves the baseline and discards the staging dir,
-    # so restoring from $DNS_BACKUP_DIR on failure would undo the
-    # previous successful DNS change instead of this run's pre-state.
-    # Removed after a successful restore and on success; retained
-    # (and reported) only when a restore fails.
-    local _doh_snap_keep=''
-    _doh_snap_keep=$(mktemp -d /tmp/A-Box-doh-snap.XXXXXX) || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new"; msg "${RED}$(tr_msg dh_snap_install)${NC}"; return 1; }
-    if ! chmod 700 "$_doh_snap_keep" 2>/dev/null || ! cp -a "$_doh_snap_new/." "$_doh_snap_keep/" 2>/dev/null || [[ ! -f "$_doh_snap_keep/COMPLETE" ]]; then dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_new" "$_doh_snap_keep"; msg "${RED}$(tr_msg dh_snap_install)${NC}"; return 1; fi
-    # TRAP-5: use the unified snapshot primitive (POSIX mv + pre-move-aside, idempotency,
-    # crash-safe pending-swap). Preserves an existing COMPLETE baseline.
-    if ! dns_snapshot_install_new "$_doh_snap_new"; then
-        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
-        rm -rf -- "$_doh_snap_keep" 2>/dev/null || true
-        msg "${RED}$(tr_msg dh_snap_install)${NC}"
-        return 1
-    fi
+    [[ "$_cfg_uid" =~ ^[0-9]+$ && "$_cfg_gid" =~ ^[0-9]+$ && "$_cfg_mode" =~ ^[0-7]{3,4}$ ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${RED}[!] Cannot read ownership/mode of $config; refusing to replace it.${NC}"; return 1; }
     # OBS-S1-02: rebind the stock socket (127.0.2.1:53) to the
     # pinned 127.0.0.1:5353 before the guard validates it.
     if ! dns_normalize_dnscrypt_socket; then
-        if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+        if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
         msg "${RED}[!] Could not move dnscrypt-proxy.socket to 127.0.0.1:5353; resolver configuration was not switched.${NC}"
         return 1
     fi
@@ -7905,7 +8544,7 @@ PY_DOH_FR_SCAN
     # unparseable, or mismatched output fails closed.
     if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
         local _sock_listen=''
-        _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}[!] Cannot query dnscrypt-proxy.socket endpoints; resolver configuration was not switched.${NC}"; return 1; }
+        _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}[!] Cannot query dnscrypt-proxy.socket endpoints; resolver configuration was not switched.${NC}"; return 1; }
         # R14-F12-02: presence is not exclusivity. The socket hands the
         # service every address it listens on (doh_listen='[]' below),
         # so any extra endpoint (e.g. 0.0.0.0:5353) would make the
@@ -7925,12 +8564,12 @@ PY_DOH_FR_SCAN
             esac
         done <<< "$_listen_norm"
         if (( _n_listen != 2 || _seen_stream != 1 || _seen_dgram != 1 || _bad_listen != 0 )); then
-            if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+            if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
             msg "${RED}[!] dnscrypt-proxy.socket must listen on exactly 127.0.0.1:5353 (Stream and Datagram); resolver configuration was not switched. Effective Listen: ${_sock_listen:-none} -- correct the socket configuration or disable socket activation.${NC}"
             return 1
         fi
     fi
-    temp=$(umask 077; mktemp /tmp/A-Box-doh.XXXXXX) || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_temp)${NC}"; return 1; }
+    temp=$(umask 077; mktemp /tmp/A-Box-doh.XXXXXX) || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_temp)${NC}"; return 1; }
     # R8C12-N02: under socket activation the socket unit binds
     # the address; the service must inherit it (empty list).
     local doh_listen="['127.0.0.1:5353']"
@@ -7953,7 +8592,7 @@ PY_DOH_FR_SCAN
         _dcrypt_minor="${BASH_REMATCH[2]}"
     else
         msg "${RED}[!] Cannot determine dnscrypt-proxy version; DNS was not changed.${NC}"
-        if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+        if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
         return 1
     fi
     if (( _dcrypt_major > 2 || (_dcrypt_major == 2 && _dcrypt_minor >= 1) )); then
@@ -8476,25 +9115,25 @@ else:
 with open(target, 'w', encoding='utf-8') as handle: handle.write(text)
 PY_DOH_CONFIG
     rc=$?
-    if (( rc != 0 )); then rm -f -- "$temp"; if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_rewrite)${NC}"; return 1; fi
+    if (( rc != 0 )); then rm -f -- "$temp"; if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_rewrite)${NC}"; return 1; fi
     # R1-12-F7: preserve the original mode (a 0640 credential
     # file must not be loosened to 0644 by the rewrite).
-    install -o "$_cfg_uid" -g "$_cfg_gid" -m "$_cfg_mode" "$temp" "$config" || { rm -f -- "$temp"; if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_install)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
+    install -o "$_cfg_uid" -g "$_cfg_gid" -m "$_cfg_mode" "$temp" "$config" || { rm -f -- "$temp"; if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_cfg_install)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
     rm -f -- "$temp"
     if ! dnscrypt-proxy -config "$config" -check >/dev/null 2>&1; then
-        if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+        if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
         msg "${RED}$(tr_msg dh_cfg_check)${NC}"
-        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"
         return 1
     fi
     # enable --now is a no-op on an already-running instance, which
     # would keep serving the old config; restart a live instance so
     # the new config is really loaded before probing it.
     if systemctl is-active --quiet dnscrypt-proxy 2>/dev/null; then
-        systemctl enable dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_enable)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
-        systemctl restart dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_restart)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
+        systemctl enable dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_enable)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
+        systemctl restart dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_restart)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
     else
-        systemctl enable --now dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_enable)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
+        systemctl enable --now dnscrypt-proxy >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_proxy_enable)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
     fi
     # R10-F12-4: this probe is an availability check only (the local
     # proxy answers); it does not prove queries travel over DoH. The
@@ -8509,17 +9148,17 @@ PY_DOH_CONFIG
         (( _probe_i < 5 )) && sleep 2
     done
     if (( _probe_ok == 0 )); then
-        if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+        if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
         msg "${RED}$(tr_msg dh_test_resolve)${NC}"
-        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"
         return 1
     fi
-    resolved_strip_global_dns_sources || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg apply_host_dns_clear_sources_failed)${NC}"; return 1; }
+    resolved_strip_global_dns_sources || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg apply_host_dns_clear_sources_failed)${NC}"; return 1; }
     # H-09: ensure resolved.conf.d exists at 0755 before the drop-in
     # write (install -d also repairs an existing 0700 dir left by the
     # old umask 077 leak; the atomic writer's mkdir -p cannot).
-    install -d -m 755 /etc/systemd/resolved.conf.d || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_dropin_write)${NC}"; return 1; }
-    write_file_atomically_from_stdin /etc/systemd/resolved.conf.d/99-abox-dns.conf 644 <<'EOF_DOH' || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_dropin_write)${NC}"; return 1; }
+    install -d -m 755 /etc/systemd/resolved.conf.d || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_dropin_write)${NC}"; return 1; }
+    write_file_atomically_from_stdin /etc/systemd/resolved.conf.d/99-abox-dns.conf 644 <<'EOF_DOH' || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_dropin_write)${NC}"; return 1; }
 # Managed by A-Box
 [Resolve]
 DNS=127.0.0.1:5353
@@ -8527,18 +9166,19 @@ FallbackDNS=
 Domains=~.
 DNSOverTLS=no
 EOF_DOH
-    systemctl restart systemd-resolved >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_resolved_restart)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
-    resolved_global_dns_check '127.0.0.1:5353' 'doh_search_warn' || { if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(resolved_dns_check_fail_message)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; return 1; }
+    systemctl restart systemd-resolved >/dev/null 2>&1 || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(tr_msg dh_resolved_restart)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
+    resolved_global_dns_check '127.0.0.1:5353' 'doh_search_warn' || { if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi; msg "${RED}$(resolved_dns_check_fail_message)${NC}"; dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"; return 1; }
     if resolvectl query example.com >/dev/null 2>&1; then
         if ! write_file_atomically_from_stdin "$DNS_STATE_FILE" 600 <<< 'backend=resolved;mode=doh;proxy=dnscrypt-proxy'; then
             if restore_dns_snapshot "$_doh_snap_keep"; then
+                _doh_dropin_restored=1
                 rm -rf -- "$_doh_snap_keep" 2>/dev/null || true
                 systemctl restart systemd-resolved >/dev/null 2>&1 || true
                 msg "${RED}$(tr_msg dh_meta_commit)${NC}"
             else
                 msg "${RED}$(tprintf dh_meta_commit_fail "$_doh_snap_keep")${NC}"
             fi
-            dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+            dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"
             return 1
         fi
         msg "${GREEN}$(tr_msg dh_ok)${NC}"
@@ -8553,16 +9193,16 @@ EOF_DOH
         # it with the live DoH state would make a later rollback a no-op.
         if ! dns_snapshot_is_clean_doh_state "$_doh_snap_keep"; then
             if ! dns_snapshot_refresh_baseline "$_doh_snap_keep"; then
-                if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+                if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
                 msg "${RED}[!] Could not refresh the DNS rollback snapshot; the DoH change was rolled back.${NC}"
                 return 1
             fi
         fi
         rm -rf -- "$_doh_snap_keep" 2>/dev/null || true
     else
-        if restore_dns_snapshot "$_doh_snap_keep"; then rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
+        if restore_dns_snapshot "$_doh_snap_keep"; then _doh_dropin_restored=1; rm -rf -- "$_doh_snap_keep" || true; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $_doh_snap_keep${NC}"; fi
         msg "${RED}$(tr_msg dh_resolved_health)${NC}"
-        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"
+        dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written" "$_doh_dropin_restored"
         return 1
     fi
 }

@@ -229,7 +229,12 @@ ufw_is_active() {
 nftables_native_rules_present() {
     command -v nft >/dev/null 2>&1 || return 1
     local ruleset rc
-    ruleset=$(nft -nn list ruleset 2>/dev/null); rc=$?
+    # q04-N2 (20261201): ask for numeric priorities first so the
+    # classifier sees integers, not aliases (filter/dstnat/...);
+    # fall back to the plain form on old nft binaries that do not
+    # know --numeric-priority (-y, nft(8)). The classifier also
+    # accepts aliases (see norm_priority), so either form classifies.
+    ruleset=$(nft -nn --numeric-priority list ruleset 2>/dev/null || nft -nn list ruleset 2>/dev/null); rc=$?
     (( rc == 0 )) || return 2
     # SYD-B E1a: a fail2ban-only ruleset is not native-nftables
     # evidence. Drop fail2ban-namespace tables (name f2b, f2b-...,
@@ -314,9 +319,138 @@ nftables_native_rules_present() {
         function is_compat_table(f, n) {
             return ((f == "ip" || f == "ip6") && (n == "filter" || n == "nat" || n == "mangle" || n == "raw" || n == "security"))
         }
-        function eval_chain() {
+        function parse_hook_type(line,    a, n, i) {
+            pend_hook = ""; pend_type = ""; pend_priority = ""
+            n = split(line, a, /[ \t\r;]+/)
+            for (i = 1; i <= n; i++) {
+                if (a[i] == "type" && i + 1 <= n) pend_type = tolower(a[i+1])
+                if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
+                if (a[i] == "priority" && i + 1 <= n) {
+                    pend_priority = a[i+1]
+                    # q04-N2 (20261201): nft prints a priority near a
+                    # standard value as a relative expression, e.g.
+                    # "mangle - 5" (-155). Blank it: it is not the
+                    # alias value and must not match the standard.
+                    if (i + 2 <= n && (a[i+2] == "-" || a[i+2] == "+")) pend_priority = ""
+                }
+            }
+        }
+        function expected_type(tbl, chn) {
+            # R-N10: iptables-nft never uses type == table name for
+            # mangle/raw/security. Per the Debian Handbook
+            # iptables-restore-translate output and the nftables
+            # guide, iptables-nft mangle chains are type filter
+            # (PREROUTING/INPUT/FORWARD/POSTROUTING) except OUTPUT,
+            # which is type route; raw and security chains are type
+            # filter; only the nat table uses type nat. Mapping by
+            # (table, chain) instead of deriving the type from the
+            # table name.
+            if (tbl == "nat") return "nat"
+            if (tbl == "mangle" && tolower(chn) == "output") return "route"
+            return "filter"
+        }
+        # r03-N2 (20261201): the iptables-nft standard priority for a
+        # (table, hook) pair (wiki.nftables.org, Configuring chains):
+        # raw -300, mangle -150, nat dst -100 / src 100, filter 0,
+        # security 150 (live; see MERGE CORRECTION below).
+        # r03-N2 (20261201): standard iptables-nft base-chain priority
+        # per (table, hook). MERGE CORRECTION (2026-12-02, S1 live
+        # iptables-nft 1.8.10 + iptables-restore-translate): the arb59
+        # verdict mapping was inverted for nat INPUT/OUTPUT and wrong
+        # for security. Live `nft list ruleset` after adding ACCEPT
+        # rules via iptables-nft shows nat INPUT at srcnat (100) and
+        # nat OUTPUT at dstnat (-100) -- the kernel iptable_nat hook
+        # registration (LOCAL_IN at NF_IP_PRI_NAT_SRC, LOCAL_OUT at
+        # NF_IP_PRI_NAT_DST), confirmed by the translator too -- and
+        # security chains at priority 150 (the translator value 0 and
+        # the wiki-derived value 50 are both wrong for what
+        # iptables-nft emits). Using the verdict values would
+        # misclassify a real pure iptables-nft ruleset as native
+        # nftables and re-break R-N10 (fx-rf-rn10.sh FAILs on the
+        # uncorrected merge).
+        function std_priority(tbl, hk) {
+            if (tbl == "raw") return -300
+            if (tbl == "mangle") return -150
+            if (tbl == "filter") return 0
+            if (tbl == "security") return 150
+            if (tbl == "nat") {
+                if (hk == "prerouting" || hk == "output") return -100
+                if (hk == "postrouting" || hk == "input") return 100
+            }
+            return ""
+        }
+        function norm_priority(p) {
+            # q04-N2 (20261201): normalize a printed priority to its
+            # numeric value. A plain integer passes through; a
+            # standard nftables alias maps to its nftables value
+            # (nft(8) standard priority table; wiki.nftables.org
+            # "Configuring chains"): raw -300, mangle -150, dstnat
+            # -100, filter 0, security 50, srcnat 100. NOTE: these
+            # are the nftables alias values, NOT the iptables-nft
+            # ones -- security is 50 as an alias, but iptables-nft
+            # emits security at 150 (MERGE CORRECTION above), so an
+            # alias "security" correctly does NOT match
+            # std_priority("security") == 150. Returns "?" when the
+            # printed priority cannot be normalized ("", an unknown
+            # name, a relative expression blanked by
+            # parse_hook_type). "?" (not "") is the sentinel because
+            # awk may compare 0 == "" as true, which would
+            # misclassify the filter alias (0) as unknown.
+            if (p ~ /^-?[0-9]+$/) return p + 0
+            if (tolower(p) == "raw") return -300
+            if (tolower(p) == "mangle") return -150
+            if (tolower(p) == "dstnat") return -100
+            if (tolower(p) == "filter") return 0
+            if (tolower(p) == "security") return 50
+            if (tolower(p) == "srcnat") return 100
+            return "?"
+        }
+        function std_chains(tbl, chn) {
+            # q04-N1 (20261201): the base chains iptables-nft
+            # creates per table. raw has PREROUTING/OUTPUT only;
+            # filter INPUT/FORWARD/OUTPUT; nat PREROUTING/INPUT/
+            # OUTPUT/POSTROUTING (no FORWARD); mangle all five;
+            # security INPUT/FORWARD/OUTPUT.
+            chn = tolower(chn)
+            if (tbl == "raw") return (chn == "prerouting" || chn == "output")
+            if (tbl == "filter") return (chn == "input" || chn == "forward" || chn == "output")
+            if (tbl == "nat") return (chn == "prerouting" || chn == "input" || chn == "output" || chn == "postrouting")
+            if (tbl == "mangle") return (chn == "prerouting" || chn == "input" || chn == "forward" || chn == "output" || chn == "postrouting")
+            if (tbl == "security") return (chn == "input" || chn == "forward" || chn == "output")
+            return 0
+        }
+        function eval_chain(    _std, _pri) {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
+            # G3-03 (arb-B): an UPPERCASE standard name inside a compat
+            # table is iptables-nft evidence ONLY when its hook matches
+            # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
+            # PREROUTING->prerouting, POSTROUTING->postrouting) and its
+            # type matches the (table, chain) mapping in
+            # expected_type(). A mismatched hook/type, or a header
+            # that cannot be parsed, is native nftables evidence:
+            # never downgrade it to "iptables-compatible".
+            if (is_compat_table(pend_family, pend_name)) {
+                if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
+                if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
+                # q04-N1 (20261201): a chain outside the set owned by
+                # the table (e.g. raw INPUT -- iptables-nft raw has
+                # only PREROUTING/OUTPUT) can never come from
+                # iptables-nft, whatever its priority says.
+                if (!std_chains(tolower(pend_name), pend_cname)) { native = 1; return }
+                # r03-N2 (20261201): a same-name/hook/type chain is
+                # iptables-nft evidence ONLY when its priority is the
+                # standard one for the pair. A missing, unknown, or
+                # different priority (or a pair with no standard,
+                # e.g. nat FORWARD) is native nftables evidence.
+                # q04-N2 (20261201): the printed priority may be a
+                # standard alias (filter/dstnat/...); norm_priority
+                # maps it to its numeric value before comparing, so
+                # the corrected std_priority mapping is untouched.
+                _std = std_priority(tolower(pend_name), pend_hook)
+                _pri = norm_priority(pend_priority)
+                if (_pri == "?" || _std == "" || _pri != _std) { native = 1; return }
+            }
         }
         /^[ \t\r]*table[ \t\r]+/ {
             family=$2
@@ -337,8 +471,10 @@ nftables_native_rules_present() {
             pend_cname = cname
             pend_family = family
             pend_name = name
+            pend_hook = ""; pend_type = ""
             # Single-line declaration: base-chain header on the same line.
             if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/) {
+                parse_hook_type($0)
                 eval_chain()
                 pend = 0
             }
@@ -348,8 +484,10 @@ nftables_native_rules_present() {
         # base-chain header; skip it without judging its content.
         pend && /^[ \t\r]*comment/ { next }
         pend && /^[ \t\r]*type[ \t\r]+/ {
-            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/)
+            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/) {
+                parse_hook_type($0)
                 eval_chain()
+            }
             pend = 0
             next
         }
@@ -453,6 +591,25 @@ _abox_fw_state_lock() {
             break
         fi
         if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            # G3-06 (arb-B): pin the just-created file to root:root
+            # 0600 before locking it. Creation inherits the caller's
+            # effective gid (e.g. sudo -g <non-root-group>), so
+            # without this the first call leaves a 0:<non-root> lock
+            # that every later call rejects as untrusted. Only forced
+            # as root; a non-root caller keeps the existing behaviour.
+            # On failure: return 1 without deleting the file and
+            # without locking.
+            if [[ "$EUID" == 0 ]]; then
+                chown 0:0 "$lock_file" 2>/dev/null || return 1
+                chmod 600 "$lock_file" 2>/dev/null || return 1
+                [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+                lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+                if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                    (( (8#$lock_mode & 8#077) == 0 )) || return 1
+                else
+                    return 1
+                fi
+            fi
             break
         fi
         _tries=$((_tries + 1))
@@ -942,16 +1099,19 @@ firewalld_uncovered_port_specs() {
         if (( 10#$cursor == 10#$hi )); then printf '%s\n' "$cursor"; else printf '%s:%s\n' "$cursor" "$hi"; fi
     fi
 }
-# M3-B2 (P0-4): remove every live firewalld port token fully contained
-# in $1/$2 (scope $3, zone $4, exact-token removal). firewalld coalesces
-# ranges, so removing only the record's exact token can leave a live
-# subrange behind while the caller believes the spec is gone. A live
-# token that merely overlaps the spec but extends beyond it is NOT
-# removed (it may carry foreign allowances) -- the caller must fail
-# and keep the record instead. Returns 1 when the port list cannot be
-# determined or a contained token cannot be removed.
+# M3-B2 (P0-4): remove a live firewalld port token only when it is
+# EXACTLY the recorded range (scope $3, zone $4, exact-token removal).
+# firewalld coalesces ranges, so a live subrange of the record may be
+# the admin's own allowance, not A-Box's: deleting it would remove a
+# foreign rule while the caller believes only its own spec is gone. A
+# strictly-contained but non-exact token is left alone, flagged, and
+# reported at the end (the caller keeps the record). A live token that
+# merely overlaps the spec but extends beyond it is NOT removed (it may
+# carry foreign allowances) -- the caller must fail and keep the record
+# instead. Returns 1 when the port list cannot be determined, a
+# contained token cannot be removed, or any non-exact subrange was left.
 _firewalld_remove_overlapping_ports() {
-    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args
+    local spec proto="$2" scope="$3" zone="$4" lo hi out item pfx a b _args _failed=0
     spec=$(normalize_port_spec "$1") || return 1
     [[ "$proto" == tcp || "$proto" == udp ]] || return 1
     [[ "$scope" == runtime || "$scope" == permanent ]] || return 1
@@ -971,11 +1131,18 @@ _firewalld_remove_overlapping_ports() {
         # Partial overlap beyond the record: refuse, do not delete
         # foreign allowance.
         (( 10#$a >= 10#$lo && 10#$b <= 10#$hi )) || return 1
-        _args=(--remove-port="${item}")
-        [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
-        command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+        # G3-04 (arb-B): only an exactly-equal token may be removed.
+        # A strictly-contained subrange may be the admin's own
+        # allowance: leave it, flag failure, keep processing the rest.
+        if (( 10#$a == 10#$lo && 10#$b == 10#$hi )); then
+            _args=(--remove-port="${item}")
+            [[ "$scope" == permanent ]] && _args=(--permanent "${_args[@]}")
+            command firewall-cmd --zone="$zone" "${_args[@]}" >/dev/null 2>&1 || return 1
+        else
+            _failed=1
+        fi
     done
-    return 0
+    return "$_failed"
 }
 
 # M3-B2 (P1-4): roll back firewalld runtime additions made by allowPort:
@@ -1056,13 +1223,13 @@ remove_native_firewall_rules() {
                     if [[ -z "$_rzone" ]]; then
                         record_failed=1
                     else
-                        # M3-B2 (P0-4): remove every live token fully
-                        # contained in the record (firewalld coalesces
-                        # ranges, so the exact token may not exist
-                        # while a subrange is still allowed), then
-                        # verify the WHOLE spec is uncovered -- an
-                        # exact-token query can report absent while a
-                        # subrange is still live.
+                        # M3-B2 (P0-4): remove the live token only when
+                        # it is exactly the record (a strictly-contained
+                        # subrange may be the admin's own allowance and
+                        # is left alone, failing the call so the record
+                        # is kept), then verify the WHOLE spec is
+                        # uncovered -- an exact-token query can report
+                        # absent while a subrange is still live.
                         _firewalld_remove_overlapping_ports "$spec" "$proto" "$scope" "$_rzone" || record_failed=1
                         if [[ "$record_failed" == 0 ]]; then
                             _unc=$(firewalld_uncovered_port_specs "$spec" "$proto" "$scope" "$_rzone" 2>/dev/null) || record_failed=1
@@ -1380,6 +1547,17 @@ _ufw_rollback_first_creation() {
 
 apply_native_firewall_rules_from_state() {
     [[ ! -e "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]] && return 0
+    # G3-07 (arb-B): hold the state lock for the whole replay -- read,
+    # validate, apply, final verify -- like the three writers do. A
+    # replay that reads the state file and then applies from stale
+    # input while a cleanup deletes the rules and the records leaves a
+    # live rule with no record.
+    _abox_fw_state_lock || return 1
+    # C-2 (L10-fix pattern): save/restore the caller's RETURN trap, so
+    # the unlock does not linger and refire on ancestor returns.
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     validate_native_firewall_state_file "$ABOX_FW_STATE" || return 1
     local backend spec proto scope zone extra fw_spec failed=0 _orc=0 _rrc=0 backend_out=''
     # R2-34: capture the replay input now (before the probe, which is
@@ -1632,7 +1810,17 @@ _allowport_ipt_apply_v6() {
         0) return 0 ;;
         1)
             _iptables_do "$IPT6" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || return 1
-            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then return 0; else return 1; fi
+            # G3-05 (arb-B): a failed post-insert re-check must not
+            # leave the just-inserted rule live: undo it with a direct
+            # -D before returning 1. (Not _iptables_delete_owned_rule:
+            # it is gated on the same query that just errored, so it
+            # would never issue the delete.)
+            if iptables_rule_check "$IPT6" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then
+                return 0
+            else
+                _iptables_do "$IPT6" -D INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || true
+                return 1
+            fi
             ;;
         *) return 1 ;;
     esac
@@ -1721,12 +1909,15 @@ allowPort() {
             else
                 ufw_rule_exists "$spec" "$type"; _rrc=$?
                 if (( _rrc == 0 )); then
-                    # M3-B2 (P1-3): a foreign same-spec rule (or a
-                    # LIMIT rule, which does not even allow) does not
-                    # satisfy the call: the port is not A-Box-owned
-                    # and no record exists. Warn, then fall through
-                    # and add the owned rules below.
-                    msg "${YELLOW}[!] $(tprintf allowport_ufw_global_rule "${spec}" "${type}")${NC}"
+                    # G3-02 (arb-B): a foreign same-spec rule must
+                    # never be adopted. `ufw allow` with the A-Box
+                    # comment does NOT create an independent rule:
+                    # UFW rewrites the existing rule's comment, so
+                    # A-Box would record it as owned and a later
+                    # uninstall would delete the admin's rule. Die
+                    # like the partial-family path above instead of
+                    # falling through to `ufw allow`.
+                    die "$(tprintf fw2_ufw_partial_foreign "${spec}/${type}")"
                 elif (( _rrc == 2 )); then
                     die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
                 fi
@@ -1960,10 +2151,25 @@ allowPort() {
         0) ;;
         1)
             _iptables_do "$IPT" -I INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            _v4_added=1
             # M3-B2 (P1-5b): an insert that reports success without
             # installing the rule must not pass: re-verify presence.
-            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then :; else die "$(tprintf fw2_v4_allow "${spec}/${type}")"; fi
-            _v4_added=1
+            # G3-05 (arb-B): the re-check runs AFTER _v4_added=1, and
+            # a failed re-check first undoes the just-added rule with
+            # a direct -D (not _iptables_delete_owned_rule: it is
+            # gated on the same query that just errored, so it would
+            # never issue the delete), then verifies the rule is gone
+            # and warns if it cannot be proven gone, before dying.
+            if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then
+                :
+            else
+                _iptables_do "$IPT" -D INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT >/dev/null 2>&1 || true
+                if iptables_rule_check "$IPT" INPUT -p "$type" --dport "$spec" -m comment --comment "A-Box-${spec}-${type}" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+                if (( check_rc != 1 )); then
+                    msg "${YELLOW}$(tprintf fw2_ipt_rb_fail "${spec}/${type}")${NC}"
+                fi
+                die "$(tprintf fw2_v4_allow "${spec}/${type}")"
+            fi
             ;;
         *) die "$(tprintf fw2_v4_check "${spec}/${type}")" ;;
     esac
@@ -2965,7 +3171,9 @@ clean_nat_rules() {
             # with success and left owned rules uncleaned. The whole
             # diagnostic is classified now: a veto word anywhere, or
             # a second failure on a later line, fails closed. The v6
-            # branch below is untouched (P1-12a whitelist stands).
+            # branch below now uses the same strict classifier
+            # (O2-02); only the P1-12a "incompatible" exemption is
+            # kept there, as an anchored pattern alternative.
             local _nat_err
             _nat_err=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>&1 >/dev/null || true)
             local _fw_nat_body="$_nat_err"
@@ -3002,15 +3210,36 @@ clean_nat_rules() {
             done
         else
             ipv6_nat_error=$(_iptables_q "$IPT6" -t nat -S PREROUTING 2>&1 >/dev/null || true)
-            # M3-B2 (P1-12a, arbitrated NOT fixed): "incompatible" stays
-            # whitelisted by design -- the self-test requires
-            # clean_nat_rules to tolerate an nft-incompatible v6
-            # NAT table, and F2 G4.5 asserts the same. Unlike
-            # "permission denied" (state may exist unseen), an
-            # incompatible table was not created by the iptables
-            # API, so no iptables-managed v6 NAT rules can be in
-            # it; v4 has no such exemption (F2 G4.6).
-            if ! grep -Eiq "table ['\"]?nat['\"]? does not exist|table does not exist|table nat is not supported|protocol not supported|table ['\"]nat['\"] is incompatible, use ['\"]nft['\"] tool" <<< "$ipv6_nat_error"; then
+            # O2-02: the v6 branch used to apply the N-obs-1 loose
+            # substring whitelist here (any diagnostic merely
+            # containing "protocol not supported" read as "no NAT
+            # table", so a mixed diagnostic broke out with success
+            # and left owned v6 NAT rules uncleaned). It now uses
+            # the same R2-14(b) strict classifier as the v4 branch
+            # above: veto words anywhere in the diagnostic, first-
+            # line anchoring, trailing-line discipline, modprobe-
+            # prefix stripping. The P1-12a "incompatible" exemption
+            # is kept, as one anchored pattern alternative -- the
+            # self-test requires clean_nat_rules to tolerate an
+            # nft-incompatible v6 NAT table, and F2 G4.5 asserts
+            # the same. Unlike "permission denied" (state may exist
+            # unseen), an incompatible table was not created by the
+            # iptables API, so no iptables-managed v6 NAT rules can
+            # be in it; v4 has no such exemption (F2 G4.6).
+            local _fw_nat_body="$ipv6_nat_error"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            done
+            local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            local _fw_nat_norm
+            _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
+            local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
+            [[ "${IPT6##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$ipv6_nat_error" \
+                && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
+                && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
+                : # Exempt: genuinely no v6 NAT table (or incompatible table).
+            else
                 failed=1
             fi
         fi
@@ -3113,6 +3342,16 @@ selected_port_pairs() {
     add_port_pair pairs tcp "${XHTTP_PORT:-}" || return 1
     add_port_pair pairs tcp "${SS_PORT:-}" || return 1
     add_port_pair pairs udp "${SS_PORT:-}" || return 1
+    # O3-02 (audit-20261201): the wizard dup check reads only this
+    # list, and vless_enc_pick_ports runs before pre_install_setup,
+    # so a user-changed VLESS/SS port equal to an already-picked ENC
+    # port must be caught here. Gated on VLESS_ENC==1: a stale .env
+    # value while ENC is off is not a live port. (release_ports reads
+    # this list too; ENC ports are live listeners there as well.)
+    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
     # occupancy all uncaught). TCP+UDP, matching deploy + fail2ban.
@@ -3575,7 +3814,7 @@ install_remote_abox_script_guarded() {
     fi
     tmp=$(umask 077; mktemp /tmp/A-Box-script.XXXXXX) || die "$(tr_msg ir_tmp)"
     abox_run_wait "$(tr_msg ir_dl_label)" curl -fLs --proto =https --proto-redir =https --connect-timeout 10 -m 60 "$url" -o "$tmp" || { rm -f -- "$tmp"; die "$(tr_msg ir_download)"; }
-    if ! ( validate_abox_script_file "$tmp" "$(tr_msg install_remote_abox_script_guarded_remote_script)" && validate_ota_version_direction "$tmp" ); then
+    if ! ( validate_abox_script_file "$tmp" "$(tr_msg install_remote_abox_script_guarded_remote_script)" && validate_ota_version_direction "$tmp" "$dest" ); then
         rm -f -- "$tmp"
         die "$(tr_msg ir_verify)"
     fi
@@ -3624,10 +3863,21 @@ setup_shortcut() {
     else
         # A piped invocation has no readable $0 file to persist.
         if [[ -f "$ABOX_DIR/A-Box.sh" && ! -L "$ABOX_DIR/A-Box.sh" ]]; then
+            # G3-01 (arb-B): the installed leaf is only worth keeping
+            # when it is root-owned and not group/other-writable. A
+            # leaf writable by a non-root user has no provenance:
+            # keeping it would turn attacker-influenced bytes into
+            # the trusted root entry (the tail chown/chmod below
+            # repairs owner/perms, it does not prove origin). An
+            # untrusted leaf is re-downloaded instead of kept.
             local installed_epoch=''
-            installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
-            if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
-                msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
+            if [[ "$(stat -c %u:%g "$ABOX_DIR/A-Box.sh" 2>/dev/null || echo '')" == '0:0' ]] && path_mode_has_no_group_other_write "$ABOX_DIR/A-Box.sh"; then
+                installed_epoch=$(awk -F= '/^ABOX_BUILD_EPOCH=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$ABOX_DIR/A-Box.sh" 2>/dev/null) || die "$(tr_msg ss2_epoch_read)"
+                if [[ "$installed_epoch" =~ ^[0-9]+$ ]] && (( 10#$installed_epoch > 10#$ABOX_BUILD_EPOCH )); then
+                    msg "${YELLOW}[!] $(tprintf setup_shortcut_keep_newer "${installed_epoch}")${NC}"
+                else
+                    install_remote_abox_script_guarded "$SCRIPT_URL" "$ABOX_DIR/A-Box.sh"
+                fi
             else
                 install_remote_abox_script_guarded "$SCRIPT_URL" "$ABOX_DIR/A-Box.sh"
             fi
@@ -3787,22 +4037,96 @@ abox_mktemp_exec_dir() {
 # produced no output -- NOT a version mismatch; callers must report
 # 2 separately (S50, argon P2-2).
 validate_core_asset_binary_version() {
-    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output=''
+    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output='' _probe_out=''
     [[ -s "$f" && -n "$expected_ref" ]] || return 1
+    # G3-08 (arb-B): the version probe must never run unbounded: a
+    # hanging staged binary stalled the foreground forever. Hard cap
+    # 10s, tightened to the remaining fetch budget when one is armed
+    # (min(10, remaining)); an armed-but-spent or malformed budget
+    # fails closed (rc 2). No budget armed is NOT a failure -- the
+    # argo minimal-install paths fetch with no guard, so they get the
+    # plain 10s cap. A missing `timeout` binary also fails closed
+    # instead of running uncapped.
+    local _probe_timeout=10 _remaining='' _rrc=0 _probe_max_bytes=65536 _probe_out_size=''
+    command -v timeout >/dev/null 2>&1 || return 2
+    _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
+    if (( _rrc == 2 )); then return 2; fi
+    if (( _rrc == 0 )); then
+        (( _remaining <= 0 )) && return 2
+        (( _remaining < _probe_timeout )) && _probe_timeout="$_remaining"
+    fi
     workdir=$(abox_mktemp_exec_dir A-Box-core-version) || return 1
     case "$asset_name" in
         xray_core.zip)
             binary="$workdir/xray"
             if ! extract_zip_member_safely "$f" xray "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
             binary="$workdir/sing-box"
             if ! extract_tar_regular_basename_safely "$f" sing-box "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -3815,7 +4139,36 @@ validate_core_asset_binary_version() {
             binary="$workdir/hysteria"
             cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$("$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
@@ -5917,6 +6270,14 @@ traffic_pair_file_exists() {
 set_desired_state() {
     local state="$1" period='' _pair
     desired_state_valid "$state" || return 1
+    # G3-09 (arb-B): hold the state lock for the whole read-merge-
+    # publish below (same pattern as the native-firewall writers):
+    # without it, two concurrent setters can each read the other's
+    # field stale and write it back, losing the other's update.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
         msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
@@ -5980,6 +6341,12 @@ get_traffic_block_period() {
 set_traffic_block_period() {
     local period="$1" state
     traffic_period_valid "$period" || return 1
+    # G3-09 (arb-B): hold the state lock for the whole read-merge-
+    # publish below; see set_desired_state.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     if traffic_pair_file_exists && ! read_traffic_pair_fields >/dev/null 2>&1; then
         msg "${RED}[!] $(tr_msg ts_pair_corrupt)${NC}" >&2
         return 1
@@ -5990,6 +6357,13 @@ set_traffic_block_period() {
 
 clear_traffic_block_period() {
     local state pair_fields _second
+    # G3-09 (arb-B): hold the state lock for the whole read-decide-
+    # publish below; see set_desired_state. The early returns below
+    # release it via the RETURN trap.
+    _abox_fw_state_lock || return 1
+    local _fw_caller_trap=''
+    _fw_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+    trap '_abox_fw_state_unlock; if [[ -n "${_fw_caller_trap:-}" ]]; then eval "$_fw_caller_trap"; else trap - RETURN; fi; true' RETURN
     # B-03 fix: if the block file is absent AND the pair state exists but is
     # unreadable/corrupt, that is an error, not "nothing to clean".
     # If neither file ever existed (fresh box / never configured), there is
@@ -6037,7 +6411,7 @@ remove_owned_runtime_helper() {
 }
 
 update_traffic_state_atomically() {
-    local limit="${1:-}" mode="${2:-}" tmp
+    local limit="${1:-}" mode="${2:-}" tmp _env_backup=''
     # M3-B2 (P1-25): validate the limit and mode BEFORE creating
     # .env -- an invalid limit used to leave an empty .env behind.
     # The checks below stay as defense-in-depth.
@@ -6099,10 +6473,39 @@ update_traffic_state_atomically() {
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$tmp" || { rm -f "$tmp"; return 1; }; fi
     _abox_sync_file "$tmp" || { rm -f "$tmp"; return 1; }
+    # G3-10 (arb-B): snapshot the current .env before publishing the
+    # new one, so a directory-sync failure after the mv can restore
+    # the old configuration instead of leaving the new one visible
+    # while reporting failure. A backup failure fails before the mv.
+    _env_backup=$(mktemp "$ABOX_DIR/.env.abox-backup.XXXXXX") || { rm -f "$tmp"; return 1; }
+    cp -p -- "$ABOX_ENV" "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    chmod 600 "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    if [[ $EUID -eq 0 ]]; then chown root:root "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }; fi
+    # R-N12: sync the backup too, before it can ever be restored. The
+    # old code only synced the new config, so a directory-sync failure
+    # after publish restored an unsynced backup: a power loss right
+    # after rollback could leave a torn/empty .env instead of the old
+    # configuration. A backup-sync failure fails before the mv, leaving
+    # the live .env untouched.
+    _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
-    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp"; return 1; }
-    _abox_sync_file "$ABOX_DIR" || return 1
+    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    if ! _abox_sync_file "$ABOX_DIR"; then
+        # The new .env is visible but its durability is unproven:
+        # restore the snapshot so a reported failure means
+        # "unchanged". A failed restore keeps the backup file for a
+        # manual recovery and warns that the new configuration is
+        # visible but its durability is unknown.
+        if mv -fT "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
+            _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
+            return 1
+        fi
+        msg "${RED}[!] $(tprintf update_traffic_state_dir_sync_restore_failed "$_env_backup")${NC}" >&2
+        return 1
+    fi
+    rm -f -- "$_env_backup"
+    return 0
 }
 
 reset_protocol_vars() {

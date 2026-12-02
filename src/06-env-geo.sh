@@ -269,13 +269,59 @@ env_set_trojan_port() {
 # Best-effort: rc 0 recorded, rc 1 not recorded (missing/symlink
 # .env, write failure). The value is written single-quoted via
 # env_quote so a later load_abox_env reads it back verbatim.
+# O1-2: the replace path rewrites the file line-by-line into a temp
+# file and renames it (same model as write_env), never via sed: the
+# quoted value may contain sed-replacement metacharacters (&, \,
+# any delimiter) and env_quote's '\'' splice, all of which sed
+# would reinterpret -- corrupting the value or bricking the file.
 env_set_value() {
     local _key="${1:-}" _val="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _q
     [[ -n "$_key" && "$_key" =~ ^[A-Z0-9_]+$ ]] || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        sed -i "s|^${_key}=.*|${_key}=${_q}|" "$_envf" 2>/dev/null || return 1
+        local _tmp _mode _line _replaced=0 _nonl=0 _write_ok=1 _expected_lines=0 _lines_read=0
+        _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
+        _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
+        [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        # q05-N3 (20261201): count the source lines before the loop:
+        # bash read returns rc 1 for BOTH EOF and a mid-file I/O
+        # error, so the loop cannot tell them apart, and its exit
+        # status is the last printf's rc 0. The pre-publish line
+        # count below is the integrity check that catches a
+        # truncated temp file (a read error loses every later line).
+        _expected_lines=$(wc -l < "$_envf" 2>/dev/null) || { rm -f -- "$_tmp"; return 1; }
+        [[ "$_expected_lines" =~ ^[0-9]+$ ]] || { rm -f -- "$_tmp"; return 1; }
+        _expected_lines=$(( _expected_lines + _nonl ))
+        # R-N14 (20261201): check every printf. The loop's exit status
+        # is its body's last command, so a failed printf on a matching
+        # (last) line used to be masked by the `_replaced=1`
+        # assignment that follows it (rc 0), and the code went on to
+        # mv a truncated temp file over .env. A failed write now
+        # deletes the temp file and keeps the original.
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            _lines_read=$((_lines_read + 1))
+            if [[ "$_line" == "$_key="* ]]; then
+                printf '%s=%s\n' "$_key" "$_q" || _write_ok=0
+                _replaced=1
+            else
+                printf '%s\n' "$_line" || _write_ok=0
+            fi
+        done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        (( _write_ok == 1 )) || { rm -f -- "$_tmp"; return 1; }
+        # q05-N3 (20261201): publish only a complete temp file: a
+        # mid-file read error truncates it, and the loop exit status
+        # above cannot see it (last printf rc 0). Fewer lines read
+        # than the source holds means data was lost: drop the temp
+        # file and keep the original .env.
+        (( _lines_read == _expected_lines )) || { rm -f -- "$_tmp"; return 1; }
+        (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
+        # R-N14 (20261201): the old `&& truncate ... || true` masked a
+        # truncate failure the same way. Fail instead of publishing a
+        # temp file whose trailing-newline state is wrong.
+        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+        chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
         if [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]]; then
             printf '\n' >> "$_envf" 2>/dev/null || return 1
@@ -684,9 +730,19 @@ f2b_port_groups() {
         while [[ "$item" == ' '* || "$item" == *' ' ]]; do item="${item# }"; item="${item% }"; done
         while [[ "$item" == $'\t'* || "$item" == *$'\t' ]]; do item="${item#$'\t'}"; item="${item%$'\t'}"; done
         [[ -n "$item" ]] || continue
+        # O1-5: validate numerically, not just by shape. The old
+        # shape-only check let 0, 99999 and reversed ranges through
+        # although the header promises only multiport-safe values
+        # reach the jail; anything else is logged and skipped, never
+        # failing the whole jail.
         if [[ "$item" =~ ^[0-9]+-[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
             item="${item/-/:}"
-        elif [[ ! "$item" =~ ^[0-9]+(:[0-9]+)?$ ]]; then
+        elif [[ "$item" =~ ^[0-9]+:[0-9]+$ ]]; then
+            valid_canonical_port_range "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        elif [[ "$item" =~ ^[0-9]+$ ]]; then
+            valid_canonical_port "$item" || { printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2; continue; }
+        else
             printf '%s\n' "[!] Fail2Ban port group: skipping invalid port value: $item" >&2
             continue
         fi
@@ -705,11 +761,16 @@ f2b_port_groups() {
 
 # S38 (GPT-18): back up a file before it is replaced, and restore it.
 # Paths are parameters so the behavior is fixture-testable. A missing
-# source backs up as "absent" (any stale backup removed). M-23: restoring
-# an absent backup must NOT delete the target -- bak absent means the
-# target is new this round (first install), and deleting it on a
-# validation failure destroys a legitimate new config. Only a backup
-# that really exists is restored. Symlinks are never followed.
+# source backs up as "absent" (any stale backup removed).
+# G1-04 (20261201): _f2b_restore_file takes a mode. M-23's "never
+# delete the target" only holds for a RESTART failure, where the new
+# config may be legitimate. On a VALIDATION failure the new config is
+# PROVEN invalid, so strict mode rolls back to absent (deletes a new
+# file with no backup) -- but still reports rc 1, because no previous
+# config existed to restore; the caller must verify the target is
+# gone instead of treating rc 1 as a failed rollback. Symlinks are
+# never followed. r04-N4: a failed copy with a backup present is rc 2,
+# so the caller can tell it apart from the strict rc 1 above.
 _f2b_backup_file() {
     local src="$1" bak="$2"
     if [[ -f "$src" && ! -L "$src" ]]; then
@@ -720,23 +781,53 @@ _f2b_backup_file() {
     return 0
 }
 _f2b_restore_file() {
-    local src="$1" bak="$2"
+    local src="$1" bak="$2" mode="${3:-strict}"
     if [[ -f "$bak" && ! -L "$bak" ]]; then
-        cp -p -- "$bak" "$src" || return 1
-    else
-        # M-23: no backup exists, so the target is new this round;
-        # keep it instead of deleting a legitimate new config.
-        :
+        # r04-N4 (20261201): a failed copy is rc 2, distinct from the
+        # strict no-backup rollback-to-absent below (rc 1): the caller
+        # must not delete the backup when the restore never landed.
+        # q05-N4 (20261201): copy to a temp file in the same directory
+        # and rename it over the live target. cp straight onto the
+        # target truncates it first, so a mid-copy failure leaves a
+        # truncated live config; the rename is atomic, so the live
+        # file is either the whole backup or the whole old config.
+        local _tmp
+        _tmp=$(mktemp "$(dirname -- "$src")/.f2b-restore.XXXXXX") || return 2
+        cp -p -- "$bak" "$_tmp" || { rm -f -- "$_tmp"; return 2; }
+        mv -f -- "$_tmp" "$src" || { rm -f -- "$_tmp"; return 2; }
+        return 0
     fi
+    # No backup exists, so the target is new this round (first install).
+    case "$mode" in
+        keep)
+            # M-23: restart failure -- the new config may be valid;
+            # keep it instead of deleting a legitimate new config.
+            :
+            ;;
+        *)
+            # strict: validation failure -- the new config is proven
+            # invalid, so roll back to absent. rc 1 reports that no
+            # previous config existed to restore from.
+            [[ -e "$src" || -L "$src" ]] || return 0
+            rm -f -- "$src" || return 1
+            [[ ! -e "$src" && ! -L "$src" ]] || return 1
+            return 1
+            ;;
+    esac
     return 0
 }
 # Restore fail2ban filter/jail from backups taken by setup_active_defense.
 # Backups are deleted only if BOTH restores succeed; otherwise they are kept
 # with a warning so the old configs are not lost on a failed build.
 _f2b_restore_backups_or_keep() {
-    local filter_bak="$1" jail_bak="$2" ok=1
-    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || ok=0
-    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || ok=0
+    local filter_bak="$1" jail_bak="$2" ok=1 _frc=0 _jrc=0
+    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _frc=$?
+    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jrc=$?
+    # r04-N4 (20261201): rc 2 is a failed copy (keep the backups);
+    # strict rc 1 with the target gone is a successful rollback to
+    # absent, not a failure -- only a target left behind fails.
+    if (( _frc == 2 )) || { (( _frc == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then ok=0; fi
+    if (( _jrc == 2 )) || { (( _jrc == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then ok=0; fi
     if (( ok == 1 )); then
         rm -f -- "$filter_bak" "$jail_bak"
     else
@@ -976,18 +1067,36 @@ EOF_F2B_UDP
             # restore the backed-up configs and retry the restart once.
             # A retry that still fails leaves Fail2Ban protection
             # unconfirmed, so warn only (a failed restore dies above).
-            local f2b_restored=0
+            local f2b_restored=0 f2b_bad_config=0
             if ! validate_fail2ban_config; then
                 msg "${YELLOW}[!] $(tr_msg setup_active_defense_new_config_invalid)${NC}"
-                f2b_restored=1
+                f2b_restored=1; f2b_bad_config=1
             elif ! _f2b_restart; then
                 msg "${YELLOW}[!] $(tr_msg setup_active_defense_restart_fail)${NC}"
                 f2b_restored=1
             fi
             if (( f2b_restored == 1 )); then
-                local f2b_restore_ok=1
-                _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" || f2b_restore_ok=0
-                _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" || f2b_restore_ok=0
+                local f2b_restore_ok=1 _fr=0 _jr=0
+                if (( f2b_bad_config == 1 )); then
+                    # G1-04: validation failure -- the new config is
+                    # proven invalid, so roll back strictly (a new
+                    # file with no backup is deleted). Strict rc 1
+                    # with the target gone means "no backup existed;
+                    # rolled back to absent", which IS the rollback;
+                    # only a target left behind is a real failure.
+                    # r04-N4 (20261201): rc 2 means the copy failed
+                    # with a backup present -- that IS a real failure
+                    # (the backup must be kept, never deleted).
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak"; _fr=$?
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak"; _jr=$?
+                    if (( _fr == 2 )) || { (( _fr == 1 )) && [[ -e /etc/fail2ban/filter.d/A-Box.conf || -L /etc/fail2ban/filter.d/A-Box.conf ]]; }; then f2b_restore_ok=0; fi
+                    if (( _jr == 2 )) || { (( _jr == 1 )) && [[ -e /etc/fail2ban/jail.d/A-Box.local || -L /etc/fail2ban/jail.d/A-Box.local ]]; }; then f2b_restore_ok=0; fi
+                else
+                    # M-23: restart failure -- the new config may be
+                    # valid, so keep a new file with no backup.
+                    _f2b_restore_file /etc/fail2ban/filter.d/A-Box.conf "$filter_bak" keep || f2b_restore_ok=0
+                    _f2b_restore_file /etc/fail2ban/jail.d/A-Box.local "$jail_bak" keep || f2b_restore_ok=0
+                fi
                 if (( f2b_restore_ok == 1 )); then
                     rm -f -- "$filter_bak" "$jail_bak"
                 else
@@ -1033,9 +1142,23 @@ hysteria_official_hop_firewall_ok() {
         # source-restricted (`-s` covers only that source). Filter those
         # out; the second grep reads the whole listing too (no -q), so
         # the R6C8-03 SIGPIPE reasoning still holds.
-        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' >/dev/null; then
+        # G1-08 (20261201): the same applies to interface/destination
+        # scoping: `-i lo` or `-d 127.0.0.1` (v6: `-d ::1`) covers only
+        # loopback, never external hop traffic. A negated `! -i lo` /
+        # `! -d 127.0.0.1` is broad (everything except loopback) and
+        # still counts, so the filter requires a non-`!` predecessor.
+        # r04-N5 (20261201): strip --comment "..." segments before the REDIRECT match and
+        # the filters below: a comment merely mentioning '-i lo' /
+        # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+        # real redirect rule. The strip runs before the REDIRECT
+        # match, so the REDIRECT match and both exclusion filters see
+        # comment-free lines.
+        # q05-N1 (20261201): the strip MUST precede the match: a
+        # comment merely mentioning the redirect pattern used to
+        # satisfy it while the real action was ACCEPT.
+        if _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
             if has_ipv6; then
-                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' >/dev/null || return 1
+                command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
             fi
             return 0
         fi
@@ -1055,7 +1178,7 @@ hysteria_official_hop_firewall_ok() {
         # table still does not count.
         local _nft_need6=0
         has_ipv6 && _nft_need6=1
-        if nft list ruleset 2>/dev/null | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
+        if nft list ruleset 2>/dev/null | sed -E 's/comment "([^"\\]|\\.)*"//g' | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
             BEGIN { depth = 0; fam = ""; tbl = ""; chain = ""; hookok = 0; hit4 = 0; hit6 = 0 }
             /^[[:space:]]*table[[:space:]]/ { fam = $2; tbl = $3 }
             /^[[:space:]]*chain[[:space:]]/ { chain = $2; hookok = 0 }
@@ -1068,9 +1191,12 @@ hysteria_official_hop_firewall_ok() {
             /^[[:space:]]*\}/ { depth--; if (depth == 1) { chain = ""; hookok = 0 } if (depth == 0) { fam = ""; tbl = ""; chain = ""; hookok = 0 } next }
             # R25a-M03: a source-restricted redirect (ip/ip6 saddr) covers
             # only that source, not the whole hop range; it must not count.
+            # G1-08 (20261201): likewise an interface/destination-scoped
+            # redirect (`iif "lo"`, `daddr 127.0.0.1` / `::1`) covers
+            # only loopback and must not count.
             # (A negated dport cannot match `pat`: the range must follow
             # `udp dport ` directly, so `udp dport != ...` never matches.)
-            tolower(chain) == "prerouting" && (tbl == "nat" || tbl ~ /^hysteria_[0-9a-fA-F]+$/) && hookok && $0 ~ pat && $0 !~ /(^|[^A-Za-z0-9_])ip saddr/ && $0 !~ /(^|[^A-Za-z0-9_])ip6 saddr/ {
+            tolower(chain) == "prerouting" && (tbl == "nat" || tbl ~ /^hysteria_[0-9a-fA-F]+$/) && hookok && $0 ~ pat && $0 !~ /(^|[^A-Za-z0-9_])ip saddr/ && $0 !~ /(^|[^A-Za-z0-9_])ip6 saddr/ && $0 !~ /(^|[^A-Za-z0-9_])iif[[:space:]]+("lo"|lo)([[:space:]]|$)/ && $0 !~ /(^|[^A-Za-z0-9_])iifname[[:space:]]+("lo"|lo)([[:space:]]|$)/ && $0 !~ /(^|[^A-Za-z0-9_])daddr[[:space:]]+127\./ && $0 !~ /(^|[^A-Za-z0-9_])daddr[[:space:]]+::1([[:space:]/]|$)/ {
                 if (fam == "ip") hit4 = 1
                 if (fam == "ip6") hit6 = 1
                 if (fam == "inet") {
@@ -1219,7 +1345,7 @@ _xrc_stop_xray() {
 # as covering. .env is parsed, never sourced.
 _xrc_config_has_expected_data_inbound() {
     local cfg="$1" envf="${ABOX_ENV:-/etc/ddr/.env}"
-    local _var _val _ports _p _e _found
+    local _var _val _ports _p _e _found _enc_flag=''
     local -a _expected=() _live_ports=()
     # 04a-M2: a dangling symlink must reach the symlink ban below (rc 2,
     # unverifiable), never the missing-file early return (rc 0, covered):
@@ -1233,6 +1359,23 @@ _xrc_config_has_expected_data_inbound() {
         (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
         _expected+=("$((10#$_val))")
     done
+    # G1-06 (20261201): the two VLESS native-encryption ports are real
+    # listeners when ENC is enabled (07-core-deploy allowPort/jq/ready
+    # checks), so a pre-ENC backup must not count as covering. The ports
+    # stay saved in .env after a disable (VLESS_ENC='0', ports kept for
+    # re-enable), so gate on the flag, not on presence alone: include
+    # them unless ENC is explicitly '0'. An absent flag (old/minimal
+    # .env) keeps the old presence-based behaviour.
+    _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    if [[ "$_enc_flag" != '0' ]]; then
+        for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+            _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+            [[ "$_val" =~ ^[0-9]+$ ]] || continue
+            [[ "${#_val}" -le 5 ]] || continue
+            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+            _expected+=("$((10#$_val))")
+        done
+    fi
     (( ${#_expected[@]} )) || return 0
     command -v jq >/dev/null 2>&1 || return 2
     _ports=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
@@ -1263,7 +1406,7 @@ _xrc_config_has_expected_data_inbound() {
 # rc 0 = no divergence, rc 1 = divergence recorded, rc 2 = unverifiable.
 _xrc_restore_divergence_check() {
     local _cfg="$1" _statusf="$2" _envf="${ABOX_ENV:-/etc/ddr/.env}"
-    local _var _val _ports _p _e _key _rc _found _missing=''
+    local _var _val _ports _p _e _key _rc _found _missing='' _enc_flag=''
     local -a _expected=() _live_ports=()
     [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 2
     [[ -n "$_statusf" ]] || return 2
@@ -1276,6 +1419,19 @@ _xrc_restore_divergence_check() {
             (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
             _expected+=("$((10#$_val))")
         done
+        # G1-06 (20261201): ENC ports are expected listeners when ENC
+        # is enabled; see _xrc_config_has_expected_data_inbound for
+        # why the gate is "flag != '0'" and not presence alone.
+        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ "$_enc_flag" != '0' ]]; then
+            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+                _val=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+                [[ "$_val" =~ ^[0-9]+$ ]] || continue
+                [[ "${#_val}" -le 5 ]] || continue
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+                _expected+=("$((10#$_val))")
+            done
+        fi
     fi
     _ports=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
@@ -1338,7 +1494,7 @@ _xrc_cleanup_todo_pending() {
 # rc 0 = staged and usable, 1 = not usable (any reason).
 _xrc_desired_config_usable() {
     local dest="$1" src='' _sz='' _mode='' _test_rc=0
-    local _expected='' _have='' _var='' _val=''
+    local _expected='' _have='' _var='' _val='' _enc_flag=''
     local bin="${XRAY_BIN:-/usr/local/bin/xray}"
     local envf="${ABOX_ENV:-/etc/ddr/.env}"
     [[ -n "$dest" ]] || return 1
@@ -1371,6 +1527,19 @@ _xrc_desired_config_usable() {
             (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
             _expected+="$((10#$_val))"$'\n'
         done
+        # G1-06 (20261201): ENC ports are expected listeners when ENC
+        # is enabled; see _xrc_config_has_expected_data_inbound for
+        # why the gate is "flag != '0'" and not presence alone.
+        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ "$_enc_flag" != '0' ]]; then
+            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+                _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+                [[ "$_val" =~ ^[0-9]+$ ]] || continue
+                [[ "${#_val}" -le 5 ]] || continue
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+                _expected+="$((10#$_val))"$'\n'
+            done
+        fi
     fi
     # Only numeric ports count (a string port is invalid xray input
     # and the offline test above already rejected such a file).
@@ -1387,6 +1556,19 @@ xray_config_autorecover() {
     local abox="${ABOX_DIR:-/etc/ddr}"
     local marker="$abox/.xray-cfg-autorecover" statusf="$abox/.xray-cfg-autorecover.status"
     local now test_rc bad_sha gate _desired _xrc_rc _latched _cur_sha _cov_rc
+    # G1-02 (20261201): never act on a foreign xray unit. Autorecover
+    # stops, restores and restarts the service, so it must verify the
+    # unit is A-Box-managed BEFORE any side effect. Destructive
+    # ownership decisions require the exact '# Managed by A-Box'
+    # marker in the unit file (service_file_is_abox_managed); a stale
+    # .env file is state, not proof. An unmanaged unit is "not
+    # applicable" (rc 2), the same as no xray at all.
+    # H-7/3: service_is_abox_managed exists only inside the EOF_PROBE
+    # heredoc (socket_probe.sh); MAIN never sources it, so the gate
+    # above always failed with "command not found" and autorecover
+    # never ran. service_file_is_abox_managed is the MAIN equivalent
+    # (same '# Managed by A-Box' marker, systemd/openrc aware).
+    service_file_is_abox_managed xray || return 2
     [[ -x "$bin" ]] || return 2
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
     # Desired state must still be RUNNING; a stopped stack is never pulled up.
@@ -1963,9 +2145,18 @@ check_socket_or_fail() {
     rc=$?
     case "$rc" in
         0) return 0 ;;
-        1) failed_srv="$srv"; return 0 ;;
-        2) exit 0 ;;
-        *) exit 0 ;;
+        # R-N5 (20261201): record the fault kind + socket identity, so
+        # the G1-01 re-verify below re-tests the SAME check that
+        # failed. Liveness alone must not clear a socket failure.
+        1) failed_srv="$srv"; failed_kind=socket; failed_proto="$proto"; failed_port="$port"; return 0 ;;
+        # O1-4: rc 2 is UNKNOWN (ss missing/failed), never healthy:
+        # record it in probe_unknown and return non-zero so the
+        # caller keeps the failure count instead of clearing it.
+        # The old `exit 0` also aborted the whole probe script here
+        # (this runs in the probe's main shell, not a subshell),
+        # skipping every remaining socket check.
+        2) probe_unknown=1; return 2 ;;
+        *) probe_unknown=1; return 2 ;;
     esac
 }
 # H-04 (Carbon): users_sync removes an inbound from config.json when its
@@ -2313,9 +2504,23 @@ hysteria_official_hop_firewall_ok() {
     # source-restricted (`-s` covers only that source). Filter those
     # out; the second grep reads the whole listing too (no -q), so
     # the R6C8-03 SIGPIPE reasoning still holds.
-    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' >/dev/null; then
+    # G1-08 (20261201): the same applies to interface/destination
+    # scoping: `-i lo` or `-d 127.0.0.1` (v6: `-d ::1`) covers only
+    # loopback, never external hop traffic. A negated `! -i lo` /
+    # `! -d 127.0.0.1` is broad (everything except loopback) and
+    # still counts, so the filter requires a non-`!` predecessor.
+    # r04-N5 (20261201): strip --comment "..." segments before the REDIRECT match and
+    # the filters below: a comment merely mentioning '-i lo' /
+    # '-d 127...' / '-d ::1' (or '! --dport') must not exclude a
+    # real redirect rule. The strip runs before the REDIRECT
+    # match, so the REDIRECT match and both exclusion filters see
+    # comment-free lines.
+    # q05-N1 (20261201): the strip MUST precede the match: a
+    # comment merely mentioning the redirect pattern used to
+    # satisfy it while the real action was ACCEPT.
+    if command -v iptables >/dev/null 2>&1 && _iptables_q iptables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null; then
         if has_ipv6; then
-            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' >/dev/null || return 1
+            command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -t nat -S PREROUTING 2>/dev/null | sed -E 's/--comment "([^"\\]|\\.)*"//g' | grep -E -- "-p udp[[:space:]].*--dport (${start}:${end}|${first_other}:${end}) .*REDIRECT --to-ports ${first}([[:space:]]|$)" | grep -vE -- '! --dport|(^|[[:space:]])-s[[:space:]]' | grep -vE -- '(^|[^![:space:]][[:space:]])-i[[:space:]]+lo([[:space:]]|$)|(^|[^![:space:]][[:space:]])-d[[:space:]]+127\.|(^|[^![:space:]][[:space:]])-d[[:space:]]+::1([[:space:]/]|$)' >/dev/null || return 1
         fi
         return 0
     fi
@@ -2334,7 +2539,7 @@ hysteria_official_hop_firewall_ok() {
         # table still does not count.
         local _nft_need6=0
         has_ipv6 && _nft_need6=1
-        if nft list ruleset 2>/dev/null | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
+        if nft list ruleset 2>/dev/null | sed -E 's/comment "([^"\\]|\\.)*"//g' | awk -v need6="$_nft_need6" -v pat="udp dport (${start}-${end}|${first_other}-${end}).*redirect to :${first}([[:space:]]|$)" '
             BEGIN { depth = 0; fam = ""; tbl = ""; chain = ""; hookok = 0; hit4 = 0; hit6 = 0 }
             /^[[:space:]]*table[[:space:]]/ { fam = $2; tbl = $3 }
             /^[[:space:]]*chain[[:space:]]/ { chain = $2; hookok = 0 }
@@ -2347,9 +2552,12 @@ hysteria_official_hop_firewall_ok() {
             /^[[:space:]]*\}/ { depth--; if (depth == 1) { chain = ""; hookok = 0 } if (depth == 0) { fam = ""; tbl = ""; chain = ""; hookok = 0 } next }
             # R25a-M03: a source-restricted redirect (ip/ip6 saddr) covers
             # only that source, not the whole hop range; it must not count.
+            # G1-08 (20261201): likewise an interface/destination-scoped
+            # redirect (`iif "lo"`, `daddr 127.0.0.1` / `::1`) covers
+            # only loopback and must not count.
             # (A negated dport cannot match `pat`: the range must follow
             # `udp dport ` directly, so `udp dport != ...` never matches.)
-            tolower(chain) == "prerouting" && (tbl == "nat" || tbl ~ /^hysteria_[0-9a-fA-F]+$/) && hookok && $0 ~ pat && $0 !~ /(^|[^A-Za-z0-9_])ip saddr/ && $0 !~ /(^|[^A-Za-z0-9_])ip6 saddr/ {
+            tolower(chain) == "prerouting" && (tbl == "nat" || tbl ~ /^hysteria_[0-9a-fA-F]+$/) && hookok && $0 ~ pat && $0 !~ /(^|[^A-Za-z0-9_])ip saddr/ && $0 !~ /(^|[^A-Za-z0-9_])ip6 saddr/ && $0 !~ /(^|[^A-Za-z0-9_])iif[[:space:]]+("lo"|lo)([[:space:]]|$)/ && $0 !~ /(^|[^A-Za-z0-9_])iifname[[:space:]]+("lo"|lo)([[:space:]]|$)/ && $0 !~ /(^|[^A-Za-z0-9_])daddr[[:space:]]+127\./ && $0 !~ /(^|[^A-Za-z0-9_])daddr[[:space:]]+::1([[:space:]/]|$)/ {
                 if (fam == "ip") hit4 = 1
                 if (fam == "ip6") hit6 = 1
                 if (fam == "inet") {
@@ -2383,7 +2591,21 @@ hysteria_official_hop_firewall_ok() {
 }
 case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
 failed_srv=''
-service_active_owned "$MAIN_SRV" || failed_srv="$MAIN_SRV"
+# R-N5 (20261201): the kind of the first failure, so the G1-01
+# re-verify below re-tests the SAME check that failed instead of only
+# asking whether the service process is alive: socket =
+# check_socket_or_fail (failed_proto/failed_port name the socket),
+# service = service_active_owned, firewall = hop-firewall check.
+# q05-N2 (20261201): every kind re-verifies its own check;
+# liveness alone clears nothing anymore.
+failed_kind=''
+failed_proto=''
+failed_port=''
+# O1-4: set by check_socket_or_fail when a probe outcome is UNKNOWN
+# (ss missing/failed). Unknown is neither healthy nor failed: the
+# healthy-exit below must not clear the failure count for it.
+probe_unknown=''
+service_active_owned "$MAIN_SRV" || { failed_srv="$MAIN_SRV"; failed_kind=service; }
 MAIN_PID=${SERVICE_PID:-}
 HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # H-probe (2026-11-27): Hy2 is a sidecar of xray while its
@@ -2405,7 +2627,7 @@ HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # clears those keys with the unit, but a failed cleanup leaves them
 # stale and the branches would otherwise blame a healthy xray (T5b).
 if [[ "$CORE" == xray ]] && service_is_abox_managed hysteria; then
-    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || failed_srv=hysteria; fi
+    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
 fi
 # H2-probe (2026-11-27): the hop-firewall and HY2_MONITOR_PORT checks
@@ -2420,15 +2642,31 @@ fi
 # key-gated exactly as before.
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
+# q05-N2 (20261201): the Hy2 hop-firewall check, shared by the initial
+# detection below and the R-N5 re-verify in the probe tail. A firewall
+# failure must re-test the RULE, not the process: official impl runs
+# hysteria_official_hop_firewall_ok, manual impl re-runs the -C
+# existence checks (v4, plus v6 when usable). Returns 0 only when the
+# redirect rule(s) are present; any other impl returns 1.
+_probe_hy2_firewall_ok() {
+    if [[ "${HY2_HOP_IMPL:-}" == official ]]; then
+        hysteria_official_hop_firewall_ok
+        return $?
+    elif [[ "${HY2_HOP_IMPL:-}" == manual ]]; then
+        local _redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
+        _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$_redirect_port" 2>/dev/null || return 1
+        if has_ipv6 && ipv6_nat_redirect_usable; then
+            _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$_redirect_port" 2>/dev/null || return 1
+        fi
+        return 0
+    fi
+    return 1
+}
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == official && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" ]]; then
-    hysteria_official_hop_firewall_ok || failed_srv="$HY2_SRV"
+    _probe_hy2_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == manual && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" && -n "${INGRESS_IF:-}" ]]; then
-    redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
-    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
-    if has_ipv6 && ipv6_nat_redirect_usable; then
-        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
-    fi
+    _probe_hy2_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || -z "${XHTTP_PORT:-}" ]] || check_socket_or_fail tcp "$XHTTP_PORT" "$MAIN_PID" "$MAIN_SRV"
@@ -2485,7 +2723,7 @@ if [[ -f "$SCRIPT_DIR/.argo-state" && ! -L "$SCRIPT_DIR/.argo-state" ]] && grep 
     fi
     unset _b6_drift
 fi
-if [[ -z "$failed_srv" ]]; then rm -f "$STATE"; exit 0; fi
+if [[ -z "$failed_srv" ]]; then [[ -z "${probe_unknown:-}" ]] && rm -f "$STATE"; exit 0; fi
 # F-NEW-04/CD: narrow the runtime-guard window. The read-only checks
 # above run without the runtime lock, so a healthy per-minute probe
 # never contends with an interactive session (the occasional
@@ -2521,6 +2759,62 @@ count=$((count+1))
 printf '%s %s\n' "$count" "$last" > "$STATE"
 (( count >= 3 )) || exit 0
 (( now - last >= 600 )) || exit 0
+# G1-01 (20261201): the desired-state read at probe start predates the
+# guard AND the autorecover call above, which can return rc 2 after
+# the operator stopped the service (desired flipped to
+# MANUAL_STOPPED). Re-read the desired state under the guard (same
+# safety-checked read as the R26a-H1 block; keep in sync) and restart
+# only if it is still RUNNING; any other state, or an unreadable or
+# invalid state, yields this round. Also re-verify the fault: a
+# service that came back up meanwhile must not be restarted.
+desired=RUNNING
+if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
+    [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || exit 0
+    [[ "$(stat -c %u:%g "$PAIR_STATE" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r _pair < "$PAIR_STATE" || exit 0
+    [[ "$_pair" == *'|'* ]] || exit 0
+    desired=${_pair%%|*}
+    _pair_period=${_pair#*|}
+    if [[ -n "$_pair_period" && ! "$_pair_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then exit 0; fi
+    case "$desired" in RUNNING|TRAFFIC_BLOCKED|MANUAL_STOPPED|MAINTENANCE) ;; *) exit 0 ;; esac
+elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
+    [[ -r "$DESIRED" && -f "$DESIRED" && ! -L "$DESIRED" ]] || exit 0
+    [[ "$(stat -c %u:%g "$DESIRED" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$DESIRED" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r desired < "$DESIRED" || exit 0
+fi
+[[ "$desired" == RUNNING ]] || exit 0
+# R-N5 (20261201): re-verify the SAME check that failed. A socket
+# failure must re-test the listen socket (against the service's
+# current pid, so a service restarted elsewhere is recognised);
+# liveness alone used to clear the count forever while the port
+# stayed silent. Socket re-test rc 2 (ss failed) keeps the count and
+# yields this round; rc 1 (still not listening) falls through to the
+# restart below.
+# q05-N2 (20261201): every kind re-verifies its own check now;
+# liveness alone clears nothing. firewall = the Hy2 hop redirect
+# rule(s) (official or manual impl, via _probe_hy2_firewall_ok);
+# service = the service being active again, which IS that kind's
+# check. Any other kind falls through to the restart below instead
+# of clearing the count on a live process.
+if [[ "${failed_kind:-}" == socket ]]; then
+    if service_active_owned "$failed_srv"; then
+        socket_owned_by_pid "${failed_proto:-}" "${failed_port:-}" "${SERVICE_PID:-}"
+        _rsock_rc=$?
+        case "$_rsock_rc" in
+            0) printf '0 %s\n' "$now" > "$STATE"; exit 0 ;;
+            1) : ;;
+            *) exit 0 ;;
+        esac
+    fi
+elif [[ "${failed_kind:-}" == firewall ]]; then
+    if service_active_owned "$failed_srv" && _probe_hy2_firewall_ok; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+elif [[ "${failed_kind:-}" == service ]]; then
+    if service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+fi
 if restart_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; else printf '%s %s\n' "$count" "$now" > "$STATE"; fi
 # F3: orphan diagnostic (read-only report; never rebuilds). Runs only
 # after the failure-count (>=3) and 600s gates above, so a transient
@@ -2865,9 +3159,143 @@ except Exception:
     raise
 PY_GEO_MANIFEST_INVALIDATE
 }
+# G1-05 (20261201): remove the transaction log by atomic move-away
+# first, then delete the renamed copy. A kill during a bare `rm -rf`
+# can leave a (partial) txn dir behind, and the next run would roll
+# the committed update back to the pre-state. mv within one directory
+# is atomic, so the renamed dir is invisible to the startup recovery
+# check even if the delete is interrupted.
+_geo_remove_transaction() {
+    local _gone="$GEO_DIR/.A-Box-geo-transaction.done-$$"
+    [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]] || return 0
+    if mv -- "$GEO_TXN" "$_gone" 2>/dev/null; then
+        rm -rf -- "$_gone" || true
+        return 0
+    fi
+    rm -rf -- "$GEO_TXN"
+}
+# G1-05 (20261201): quarantine an unusable txn dir (atomic rename out
+# of the way) instead of leaving it in place: a partial txn left behind
+# makes every later run fail identically (permanent block). The
+# quarantined copy keeps the evidence for the operator.
+_geo_quarantine_transaction() {
+    local _q="$GEO_DIR/.A-Box-geo-transaction.quarantined-$(date +%s)-$$"
+    [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]] || return 0
+    mv -- "$GEO_TXN" "$_q"
+}
+# G1-05 (20261201): is the leftover txn stale, i.e. did the update it
+# records commit after the txn was staged? The commit point is
+# update_geo_ownership: it re-hashes the LIVE files into the manifest
+# AFTER the file moves and the restart, and only then is the txn dir
+# removed. So the current manifest's geo rows differ from the txn's
+# manifest.old geo rows exactly when the update committed, and a stale
+# txn must be discarded, never restored: restoring would roll a
+# committed update back to the pre-state.
+# rc: 0 = not stale (restore), 3 = stale (discard), 2 = cannot tell
+# (fail closed: quarantine, do not restore). R-N6 (20261201): the
+# committed code is 3, not 1: an uncaught interpreter exception
+# (UnicodeDecodeError, OSError, ...) used to exit 1 and was misread
+# as "committed", discarding an uncommitted txn without rollback.
+# Any exception, and any other exit code, now lands on 2 / the
+# caller's quarantine path; SystemExit is a BaseException, so it
+# propagates through the except-Exception guard untouched.
+_geo_txn_stale_check() {
+    local _had_manifest="$1" _snap="${2:-}"
+    python3 -I - "$ABOX_CORE_OWNERSHIP" "$_had_manifest" "$_snap" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_TXN_STALE'
+import os, stat, sys
+manifest, had, snap, *targets = sys.argv[1:]
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+targets = set(targets)
+def _geo_rows(path, required):
+    if not os.path.lexists(path):
+        if required:
+            raise SystemExit(2)
+        return [], False
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0 or st.st_mode & 0o077 or st.st_size > MAX_MANIFEST_BYTES:
+        raise SystemExit(2)
+    rows = []
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            if '\x00' in line:
+                raise SystemExit(2)
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) != 4 or parts[0] not in {'F', 'D'} or not parts[2].startswith('/'):
+                raise SystemExit(2)
+            rows.append(parts)
+    if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
+        raise SystemExit(2)
+    return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
+def _decide():
+    if had == '1':
+        snap_rows, _ = _geo_rows(snap, True)
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        if not cur_exists:
+            return 2
+        return 0 if sorted(cur_rows) == sorted(snap_rows) else 3
+    if had == '0':
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        return 3 if cur_exists and cur_rows else 0
+    return 2
+try:
+    raise SystemExit(_decide())
+except Exception:
+    # Uncaught error while reading/parsing (UnicodeDecodeError,
+    # OSError, ...): undecidable, never "committed".
+    raise SystemExit(2)
+PY_GEO_TXN_STALE
+}
 restore_geo_transaction() {
-    local base="$GEO_DIR" txn="$GEO_TXN" name had stage _mhad
+    local base="$GEO_DIR" txn="$GEO_TXN" name had stage _mhad _stale_rc _pre_ok
     [[ -d "$txn" && ! -L "$txn" && "$(stat -c %u:%g "$txn" 2>/dev/null)" == 0:0 ]] || return 1
+    # G1-05 (20261201): staleness first. A leftover txn whose update
+    # already committed must be discarded, not restored (see
+    # _geo_txn_stale_check). No manifest snapshot was recorded (legacy
+    # txn): fall through to the preflight below (legacy path restores
+    # the files and invalidates the geo rows).
+    if [[ -f "$txn/had_manifest" && ! -L "$txn/had_manifest" ]]; then
+        _mhad=$(cat "$txn/had_manifest" 2>/dev/null) || { _geo_quarantine_transaction || true; return 1; }
+        _geo_txn_stale_check "$_mhad" "$txn/manifest.old"; _stale_rc=$?
+        case "$_stale_rc" in
+            0) : ;;
+            3) return 2 ;;
+            *) _geo_quarantine_transaction || true; return 1 ;;
+        esac
+    fi
+    # G1-05 (20261201): preflight BEFORE any mutation. The old code
+    # restored geoip first and returned 1 on a missing geosite
+    # snapshot, leaving mixed versions and the txn dir in place (every
+    # later run failed identically). Verify every recorded snapshot
+    # exists and every live target is restorable first; on any gap,
+    # quarantine the txn and fail without touching the live files.
+    _pre_ok=1
+    for name in geoip geosite; do
+        had=$(cat "$txn/had_$name" 2>/dev/null) || { _pre_ok=0; continue; }
+        case "$had" in
+            1)
+                [[ -f "$txn/$name.old" && ! -L "$txn/$name.old" ]] || _pre_ok=0
+                [[ ( ! -e "$base/$name.dat" || -f "$base/$name.dat" ) && ! -L "$base/$name.dat" ]] || _pre_ok=0
+                ;;
+            0) : ;;
+            2)
+                link_target=$(cat "$txn/$name.link" 2>/dev/null) || { _pre_ok=0; continue; }
+                [[ -n "$link_target" ]] || _pre_ok=0
+                ;;
+            *) _pre_ok=0 ;;
+        esac
+    done
+    if [[ -f "$txn/had_manifest" && ! -L "$txn/had_manifest" ]]; then
+        _mhad=$(cat "$txn/had_manifest" 2>/dev/null) || _pre_ok=0
+        case "$_mhad" in
+            1)
+                [[ -f "$txn/manifest.old" && ! -L "$txn/manifest.old" ]] || _pre_ok=0
+                [[ ! -L "$ABOX_CORE_OWNERSHIP" ]] || _pre_ok=0
+                ;;
+            0) : ;;
+            *) _pre_ok=0 ;;
+        esac
+    fi
+    if (( _pre_ok == 0 )); then _geo_quarantine_transaction || true; return 1; fi
     for name in geoip geosite; do
         had=$(cat "$txn/had_$name" 2>/dev/null) || return 1
         case "$had" in
@@ -2983,7 +3411,17 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
             fi
         fi
     fi
-    restore_geo_transaction || { exec 10>&-; exit 1; }
+    # G1-05 (20261201): rc 2 = stale txn (the recorded update already
+    # committed): nothing to roll back, but the recovery restart below
+    # still runs (it flushes data the interrupted run may have loaded)
+    # and the txn dir is removed. Any other failure quarantines the
+    # txn inside restore_geo_transaction, so the next run is not
+    # blocked; this run exits without touching the live files.
+    restore_geo_transaction; _grc=$?
+    case "$_grc" in
+        0|2) ;;
+        *) exec 10>&-; exit 1 ;;
+    esac
     # A restart here only flushes data the interrupted run may have loaded
     # into memory; it must never revive a service meant to stay down.
     if [[ "$desired" == RUNNING ]]; then
@@ -2997,7 +3435,7 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     # restart has succeeded (or was correctly skipped because the
     # service must stay stopped). A failed restart above exits with
     # the log intact, so the next run can retry the recovery.
-    rm -rf -- "$GEO_TXN" || { exec 10>&-; exit 1; }
+    _geo_remove_transaction || { exec 10>&-; exit 1; }
     exec 10>&-
 fi
 desired=RUNNING
@@ -3187,7 +3625,7 @@ if ! update_geo_ownership; then
     if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
     exit 1
 fi
-rm -rf -- "$GEO_TXN" || exit 1
+_geo_remove_transaction || exit 1
 EOF_GEO
     if [[ "${INIT_SYS:-}" == systemd ]]; then
         sed -i "s|^INIT_SYS_EXPECTED=.*|INIT_SYS_EXPECTED='systemd'|" "$ABOX_DIR/geo_update.sh" || die "$(tr_msg gu_mark)"

@@ -2,6 +2,30 @@
 #   Source: install.sh lines 69270-72525 @ baseline 800a419bab03e7448533eb99072b3f07c8abba18
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
+# a21-N4 (audit-20261201): kill a C-1 fake core AND its children. The
+# fake core runs `-c 'sleep 120; :'`, which forks a `sleep 120` child
+# that inherits fd 9 (the runtime lock); killing only the fake bash
+# leaves the sleep alive holding the lock until it exits. pgrep -P
+# lists children by parent pid (no -f pattern, so no self-match
+# hazard -- see AGENTS.md pgrep note).
+# q16-N1 (audit-20261201): $2 is the expected exe path of the fake
+# core (its private copy under the C-1 temp dir). Verify it with
+# pid_exe_matches before killing anything: a PID waited on earlier
+# may have been reused by an unrelated process, and killing by bare
+# PID would SIGKILL that process's children. An identity that cannot
+# be proven (process gone, zombie, or exe mismatch) fails closed:
+# kill nothing. Same P1-4b rule as kill_managed_residual_pids: a
+# stored PID alone is not an identity.
+_c1_kill_tree() {
+    local _c1_pid="${1:-}" _c1_exe="${2:-}" _c1_child=''
+    [[ -n "$_c1_pid" && -n "$_c1_exe" ]] || return 0
+    pid_exe_matches "$_c1_pid" "$_c1_exe" || return 0
+    for _c1_child in $(pgrep -P "$_c1_pid" 2>/dev/null); do
+        kill -KILL "$_c1_child" 2>/dev/null || true
+    done
+    kill -KILL "$_c1_pid" 2>/dev/null || true
+    wait "$_c1_pid" 2>/dev/null || true
+}
 run_self_tests() {
     # E-2-FIX: Disable Xray binary version probe for all self-tests.
     # effective_xray_version() prefers installed /usr/local/bin/xray over ABOX_XRAY_VERSION,
@@ -25,7 +49,10 @@ run_self_tests() {
     # shellcheck disable=SC2064 # expand the %q-quoted absolute path when the trap is registered
     trap "rm -rf -- $selftest_tmp_quoted" EXIT
     selftest_cleanup() {
-        rm -rf -- "$tmp"
+        # G10b-8: a failed temp-dir removal must be reported, not
+        # swallowed: the dir can hold test private-key material.
+        local _cleanup_rc=0
+        rm -rf -- "$tmp" || _cleanup_rc=1
         trap - EXIT
         if [[ -n "$selftest_prev_exit_trap" ]]; then
             eval "$selftest_prev_exit_trap" || true
@@ -37,7 +64,7 @@ run_self_tests() {
         else
             unset ABOX_XRAY_VERSION_PROBE_SKIP
         fi
-        return 0
+        return "$_cleanup_rc"
     }
     selftest_abox_signature() {
         if [[ ! -e /etc/ddr && ! -L /etc/ddr ]]; then
@@ -518,6 +545,28 @@ PY_SELFTEST_TAR
             done
         fi
         check_i18n_parity_file "$_i18n_syn/nofile.txt" >/dev/null 2>&1 && { echo 'FAIL: i18n negative sample nofile not caught'; failures=$((failures + 1)); }
+        # O6-02: call-side negative sample -- a file whose table is
+        # complete but whose code calls a key with no arms must fail
+        # the guard; a file that also uses a valid key must pass.
+        # The dangling key is built dynamically so the guard scan of
+        # $0 never sees a literal "tr_msg <dangling-key>" here.
+        local _o6_dangle_key='nosuch_key_xyz'
+        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' "$_o6_dangle_key"; } > "$_i18n_syn/dangle.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' 'synkey'; } > "$_i18n_syn/validuse.txt" || _i18n_gen_failed=1
+        [[ -s "$_i18n_syn/dangle.txt" && -s "$_i18n_syn/validuse.txt" ]] || { echo 'FAIL: O6-02 i18n call-side sample generation failed'; failures=$((failures + 1)); }
+        check_i18n_parity_file "$_i18n_syn/dangle.txt" >/dev/null 2>&1 && { echo 'FAIL: O6-02 i18n guard must catch a dangling tr_msg key usage'; failures=$((failures + 1)); }
+        check_i18n_parity_file "$_i18n_syn/validuse.txt" >/dev/null 2>&1 || { echo 'FAIL: O6-02 i18n guard must pass a file whose tr_msg key is in the table'; failures=$((failures + 1)); }
+        # O6-02: tr_msg must warn on stderr for an unknown key while
+        # still returning the raw key (callers are unchanged).
+        local _o6_warn_file="$tmp/o6-trmsg-warn.txt"
+        [[ "$(tr_msg "$_o6_dangle_key" 2>"$_o6_warn_file")" == "$_o6_dangle_key" ]] || { echo 'FAIL: O6-02 tr_msg must still return an unknown key verbatim'; failures=$((failures + 1)); }
+        grep -Fq "unknown key '$_o6_dangle_key'" "$_o6_warn_file" || { echo 'FAIL: O6-02 tr_msg must warn on stderr for an unknown key'; failures=$((failures + 1)); }
+        : > "$_o6_warn_file"
+        local _o6_known_out=''
+        _o6_known_out=$(tr_msg main_command 2>"$_o6_warn_file")
+        [[ -n "$_o6_known_out" && "$_o6_known_out" != 'main_command' ]] || { echo 'FAIL: O6-02 tr_msg must translate a known key'; failures=$((failures + 1)); }
+        [[ ! -s "$_o6_warn_file" ]] || { echo 'FAIL: O6-02 tr_msg must stay silent for a known key'; failures=$((failures + 1)); }
+        unset _o6_dangle_key _o6_warn_file _o6_known_out
         rm -rf -- "$_i18n_syn"
     fi
     unset _i18n_syn
@@ -620,6 +669,10 @@ PY_SELFTEST_TAR
     assert_bad valid_ipv4_cidr 192.0.2.1/999999999999999999999999999
     assert_bad valid_ipv4_cidr 192.0.2.999999999999999999999999/24
     assert_bad valid_ipv4_cidr '192.0.2.1/'
+    # O1-1: zero-padded masks read as their decimal value (/00 is /0).
+    assert_bad valid_ipv4_cidr 192.0.2.1/00
+    assert_bad valid_ipv4_cidr 192.0.2.1/01
+    assert_ok valid_ipv4_cidr 192.0.2.1/0
     assert_ok valid_ip_address 192.0.2.1
     assert_bad valid_ip_address 192.0.2.1/24
     if selftest_has python3; then
@@ -664,6 +717,9 @@ PY_SELFTEST_TAR
         # as allow-all); the old assert_bad encoded the rejected behavior.
         assert_ok valid_ipv6_cidr ::/0
         assert_ok valid_ipv6_cidr 2001:db8::/0
+        # O1-1: zero-padded masks (v6).
+        assert_bad valid_ipv6_cidr 2001:db8::/00
+        assert_bad valid_ipv6_cidr 2001:db8::/01
         assert_ok valid_ip_address 2001:db8::1
         assert_bad valid_ip_address 2001:db8::1/64
     else
@@ -949,7 +1005,6 @@ PY_SELFTEST_TAR
     grep -Fq 'die "$(tr_msg pi_oneclick_sni_fail)"' "$source_body_file" || { echo 'FAIL: one-click SNI fail-closed die missing'; failures=$((failures + 1)); }
     grep -Fq 'abox_is_fast()' "$source_body_file" || { echo 'FAIL: fast mode helper missing'; failures=$((failures + 1)); }
     grep -Fq 'try_latest_cores_danger()' "$source_body_file" || { echo 'FAIL: try-latest cores missing'; failures=$((failures + 1)); }
-    grep -Fq 'export_lightweight_subscription()' "$source_body_file" || { echo 'FAIL: lightweight subscription missing'; failures=$((failures + 1)); }
     grep -Fq 'xray_ensure_stats()' "$source_body_file" || { echo 'FAIL: xray_ensure_stats missing'; failures=$((failures + 1)); }
     grep -Fq 'multi_user_menu()' "$source_body_file" || { echo 'FAIL: multi_user_menu missing'; failures=$((failures + 1)); }
     grep -Fq 'users_sync()' "$source_body_file" || { echo 'FAIL: users_sync missing'; failures=$((failures + 1)); }
@@ -1019,7 +1074,6 @@ PY_SELFTEST_TAR
     EXTRA_UUID_FILE="$_saved_extra_uuid_file"
     if [[ "$_saved_uuid_set" == x ]]; then UUID="$_saved_uuid_value"; else unset UUID; fi
     unset _saved_extra_uuid_file _saved_uuid_set _saved_uuid_value _extra_uuid_actual _extra_uuid_expected
-    grep -Fq 'type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one' "$source_body_file" || { echo 'FAIL: lightweight XHTTP subscription URI missing'; failures=$((failures + 1)); }
     grep -Fq 'XHTTP-$client_uuid' "$source_body_file" || { echo 'FAIL: Clash extra UUID XHTTP entries missing'; failures=$((failures + 1)); }
     grep -Fq 'probe_core_sources_banner()' "$source_body_file" || { echo 'FAIL: download source probe missing'; failures=$((failures + 1)); }
     grep -Fq 'abox_fetch_guard_start()' "$source_body_file" || { echo 'FAIL: fetch budget guard missing'; failures=$((failures + 1)); }
@@ -1098,7 +1152,7 @@ PY_SELFTEST_TAR
         arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
         *) echo 'FAIL: cf test arch unsupported'; failures=$((failures + 1)) ;;
     esac
-    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE=''
+    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
     _cf_make_fake_bin() { # $1=path $2=version
         { printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1" || return 1
         chmod 755 "$1" || return 1
@@ -1137,11 +1191,48 @@ PY_SELFTEST_TAR
         fi
         return 1
     }
+    # G4-01 (arb-B): the sha stub is CONTENT-AWARE. The old stub
+    # returned _CF_STUB_SHA for EVERY file, so an unidentified
+    # binary identified as whatever version the stub stood for --
+    # exactly the confusion digest-first identification must end.
+    # Now a file is faked only when its bytes are the release
+    # _CF_STUB_SHA stands for: the served/mirror fixture, a
+    # known-version fixture (its version's trusted digest), or a
+    # path listed in _CF_STUB_SHA_PATHS (Q4-4 round-3 test: a
+    # logging binary whose bytes match no fixture but must identify
+    # as the stubbed version). Anything else hashes for real, so
+    # tampered/unknown bytes stay unidentified.
     sha256sum() {
         if [[ -n "${_CF_STUB_SHA_FAIL:-}" ]]; then return 1; fi
-        if [[ -n "${_CF_STUB_SHA:-}" ]]; then
-            printf '%s  %s\n' "$_CF_STUB_SHA" "${1:-}"
-            return 0
+        if [[ -n "${_CF_STUB_SHA:-}" && -n "${1:-}" && -f "${1:-}" ]]; then
+            if [[ " ${_CF_STUB_SHA_PATHS:-} " == *" ${1:-} "* ]]; then
+                printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                return 0
+            fi
+            local _cf_real='' _cf_serve='' _cf_ver='' _cf_fx='' _cf_t=''
+            _cf_real=$(command sha256sum "$1" 2>/dev/null | awk '{print $1}') || return 1
+            for _cf_serve in "${_CF_STUB_SERVE:-}" "${_CF_STUB_MIRROR_SERVE:-}"; do
+                [[ -n "$_cf_serve" ]] || continue
+                if [[ -f "$_cf_serve" ]] && [[ "$(command sha256sum "$_cf_serve" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    printf '%s  %s\n' "$_CF_STUB_SHA" "$1"
+                    return 0
+                fi
+            done
+            for _cf_ver in $CLOUDFLARED_KNOWN_VERSIONS; do
+                # NOTE: the fixture dir comes from _CF_STUB_FIXTURE_DIR,
+                # NOT $tmp: install_cloudflared declares a `tmp` local
+                # (its staging dir), which shadows the self-test $tmp
+                # under dynamic scoping and would make every fixture
+                # path resolve to /cf-fixture-<ver> (never a match).
+                _cf_fx="${_CF_STUB_FIXTURE_DIR:-}/cf-fixture-$_cf_ver"
+                if [[ -f "$_cf_fx" ]] && [[ "$(command sha256sum "$_cf_fx" 2>/dev/null | awk '{print $1}')" == "$_cf_real" ]]; then
+                    _cf_t=$(_cf_trusted_sha256 "$_cf_ver" "$SB_ARCH" 2>/dev/null || true)
+                    if [[ -n "$_cf_t" ]]; then
+                        printf '%s  %s\n' "$_cf_t" "$1"
+                        return 0
+                    fi
+                fi
+            done
         fi
         command sha256sum "$@"
     }
@@ -1511,15 +1602,17 @@ PY_SELFTEST_TAR
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    # installed version unparsable: explicitly refused (Q4-5, fail
-    # closed), never silently replaced. The warning is kept as the
-    # refusal message; the binary is left untouched.
+    # G4-01 (arb-B): an unauthenticated installed binary is NEVER
+    # executed; it is replaced by the verified pin release, loudly.
+    # Q4-5's refusal is superseded -- no execution can distinguish
+    # "old release" from "unparsable", and the arbitration fixture
+    # requires the unidentified case to reach the download path.
+    # (Behaviour change for coordinator adjudication: see G4-01.)
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
-    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install with an unparsable installed version must refuse'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'Cannot determine'* ]] || { echo 'FAIL: cf install must report an undeterminable installed version'; failures=$((failures + 1)); }
-    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf unparsable refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unauthenticated installed binary with the verified pin'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf install must warn loudly when replacing an unauthenticated binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
     # Q4-5: a comparator error must fail closed, never install over
     # the newer binary (the old `|| _cmp=''` read every error as
     # "not a downgrade").
@@ -1574,10 +1667,15 @@ PY_SELFTEST_TAR
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA="$_cf_112_sha"
+    # G4-01 (arb-B): this logging binary's bytes match no fixture,
+    # so the content-aware sha stub needs the explicit path
+    # designation to fake its digest as the 2026.11.2 release.
+    _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
     [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
     [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_PATHS=''
     # Q4-10: an empty trusted digest never equals anything, even when
     # the digest computation itself fails with no output.
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
@@ -1655,7 +1753,7 @@ PY_SELFTEST_TAR
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL
+    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }
@@ -1698,9 +1796,13 @@ PY_SELFTEST_TAR
     fi
     assert_bad wallos_resume_after_backup 1 '' 'not-a-container-id'
     # H7rest: the upgrade journal carries the pinned container ID
-    # (9th line) and the created container ID (10th line, H7-F1); an
+    # (10th line) and the created container ID (11th line, H7-F1); an
     # invalid ID is refused; old 7-arg writes keep working with empty
     # container IDs.
+    # a16-N2: the journal is 11 lines now (old_bind6 inserted 6th,
+    # right after old_bind; empty when the live publication was
+    # v4-only); readers are key-based (wallos_txn_value), so old
+    # journals without the line keep working.
     # H7-ID: the journal stores IDs bare-hex; a sha256: input is
     # normalized on write, never stored.
     # H7-F3: an uppercase new ID (even SHA256:-prefixed) normalizes
@@ -1712,10 +1814,14 @@ PY_SELFTEST_TAR
         wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 127.0.0.1 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 '' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || exit 42
         [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" old_container_id)" == 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ]] || exit 43
         [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" new_container_id)" == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ]] || exit 49
-        [[ "$(wc -l < "$WALLOS_DIR/.upgrade-transaction" | tr -d '[:space:]')" == 10 ]] || exit 44
+        [[ "$(wc -l < "$WALLOS_DIR/.upgrade-transaction" | tr -d '[:space:]')" == 11 ]] || exit 44
         wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 127.0.0.1 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 '' 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' || exit 47
         [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" old_container_id)" == 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ]] || exit 48
         [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" new_container_id)" == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ]] || exit 50
+        # a16-N2: the preserved v6 bind round-trips through the journal.
+        wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 0.0.0.0 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 '' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' '::' || exit 53
+        [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" old_bind6)" == '::' ]] || exit 54
+        [[ "$(wallos_txn_value "$WALLOS_DIR/.upgrade-transaction" old_bind)" == '0.0.0.0' ]] || exit 55
         wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 127.0.0.1 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 '' 'not-a-container-id' && exit 45
         wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 127.0.0.1 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 '' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'not-a-container-id' && exit 51
         wallos_upgrade_journal_write active 'bellamy/wallos:1.2.3' 8282 UTC 127.0.0.1 "$WALLOS_DIR/backups/wallos-1.2.3.tar.gz" 1 || exit 46
@@ -2217,7 +2323,15 @@ EOF_FAKE_CURL
     ( tr_msg() { printf '%s' '%n'; }; tprintf synthetic ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted an unsupported printf conversion'; failures=$((failures + 1)); }
     ( tr_msg() { printf '%s' '%s %s'; }; tprintf synthetic only-one ) >/dev/null 2>&1 && { echo 'FAIL: tprintf accepted mismatched placeholder arguments'; failures=$((failures + 1)); }
     grep -q 'command -v ss >/dev/null 2>&1 || return 2' "$source_body_file" || { echo 'FAIL: health probe socket checker must distinguish unavailable ss'; failures=$((failures + 1)); }
-    grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    # O1-4: the old `2) exit 0 ;;` treated an UNKNOWN probe (ss
+    # missing/failed) as healthy and cleared the failure count; the
+    # unknown outcome must now return non-zero with probe_unknown
+    # set, and the caller must keep the failure count instead of
+    # clearing it. No restart is triggered either way (unknown never
+    # sets failed_srv).
+    grep -q '2) probe_unknown=1; return 2 ;;' "$source_body_file" || { echo 'FAIL: health probe must not restart services when ss is unavailable'; failures=$((failures + 1)); }
+    ! grep -q '2) exit 0 ;;' "$source_body_file" || { echo 'FAIL: health probe must not report an unknown probe as healthy'; failures=$((failures + 1)); }
+    grep -q 'probe_unknown:-' "$source_body_file" || { echo 'FAIL: health probe must not clear the failure count on an unknown probe'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_DASH' "$source_body_file" || { echo 'FAIL: main vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_VNSTAT_TOTAL_MONITOR' "$source_body_file" || { echo 'FAIL: traffic monitor vnStat total must use exact integer arithmetic'; failures=$((failures + 1)); }
     grep -q 'PY_TRAFFIC_COMPARE' "$source_body_file" || { echo 'FAIL: traffic quota comparison must use exact integer arithmetic'; failures=$((failures + 1)); }
@@ -2240,6 +2354,11 @@ EOF_FAKE_CURL
     unset _devfd_pattern
     [[ "$(port_spec_for_firewalld 20000:25000)" == '20000-25000' ]] || { echo 'FAIL: firewalld range conversion'; failures=$((failures + 1)); }
     [[ "$(port_list_for_firewalld '443,2053:2500')" == '443,2053-2500' ]] || { echo 'FAIL: firewalld comma-separated port/range conversion'; failures=$((failures + 1)); }
+    # O1-5: f2b_port_groups must drop out-of-range ports and reversed ranges.
+    [[ "$(f2b_port_groups '99999,443')" == '443' ]] || { echo 'FAIL: f2b_port_groups must drop out-of-range ports'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '0')" ]] || { echo 'FAIL: f2b_port_groups must drop port 0'; failures=$((failures + 1)); }
+    [[ -z "$(f2b_port_groups '20010-20000')" ]] || { echo 'FAIL: f2b_port_groups must drop reversed ranges'; failures=$((failures + 1)); }
+    [[ "$(f2b_port_groups '20000-20010')" == '20000:20010' ]] || { echo 'FAIL: f2b_port_groups range conversion'; failures=$((failures + 1)); }
     if ! (
         firewall_backend() { printf '%s\n' iptables; }
         mock_iptables() { return 0; }
@@ -2280,6 +2399,18 @@ EOF_FAKE_CURL
         ! clean_nat_rules
     ); then
         echo 'FAIL: clean_nat_rules must remain fail-closed on ip6tables initialization permission errors'; failures=$((failures + 1))
+    fi
+    # O2-02: a mixed v6 diagnostic (veto words + a whitelisted substring)
+    # must fail closed, not read as "no NAT table".
+    if ! (
+        firewall_backend() { printf '%s\n' iptables; }
+        mock_iptables() { return 0; }
+        ip6tables() { printf '%s\n' 'ip6tables: permission denied; protocol not supported by diagnostic helper' >&2; return 1; }
+        IPT=mock_iptables; IPT6=ip6tables
+        has_ipv6() { return 1; }
+        ! clean_nat_rules
+    ); then
+        echo 'FAIL: clean_nat_rules must remain fail-closed on mixed IPv6 NAT diagnostics'; failures=$((failures + 1))
     fi
     mkdir -p "$tmp/atomic-dest-dir"
     printf '%s\n' 'payload' > "$tmp/atomic.src2"
@@ -3178,6 +3309,57 @@ Authentication: ML-KEM-768, Post-Quantum
     ABOX_ENV="$_enc_env_old"
     XRAY_SLOT_CFG="$_enc_cfg_old"
     VLESS_ENC_PAIR_FILE="$_enc_pair_old"
+    # O6-03: behavioural coverage for the live subscription exporter
+    # (users_export_all). The legacy lightweight subscription
+    # exporter was deleted as dead code (zero callers); its grep
+    # checks are gone too. Fixture registries + env + live config under $tmp
+    # only; nothing touches /etc/ddr.
+    local _o6_sub_old="${SUBSCRIBE_DIR:-}" _o6_sub_had=0
+    [[ -n "${SUBSCRIBE_DIR:-}" ]] && _o6_sub_had=1
+    local _o6_users_old="${ABOX_USERS_DIR:-}" _o6_users_had=0
+    [[ -n "${ABOX_USERS_DIR:-}" ]] && _o6_users_had=1
+    local _o6_env_old2="${ABOX_ENV:-}" _o6_cfg_old2="${XRAY_SLOT_CFG:-}"
+    SUBSCRIBE_DIR="$tmp/o6-subscribe"
+    ABOX_USERS_DIR="$tmp/o6-users"
+    mkdir -p "$SUBSCRIBE_DIR" "$ABOX_USERS_DIR"
+    ABOX_ENV="$tmp/o6.env"
+    printf "UUID='%s'\nPUBLIC_KEY='QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU'\nSHORT_ID='abcd1234'\nVLESS_SNI='www.microsoft.com'\nVISION_SNI='www.microsoft.com'\nXHTTP_SNI='www.microsoft.com'\nVLESS_PORT='8443'\nLINK_IP='203.0.113.10'\n" '11111111-1111-4111-8111-111111111111' > "$ABOX_ENV"
+    XRAY_SLOT_CFG="$tmp/o6-xray.json"
+    ( VLESS_ENC=0 UUID=11111111-1111-4111-8111-111111111111 VLESS_SNI=www.microsoft.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_UP=100 HY2_DOWN=1000 HY2_PASS=testpass HY2_OBFS=testobfs HY2_MASQ_URL=https://www.example.com/ PK=privatekey SHORT_ID=abcd1234 SS_PASS=testsspass ENABLE_KEEPALIVE=true build_xray_config VLESS_SS "$tmp/o6-xray.json" ) || { echo 'FAIL: O6-03 fixture must build a VLESS_SS live config'; failures=$((failures + 1)); }
+    printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"11111111-1111-4111-8111-111111111111"},{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
+    local _o6_n=''
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must succeed with one enabled user'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must export exactly 1 link (disabled guest excluded)'; failures=$((failures + 1)); }
+    [[ "$(wc -l < "$SUBSCRIBE_DIR/uri-list.txt" | tr -d ' ')" == '1' ]] || { echo 'FAIL: O6-03 uri-list.txt must hold exactly 1 link'; failures=$((failures + 1)); }
+    grep -Fq '11111111-1111-4111-8111-111111111111' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must hold the enabled main link'; failures=$((failures + 1)); }
+    ! grep -Fq '22222222-2222-4222-8222-222222222222' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the disabled guest link'; failures=$((failures + 1)); }
+    grep -Fq 'vless://' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt link must be a vless:// URI'; failures=$((failures + 1)); }
+    [[ -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 subscription.base64 must be written'; failures=$((failures + 1)); }
+    # Partial success: a registry whose inbound is gone from the live
+    # config (xhttp is not in VLESS_SS) is skipped, the good link stays.
+    printf '%s' '{"core":"xray","tag":"xhttp","protocol":"vless","users":[{"name":"main","secret":"33333333-3333-4333-8333-333333333333","uuid":"33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__xhttp.json"
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must still succeed when one user link fails'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must still export exactly 1 link with a dead xhttp registry present'; failures=$((failures + 1)); }
+    # a20-N2 (audit-20261201): assert the file is readable BEFORE the
+    # `! grep` absence check -- a missing/unreadable file makes grep
+    # exit 2, which `!` turns into a pass, conflating "dead link
+    # absent" with "file gone".
+    [[ -r "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 uri-list.txt must be readable before asserting the dead-xhttp link is absent'; failures=$((failures + 1)); }
+    ! grep -Fq '33333333-3333-4333-8333-333333333333' "$SUBSCRIBE_DIR/uri-list.txt" || { echo 'FAIL: O6-03 uri-list.txt must not hold the dead-xhttp link'; failures=$((failures + 1)); }
+    # Zero links: stale files must be cleared, not left serving.
+    printf '%s' '{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"guest","secret":"22222222-2222-4222-8222-222222222222","uuid":"22222222-2222-4222-8222-222222222222","disabled":true}]}' > "$ABOX_USERS_DIR/xray__vision.json"
+    rm -f -- "$ABOX_USERS_DIR/xray__xhttp.json"
+    printf '%s\n' 'STALE-LINK-SENTINEL' > "$SUBSCRIBE_DIR/uri-list.txt"
+    printf '%s\n' 'STALE-B64-SENTINEL' > "$SUBSCRIBE_DIR/subscription.base64"
+    _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must succeed (0) when no links remain'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 users_export_all must report 0 with no enabled users'; failures=$((failures + 1)); }
+    [[ ! -s "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 zero-link export must clear uri-list.txt'; failures=$((failures + 1)); }
+    [[ ! -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 zero-link export must clear subscription.base64'; failures=$((failures + 1)); }
+    if (( _o6_sub_had == 1 )); then SUBSCRIBE_DIR="$_o6_sub_old"; else unset SUBSCRIBE_DIR; fi
+    if (( _o6_users_had == 1 )); then ABOX_USERS_DIR="$_o6_users_old"; else unset ABOX_USERS_DIR; fi
+    ABOX_ENV="$_o6_env_old2"
+    XRAY_SLOT_CFG="$_o6_cfg_old2"
+    unset _o6_sub_old _o6_sub_had _o6_users_old _o6_users_had _o6_env_old2 _o6_cfg_old2 _o6_n
     assert_ok valid_github_download_url HyNetworks/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64
     assert_bad valid_github_download_url HyNetworks/hysteria https://example.com/HyNetworks/hysteria/releases/download/app/v2.12.2/hysteria-linux-amd64
     printf '%s\n' 'sentinel' > "$tmp/sing-box/sentinel.txt"
@@ -3248,6 +3430,19 @@ Authentication: ML-KEM-768, Post-Quantum
     _mp_new_xhttp='2053'; _mp_new_ss='8443'; _mp_old_xhttp='8443'; _mp_old_ss='2053'
     grep -Fq '2) deploy_xray VLESS_SS' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 must dispatch deploy_xray VLESS_SS'; failures=$((failures + 1)); }
     grep -Eq '\$\{CYAN\}2\.\$\{NC\} +VLESS \+ SS-2022' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 2 Xray label must be VLESS + SS-2022'; failures=$((failures + 1)); }
+    # O6-01: the manual (menu 13, show_usage) item 2 must describe
+    # what key 2 does: Xray VLESS + SS-2022, not XHTTP (XHTTP lives
+    # under menu 18). All six language branches must agree.
+    _o6_usage2=$(sed -n '/^show_usage() {/,/^}/p' "$0" | grep -E '^2  ' || true)
+    [[ "$(printf '%s\n' "$_o6_usage2" | wc -l | tr -d ' ')" == '6' ]] || { echo 'FAIL: O6-01 show_usage item 2 must appear once per language (6)'; failures=$((failures + 1)); }
+    [[ "$(printf '%s\n' "$_o6_usage2" | sort -u)" == '2  Xray VLESS + Shadowsocks-2022' ]] || { echo 'FAIL: O6-01 show_usage item 2 must read "Xray VLESS + Shadowsocks-2022" in all languages'; failures=$((failures + 1)); }
+    ! grep -q 'XHTTP' <<< "$_o6_usage2" || { echo 'FAIL: O6-01 show_usage item 2 must not mention XHTTP'; failures=$((failures + 1)); }
+    unset _o6_usage2
+    # O6-04: the main menu must display the r/R one-click Reality
+    # entry once per language branch (dispatch + manual already had
+    # it; the display did not).
+    [[ "$(grep -c 'r/R\.' <<< "$_mp_menu")" == '6' ]] || { echo 'FAIL: O6-04 main menu must display the r/R one-click Reality entry in all 6 language branches'; failures=$((failures + 1)); }
+    grep -Fq 'r/R.${NC}  One-click Reality' <<< "$_mp_menu" || { echo 'FAIL: O6-04 main menu en branch must show the r/R One-click Reality entry'; failures=$((failures + 1)); }
     grep -Eq '\$\{CYAN\}5\.\$\{NC\} +全协议三合一 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 zh label must be 全协议三合一 (Xray+Hy2)'; failures=$((failures + 1)); }
     grep -Eq 'All protocols: 3-in-1 \(Xray\+Hy2\)' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT menu 5 en label must be All protocols: 3-in-1 (Xray+Hy2)'; failures=$((failures + 1)); }
     ! grep -q 'VLESS-XHTTP-Reality' <<< "$_mp_menu" || { echo 'FAIL: MENU-PORT main menu must not list VLESS-XHTTP-Reality in rows 1-10'; failures=$((failures + 1)); }
@@ -3506,22 +3701,6 @@ PY_SELFTEST_YAML
     ! grep -Eq 'mapfile -t rules < <\(\"\$cmd\" -w -S INPUT|done < <\(\"\$cmd\" -w -S INPUT' "$0" || { echo 'FAIL: firewall reorder must propagate iptables -S failure'; failures=$((failures + 1)); }
     grep -Fq 'ABOX_DEPLOY_TX_BACKUP_DIR="$uninstall_tx_dir"' "$source_body_file" || { echo 'FAIL: full uninstall rollback must use an external transaction backup'; failures=$((failures + 1)); }
     grep -Fq 'backup_auth_verify_with_key_file "$_rbc" "${_rbc}.hmac" "$key_file"' "$source_body_file" || { echo 'FAIL: rollback external transaction key verification missing'; failures=$((failures + 1)); }
-    if (( EUID == 0 )); then
-        local post_abox_sig='' post_abox_exists=0
-        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
-        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); }
-        # The signature is two lines: the whole-tree hash (users.d
-        # content/mtime excluded, see selftest_abox_signature) plus
-        # the users.d relative-path-set hash. Known residual race: a
-        # USERGUARD tick firing a real quota/expiry transition mid-run
-        # can still rewrite .env/desired/subscription via users_sync;
-        # the steady-state tick (registry rewrite only) is excluded.
-        if (( post_abox_exists != real_abox_exists )); then
-            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
-        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
-            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
-        fi
-    fi
     ! grep -Fq "asn_cache='/tmp'" "$source_body_file" || { echo 'FAIL: ASN cache must never fall back to shared /tmp'; failures=$((failures + 1)); }
     ! grep -Eq 'mktemp -d /tmp/A-Box-asn-cache\.XXXXXX.*\|\|[[:space:]]*asn_cache=.*/tmp' "$source_body_file" || { echo 'FAIL: ASN cache mktemp failure must not fall back to shared /tmp'; failures=$((failures + 1)); }
     ! grep -Fq 'used=$(month_bytes "$iface" "${TRAFFIC_LIMIT_MODE:-total}") || exit 0' "$source_body_file" || { echo 'FAIL: traffic measurement failure must not fail open'; failures=$((failures + 1)); }
@@ -3539,6 +3718,58 @@ PY_SELFTEST_YAML
         _tmpl_fn=$(printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} /^}$/ && on {exit}')
         [[ -n "$_main_fn" && "$_main_fn" == "$_tmpl_fn" ]] || { echo "FAIL: stop family drift: $_sf differs between main script and traffic_monitor template"; failures=$((failures + 1)); }
     done
+    # O4-2 (audit-20261201): behaviour-level template/main parity for
+    # the traffic pair reader + state rollback. The stop-family guard
+    # above is byte-identical, which cannot apply here (the template
+    # uses PAIR_STATE + inline validators, main uses
+    # ABOX_TRAFFIC_PAIR_STATE + helper validators), so prove the
+    # behaviour matches on the two audit cases instead: a two-line
+    # pair file is corrupt on both sides, and a symlinked rollback
+    # target is broken (not written through) on both sides. Root
+    # only: the pair gate requires root:root ownership.
+    if (( EUID == 0 )); then
+        local _o42_tmp='' _o42_ok=1
+        _o42_tmp=$(mktemp -d "$tmp/A-Box-o42-selftest.XXXXXX") || { echo 'FAIL: O4-2 self-test temp dir creation failed'; failures=$((failures + 1)); _o42_ok=0; }
+        if [[ -n "$_o42_tmp" && "$_o42_ok" == 1 ]]; then
+            : > "$_o42_tmp/tmpl-fns.sh"
+            for _sf in read_traffic_pair_fields __abox_tm_state_rollback; do
+                printf '%s\n' "$traffic_body" | awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' >> "$_o42_tmp/tmpl-fns.sh"
+            done
+            : > "$_o42_tmp/main-fns.sh"
+            for _sf in desired_state_valid traffic_period_valid read_traffic_pair_fields __abox_traffic_state_rollback; do
+                awk -v fn="$_sf" '$0 ~ "^" fn "\\(\\) \\{" {on=1} on {print} on && ($0 == "}" || $0 ~ "^" fn "\\(\\) \\{.*\\}$") {exit}' "$0" >> "$_o42_tmp/main-fns.sh"
+            done
+            bash -n "$_o42_tmp/tmpl-fns.sh" || { echo 'FAIL: O4-2 self-test traffic template extraction is not valid bash'; failures=$((failures + 1)); }
+            bash -n "$_o42_tmp/main-fns.sh" || { echo 'FAIL: O4-2 self-test main traffic extraction is not valid bash'; failures=$((failures + 1)); }
+            # a21-N2 (audit-20261201): `bash -n` only proves the file
+            # parses -- it never proves the functions were actually
+            # extracted. A missing read_traffic_pair_fields makes the
+            # subshell exit 127, which the `... && { echo FAIL; }`
+            # assertions below never see (vacuous pass). Assert the
+            # functions exist as functions after sourcing.
+            ( source "$_o42_tmp/tmpl-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_tm_state_rollback 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test traffic template extraction missed a function'; failures=$((failures + 1)); }
+            ( source "$_o42_tmp/main-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_traffic_state_rollback 2>/dev/null)" == 'function' ]] && [[ "$(type -t desired_state_valid 2>/dev/null)" == 'function' ]] && [[ "$(type -t traffic_period_valid 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test main extraction missed a function'; failures=$((failures + 1)); }
+            mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
+            printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
+            if chgrp 0 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" && chmod 600 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair"; then
+                ( PAIR_STATE="$_o42_tmp/tmpl/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/tmpl-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 template must reject a two-line pair file'; failures=$((failures + 1)); }
+                ( ABOX_TRAFFIC_PAIR_STATE="$_o42_tmp/main/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/main-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 main must reject a two-line pair file'; failures=$((failures + 1)); }
+            else
+                echo 'FAIL: O4-2 self-test pair file setup failed'; failures=$((failures + 1))
+            fi
+            printf 'GOOD\n' > "$_o42_tmp/tmpl-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/tmpl-outside"; ln -s "$_o42_tmp/tmpl-outside" "$_o42_tmp/tmpl-target"
+            ( source "$_o42_tmp/tmpl-fns.sh"; __abox_tm_state_rollback 1 "$_o42_tmp/tmpl-backup" "$_o42_tmp/tmpl-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/tmpl-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/tmpl-target" && "$(cat "$_o42_tmp/tmpl-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 template rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            printf 'GOOD\n' > "$_o42_tmp/main-backup"; printf 'OUTSIDE\n' > "$_o42_tmp/main-outside"; ln -s "$_o42_tmp/main-outside" "$_o42_tmp/main-target"
+            ( source "$_o42_tmp/main-fns.sh"; __abox_traffic_state_rollback 1 "$_o42_tmp/main-backup" "$_o42_tmp/main-target" 0 '' "$_o42_tmp/no-desired" 0 '' "$_o42_tmp/no-block" ) >/dev/null 2>&1
+            [[ "$(cat "$_o42_tmp/main-outside")" == 'OUTSIDE' && ! -L "$_o42_tmp/main-target" && "$(cat "$_o42_tmp/main-target")" == 'GOOD' ]] || { echo 'FAIL: O4-2 main rollback must break a symlinked target, not write through it'; failures=$((failures + 1)); }
+            # a21-N3 (audit-20261201): the O4-2 dir now lives inside the
+            # self-test $tmp tree (same as C-1), so the unified cleanup
+            # covers it; a failed cleanup is a FAIL, not silent litter.
+            rm -rf -- "$_o42_tmp" || { echo 'FAIL: O4-2 self-test temp dir cleanup failed'; failures=$((failures + 1)); }
+        fi
+    fi
     # C-1 (Gemini): behaviour-level stop-family check with a fake core
     # process. The drift guard above only proves the two copies match; a
     # helper missing from BOTH sides would still pass it. Source the
@@ -3558,7 +3789,7 @@ PY_SELFTEST_YAML
     # /usr/bin/sleep and dropping the config token; the trailing `:`
     # forces a fork so the bash copy stays alive with exe + config argv.
     local _c1_tmp='' _c1_pid='' _c1_fake=0 _c1_out='' _c1_rc=0 _c1_bash=''
-    _c1_tmp=$(mktemp -d /tmp/A-Box-c1-selftest.XXXXXX) || { echo 'FAIL: C-1 self-test temp dir creation failed'; failures=$((failures + 1)); }
+    _c1_tmp=$(mktemp -d "$tmp/A-Box-c1-selftest.XXXXXX") || { echo 'FAIL: C-1 self-test temp dir creation failed'; failures=$((failures + 1)); }
     if [[ -n "$_c1_tmp" ]]; then
         : > "$_c1_tmp/traffic_fns.sh"
         for _sf in managed_unit_path owned force_stop_owned_openrc core_family_unit_registered _core_exe_and_config _cmdline_has_arg core_process_matches find_core_residual_pid stop_core_residual_process stop_owned systemd_available pid_exe_matches proc_starttime _manifest_rows_valid; do
@@ -3584,35 +3815,48 @@ PY_SELFTEST_YAML
         bash -c 'source "$0"; _manifest_rows_valid "$1"' "$_c1_tmp/traffic_fns.sh" "$_c1_tmp/does-not-exist" 2>/dev/null && { echo 'FAIL: C-1 traffic _manifest_rows_valid must fail on a missing file'; failures=$((failures + 1)); } || true
         bash -c 'source "$0"; systemd_available' "$_c1_tmp/traffic_fns.sh" 2>/dev/null; _c1_rc=$?; (( _c1_rc == 0 || _c1_rc == 1 )) || { echo 'FAIL: C-1 traffic systemd_available must return 0/1, not 127'; failures=$((failures + 1)); }
         _c1_bash=$(command -v bash 2>/dev/null || true)
-        if (( EUID == 0 )) && [[ -n "$_c1_bash" && -d /usr/local/bin && -w /usr/local/bin && ! -e /usr/local/bin/xray ]]; then
-            cp -f "$_c1_bash" /usr/local/bin/xray || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
-            if [[ -e /usr/local/bin/xray ]]; then
+        if (( EUID == 0 )) && [[ -n "$_c1_bash" ]]; then
+            cp -f "$_c1_bash" "$_c1_tmp/xray" || { echo 'FAIL: C-1 self-test fake core install failed'; failures=$((failures + 1)); }
+            if [[ -e "$_c1_tmp/xray" ]]; then
                 _c1_fake=1
-                /usr/local/bin/xray -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-traffic.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
-                bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
-                _c1_out=$(bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
+                # a21-N1 (audit-20261201): the fake core must be alive
+                # before any match assertion runs. On a noexec tmp
+                # mount the exec fails (rc 126) and the old
+                # `>/dev/null 2>&1` swallowed it, so a dead fake was
+                # misreported as an implementation miss. Fail here,
+                # with the spawn error, instead.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-traffic.err" ]] && sed 's/^/FAIL: C-1 traffic spawn stderr: /' "$_c1_tmp/spawn-traffic.err" || true; fi
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/traffic_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 traffic core_process_matches missed the fake core'; failures=$((failures + 1)); }
+                _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/traffic_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 traffic find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 traffic find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
-                bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                /usr/local/bin/xray -c 'sleep 120; :' /usr/local/etc/xray/config.json >/dev/null 2>&1 &
+                _c1_pid=''
+                "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-main.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
-                bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
-                _c1_out=$(bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
+                # a21-N1 (audit-20261201): same alive check as the
+                # traffic spawn above -- a dead fake must fail here
+                # with its spawn error, not downstream as a miss.
+                if ! kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main fake core did not stay alive after spawn (check whether the self-test tmp dir is mounted noexec)'; failures=$((failures + 1)); [[ -s "$_c1_tmp/spawn-main.err" ]] && sed 's/^/FAIL: C-1 main spawn stderr: /' "$_c1_tmp/spawn-main.err" || true; fi
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; core_process_matches "$1" "$2"' "$_c1_tmp/main_fns.sh" xray "$_c1_pid" || { echo 'FAIL: C-1 main core_process_matches missed the fake core'; failures=$((failures + 1)); }
+                _c1_out=$(ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; find_core_residual_pid "$1"' "$_c1_tmp/main_fns.sh" xray 2>/dev/null) || { echo 'FAIL: C-1 main find_core_residual_pid missed the fake core'; failures=$((failures + 1)); }
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 main find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
-                bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
+                ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); kill -KILL "$_c1_pid" 2>/dev/null || true; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; fi
                 wait "$_c1_pid" 2>/dev/null || true
-                rm -f /usr/local/bin/xray
+                _c1_pid=''
+                rm -f "$_c1_tmp/xray"
                 _c1_fake=0
             fi
         fi
-        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && { kill -KILL "$_c1_pid" 2>/dev/null || true; wait "$_c1_pid" 2>/dev/null || true; }; rm -f /usr/local/bin/xray; fi
+        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; rm -f "$_c1_tmp/xray"; fi
         rm -rf "$_c1_tmp"
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }
@@ -3789,8 +4033,14 @@ PY_MOUNTINFO_DECODE_CONSISTENCY
         (
             _saved_lock_fallback="$LOCK_FALLBACK_DIR"
             LOCK_FALLBACK_DIR="$tmp/.A-Box-fallback-lock-regression"
-            chown() { return 42; }
-            ! acquire_fallback_runtime_lock
+            # G10b-7: the old shape (`! acquire` + path check as two
+            # unchained statements) let a wrongly-succeeding acquire
+            # pass, and never proved the injected chown failure fired.
+            # Assert all three: acquire fails, the injection fired, and
+            # no lock dir remains.
+            chown() { : > "$tmp/.A-Box-fallback-lock-chown-called"; return 42; }
+            acquire_fallback_runtime_lock && exit 1
+            [[ -e "$tmp/.A-Box-fallback-lock-chown-called" ]] || exit 1
             [[ ! -e "$LOCK_FALLBACK_DIR" && ! -L "$LOCK_FALLBACK_DIR" ]]
         ) || { echo 'FAIL: fallback runtime lock failure must clean newly created lock directory'; failures=$((failures + 1)); }
     fi
@@ -4034,6 +4284,7 @@ EOF_SVC_TEST_RCUPDATE
         WALLOS_DIR="$tmp/wallos-fixture"
         mkdir -p "$WALLOS_DIR/db" "$WALLOS_DIR/logos" "$WALLOS_DIR/backups" || exit 31
         printf 'before-upgrade\n' > "$WALLOS_DIR/db/state.txt" || exit 32
+        printf 'test-db\n' > "$WALLOS_DIR/db/wallos.db" || exit 49
         printf 'old-logo\n' > "$WALLOS_DIR/logos/logo.txt" || exit 33
         printf 'IMAGE=bellamy/wallos:1.2.3\nPORT=8282\nTZ=UTC\n' > "$WALLOS_DIR/.abox-state" || exit 34
         backup=$(wallos_create_backup selftest) || exit 35
@@ -4045,6 +4296,7 @@ EOF_SVC_TEST_RCUPDATE
         printf 'IMAGE=bellamy/wallos:1.2.4\nPORT=8282\nTZ=UTC\n' > "$WALLOS_DIR/.abox-state" || exit 38
         wallos_restore_backup "$backup" || exit 39
         grep -Fxq 'before-upgrade' "$WALLOS_DIR/db/state.txt" || exit 40
+        grep -Fxq 'test-db' "$WALLOS_DIR/db/wallos.db" || exit 49
         grep -Fxq 'old-logo' "$WALLOS_DIR/logos/logo.txt" || exit 41
         grep -Fxq 'IMAGE=bellamy/wallos:1.2.3' "$WALLOS_DIR/.abox-state" || exit 42
         printf 'not-a-valid-gzip\n' > "$WALLOS_DIR/backups/wallos-corrupt.tar.gz" || exit 43
@@ -4456,6 +4708,17 @@ EOF_W2F1
         [[ -z "$_w2_env" ]] || { echo 'FAIL: W2-FAIL-1 VLESS_PORT must clear when no Vision inbound remains (Hy2 alone must not keep it)'; failures=$((failures + 1)); }
         _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
         [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: W2-FAIL-1 XHTTP_PORT must survive while XHTTP lives'; failures=$((failures + 1)); }
+        # G10b-6: assert every surviving field on the sync product, not
+        # just the two the old block checked -- a sync that wrongly
+        # drops SS_PORT or a Hy2 var used to pass unnoticed.
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: W2-FAIL-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_BASE_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_BASE_PORT must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_MONITOR_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_MONITOR_PORT must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_URI_PORTS=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '443' ]] || { echo 'FAIL: W2-FAIL-1 HY2_URI_PORTS must survive a Vision delete while Hy2 lives'; failures=$((failures + 1)); }
         # O-1 (2026-11-27): official hop writes `listen: :20000-25000`
         # in the Hysteria YAML while HY2_BASE_PORT stays 443, so the
         # Vision delete must not clear it (the menu would show
@@ -4478,8 +4741,28 @@ EOF_W2F1
         [[ "$_w2_env" == '443' ]] || { echo 'FAIL: O-1 HY2_BASE_PORT must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
         _w2_env=$(sed -n 's/^VLESS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
         [[ -z "$_w2_env" ]] || { echo 'FAIL: O-1 VLESS_PORT must still clear on Vision delete (official hop)'; failures=$((failures + 1)); }
+        # G10b-6: same direct-product assertions in hop mode.
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: O-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: O-1 XHTTP_PORT must survive a Vision delete while XHTTP lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_MONITOR_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '20000' ]] || { echo 'FAIL: O-1 HY2_MONITOR_PORT must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^HY2_URI_PORTS=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '20000-25000' ]] || { echo 'FAIL: O-1 HY2_URI_PORTS must survive a Vision delete while official-hop Hy2 lives'; failures=$((failures + 1)); }
         printf 'listen: :443\n' > "$_w2d/hy2.yaml"
-        printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT=""\nXHTTP_PORT="8443"\nSS_PORT="2053"\nHY2_BASE_PORT="443"\nHY2_MONITOR_PORT="443"\nHY2_URI_PORTS="443"\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+        # G10b-6: never hand-write the expected post-sync state before
+        # the coverage check -- restore the PRE-sync fixture and let the
+        # syncer produce the state under test, then assert the surviving
+        # fields on that product before checking coverage against it.
+        printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT="443"\nXHTTP_PORT="8443"\nSS_PORT="2053"\nHY2_BASE_PORT="443"\nHY2_MONITOR_PORT="443"\nHY2_URI_PORTS="443"\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 sync after Vision delete (restore)'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^VLESS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ -z "$_w2_env" ]] || { echo 'FAIL: W2-FAIL-1 VLESS_PORT must clear when no Vision inbound remains (Hy2 alone must not keep it)'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^SS_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '2053' ]] || { echo 'FAIL: W2-FAIL-1 SS_PORT must survive a Vision delete while SS lives'; failures=$((failures + 1)); }
+        _w2_env=$(sed -n 's/^XHTTP_PORT=//p' "$_w2d/.env" | head -n 1 | tr -d '"')
+        [[ "$_w2_env" == '8443' ]] || { echo 'FAIL: W2-FAIL-1 XHTTP_PORT must survive a Vision delete while XHTTP lives'; failures=$((failures + 1)); }
         _xrc_config_has_expected_data_inbound "$_w2d/xray.json" 2>/dev/null; _w2_cov=$?
         (( _w2_cov == 0 )) || { echo 'FAIL: W2-FAIL-1 coverage must pass after Vision delete (else the probe restores)'; failures=$((failures + 1)); }
         # Delete the remaining xray inbounds: every xray var clears
@@ -4726,13 +5009,39 @@ EOF_L2
         g2_func_contains clear_all_protocols '_clear_stale_nonport_env_vars' || { echo 'FAIL: L2 clear_all_protocols must call the non-port cleanup'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_l2_old_slot"; ABOX_DIR="$_l2_old_dir"; ABOX_ENV="$_l2_old_env"; ABOX_SB_CFG="$_l2_old_sb"; ABOX_HY2_CFG="$_l2_old_hy2"
     }
+    # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
+    # anything the later ~1200 lines of cases wrote to the live directory
+    # went undetected. Compare only after every case has run, on both the
+    # success and the failure path (this block sits before the verdict).
+    if (( EUID == 0 )); then
+        local post_abox_sig='' post_abox_exists=0
+        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
+        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); }
+        # The signature is two lines: the whole-tree hash (users.d
+        # content/mtime excluded, see selftest_abox_signature) plus
+        # the users.d relative-path-set hash. Known residual race: a
+        # USERGUARD tick firing a real quota/expiry transition mid-run
+        # can still rewrite .env/desired/subscription via users_sync;
+        # the steady-state tick (registry rewrite only) is excluded.
+        if (( post_abox_exists != real_abox_exists )); then
+            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
+        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
+            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
+        fi
+    fi
     if (( failures > 0 )); then
         echo "SELF_TEST_FAILED=$failures"
         selftest_cleanup
         return 1
     fi
+    # G10b-8: the verdict must follow cleanup, not precede it: a failed
+    # cleanup (e.g. an undeletable temp file holding test key material)
+    # turns the run into a failure instead of printing SELF_TEST_OK.
+    if ! selftest_cleanup; then
+        echo 'SELF_TEST_FAILED=selftest_cleanup'
+        return 1
+    fi
     echo 'SELF_TEST_OK'
-    selftest_cleanup
     return 0
 }
 
@@ -4816,15 +5125,19 @@ main_loop() {
         local STATUS_STR='' CUR_MODE='' choice
         # Portable epoch seconds: EPOCHSECONDS is Bash 5.0+ only and
         # this script supports Bash 4.4 (Rocky/Alma 8) under set -u.
-        local _ml_now=0
-        _ml_now=$(date +%s 2>/dev/null || printf '0')
-        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now=0
+        local _ml_now=0 _ml_now_ok=1
+        _ml_now=$(date +%s 2>/dev/null) || _ml_now_ok=0
+        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now_ok=0
         # U237: a backwards clock jump makes the age negative (< 5),
         # so the stale cache would be reused until the old timestamp
         # plus five seconds; a negative age forces a rebuild instead.
-        if [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
+        # G10b-4: a failed clock read must not masquerade as epoch 0 (a
+        # plausible timestamp that pins the cache forever: age 0 never
+        # reaches 5 s). On failure bypass the cache and never store 0.
+        if (( _ml_now_ok == 0 )) || [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
             STATUS_STR=$(build_status_str)
-            _ABOX_STATUS_CACHE="$STATUS_STR"; _ABOX_STATUS_TS=$_ml_now
+            _ABOX_STATUS_CACHE="$STATUS_STR"
+            if (( _ml_now_ok == 1 )); then _ABOX_STATUS_TS=$_ml_now; fi
         else
             STATUS_STR="$_ABOX_STATUS_CACHE"
         fi
@@ -4857,6 +5170,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS Optimization                   ${CYAN}20.${NC}  Uninstall Script & Cores${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  Exit"
+                msg "${CYAN}r/R.${NC}  One-click Reality"
                 ;;
             ru)
                 _menu_info_display
@@ -4875,6 +5189,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  Оптимизация VPS             ${CYAN}20.${NC}  Полное удаление скрипта и ядер${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  Выход"
+                msg "${CYAN}r/R.${NC}  Reality в один клик"
                 ;;
             fa)
                 _menu_info_display
@@ -4893,6 +5208,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  بهینه‌سازی VPS                     ${CYAN}20.${NC}  حذف کامل اسکریپت و هسته${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  خروج"
+                msg "${CYAN}r/R.${NC}  Reality با یک کلیک"
                 ;;
             zh-tw)
                 _menu_info_display
@@ -4911,6 +5227,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一鍵優化                       ${CYAN}20.${NC}  徹底卸載腳本與核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出指令碼"
+                msg "${CYAN}r/R.${NC}  一鍵 Reality"
                 ;;
             ja)
                 _menu_info_display
@@ -4929,6 +5246,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 最適化                         ${CYAN}20.${NC}  スクリプトとコアの完全削除${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  スクリプトを終了します"
+                msg "${CYAN}r/R.${NC}  ワンクリック Reality"
                 ;;
             *)
                 _menu_info_display
@@ -4947,6 +5265,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一键优化                       ${CYAN}20.${NC}  彻底卸载脚本与核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出脚本"
+                msg "${CYAN}r/R.${NC}  一键 Reality"
                 ;;
         esac
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"

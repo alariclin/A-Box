@@ -42,7 +42,7 @@ proto_label() {
 pause_return() {
     # Piped-menu automation: skip pause when stdin is not a TTY (non-interactive).
     [[ ! -t 0 ]] && return 0
-    local released=0
+    local released=0 _relock_rc=0 _relock_err='' _relock_tries=0
     if [[ -t 0 ]]; then
         # Briefly release exclusive flock during idle prompt so cron helpers can run.
         if [[ "${ABOX_RUNTIME_LOCK_MODE:-}" == flock ]] && [[ -e /proc/$$/fd/9 ]]; then
@@ -50,10 +50,61 @@ pause_return() {
         fi
         read -r -p "$(tr_msg press_return)" _ || true
         if (( released == 1 )); then
-            # M-03: a failed re-lock must not kill the session; warn and
-            # return to the menu (the next prompt retries the lock).
-            if ! flock -w 15 9; then
-                msg "${YELLOW}[!] $(tr_msg tp_lock)${NC}"
+            # G1-07 (20261201): the session must NOT continue without
+            # the lock. The old code warned on a failed re-lock and
+            # returned anyway, and the next menu step (e.g.
+            # language_menu -> save_lang) writes state with no
+            # re-acquire on its path -- so a lost lock meant silent
+            # unprotected writes.
+            # q01b-N1 (audit-20261201): the old retry loop treated
+            # every flock failure alike. A contention timeout
+            # (flock rc 1) is transient and worth retrying; any other
+            # rc (e.g. 65 on a closed/invalid fd 9) is permanent and
+            # can never recover, so it aborts loudly with the flock
+            # error instead of spinning forever in silence. Even
+            # contention is bounded: past that the session also aborts
+            # with a diagnostic rather than hanging without the lock.
+            # (M-03 "must not kill the session" still holds for
+            # transient contention -- it is retried, not fatal; only
+            # a lock that can never come back, or a contention that
+            # never clears, ends the session.)
+            # q02-N1 (audit-20261201): the old bound was 12 x ~6 s
+            # (~87 s nominal), so ~87 s of ordinary contention
+            # killed the menu session. A/B/C comparison (same test
+            # set: clear at retry 20/150, permanent rc, never clears,
+            # clear at once): A unbounded survives everything but
+            # hangs forever on a stuck holder; B 120 retries (~12 min)
+            # still dies when a second session holds the lock through
+            # a long deploy (~15 min); C 600 retries (~60 min) passes
+            # all five. C wins: it covers any realistic holder while
+            # keeping the q01b-N1 bounded property. A progress notice
+            # every 10 retries keeps a long wait visible, not silent.
+            # NOTE: flock runs inside $(...) so its stderr is captured;
+            # it still locks the shared fd 9 open file description,
+            # so the lock survives the subshell.
+            _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
+            if (( _relock_rc != 0 )); then
+                if (( _relock_rc != 1 )); then
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                    die "$(tr_msg lock_reacquire_failed)"
+                fi
+                while (( _relock_tries < 600 )); do
+                    _relock_tries=$(( _relock_tries + 1 ))
+                    _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
+                    if (( _relock_rc == 0 )); then break; fi
+                    if (( _relock_rc != 1 )); then
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                        die "$(tr_msg lock_reacquire_failed)"
+                    fi
+                    if (( _relock_tries % 10 == 0 )); then
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_waiting "$_relock_tries")" >&2
+                    fi
+                    sleep 1
+                done
+                if (( _relock_rc != 0 )); then
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_timeout "$_relock_tries")" >&2
+                    die "$(tr_msg lock_reacquire_timeout_die)"
+                fi
             fi
         fi
     fi
@@ -71,12 +122,29 @@ confirm_yes_no() {
 }
 
 detect_lang() {
+    local _raw='' _safe_raw=''
     if [[ -n "${ABOX_LANG_OVERRIDE:-}" ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG_OVERRIDE")
+        _raw="$ABOX_LANG_OVERRIDE"
     elif [[ -n "${ABOX_LANG:-}" && "${ABOX_LANG:-}" != 'zh' ]]; then
-        ABOX_LANG=$(normalize_lang "$ABOX_LANG")
+        _raw="$ABOX_LANG"
     elif [[ -r "$LANG_FILE" ]]; then
-        ABOX_LANG=$(normalize_lang "$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)")
+        _raw="$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null)"
+    fi
+    if [[ -n "$_raw" ]]; then
+        ABOX_LANG=$(normalize_lang "$_raw")
+        # G11n-1: an unrecognised code falls back to zh; say so once.
+        # (Only the zh aliases are listed here: any other raw value
+        # that normalises to zh is, by construction, unrecognised.)
+        if [[ "$ABOX_LANG" == 'zh' ]]; then
+            case "$_raw" in
+                zh|zh_CN|zh-CN|cn|CN|中文) ;;
+                # q01b-N3 (audit-20261201): never print the raw value
+                # to stderr -- it is untrusted input and may carry
+                # newlines/control characters that forge extra log
+                # lines. Print the control-stripped form only.
+                *) _safe_raw=$(printf '%s' "$_raw" | tr -d '[:cntrl:]'); printf '%s\n' "A-Box: unsupported language '$_safe_raw'; falling back to zh." >&2 ;;
+            esac
+        fi
     else
         ABOX_LANG='zh'
     fi
@@ -528,12 +596,20 @@ default_sni_for_port() {
 # getent is preferred; python3 (already a hard dependency) is the fallback
 # for hosts without it (e.g. musl-based systems).
 sni_dns_resolvable() {
-    local domain="${1:-}"
+    local domain="${1:-}" _sni_rc=0
     [[ -n "$domain" ]] || return 1
     valid_domain "$domain" || return 1
     if command -v getent >/dev/null 2>&1; then
         if command -v timeout >/dev/null 2>&1; then
-            if timeout 10 getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
+            # G1-11 (20261201): a stalled lookup (timeout rc 124) is
+            # "cannot be tested", not "positively unresolvable".
+            # Collapsing 124 into rc 1 made the caller reject a
+            # possibly-valid SNI after a transient DNS stall.
+            timeout 10 getent ahosts "$domain" >/dev/null 2>&1
+            _sni_rc=$?
+            (( _sni_rc == 0 )) && return 0
+            (( _sni_rc == 124 )) && return 2
+            return 1
         fi
         if getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
     fi
@@ -792,6 +868,10 @@ valid_ipv4_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 32 || return 1
+        # O1-1: reject zero-padded masks the same way octets below
+        # reject leading zeroes. A decimal parser reads /00 as /0,
+        # silently widening an SS whitelist entry to allow-all.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS=.
@@ -815,6 +895,9 @@ valid_ipv6_cidr() {
     fi
     if [[ -n "$mask" ]]; then
         valid_decimal_upto "$mask" 128 || return 1
+        # O1-1: reject zero-padded masks (see valid_ipv4_cidr above):
+        # /00 reads as /0 to every decimal parser.
+        [[ "$mask" == "0" || "$mask" != 0* ]] || return 1
     fi
     [[ "$addr" == *:* ]] || return 1
     [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
@@ -1159,7 +1242,7 @@ PY_PUBLIC_IP
 # the round stops when the budget is spent. Empty $1 keeps the old
 # per-endpoint-only behaviour (standalone callers).
 __abox_try_v4() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1169,7 +1252,22 @@ __abox_try_v4() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        # G1-09 (20261201): the transfer's exit status must gate the
+        # result. A failed transfer (e.g. curl rc 28) can still emit
+        # a partial body that parses as a different, valid, global
+        # IPv6 address (a full address truncated right after "::").
+        # NOTE: the curl must run WITHOUT a pipe here -- `x=$(a | b)`
+        # reports the assignment's status, not the pipeline's, so
+        # PIPESTATUS would be lost. Capture the body, then strip it.
+        # q01b-N4 (audit-20261201): `-m` bounds time only, not bytes,
+        # so an unbounded body was collected into a shell variable.
+        # `--max-filesize 4096` bounds the body (an IP answer is tens
+        # of bytes); oversize aborts with curl rc 63, which the rc
+        # gate below already treats as a failed transfer.
+        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -1180,7 +1278,7 @@ __abox_try_v4() {
 # BUG-28: hoisted from get_public_ip_fresh().
 # $1 (optional): deadline epoch seconds; see __abox_try_v4.
 __abox_try_v6() {
-    local api ip _now _remain _mt
+    local api ip _now _remain _mt _curl_rc=0 _raw_out=''
     for api in 'https://api64.ipify.org' 'https://ifconfig.me/ip' 'https://icanhazip.com'; do
         _mt="$PUBLIC_IP_MAX_TIME"
         if [[ -n "${1:-}" ]]; then
@@ -1190,7 +1288,12 @@ __abox_try_v6() {
             (( _remain < _mt )) && _mt="$_remain"
             (( _mt >= 1 )) || _mt=1
         fi
-        ip=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" "$api" 2>/dev/null | tr -d '[:space:]')
+        # q01b-N4 (audit-20261201): same byte bound as __abox_try_v4
+        # (see above) -- `-m` alone bounds time, not bytes.
+        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
+        _curl_rc=$?
+        (( _curl_rc == 0 )) || continue
+        ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -2085,7 +2188,9 @@ same_name_service_unit_path() {
 
 core_family_paths() {
     local init
-    init=$(effective_init_system) || return 1
+    # Optional $2 pins the init family (systemd|openrc) instead of probing
+    # the live host; callers that omit it keep the previous behaviour.
+    init="${2:-$(effective_init_system)}" || return 1
     case "$init" in
         systemd|openrc) ;;
         *) return 1 ;;
@@ -2109,6 +2214,17 @@ core_family_paths() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# G8-4 follow-up (CI alpine-pure-cli): offline managed-path validation must
+# not hard-fail when the live init system is unknown (no systemd/OpenRC,
+# e.g. an Alpine container). The union of both families is the safe
+# allow-set for validation only: a path valid under either init passes;
+# nothing is written, deployed, or restored from this set. Live
+# deploy/restore/backup paths keep fail-closed behaviour (unknown init
+# still returns 1 from core_family_paths).
+core_family_paths_union() {
+    { core_family_paths "$1" systemd; core_family_paths "$1" openrc; }
 }
 
 
@@ -2314,6 +2430,17 @@ if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
 # Only refresh the runtime-owned ACME subtree. Static Hysteria files keep their
 # original hashes, so a user edit to config.yaml/certs still fails closed.
+# G1-03 (20261201): the recorded ACME rows are the trust record. The old
+# code dropped them all and re-hashed CURRENT content, so a drifted
+# recorded file and a planted unrecorded file were both re-certified
+# and the final manifest check passed trivially (circular). Recorded
+# rows are now carried over verbatim (never re-hashed): drift or
+# deletion fails the final strict match and prepare refuses. A file
+# is newly adopted only when the ACME client itself (the runtime uid)
+# wrote it; anything else stays unrecorded and fails the exact-set
+# check instead of being silently certified.
+recorded={r[2]: r for r in rows if r[1]==srv and (r[2]==target or r[2].startswith(target + '/'))}
+seen_paths=set()
 rows=[r for r in rows if not (r[1]==srv and (r[2]==target or r[2].startswith(target + '/')))]
 entries=[]
 mountpoints=set()
@@ -2364,8 +2491,17 @@ if _tfd is not None:
         try:
             st = os.fstat(fd)
             validate_stat(st, path)
+            seen_paths.add(path)
             if stat.S_ISREG(st.st_mode):
                 if st.st_nlink != 1: raise SystemExit(1)
+                if path in recorded:
+                    # G1-03: never re-hash a recorded file.
+                    entries.append(recorded[path])
+                    return
+                if st.st_uid != runtime_uid:
+                    # G1-03: an unrecorded file the ACME client did
+                    # not write is never silently adopted.
+                    return
                 h=hashlib.sha256()
                 with os.fdopen(fd,'rb') as f:
                     for chunk in iter(lambda:f.read(1024*1024), b''): h.update(chunk)
@@ -2373,7 +2509,13 @@ if _tfd is not None:
                 entries.append(['F',srv,path,h.hexdigest()])
             elif stat.S_ISDIR(st.st_mode):
                 if is_mountpoint(path): raise SystemExit(1)
-                entries.append(['D',srv,path,'-'])
+                if path in recorded:
+                    entries.append(recorded[path])
+                elif st.st_uid == runtime_uid:
+                    entries.append(['D',srv,path,'-'])
+                # else: an unrecorded dir not written by the runtime
+                # uid stays unrecorded (the final match refuses it),
+                # but its children are still walked below.
                 for name in sorted(os.listdir(fd), key=os.fsencode):
                     try:
                         _cfd=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -2387,6 +2529,12 @@ if _tfd is not None:
                 try: os.close(fd)
                 except OSError: pass
     add_fd(_tfd, target)
+# G1-03: a recorded row whose file vanished from the tree must stay
+# recorded (the final match then fails on the missing file) instead
+# of being silently forgotten by the refresh.
+for _rp, _rrow in recorded.items():
+    if _rp not in seen_paths:
+        entries.append(_rrow)
 rows.extend(entries)
 seen=set()
 with open(out_name,'w',encoding='utf-8',newline='\n') as f:
@@ -2991,6 +3139,11 @@ prepare_hysteria_acme_dir_ownership() {
             # refresh's own marker requirement is satisfied on a
             # valid-marker tree; on a marker-invalid tree the refresh is
             # skipped and the previous fail-closed behaviour is kept.
+            # G1-03 (20261201): the refresh is narrow -- it only adopts
+            # files the ACME client (runtime uid) wrote, and it never
+            # re-hashes a recorded file. A drifted recorded file or a
+            # foreign unrecorded file still fails the match below and
+            # prepare refuses; the check is no longer circular.
             if hysteria_acme_owner_marker_valid "$marker"; then
                 refresh_dynamic_core_subtree_ownership hysteria "$dir" || return 1
             fi

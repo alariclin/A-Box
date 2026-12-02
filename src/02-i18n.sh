@@ -1760,6 +1760,18 @@ tr_msg() {
         fa:wl_bn_docker_unknown) echo 'نمی‌توان وضعیت کانتینر Wallos را تعیین کرد (Docker در دسترس نیست یا پرسمان ناموفق بود)؛ پشتیبان‌گیری متوقف شد تا از گرفتن تصویر زنده از پایگاه داده در حال اجرا جلوگیری شود.' ;;
         zh-tw:wl_bn_docker_unknown) echo '無法確認 Wallos 容器狀態（Docker 不可達或查詢失敗），已中止備份，避免對執行中的資料庫做帶電快照。' ;;
         ja:wl_bn_docker_unknown) echo 'Wallos コンテナの状態を確認できません（Docker に到達できないかクエリが失敗しました）。稼働中のデータベースのライブスナップショットを避けるため、バックアップを中止しました。' ;;
+        zh:wl_bn_record_fail) echo '无法记录备份重启意图；拒绝停止容器。' ;;
+        en:wl_bn_record_fail) echo 'Could not record the backup restart intent; refusing to stop the container.' ;;
+        ru:wl_bn_record_fail) echo 'Не удалось записать намерение перезапустить контейнер после резервного копирования; остановка контейнера отклонена.' ;;
+        fa:wl_bn_record_fail) echo 'نمی‌توان قصد راه‌اندازی مجدد پس از پشتیبان‌گیری را ثبت کرد؛ توقف کانتینر رد می‌شود.' ;;
+        zh-tw:wl_bn_record_fail) echo '無法記錄備份重啟意圖；拒絕停止容器。' ;;
+        ja:wl_bn_record_fail) echo 'バックアップの再起動意図を記録できませんでした。コンテナの停止を拒否します。' ;;
+        zh:wl_bn_resume_inspect_fail) echo 'Wallos 备份恢复记录所指容器的状态无法确认（Docker inspect 失败）；拒绝猜测（记录保留在 %s）。' ;;
+        en:wl_bn_resume_inspect_fail) echo 'Wallos backup resume record names a container whose state cannot be determined (Docker inspect failed); refusing to guess (record kept at %s).' ;;
+        ru:wl_bn_resume_inspect_fail) echo 'Запись возобновления резервного копирования Wallos указывает на контейнер, состояние которого невозможно определить (сбой Docker inspect); угадывать отказываемся (запись сохранена: %s).' ;;
+        fa:wl_bn_resume_inspect_fail) echo 'رکورد ازسرگیری پشتیبان Wallos به کانتینری اشاره می‌کند که وضعیت آن قابل تعیین نیست (Docker inspect ناموفق بود)؛ حدس زدن رد می‌شود (رکورد در %s نگه داشته شد).' ;;
+        zh-tw:wl_bn_resume_inspect_fail) echo 'Wallos 備份恢復記錄所指容器的狀態無法確認（Docker inspect 失敗）；拒絕猜測（記錄保留在 %s）。' ;;
+        ja:wl_bn_resume_inspect_fail) echo 'Wallos バックアップ再開レコードが指すコンテナの状態を確認できません（Docker inspect に失敗しました）。推測を拒否します（レコードは %s に保持）。' ;;
         zh:wl_cv_downgrade) echo '拒绝 Wallos 降级：候选版本 %s，已安装 %s。只有在确认 schema 兼容性后才可设置 ABOX_WALLOS_ALLOW_DOWNGRADE=1。' ;;
         en:wl_cv_downgrade) echo 'Refusing Wallos downgrade: candidate %s, installed %s. Set ABOX_WALLOS_ALLOW_DOWNGRADE=1 only after reviewing schema compatibility.' ;;
         ru:wl_cv_downgrade) echo 'Откат Wallos запрещён: кандидат %s, установлено %s. Устанавливайте ABOX_WALLOS_ALLOW_DOWNGRADE=1 только после проверки совместимости схемы.' ;;

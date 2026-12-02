@@ -504,12 +504,20 @@ _wallos_rollback_recover_impl() {
             msg "${RED}Rollback recovery refused: the pre-rollback rescue copy ${_rescue} is missing; refusing to recover to the restored backup data.${NC}" >&2
             return 1
         fi
+        # a14-N2: pre-check ALL three trees for mountpoints BEFORE
+        # replacing any of them. The old per-item check inside the
+        # loop below replaced db, then refused logos -- leaving
+        # mixed trees after the container was already removed.
         for _rb_name in db logos .abox-state; do
             if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
                 if path_tree_has_mountpoint "$WALLOS_DIR/$_rb_name"; then
                     msg "${RED}Rollback recovery refused: $WALLOS_DIR/$_rb_name contains a mountpoint; refusing to replace it with the rescued copy.${NC}" >&2
                     return 1
                 fi
+            fi
+        done
+        for _rb_name in db logos .abox-state; do
+            if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
                 rm -rf -- "$WALLOS_DIR/$_rb_name" || return 1
             fi
             if [[ -e "$_rescue/$_rb_name" || -L "$_rescue/$_rb_name" ]]; then
@@ -2676,8 +2684,8 @@ EOF_B15_SIDECAR
     if [[ -f "$WALLOS_DIR/.upgrade-transaction.cftoken" && ! -L "$WALLOS_DIR/.upgrade-transaction.cftoken" ]]; then
         # R14-01: a failed restore must fail recovery — restarting the
         # tunnel with an unrestored token would keep the new identity.
-        cp -a "$WALLOS_DIR/.upgrade-transaction.cftoken" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}Recovery could not restore the tunnel token; refusing to report success, journal kept.${NC}"; return 1; }
-        chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}Recovery could not secure the restored tunnel token; refusing to report success, journal kept.${NC}"; return 1; }
+        cp -a "$WALLOS_DIR/.upgrade-transaction.cftoken" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_token_restore_fail)${NC}"; return 1; }
+        chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_token_secure_fail)${NC}"; return 1; }
     fi
     # R1-15-01: align both frontends with the recovered mode before
     # deleting the journal; never report success on a misaligned
@@ -2705,7 +2713,7 @@ EOF_B15_SIDECAR
                     if ! wallos_https_teardown >/dev/null 2>&1; then
                         msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
                     fi
-                    msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                     return 1
                 fi
                 if ! is_service_running abox-wallos-caddy 2>/dev/null; then
@@ -2713,7 +2721,7 @@ EOF_B15_SIDECAR
                     # front is already down — drop the stale unit and
                     # config instead of leaving a crash-loop behind.
                     wallos_https_teardown >/dev/null 2>&1 || msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
-                    msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                     return 1
                 fi
             else
@@ -2731,12 +2739,12 @@ EOF_B15_SIDECAR
                         if ! wallos_https_teardown >/dev/null 2>&1; then
                             msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
                         fi
-                        msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                        msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                         return 1
                     fi
                     if ! is_service_running abox-wallos-caddy 2>/dev/null; then
                         wallos_https_teardown >/dev/null 2>&1 || msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
-                        msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                        msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                         return 1
                     fi
                 fi
@@ -2747,10 +2755,10 @@ EOF_B15_SIDECAR
             if ! is_service_running abox-wallos-cftunnel 2>/dev/null; then
                 _rec_cfhost=$(wallos_state_value CFHOST 2>/dev/null || true)
                 if [[ ! "$_rec_cfhost" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || ! wallos_cftunnel_setup "$_rec_cfhost"; then
-                    msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"
                     return 1
                 fi
-                is_service_running abox-wallos-cftunnel 2>/dev/null || { msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"; return 1; }
+                is_service_running abox-wallos-cftunnel 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"; return 1; }
             else
                 # R14-01: the running cloudflared still uses the token it
                 # started with; restart so it re-reads the restored file.
@@ -2758,10 +2766,10 @@ EOF_B15_SIDECAR
                 wallos_cftunnel_restart
                 _rc=$?
                 if (( _rc == 1 )); then
-                    msg "${RED}Recovery restored Wallos but could not re-establish its tunnel frontend with the restored token; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_reestablish_fail)${NC}"
                     return 1
                 elif (( _rc == 2 )); then
-                    msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"
                     return 1
                 fi
             fi
@@ -2898,7 +2906,11 @@ _wallos_mkdir_parents_safe() {
         if [[ -e "$_acc" ]]; then
             [[ -d "$_acc" ]] || return 1
         else
-            mkdir -- "$_acc" 2>/dev/null || return 1
+            # a14-N4: a concurrent creator may win the race between
+            # the [[ -e ]] check above and this mkdir; EEXIST then
+            # fails the mkdir even though the directory now exists.
+            # Re-check: an existing real directory is success.
+            mkdir -- "$_acc" 2>/dev/null || [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
             [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
         fi
     done
@@ -3177,7 +3189,7 @@ EOF_WF2B_FILTER
 [Definition]
 actionstart =
 actionstop =
-actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1
+actioncheck = case "<ip>" in *:*) ip6tables -n -L DOCKER-USER >/dev/null 2>&1;; *) iptables -n -L DOCKER-USER >/dev/null 2>&1;; esac
 actionban = case "<ip>" in *:*) ip6tables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 actionunban = case "<ip>" in *:*) ip6tables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 
@@ -4366,7 +4378,11 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
     local _tries=0 _resp='' _body=''
     while (( _tries < 6 )); do
         _resp=''
-        if ! _resp=$(curl -sS -L --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
+        # a15-N9: --proto/--proto-redir pin every hop to https, like
+        # the other curl callsites in this file (e.g. 292, 774).
+        # a15-N10: --max-filesize bounds the body: --max-time alone
+        # bounds time only, and the full body is held in $_resp.
+        if ! _resp=$(curl -sS -L --proto =https --proto-redir =https --max-filesize 1048576 --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
             sleep 2; _tries=$((_tries + 1)); continue
         fi
         _code="${_resp##*$'\n'}"
@@ -4374,7 +4390,7 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
         case "$_code" in
             200|301|302|303|307|308)
                 if [[ "$_body" == *'Wallos - Subscription Tracker'* ]]; then return 0; fi
-                msg "${RED}The public URL https://${host}/ responded (HTTP ${_code}) but did not serve Wallos (no Wallos page found); the domain may point at a different server.${NC}"
+                msg "${RED}$(tprintf wl_cf_not_wallos "https://${host}/" "$_code")${NC}"
                 return 1 ;;
             ''|000|5*) sleep 2; _tries=$((_tries + 1)); continue ;;
             *) break ;;
@@ -4877,12 +4893,12 @@ _wallos_db_repair_resume_interrupted() {
     _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
     _bak_hash=$(sha256sum "$_rb/wallos.db" 2>/dev/null | awk '{print $1}')
     if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
-        msg "${YELLOW}Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.${NC}"
+        msg "${YELLOW}$(tr_msg wl_repair_resume_stale)${NC}"
         rm -f -- "$_rj" || return 1
         return 0
     fi
     if [[ ! -f "$_db" ]]; then
-        msg "${YELLOW}Resuming interrupted database repair: live database missing; restoring the consistent backup set.${NC}"
+        msg "${YELLOW}$(tr_msg wl_repair_resume_restore)${NC}"
         for _side in wallos.db wallos.db-wal wallos.db-shm wallos.db-journal; do
             [[ -e "$_rb/$_side" ]] || continue
             [[ -f "$_rb/$_side" && ! -L "$_rb/$_side" ]] || return 1
@@ -4892,7 +4908,7 @@ _wallos_db_repair_resume_interrupted() {
         rm -f -- "$_rj" || return 1
         return 0
     fi
-    msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
+    msg "${YELLOW}$(tr_msg wl_repair_resume_sidecars)${NC}"
     for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
         rm -f -- "$WALLOS_DIR/db/$_side" || return 1
     done
@@ -4972,7 +4988,10 @@ wallos_db_repair_poisoned() {
     # G9b-05: a leftover repair journal must be resumed (and cleared)
     # before the fresh diagnosis, or the diagnose gate above would
     # refuse every retry of an interrupted repair.
-    _wallos_db_repair_resume_interrupted || return 1
+    # a15-N5: resume may have stopped a running container before
+    # failing; like every later failure path in this function, route
+    # through the shared abort so the container is restarted.
+    _wallos_db_repair_resume_interrupted || { _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     _diag=$(wallos_db_diagnose "$_image"); _drc=$?
     case "$_drc" in
         1) msg "${GREEN}$(tr_msg wl_repair_healthy)${NC}"; return 0 ;;
@@ -5640,25 +5659,33 @@ _wallos_fw_rule_live() {
 }
 
 # G9b-08(B): print the live managed Wallos container's publicly
-# published HostPorts (one "hostip:hostport" pair per line).
+# published HostPorts (one "hostip:hostport/proto" entry per line).
 # Tri-state: 0 = probed (container absent, or present and managed --
 # pairs printed, possibly none); 1 = a container holds the name but
-# is not A-Box-managed (refuse); 2 = unknown (no docker binary, or
-# an inspect error that is not a proven absence).
+# is not A-Box-managed (refuse); 2 = unknown (no docker binary, an
+# inspect error that is not a proven absence, or a failed Ports
+# query -- a15-N8: a failed query must not masquerade as "no ports").
 # Only non-loopback bindings are printed: a loopback-only HostPort
 # never had a public firewall opening, and its port number alone
 # must never become evidence against another feature's public rule.
 _wallos_fw_container_ports() {
-    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport=''
+    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport='' _proto=''
     if _err=$(docker container inspect wallos 2>&1 >/dev/null); then
         _cid=$(_wallos_container_id 2>/dev/null || true)
         [[ -n "$_cid" ]] || return 2
         _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_cid" 2>/dev/null || true)
         [[ "$_lbl" == 'true' ]] || return 1
-        _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null || true)
+        # a15-N8: a failed Ports query is unknown (2), not "no ports".
+        # a15-N7: the Go template keeps the protocol key $k, so a UDP
+        # publish is no longer reported as a bare HostIp:HostPort.
+        if ! _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{$k}}|{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null); then
+            return 2
+        fi
         for _pair in $_pairs; do
-            _hip="${_pair%:*}"; _hport="${_pair##*:}"
-            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s\n' "$_hip" "$_hport" ;; *) continue ;; esac
+            _proto="${_pair%%|*}"; _proto="${_proto##*/}"
+            _hip="${_pair#*|}"; _hip="${_hip%:*}"; _hport="${_pair##*:}"
+            case "$_proto" in tcp|udp) ;; *) continue ;; esac
+            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s/%s\n' "$_hip" "$_hport" "$_proto" ;; *) continue ;; esac
         done
         return 0
     elif _wallos_container_gone "$_err"; then
@@ -5746,19 +5773,23 @@ wallos_fw_import_legacy_registry() {
     # cannot be verified, so a success claim would be unverified);
     # with a registry in place the registry identifies the openings
     # and the probe gap is skipped.
-    local _cports='' _cprc=0 _cport='' _container_ports_found=0
+    local _cports='' _cprc=0 _cport='' _cproto='' _cspec='' _container_ports_found=0
     local -a _ccandidates=()
     _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
     case "$_cprc" in
         0)
             for _cport in $_cports; do
-                _cport="${_cport##*:}"
-                if valid_canonical_port "$_cport" 2>/dev/null; then
+                # a15-N7: helper entries are "hostip:hostport/proto";
+                # register the REAL protocol, never a hardcoded /tcp.
+                _cproto="${_cport##*/}"
+                _cspec="${_cport%/*}"; _cspec="${_cspec##*:}"
+                case "$_cproto" in tcp|udp) ;; *) continue ;; esac
+                if valid_canonical_port "$_cspec" 2>/dev/null; then
                     # Container-derived candidates are probed in their
                     # own loop below: their HostIp was already proven
                     # public by the helper, so the state-BIND gate of
                     # the state-candidate loop must not skip them.
-                    _ccandidates+=("${_cport}/tcp")
+                    _ccandidates+=("${_cspec}/${_cproto}")
                     _container_ports_found=1
                 fi
             done

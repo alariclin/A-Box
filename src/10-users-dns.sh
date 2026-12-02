@@ -1286,7 +1286,20 @@ users_reg_lock_acquire() {
         _old_umask=$(umask)
         umask 077
         set -o noclobber
-        exec {_create_fd}>"$lock_file" 2>/dev/null
+        # S1-D1 (audit-followup-20261202): NEVER put 2>/dev/null on
+        # this bare exec. A bare exec with redirections and no
+        # command applies the redirections to the current shell
+        # permanently: the 2>/dev/null redirected the whole
+        # interactive shell's stderr to /dev/null for the rest of
+        # the process, so every later read -p prompt (which prints
+        # to stderr) became invisible and the wizard stalled at the
+        # post-deploy pause (same trap as Q4-1 in _cf_lock_release,
+        # src/07). The 2>/dev/null never even silenced the noclobber
+        # failure: a failed redirection is diagnosed by the shell
+        # itself to the shell's stderr before the command's own
+        # redirections take effect, so dropping it changes no
+        # observable output in any path.
+        exec {_create_fd}>"$lock_file"
         _create_rc=$?
         (( _noclobber_was_set == 1 )) || set +o noclobber
         umask "$_old_umask"

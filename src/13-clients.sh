@@ -746,36 +746,45 @@ _clash_registry_users_json() {
 # fallback (multi-user -> "login:secret", single user -> bare
 # secret). On sing-box core Hy2 is password-only even multi-user
 # (R1-11-F05), so the bare registry secret is used directly and no
-# live lookup is attempted. Prints the password (no trailing
-# newline); rc 1 when no credential can be determined.
+# live lookup is attempted. Sets _clash_hy2_upass (no stdout); rc 1
+# when no credential can be determined.
+# a17-N4: the result is returned in a global, NOT printed: the old
+# stdout contract forced the caller to read the value through $(...),
+# which eats trailing newlines, so the producer had to append the
+# __ABOX_TRAILING_NL_KEEP__ sentinel in the _eff branch -- and the
+# caller then stripped it unconditionally, truncating a genuine
+# password that literally ended in the sentinel string. Called
+# directly (never in $(...)), the function strips the sentinel only
+# from the _eff-branch value, where it was appended; the other
+# branches return their raw values untouched, and a real trailing
+# newline survives because no command substitution is involved.
 # $1 = login (.login // .name); $2 = registry secret;
 # $3 = enabled user count; $4 = core (${CORE}).
 _clash_hy2_user_password() {
     local login="$1" reg_secret="$2" encount="${3:-1}" core="${4:-${CORE:-}}" _eff=''
+    _clash_hy2_upass=''
     [[ -n "$login" ]] || return 1
     if [[ "$core" == 'singbox' || "$core" == 'sing-box' ]]; then
         [[ -n "$reg_secret" ]] || return 1
-        printf '%s' "$reg_secret"
+        _clash_hy2_upass="$reg_secret"
         return 0
     fi
     _eff=$(hy2_effective_password_for_user "$login" "${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}" 2>/dev/null || true)
     if [[ -n "$_eff" ]]; then
-        # G10a-13: do NOT strip the __ABOX_TRAILING_NL_KEEP__
-        # sentinel here. The producer appends it precisely so the
-        # value survives $(...), and stripping it here lets the
-        # caller's $(...) strip the secret's real trailing newline
-        # instead. The sentinel travels through this function's
-        # output and is removed by the caller, after the last
-        # command substitution (see write_clash_yaml).
-        printf '%s' "$_eff"
+        # G10a-13 (a17-N4): strip the sentinel HERE, in the only
+        # branch whose value carries one. The producer appends it so
+        # the value survives the $(...) above; this function is itself
+        # called directly, so the stripped value's real trailing
+        # newline (if any) reaches the caller intact.
+        _clash_hy2_upass=${_eff%__ABOX_TRAILING_NL_KEEP__}
         return 0
     fi
     if (( encount >= 2 )) && [[ -n "$reg_secret" ]]; then
-        printf '%s' "${login}:${reg_secret}"
+        _clash_hy2_upass="${login}:${reg_secret}"
         return 0
     fi
     [[ -n "$reg_secret" ]] || return 1
-    printf '%s' "$reg_secret"
+    _clash_hy2_upass="$reg_secret"
     return 0
 }
 
@@ -830,6 +839,33 @@ _ss_node_publishable() {
     return 0
 }
 
+# a17-N2: the OTHER Hy2 implementation's user state, consulted when
+# the serving implementation's config file is missing (see
+# _hy2_node_publishable). Tri-state: 0 the other implementation has
+# at least one usable user, 1 it exists but has no usable user, 2 it
+# is absent/unreadable (a pure .env-driven context).
+_hy2_other_impl_users() {
+    local _cfg='' _users='' _stripped=''
+    case "${CORE:-}" in
+        sing-box|singbox)
+            _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
+            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 2
+            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
+            [[ -n "$_users" && "$_users" != '[]' ]] && return 0
+            return 1
+            ;;
+        *)
+            _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
+            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 2
+            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null || true)
+            if [[ -n "${_stripped//[[:space:]]/}" ]]; then
+                if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 0; fi
+            fi
+            return 1
+            ;;
+    esac
+}
+
 _hy2_node_publishable() {
     # G10a-09: the check consults ONLY the implementation that serves
     # the current CORE. The old code accepted EITHER implementation
@@ -840,11 +876,20 @@ _hy2_node_publishable() {
     # cannot authenticate. A missing config file for the serving
     # implementation still fails open (nothing readable: .env-driven
     # contexts); a present file with no usable users refuses.
-    local _cfg='' _users='' _rc=0 _stripped=''
+    # a17-N2: the fail-open above has one exception -- when the other
+    # implementation's config EXISTS but has no usable user, the stale
+    # .env-driven node is refused: no implementation anywhere can
+    # authenticate it. An absent other implementation (or one with
+    # users) keeps the old fail-open.
+    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0
     case "${CORE:-}" in
         sing-box|singbox)
             _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
-            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+            if [[ ! -f "$_cfg" || -L "$_cfg" ]]; then
+                _hy2_other_impl_users || _other_rc=$?
+                (( _other_rc == 1 )) && return 1
+                return 0
+            fi
             _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null || true)
             if [[ -n "${_stripped//[[:space:]]/}" ]]; then
                 if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 0; fi
@@ -853,7 +898,11 @@ _hy2_node_publishable() {
             ;;
         *)
             _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
-            [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+            if [[ ! -f "$_cfg" || -L "$_cfg" ]]; then
+                _hy2_other_impl_users || _other_rc=$?
+                (( _other_rc == 1 )) && return 1
+                return 0
+            fi
             _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
             [[ -n "$_users" && "$_users" != '[]' ]] && return 0
             return 1
@@ -1040,6 +1089,21 @@ PY_CLASH_REALPATH
     # G10a-15: Hy2 without a domain dials S_IP (LINK_IP); with no
     # usable host its node would carry server: "".
     if [[ -z "${HY2_DOMAIN:-}" ]] && (( _clash_host_ok == 0 )); then hy2_yaml_emit=false; fi
+    # a17-N3: whether any in-scope leg is genuinely unjudgeable for
+    # want of LINK_IP. Vision / XHTTP / SS always dial LINK_IP, and
+    # Hy2 does too unless HY2_DOMAIN is set (then the domain is the
+    # server and the leg was judged without LINK_IP). The stale-file
+    # carve-out below applies only while such a leg is in scope; when
+    # every in-scope leg is LINK_IP-independent, an all-skipped render
+    # means every leg was authoritatively gated dead, and the stale
+    # file must still be replaced.
+    local _clash_linkip_unknown=0
+    if (( _clash_host_ok == 0 )); then
+        case "${MODE:-}" in
+            *'VISION'*|*'XHTTP'*|*'SS'*|*'ALL'*) _clash_linkip_unknown=1 ;;
+            *'HY2'*) [[ -z "${HY2_DOMAIN:-}" ]] && _clash_linkip_unknown=1 ;;
+        esac
+    fi
     local _vision_emit=0 _xhttp_emit=0 _ss_emit=0 _vision_base_emit=0 _xhttp_base_emit=0
     # H-24(3): nodes actually emitted (multi-user lists below).
     local _hy2_emit=0
@@ -1131,16 +1195,16 @@ PY_CLASH_REALPATH
                 _ulogin=$(printf '%s' "$_u" | jq -r '.login // ""' 2>/dev/null || true)
                 [[ -n "$_uname" ]] || continue
                 [[ -n "$_ulogin" ]] || _ulogin="$_uname"
-                if ! _upass=$(_clash_hy2_user_password "$_ulogin" "$_usecret" "$_hy2_count" "${CORE:-}" 2>/dev/null); then
+                if ! _clash_hy2_user_password "$_ulogin" "$_usecret" "$_hy2_count" "${CORE:-}" 2>/dev/null; then
                     msg "${YELLOW}[!] Skipping Hy2 user '$_uname': no usable credential.${NC}" >&2
                     continue
                 fi
-                # G10a-13: the sentinel is stripped HERE, after the
-                # last command substitution above -- stripping it
-                # inside _clash_hy2_user_password let $(...) eat the
-                # secret's real trailing newline. A no-op on the
-                # branches that never carry a sentinel.
-                _upass=${_upass%__ABOX_TRAILING_NL_KEEP__}
+                # a17-N4: the password arrives in _clash_hy2_upass (the
+                # function is called directly, never in $(...)); the
+                # sentinel was already stripped inside it, in the only
+                # branch that carries one. No strip here: a genuine
+                # password ending in the sentinel text must survive.
+                _upass="$_clash_hy2_upass"
                 _hy2_names+=("$_uname")
                 _hy2_passes+=("$_upass")
             done <<< "$_hy2_users_json"
@@ -1434,7 +1498,18 @@ EOF_CLASH
         # (the last good export) instead of being replaced with an
         # empty one. The next refresh with a known host removes the
         # dead nodes then.
+        # a17-N3: the carve-out covers only legs that actually depend
+        # on the missing LINK_IP (_clash_linkip_unknown). A domain
+        # Hy2 leg needs no LINK_IP and was judged dead by the live
+        # gate above; when no LINK_IP-dependent leg is in scope, the
+        # stale file is replaced exactly as when the host is known.
+        local _clash_stale_replace=0
         if [[ -f "$out" ]] && (( _clash_host_ok == 1 )); then
+            _clash_stale_replace=1
+        elif [[ -f "$out" ]] && (( _clash_linkip_unknown == 0 )) && [[ -n "${MODE:-}" ]]; then
+            _clash_stale_replace=1
+        fi
+        if (( _clash_stale_replace == 1 )); then
             msg "${YELLOW}[!] All protocols were skipped; replacing the stale Clash YAML with the current (empty) output so the removed node stops being published.${NC}" >&2
         else
             msg "${YELLOW}[!] All protocols were skipped; refusing to emit a Clash YAML with no proxies.${NC}" >&2
@@ -1485,7 +1560,16 @@ _vless_live_uuid_member() {
         *) return 2 ;;
     esac
     [[ -n "$_live" ]] || return 1
-    if grep -qxF -- "$_uuid" <<< "$_live"; then return 0; else return 1; fi
+    # a17-N1: compare with shell builtins: the old grep -qxF put the
+    # full VLESS UUID into an external process's argv (ps-visible;
+    # same class as G-N10). A line-by-line [[ == ]] match is exact
+    # (the quoted right side is a literal, never a glob) and keeps the
+    # UUID in-process.
+    local _l=''
+    while IFS= read -r _l; do
+        [[ "$_l" == "$_uuid" ]] && return 0
+    done <<< "$_live"
+    return 1
 }
 # R60-M2: is this UUID deliverable as an XHTTP node in the
 # single-user file? Tri-state: 0 deliverable, 1 authoritatively

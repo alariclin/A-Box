@@ -23620,7 +23620,12 @@ ufw_is_active() {
 nftables_native_rules_present() {
     command -v nft >/dev/null 2>&1 || return 1
     local ruleset rc
-    ruleset=$(nft -nn list ruleset 2>/dev/null); rc=$?
+    # q04-N2 (20261201): ask for numeric priorities first so the
+    # classifier sees integers, not aliases (filter/dstnat/...);
+    # fall back to the plain form on old nft binaries that do not
+    # know --numeric-priority (-y, nft(8)). The classifier also
+    # accepts aliases (see norm_priority), so either form classifies.
+    ruleset=$(nft -nn --numeric-priority list ruleset 2>/dev/null || nft -nn list ruleset 2>/dev/null); rc=$?
     (( rc == 0 )) || return 2
     # SYD-B E1a: a fail2ban-only ruleset is not native-nftables
     # evidence. Drop fail2ban-namespace tables (name f2b, f2b-...,
@@ -23711,7 +23716,14 @@ nftables_native_rules_present() {
             for (i = 1; i <= n; i++) {
                 if (a[i] == "type" && i + 1 <= n) pend_type = tolower(a[i+1])
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
-                if (a[i] == "priority" && i + 1 <= n) pend_priority = a[i+1]
+                if (a[i] == "priority" && i + 1 <= n) {
+                    pend_priority = a[i+1]
+                    # q04-N2 (20261201): nft prints a priority near a
+                    # standard value as a relative expression, e.g.
+                    # "mangle - 5" (-155). Blank it: it is not the
+                    # alias value and must not match the standard.
+                    if (i + 2 <= n && (a[i+2] == "-" || a[i+2] == "+")) pend_priority = ""
+                }
             }
         }
         function expected_type(tbl, chn) {
@@ -23731,7 +23743,7 @@ nftables_native_rules_present() {
         # r03-N2 (20261201): the iptables-nft standard priority for a
         # (table, hook) pair (wiki.nftables.org, Configuring chains):
         # raw -300, mangle -150, nat dst -100 / src 100, filter 0,
-        # security 50. "" means the pair has no standard priority.
+        # security 150 (live; see MERGE CORRECTION below).
         # r03-N2 (20261201): standard iptables-nft base-chain priority
         # per (table, hook). MERGE CORRECTION (2026-12-02, S1 live
         # iptables-nft 1.8.10 + iptables-restore-translate): the arb59
@@ -23758,7 +23770,47 @@ nftables_native_rules_present() {
             }
             return ""
         }
-        function eval_chain(    _std) {
+        function norm_priority(p) {
+            # q04-N2 (20261201): normalize a printed priority to its
+            # numeric value. A plain integer passes through; a
+            # standard nftables alias maps to its nftables value
+            # (nft(8) standard priority table; wiki.nftables.org
+            # "Configuring chains"): raw -300, mangle -150, dstnat
+            # -100, filter 0, security 50, srcnat 100. NOTE: these
+            # are the nftables alias values, NOT the iptables-nft
+            # ones -- security is 50 as an alias, but iptables-nft
+            # emits security at 150 (MERGE CORRECTION above), so an
+            # alias "security" correctly does NOT match
+            # std_priority("security") == 150. Returns "?" when the
+            # printed priority cannot be normalized ("", an unknown
+            # name, a relative expression blanked by
+            # parse_hook_type). "?" (not "") is the sentinel because
+            # awk may compare 0 == "" as true, which would
+            # misclassify the filter alias (0) as unknown.
+            if (p ~ /^-?[0-9]+$/) return p + 0
+            if (tolower(p) == "raw") return -300
+            if (tolower(p) == "mangle") return -150
+            if (tolower(p) == "dstnat") return -100
+            if (tolower(p) == "filter") return 0
+            if (tolower(p) == "security") return 50
+            if (tolower(p) == "srcnat") return 100
+            return "?"
+        }
+        function std_chains(tbl, chn) {
+            # q04-N1 (20261201): the base chains iptables-nft
+            # creates per table. raw has PREROUTING/OUTPUT only;
+            # filter INPUT/FORWARD/OUTPUT; nat PREROUTING/INPUT/
+            # OUTPUT/POSTROUTING (no FORWARD); mangle all five;
+            # security INPUT/FORWARD/OUTPUT.
+            chn = tolower(chn)
+            if (tbl == "raw") return (chn == "prerouting" || chn == "output")
+            if (tbl == "filter") return (chn == "input" || chn == "forward" || chn == "output")
+            if (tbl == "nat") return (chn == "prerouting" || chn == "input" || chn == "output" || chn == "postrouting")
+            if (tbl == "mangle") return (chn == "prerouting" || chn == "input" || chn == "forward" || chn == "output" || chn == "postrouting")
+            if (tbl == "security") return (chn == "input" || chn == "forward" || chn == "output")
+            return 0
+        }
+        function eval_chain(    _std, _pri) {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
             # G3-03 (arb-B): an UPPERCASE standard name inside a compat
@@ -23772,13 +23824,23 @@ nftables_native_rules_present() {
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
                 if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
+                # q04-N1 (20261201): a chain outside the set owned by
+                # the table (e.g. raw INPUT -- iptables-nft raw has
+                # only PREROUTING/OUTPUT) can never come from
+                # iptables-nft, whatever its priority says.
+                if (!std_chains(tolower(pend_name), pend_cname)) { native = 1; return }
                 # r03-N2 (20261201): a same-name/hook/type chain is
                 # iptables-nft evidence ONLY when its priority is the
-                # standard one for the pair. A missing, non-numeric,
-                # or different priority (or a pair with no standard,
+                # standard one for the pair. A missing, unknown, or
+                # different priority (or a pair with no standard,
                 # e.g. nat FORWARD) is native nftables evidence.
+                # q04-N2 (20261201): the printed priority may be a
+                # standard alias (filter/dstnat/...); norm_priority
+                # maps it to its numeric value before comparing, so
+                # the corrected std_priority mapping is untouched.
                 _std = std_priority(tolower(pend_name), pend_hook)
-                if (pend_priority == "" || pend_priority !~ /^-?[0-9]+$/ || _std == "" || pend_priority + 0 != _std) { native = 1; return }
+                _pri = norm_priority(pend_priority)
+                if (_pri == "?" || _std == "" || _pri != _std) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {
@@ -27376,7 +27438,7 @@ validate_core_asset_binary_version() {
     # argo minimal-install paths fetch with no guard, so they get the
     # plain 10s cap. A missing `timeout` binary also fails closed
     # instead of running uncapped.
-    local _probe_timeout=10 _remaining='' _rrc=0
+    local _probe_timeout=10 _remaining='' _rrc=0 _probe_max_bytes=65536 _probe_out_size=''
     command -v timeout >/dev/null 2>&1 || return 2
     _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _rrc=$?
     if (( _rrc == 2 )); then return 2; fi
@@ -27397,8 +27459,29 @@ validate_core_asset_binary_version() {
             # to a file, not a command-substitution pipe, so a surviving
             # descendant holding stdout cannot block the caller either.
             _probe_out="$workdir/.probe.out"
-            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
-            output=$(cat "$_probe_out" 2>/dev/null || true)
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
@@ -27412,8 +27495,29 @@ validate_core_asset_binary_version() {
             # to a file, not a command-substitution pipe, so a surviving
             # descendant holding stdout cannot block the caller either.
             _probe_out="$workdir/.probe.out"
-            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
-            output=$(cat "$_probe_out" 2>/dev/null || true)
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -27433,8 +27537,29 @@ validate_core_asset_binary_version() {
             # to a file, not a command-substitution pipe, so a surviving
             # descendant holding stdout cannot block the caller either.
             _probe_out="$workdir/.probe.out"
-            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
-            output=$(cat "$_probe_out" 2>/dev/null || true)
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;

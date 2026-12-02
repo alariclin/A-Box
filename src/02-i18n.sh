@@ -1556,6 +1556,12 @@ tr_msg() {
         fa:wl_rt_ce_fail) echo '[!] نصب Docker CE ناموفق بود؛ اینکه بسته‌های متعارض حذف شده‌اند یا نه به مرحلهٔ شکست بستگی دارد: شکست در مرحلهٔ حل/دانلود آن‌ها را دست‌نخورده می‌گذارد، اما شکست هنگام اجرا ممکن است بخشی را اعمال کرده باشد -- با `dnf history` بررسی و در صورت نیاز بازگردانید.' ;;
         zh-tw:wl_rt_ce_fail) echo '[!] Docker CE 安裝失敗；衝突套件是否被移除取決於失敗階段：解析／下載失敗則未動，執行期失敗可能已部分變更，請用 dnf history 檢查並按需回復。' ;;
         ja:wl_rt_ce_fail) echo '[!] Docker CE のインストールに失敗しました。競合パッケージが削除されたかどうかは失敗した段階によります。解決／ダウンロード段階での失敗なら変更はありませんが、実行時の失敗では部分的に適用されている可能性があります。`dnf history` で確認し、必要に応じてロールバックしてください。' ;;
+        zh:wl_rt_erase_changed) echo '[!] 确认后待删除包清单已变化（确认期间软件源或包数据库有变动）；未继续安装 Docker CE，请重新运行以确认最新的清单。' ;;
+        en:wl_rt_erase_changed) echo '[!] The package removal list changed after confirmation (the repositories or package database changed while waiting); Docker CE installation was not continued. Re-run to confirm the current list.' ;;
+        ru:wl_rt_erase_changed) echo '[!] Список пакетов для удаления изменился после подтверждения (репозитории или база пакетов изменились во время ожидания); установка Docker CE не продолжена. Запустите повторно, чтобы подтвердить актуальный список.' ;;
+        fa:wl_rt_erase_changed) echo '[!] فهرست بسته‌های قابل‌حذف پس از تأیید تغییر کرد (مخازن یا پایگاه بسته‌ها در زمان انتظار تغییر کردند)؛ نصب Docker CE ادامه نیافت. دوباره اجرا کنید تا فهرست جاری تأیید شود.' ;;
+        zh-tw:wl_rt_erase_changed) echo '[!] 確認後待刪除套件清單已變化（確認期間軟體源或套件資料庫有變動）；未繼續安裝 Docker CE，請重新執行以確認最新的清單。' ;;
+        ja:wl_rt_erase_changed) echo '[!] 確認後に削除対象パッケージの一覧が変わりました（確認中にリポジトリまたはパッケージデータベースが変更されました）。Docker CE のインストールを続行しませんでした。最新の一覧を確認するため、再実行してください。' ;;
         zh:wl_rt_unsupported) echo '当前系统 %s 暂不支持自动安装 Docker，未修改系统。' ;;
         en:wl_rt_unsupported) echo 'OS %s does not support automatic Docker installation; no system changes made.' ;;
         ru:wl_rt_unsupported) echo 'ОС %s не поддерживается автоматической установкой Docker; системные изменения не выполнены.' ;;

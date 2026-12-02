@@ -65791,11 +65791,22 @@ _dns_state_mode_doh() {
 # R-N24: systemd honours the LAST DNSOverTLS= assignment, so the
 # verdict comes from the last assignment line (any value), not from
 # any yes line anywhere in the file.
+# q11-N2: the last value is a systemd boolean, not the literal word
+# `yes`: `true`/`1`/`on` (any case) enable DoT exactly like `yes`, so
+# only the literal-yes test misjudged a live DoT setup as off. The
+# accepted set is the common boolean true-spellings; `opportunistic`
+# stays false on purpose (R-N24): this probe detects A-Box strict-DoT
+# mode (a TLS name must be recoverable), not opportunistic TLS.
 _dns_state_mode_dot() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _last
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _last _val
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
     _last=$(grep -E '^[[:space:]]*DNSOverTLS=[^[:space:]]+[[:space:]]*$' "$_dropin" 2>/dev/null | tail -1 || true)
-    [[ "$_last" =~ ^[[:space:]]*DNSOverTLS=yes[[:space:]]*$ ]]
+    [[ "$_last" =~ ^[[:space:]]*DNSOverTLS=([^[:space:]]+)[[:space:]]*$ ]] || return 1
+    _val="${BASH_REMATCH[1]}"
+    case "${_val,,}" in
+        yes|true|1|on) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # G8-7: the TLS authentication hostname of the current DoT setup, parsed
@@ -65808,18 +65819,29 @@ _dns_state_mode_dot() {
 # semantics). Every DNS= line is folded in order instead of reading
 # only the first one, so a drop-in that starts with an empty DNS=
 # still yields the name from the later lines.
+# q11-N4: only DNS= lines under [Resolve] count. systemd ignores any
+# other section, so an empty DNS= under [Other] (or a DNS= before the
+# first section header) must not clear the [Resolve] server list.
+# The file is read line by line with the current section tracked;
+# section headers are matched exactly (`[Resolve]`, case-sensitive).
 _dns_dot_tls_name() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name _val
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name _val _section=''
     local -a _servers=() _chunk=()
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
+        if [[ "$_line" =~ ^[[:space:]]*\[([^][]*)\][[:space:]]*$ ]]; then
+            _section="${BASH_REMATCH[1]}"
+            continue
+        fi
+        [[ "$_section" == 'Resolve' ]] || continue
+        [[ "$_line" =~ ^[[:space:]]*DNS= ]] || continue
         _val="${_line#*=}"
         _val="${_val#"${_val%%[![:space:]]*}"}"
         _val="${_val%"${_val##*[![:space:]]}"}"
         if [[ -z "$_val" ]]; then _servers=(); continue; fi
         IFS=$' \t\n' read -ra _chunk <<< "$_val" || true
         _servers+=("${_chunk[@]}")
-    done < <(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null)
+    done < "$_dropin"
     [[ "${#_servers[@]}" -gt 0 ]] || return 1
     for _tok in "${_servers[@]}"; do
         case "$_tok" in
@@ -72639,31 +72661,57 @@ _fail2ban_expected_param() {
 }
 
 # G8-10: normalize a fail2ban time value to plain seconds. Plain (and
-# negative) integers pass through; a single trailing unit (s/m/h/d/w)
-# is converted. Anything else fails (rc 1) so the caller skips the
-# parameter instead of comparing incomparable shapes.
+# negative) integers pass through; one or more <digits><unit> groups
+# (s/m/h/d/w) are converted and summed. Anything else fails (rc 1);
+# the caller treats an unconvertible value as a mismatch (fail
+# closed), never as a skip.
 # R-N3: values are decimal, never octal. A leading zero must not
 # change the value (010m is 600, not 480; 08m is 480, not an error),
 # and a bare "010" must compare equal to "10", so leading zeros are
 # stripped via 10# before any arithmetic. 10# rejects a sign, so the
 # sign is carried separately (-0 normalises to 0).
+# q11-N3: fail2ban also accepts compound durations (e.g. `1h30m`), so
+# the single-unit branch is generalised to a sum of groups; spaces
+# between groups are tolerated.
+# q11-N5: bash arithmetic wraps silently at 64 bits (2^64+600 became
+# 600), so every conversion is overflow-guarded before it is used:
+# the 10# conversion is verified by round-trip (a wrapped value can
+# never re-stringify to its canonical digits), and each multiplication
+# and addition is checked against 9223372036854775807 first. An
+# overflowing value fails (rc 1) instead of normalising to a wrong
+# small number.
 _fail2ban_seconds() {
-    local _v="$1" _n _u _sign=''
+    local _v="$1" _n _u _sign='' _digits _canon _total=0 _rest _num _term _mult
     if [[ "$_v" =~ ^(-?)([0-9]+)$ ]]; then
-        _sign="${BASH_REMATCH[1]}"; _n=$(( 10#${BASH_REMATCH[2]} ))
+        _sign="${BASH_REMATCH[1]}"; _digits="${BASH_REMATCH[2]}"
+        _canon="${_digits#"${_digits%%[!0]*}"}"
+        [[ -n "$_canon" ]] || _canon='0'
+        _n=$(( 10#$_canon ))
+        [[ "$_n" == "$_canon" ]] || return 1
         (( _n == 0 )) && _sign=''
         printf '%s' "${_sign}${_n}"; return 0
     fi
-    if [[ "$_v" =~ ^([0-9]+)([smhdw])$ ]]; then
-        _n=$(( 10#${BASH_REMATCH[1]} )); _u="${BASH_REMATCH[2]}"
-        case "$_u" in
-            s) printf '%s' "$_n" ;;
-            m) printf '%s' "$(( _n * 60 ))" ;;
-            h) printf '%s' "$(( _n * 3600 ))" ;;
-            d) printf '%s' "$(( _n * 86400 ))" ;;
-            w) printf '%s' "$(( _n * 604800 ))" ;;
-        esac
-        return 0
+    _rest="${_v//[[:space:]]/}"
+    if [[ "$_rest" =~ ^([0-9]+[smhdw])+$ ]]; then
+        while [[ "$_rest" =~ ^([0-9]+)([smhdw])(.*)$ ]]; do
+            _digits="${BASH_REMATCH[1]}"; _u="${BASH_REMATCH[2]}"; _rest="${BASH_REMATCH[3]}"
+            _canon="${_digits#"${_digits%%[!0]*}"}"
+            [[ -n "$_canon" ]] || _canon='0'
+            _num=$(( 10#$_canon ))
+            [[ "$_num" == "$_canon" ]] || return 1
+            case "$_u" in
+                s) _mult=1 ;;
+                m) _mult=60 ;;
+                h) _mult=3600 ;;
+                d) _mult=86400 ;;
+                w) _mult=604800 ;;
+            esac
+            (( _num <= 9223372036854775807 / _mult )) || return 1
+            _term=$(( _num * _mult ))
+            (( _total <= 9223372036854775807 - _term )) || return 1
+            _total=$(( _total + _term ))
+        done
+        printf '%s' "$_total"; return 0
     fi
     return 1
 }
@@ -72673,12 +72721,151 @@ _fail2ban_seconds() {
 # or [DEFAULT]) are compared. A loaded value that cannot be read counts
 # as a mismatch (fail closed): a running jail must answer `get`, and an
 # unreadable parameter must never be reported as converged.
-# R-N2: `filter` is deliberately NOT compared here: fail2ban-client(1)
-# (v1.0.1, Debian) lists no `filter` query under JAIL INFORMATION, so
+# q11-N3: the same fail-closed rule applies to the expected side: an
+# expected value that cannot be converted to seconds is a mismatch
+# (return 1), not a skip. Skipping it let a stale loaded value (e.g.
+# bantime 600s against an expected `1h30m`) be judged converged, so
+# the reload that would have applied the new value never happened.
+# q11-N1: the filter a jail runs with is NOT a queryable
+# fail2ban-client `get` parameter (R-N2: `get <jail> filter` always
+# fails), so a filter-only change was invisible to the convergence
+# check. A textual failregex comparison cannot close the gap
+# either: `get <jail> failregex` prints the regexes with <HOST>
+# expanded, while the on-disk filter (and `fail2ban-client -d`)
+# keeps <HOST> literal, so the two sides never compare equal even
+# when the filter is unchanged (verified against real fail2ban
+# 1.1.0). The check therefore compares against what the converge
+# last applied, recorded in the marker file: a disk change, or a
+# runtime-only regex change (`set <jail> addfailregex`), makes the
+# marker stale and forces a reload. A missing marker fails closed
+# (mismatch): the first run after an upgrade reloads once, then
+# records. Marker lines (tab-separated, one per jail):
+#   <jail> <filter value> <disk sha256> <loaded sha256>
+# The marker path honours ABOX_F2B_FILTER_STATE (test override);
+# the default follows the /etc/ddr dotfile convention.
+_fail2ban_expected_filter() {
+    local _jail="$1" _filter
+    _filter=$(_fail2ban_expected_param "$_jail" 'filter' 2>/dev/null) || _filter=''
+    # fail2ban defaults an unset filter to the jail name
+    # (jail.conf [DEFAULT]: filter = %(__name__)s).
+    [[ -n "$_filter" ]] || _filter="$_jail"
+    printf '%s' "$_filter"
+}
+
+# q11-N1: sha256 over a filter definition: the filter file itself,
+# its .local overlay when present, and any files it pulls in via
+# before=/after= (resolved recursively; the visited set caps the
+# walk, so cycles terminate). Include parsing is best-effort and
+# only feeds the hash: a missed include can only delay detection
+# of that include's edits, never fabricate a match. A
+# missing/unreadable file fails closed (rc 1).
+_fail2ban_filter_disk_hash() {
+    local _name="$1" _dir='/etc/fail2ban/filter.d'
+    local -a _queue=() _seen=() _files=()
+    local _f _h _line _inc _tok _found _i _list
+    local -a _toks=()
+    _queue+=("$_dir/$_name.conf")
+    [[ -f "$_dir/$_name.local" ]] && _queue+=("$_dir/$_name.local")
+    while (( ${#_queue[@]} > 0 )); do
+        _f="${_queue[0]}"; _queue=("${_queue[@]:1}")
+        _found=0
+        for _i in "${_seen[@]}"; do [[ "$_i" == "$_f" ]] && _found=1 && break; done
+        (( _found == 1 )) && continue
+        _seen+=("$_f")
+        [[ -f "$_f" ]] || return 1
+        _files+=("$_f")
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            [[ "$_line" =~ ^(before|after)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+            _inc="${BASH_REMATCH[2]}"
+            _inc="${_inc%%[#;]*}"
+            IFS=' ,' read -ra _toks <<< "$_inc" || true
+            for _tok in "${_toks[@]}"; do
+                [[ -n "$_tok" ]] || continue
+                case "$_tok" in
+                    /*) _queue+=("$_tok") ;;
+                    *) _queue+=("$_dir/$_tok") ;;
+                esac
+            done
+        done < "$_f"
+    done
+    [[ "${#_files[@]}" -gt 0 ]] || return 1
+    _list=$(sha256sum -- "${_files[@]}" 2>/dev/null | awk '{print $1}') || return 1
+    [[ "$(printf '%s\n' "$_list" | wc -l)" -eq "${#_files[@]}" ]] || return 1
+    _h=$(printf '%s\n' "$_list" | sort | sha256sum | awk '{print $1}') || return 1
+    [[ -n "$_h" ]] || return 1
+    printf '%s' "$_h"
+}
+
+# q11-N1: sha256 over the jail's currently loaded regexes, exactly
+# as fail2ban-client reports them (`get failregex` +
+# `get ignoreregex`). A failed query fails closed (rc 1): an
+# unreadable loaded state must never be reported as converged.
+_fail2ban_filter_loaded_hash() {
+    local _jail="$1" _fr _ir _h
+    _fr=$(fail2ban-client get "$_jail" failregex 2>/dev/null) || return 1
+    _ir=$(fail2ban-client get "$_jail" ignoreregex 2>/dev/null) || return 1
+    _h=$(printf '%s\n%s\n' "$_fr" "$_ir" | sha256sum | awk '{print $1}') || return 1
+    [[ -n "$_h" ]] || return 1
+    printf '%s' "$_h"
+}
+
+# q11-N1: whether one loaded jail's filter matches the restored
+# on-disk config: the marker recorded at the last successful
+# converge must agree with the current disk filter (name + content
+# hash) and with the currently loaded regexes. Any disagreement, a
+# missing marker, or an unreadable value is a mismatch (fail
+# closed). The marker file is read through symlinks on purpose: a
+# symlink gate here would deadlock convergence (the record step
+# only runs on converged branches, which a gated check could never
+# reach); the record step replaces the file atomically, so a
+# symlinked marker self-heals to a regular file.
+_fail2ban_loaded_filter_match() {
+    local _jail="$1" _filter _name _disk _loaded _state _rec
+    local _r_jail _r_filter _r_disk _r_loaded
+    _filter=$(_fail2ban_expected_filter "$_jail")
+    _name="${_filter%%\[*}"
+    _state="${ABOX_F2B_FILTER_STATE:-/etc/ddr/.fail2ban-applied-filters}"
+    [[ -f "$_state" ]] || return 1
+    _rec=$(awk -F'\t' -v j="$_jail" '$1 == j {print; exit}' "$_state" 2>/dev/null) || return 1
+    [[ -n "$_rec" ]] || return 1
+    IFS=$'\t' read -r _r_jail _r_filter _r_disk _r_loaded <<< "$_rec"
+    [[ "$_r_jail" == "$_jail" ]] || return 1
+    [[ "$_r_filter" == "$_filter" ]] || return 1
+    _disk=$(_fail2ban_filter_disk_hash "$_name") || return 1
+    [[ "$_r_disk" == "$_disk" ]] || return 1
+    _loaded=$(_fail2ban_filter_loaded_hash "$_jail") || return 1
+    [[ "$_r_loaded" == "$_loaded" ]]
+}
+
+# q11-N1: record the filter each expected jail was last converged
+# with: filter value, disk hash, loaded-regex hash. Written
+# atomically (temp file + mv) so a concurrent reader never sees a
+# torn record. Best-effort bookkeeping: a write failure warns but
+# never fails the restore (the next run simply reloads once more).
+_fail2ban_record_applied_filters() {
+    local _state="${ABOX_F2B_FILTER_STATE:-/etc/ddr/.fail2ban-applied-filters}"
+    local _tmp _jail _filter _name _disk _loaded
+    _tmp=$(mktemp "${_state}.tmp.XXXXXX" 2>/dev/null) || { msg "${YELLOW}[!] Could not record applied Fail2Ban filters (state temp file failed).${NC}" >&2; return 0; }
+    while IFS= read -r _jail; do
+        [[ -n "$_jail" ]] || continue
+        _filter=$(_fail2ban_expected_filter "$_jail")
+        _name="${_filter%%\[*}"
+        _disk=$(_fail2ban_filter_disk_hash "$_name") || continue
+        _loaded=$(_fail2ban_filter_loaded_hash "$_jail") || continue
+        printf '%s\t%s\t%s\t%s\n' "$_jail" "$_filter" "$_disk" "$_loaded" >> "$_tmp" || true
+    done <<< "$(fail2ban_expected_jails)"
+    mv -f -- "$_tmp" "$_state" 2>/dev/null || { rm -f -- "$_tmp"; msg "${YELLOW}[!] Could not record applied Fail2Ban filters (state commit failed).${NC}" >&2; return 0; }
+    return 0
+}
+
+# R-N2: `filter` is deliberately NOT compared in
+# _fail2ban_loaded_params_match: fail2ban-client(1) (v1.0.1, Debian)
+# lists no `filter` query under JAIL INFORMATION, so
 # `get <jail> filter` always fails and made this function return 1 for
 # every jail with a non-empty expected filter. Only queryable
-# parameters are compared; a filter-only change does not by itself
-# force a reload (see _fail2ban_loaded_matches_expected).
+# parameters are compared here; the filter is compared separately by
+# _fail2ban_loaded_filter_match (marker-based, q11-N1), called from
+# _fail2ban_loaded_matches_expected alongside this function.
 _fail2ban_loaded_params_match() {
     local _jail="$1" _param _expected _loaded _expected_s _loaded_s
     for _param in bantime findtime maxretry; do
@@ -72686,7 +72873,7 @@ _fail2ban_loaded_params_match() {
         [[ -n "$_expected" ]] || continue
         _loaded=$(fail2ban-client get "$_jail" "$_param" 2>/dev/null | tr -d '[:space:]') || return 1
         [[ -n "$_loaded" ]] || return 1
-        _expected_s=$(_fail2ban_seconds "$_expected") || continue
+        _expected_s=$(_fail2ban_seconds "$_expected") || return 1
         _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
         [[ "$_loaded_s" == "$_expected_s" ]] || return 1
     done
@@ -72697,8 +72884,9 @@ _fail2ban_loaded_params_match() {
 # on-disk config enables? G8-10: names alone are not enough -- a
 # same-name jail with different bantime/findtime/maxretry must
 # not count as converged, or the differing parameters are never applied.
-# (R-N2: filter is not compared -- it is not a queryable
-# fail2ban-client `get` parameter.)
+# (q11-N1: the filter is compared too, via _fail2ban_loaded_filter_match
+# -- a filter-only change must force a reload just like a parameter
+# change does.)
 _fail2ban_loaded_matches_expected() {
     local _exp _ld _jail
     _exp=$(fail2ban_expected_jails | sort | paste -sd, - || true)
@@ -72708,6 +72896,7 @@ _fail2ban_loaded_matches_expected() {
     while IFS= read -r _jail; do
         [[ -n "$_jail" ]] || continue
         _fail2ban_loaded_params_match "$_jail" || return 1
+        _fail2ban_loaded_filter_match "$_jail" || return 1
     done <<< "$(printf '%s' "$_exp" | tr ',' '\n')"
     return 0
 }
@@ -72761,10 +72950,19 @@ converge_fail2ban_after_restore() {
     _others_before=$(fail2ban_loaded_jails 2>/dev/null | grep -v '^A-Box-' | paste -sd, - || true)
     if _fail2ban_loaded_matches_expected; then
         ABOX_RESTORE_F2B_STATUS='converged (no signal needed)'
+        _fail2ban_record_applied_filters
         return 0
     fi
     if fail2ban-client reload >/dev/null 2>&1; then
         _signals='reload'
+        # q11-N1: a successful reload re-reads the on-disk config, so
+        # the loaded filter now equals the disk filter by construction.
+        # Record the marker before re-verifying: the check below
+        # requires a marker, so without this a first run (no marker
+        # yet) could never converge -- reload, stop and restart would
+        # all re-verify against a still-missing marker and report
+        # incomplete forever.
+        _fail2ban_record_applied_filters
     else
         _signals='reload-failed'
     fi
@@ -72784,6 +72982,9 @@ converge_fail2ban_after_restore() {
         else
             if _f2b_restart; then
                 _signals="${_signals},restart"
+                # q11-N1: same as after reload -- a successful restart
+                # re-reads disk, so record before re-verifying.
+                _fail2ban_record_applied_filters
             else
                 _signals="${_signals},restart-failed"
             fi

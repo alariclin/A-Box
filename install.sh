@@ -18725,9 +18725,11 @@ _shortcut_lock_dir_only_pid() {
 # recycled by an unrelated process. Returns 0 (yes, refuse removal)
 # when the pid is alive AND its start time matches the one recorded in
 # the lock dir; or, for a legacy lock with no recorded start time, when
-# the lock is young (age <= 120 s). Returns 1 when the pid is dead,
-# recycled (start time differs), or a legacy lock older than 120 s
-# (stale by the documented age rule). An unreadable age fails closed.
+# the lock is young (age <= 120 s); or (R-N22) when the lock carries a
+# start file but the start times cannot be compared at all. Returns 1
+# when the pid is dead, recycled (start time differs), or a legacy lock
+# older than 120 s (stale by the documented age rule). An unreadable
+# age fails closed.
 _shortcut_lock_pid_still_original() {
     local _lock="$1" _expect="$2" _live_start='' _rec_start='' _now2='' _mt2=''
     [[ "$_expect" =~ ^[0-9]+$ ]] || return 1
@@ -18737,7 +18739,14 @@ _shortcut_lock_pid_still_original() {
     if [[ "$_rec_start" =~ ^[0-9]+$ && -n "$_live_start" ]]; then
         [[ "$_rec_start" == "$_live_start" ]] && return 0 || return 1
     fi
-    # Legacy lock (no usable recorded start time): the age decides.
+    # R-N22 (20261201): fail closed when the lock carries a start file
+    # but the start times cannot be compared (recorded start
+    # unreadable or garbage, or the live starttime unreadable): the
+    # pid is alive, so the holder may still be the original one, and
+    # the 120 s age rule must not reclaim it. Only a legacy lock (no
+    # start file at all) keeps the age rule below.
+    if [[ -f "$_lock/start" && ! -L "$_lock/start" ]]; then return 0; fi
+    # Legacy lock (no start file): the age decides.
     _now2=$(date +%s 2>/dev/null || echo 0)
     _mt2=$(stat -c %Y "$_lock" 2>/dev/null || echo "$_now2")
     if [[ "$_now2" =~ ^[0-9]+$ && "$_mt2" =~ ^[0-9]+$ ]] && (( _now2 - _mt2 > 120 )); then return 1; fi
@@ -21076,6 +21085,23 @@ remove_abox_firewall_persistence() {
         grep -Fxq '# Managed by A-Box' "$_fw_dropin" 2>/dev/null || return 1
     done
 
+    # R-N21 (20261201): drop the core drop-ins FIRST, then the unit.
+    # The old order deleted the unit first, so a drop-in removal
+    # failure (immutable attr, concurrent change, I/O error) left a
+    # `Requires=A-Box-firewall.service` pointing at a deleted unit
+    # with no rollback (the unit was already gone) and the affected
+    # cores could not restart. Dropping the drop-ins first is
+    # fail-safe at every step: if their removal fails the unit is
+    # still there, so the cores can still start; if it succeeds, the
+    # unit below is no longer required by anyone. The daemon-reload
+    # after the removal makes the dropped Requires effective before
+    # the unit file disappears. Runs even when the firewall unit
+    # itself is already gone, so orphaned drop-ins are cleaned too.
+    if systemd_available; then
+        __abox_fw_dropins_remove || return 1
+        systemctl daemon-reload >/dev/null 2>&1 || return 1
+    fi
+
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
         grep -Fxq '# Managed by A-Box' /etc/systemd/system/A-Box-firewall.service 2>/dev/null || return 1
@@ -21086,16 +21112,6 @@ remove_abox_firewall_persistence() {
         [[ "$enabled_state" == disabled ]] || return 1
         rm -f -- /etc/systemd/system/A-Box-firewall.service || return 1
         [[ ! -e /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
-        systemctl daemon-reload >/dev/null 2>&1 || return 1
-    fi
-
-    # G2-02 (20261201): dropping the firewall service must also drop
-    # the core drop-ins that Require it, or the cores would fail to
-    # start against a unit that no longer exists. Runs even when the
-    # firewall unit itself is already gone, so orphaned drop-ins are
-    # cleaned too.
-    if systemd_available; then
-        __abox_fw_dropins_remove || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
     fi
 
@@ -29699,19 +29715,30 @@ env_set_value() {
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        local _tmp _mode _line _replaced=0 _nonl=0
+        local _tmp _mode _line _replaced=0 _nonl=0 _write_ok=1
         _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
         _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
         [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        # R-N14 (20261201): check every printf. The loop's exit status
+        # is its body's last command, so a failed printf on a matching
+        # (last) line used to be masked by the `_replaced=1`
+        # assignment that follows it (rc 0), and the code went on to
+        # mv a truncated temp file over .env. A failed write now
+        # deletes the temp file and keeps the original.
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             if [[ "$_line" == "$_key="* ]]; then
-                printf '%s=%s\n' "$_key" "$_q"; _replaced=1
+                printf '%s=%s\n' "$_key" "$_q" || _write_ok=0
+                _replaced=1
             else
-                printf '%s\n' "$_line"
+                printf '%s\n' "$_line" || _write_ok=0
             fi
         done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        (( _write_ok == 1 )) || { rm -f -- "$_tmp"; return 1; }
         (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
-        (( _nonl == 1 )) && truncate -s -1 "$_tmp" 2>/dev/null || true
+        # R-N14 (20261201): the old `&& truncate ... || true` masked a
+        # truncate failure the same way. Fail instead of publishing a
+        # temp file whose trailing-newline state is wrong.
+        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
         chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
@@ -31503,7 +31530,10 @@ check_socket_or_fail() {
     rc=$?
     case "$rc" in
         0) return 0 ;;
-        1) failed_srv="$srv"; return 0 ;;
+        # R-N5 (20261201): record the fault kind + socket identity, so
+        # the G1-01 re-verify below re-tests the SAME check that
+        # failed. Liveness alone must not clear a socket failure.
+        1) failed_srv="$srv"; failed_kind=socket; failed_proto="$proto"; failed_port="$port"; return 0 ;;
         # O1-4: rc 2 is UNKNOWN (ss missing/failed), never healthy:
         # record it in probe_unknown and return non-zero so the
         # caller keeps the failure count instead of clearing it.
@@ -31937,11 +31967,20 @@ hysteria_official_hop_firewall_ok() {
 }
 case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
 failed_srv=''
+# R-N5 (20261201): the kind of the first failure, so the G1-01
+# re-verify below re-tests the SAME check that failed instead of only
+# asking whether the service process is alive: socket =
+# check_socket_or_fail (failed_proto/failed_port name the socket),
+# service = service_active_owned, firewall = hop-firewall check.
+# Non-socket kinds keep the legacy liveness re-verify.
+failed_kind=''
+failed_proto=''
+failed_port=''
 # O1-4: set by check_socket_or_fail when a probe outcome is UNKNOWN
 # (ss missing/failed). Unknown is neither healthy nor failed: the
 # healthy-exit below must not clear the failure count for it.
 probe_unknown=''
-service_active_owned "$MAIN_SRV" || failed_srv="$MAIN_SRV"
+service_active_owned "$MAIN_SRV" || { failed_srv="$MAIN_SRV"; failed_kind=service; }
 MAIN_PID=${SERVICE_PID:-}
 HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # H-probe (2026-11-27): Hy2 is a sidecar of xray while its
@@ -31963,7 +32002,7 @@ HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # clears those keys with the unit, but a failed cleanup leaves them
 # stale and the branches would otherwise blame a healthy xray (T5b).
 if [[ "$CORE" == xray ]] && service_is_abox_managed hysteria; then
-    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || failed_srv=hysteria; fi
+    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
 fi
 # H2-probe (2026-11-27): the hop-firewall and HY2_MONITOR_PORT checks
@@ -31979,13 +32018,13 @@ fi
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == official && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" ]]; then
-    hysteria_official_hop_firewall_ok || failed_srv="$HY2_SRV"
+    hysteria_official_hop_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == manual && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" && -n "${INGRESS_IF:-}" ]]; then
     redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
-    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
+    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
     if has_ipv6 && ipv6_nat_redirect_usable; then
-        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
+        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
     fi
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
@@ -32107,7 +32146,24 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
     IFS= read -r desired < "$DESIRED" || exit 0
 fi
 [[ "$desired" == RUNNING ]] || exit 0
-if service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+# R-N5 (20261201): re-verify the SAME check that failed. A socket
+# failure must re-test the listen socket (against the service's
+# current pid, so a service restarted elsewhere is recognised);
+# liveness alone used to clear the count forever while the port
+# stayed silent. Socket re-test rc 2 (ss failed) keeps the count and
+# yields this round; rc 1 (still not listening) falls through to the
+# restart below. Non-socket kinds keep the legacy liveness re-verify.
+if [[ "${failed_kind:-}" == socket ]]; then
+    if service_active_owned "$failed_srv"; then
+        socket_owned_by_pid "${failed_proto:-}" "${failed_port:-}" "${SERVICE_PID:-}"
+        _rsock_rc=$?
+        case "$_rsock_rc" in
+            0) printf '0 %s\n' "$now" > "$STATE"; exit 0 ;;
+            1) : ;;
+            *) exit 0 ;;
+        esac
+    fi
+elif service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
 if restart_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; else printf '%s %s\n' "$count" "$now" > "$STATE"; fi
 # F3: orphan diagnostic (read-only report; never rebuilds). Runs only
 # after the failure-count (>=3) and 600s gates above, so a transient
@@ -32484,8 +32540,14 @@ _geo_quarantine_transaction() {
 # manifest.old geo rows exactly when the update committed, and a stale
 # txn must be discarded, never restored: restoring would roll a
 # committed update back to the pre-state.
-# rc: 0 = not stale (restore), 1 = stale (discard), 2 = cannot tell
-# (fail closed: quarantine, do not restore).
+# rc: 0 = not stale (restore), 3 = stale (discard), 2 = cannot tell
+# (fail closed: quarantine, do not restore). R-N6 (20261201): the
+# committed code is 3, not 1: an uncaught interpreter exception
+# (UnicodeDecodeError, OSError, ...) used to exit 1 and was misread
+# as "committed", discarding an uncommitted txn without rollback.
+# Any exception, and any other exit code, now lands on 2 / the
+# caller's quarantine path; SystemExit is a BaseException, so it
+# propagates through the except-Exception guard untouched.
 _geo_txn_stale_check() {
     local _had_manifest="$1" _snap="${2:-}"
     python3 -I - "$ABOX_CORE_OWNERSHIP" "$_had_manifest" "$_snap" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_TXN_STALE'
@@ -32513,16 +32575,23 @@ def _geo_rows(path, required):
     if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
         raise SystemExit(2)
     return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
-if had == '1':
-    snap_rows, _ = _geo_rows(snap, True)
-    cur_rows, cur_exists = _geo_rows(manifest, False)
-    if not cur_exists:
-        raise SystemExit(2)
-    raise SystemExit(0 if sorted(cur_rows) == sorted(snap_rows) else 1)
-if had == '0':
-    cur_rows, cur_exists = _geo_rows(manifest, False)
-    raise SystemExit(1 if cur_exists and cur_rows else 0)
-raise SystemExit(2)
+def _decide():
+    if had == '1':
+        snap_rows, _ = _geo_rows(snap, True)
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        if not cur_exists:
+            return 2
+        return 0 if sorted(cur_rows) == sorted(snap_rows) else 3
+    if had == '0':
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        return 3 if cur_exists and cur_rows else 0
+    return 2
+try:
+    raise SystemExit(_decide())
+except Exception:
+    # Uncaught error while reading/parsing (UnicodeDecodeError,
+    # OSError, ...): undecidable, never "committed".
+    raise SystemExit(2)
 PY_GEO_TXN_STALE
 }
 restore_geo_transaction() {
@@ -32538,7 +32607,7 @@ restore_geo_transaction() {
         _geo_txn_stale_check "$_mhad" "$txn/manifest.old"; _stale_rc=$?
         case "$_stale_rc" in
             0) : ;;
-            1) return 2 ;;
+            3) return 2 ;;
             *) _geo_quarantine_transaction || true; return 1 ;;
         esac
     fi

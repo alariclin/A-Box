@@ -2651,6 +2651,17 @@ ota_write_transaction_record() {
     [[ -n "$new_sha" && "$new_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
     old_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}') || return 1
     [[ "$old_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    # a18-N2: clear any stale marker FIRST, before installing the new
+    # pending SNI. The old code installed pending first and the marker
+    # second, so a kill between the two left the OLD marker pointing
+    # at the NEW pending file -- and resume, seeing script sha == old
+    # marker's new_sha, published the new generation's cache as the
+    # old generation's. With the marker gone first, a kill in that
+    # window leaves only an orphaned pending file, which the resume
+    # step drops (no marker == no record). Refuse to proceed if the
+    # stale marker cannot be removed.
+    rm -f -- "$marker" 2>/dev/null || true
+    [[ ! -e "$marker" && ! -L "$marker" ]] || return 1
     # Pending SNI first, marker second: the marker is what makes the
     # record exist, so a kill between the two leaves only an orphaned
     # pending file, which the resume step drops.
@@ -2685,6 +2696,15 @@ ota_resume_pending_update() {
     fi
     cur_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}')
     if [[ "$cur_sha" == "$new_sha" ]]; then
+        # a18-N5: a record can be retained after a failed persistence
+        # validation (update_script keeps it when the rollback also
+        # fails). A sha match alone must not publish the pending SNI:
+        # re-run the validation the failed attempt never passed. On
+        # failure the record is kept for manual handling.
+        if ! validate_abox_script_file "$ABOX_DIR/A-Box.sh" "$(tr_msg ss2_ctx_persisted)"; then
+            msg "${RED}[!] Interrupted OTA update left a script that fails persistence validation; the SNI cache was not published and the transaction record was kept. Check A-Box.sh first.${NC}" >&2
+            return 1
+        fi
         if sni_store_candidate_cache "$pending"; then
             ota_clear_transaction_record
             msg "${GREEN}[*] Interrupted OTA update resumed: the SNI cache for the new script generation was published.${NC}"
@@ -2815,38 +2835,38 @@ update_script() {
     # leaves the old cache intact).
     if ! ota_write_transaction_record "$tmp_sni_normalized" "$sha"; then
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-        die "OTA transaction record could not be written; the script and SNI cache were not changed."
+        die "$(tr_msg update_script_ota_record_write_failed)"
     fi
     if ! install_binary_atomically "$tmp_update" "$ABOX_DIR/A-Box.sh"; then
         ota_clear_transaction_record
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-        die "Atomic writing of the OTA script failed; the old script was retained and the SNI cache was not changed."
+        die "$(tr_msg update_script_ota_atomic_write_failed)"
     fi
     if ! validate_abox_script_file "$ABOX_DIR/A-Box.sh" "$(tr_msg ss2_ctx_persisted)"; then
         rollback_binary_install "$ABOX_DIR/A-Box.sh" "$tmp_old_script" || script_restore_ok=0
         if (( script_restore_ok == 1 )); then
             ota_clear_transaction_record
             rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-            die "OTA persistence verification failed; the old script was restored and the SNI cache was not changed."
+            die "$(tr_msg update_script_ota_persist_verify_failed_restored)"
         fi
         # U226: incomplete rollback keeps the snapshots for manual
         # recovery -- and the transaction record, so the next startup
         # can still complete the SNI publish for the new script.
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized"
-        die "OTA persistence verification failed and the old script could not be restored; the interrupted-update record is retained under $ABOX_DIR/.ota-transaction and will be resumed at the next startup. Check A-Box.sh first."
+        die "$(tprintf update_script_ota_persist_verify_failed_rollback_incomplete "$ABOX_DIR/.ota-transaction")"
     fi
     if ! sni_store_candidate_cache "$tmp_sni_normalized"; then
         rollback_binary_install "$ABOX_DIR/A-Box.sh" "$tmp_old_script" || script_restore_ok=0
         if (( script_restore_ok == 1 )); then
             ota_clear_transaction_record
             rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
-            die "Cannot safely commit the SNI data cache from the same commit as the OTA update; the old script was restored and the SNI cache was not changed."
+            die "$(tr_msg update_script_ota_sni_commit_failed_restored)"
         fi
         # U226: incomplete rollback keeps the snapshots for manual
         # recovery -- and the transaction record, so the next startup
         # can still complete the SNI publish for the new script.
         rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized"
-        die "Cannot safely commit the SNI data cache from the same commit as the OTA update, and the old script could not be restored; the interrupted-update record is retained under $ABOX_DIR/.ota-transaction and will be resumed at the next startup. Check A-Box.sh first."
+        die "$(tprintf update_script_ota_sni_commit_failed_rollback_incomplete "$ABOX_DIR/.ota-transaction")"
     fi
     ota_clear_transaction_record
     rm -f -- "$tmp_update" "$tmp_sni_download" "$tmp_sni_normalized" "$tmp_old_script" "$tmp_old_sni_cache"
@@ -3078,7 +3098,7 @@ core_expected_listen_ports() {
             # an empty method counts as unset). The `effnet` def in
             # the jq below encodes it; core_expected_listen_targets
             # and core_expected_tls_tcp_targets use the same def.
-            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit) | (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif .protocol == "socks" then (if .settings.udp == true then "tcp/\(.port | norm)\nudp/\(.port | norm)" else "tcp/\(.port | norm)" end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif effnet == "kcp" or effnet == "quic" then "udp/\(.port | norm)" else "tcp/\(.port | norm)" end)) , (.inbounds[]? | select(.port == null and (.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit) | (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif .protocol == "socks" then (if .settings.udp == true then "tcp/\(.port | norm)\nudp/\(.port | norm)" else "tcp/\(.port | norm)" end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then "udp/\(.port | norm)" else "tcp/\(.port | norm)" end)) , (.inbounds[]? | select(.port == null and (.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
             ;;
         singbox)
             jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then "udp/\(.listen_port | norm)" elif .type == "shadowsocks" then (if .network == "tcp" then "tcp/\(.listen_port | norm)" elif .network == "udp" then "udp/\(.listen_port | norm)" else "tcp/\(.listen_port | norm)", "udp/\(.listen_port | norm)" end) elif .type == "socks" or .type == "mixed" then "tcp/\(.listen_port | norm)" elif .type == "direct" then (if .network == "tcp" then "tcp/\(.listen_port | norm)" elif .network == "udp" then "udp/\(.listen_port | norm)" else "tcp/\(.listen_port | norm)", "udp/\(.listen_port | norm)" end) else "tcp/\(.listen_port | norm)" end)' 2>/dev/null
@@ -3132,7 +3152,7 @@ core_expected_listen_targets() {
             # from data-plane health checks; it is infrastructure, not a service port.
             # U228: xray socks listens on UDP only when settings.udp
             # is true (absent/false means TCP-only).
-            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "0.0.0.0" end); def protos: (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif .protocol == "socks" then (if .settings.udp == true then ["tcp","udp"] else ["tcp"] end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif effnet == "kcp" or effnet == "quic" then ["udp"] else ["tcp"] end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | protos[] as $pr | "\($pr)/\(addr)/\(.port | norm)") , (.inbounds[]? | select(.port == null and (.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "0.0.0.0" end); def protos: (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif .protocol == "socks" then (if .settings.udp == true then ["tcp","udp"] else ["tcp"] end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then ["udp"] else ["tcp"] end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | protos[] as $pr | "\($pr)/\(addr)/\(.port | norm)") , (.inbounds[]? | select((.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
             ;;
         singbox)
             jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "127.0.0.1" end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then ["udp"] elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) elif .type == "socks" or .type == "mixed" then ["tcp"] elif .type == "direct" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) else ["tcp"] end) as $prs | $prs[] as $pr | "\($pr)/\(addr)/\(.listen_port | norm)"' 2>/dev/null
@@ -3212,7 +3232,9 @@ core_ports_listening() {
             # the users:((...)) process list must name this core's
             # binary. A line without users:(...) (no -p data) cannot
             # prove ownership and does not count (fail closed).
-            if ! ss -H -lnx 2>/dev/null | awk -v p="$sockpath" -v names="$_names" '$5 == p { u = index($0, "users:((\""); if (u > 0 && match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
+            # a18-N1: ss needs -p here (like -lntp/-lnup on the
+            # TCP/UDP branches) or no users field is ever emitted.
+            if ! ss -H -lnxp 2>/dev/null | awk -v p="$sockpath" -v names="$_names" '$5 == p { u = index($0, "users:((\""); if (u > 0 && match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
                 msg "${RED}[!] $(tprintf core_ports_listening_unix_not_listening "${core}" "${sockpath}")${NC}"
                 return 1
             fi
@@ -3229,8 +3251,11 @@ core_ports_listening() {
         # Single-protocol ss omits the Netid column, so Local
         # Address:Port is $4. A line without users:(...) (no -p data)
         # cannot prove ownership and does not count (fail closed).
+        # a19-N1: ss renders a dual-stack :: listener as *:port, so an
+        # expected :: must also accept * (the enumerator never emits
+        # *, and an explicit * listen is matched by the same rule).
         # shellcheck disable=SC2086
-        if ! ss $flags 2>/dev/null | awk -v addr="$addr" -v port="$port" -v names="$_names" '{ local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next; aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa); if (aa != addr) next; u = index($0, "users:((\""); if (u == 0) next; if (match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
+        if ! ss $flags 2>/dev/null | awk -v addr="$addr" -v port="$port" -v names="$_names" '{ local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next; aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa); if (aa != addr && !(addr == "::" && aa == "*")) next; u = index($0, "users:((\""); if (u == 0) next; if (match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
             msg "${RED}[!] $(tprintf core_ports_listening_port_not_listening "${core}" "${port}" "${proto}")${NC}"
             return 1
         fi
@@ -3269,9 +3294,9 @@ core_expected_tls_tcp_targets() {
     # binary does not enforce it). Dedup is on host+port
     # (same port on different addresses is legitimate). Unix listeners
     # (path or abstract "@name") are not TCP targets. Xray: any protocol
-    # with TLS/REALITY security on a TCP transport (tcp/raw/ws/grpc/http/
-    # h2/httpupgrade/xhttp/splithttp); kcp/quic excluded; the "api"
-    # control-plane inbound is excluded. sing-box: any type with
+    # with TLS/REALITY security on a TCP transport (tcp/raw/ws/websocket/
+    # grpc/http/h2/httpupgrade/xhttp/splithttp); kcp/mkcp/quic excluded;
+    # the "api" control-plane inbound is excluded. sing-box: any type with
     # tls.enabled, except the UDP types tuic/hysteria2/hysteria and any
     # inbound whose configured network is UDP-only.
     local core="$1" cfg="$2"
@@ -3298,7 +3323,7 @@ core_expected_tls_tcp_targets() {
             # its first port (the probe target is a single port; the
             # range's other ports are not probed). Anything else is
             # still a diagnostic, never silently skipped.
-            _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tag != "api") | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port} end elif $net == "kcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
+            _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tag != "api") | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","websocket","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port} end elif $net == "kcp" or $net == "mkcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
             ;;
         singbox)
             _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tls.enabled == true) | select(.type != "tuic" and .type != "hysteria2" and .type != "hysteria") | select((.network // "tcp") != "udp") | if (.listen | type != "string") and .listen != null then {"diag": "non-string listen on a TLS inbound"} elif ((.listen // "") | contains("/") or startswith("@")) then empty else (if (.listen == null or .listen == "") then "127.0.0.1" elif .listen == "0.0.0.0" then "127.0.0.1" elif .listen == "::" then "::1" elif (.listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then (.listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.listen_port) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + .listen + " is not a dialable address")} else {"host": $host, "port": $port} end end' 2>/dev/null); _enum_rc=$?
@@ -4003,8 +4028,18 @@ PY_HY2_STAGED
         fi
         chmod 600 "$tmp_cfg" || { rc=1; break; }
         if [[ "$profile" == "acme" ]]; then
-            msg "${YELLOW}[!] WARNING: Hysteria staged startup precheck skipped for this A-Box ACME configuration. Startup performs synchronous ACME certificate management and may contact external services or modify certificate storage. The staged binary was not started. Upgrade will proceed using the existing post-install restart/rollback checks.${NC}"
-            rc=0; break
+            # a19-N3: an ACME config used to pass this check vacuously
+            # (rc 0 with a warning, binary never started), and the
+            # staged test is the ONLY check when the service is
+            # stopped -- a binary that cannot start with the ACME
+            # config would have been committed. Fail closed unless
+            # the operator explicitly accepts an unverified install.
+            if [[ "${ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE:-0}" == "1" ]]; then
+                msg "${YELLOW}[!] WARNING: Hysteria staged startup precheck skipped for this A-Box ACME configuration (explicitly allowed by ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1). Startup performs synchronous ACME certificate management and may contact external services or modify certificate storage. The staged binary was not started. Upgrade will proceed using the existing post-install restart/rollback checks.${NC}"
+                rc=0; break
+            fi
+            msg "${RED}[!] Hysteria staged startup precheck refused for this A-Box ACME configuration: the staged binary cannot be started safely (startup performs synchronous ACME certificate management), so the new binary is unverified. Set ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 to proceed without a staged startup check; the installed binary was not changed.${NC}" >&2
+            rc=1; break
         fi
         # Collision already present on the fresh port: retry with a new one.
         if hy2_ss_port_bound "$port"; then
@@ -4062,10 +4097,13 @@ PY_HY2_STAGED
 # state is read or restored. A masked service still refuses (rc 1, the
 # caller rolls the upgrade back), and an unreadable enablement state
 # still fails closed -- those guards are about the service, not the
-# check mechanism. ACME profiles are skipped by the staged check
-# (rc 0 with a warning, per its established policy: starting one would
-# run certmagic synchronously); the upgrade then proceeds on the
-# pre-install staged result and the post-install checks, as before.
+# check mechanism. ACME profiles are refused by the staged check
+# (rc 1) unless the operator explicitly allows an unverified install
+# via ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 (a19-N3: the old
+# rc-0-with-warning skip let a binary that cannot start with the ACME
+# config be committed when the service was stopped, because the staged
+# test is the only check there; starting one would run certmagic
+# synchronously, so there is no safe staged start to offer).
 hysteria_binary_smoke_test() {
     local cfg='/etc/hysteria/config.yaml'
     local was_enabled_state='' rc_out='' rc_status=0
@@ -4108,16 +4146,25 @@ restore_core_upgrade_transaction_traps() {
     # `flock -u 9` unlocks the open file description the parent still
     # holds, and the fallback validation used to pass with $$ (the
     # parent PID), deleting the parent's fallback lock dir. The
-    # transaction is over here (commit), or the rollback re-arms its
-    # own recording traps right after this call, so clear all four
-    # traps instead of reinstalling the parent's. The parent's own
+    # transaction is over here (commit), or the rollback arms its own
+    # recording traps before this call (a19-N4), so clear the traps
+    # instead of reinstalling the parent's. The parent's own
     # trap table is untouched: traps are per-process, and this
     # function only ever runs in the attempt subshell (commit and
     # rollback callers). The saved values are dropped, not restored.
+    # a19-N4: preserve an already-armed recording trap -- the rollback
+    # arms it BEFORE calling this, so no signal can land between
+    # clearing and re-arming; only a non-recording handler is cleared.
+    # The commit path never arms a recording trap, so its traps are
+    # still cleared exactly as before.
     trap - EXIT
-    trap - INT
-    trap - TERM
-    trap - HUP
+    local _t=''
+    for _t in INT TERM HUP; do
+        case "$(trap -p "$_t" || true)" in
+            *_core_tx_record_terminate_request*) : ;;
+            *) trap - "$_t" ;;
+        esac
+    done
     ABOX_CORE_TX_PREV_TRAP_EXIT=''; ABOX_CORE_TX_PREV_TRAP_INT=''; ABOX_CORE_TX_PREV_TRAP_TERM=''; ABOX_CORE_TX_PREV_TRAP_HUP=''
 }
 
@@ -4244,18 +4291,21 @@ core_upgrade_transaction_rollback() {
     # the prior snapshot is actually restored and verified.
     ABOX_CORE_UPGRADE_ACTIVE=0
     ABOX_DIE_HOOK=''
-    restore_core_upgrade_transaction_traps
-    # The restore above clears the transaction traps (it must not
-    # reinstall the parent's traps into this subshell -- see
-    # restore_core_upgrade_transaction_traps), which leaves default
-    # dispositions: a second signal would kill the rollback outright.
-    # Re-arm the recording traps immediately: further INT/TERM/HUP only
-    # record a pending request (see _core_tx_record_terminate_request)
-    # for the rest of the rollback. This is the ignore the GPT Q3
-    # verdict prescribes (`trap ''`, not `trap -`); the recording form
-    # additionally retains the first pending request instead of
-    # dropping it.
+    # a19-N4: arm the recording traps FIRST, before any trap is
+    # cleared. The old order (restore, then re-arm) left default
+    # dispositions in between: a signal in that window killed the
+    # rollback outright (the old comment here admitted it). The
+    # recording traps are installed while the transaction traps are
+    # still up, so there is no unguarded instant; restore below
+    # preserves an already-armed recording trap and only clears the
+    # EXIT guard (which must go: it would re-enter the rollback).
+    # Further INT/TERM/HUP only record a pending request (see
+    # _core_tx_record_terminate_request) for the rest of the rollback.
+    # This is the ignore the GPT Q3 verdict prescribes (`trap ''`,
+    # not `trap -`); the recording form additionally retains the
+    # first pending request instead of dropping it.
     _core_tx_arm_rollback_critical_section
+    restore_core_upgrade_transaction_traps
     msg "${YELLOW}[!] Core upgrade failed or was interrupted; restoring the exact pre-upgrade snapshot.${NC}"
     # R5C16-03: verify the restore archive BEFORE any destructive step.
     # A missing or invalid backup must abort here, not after services
@@ -4786,6 +4836,35 @@ validate_owned_fallback_runtime_lock() {
     [[ -n "$start" && "$pid" == "$BASHPID" && "$start" == "$(runtime_lock_proc_starttime $$)" ]] || return 1
 }
 
+# a19-N5: true (rc 0) iff a live ANCESTOR of this process holds an fd
+# on the runtime lock inode. Only an ancestor can be the lock's owner:
+# descendants merely hold dups of our own fd, and a forked inheritor
+# (e.g. the geo_update autorecover child, started with
+# ABOX_INHERITED_LOCK_MODE=flock) always has the owner as an ancestor.
+# An exec'd owner (OTA exec: same process, new image) has no such
+# ancestor. Any probe failure is treated as "held" (fail closed:
+# never unlock when the ownership cannot be proven). The walk stops
+# at pid 1: an orphaned inheritor whose owner is gone may release.
+_runtime_lock_ancestor_holds_flock() {
+    local lock_id='' p='' f='' _ppid=''
+    [[ -n "${LOCK_FILE:-}" && -e "$LOCK_FILE" ]] || return 0
+    lock_id=$(stat -Lc '%d:%i' "$LOCK_FILE" 2>/dev/null) || return 0
+    [[ -n "$lock_id" ]] || return 0
+    p="${PPID:-}"
+    while [[ -n "$p" && "$p" != 0 && "$p" != 1 ]]; do
+        for f in /proc/$p/fd/*; do
+            [[ -e "$f" ]] || continue
+            if [[ "$(stat -Lc '%d:%i' "$f" 2>/dev/null || true)" == "$lock_id" ]]; then
+                return 0
+            fi
+        done
+        _ppid=$(grep '^PPid:' "/proc/$p/status" 2>/dev/null | awk '{print $2}' || true)
+        [[ -n "$_ppid" ]] || return 0
+        p="$_ppid"
+    done
+    return 1
+}
+
 runtime_lock_cleanup() {
     # G10a-01: only the recorded lock-owner process may release the
     # lock. A subshell inherits both fd 9 and the EXIT trap; its
@@ -4798,6 +4877,18 @@ runtime_lock_cleanup() {
     # lock). When no owner was recorded (a lock taken without
     # acquire_runtime_lock), keep the old behaviour.
     if [[ -n "${ABOX_RUNTIME_LOCK_OWNER_BASHPID:-}" && "${ABOX_RUNTIME_LOCK_OWNER_BASHPID}" != "$BASHPID" ]]; then
+        # a19-N5: an inherited lock still needs an explicit release
+        # from the exec'd owner: closing fd 9 on exit does not release
+        # the flock while any child still holds a dup of fd 9. But a
+        # forked inheritor (or any subshell, where $$ != $BASHPID)
+        # must never unlock the ancestor's lock (G10a-01). Release
+        # only when this is the main shell of a process with no live
+        # ancestor holding the lock -- i.e. the exec'd owner itself.
+        if [[ "${ABOX_RUNTIME_LOCK_OWNER_BASHPID}" == 'inherited' && "${ABOX_RUNTIME_LOCK_MODE:-}" == 'flock' && "$$" == "$BASHPID" ]] && ! _runtime_lock_ancestor_holds_flock; then
+            if [[ -e /proc/$$/fd/9 ]]; then
+                flock -u 9 2>/dev/null || true
+            fi
+        fi
         return 0
     fi
     # M-03 (Carbon audit): explicitly release the flock as well. A plain

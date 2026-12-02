@@ -20817,11 +20817,18 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
         # indistinguishable from a lookalike and can never be
         # deleted. A marker failure fails the snapshot closed (no
         # globals are published, the temp dir is removed).
+        # GPT-A3 (residuals-20261202 gpt1): chown the marker 0:0
+        # after the chmod -- a UID-0 process running with a
+        # non-root fsgid plants it as 0:<fsgid>, and the 0:0
+        # ownership check below would fail-closed the snapshot.
+        # A chown failure fails closed here too (same chain);
+        # the 0:0 check itself is unchanged. Precedent:
+        # write_private_sidecar chown root:root.
         local _ptok
         _ptok=$(_preserve_new_token)
         ABOX_PRESERVE_TOKEN="$_ptok"
         export ABOX_PRESERVE_TOKEN
-        if [[ -z "$_ptok" ]] || ! printf '%s' "$_ptok" > "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chmod 600 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! _preserve_dir_is_owned "$tmpd"; then
+        if [[ -z "$_ptok" ]] || ! printf '%s' "$_ptok" > "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chmod 600 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chown 0:0 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! _preserve_dir_is_owned "$tmpd"; then
             ABOX_PRESERVE_TOKEN=''
             export ABOX_PRESERVE_TOKEN
             rm -f -- "$out" "$tmpd/.abox-preserve-owner"; rm -rf -- "$tmpd"
@@ -21735,12 +21742,15 @@ _iptables_do() {
 }
 clean_chain() {
     local cmd="$1" table="$2" chain="$3" output rule
-    local owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    local owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
     # RES-LEG1 (item 6): the quoted-or-unquoted owned grammar,
     # ported from snapshot_owned / _fw_foreign_rules (M3-P0-6).
     # The old `"?([ \t\r]|$)` tail let the space after the tag
     # satisfy the terminator, so "A-Box-444-tcp maintenance note"
     # counted as owned and clean_chain deleted a foreign rule.
+    # GPT-A2 (residuals-20261202 gpt1): anchored on the real
+    # '-m comment --comment' option -- a foreign comment VALUE
+    # merely containing '--comment A-Box-...' text is not owned.
     local -a argv=()
     if ! command -v "$cmd" >/dev/null 2>&1; then
         # N-04: use objective host_has_usable_ipv6 (not preference-aware has_ipv6)
@@ -21916,14 +21926,25 @@ clean_chain() {
                 # failure on any later line survives the strip and
                 # still vetoes, so a preamble cannot launder a real
                 # failure.
+                # GPT-A1 (residuals-20261202 gpt1): the chdir form
+                # is strippable ONLY when its reason is exactly
+                # `No such file or directory`; a `Permission denied`
+                # chdir line is NOT a preamble and is never stripped,
+                # so the veto still sees it and fails closed. The
+                # match is anchored on the first line alone
+                # (`_fw_nat_first`): a bare `*` in the body pattern
+                # would span newlines and match a reason on a later
+                # line.
                 # Inline (not a helper): clean_chain is extracted
                 # alone by fixtures, so a helper defined elsewhere in
                 # this file would be undefined there.
                 local _fw_nat_body="$_nat_err"
-                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
-                done
                 local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                    _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                done
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
                 local _fw_nat_norm
                 _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
                 local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
@@ -22524,7 +22545,7 @@ reorder_plain_accepts() {
     # P0-1 (follow-up, 20261202): the clamp exclusion is the exact
     # comment token, quoted or unquoted -- the same anchored form as
     # _fw_restore_leg's _clamp_re.
-    local _clamp_re='--comment "?A-Box-restore-clamp"?([[:space:]]|$)'
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
     local _fresh='' _fline='' _frule_no=0 _spec=''
     local -A _seen_before=()
     local lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
@@ -22731,6 +22752,8 @@ snapshot_owned() {
     # after the tag satisfy the terminator, so "A-Box-443-tcp
     # maintenance note" passed as owned. The tag is duplicated
     # (awk ERE has no backreferences).
+    # GPT-A2 (residuals-20261202 gpt1): same '-m comment
+    # --comment' anchoring as clean_chain / _fw_foreign_rules.
     # M3-P0-7(a) (GPT arbitration, 20261130): checking only -A
     # lines lets a foreign :INPUT policy or chain declaration
     # pass. Port the structural check from
@@ -22739,7 +22762,7 @@ snapshot_owned() {
     # nothing else. Real snapshots contain only *table / :INPUT /
     # owned -A lines / COMMIT (written by
     # extract_abox_iptables_rules), so the strict shape is safe.
-    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    local _owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
     [[ -f "$1" && ! -L "$1" ]] || return 1
     awk -v re="$_owned_re" '
       /^\*[^ \t\r]+$/ {if (table != "") exit 1; table=$0; next}
@@ -22801,10 +22824,12 @@ _fw_nat_guard() {
         # inline here because _fw_nat_guard is
         # extracted alone by fixtures.
         local _fw_nat_body="$err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-            _fw_nat_body="${_fw_nat_body#*$'\n'}"
-        done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        done
+        _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
@@ -22837,13 +22862,18 @@ _fw_foreign_rules() {
     # `"?([ \t\r]|$)` tail let the space after the tag satisfy the
     # terminator, so "A-Box-443-tcp maintenance note" counted as
     # owned instead of foreign.
-    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # GPT-A2 (residuals-20261202 gpt1): the match is anchored on
+    # the real '-m comment --comment' option, so a foreign rule
+    # whose comment VALUE contains '--comment A-Box-...' text is
+    # still listed as foreign. The _clamp_re below is anchored
+    # the same way, for the same reason.
+    local _owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
     # P0-1 (follow-up, 20261202): the clamp exclusion must be the
     # exact comment token, not a substring -- a foreign rule whose
     # comment merely contains it (e.g. '...-stale') is foreign and
     # must be listed, or the P0-3 comparison would never see it.
     # Same anchored form as _fw_restore_leg's _clamp_re.
-    local _clamp_re='--comment "?A-Box-restore-clamp"?([ \t\r]|$)'
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([ \t\r]|$)'
     # M3-P0-3(b) (GPT arbitration, 20261130): the comparison must
     # also cover the table structure -- a foreign policy or chain
     # change is invisible if only -A lines are compared. Counters
@@ -22927,7 +22957,7 @@ _fw_restore_leg() {
     # matches a foreign rule whose comment merely contains
     # 'A-Box-restore-clamp' (e.g. '...-stale'), which proves nothing
     # about OUR clamp.
-    local _clamp_re='--comment "?A-Box-restore-clamp"?([[:space:]]|$)'
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     "$save_cmd" > "$backup" 2>/dev/null || {
@@ -23028,10 +23058,12 @@ _fw_restore_leg() {
             # stripped body). Inline: the leg is extracted alone by
             # fixtures.
             local _fw_nat_body="$_leg_nat_err"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
@@ -26979,10 +27011,12 @@ clean_nat_rules() {
             local _nat_err
             _nat_err=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>&1 >/dev/null || true)
             local _fw_nat_body="$_nat_err"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
@@ -27032,10 +27066,12 @@ clean_nat_rules() {
             # see its comment (AF gate, chdir preamble, veto on
             # stripped body).
             local _fw_nat_body="$ipv6_nat_error"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
@@ -38898,13 +38934,27 @@ deployment_transaction_rollback_inner() {
         # state file but never fails this no-op rollback: the abort
         # itself succeeded, and the firewall gap is then a recorded
         # residual instead of a silent one.
-        local _fw_restored=0 _fw_failed=0
+        local _fw_restored=0 _fw_failed=0 _fw_repersist_failed=0
         if [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
             _TX_FW_RESTORED_COUNT=0
             if declare -F _tx_restore_preclean_fw_rules >/dev/null 2>&1 && _tx_restore_preclean_fw_rules "${ABOX_DEPLOY_TX_BACKUP:-}" "${ABOX_DEPLOY_TX_FW_PRECLEANED_RULES:--1}"; then
                 (( _TX_FW_RESTORED_COUNT > 0 )) && _fw_restored=1
             else
                 _fw_failed=1
+            fi
+        fi
+        # GPT-B2 (residuals-20261202 gpt1): the pre-cleanup block
+        # persisted the CLEANED kernel state to $ABOX_DIR/iptables.v4/v6,
+        # and the kernel restore above does not re-persist it -- the
+        # next boot (firewall_restore.sh) would reload the cleaned
+        # rules and drop the restored ones again. Re-save the restored
+        # kernel state when rules were actually restored. A save
+        # failure is recorded only, never fails this no-op rollback;
+        # and when the restore failed (_fw_failed==1) never re-save,
+        # or the still-broken state would be persisted as good.
+        if (( _fw_restored == 1 )); then
+            if ! { declare -F save_firewall_rules >/dev/null 2>&1 && save_firewall_rules 2>/dev/null; }; then
+                _fw_repersist_failed=1
             fi
         fi
         if (( _fw_restored == 1 )); then
@@ -38916,10 +38966,14 @@ deployment_transaction_rollback_inner() {
         else
             msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
         fi
+        if (( _fw_repersist_failed == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; the restored rules could NOT be re-saved to disk (see rollback state) -- the next boot would reload the pre-cleanup rules.${NC}"
+        fi
         {
             printf 'rollback: noop (unmutated)\n'
             (( _fw_restored == 1 )) && printf 'rollback: fw-restored\n'
             (( _fw_failed == 1 )) && printf 'rollback: fw-restore-failed\n'
+            (( _fw_repersist_failed == 1 )) && printf 'rollback: fw-repersist-failed\n'
             printf 'rollback: complete\n'
         } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
         if [[ -n "$tx_tmp" ]]; then
@@ -54145,10 +54199,12 @@ _hy2hop_fetch_ipt_listing() {
         # its comment (AF gate, chdir preamble, veto on stripped
         # body).
         local _fw_nat_body="$_err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-            _fw_nat_body="${_fw_nat_body#*$'\n'}"
-        done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        done
+        _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
@@ -71664,15 +71720,90 @@ capture_abox_iptables_snapshot() {
 }
 
 restore_abox_iptables_snapshot() {
-    local snapshot="$1" family="${2:-4}" mode="${3:-all}" cmd tmp
+    local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
+    local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
+    local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
+    local _i=0 _j=0 _k=0 _pos=-1 _ins=0 _found=0 _seen=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
-    [[ "$family" == 6 ]] && cmd=ip6tables-restore || cmd=iptables-restore
+    if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
     tmp=$(mktemp) || return 1
     extract_abox_iptables_rules "$snapshot" "$mode" > "$tmp" || { rm -f "$tmp"; return 1; }
+    # GPT-B1 (residuals-20261202 gpt1): the old `iptables-restore -w
+    # --noflush` appended every missing rule to the END of its chain,
+    # so a restored ACCEPT landed after a DROP that the snapshot
+    # places after it, and the ACCEPT was shadowed while the restore
+    # reported success (the post-restore check only verified presence
+    # + count). Restore each missing rule at its snapshot position
+    # instead: walk the snapshot rules in order per (table, chain)
+    # against the live listing, and `iptables -I <chain> <n>` each
+    # missing rule directly after its nearest preceding snapshot rule
+    # already live (chain head when there is none). Rules already
+    # live are anchors, never duplicated. A failed insert fails
+    # closed (the caller verifies and records it); a partial insert
+    # is possible, exactly as a partial iptables-restore was.
+    # Inline: this function is extracted alone by fixtures, so no
+    # helper defined elsewhere in this file may be used here.
     if grep -q '^\*' "$tmp"; then
-        command -v "$cmd" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
-        "$cmd" -w --noflush < "$tmp" >/dev/null 2>&1 || "$cmd" --noflush < "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        command -v "$ipt" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            case "$_line" in
+                \**) _table="${_line#\*}" ;;
+                COMMIT) _table='' ;;
+                -A\ *)
+                    [[ -n "$_table" ]] || { rm -f "$tmp"; return 1; }
+                    _rest="${_line#-A }"
+                    _chain="${_rest%% *}"
+                    _snap_tables+=("$_table")
+                    _snap_chains+=("$_chain")
+                    _snap_rules+=("$_line")
+                    ;;
+            esac
+        done < "$tmp"
+        for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+            _pair="${_snap_tables[$_i]}|${_snap_chains[$_i]}"
+            _seen=0
+            for _p in "${_pairs[@]}"; do
+                [[ "$_p" == "$_pair" ]] && _seen=1 && break
+            done
+            (( _seen == 0 )) && _pairs+=("$_pair")
+        done
+        for _pair in "${_pairs[@]}"; do
+            _table="${_pair%%|*}"; _chain="${_pair#*|}"
+            _live_out=$("$ipt" -t "$_table" -S "$_chain" 2>/dev/null) || { rm -f "$tmp"; return 1; }
+            _live=()
+            while IFS= read -r _line || [[ -n "$_line" ]]; do
+                case "$_line" in -A\ *) _live+=("$_line") ;; esac
+            done <<< "$_live_out"
+            _pos=-1
+            for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+                [[ "${_snap_tables[$_i]}" == "$_table" && "${_snap_chains[$_i]}" == "$_chain" ]] || continue
+                _line="${_snap_rules[$_i]}"
+                _found=0
+                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                    if [[ "${_live[$_j]}" == "$_line" ]]; then _pos="$_j"; _found=1; break; fi
+                done
+                (( _found == 1 )) && continue
+                _ins=$(( _pos + 2 ))
+                _rest="${_line#-A }"
+                _args="${_rest#* }"
+                _args=${_args//\"/}
+                read -r -a _argv <<< "$_args" || true
+                if ! "$ipt" -w -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                    if ! "$ipt" -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                        rm -f "$tmp"; return 1
+                    fi
+                fi
+                _new_live=()
+                for (( _k=0; _k<${#_live[@]}; _k++ )); do
+                    (( _k == _pos + 1 )) && _new_live+=("$_line")
+                    _new_live+=("${_live[$_k]}")
+                done
+                (( _pos + 1 >= ${#_live[@]} )) && _new_live+=("$_line")
+                _live=( "${_new_live[@]}" )
+                _pos=$(( _pos + 1 ))
+            done
+        done
     fi
     rm -f "$tmp"
 }

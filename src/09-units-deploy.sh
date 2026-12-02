@@ -3667,10 +3667,12 @@ _hy2hop_fetch_ipt_listing() {
         # its comment (AF gate, chdir preamble, veto on stripped
         # body).
         local _fw_nat_body="$_err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
-            _fw_nat_body="${_fw_nat_body#*$'\n'}"
-        done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        done
+        _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'

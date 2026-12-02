@@ -4898,13 +4898,27 @@ deployment_transaction_rollback_inner() {
         # state file but never fails this no-op rollback: the abort
         # itself succeeded, and the firewall gap is then a recorded
         # residual instead of a silent one.
-        local _fw_restored=0 _fw_failed=0
+        local _fw_restored=0 _fw_failed=0 _fw_repersist_failed=0
         if [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
             _TX_FW_RESTORED_COUNT=0
             if declare -F _tx_restore_preclean_fw_rules >/dev/null 2>&1 && _tx_restore_preclean_fw_rules "${ABOX_DEPLOY_TX_BACKUP:-}" "${ABOX_DEPLOY_TX_FW_PRECLEANED_RULES:--1}"; then
                 (( _TX_FW_RESTORED_COUNT > 0 )) && _fw_restored=1
             else
                 _fw_failed=1
+            fi
+        fi
+        # GPT-B2 (residuals-20261202 gpt1): the pre-cleanup block
+        # persisted the CLEANED kernel state to $ABOX_DIR/iptables.v4/v6,
+        # and the kernel restore above does not re-persist it -- the
+        # next boot (firewall_restore.sh) would reload the cleaned
+        # rules and drop the restored ones again. Re-save the restored
+        # kernel state when rules were actually restored. A save
+        # failure is recorded only, never fails this no-op rollback;
+        # and when the restore failed (_fw_failed==1) never re-save,
+        # or the still-broken state would be persisted as good.
+        if (( _fw_restored == 1 )); then
+            if ! { declare -F save_firewall_rules >/dev/null 2>&1 && save_firewall_rules 2>/dev/null; }; then
+                _fw_repersist_failed=1
             fi
         fi
         if (( _fw_restored == 1 )); then
@@ -4916,10 +4930,14 @@ deployment_transaction_rollback_inner() {
         else
             msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
         fi
+        if (( _fw_repersist_failed == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; the restored rules could NOT be re-saved to disk (see rollback state) -- the next boot would reload the pre-cleanup rules.${NC}"
+        fi
         {
             printf 'rollback: noop (unmutated)\n'
             (( _fw_restored == 1 )) && printf 'rollback: fw-restored\n'
             (( _fw_failed == 1 )) && printf 'rollback: fw-restore-failed\n'
+            (( _fw_repersist_failed == 1 )) && printf 'rollback: fw-repersist-failed\n'
             printf 'rollback: complete\n'
         } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
         if [[ -n "$tx_tmp" ]]; then

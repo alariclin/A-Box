@@ -2085,6 +2085,24 @@ tr_msg() {
         fa:update_script_ota_script_label) echo 'اسکریپت A-Box برای OTA' ;;
         zh-tw:update_script_ota_script_label) echo 'OTA A-Box 腳本' ;;
         ja:update_script_ota_script_label) echo 'OTA 用 A-Box スクリプト' ;;
+        zh:ota_resume_unreadable_record) echo '中断的 OTA 更新留下了一条无法读取的事务记录（%s）；SNI 缓存未动。请在核对脚本与 SNI 缓存的世代后手动删除它。' ;;
+        en:ota_resume_unreadable_record) echo 'Interrupted OTA update left an unreadable transaction record (%s); the SNI cache was not touched. Remove it by hand after checking the script and SNI cache generations.' ;;
+        ru:ota_resume_unreadable_record) echo 'Прерванное OTA-обновление оставило нечитаемую запись транзакции (%s); кэш SNI не тронут. Удалите её вручную после проверки поколений скрипта и кэша SNI.' ;;
+        fa:ota_resume_unreadable_record) echo 'به‌روزرسانی ناتمام OTA یک رکورد تراکنش ناخوانا (%s) بر جای گذاشت؛ حافظه پنهان SNI دست نخورده باقی ماند. پس از بررسی نسل‌های اسکریپت و حافظه پنهان SNI، آن را دستی حذف کنید.' ;;
+        zh-tw:ota_resume_unreadable_record) echo '中斷的 OTA 更新留下了一條無法讀取的交易記錄（%s）；SNI 快取未動。請在核對腳本與 SNI 快取的世代後手動刪除它。' ;;
+        ja:ota_resume_unreadable_record) echo '中断された OTA 更新により、読み取れないトランザクション記録（%s）が残りました。SNI キャッシュには触れていません。スクリプトと SNI キャッシュの世代を確認してから手動で削除してください。' ;;
+        zh:ota_resume_persist_validation_failed) echo '中断的 OTA 更新留下了一个未通过持久化校验的脚本；SNI 缓存未发布，事务记录已保留。请先检查 A-Box.sh。' ;;
+        en:ota_resume_persist_validation_failed) echo 'Interrupted OTA update left a script that fails persistence validation; the SNI cache was not published and the transaction record was kept. Check A-Box.sh first.' ;;
+        ru:ota_resume_persist_validation_failed) echo 'Прерванное OTA-обновление оставило скрипт, не прошедший проверку сохраняемости; кэш SNI не опубликован, запись транзакции сохранена. Сначала проверьте A-Box.sh.' ;;
+        fa:ota_resume_persist_validation_failed) echo 'به‌روزرسانی ناتمام OTA اسکریپتی بر جای گذاشت که اعتبارسنجی ماندگاری را نمی‌گذراند؛ حافظه پنهان SNI منتشر نشد و رکورد تراکنش حفظ شد. ابتدا A-Box.sh را بررسی کنید.' ;;
+        zh-tw:ota_resume_persist_validation_failed) echo '中斷的 OTA 更新留下了一個未通過持久化校驗的腳本；SNI 快取未發佈，交易記錄已保留。請先檢查 A-Box.sh。' ;;
+        ja:ota_resume_persist_validation_failed) echo '中断された OTA 更新により、永続化検証に失敗するスクリプトが残りました。SNI キャッシュは公開されず、トランザクション記録は保持されました。まず A-Box.sh を確認してください。' ;;
+        zh:ota_resume_generation_mismatch) echo '中断的 OTA 更新留下的脚本既不属于旧世代也不属于新世代；事务记录（%s）已保留，待手动处理。' ;;
+        en:ota_resume_generation_mismatch) echo 'Interrupted OTA update left a script matching neither the old nor the new generation; the transaction record (%s) was kept for manual handling.' ;;
+        ru:ota_resume_generation_mismatch) echo 'Прерванное OTA-обновление оставило скрипт, не соответствующий ни старому, ни новому поколению; запись транзакции (%s) сохранена для ручной обработки.' ;;
+        fa:ota_resume_generation_mismatch) echo 'به‌روزرسانی ناتمام OTA اسکریپتی بر جای گذاشت که نه با نسل قدیمی و نه با نسل جدید مطابقت دارد؛ رکورد تراکنش (%s) برای رسیدگی دستی حفظ شد.' ;;
+        zh-tw:ota_resume_generation_mismatch) echo '中斷的 OTA 更新留下的腳本既不屬於舊世代也不屬於新世代；交易記錄（%s）已保留，待手動處理。' ;;
+        ja:ota_resume_generation_mismatch) echo '中断された OTA 更新により、旧世代にも新世代にも一致しないスクリプトが残りました。トランザクション記録（%s）は保持され、手動での対応が必要です。' ;;
         zh:update_script_verify_failed_unchanged) echo '更新脚本语法或指纹校验失败；当前版本未修改。' ;;
         en:update_script_verify_failed_unchanged) echo 'Update script syntax or fingerprint verification failed; the current version is unchanged.' ;;
         ru:update_script_verify_failed_unchanged) echo 'Проверка синтаксиса или отпечатка скрипта обновления не удалась; текущая версия не изменена.' ;;
@@ -57584,6 +57602,14 @@ _hy2_decode_block_scalar_lines() {
     return 0
 }
 
+# users_hy2_read_users prints the live Hy2 user list as JSON and
+# returns 0. rc 1 = the live config could not be read or parsed
+# (missing/symlinked file, awk/jq/scalar failure): the live state is
+# unverifiable. rc 2 (q14-N2) = the file parsed but configures no
+# usable credential (no auth: block, password type with no password,
+# userpass section yielding nothing): authoritative, not a read
+# failure. Callers that only need "usable users?" treat any nonzero
+# rc alike; publishability callers fail open on rc 1 only.
 users_hy2_read_users() {
     local cfg="$1" block='' type='' pw='' out='[]' _bs_folded=0 _bs_chomp='' _bs_ind='' _bs_count=0 _bs_line='' _bs_re='' _bs_lines=()
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
@@ -57592,7 +57618,7 @@ users_hy2_read_users() {
     # block scalar needs them); the sentinel ends parsing like a
     # following top-level key would.
     block=$(awk '/^auth:/{f=1} f && /^[^[:space:]#]/{if ($0 !~ /^auth:/) exit} f{print} END { print "__ABOX_HY2_BLOCK_END__" }' "$cfg" 2>/dev/null) || return 1
-    [[ -n "$block" ]] || return 1
+    [[ -n "$block" ]] || return 2 # q14-N2: no auth: block: the file parsed, it just configures no credential
         # R41a-M3: strip a trailing ' #' comment before comparing:
         # tr only deletes quotes/spaces, so 'type: userpass # x'
         # became 'userpass#x' and fell through to the password path
@@ -57729,12 +57755,12 @@ users_hy2_read_users() {
         # R6C11-03 fail-closed: a userpass section that yields nothing is
         # an unrecognized mapping, not an empty user list. Returning []
         # would let adoption revoke the live credentials.
-        if [[ "$list" == '[]' ]]; then return 1; fi
+        if [[ "$list" == '[]' ]]; then return 2; fi # q14-N2: userpass section yields nothing (R6C11-03: still not '[]')
         printf '%s' "$list"
         return 0
     fi
     pw=$(printf '%s\n' "$block" | sed -n 's/^[[:space:]]*password:[[:space:]]*//p' | head -1)
-    [[ -n "$pw" ]] || return 1
+    [[ -n "$pw" ]] || return 2 # q14-N2: password type with no password value: parsed, no credential
     # R15-F11-03: a block-scalar password is read from the block body.
     # The header marker itself ('|-', '|', '>-', ...) is not a password:
     # adopting it would rewrite the server secret to a public constant.
@@ -84418,22 +84444,42 @@ _ss_node_publishable() {
 # at least one usable user, 1 it exists but has no usable user, 2 it
 # is absent/unreadable (a pure .env-driven context).
 _hy2_other_impl_users() {
-    local _cfg='' _users='' _stripped=''
+    local _cfg='' _users='' _stripped='' _read_rc=0 _jq_rc=0 _hy2_inbounds=0 _hy2_users=0 _hy2_port=''
     case "${CORE:-}" in
         sing-box|singbox)
             _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
             [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 2
-            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
+            # q14-N2: users_hy2_read_users is tri-state (rc 0 users /
+            # rc 0 '[]' live-deny / rc 2 parsed but no usable
+            # credential / rc 1 unreadable or unparseable). Only rc 1
+            # (and any unexpected rc) is unverifiable and fails open
+            # (return 2); rc 2 and '[]' are authoritative (the other
+            # implementation has no usable user: veto).
+            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null) || _read_rc=$?
+            (( _read_rc == 0 || _read_rc == 2 )) || return 2
             [[ -n "$_users" && "$_users" != '[]' ]] && return 0
             return 1
             ;;
         *)
             _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
             [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 2
-            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null || true)
-            if [[ -n "${_stripped//[[:space:]]/}" ]]; then
-                if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 0; fi
-            fi
+            # q14-N3 (candidate B: endpoint match): only a hysteria2
+            # inbound listening on the .env Hy2 port (HY2_BASE_PORT,
+            # default 443 -- the port build_singbox_config writes
+            # into the deployed inbound) can serve the .env node, so
+            # only such an inbound with no usable user vetoes
+            # (return 1). An inbound on another port, or no
+            # hysteria2 inbound at all, is unrelated to the .env
+            # node (return 2). A strip/parse failure, or an
+            # unverifiable .env port, is unverifiable (return 2).
+            _hy2_port="${HY2_BASE_PORT:-443}"
+            valid_canonical_port "$_hy2_port" || return 2
+            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
+            [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+            _hy2_inbounds=$(printf '%s' "$_stripped" | jq -r --arg p "$_hy2_port" '[.inbounds[]? | select(.type == "hysteria2" and ((.listen_port | tostring) == $p))] | length' 2>/dev/null) || return 2
+            _hy2_users=$(printf '%s' "$_stripped" | jq -r --arg p "$_hy2_port" '[.inbounds[]? | select(.type == "hysteria2" and ((.listen_port | tostring) == $p)) | (.users // []) | length] | add // 0' 2>/dev/null) || return 2
+            (( _hy2_inbounds == 0 )) && return 2
+            (( _hy2_users > 0 )) && return 0
             return 1
             ;;
     esac
@@ -84454,7 +84500,14 @@ _hy2_node_publishable() {
     # .env-driven node is refused: no implementation anywhere can
     # authenticate it. An absent other implementation (or one with
     # users) keeps the old fail-open.
-    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0
+    # q14-N2 (candidate A): a present config that cannot be READ is
+    # not the same as a present config with no users. A read/parse
+    # failure is unverifiable and fails open (the old code refused,
+    # so a transient read error silently unpublished a live node and
+    # the all-skipped path then replaced a valid stale subscription
+    # with an empty render); only a config that parses and yields no
+    # usable credential refuses.
+    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0 _read_rc=0 _jq_rc=0
     case "${CORE:-}" in
         sing-box|singbox)
             _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
@@ -84463,9 +84516,17 @@ _hy2_node_publishable() {
                 (( _other_rc == 1 )) && return 1
                 return 0
             fi
-            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null || true)
+            # Strip failure is unverifiable: fail open. jq -e: 0
+            # users found, 1 parsed but no users, >=2 the input
+            # could not be parsed (also unverifiable: fail open).
+            _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 0
             if [[ -n "${_stripped//[[:space:]]/}" ]]; then
-                if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 0; fi
+                printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; _jq_rc=$?
+                case "$_jq_rc" in
+                    0) return 0 ;;
+                    1) ;;
+                    *) return 0 ;;
+                esac
             fi
             return 1
             ;;
@@ -84476,7 +84537,13 @@ _hy2_node_publishable() {
                 (( _other_rc == 1 )) && return 1
                 return 0
             fi
-            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null || true)
+            # users_hy2_read_users is tri-state (rc 0 users / rc 0
+            # '[]' live-deny / rc 2 parsed but no usable credential /
+            # rc 1 unreadable or unparseable). Only rc 1 (and any
+            # unexpected rc) is unverifiable and fails open; rc 2
+            # and '[]' are authoritative and refuse.
+            _users=$(users_hy2_read_users "$_cfg" 2>/dev/null) || _read_rc=$?
+            (( _read_rc == 0 || _read_rc == 2 )) || return 0
             [[ -n "$_users" && "$_users" != '[]' ]] && return 0
             return 1
             ;;
@@ -86303,30 +86370,51 @@ ota_local_sha_matches() {
 # The recovery is idempotent, so a record that cannot be cleared is
 # safe to retry at the next startup.
 ota_write_transaction_record() {
-    local sni_normalized="$1" new_sha="$2" old_sha='' tmp_marker=''
+    local sni_normalized="$1" new_sha="$2" old_sha='' tmp_marker='' tmp_old_marker=''
     local marker="$ABOX_DIR/.ota-transaction" pending="$ABOX_DIR/.ota-pending-sni"
     [[ -n "$new_sha" && "$new_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
     old_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}') || return 1
     [[ "$old_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
-    # a18-N2: clear any stale marker FIRST, before installing the new
-    # pending SNI. The old code installed pending first and the marker
-    # second, so a kill between the two left the OLD marker pointing
-    # at the NEW pending file -- and resume, seeing script sha == old
-    # marker's new_sha, published the new generation's cache as the
-    # old generation's. With the marker gone first, a kill in that
-    # window leaves only an orphaned pending file, which the resume
-    # step drops (no marker == no record). Refuse to proceed if the
-    # stale marker cannot be removed.
-    rm -f -- "$marker" 2>/dev/null || true
-    [[ ! -e "$marker" && ! -L "$marker" ]] || return 1
-    # Pending SNI first, marker second: the marker is what makes the
-    # record exist, so a kill between the two leaves only an orphaned
-    # pending file, which the resume step drops.
-    install_file_atomically "$sni_normalized" "$pending" 600 || return 1
-    tmp_marker=$(umask 077; mktemp /tmp/A-Box-ota-transaction.XXXXXX) || { rm -f -- "$pending"; return 1; }
-    printf 'old_script_sha=%s\nnew_script_sha=%s\n' "$old_sha" "$new_sha" > "$tmp_marker" || { rm -f -- "$tmp_marker" "$pending"; return 1; }
-    install_file_atomically "$tmp_marker" "$marker" 600 || { rm -f -- "$tmp_marker" "$pending"; return 1; }
+    # q14-N1 (candidate B: backup + rollback): never destroy the old
+    # record before the new one is committed. The old code rm -f'd
+    # the marker first, so a failure installing the new marker (or a
+    # kill in that window) left NO record at all: the previous
+    # generation's pending SNI became an orphan the resume step
+    # drops. Back the old marker up first; the new marker is
+    # committed over it with an atomic rename
+    # (install_file_atomically), and only then is the new pending
+    # SNI installed. On a pending-install failure the marker is
+    # rolled back to the backup (or removed when there was no old
+    # record), so a failed write leaves the previous generation
+    # resumable instead of orphaned.
+    if [[ -f "$marker" && ! -L "$marker" ]]; then
+        tmp_old_marker=$(umask 077; mktemp /tmp/A-Box-ota-transaction-old.XXXXXX) || return 1
+        cp -- "$marker" "$tmp_old_marker" || { rm -f -- "$tmp_old_marker"; return 1; }
+    elif [[ -L "$marker" ]]; then
+        # A symlinked marker is not a record (the resume step
+        # ignores it); remove the link, do not back it up.
+        rm -f -- "$marker" || return 1
+    fi
+    tmp_marker=$(umask 077; mktemp /tmp/A-Box-ota-transaction.XXXXXX) || { [[ -n "$tmp_old_marker" ]] && rm -f -- "$tmp_old_marker"; return 1; }
+    printf 'old_script_sha=%s\nnew_script_sha=%s\n' "$old_sha" "$new_sha" > "$tmp_marker" || { rm -f -- "$tmp_marker"; [[ -n "$tmp_old_marker" ]] && rm -f -- "$tmp_old_marker"; return 1; }
+    # Commit the marker FIRST, then the pending SNI. A kill between
+    # the two leaves the new marker over the OLD pending file, which
+    # the resume step discards (script sha == old generation: the
+    # swap never committed) -- never the old marker over the new
+    # pending file, which a18-N2 showed would publish the new
+    # generation's cache as the old generation's.
+    install_file_atomically "$tmp_marker" "$marker" 600 || { rm -f -- "$tmp_marker"; [[ -n "$tmp_old_marker" ]] && rm -f -- "$tmp_old_marker"; return 1; }
     rm -f -- "$tmp_marker"
+    if ! install_file_atomically "$sni_normalized" "$pending" 600; then
+        if [[ -n "$tmp_old_marker" ]]; then
+            install_file_atomically "$tmp_old_marker" "$marker" 600 || true
+        else
+            rm -f -- "$marker" 2>/dev/null || true
+        fi
+        [[ -n "$tmp_old_marker" ]] && rm -f -- "$tmp_old_marker"
+        return 1
+    fi
+    [[ -n "$tmp_old_marker" ]] && rm -f -- "$tmp_old_marker"
     return 0
 }
 
@@ -86348,7 +86436,7 @@ ota_resume_pending_update() {
     old_sha=$(grep '^old_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
     new_sha=$(grep '^new_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
     if [[ ! "$old_sha" =~ ^[0-9a-f]{64}$ || ! "$new_sha" =~ ^[0-9a-f]{64}$ || ! -f "$pending" || -L "$pending" ]]; then
-        msg "${RED}[!] Interrupted OTA update left an unreadable transaction record ($marker); the SNI cache was not touched. Remove it by hand after checking the script and SNI cache generations.${NC}" >&2
+        msg "${RED}[!] $(tprintf ota_resume_unreadable_record "$marker")${NC}" >&2
         return 1
     fi
     cur_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}')
@@ -86359,7 +86447,7 @@ ota_resume_pending_update() {
         # re-run the validation the failed attempt never passed. On
         # failure the record is kept for manual handling.
         if ! validate_abox_script_file "$ABOX_DIR/A-Box.sh" "$(tr_msg ss2_ctx_persisted)"; then
-            msg "${RED}[!] Interrupted OTA update left a script that fails persistence validation; the SNI cache was not published and the transaction record was kept. Check A-Box.sh first.${NC}" >&2
+            msg "${RED}[!] $(tprintf ota_resume_persist_validation_failed)${NC}" >&2
             return 1
         fi
         if sni_store_candidate_cache "$pending"; then
@@ -86373,7 +86461,7 @@ ota_resume_pending_update() {
         ota_clear_transaction_record
         return 0
     fi
-    msg "${RED}[!] Interrupted OTA update left a script matching neither the old nor the new generation; the transaction record ($marker) was kept for manual handling.${NC}" >&2
+    msg "${RED}[!] $(tprintf ota_resume_generation_mismatch "$marker")${NC}" >&2
     return 1
 }
 

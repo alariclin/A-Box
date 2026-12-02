@@ -7582,6 +7582,57 @@ EOF_DNS
     rm -rf -- "$dns_snap_tmp"
 }
 
+# RES-LEG0 (2026-12-02): measure a winner's paired IPv6 resolver with
+# real queries before it is applied. The probe function is passed by
+# name: dns_probe_once (plain UDP, 2nd arg = port 53) or
+# dns_dot_probe_once / dns_doh_probe_once (2nd arg = TLS hostname).
+# Three rounds, same >=2/3 availability gate as the IPv4 benchmark.
+# Sets DNS_V6_SUCCESSES and (on pass) DNS_V6_MEDIAN; returns 0 only
+# when the pair passed. It prints nothing itself: the caller reports
+# via dns_report_v6_pair.
+DNS_V6_MEDIAN=''
+DNS_V6_SUCCESSES=0
+dns_measure_v6_pair() {
+    local probe_fn="$1" v6="$2" x="$3" result successes=0 round
+    local -a timings=()
+    DNS_V6_MEDIAN=''; DNS_V6_SUCCESSES=0
+    for round in 1 2 3; do
+        result=$("$probe_fn" "$v6" "$x" example.com 2>/dev/null || true)
+        if [[ "$result" =~ ^[0-9]+([.][0-9]+)?$ ]]; then timings+=("$result"); successes=$((successes+1)); fi
+    done
+    DNS_V6_SUCCESSES="$successes"
+    (( successes >= 2 )) || return 1
+    DNS_V6_MEDIAN=$(printf '%s\n' "${timings[@]}" | LC_ALL=C sort -n | awk '{v[NR]=$1} END {if (NR%2) print v[(NR+1)/2]; else printf "%.1f", (v[NR/2]+v[NR/2+1])/2}')
+    return 0
+}
+
+# RES-LEG0: one-line per-language report of a paired-IPv6 measurement.
+# $1 = ok|fail, $2 = IPv6 address, $3 = successes, $4 = median ms (ok only).
+dns_report_v6_pair() {
+    local status="$1" v6="$2" successes="$3" median="${4:-}" line=''
+    case "$status" in
+        ok)
+            case "${ABOX_LANG:-zh}" in
+                en) line="IPv6 $v6: $successes/3 successful, median ${median} ms; the IPv6 resolver is reachable." ;;
+                ru) line="IPv6 $v6: успешно $successes/3, медиана ${median} мс; IPv6-резолвер доступен." ;;
+                fa) line="IPv6 $v6: موفق $successes/3، میانه ${median} میلی‌ثانیه؛ resolver IPv6 در دسترس است." ;;
+                zh-tw) line="IPv6 $v6：成功 $successes/3，中位數 ${median} ms，IPv6 解析器可用。" ;;
+                ja) line="IPv6 $v6: 成功 $successes/3、中央値 ${median} ms。IPv6 リゾルバーは利用可能です。" ;;
+                *) line="IPv6 $v6：成功 $successes/3，中位数 ${median} ms，IPv6 解析器可用。" ;;
+            esac ;;
+        *)
+            case "${ABOX_LANG:-zh}" in
+                en) line="IPv6 $v6: $successes/3 successful, below the availability threshold; no separate IPv6 resolver is applied." ;;
+                ru) line="IPv6 $v6: успешно $successes/3, ниже порога доступности; отдельный IPv6-резолвер не применяется." ;;
+                fa) line="IPv6 $v6: موفق $successes/3، کمتر از آستانه دسترس‌پذیری؛ resolver IPv6 جداگانه اعمال نمی‌شود." ;;
+                zh-tw) line="IPv6 $v6：成功 $successes/3，未通過可用性門檻，不單獨應用 IPv6。" ;;
+                ja) line="IPv6 $v6: 成功 $successes/3、可用性のしきい値未満のため、IPv6 を別途適用しません。" ;;
+                *) line="IPv6 $v6：成功 $successes/3，未通过可用性门槛，不单独应用 IPv6。" ;;
+            esac ;;
+    esac
+    msg "${YELLOW}${line}${NC}"
+}
+
 dns_probe_once() {
     local server="$1" port="${2:-53}" name="${3:-example.com}"
     command -v python3 >/dev/null 2>&1 || return 1
@@ -7653,12 +7704,12 @@ dns_dot_prefer() {
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DoT preference test: three real example.com queries per candidate (TLS handshake included)${NC}" ;;
-        ru) msg "${CYAN}Проверка DoT: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие)${NC}" ;;
-        fa) msg "${CYAN}آزمون DoT: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS)${NC}" ;;
-        zh-tw) msg "${CYAN}DoT 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）${NC}" ;;
-        ja) msg "${CYAN}DoT 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）${NC}" ;;
-        *) msg "${CYAN}DoT 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）${NC}" ;;
+        en) msg "${CYAN}DoT preference test: three real example.com queries per candidate (TLS handshake included); when this host has IPv6, the winner's IPv6 pair is measured too${NC}" ;;
+        ru) msg "${CYAN}Проверка DoT: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие); при наличии IPv6 у хоста дополнительно измеряется IPv6-пара победителя${NC}" ;;
+        fa) msg "${CYAN}آزمون DoT: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS)؛ در صورت داشتن IPv6، جفت IPv6 برنده نیز اندازه‌گیری می‌شود${NC}" ;;
+        zh-tw) msg "${CYAN}DoT 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）；本機有 IPv6 時另測勝出者的 IPv6 配對${NC}" ;;
+        ja) msg "${CYAN}DoT 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。このホストに IPv6 がある場合、勝者の IPv6 ペアも測定します${NC}" ;;
+        *) msg "${CYAN}DoT 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）；本机有 IPv6 时另测胜出者的 IPv6 配对${NC}" ;;
     esac
     for i in 0 1 2 3; do
         name="${names[$i]}"; v4="${v4s[$i]}"; v6="${v6s[$i]}"; host="${hosts[$i]}"; label="$name ($v4)"
@@ -7700,35 +7751,50 @@ dns_dot_prefer() {
         esac
         pause_return; return 1;
     }
+    # RES-LEG0: measure the winner's paired IPv6 DoT endpoint with real
+    # TLS queries before applying it. Only when the host has usable
+    # IPv6; a pair that fails the >=2/3 gate is NOT written (best_v6
+    # is cleared), and without usable IPv6 no v6 is applied at all --
+    # the old code wrote the unmeasured pair in every case.
+    local _v6_pair="$best_v6"
+    best_v6=''
+    if host_has_usable_ipv6 2>/dev/null && [[ -n "$_v6_pair" ]]; then
+        if dns_measure_v6_pair dns_dot_probe_once "$_v6_pair" "$best_host"; then
+            best_v6="$_v6_pair"
+            dns_report_v6_pair ok "$best_v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+        else
+            dns_report_v6_pair fail "$_v6_pair" "$DNS_V6_SUCCESSES"
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured DoT candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
-            msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4, IPv6 and TLS hostname.'
+            msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4 and TLS hostname; its IPv6 pair is applied only if it also passed measurement.'
             prompt='Apply this DoT resolver as host DNS? [Y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoT сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
-            msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4, IPv6 и TLS-имя победителя.'
+            msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4 и TLS-имя победителя; его IPv6-пара — только если она тоже прошла измерение.'
             prompt='Применить этот DoT для системы? [Y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoT فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
-            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و IPv6 و نام TLS برنده اعمال می‌شود.'
+            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و نام TLS برنده اعمال می‌شود؛ جفت IPv6 آن تنها در صورت گذراندن اندازه‌گیری اعمال می‌شود.'
             prompt='این DoT برای سیستم اعمال شود؟ [Y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoT 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
-            msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4、IPv6 與 TLS 主機名應用。'
+            msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4 與 TLS 主機名應用，IPv6 配對僅在通過實測後一併應用。'
             prompt='將該 DoT 解析器應用為本機 DNS？[Y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoT 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
-            msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 / IPv6 / TLS ホスト名で適用します。'
+            msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 と TLS ホスト名で適用します。IPv6 ペアは測定に合格した場合にのみ併せて適用します。'
             prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoT 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
-            msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4、IPv6 与 TLS 主机名应用。'
+            msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4 与 TLS 主机名应用，IPv6 配对仅在通过实测后一并应用。'
             prompt='将该 DoT 解析器应用为本机 DNS？[Y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
@@ -7825,22 +7891,23 @@ dns_doh_prefer() {
     local result successes median best='' best_ms=999999 best_success=0 round prompt canceled
     local -a names=('Cloudflare' 'Google' 'AdGuard')
     local -a v4s=('1.1.1.1' '8.8.8.8' '94.140.14.14')
+    local -a v6s=('2606:4700:4700::1111' '2001:4860:4860::8888' '2a10:50c0::ad1:ff')
     local -a hosts=('cloudflare-dns.com' 'dns.google' 'dns.adguard-dns.com')
     local -a srvs=('cloudflare' 'google' 'adguard-dns-doh')
-    local i name v4 host srv label best_srv=''
+    local i name v4 v6 host srv label best_srv='' best_v6='' best_host=''
     local -a timings=()
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DoH preference test: three real example.com queries per candidate (TLS handshake included). Quad9 is excluded: its DoH requires HTTP/2, which this probe cannot speak.${NC}" ;;
-        ru) msg "${CYAN}Проверка DoH: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие). Quad9 исключён: его DoH требует HTTP/2.${NC}" ;;
-        fa) msg "${CYAN}آزمون DoH: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS). Quad9 حذف شده: DoH آن HTTP/2 می‌خواهد.${NC}" ;;
-        zh-tw) msg "${CYAN}DoH 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）。Quad9 的 DoH 強制 HTTP/2，探針無法測量，未納入。${NC}" ;;
-        ja) msg "${CYAN}DoH 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。Quad9 は DoH に HTTP/2 を必須とするため除外。${NC}" ;;
-        *) msg "${CYAN}DoH 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）。Quad9 的 DoH 强制 HTTP/2，探针无法测量，未纳入。${NC}" ;;
+        en) msg "${CYAN}DoH preference test: three real example.com queries per candidate (TLS handshake included). When this host has IPv6, the winner's IPv6 endpoint is measured too. Quad9 is excluded: its DoH requires HTTP/2, which this probe cannot speak.${NC}" ;;
+        ru) msg "${CYAN}Проверка DoH: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие). При наличии IPv6 у хоста дополнительно измеряется IPv6-адрес победителя. Quad9 исключён: его DoH требует HTTP/2.${NC}" ;;
+        fa) msg "${CYAN}آزمون DoH: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS). در صورت داشتن IPv6، نقطه پایانی IPv6 برنده نیز اندازه‌گیری می‌شود. Quad9 حذف شده: DoH آن HTTP/2 می‌خواهد.${NC}" ;;
+        zh-tw) msg "${CYAN}DoH 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）。本機有 IPv6 時另測勝出者的 IPv6 端點。Quad9 的 DoH 強制 HTTP/2，探針無法測量，未納入。${NC}" ;;
+        ja) msg "${CYAN}DoH 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。このホストに IPv6 がある場合、勝者の IPv6 エンドポイントも測定します。Quad9 は DoH に HTTP/2 を必須とするため除外。${NC}" ;;
+        *) msg "${CYAN}DoH 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）。本机有 IPv6 时另测胜出者的 IPv6 端点。Quad9 的 DoH 强制 HTTP/2，探针无法测量，未纳入。${NC}" ;;
     esac
     for i in 0 1 2; do
-        name="${names[$i]}"; v4="${v4s[$i]}"; host="${hosts[$i]}"; srv="${srvs[$i]}"; label="$name ($v4)"
+        name="${names[$i]}"; v4="${v4s[$i]}"; v6="${v6s[$i]}"; host="${hosts[$i]}"; srv="${srvs[$i]}"; label="$name ($v4)"
         timings=(); successes=0
         for round in 1 2 3; do
             result=$(dns_doh_probe_once "$v4" "$host" example.com 2>/dev/null || true)
@@ -7856,7 +7923,7 @@ dns_doh_prefer() {
                 ja) msg "${YELLOW}$label${NC}: 成功: $successes/3、中央値: ${median} ms" ;;
                 *) msg "${YELLOW}$label${NC}: 成功 $successes/3，中位数 ${median} ms" ;;
             esac
-            if (( successes > best_success )) || { (( successes == best_success )) && awk -v a="$median" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then best="$label"; best_ms="$median"; best_success=$successes; best_srv="$srv"; fi
+            if (( successes > best_success )) || { (( successes == best_success )) && awk -v a="$median" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then best="$label"; best_ms="$median"; best_success=$successes; best_srv="$srv"; best_v6="$v6"; best_host="$host"; fi
         else
             case "${ABOX_LANG:-zh}" in
                 en) msg "${YELLOW}$label${NC}: 0/3 successful" ;;
@@ -7879,6 +7946,20 @@ dns_doh_prefer() {
         esac
         pause_return; return 1;
     }
+    # RES-LEG0: measure the winner's IPv6 DoH endpoint with real TLS
+    # queries, only when the host has usable IPv6. The result is
+    # reported, not applied: DoH is applied through the local
+    # dnscrypt-proxy forwarder (dns_enable_doh), whose upstream
+    # address selection lives in its server stamp, not in this code --
+    # so there is no v6 address to pass, and a failed v6 endpoint
+    # never blocks the working IPv4 DoH path.
+    if host_has_usable_ipv6 2>/dev/null && [[ -n "$best_v6" ]]; then
+        if dns_measure_v6_pair dns_doh_probe_once "$best_v6" "$best_host"; then
+            dns_report_v6_pair ok "$best_v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+        else
+            dns_report_v6_pair fail "$best_v6" "$DNS_V6_SUCCESSES"
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured DoH candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
@@ -7928,13 +8009,13 @@ dns_auto_prefer() {
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DNS preference test: three real example.com queries per candidate${NC}" ;;
-        ru) msg "${CYAN}Проверка DNS: три реальных запроса example.com к каждому серверу${NC}" ;;
-        fa) msg "${CYAN}آزمون DNS: سه پرس‌وجوی واقعی example.com برای هر سرور${NC}" ;;
-        zh-tw) msg "${CYAN}DNS 自動測速：每個候選對 example.com 發起 3 次真實查詢${NC}" ;;
+        en) msg "${CYAN}DNS preference test: three real example.com queries per candidate; when this host has IPv6, the winner's IPv6 pair is measured too${NC}" ;;
+        ru) msg "${CYAN}Проверка DNS: три реальных запроса example.com к каждому серверу; при наличии IPv6 у хоста дополнительно измеряется IPv6-пара победителя${NC}" ;;
+        fa) msg "${CYAN}آزمون DNS: سه پرس‌وجوی واقعی example.com برای هر سرور؛ در صورت داشتن IPv6، جفت IPv6 برنده نیز اندازه‌گیری می‌شود${NC}" ;;
+        zh-tw) msg "${CYAN}DNS 自動測速：每個候選對 example.com 發起 3 次真實查詢；本機有 IPv6 時另測勝出者的 IPv6 配對${NC}" ;;
         ja)
-            msg "${CYAN}DNS 優先度テスト: 各候補について example.com への実際のクエリを 3 回実行します${NC}" ;;
-        *) msg "${CYAN}DNS 自动测速：每个候选对 example.com 发起 3 次真实查询${NC}" ;;
+            msg "${CYAN}DNS 優先度テスト: 各候補について example.com への実際のクエリを 3 回実行します。このホストに IPv6 がある場合、勝者の IPv6 ペアも測定します${NC}" ;;
+        *) msg "${CYAN}DNS 自动测速：每个候选对 example.com 发起 3 次真实查询；本机有 IPv6 时另测胜出者的 IPv6 配对${NC}" ;;
     esac
     for server in "${candidates[@]}"; do
         timings=(); successes=0
@@ -7978,37 +8059,59 @@ dns_auto_prefer() {
         esac
         pause_return; return 1;
     }
-    # Only the measured IPv4 resolver is applied; IPv6 resolvers require their own measurement.
+    # RES-LEG0: measure the winner's paired IPv6 resolver with real
+    # queries before applying it. Only when the host has usable IPv6
+    # (host_has_usable_ipv6 is address evidence, not reachability);
+    # a pair that fails the >=2/3 gate is never written, and without
+    # usable IPv6 the behaviour is exactly the old one (v6 empty).
     v6=''
+    local _v6_cand=''
+    if host_has_usable_ipv6 2>/dev/null; then
+        case "$best" in
+            1.1.1.1) _v6_cand='2606:4700:4700::1111' ;;
+            8.8.8.8) _v6_cand='2001:4860:4860::8888' ;;
+            9.9.9.9) _v6_cand='2620:fe::fe' ;;
+            208.67.222.222) _v6_cand='2620:0:ccc::2' ;;
+            *) _v6_cand='' ;;
+        esac
+        if [[ -n "$_v6_cand" ]]; then
+            if dns_measure_v6_pair dns_probe_once "$_v6_cand" 53; then
+                v6="$_v6_cand"
+                dns_report_v6_pair ok "$v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+            else
+                dns_report_v6_pair fail "$_v6_cand" "$DNS_V6_SUCCESSES"
+            fi
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
-            msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only the measured IPv4 resolver is applied.'
+            msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only resolvers that passed real measurement are applied; an IPv6 pair is applied only if it passed its own measurement.'
             prompt='Apply this resolver as host DNS? [Y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший результат сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
-            msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяется только измеренный IPv4-резолвер.'
+            msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяются только резолверы, прошедшие реальное измерение; IPv6-пара применяется только после собственного измерения.'
             prompt='Применить этот DNS для системы? [Y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین نتیجه فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
-            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط DNS IPv4 اندازه‌گیری‌شده اعمال می‌شود.'
+            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط resolverهایی که اندازه‌گیری واقعی را گذرانده‌اند اعمال می‌شوند و جفت IPv6 تنها پس از اندازه‌گیری جداگانه اعمال می‌شود.'
             prompt='این DNS برای سیستم اعمال شود؟ [Y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
-            msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用已實測的 IPv4 解析器。'
+            msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用實測通過的解析器；IPv6 配對須單獨通過實測才會一併應用。'
             prompt='將該解析器應用為本機 DNS？[Y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
-            msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測済みの IPv4 リゾルバーのみを適用します。'
+            msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測に合格したリゾルバーのみを適用します。IPv6 ペアは独自の測定に合格した場合にのみ併せて適用します。'
             prompt='このリゾルバーをホストの DNS として適用しますか？[Y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
-            msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用已实测的 IPv4 解析器。'
+            msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用实测通过的解析器；IPv6 配对须单独通过实测才会一并应用。'
             prompt='将该解析器应用为本机 DNS？[Y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac

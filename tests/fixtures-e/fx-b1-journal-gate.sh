@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# B-1 gate probe: recovery must accept the historical 7/8/9/10-line
+# journal key sets AND the new 11-line set (a16-N2 writer always
+# emits 11 lines), and must refuse any journal whose KEY SET is not
+# exactly one of those -- a line-count-only gate silently accepts an
+# 11-line journal with old_bind6 swapped for a junk line, dropping
+# the preserved v6 bind without a word.
+# Method: hand-built phase=stopping journals (container present but
+# stopped, so the stopping branch restarts it) + the real
+# wallos_recover_interrupted_upgrade from the built install.sh.
+# Expectations:
+#   ok         -> rc=0, journal dropped, container restarted
+#   refuse-pin -> rc=1, journal kept, NOT started, gate PASSED
+#                 (no 'incomplete' message: the pin check refused)
+#   incomplete -> rc=1, journal kept, NOT started, WITH the
+#                 'journal incomplete' message (gate refused)
+#   refuse-val -> rc=1, journal kept, NOT started, gate PASSED
+#                 (value validation refused, no 'incomplete' msg)
+# FAILS on unfixed code (11-line journals rejected by the 7-10 gate).
+set -u
+source "$(dirname "$0")/b5-prelude.sh"
+
+journal="$WALLOS_DIR/.upgrade-transaction"
+BACKUP_PATH="$WALLOS_DIR/backups/wallos-2.0.0.tar.gz"
+
+setup_case() {
+    rm -f -- "$journal"
+    docker_present
+    printf '0\n' > "$TMP/dstate/running"
+    : > "$TMP/docker.log"
+    mkdir -p "$WALLOS_DIR/backups"
+    : > "$BACKUP_PATH"
+}
+
+run_recovery() { # $1 = case id; expects $journal already written
+    local cid="$1"
+    wallos_recover_interrupted_upgrade </dev/null >"$TMP/b1-$cid.log" 2>&1
+    printf '%s' "$?"
+}
+
+check_ok() { # $1 = case id, $2 = rc
+    if [[ "$2" == 0 ]] && grep -q '^start ' "$TMP/docker.log" \
+       && [[ ! -e "$journal" ]] && [[ "$(cat "$TMP/dstate/running")" == 1 ]]; then
+        good "B-1($1): rc=0, container restarted, journal dropped"
+    else
+        bad "B-1($1): expected ok, got rc=$2 docker_log=[$(tr '\n' ' ' < "$TMP/docker.log")] journal_exists=$([ -e "$journal" ] && echo yes || echo no) running=$(cat "$TMP/dstate/running") log=$(cat "$TMP/b1-$1.log")"
+    fi
+}
+
+check_refuse() { # $1 = case id, $2 = rc, $3 = want-incomplete (yes/no)
+    local want="$3" has_incomplete=no
+    grep -q '日志不完整' "$TMP/b1-$1.log" && has_incomplete=yes
+    if [[ "$2" == 1 ]] && ! grep -q '^start ' "$TMP/docker.log" \
+       && [[ -f "$journal" ]] && [[ "$(cat "$TMP/dstate/running")" == 0 ]] \
+       && [[ "$has_incomplete" == "$want" ]]; then
+        good "B-1($1): rc=1, journal kept, container NOT started, incomplete-msg=$has_incomplete (want $want)"
+    else
+        bad "B-1($1): expected refuse(incomplete=$want), got rc=$2 docker_log=[$(tr '\n' ' ' < "$TMP/docker.log")] journal_exists=$([ -e "$journal" ] && echo yes || echo no) running=$(cat "$TMP/dstate/running") incomplete-msg=$has_incomplete log=$(cat "$TMP/b1-$1.log")"
+    fi
+}
+
+# --- G1: 11-line full new set (old_bind6=::) -> ok ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_ok G1 "$(run_recovery G1)"
+
+# --- G2: 11-line, old_bind6 empty (the writer's real no-v6 shape) -> ok ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6='
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_ok G2 "$(run_recovery G2)"
+
+# --- G3: 10-line old set (no old_bind6) -> ok ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_ok G3 "$(run_recovery G3)"
+
+# --- G4: 9-line old set (no new_container_id) -> ok ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+  } > "$journal" )
+check_ok G4 "$(run_recovery G4)"
+
+# --- G5: 8-line old set (no old_container_id) -> refuse-pin (gate passes) ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+  } > "$journal" )
+check_refuse G5 "$(run_recovery G5)" no
+
+# --- G6: 7-line old set (no old_image_id, no old_container_id) -> refuse-pin ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+  } > "$journal" )
+check_refuse G6 "$(run_recovery G6)" no
+
+# --- G7: 6-line (was_running dropped) -> incomplete ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo "backup=$BACKUP_PATH"
+  } > "$journal" )
+check_refuse G7 "$(run_recovery G7)" yes
+
+# --- G8: 12-line (11 + junk line) -> incomplete ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+    echo 'bogus=x'
+  } > "$journal" )
+check_refuse G8 "$(run_recovery G8)" yes
+
+# --- G9 (discriminator): 11 lines, old_bind6 swapped for a junk key -> incomplete ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'bogus=x'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_refuse G9 "$(run_recovery G9)" yes
+
+# --- G10 (discriminator): 11 lines, old_image_id swapped for a duplicate old_bind6 -> incomplete ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo 'old_bind6=::'
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_refuse G10 "$(run_recovery G10)" yes
+
+# --- G11 (discriminator): 11 lines, backup swapped for a junk key -> incomplete ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo 'bogus=x'
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_refuse G11 "$(run_recovery G11)" yes
+
+# --- G12: 11 lines, old_bind6 present but an invalid IP -> refuse-val (gate passes) ---
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=999.999.999.999'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_refuse G12 "$(run_recovery G12)" no
+
+printf 'RESULT: %s failures\n' "$failures"
+exit "$failures"

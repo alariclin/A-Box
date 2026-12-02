@@ -77000,11 +77000,33 @@ _wallos_recover_interrupted_upgrade_impl() {
         return 1
     }
     _lines=$(wc -l < "$journal" | tr -d '[:space:]')
-    # H7rest: 9 lines carry old_container_id; 7/8-line journals from
-    # before it are still accepted (live pin below is used instead).
-    # H7-F1: 10 lines carry new_container_id (the container this
-    # transaction created); older journals are still accepted.
-    [[ "$_lines" == 7 || "$_lines" == 8 || "$_lines" == 9 || "$_lines" == 10 ]] || {
+    # B-1 candidate B: the gate checks the journal's KEY SET, not
+    # just its line count. History of writer layouts (one key per
+    # line, writer is the only producer):
+    #   7 lines: phase old_image old_port old_tz old_bind backup
+    #     was_running
+    #   8 lines: + old_image_id
+    #   9 lines: + old_container_id
+    #   10 lines: + new_container_id (pre-a16-N2, no old_bind6)
+    #   11 lines: + old_bind6 (a16-N2; the current writer always
+    #     emits all 11 lines, even with old_bind6 empty)
+    # A count-only gate would accept an 11-line journal with
+    # old_bind6 swapped for a junk line (or duplicated while another
+    # key is missing): the optional-key reads below swallow the
+    # mismatch and recovery would silently drop the preserved v6
+    # bind. An exact key-set match rejects that as incomplete while
+    # still accepting every journal any writer version produced.
+    local _keys _expected
+    _keys=$(awk -F= '{print $1}' "$journal" | LC_ALL=C sort | tr '\n' ' ' 2>/dev/null || true)
+    case "$_lines" in
+        7) _expected='backup old_bind old_image old_port old_tz phase was_running ' ;;
+        8) _expected='backup old_bind old_image old_image_id old_port old_tz phase was_running ' ;;
+        9) _expected='backup old_bind old_container_id old_image old_image_id old_port old_tz phase was_running ' ;;
+        10) _expected='backup new_container_id old_bind old_container_id old_image old_image_id old_port old_tz phase was_running ' ;;
+        11) _expected='backup new_container_id old_bind old_bind6 old_container_id old_image old_image_id old_port old_tz phase was_running ' ;;
+        *) _expected='' ;;
+    esac
+    [[ -n "$_expected" && "$_keys" == "$_expected" ]] || {
         msg "${RED}$(tprintf wl_rc_journal_incomplete "$journal")${NC}"
         return 1
     }

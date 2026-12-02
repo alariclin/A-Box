@@ -56,25 +56,28 @@ rollback_left() { # prints the count of leftover rollback dirs
 setup_db
 mk_journal ""
 wal_h0=$(sha256sum "$WALLOS_DIR/db/wallos.db-wal" | awk '{print $1}')
-printf '0' > "$TMP/wal-count"
-sha256sum() {
-    if [[ "${1:-}" == */wallos.db-wal ]]; then
-        local _n; _n=$(cat "$TMP/wal-count"); _n=$((_n+1)); printf '%s' "$_n" > "$TMP/wal-count"
-        local _h; _h=$(command sha256sum "$@")
-        if [[ "$_n" == 4 ]]; then
-            # Loop 3's pre-rm re-hash for -wal: the -shm sidecar
-            # becomes a dangling symlink right now -- after the
-            # snapshot, before loop 3 reaches it.
-            rm -f -- "$WALLOS_DIR/db/wallos.db-shm"
-            ln -s "$WALLOS_DIR/db/no-such-target" "$WALLOS_DIR/db/wallos.db-shm"
-        fi
-        printf '%s' "$_h"
-    else
-        command sha256sum "$@"
+printf '0' > "$TMP/cmp-count"
+# FU4: the delete helper no longer hashes the live path (its
+# identity comes from one open fd, hashed via stdin), so the old
+# hook -- counting the 4th `sha256sum <live-wal>` call -- never
+# fires. The hook moved to `cmp`: the snapshot loop still cmps
+# each snapshot against its live file (wal, shm, journal), and the
+# 3rd cmp (journal's, after the shm snapshot is verified) is the
+# last live-path read before loop 3 -- the same interleaving as
+# before, only the tripwire moved.
+cmp() {
+    local _r; _r=$(command cmp "$@"); local _rc=$?
+    local _n; _n=$(cat "$TMP/cmp-count"); _n=$((_n+1)); printf '%s' "$_n" > "$TMP/cmp-count"
+    if [[ "$_n" == 3 ]]; then
+        # Snapshot loop is done (shm snapshot verified), loop 3 has
+        # not reached -shm yet: it becomes a dangling symlink now.
+        rm -f -- "$WALLOS_DIR/db/wallos.db-shm"
+        ln -s "$WALLOS_DIR/db/no-such-target" "$WALLOS_DIR/db/wallos.db-shm"
     fi
+    return "$_rc"
 }
 _wallos_db_repair_delete_recorded_sidecars "$TMP/drj"; rc_l3=$?
-unset -f sha256sum
+unset -f cmp
 wal_h1=$(sha256sum "$WALLOS_DIR/db/wallos.db-wal" 2>/dev/null | awk '{print $1}')
 if [[ "$rc_l3" == 1 && "$wal_h1" == "$wal_h0" ]] && [[ -L "$WALLOS_DIR/db/wallos.db-shm" ]] \
    && [[ -e "$TMP/drj" ]] && [[ "$(rollback_left)" == 0 ]]; then

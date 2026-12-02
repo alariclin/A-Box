@@ -7946,6 +7946,12 @@ tr_msg() {
         ru:va_version_mismatch) echo 'Версия бинарного файла ядра не соответствует выбранному тегу Release %s: %s' ;;
         fa:va_version_mismatch) echo 'نسخه باینری هسته با برچسب Release انتخاب‌شده %s مطابقت ندارد: %s' ;;
         ja:va_version_mismatch) echo 'コアバイナリのバージョンが選択した Release タグ %s と一致しません: %s' ;;
+        zh:update_traffic_state_dir_sync_restore_failed) echo '目录同步失败：新 .env 已发布，但旧 .env 无法恢复；新配置已可见，但其持久性未知（备份保留在 %s）。' ;;
+        zh-tw:update_traffic_state_dir_sync_restore_failed) echo '目錄同步失敗：新 .env 已發佈，但舊 .env 無法還原；新組態已可見，但其持久性未知（備份保留在 %s）。' ;;
+        en:update_traffic_state_dir_sync_restore_failed) echo 'Directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at %s).' ;;
+        ru:update_traffic_state_dir_sync_restore_failed) echo 'Не удалось синхронизировать каталог после публикации нового .env, а предыдущий .env восстановить не удалось; новая конфигурация видима, но её долговечность неизвестна (резервная копия сохранена в %s).' ;;
+        fa:update_traffic_state_dir_sync_restore_failed) echo 'همگام‌سازی پوشه پس از انتشار .env جدید ناموفق بود و .env قبلی نیز قابل بازیابی نیست؛ پیکربندی جدید قابل مشاهده است اما پایداری آن نامشخص است (نسخه پشتیبان در %s نگهداری می‌شود).' ;;
+        ja:update_traffic_state_dir_sync_restore_failed) echo '新しい .env の公開後にディレクトリ同期に失敗し、以前の .env を復元できませんでした。新しい設定は表示されていますが、永続性は不明です（バックアップは %s に保持）。' ;;
         zh:fb_budget_expired) echo '获取总预算 %s 秒在 %s 期间耗尽；正在中止以便部署事务回滚。' ;;
         zh-tw:fb_budget_expired) echo '擷取總預算 %s 秒在 %s 期間耗盡；正在中止以便部署交易復原。' ;;
         en:fb_budget_expired) echo 'Total fetch budget of %s seconds expired during %s; aborting so the deployment transaction rolls back.' ;;

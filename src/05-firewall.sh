@@ -322,6 +322,20 @@ nftables_native_rules_present() {
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
             }
         }
+        function expected_type(tbl, chn) {
+            # R-N10: iptables-nft never uses type == table name for
+            # mangle/raw/security. Per the Debian Handbook
+            # iptables-restore-translate output and the nftables
+            # guide, iptables-nft mangle chains are type filter
+            # (PREROUTING/INPUT/FORWARD/POSTROUTING) except OUTPUT,
+            # which is type route; raw and security chains are type
+            # filter; only the nat table uses type nat. Mapping by
+            # (table, chain) instead of deriving the type from the
+            # table name.
+            if (tbl == "nat") return "nat"
+            if (tbl == "mangle" && tolower(chn) == "output") return "route"
+            return "filter"
+        }
         function eval_chain() {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
@@ -329,13 +343,13 @@ nftables_native_rules_present() {
             # table is iptables-nft evidence ONLY when its hook matches
             # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
             # PREROUTING->prerouting, POSTROUTING->postrouting) and its
-            # type matches the table (filter->filter, nat->nat, ...). A
-            # mismatched hook/type, or a header that cannot be parsed,
-            # is native nftables evidence: never downgrade it to
-            # "iptables-compatible".
+            # type matches the (table, chain) mapping in
+            # expected_type(). A mismatched hook/type, or a header
+            # that cannot be parsed, is native nftables evidence:
+            # never downgrade it to "iptables-compatible".
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
-                if (pend_type == "" || pend_type != tolower(pend_name)) { native = 1; return }
+                if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {
@@ -3923,7 +3937,7 @@ abox_mktemp_exec_dir() {
 # produced no output -- NOT a version mismatch; callers must report
 # 2 separately (S50, argon P2-2).
 validate_core_asset_binary_version() {
-    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output=''
+    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output='' _probe_out=''
     [[ -s "$f" && -n "$expected_ref" ]] || return 1
     # G3-08 (arb-B): the version probe must never run unbounded: a
     # hanging staged binary stalled the foreground forever. Hard cap
@@ -3947,14 +3961,30 @@ validate_core_asset_binary_version() {
             binary="$workdir/xray"
             if ! extract_zip_member_safely "$f" xray "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
             binary="$workdir/sing-box"
             if ! extract_tar_regular_basename_safely "$f" sing-box "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -3967,7 +3997,15 @@ validate_core_asset_binary_version() {
             binary="$workdir/hysteria"
             cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
@@ -6280,6 +6318,13 @@ update_traffic_state_atomically() {
     cp -p -- "$ABOX_ENV" "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     chmod 600 "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }; fi
+    # R-N12: sync the backup too, before it can ever be restored. The
+    # old code only synced the new config, so a directory-sync failure
+    # after publish restored an unsynced backup: a power loss right
+    # after rollback could leave a torn/empty .env instead of the old
+    # configuration. A backup-sync failure fails before the mv, leaving
+    # the live .env untouched.
+    _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
     mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
@@ -6293,7 +6338,7 @@ update_traffic_state_atomically() {
             _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
             return 1
         fi
-        msg "${RED}[!] update_traffic_state_atomically: directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at ${_env_backup}).${NC}" >&2
+        msg "${RED}[!] $(tprintf update_traffic_state_dir_sync_restore_failed "$_env_backup")${NC}" >&2
         return 1
     fi
     rm -f -- "$_env_backup"

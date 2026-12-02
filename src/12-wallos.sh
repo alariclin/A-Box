@@ -265,6 +265,26 @@ wallos_install_runtime() {
                     conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
                     read -r -p "$conflict_prompt" answer || return 1
                     is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
+                    # R-V q12-N3: the erase set above was resolved by a
+                    # dry run BEFORE the confirmation prompt, but the
+                    # real install below re-solves afterwards -- and the
+                    # prompt waits on the user for an unbounded time, so
+                    # a metadata/RPMDB change in between can make the
+                    # install erase packages the user never confirmed.
+                    # Re-resolve immediately before the install (no user
+                    # wait in between) and refuse on any difference --
+                    # or when the set can no longer be determined. A
+                    # re-prompt loop would NOT close this: every round
+                    # still waits on the user between its resolve and
+                    # the install. Only refuse-and-rerun closes it.
+                    local -a _wallos_erase_recheck_set=()
+                    local _wallos_erase_recheck='' _wallos_erase_recheck_rc=0
+                    _wallos_erase_recheck=$(_wallos_dnf_erase_set "${_wallos_dnf_install[@]}") || _wallos_erase_recheck_rc=$?
+                    [[ -n "$_wallos_erase_recheck" ]] && mapfile -t _wallos_erase_recheck_set <<< "$_wallos_erase_recheck"
+                    if (( _wallos_erase_recheck_rc != 0 )) || [[ "$(printf '%s\n' "${_wallos_erase_set[@]}" | LC_ALL=C sort | tr '\n' ' ')" != "$(printf '%s\n' "${_wallos_erase_recheck_set[@]}" | LC_ALL=C sort | tr '\n' ' ')" ]]; then
+                        msg "${RED}$(tr_msg wl_rt_erase_changed)${NC}"
+                        return 1
+                    fi
                     _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
                 fi
                 # Erase set empty: nothing would be removed, so no
@@ -587,6 +607,19 @@ _wallos_rollback_recover_impl() {
         done
         for _rb_name in db logos .abox-state; do
             if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
+                # R-V q12-N2: the pre-check loop above and this delete
+                # loop are two separate passes; a mount landing between
+                # them was recursively deleted. Re-check immediately
+                # before each rm so a mount that appeared after the
+                # pre-check refuses instead of being deleted. (The
+                # residual check->rm gap for one item cannot be closed
+                # in shell; the pre-check loop is kept so a mount
+                # present from the start still refuses before ANY
+                # tree is replaced.)
+                if path_tree_has_mountpoint "$WALLOS_DIR/$_rb_name"; then
+                    msg "${RED}Rollback recovery refused: $WALLOS_DIR/$_rb_name contains a mountpoint; refusing to replace it with the rescued copy.${NC}" >&2
+                    return 1
+                fi
                 rm -rf -- "$WALLOS_DIR/$_rb_name" || return 1
             fi
             if [[ -e "$_rescue/$_rb_name" || -L "$_rescue/$_rb_name" ]]; then
@@ -3257,6 +3290,12 @@ EOF_WF2B_FILTER
         # an ip6tables branch too — G9a-7: checking only the v4
         # chain left the v6 half unverified); DOCKER-USER is owned
         # by Docker and must never be created or flushed here.
+        # R-V q12-N6: the old actioncheck routed on "<ip>", so with
+        # no ticket IP (empty, or the literal "<ip>" fail2ban leaves
+        # unsubstituted) it always took the IPv4 branch and an IPv6
+        # chain failure was misread as healthy. A real ticket IP
+        # still routes by family, but the no-ticket case now checks
+        # BOTH chains and fails if either is broken.
         # Unquoted heredoc: <port>/<ip> stay literal for fail2ban
         # to substitute from the jail action line; only the two
         # R55b-M1 destination fragments are interpolated.
@@ -3277,7 +3316,7 @@ EOF_WF2B_FILTER
 [Definition]
 actionstart =
 actionstop =
-actioncheck = case "<ip>" in *:*) ip6tables -n -L DOCKER-USER >/dev/null 2>&1;; *) iptables -n -L DOCKER-USER >/dev/null 2>&1;; esac
+actioncheck = case "<ip>" in *:*) ip6tables -n -L DOCKER-USER >/dev/null 2>&1;; ''|'<'*) iptables -n -L DOCKER-USER >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1;; *) iptables -n -L DOCKER-USER >/dev/null 2>&1;; esac
 actionban = case "<ip>" in *:*) ip6tables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 actionunban = case "<ip>" in *:*) ip6tables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 
@@ -4956,10 +4995,25 @@ _wallos_db_repair_abort() {
 # destination would otherwise redirect the copy onto an outside file.
 # The symlink itself is removed (its target is never touched); the
 # copy is verified to have landed as a regular file.
+# R-V q12-N5: same rule for hard links -- a hardlinked destination
+# shares its inode with another name, so cp would rewrite that inode
+# in place and corrupt the other name. Unlink this name first (the
+# other link keeps the old content) so cp creates a fresh inode.
+# nlink==1 keeps the old in-place cp, preserving the live file's
+# mode/owner (a temp+rename variant was tested and rejected: it
+# re-derives mode/owner from the source on EVERY copy, including the
+# common case, and risks the container losing write access to the
+# sidecar).
 _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
     [[ -f "$1" && ! -L "$1" ]] || return 1
     if [[ -L "$2" ]]; then
         rm -f -- "$2" || return 1
+    elif [[ -e "$2" ]]; then
+        local _nlink=1
+        _nlink=$(stat -c %h -- "$2" 2>/dev/null || echo 1)
+        if (( _nlink > 1 )); then
+            rm -f -- "$2" || return 1
+        fi
     fi
     cp -- "$1" "$2" || return 1
     [[ -f "$2" && ! -L "$2" ]] || return 1

@@ -12957,6 +12957,12 @@ tr_msg() {
         fa:users_reg_write_symlink_refused) echo 'نوشتن رجیستری رد شد: %s یک پیوند نمادین است.' ;;
         zh-tw:users_reg_write_symlink_refused) echo '拒絕寫入登錄表：%s 是符號連結。' ;;
         ja:users_reg_write_symlink_refused) echo 'レジストリへの書き込みを拒否しました：%s はシンボリックリンクです。' ;;
+        zh:users_sync_todo_older_pending) echo 'users_sync 阶段 SYNC-21：%s/%s 仍有一条旧的提交后清理待办未完成，新的 %s 步骤未记录，将在提交后同步执行。' ;;
+        en:users_sync_todo_older_pending) echo 'users_sync stage SYNC-21: an older post-commit cleanup todo is still pending for %s/%s; the new %s steps were not recorded and will run synchronously after the commit' ;;
+        ru:users_sync_todo_older_pending) echo 'users_sync, этап SYNC-21: для %s/%s всё ещё есть незавершённая старая задача очистки после коммита; новые шаги %s не записаны и будут выполнены синхронно после коммита.' ;;
+        fa:users_sync_todo_older_pending) echo 'users_sync، مرحله SYNC-21: هنوز یک کار قدیمی پاک‌سازی پس از ثبت برای %s/%s در انتظار است؛ مراحل جدید %s ثبت نشد و پس از ثبت به‌صورت همگام اجرا می‌شود.' ;;
+        zh-tw:users_sync_todo_older_pending) echo 'users_sync 階段 SYNC-21：%s/%s 仍有一條舊的提交後清理待辦未完成，新的 %s 步驟未記錄，將在提交後同步執行。' ;;
+        ja:users_sync_todo_older_pending) echo 'users_sync ステージ SYNC-21：%s/%s には古いコミット後クリーンアップの未完了タスクが残っています。新しい %s の手順は記録されず、コミット後に同期的に実行されます。' ;;
         zh:valid_hy2_bandwidth_mbps_chmod_failed) echo '流量监控脚本权限设置失败。' ;;
         en:valid_hy2_bandwidth_mbps_chmod_failed) echo 'Failed to set permissions for the traffic monitoring script.' ;;
         ru:valid_hy2_bandwidth_mbps_chmod_failed) echo 'Не удалось установить права доступа для скрипта мониторинга трафика.' ;;
@@ -57680,7 +57686,7 @@ users_reg_lock_file() {
     printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
 }
 users_reg_lock_acquire() {
-    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0
+    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
     [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
     # Re-entrant: already holding this registry's lock.
     [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
@@ -57703,33 +57709,64 @@ users_reg_lock_acquire() {
             fi
             break
         fi
-        if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
-            # G-N12 (audit-20261201): same pin as G3-06 in
-            # _abox_fw_state_lock (src/05): creation inherits the
-            # caller's effective gid (e.g. an SGID registry dir, or
-            # sudo -g <non-root-group>), so without this the first
-            # call leaves a 0:<non-root> lock that every later call
-            # rejects on the stat 0:0 check. Only forced as root; a
-            # non-root caller keeps the existing behaviour. On
-            # failure: return 1 without locking (the file is left
-            # in place, like G3-06).
+        # R-S N2 (audit-20261201): create the lock holding the fd open
+        # and harden it through the fd, never through the path. The
+        # old code created with noclobber in a subshell (which closed
+        # the file at once) and then ran chown/chmod by path, so a
+        # swapped-in symlink in between redirected those calls onto
+        # another file. The fd is inherited by the chown/chmod/stat
+        # children, so /proc/self/fd/N inside the child still names
+        # this exact inode however the directory entry changes.
+        # Creation keeps umask 077 (saved/restored around the open) so
+        # the file is 0600 even for a non-root caller; chmod 600
+        # through the fd is unconditional for the same reason. The
+        # caller's noclobber setting is saved/restored likewise.
+        # G-N12 (audit-20261201): same pin as G3-06 in
+        # _abox_fw_state_lock (src/05): creation inherits the
+        # caller's effective gid (e.g. an SGID registry dir, or
+        # sudo -g <non-root-group>), so without this the first
+        # call leaves a 0:<non-root> lock that every later call
+        # rejects on the stat 0:0 check. Only forced as root; a
+        # non-root caller keeps the existing behaviour. On
+        # failure: close the fd and return 1 without locking (the
+        # file is left in place, like G3-06).
+        if [[ -o noclobber ]]; then _noclobber_was_set=1; fi
+        _old_umask=$(umask)
+        umask 077
+        set -o noclobber
+        exec {_create_fd}>"$lock_file" 2>/dev/null
+        _create_rc=$?
+        (( _noclobber_was_set == 1 )) || set +o noclobber
+        umask "$_old_umask"
+        # A failed open may still have assigned _create_fd: clear it so
+        # a later exists-branch break never flocks a stale fd.
+        (( _create_rc == 0 )) || _create_fd=''
+        if (( _create_rc == 0 )); then
+            chmod 600 "/proc/self/fd/$_create_fd" 2>/dev/null || { eval "exec ${_create_fd}>&-"; return 1; }
             if [[ "$EUID" == 0 ]]; then
-                chown 0:0 "$lock_file" 2>/dev/null || return 1
-                chmod 600 "$lock_file" 2>/dev/null || return 1
-                [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
-                lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
-                if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
-                    (( (8#$lock_mode & 8#077) == 0 )) || return 1
-                else
-                    return 1
-                fi
+                chown 0:0 "/proc/self/fd/$_create_fd" 2>/dev/null || { eval "exec ${_create_fd}>&-"; return 1; }
+                [[ "$(stat -c %u:%g "/proc/self/fd/$_create_fd" 2>/dev/null || true)" == 0:0 ]] || { eval "exec ${_create_fd}>&-"; return 1; }
+            fi
+            lock_mode=$(stat -c %a "/proc/self/fd/$_create_fd" 2>/dev/null) || { eval "exec ${_create_fd}>&-"; return 1; }
+            if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                (( (8#$lock_mode & 8#077) == 0 )) || { eval "exec ${_create_fd}>&-"; return 1; }
+            else
+                eval "exec ${_create_fd}>&-"; return 1
             fi
             break
         fi
         _tries=$((_tries + 1))
         (( _tries < 3 )) || return 1
     done
-    exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
+    # A lock created by this call is already held open on _create_fd:
+    # flock it directly instead of re-opening by path (a swapped
+    # directory entry must not redirect the lock onto another file).
+    # A pre-existing lock takes the old path open.
+    if [[ -n "$_create_fd" ]]; then
+        ABOX_USERS_REG_LOCK_FD="$_create_fd"
+    else
+        exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
+    fi
     flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
     ABOX_USERS_REG_LOCK_ID="$core/$tag"
     return 0
@@ -58647,7 +58684,11 @@ users_sync() {
                 # The older todo stays for the guard to finish; when
                 # complete_cleanup later deletes it as moot, the new
                 # steps have already run, so nothing is lost.
-                msg "users_sync stage SYNC-21: an older post-commit cleanup todo is still pending for ${core}/${tag}; the new ${_cleanup_kind} steps were not recorded and will run synchronously after the commit" >&2
+                # R-S N6 (audit-20261201): this notice is user-facing
+                # and must go through the translation table like the
+                # other users_sync messages (new key
+                # users_sync_todo_older_pending, six arms).
+                msg "$(tprintf users_sync_todo_older_pending "$core" "$tag" "$_cleanup_kind")" >&2
             else
                 msg "users_sync stage SYNC-21: post-commit cleanup todo could not be recorded for ${core}/${tag}; the commit below still proceeds, and cleanup will be attempted synchronously" >&2
             fi
@@ -58878,7 +58919,13 @@ _users_live_inbound_exists() {
     # absence (rc 1), so callers delete a registry that must be
     # kept. Every element must be an object; anything else is
     # unverifiable (rc 2).
-    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object"))))' >/dev/null 2>&1 || return 2
+    # R-S N3 (audit-20261201): the object check alone is not enough
+    # either -- a corrupt tag like {"tag":123} is an object element,
+    # but the selector compares (.tag // "") == $t, so a numeric tag
+    # yields zero matches and again reports confirmed absence (rc 1).
+    # A present tag must be a string; a missing tag stays tolerated
+    # (it reads as "" and simply never matches).
+    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object" and ((has("tag") | not) or (.tag | type == "string"))))))' >/dev/null 2>&1 || return 2
     printf '%s' "$_stripped" | jq -s -e --arg t "$_tag" '([.[] | (.inbounds[]? | select((.tag // "") == $t))] | length) > 0' >/dev/null 2>&1 || _jq_rc=$?
     case "$_jq_rc" in
         0) return 0 ;;
@@ -61771,11 +61818,20 @@ restore_timezone_snapshot() {
 # ran. Stage the snapshot copy next to the target and publish it
 # with mv (same filesystem: atomic rename); a failed stage or move
 # leaves the live file untouched. $1=snapshot path $2=live path.
+# R-S N1 (audit-20261201): the publish must be `mv -f -T`: without
+# -T a target that is (or points at) a directory swallows the staged
+# file and mv still returns 0, so the rollback silently "succeeded"
+# while the live path stayed a directory. -T makes that a failure.
+# R-S N5 (audit-20261201): the staging name must be unique per
+# process, not $$: subshells of one bash share $$, so two parallel
+# restores of the same target staged over each other (one's rm -f
+# deleted the other's copy; 91/100 parallel rounds failed). $BASHPID
+# differs per subshell and $RANDOM guards against PID reuse.
 _tz_restore_file() {
-    local _src="$1" _dst="$2" _stage="${2}.abox-restore.$$"
+    local _src="$1" _dst="$2" _stage="${2}.abox-restore.$BASHPID.$RANDOM"
     rm -f -- "$_stage" 2>/dev/null || return 1
     cp -a -- "$_src" "$_stage" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
-    mv -f -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
+    mv -f -T -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
     return 0
 }
 

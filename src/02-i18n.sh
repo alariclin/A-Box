@@ -11360,6 +11360,12 @@ tr_msg() {
         fa:users_reg_write_symlink_refused) echo 'نوشتن رجیستری رد شد: %s یک پیوند نمادین است.' ;;
         zh-tw:users_reg_write_symlink_refused) echo '拒絕寫入登錄表：%s 是符號連結。' ;;
         ja:users_reg_write_symlink_refused) echo 'レジストリへの書き込みを拒否しました：%s はシンボリックリンクです。' ;;
+        zh:users_sync_todo_older_pending) echo 'users_sync 阶段 SYNC-21：%s/%s 仍有一条旧的提交后清理待办未完成，新的 %s 步骤未记录，将在提交后同步执行。' ;;
+        en:users_sync_todo_older_pending) echo 'users_sync stage SYNC-21: an older post-commit cleanup todo is still pending for %s/%s; the new %s steps were not recorded and will run synchronously after the commit' ;;
+        ru:users_sync_todo_older_pending) echo 'users_sync, этап SYNC-21: для %s/%s всё ещё есть незавершённая старая задача очистки после коммита; новые шаги %s не записаны и будут выполнены синхронно после коммита.' ;;
+        fa:users_sync_todo_older_pending) echo 'users_sync، مرحله SYNC-21: هنوز یک کار قدیمی پاک‌سازی پس از ثبت برای %s/%s در انتظار است؛ مراحل جدید %s ثبت نشد و پس از ثبت به‌صورت همگام اجرا می‌شود.' ;;
+        zh-tw:users_sync_todo_older_pending) echo 'users_sync 階段 SYNC-21：%s/%s 仍有一條舊的提交後清理待辦未完成，新的 %s 步驟未記錄，將在提交後同步執行。' ;;
+        ja:users_sync_todo_older_pending) echo 'users_sync ステージ SYNC-21：%s/%s には古いコミット後クリーンアップの未完了タスクが残っています。新しい %s の手順は記録されず、コミット後に同期的に実行されます。' ;;
         zh:valid_hy2_bandwidth_mbps_chmod_failed) echo '流量监控脚本权限设置失败。' ;;
         en:valid_hy2_bandwidth_mbps_chmod_failed) echo 'Failed to set permissions for the traffic monitoring script.' ;;
         ru:valid_hy2_bandwidth_mbps_chmod_failed) echo 'Не удалось установить права доступа для скрипта мониторинга трафика.' ;;

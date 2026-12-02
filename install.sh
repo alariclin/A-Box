@@ -57917,19 +57917,13 @@ users_reg_lock_acquire() {
         _old_umask=$(umask)
         umask 077
         set -o noclobber
-        # S1-D1 (audit-followup-20261202): NEVER put 2>/dev/null on
-        # this bare exec. A bare exec with redirections and no
-        # command applies the redirections to the current shell
-        # permanently: the 2>/dev/null redirected the whole
-        # interactive shell's stderr to /dev/null for the rest of
-        # the process, so every later read -p prompt (which prints
-        # to stderr) became invisible and the wizard stalled at the
-        # post-deploy pause (same trap as Q4-1 in _cf_lock_release,
-        # src/07). The 2>/dev/null never even silenced the noclobber
-        # failure: a failed redirection is diagnosed by the shell
-        # itself to the shell's stderr before the command's own
-        # redirections take effect, so dropping it changes no
-        # observable output in any path.
+        # S1-D1: never put 2>/dev/null on this bare exec: it would
+        # redirect the whole shell stderr to /dev/null for the rest
+        # of the process (later read -p prompts print to stderr and
+        # would go invisible). A failed FIRST redirection is still
+        # diagnosed to the shell stderr regardless, so the noclobber
+        # failure message is unchanged by dropping it; only the
+        # success path keeps the caller shell stderr.
         exec {_create_fd}>"$lock_file"
         _create_rc=$?
         (( _noclobber_was_set == 1 )) || set +o noclobber
@@ -77005,8 +76999,13 @@ _wallos_cleanup_failed_create() {
 
 wallos_txn_value() {
     local file="$1" key="$2"
+    # FU-Q1-1: a line counts as a value for the key only when it
+    # carries a first '='. A bare `old_bind6` line used to return
+    # the literal line as its own value (index() 0 -> substr from 1),
+    # so the key-set gate passed it and the value check refused it
+    # silently, instead of the gate judging the journal incomplete.
     awk -F= -v key="$key" '
-        $1 == key {
+        $1 == key && index($0, "=") > 0 {
             count++
             value = substr($0, index($0, "=") + 1)
         }
@@ -77048,6 +77047,26 @@ _wallos_recover_interrupted_upgrade_impl() {
     # mismatch and recovery would silently drop the preserved v6
     # bind. An exact key-set match rejects that as incomplete while
     # still accepting every journal any writer version produced.
+    # FU-Q1-3: decide the legal key table from the LINE COUNT first
+    # and refuse an illegal count before sorting anything: sorting a
+    # bloated journal only to reject it wastes work (200k junk lines
+    # sorted ~2.7 MB of keys before the reject). FU-Q1-1: every line
+    # must carry a first '=' before its left side is compared as a
+    # key -- a bare `old_bind6` line otherwise passes the key set
+    # (awk -F= takes the whole line as $1) and is only refused later,
+    # silently, at value validation. The right side may be empty (the
+    # writer's legal no-v6 shape is `old_bind6=`).
+    case "$_lines" in
+        7|8|9|10|11) ;;
+        *)
+            msg "${RED}$(tprintf wl_rc_journal_incomplete "$journal")${NC}"
+            return 1
+            ;;
+    esac
+    if grep -q -v '=' "$journal" 2>/dev/null; then
+        msg "${RED}$(tprintf wl_rc_journal_incomplete "$journal")${NC}"
+        return 1
+    fi
     local _keys _expected
     _keys=$(awk -F= '{print $1}' "$journal" | LC_ALL=C sort | tr '\n' ' ' 2>/dev/null || true)
     case "$_lines" in
@@ -77095,7 +77114,11 @@ _wallos_recover_interrupted_upgrade_impl() {
         valid_canonical_port "$old_port" || return 1
         valid_timezone_name "$old_tz" || return 1
         { [[ -z "$old_bind" ]] || valid_ip_address "$old_bind"; } || return 1
-        { [[ -z "$old_bind6" ]] || valid_ip_address "$old_bind6"; } || return 1
+        # FU-Q1-1/FU-Q1-4: a value refusal must say WHY it refused:
+        # a bare or malformed old_bind6 used to fail here with an
+        # empty log, indistinguishable from a pin refusal or a
+        # pre-gate early exit in the fixture's check_refuse.
+        { [[ -z "$old_bind6" ]] || valid_ip_address "$old_bind6"; } || { msg "${RED}Refusing recovery: journal old_bind6 value is not a valid IP address.${NC}"; return 1; }
         [[ "$was_running" == 0 || "$was_running" == 1 ]] || return 1
         local _stop_journal_cid=''
         _stop_journal_cid=$(wallos_txn_value "$journal" old_container_id 2>/dev/null || true)
@@ -77106,7 +77129,10 @@ _wallos_recover_interrupted_upgrade_impl() {
         # written by the new writer, which always pins
         # old_container_id; a missing/unreadable ID must refuse
         # (journal kept) rather than start an unpinned container.
-        [[ -n "$_stop_journal_cid" ]] || return 1
+        # FU-Q1-4: name the pin reason: an 8/7-line journal that
+        # passes the key gate refuses HERE, and the fixture must be
+        # able to tell that apart from a value refusal.
+        [[ -n "$_stop_journal_cid" ]] || { msg "${RED}Refusing recovery: journal has no pinned old_container_id, so the stopped container cannot be identified; refusing to start an unpinned container.${NC}"; return 1; }
         local _stop_inspect_err=''
         if _stop_inspect_err=$(docker container inspect wallos 2>&1 >/dev/null); then
             local _stop_lbl='' _stop_cid='' _stop_running=''
@@ -77181,7 +77207,10 @@ _wallos_recover_interrupted_upgrade_impl() {
     valid_timezone_name "$old_tz" || return 1
     # F-08: accept any valid IP for rollback (was loopback/wildcard only).
     { [[ -z "$old_bind" ]] || valid_ip_address "$old_bind"; } || return 1
-    { [[ -z "$old_bind6" ]] || valid_ip_address "$old_bind6"; } || return 1
+    # FU-Q1-1/FU-Q1-4: same diagnosable value refusal as the
+    # stopping branch above (an old_bind6 value failure must name
+    # the field, not fail silently).
+    { [[ -z "$old_bind6" ]] || valid_ip_address "$old_bind6"; } || { msg "${RED}Refusing recovery: journal old_bind6 value is not a valid IP address.${NC}"; return 1; }
     [[ "$was_running" == 0 || "$was_running" == 1 ]] || return 1
     [[ "$backup" == "$WALLOS_DIR/backups/wallos-"*.tar.gz && -f "$backup" && ! -L "$backup" ]] || return 1
     # S135: a missing pinned image must refuse, never substitute a tag fetch.
@@ -79796,6 +79825,39 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
     return 0
 }
 
+# FU-Q2-2: delete live sidecars ONLY when each one still matches
+# the identity the writer recorded after the swap (a `sidecar=
+# <name>:<sha256>:<size>` journal line, written while the container
+# was stopped, before the old sidecars were removed). A hash of the
+# main db file says nothing about which db a sidecar belongs to: a
+# WAL that holds committed rows of the still-live db hashes exactly
+# like a stale WAL of the new template. So: verify EVERY present
+# sidecar first (all-or-nothing -- a partial delete must never
+# strand the journal), and only then delete. Returns 1 when any
+# present sidecar has no record, mismatches its record, is not a
+# regular file, or cannot be hashed -- the caller then refuses with
+# the journal and the live set kept. A journal that predates the
+# sidecar records has no proof for any sidecar and always refuses
+# here; the pre-repair branch below (live == backup) is unaffected.
+# $1 = journal path.
+_wallos_db_repair_delete_recorded_sidecars() {
+    local _drj="$1" _side='' _want='' _have_hash='' _have_size=''
+    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+        [[ -e "$WALLOS_DIR/db/$_side" || -L "$WALLOS_DIR/db/$_side" ]] || continue
+        [[ -f "$WALLOS_DIR/db/$_side" && ! -L "$WALLOS_DIR/db/$_side" ]] || return 1
+        _have_hash=$(sha256sum "$WALLOS_DIR/db/$_side" 2>/dev/null | awk '{print $1}')
+        _have_size=$(stat -c %s -- "$WALLOS_DIR/db/$_side" 2>/dev/null || echo '')
+        [[ -n "$_have_hash" && -n "$_have_size" ]] || return 1
+        _want=$(awk -F= -v side="$_side" '$1 == "sidecar" { split($2, parts, ":"); if (parts[1] == side) value = $2 } END { if (value != "") print value }' "$_drj" 2>/dev/null || true)
+        [[ -n "$_want" && "$_want" == "$_side:$_have_hash:$_have_size" ]] || return 1
+    done
+    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+        [[ -e "$WALLOS_DIR/db/$_side" ]] || continue
+        rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+    done
+    return 0
+}
+
 # G9b-05: resume a database repair interrupted (or failed) by an
 # earlier run, before the fresh diagnosis. The journal names the
 # verified pre-repair backup set (db + sidecars, hash-checked when
@@ -79808,7 +79870,20 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
 #    hit after the swap, before/during sidecar cleanup; the old
 #    sidecars are preserved in the backup, so remove them (they must
 #    never attach to the new db), drop the journal, and let the
-#    normal flow re-diagnose the cleaned state.
+#    normal flow re-diagnose the cleaned state. FU-Q2-1: a DOUBLE
+#    hit (live == pre_repair_hash AND == new_db_hash) is NOT proof
+#    of either side -- a genuine repair reaches it whenever the
+#    poison lives only in an un-checkpointed WAL, so the main file
+#    is byte-identical to the template. A double hit refuses unless
+#    the writer's `swap=done` stage record proves the swap actually
+#    ran (and even then only sidecars matching their recorded
+#    identity are deleted). Merely swapping the branch order would
+#    flip the ambiguity to the other side. FU-Q2-2: even a single
+#    new-db hit deletes a live sidecar only when it still matches
+#    the writer-recorded `sidecar=` identity (hash + size, taken
+#    while stopped, after the swap): hash equality of the main file
+#    proves nothing about the WAL's contents, and a WAL holding
+#    committed rows must never be deleted as "stale".
 #  - live db hash == pre-repair hash (or, for journals that predate
 #    the hash records, == backup db hash): the interrupt hit BEFORE
 #    the swap. Complete any backup sidecar the live set is missing
@@ -79842,8 +79917,26 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
 # Reads the caller's locals _cid/_was_running/_had_container/_db
 # (bash dynamic scope; only called from wallos_db_repair_poisoned).
 _wallos_db_repair_resume_interrupted() {
-    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash='' _phase=''
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash='' _phase='' _phase_conflict=0
     [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
+    # FU-Q2-3: parse the phase ONCE, before any gate, and share the
+    # one result between the terminal gate below and every refusal
+    # message. The journal appends phase lines over its life
+    # (active -> failed -> resumed), so the gate used to grep for
+    # ANY `phase=failed` line while the message awk took the LAST
+    # record: a journal with `phase=failed` followed by
+    # `phase=active` was admitted as failed and reported as active.
+    # A `phase=active` record AFTER a `phase=failed` record
+    # contradicts the failure, so the journal is refused outright,
+    # with the live set untouched (no stop, no delete).
+    _phase=$(awk -F= '$1 == "phase" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    if awk -F= '$1 == "phase" { if ($2 == "failed") seen_failed = 1; else if ($2 == "active" && seen_failed) found = 1 } END { exit !found }' "$_rj" 2>/dev/null; then
+        _phase_conflict=1
+    fi
+    if (( _phase_conflict == 1 )); then
+        msg "${RED}$(tprintf wl_repair_abort "interrupted repair journal has conflicting phase records (phase=active after phase=failed); refusing to resume (journal: $_rj, phase: ${_phase:-unknown})")${NC}"
+        return 1
+    fi
     # q13-N2: a journal already marked resumed had its new-db sidecar
     # cleanup done; only the journal drop is left. Never delete
     # sidecars twice: a container restarted after a failed drop may
@@ -79887,16 +79980,32 @@ _wallos_db_repair_resume_interrupted() {
         # on a quiesced db (the same quiesce the main flow does
         # before hashing); a stopped container is restarted by the
         # fresh flow (repair success) or its abort path.
-        if grep -q '^phase=failed$' "$_rj" 2>/dev/null; then
+        # FU-Q2-4: the terminal attempt below stops the container
+        # before it can prove anything. When BOTH recorded hashes
+        # are missing there is nothing to compare, so the attempt
+        # can never succeed -- refuse BEFORE the stop, and fall
+        # through to the shared refusal below. (A usable backup with
+        # old journals that predate the hash records is NOT this
+        # case: the pre-repair branch below proves live == backup
+        # without any recorded hash, and this block only runs when
+        # the backup is gone.)
+        if [[ "$_phase" == failed && ( -n "$_pre_hash" || -n "$_new_hash" ) ]]; then
             if (( _had_container == 1 )) && (( _was_running == 1 )); then
                 _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
             fi
             _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
             if [[ -n "$_new_hash" && -n "$_live_hash" && "$_live_hash" == "$_new_hash" ]]; then
+                # FU-Q2-1/FU-Q2-2: same double-hit and sidecar
+                # checks as the main new-db branch below (a double
+                # hit without a swap record refuses; a sidecar is
+                # deleted only when it matches its recorded
+                # identity). The journal and the live set are kept
+                # on any refusal here.
+                if [[ -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ]]; then
+                    grep -qx 'swap=done' "$_rj" 2>/dev/null || { msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal matches both the pre-repair and the new database hash, with no swap record to tell them apart; refusing to resume')${NC}"; return 1; }
+                fi
                 msg "${YELLOW}$(tr_msg wl_repair_resume_sidecars)${NC}"
-                for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
-                    rm -f -- "$WALLOS_DIR/db/$_side" || return 1
-                done
+                _wallos_db_repair_delete_recorded_sidecars "$_rj" || { msg "${RED}$(tprintf wl_repair_abort 'live sidecars do not match the recorded pre-cleanup identity; refusing to resume')${NC}"; return 1; }
                 printf '%s\n' "phase=resumed" >> "$_rj" 2>/dev/null || true
                 rm -f -- "$_rj" || return 1
                 return 0
@@ -79906,8 +80015,7 @@ _wallos_db_repair_resume_interrupted() {
                 return 0
             fi
         fi
-        _phase=$(awk -F= '$1 == "phase" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
-        msg "${RED}$(tprintf wl_repair_abort "interrupted repair journal has no usable backup; refusing to resume (journal: $_rj, backup: ${_rb:-none recorded}, phase: ${_phase:-unknown}). To clear it by hand, verify the live database first, then run: rm -f -- $_rj")${NC}"
+        msg "${RED}$(tprintf wl_repair_abort "interrupted repair journal has no usable backup; refusing to resume (journal: $_rj, backup: ${_rb:-none recorded}, phase: ${_phase:-unknown}). To clear it by hand, verify the live database first, then run: rm -f -- $(printf '%q' "$_rj")")${NC}"
         return 1
     fi
     if (( _had_container == 1 )) && (( _was_running == 1 )); then
@@ -79919,16 +80027,24 @@ _wallos_db_repair_resume_interrupted() {
     # is positive proof the template was installed, and it stays
     # proof even if the backup was rotated to template content
     # (live == backup as well); the pre-repair branch below would
-    # then wrongly keep the stale WAL next to the new db. The
-    # reverse collision (live == pre hash AND == new hash) cannot
-    # occur in a genuine repair: the template differs from the
-    # poisoned db by construction (the diagnose step only repairs
-    # a db that fails the template's own checks).
+    # then wrongly keep the stale WAL next to the new db.
+    # FU-Q2-1: the old claim that live == pre AND == new "cannot
+    # occur in a genuine repair" is FALSE: when the poison lives
+    # only in an un-checkpointed WAL, the main file is byte-identical
+    # to the template, so a genuine repair records pre == new. A
+    # double hit is therefore ambiguous evidence, not proof of the
+    # new db: refuse unless the writer's `swap=done` stage record
+    # proves the swap actually ran. FU-Q2-2: even then, a live
+    # sidecar is deleted only when it still matches the identity the
+    # writer recorded after the swap (hash + size) -- the main-file
+    # hash proves nothing about the WAL's contents, and a WAL
+    # holding committed rows must never be deleted as "stale".
     if [[ -n "$_new_hash" && -n "$_live_hash" && "$_live_hash" == "$_new_hash" ]]; then
+        if [[ -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ]]; then
+            grep -qx 'swap=done' "$_rj" 2>/dev/null || { msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal matches both the pre-repair and the new database hash, with no swap record to tell them apart; refusing to resume')${NC}"; return 1; }
+        fi
         msg "${YELLOW}$(tr_msg wl_repair_resume_sidecars)${NC}"
-        for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
-            rm -f -- "$WALLOS_DIR/db/$_side" || return 1
-        done
+        _wallos_db_repair_delete_recorded_sidecars "$_rj" || { msg "${RED}$(tprintf wl_repair_abort 'live sidecars do not match the recorded pre-cleanup identity; refusing to resume')${NC}"; return 1; }
         # q13-N2: record that the new-db sidecar cleanup already ran
         # BEFORE dropping the journal. If the drop fails, the caller
         # restarts the container and it may commit a fresh WAL; the
@@ -79981,7 +80097,7 @@ wallos_db_repair_poisoned() {
     local _db="$WALLOS_DIR/db/wallos.db" _image='' _diag='' _drc=0 _image_rc=0 _cid=''
     local _had_container=0 _was_running=0 _backup_dir='' _journal='' _inspect_err='' _managed=''
     local _staged='' _hash_before='' _hash_after='' _staged_hash='' _ts='' _stage_dir='' _src_hash='' _dst_hash=''
-    local _side=''
+    local _side='' _side_hash='' _side_size=''
     (( EUID == 0 )) || { msg "${RED}$(tr_msg wl_iu_need_root)${NC}"; return 1; }
     # R7-F15-4: three states. Inspect success -> label gate (a foreign
     # same-name container is refused, never stopped/started); daemon
@@ -80169,6 +80285,26 @@ wallos_db_repair_poisoned() {
     # yields two empty strings, which would compare equal. Require a
     # real staged hash before the comparison can authorize anything.
     [[ -n "$_staged_hash" && "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_staged_hash" ]] || { printf '%s\n' "phase=failed" >> "$_journal" 2>/dev/null || true; msg "${RED}$(tprintf wl_repair_fail "$_backup_dir")${NC}"; return 1; }
+    # FU-Q2-1/FU-Q2-2: the swap is now proven installed, so record
+    # the stage and the identity of the live sidecars BEFORE the old
+    # sidecars are removed below (the container is still stopped, so
+    # the files are quiescent). A later resume uses these records to
+    # cross-check: `swap=done` tells a double hash hit (live == pre
+    # == new, reachable when the poison lives only in an
+    # un-checkpointed WAL) apart from a swap that never ran, and a
+    # `sidecar=<name>:<sha256>:<size>` line proves a live sidecar is
+    # the stale pre-swap one rather than a WAL holding committed
+    # rows of the live db. A failed record write aborts like every
+    # other journal failure on this path (container restarted by
+    # the abort path, new db live with its old sidecars intact).
+    printf '%s\n' "swap=done" >> "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
+    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+        [[ -f "$WALLOS_DIR/db/$_side" && ! -L "$WALLOS_DIR/db/$_side" ]] || continue
+        _side_hash=$(sha256sum "$WALLOS_DIR/db/$_side" 2>/dev/null | awk '{print $1}')
+        _side_size=$(stat -c %s -- "$WALLOS_DIR/db/$_side" 2>/dev/null || echo '')
+        [[ -n "$_side_hash" && -n "$_side_size" ]] || continue
+        printf '%s\n' "sidecar=$_side:$_side_hash:$_side_size" >> "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
+    done
     # P2-15: the old sidecars are removed only AFTER the new
     # database is installed and hash-verified (never before the
     # final rename): a failed rename must leave them in place, and
@@ -91380,7 +91516,15 @@ PY_SELFTEST_TAR
     grep -Fq '_cf_target_clear' "$source_body_file" || { echo 'FAIL: cf target clear helper missing'; failures=$((failures + 1)); }
     if awk '/^argo_remove_unit\(\) \{/{f=1; next} f && /^}/{f=0} f && /ABOX_CF_VERSION_FILE/{found=1} END{exit !found}' "$source_body_file"; then echo 'FAIL: cf single-unit removal must not touch the shared target'; failures=$((failures + 1)); fi
     if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
-    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /users_reg_prune_stale_after_deploy sing-box/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: S1-O1 argo_uninstall must prune stale sing-box registries'; failures=$((failures + 1)); fi
+    # FU-Q4-1: the nail must match the call in COMMAND position only
+    # (leading whitespace, then the command name). A flat substring
+    # match also matched a commented-out call, so commenting the
+    # prune out left the self-test green while the cleanup no longer
+    # ran. The runtime behaviour (called once, after the rewrite,
+    # never with zero managed units or a failed gate, warning but
+    # completing when the prune fails) is covered by
+    # tests/fixtures-e/fx-q4-1-argo-uninstall.sh.
+    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /^[[:space:]]*users_reg_prune_stale_after_deploy sing-box([[:space:]]|$)/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: S1-O1 argo_uninstall must prune stale sing-box registries'; failures=$((failures + 1)); fi
     if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
     if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"

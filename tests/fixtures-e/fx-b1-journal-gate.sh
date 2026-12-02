@@ -59,6 +59,26 @@ check_refuse() { # $1 = case id, $2 = rc, $3 = want-incomplete (yes/no)
     fi
 }
 
+# FU-Q1-4: a refusal must ALSO name its reason, so a pre-gate early
+# exit (e.g. a permission refusal) cannot satisfy the same check as
+# a genuine pin/value refusal. $1 = case id, $2 = fixed string that
+# must appear in the recovery log.
+check_refuse_reason() { # $1 = case id, $2 = reason substring
+    if grep -Fq -- "$2" "$TMP/b1-$1.log"; then
+        good "B-1($1): refusal names its reason ([$2])"
+    else
+        bad "B-1($1): refusal does NOT name its reason (want [$2] in log=[$(cat "$TMP/b1-$1.log")])"
+    fi
+}
+
+# FU-Q1-3: the sort must not run for an illegal line count. A logging
+# sort wrapper records every invocation; the count gate refuses
+# before any key sorting, so the log must stay empty on G14.
+sort() {
+    printf 'SORT-CALLED\n' >> "$TMP/sort-calls.log"
+    command sort "$@"
+}
+
 # --- G1: 11-line full new set (old_bind6=::) -> ok ---
 setup_case
 ( umask 077
@@ -137,6 +157,7 @@ setup_case
     echo "old_image_id=$IMG_ID"
   } > "$journal" )
 check_refuse G5 "$(run_recovery G5)" no
+check_refuse_reason G5 'old_container_id'
 
 # --- G6: 7-line old set (no old_image_id, no old_container_id) -> refuse-pin ---
 setup_case
@@ -150,6 +171,7 @@ setup_case
     echo 'was_running=1'
   } > "$journal" )
 check_refuse G6 "$(run_recovery G6)" no
+check_refuse_reason G6 'old_container_id'
 
 # --- G7: 6-line (was_running dropped) -> incomplete ---
 setup_case
@@ -248,6 +270,55 @@ setup_case
     echo 'new_container_id='
   } > "$journal" )
 check_refuse G12 "$(run_recovery G12)" no
+check_refuse_reason G12 'old_bind6'
+
+# --- G13 (FU-Q1-1): 11 lines, old_bind6 present but BARE (no '=') -> incomplete ---
+# A bare key used to pass the key-set gate (awk -F= takes the whole
+# line as $1) and was only refused later, silently, at value
+# validation. The gate must judge it incomplete. G2 (legal empty
+# old_bind6=) is the control: same key, empty value, must pass.
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+check_refuse G13 "$(run_recovery G13)" yes
+
+# --- G14 (FU-Q1-3): illegal line count refuses BEFORE any key sorting ---
+# 12 lines (11 + junk) is an illegal count: the count gate must
+# refuse it as incomplete without running sort at all. The logging
+# sort wrapper above proves it: the call log must stay empty.
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+    echo 'bogus=x'
+  } > "$journal" )
+: > "$TMP/sort-calls.log"
+check_refuse G14 "$(run_recovery G14)" yes
+if [[ ! -s "$TMP/sort-calls.log" ]]; then
+    good "B-1(G14): illegal line count refused without running sort (sort not called)"
+else
+    bad "B-1(G14): sort RAN while refusing an illegal line count (sort-calls=[$(cat "$TMP/sort-calls.log")])"
+fi
 
 printf 'RESULT: %s failures\n' "$failures"
 exit "$failures"

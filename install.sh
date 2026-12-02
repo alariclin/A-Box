@@ -52759,6 +52759,13 @@ _hy2hop_ipt_chain_status() {
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         if [[ "$_line" == "-N $_chain" ]]; then _has_chain=1; continue; fi
         [[ "$_line" == -A\ * ]] || continue
+        # F2 (R-G a08-N7): strip the comment BEFORE the if/elif below:
+        # the elif tests $_stripped, so this must run for every -A line,
+        # not only for in-chain rules (then-branch).
+        # R-G a08-N7: test the comment-stripped line: a --comment value
+        # merely MENTIONING '-g CHAIN' is not a goto reference. The
+        # original line is still what gets normalized/recorded below.
+        _stripped=$(_hy2hop_ipt_strip_comments <<< "$_line")
         if [[ "$_line" == "-A $_chain "* ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _chain_rules+="$_norm"$'\n'; _n_chain=$(( _n_chain + 1 ))
@@ -52769,10 +52776,6 @@ _hy2hop_ipt_chain_status() {
         # flushed the chain while it was still referenced. Any of the
         # three forms is collected as a jump and compared against the
         # expected set, so a foreign goto jump is `mismatch`.
-        # R-G a08-N7: test the comment-stripped line: a --comment value
-        # merely MENTIONING '-g CHAIN' is not a goto reference. The
-        # original line is still what gets normalized/recorded below.
-        _stripped=$(_hy2hop_ipt_strip_comments <<< "$_line")
         elif [[ " $_stripped " == *' -j '"$_chain"' '* || " $_stripped " == *' -j '"$_chain" || " $_stripped " == *' -g '"$_chain"' '* || " $_stripped " == *' -g '"$_chain" || " $_stripped " == *' --goto '"$_chain"' '* || " $_stripped " == *' --goto '"$_chain" ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _jumps+="$_norm"$'\n'; _n_jump=$(( _n_jump + 1 ))

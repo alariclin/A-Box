@@ -73,3 +73,18 @@ terminal). Such wrappers are exempt in direction (b).
 - Known limitations (documented, not silently ignored): `eval` /
   `bash -c` / variable-indirect calls cannot be resolved statically
   and are not tracked.
+- H-7/1 (20261201): a call that follows a `source` (or `.`) command
+  on the same line is skipped -- the sourced file may define the
+  callee (self-test pattern `( source <extracted-fns>; fn … )`,
+  where the file was extracted from a heredoc body). Line-level,
+  not subshell-precise; a documented limit, not proof the call
+  resolves.
+- H-7/4 (20261201): a segment whose first word is followed by `=`
+  or `==` (awk `start = 0`, `start == 0`, shell-arithmetic
+  `(( var == 0 ))` operands) is not a shell function call -- a real
+  call has no spaces around `=` (`name=value` is an assignment).
+  Without this, awk locals colliding with heredoc-only function
+  names are misread as calls (canon6's `start` vs EOF_ZRAM_RC's
+  `start()`). Verified by call-inventory diff on install.sh: the
+  rule removes only arithmetic operands, awk/jq program words and
+  the two intended source-rule calls -- no real shell call.

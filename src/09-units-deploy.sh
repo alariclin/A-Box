@@ -504,6 +504,23 @@ traffic_quota_transaction_rollback() {
             [[ -f "$tx_dir/vnstat.installed_by_txn" ]] && _txn_installed_vnstat=1
             if [[ "$_txn_installed_vnstat" == 1 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
+            else
+                # Audit 20261201 q08-N2: no marker, but the install may
+                # still be this transaction's -- the marker write in
+                # ensure_vnstat_runtime is best-effort (|| true), and a
+                # kill between install success and the marker write
+                # leaves the same gap. Attribution is unproven either
+                # way (R-N30: an admin may have installed it in the
+                # window), so never remove it here; but a package that
+                # was absent at pre time and is present now must not
+                # pass silently -- report the rollback incomplete so
+                # the residue is visible instead of silently kept.
+                local _pre_vnstat_binary=''
+                [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary"
+                if [[ "$_pre_vnstat_binary" == '0' ]] && command -v vnstat >/dev/null 2>&1; then
+                    printf '%s\n' "A-Box traffic rollback incomplete: vnStat appeared during this transaction but its install marker was never written, so attribution is unproven and the package was left installed; recovery state preserved at $tx_dir" >&2
+                    rc=1
+                fi
             fi
         fi
     else
@@ -3472,10 +3489,89 @@ _hy2hop_ipt_chain_status() {
     printf 'match\n'; return 0
 }
 
+# Audit 20261201 q08-N4: flush + delete one nat chain ($2) in ONE
+# iptables-restore transaction ($1 = iptables|ip6tables). The old
+# sequential `-F` then `-X` left a TOCTOU window: a reference added
+# after the guard scan still let -F commit (clearing the chain) while
+# -X then failed. Inside a single restore transaction the -X is the
+# atomic reference check: if the chain is referenced when the
+# transaction commits, the whole transaction (including -F) is refused
+# and the chain content survives. Mirrors the R26 atomic
+# single-transaction rollback in 04-registry.sh: backend-matched
+# restore binary, strict payload guard, -w probe with flock fallback,
+# and refuse (never fall back to sequential -F/-X) when the restore
+# binary is missing or backend-mismatched. rc 0 = transaction
+# committed, 1 = refused/failed, chain left in place.
+_hy2hop_ipt_restore_flush_delete() {
+    local _bin="$1" _chain="$2" _restore_bin="${1}-restore"
+    local _cmd_ver='' _restore_ver='' _restore_input='' _restore_rc=0 _w_probe_err=''
+    [[ "$_chain" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+    if ! command -v "$_restore_bin" >/dev/null 2>&1; then
+        printf '%s\n' "A-Box hop chain cleanup: ${_restore_bin} not found; refusing to flush ${_chain} (sequential flush+delete is unsafe); chain left in place." >&2
+        return 1
+    fi
+    _cmd_ver="$("$_bin" --version 2>/dev/null || true)"
+    _restore_ver="$("$_restore_bin" --version 2>/dev/null || true)"
+    if [[ "$_cmd_ver" == *'nf_tables'* && "$_restore_ver" != *'nf_tables'* ]]; then
+        command -v "${_bin}-nft-restore" >/dev/null 2>&1 && _restore_bin="${_bin}-nft-restore"
+    elif [[ "$_cmd_ver" != *'nf_tables'* && "$_restore_ver" == *'nf_tables'* ]]; then
+        command -v "${_bin}-legacy-restore" >/dev/null 2>&1 && _restore_bin="${_bin}-legacy-restore"
+    fi
+    _restore_ver="$("$_restore_bin" --version 2>/dev/null || true)"
+    if [[ "$_cmd_ver" == *'nf_tables'* && "$_restore_ver" != *'nf_tables'* ]] || [[ "$_cmd_ver" != *'nf_tables'* && "$_restore_ver" == *'nf_tables'* ]]; then
+        printf '%s\n' "A-Box hop chain cleanup: ${_restore_bin} backend mismatch; refusing to flush ${_chain}; chain left in place." >&2
+        return 1
+    fi
+    # --noflush is mandatory: without it restore flushes the whole nat
+    # table first; only the explicit -F below may flush, and only this
+    # one chain.
+    _restore_input="*nat"$'\n'"-F $_chain"$'\n'"-X $_chain"$'\n'"COMMIT"
+    if ! awk '
+        NR == 1 { if ($0 != "*nat") exit 1; next }
+        { lines[NR] = $0 }
+        END {
+            if (NR != 4 || lines[NR] != "COMMIT") exit 1
+            for (i = 2; i < NR; i++) {
+                if (lines[i] !~ /^-(F|X) [A-Za-z0-9_.-]+$/) exit 1
+            }
+        }
+    ' <<< "$_restore_input" || [[ "${_restore_input//$'\n'/}" == *[[:cntrl:]]* ]]; then
+        printf '%s\n' 'A-Box hop chain cleanup: internal error: restore payload failed strict line guard; chain left in place.' >&2
+        return 1
+    fi
+    if "$_restore_bin" --help 2>&1 | grep -q -- '--test'; then
+        if ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush -w 5 --test >/dev/null 2>&1 &&
+           ! printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush --test >/dev/null 2>&1; then
+            printf '%s\n' 'A-Box hop chain cleanup: restore payload failed --test pre-check; chain left in place.' >&2
+            return 1
+        fi
+    fi
+    _w_probe_err="$(printf '*nat\nCOMMIT\n' | "$_restore_bin" --noflush -w 0 --test 2>&1 >/dev/null || true)"
+    if ! grep -qiE 'unrecognized option|unknown option|invalid option|bad argument' <<< "$_w_probe_err"; then
+        printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush -w 5 >/dev/null 2>&1
+        _restore_rc=$?
+    elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
+        local _xt_lock='/run/xtables.lock'
+        [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
+        printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+        _restore_rc=$?
+    else
+        printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked hop-chain cleanup (best effort).' >&2
+        printf '%s\n' "$_restore_input" | "$_restore_bin" --noflush >/dev/null 2>&1
+        _restore_rc=$?
+    fi
+    if (( _restore_rc != 0 )); then
+        printf '%s\n' "A-Box hop chain cleanup: restore transaction failed; chain ${_chain} left in place." >&2
+        return 1
+    fi
+    return 0
+}
+
 # Delete all jumps to $2 in $1's nat table (exact replay of the
 # listed lines), then flush + delete the chain itself when it
 # exists. Upstream cleanup order: jumps first, then a re-listed
-# reference guard, then -F/-X last. -F never runs while any -j/-g/
+# reference guard, then one atomic restore transaction for -F+-X
+# last (Audit 20261201 q08-N4). -F never runs while any -j/-g/
 # --goto reference to the chain remains (Audit 20261201 G6-8: the
 # old guard only recognised -j, so a foreign goto jump survived the
 # jump deletion and -F destroyed the chain's content before -X
@@ -3494,7 +3590,13 @@ _hy2hop_ipt_delete_chain() {
         # a `--comment "..."` value merely mentioning '-j CHAIN' is not
         # read as a jump; `print` still emits the ORIGINAL line, so a
         # real jump is deleted with its exact spec (comment included).
-        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
+        # Audit 20261201 q08-N1: strip EVERY double-quoted segment, not
+        # just --comment: any quoted argument value (e.g. --string
+        # "foo -j CHAIN bar") can mention '-j CHAIN' inside quotes, and
+        # the whitespace split below cannot tell it from a real jump.
+        # A genuine -j jump is always a bare token in `iptables -S`
+        # output, never quoted, so no true jump is hidden by this.
+        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
         read -r -a _argv <<< "$_line" || return 1
@@ -3513,19 +3615,29 @@ _hy2hop_ipt_delete_chain() {
     # treating an error like an all-clear.
     # R-G a08-N7: scan a comment-stripped copy (gsub on `line`) so a
     # `--comment "..."` value merely mentioning '-g CHAIN' is not read
-    # as a reference.
+    # as a reference. Audit 20261201 q08-N1: strip EVERY double-quoted
+    # segment (same reason as the delete scan above): a quoted value
+    # such as --string "foo -j CHAIN bar" must not count as a
+    # reference, or a legitimate cleanup would be refused.
     local _awk_rc=0
-    printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if ((_f[i] == "-j" || _f[i] == "-g" || _f[i] == "--goto") && _f[i+1] == ch) { found=1 } } END { exit !found }'; _awk_rc=${PIPESTATUS[1]}
+    printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if ((_f[i] == "-j" || _f[i] == "-g" || _f[i] == "--goto") && _f[i+1] == ch) { found=1 } } END { exit !found }'; _awk_rc=${PIPESTATUS[1]}
     if (( _awk_rc == 0 )); then
         return 1
     fi
     if (( _awk_rc != 1 )); then
-        msg "${RED}[!] Cannot verify ${_bin} hop chain ${_chain} has no remaining references (reference check failed, rc=${_awk_rc}); refusing to flush.${NC}" >&2
+        # Audit 20261201 q08-N6: the refusal message must go through
+        # translation like every other user-facing message in this file
+        # (was a hard-coded English msg).
+        msg "${RED}[!] $(tprintf hy2hop_refcheck_failed "$_bin" "$_chain" "$_awk_rc")${NC}" >&2
         return 1
     fi
+    # Audit 20261201 q08-N4: flush + delete in ONE restore transaction
+    # (see _hy2hop_ipt_restore_flush_delete): the -X inside the
+    # transaction is the atomic reference check, so a reference added
+    # after the guard scan above refuses the whole transaction instead
+    # of letting -F commit alone and destroying the chain's content.
     if printf '%s\n' "$_listing" | grep -qx -- "-N $_chain"; then
-        _iptables_do "$_bin" -t nat -F "$_chain" >/dev/null 2>&1 || return 1
-        _iptables_do "$_bin" -t nat -X "$_chain" >/dev/null 2>&1 || return 1
+        _hy2hop_ipt_restore_flush_delete "$_bin" "$_chain" || return 1
     fi
     return 0
 }

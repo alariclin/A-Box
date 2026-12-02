@@ -21264,9 +21264,27 @@ remove_abox_firewall_persistence() {
     # after the removal makes the dropped Requires effective before
     # the unit file disappears. Runs even when the firewall unit
     # itself is already gone, so orphaned drop-ins are cleaned too.
+    # q03-N3 (20261201): snapshot the core drop-ins BEFORE deleting
+    # any of them, so a daemon-reload failure (or a partial removal)
+    # restores them instead of returning 1 with the Requires=
+    # drop-ins gone and no recovery. The snapshot fails closed before
+    # any mutation. A failed restore preserves the tx dir and says so,
+    # mirroring install_abox_firewall_persistence_service.
+    local _fw_tx='' _fw_rb_rc=0
     if systemd_available; then
-        __abox_fw_dropins_remove || return 1
-        systemctl daemon-reload >/dev/null 2>&1 || return 1
+        _fw_tx=$(mktemp -d "$ABOX_DIR/.fw-remove-tx.XXXXXX") || return 1
+        if ! __abox_fw_dropins_snapshot "$_fw_tx"; then rm -rf -- "$_fw_tx"; return 1; fi
+        if ! __abox_fw_dropins_remove; then
+            __abox_fw_dropins_rollback "$_fw_tx" || _fw_rb_rc=1
+            if (( _fw_rb_rc == 0 )); then rm -rf -- "$_fw_tx"; else printf '%s\n' "A-Box firewall removal rollback FAILED; recovery backup preserved at $_fw_tx (restore the core drop-ins from it manually)" >&2; fi
+            return 1
+        fi
+        if ! systemctl daemon-reload >/dev/null 2>&1; then
+            __abox_fw_dropins_rollback "$_fw_tx" || _fw_rb_rc=1
+            if (( _fw_rb_rc == 0 )); then rm -rf -- "$_fw_tx"; else printf '%s\n' "A-Box firewall removal rollback FAILED; recovery backup preserved at $_fw_tx (restore the core drop-ins from it manually)" >&2; fi
+            return 1
+        fi
+        rm -rf -- "$_fw_tx"
     fi
 
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
@@ -22990,9 +23008,21 @@ __abox_fw_dropins_snapshot() {
             printf '%s\n' "$_core" >> "$tx_dir/dropins-dirs-present" || return 1
         fi
         _dropin="$_dropdir/10-abox-firewall.conf"
-        [[ -e "$_dropin" || -L "$_dropin" ]] || continue
         _target=0
         if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then _target=1; fi
+        if [[ ! -e "$_dropin" && ! -L "$_dropin" ]]; then
+            # q03-N7 (20261201): a foreign core whose .service.d is a
+            # symlink and which has no same-name drop-in was recorded
+            # only in dropins-dirs-present, so rollback tripped on the
+            # symlink and failed although nothing was ever written
+            # there. Record it in dropins-skipped as well, so rollback
+            # leaves it alone. A managed unit is NOT skipped: its
+            # symlinked dir is a real obstruction to the write.
+            if [[ -L "$_dropdir" && "$_target" == 0 ]]; then
+                printf '%s\n' "$_core" >> "$tx_dir/dropins-skipped" || return 1
+            fi
+            continue
+        fi
         if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
             cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
             printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
@@ -23005,35 +23035,58 @@ __abox_fw_dropins_snapshot() {
     return 0
 }
 
-# $1=unit dir (default /etc/systemd/system).
+# $1=unit dir (default /etc/systemd/system), $2=tx_dir (optional).
 # Writes the Requires/After drop-in for every core whose unit in the
 # given dir is A-Box-managed. Cores with no unit, or a foreign unit,
 # are skipped: every core deploy re-runs this installer via
 # save_firewall_rules, so a core deployed after the firewall service
 # still gets its drop-in on its own deploy.
+# q03-N5 (20261201): when $2 is given, cores listed in
+# $2/dropins-skipped are left completely alone, obeying the snapshot
+# instead of re-deciding from the current unit state -- a unit that
+# flipped foreign -> managed between snapshot and write must not gain
+# a drop-in that rollback (which trusts the skipped list) would leave
+# behind.
 __abox_fw_dropins_write() {
-    local unit_dir="${1:-/etc/systemd/system}" _core _unit _dropdir _dropin
+    local unit_dir="${1:-/etc/systemd/system}" tx_dir="${2:-}" _core _unit _dropdir _dropin _urc=0 _drc=0 _src=0
     for _core in $(__abox_fw_dropin_cores); do
         _unit="$unit_dir/${_core}.service"
         [[ -f "$_unit" && ! -L "$_unit" ]] || continue
         _dropdir="$unit_dir/${_core}.service.d"
         _dropin="$_dropdir/10-abox-firewall.conf"
-        if ! grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+        if [[ -n "$tx_dir" && -f "$tx_dir/dropins-skipped" ]]; then
+            grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; _src=$?
+            if (( _src == 0 )); then continue; fi
+            if (( _src == 2 )); then return 1; fi
+        fi
+        # q03-N2 (20261201): the symlinked-dir guard runs BEFORE any
+        # mutation in either branch. It used to sit after the foreign
+        # branch's rm -f, so rm followed a symlinked .service.d and
+        # deleted a marked file inside the link target directory.
+        [[ -L "$_dropdir" ]] && return 1
+        # q03-N1 (20261201): a grep read error (rc 2) on the unit is
+        # unknown, not "foreign" -- the old `! grep` lumped rc 2 with
+        # rc 1 and deleted the managed drop-in. rc 2 aborts the write.
+        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; _urc=$?
+        if (( _urc == 2 )); then return 1; fi
+        if (( _urc != 0 )); then
             # r02-N6 (20261201): the unit went foreign -- remove this
             # core's stale A-Box drop-in instead of bare-continue, or
             # systemd keeps loading Requires=A-Box-firewall.service
             # for a foreign-managed core. Only an A-Box-marked file
-            # is removed; a foreign same-name file is left alone.
-            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
-                rm -f -- "$_dropin" || return 1
+            # is removed; a foreign same-name file is left alone. A
+            # read error on the drop-in itself (rc 2) is likewise
+            # unknown, never "unmarked": abort instead of deleting.
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]]; then
+                grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; _drc=$?
+                if (( _drc == 0 )); then
+                    rm -f -- "$_dropin" || return 1
+                elif (( _drc == 2 )); then
+                    return 1
+                fi
             fi
             continue
         fi
-        # r02-N3 (20261201): never let install -d follow a symlinked
-        # drop-in dir into foreign ground. (The atomic writer below
-        # would refuse a symlinked parent dir as well; this asserts
-        # the invariant here, before any mutation.)
-        [[ -L "$_dropdir" ]] && return 1
         install -d -m 755 "$_dropdir" || return 1
         write_file_atomically_from_stdin "$_dropin" 644 <<EOF_ABOX_FW_DROPIN || return 1
 # Managed by A-Box
@@ -23057,7 +23110,7 @@ EOF_ABOX_FW_DROPIN
 # r02-N7: cores listed in dropins-skipped are left completely alone.
 # r02-N3: a symlinked drop-in dir is never written or deleted through.
 __abox_fw_dropins_rollback() {
-    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0 _grc=0 _drc=0
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0 _grc=0 _drc=0 _lrc=0
     [[ -f "$tx_dir/dropins-present" ]] || return 1
     for _core in $(__abox_fw_dropin_cores); do
         _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
@@ -23066,10 +23119,39 @@ __abox_fw_dropins_rollback() {
         if [[ -L "$_dropdir" ]]; then _fail=1; continue; fi
         grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; _grc=$?
         if (( _grc == 0 )); then
-            cp -a -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
+            # q03-N6 (20261201): cp -a WITHOUT -T copies the backup
+            # INTO the drop-in path when that path was swapped for a
+            # directory, and returns 0. -T makes the destination the
+            # file itself, so a directory destination fails instead
+            # of silently mis-restoring.
+            if [[ -d "$_dropin" && ! -L "$_dropin" ]]; then _fail=1; continue; fi
+            # q03-N3 (20261201): the restore target's parent dir may
+            # be gone -- __abox_fw_dropins_remove rmdirs the emptied
+            # .service.d, and an outside actor may have removed it
+            # too. Recreate it (never through a symlink; the -L guard
+            # above already failed those) before copying back, or the
+            # restore fails and the rollback reports failure with the
+            # drop-in still missing.
+            if [[ ! -e "$_dropdir" ]]; then
+                install -d -m 755 "$_dropdir" || { _fail=1; continue; }
+            elif [[ ! -d "$_dropdir" ]]; then
+                _fail=1; continue
+            fi
+            cp -a -T -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
         elif (( _grc == 1 )); then
-            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
-                rm -f -- "$_dropin" || _fail=1
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]]; then
+                # q03-N4 (20261201): a grep read error (rc 2) on the
+                # live drop-in is unknown, not "unmarked" -- the old
+                # `&& grep` chain silently skipped the delete and
+                # left _fail unset, so rollback reported success with
+                # the new drop-in still in place. rc 2 fails the
+                # rollback.
+                grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; _lrc=$?
+                if (( _lrc == 0 )); then
+                    rm -f -- "$_dropin" || _fail=1
+                elif (( _lrc == 2 )); then
+                    _fail=1
+                fi
             fi
             grep -Fxq "$_core" "$tx_dir/dropins-dirs-present" 2>/dev/null; _drc=$?
             if [[ -d "$_dropdir" && ! -L "$_dropdir" ]] && (( _drc == 1 )); then
@@ -23278,7 +23360,9 @@ EOF_ABOX_FW_UNIT
         # REQUIRES the firewall service, so a failed restore blocks
         # the core at boot instead of merely ordering before it. A
         # failure here rolls the whole install back, drop-ins included.
-        if ! __abox_fw_dropins_write || ! systemctl daemon-reload >/dev/null 2>&1; then
+        # q03-N5 (20261201): pass $tx_dir so the write obeys the
+        # snapshot's skipped list (see __abox_fw_dropins_write).
+        if ! __abox_fw_dropins_write /etc/systemd/system "$tx_dir" || ! systemctl daemon-reload >/dev/null 2>&1; then
             __abox_fw_dropins_rollback "$tx_dir" || rollback_rc=1
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi

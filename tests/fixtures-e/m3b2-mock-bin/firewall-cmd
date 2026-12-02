@@ -9,6 +9,10 @@
 set -u
 D="${FW_DIR:?FW_DIR unset}"
 printf 'FWCMD:%s\n' "$*" >> "$D/calls.log"
+# FU2-Q3-8: book every MUTATION call separately (parsed from the
+# arguments), so a no-mutation check can assert the log is empty
+# instead of grepping the full call log for named mutations.
+case " $* " in *' --add-port='*|*' --remove-port='*|*' --reload'*) printf 'FWCMD:%s\n' "$*" >> "$D/mutations.log" ;; esac
 zone=''; permanent=0; cmd=''; arg=''
 for a in "$@"; do
     case "$a" in

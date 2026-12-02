@@ -102,10 +102,21 @@ if [[ "${args[0]:-}" == "-t" && "${args[1]:-}" == "nat" ]]; then
             # never interpolate the chain into a regex: with '-F A.B'
             # the old grep pattern '^-A A.B ' matched '-A AxB ' too.
             # (-X below already uses -x -F literal matching.)
-            awk -v c="$chain" '$1 == "-A" && $2 == c { next } { print }' "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
+            # FU2-Q4-3: pass the chain through the environment (awk -v
+            # turned octal escapes like \056 into '.') and compare
+            # with the same non-numeric prefix on both sides, so awk
+            # compares literally instead of numerically; an awk
+            # failure is an error, not a silent empty flush.
+            CHAIN_NAME="$chain" awk '$1 == "-A" && ("x" $2) == ("x" ENVIRON["CHAIN_NAME"]) { next } { print }' "$st" > "$st.tmp" || exit 1; mv -- "$st.tmp" "$st"; exit 0 ;;
         -X)
             chain="${args[3]}"
-            grep -v -x -F -- "-N $chain" "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
+            # FU2-Q4-3: distinguish grep rc=1 (no lines selected)
+            # from rc=2 (read error); a read error must fail.
+            grep -v -x -F -- "-N $chain" "$st" > "$st.tmp"; _grc=$?
+            case "$_grc" in
+                0|1) mv -- "$st.tmp" "$st"; exit 0 ;;
+                *) rm -f -- "$st.tmp"; exit 1 ;;
+            esac ;;
         -N)
             printf -- '-N %s\n' "${args[3]}" >> "$st"; exit 0 ;;
     esac
@@ -175,11 +186,29 @@ cat > "$_input" || { rm -f -- "$_input"; exit 1; }
 if [[ ! -s "$_input" ]]; then
     printf '%s: empty payload\n' "$name" >&2; rm -f -- "$_input"; exit 1
 fi
-if [[ -n "$(tail -c 1 "$_input")" ]]; then
+# FU2-Q4-2: a text payload must not contain NUL bytes, and the last
+# byte must be proven to be a newline. The old test
+# `[[ -n "$(tail -c 1 ...)" ]]` lost NUL bytes in command
+# substitution, so a payload ending in NUL (no newline) was
+# ACCEPTED. Byte counts with NULs stripped expose any NUL, and the
+# last byte is read through od so no byte value can be lost; the
+# tail exit status is checked too.
+if [[ "$(tr -d '\0' < "$_input" | command wc -c)" != "$(command wc -c < "$_input")" ]]; then
+    printf '%s: payload contains NUL byte\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+_last_byte=$(tail -c 1 "$_input" 2>/dev/null | od -An -tu1 | tr -d ' \n'); _tail_rc=${PIPESTATUS[0]}
+if (( _tail_rc != 0 )); then
+    printf '%s: cannot read last byte of payload\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+if [[ "$_last_byte" != 10 ]]; then
     printf '%s: payload has no trailing newline on its last line\n' "$name" >&2; rm -f -- "$_input"; exit 1
 fi
-_ops=(); _seen_table=0; _last_op=''
-while IFS= read -r line || [[ -n "$line" ]]; do
+_ops=(); _seen_table=0; _committed=0
+# FU2-Q4-2: the payload is proven to end with a newline above, so
+# the `|| [[ -n "$line" ]]` fallback that used to process a
+# newline-less final line is removed -- a truncated payload must
+# not half-apply.
+while IFS= read -r line; do
     [[ -z "${line//[[:space:]]/}" ]] && continue
     [[ "$line" == \#* ]] && continue
     if (( _seen_table == 0 )); then
@@ -189,13 +218,25 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         _seen_table=1; continue
     fi
     case "$line" in
-        COMMIT) _last_op='COMMIT' ;;
+        COMMIT)
+            # FU2-Q4-1: an explicit committed state replaces
+            # _last_op. The first COMMIT closes the transaction;
+            # after it only blank lines and comments (skipped
+            # above) are allowed -- a second COMMIT or any
+            # operation line is refused.
+            if (( _committed == 1 )); then
+                printf '%s: second COMMIT after transaction closed\n' "$name" >&2; rm -f -- "$_input"; exit 1
+            fi
+            _committed=1 ;;
         '-F '*|'-X '*)
+            if (( _committed == 1 )); then
+                printf '%s: operation after COMMIT: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+            fi
             _kind="${line:0:2}"; _chain="${line:3}"
             if [[ -z "$_chain" || "$_chain" == *[[:space:]]* ]]; then
                 printf '%s: bad chain in line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
             fi
-            _ops+=("${_kind:1} $_chain"); _last_op="${_kind:1} $_chain" ;;
+            _ops+=("${_kind:1} $_chain") ;;
         *)
             printf '%s: unsupported line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1 ;;
     esac
@@ -204,7 +245,7 @@ rm -f -- "$_input"
 if (( _seen_table == 0 )); then
     printf '%s: empty payload (no *nat table)\n' "$name" >&2; exit 1
 fi
-if [[ "$_last_op" != 'COMMIT' ]]; then
+if (( _committed == 0 )); then
     printf '%s: payload must end with COMMIT\n' "$name" >&2; exit 1
 fi
 (( _is_test == 1 )) && exit 0
@@ -223,9 +264,21 @@ for _op in "${_ops[@]}"; do
     _kind="${_op%% *}"; _chain="${_op#* }"
     _tmp2=$(mktemp "$MOCK_STATE/.restore-st2.XXXXXX") || { rm -f -- "$_tmpst"; exit 1; }
     if [[ "$_kind" == F ]]; then
-        awk -v c="$_chain" '$1 == "-A" && $2 == c { next } { print }' "$_tmpst" > "$_tmp2" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
+        # FU2-Q4-3: pass the chain through the environment (awk -v
+        # turned octal escapes like \056 into '.') and compare with
+        # the same non-numeric prefix on both sides, so awk compares
+        # literally instead of numerically.
+        CHAIN_NAME="$_chain" awk '$1 == "-A" && ("x" $2) == ("x" ENVIRON["CHAIN_NAME"]) { next } { print }' "$_tmpst" > "$_tmp2" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
     else
-        grep -v -x -F -- "-N $_chain" "$_tmpst" > "$_tmp2" || true
+        # FU2-Q4-3: distinguish grep's rc=1 (no lines selected --
+        # every line was a -N line, or the file is empty) from rc=2
+        # (read error); a read error must fail, never be mv'd in as
+        # a successful flush.
+        grep -v -x -F -- "-N $_chain" "$_tmpst" > "$_tmp2"; _grc=$?
+        case "$_grc" in
+            0|1) : ;;
+            *) rm -f -- "$_tmpst" "$_tmp2"; exit 1 ;;
+        esac
     fi
     mv -- "$_tmp2" "$_tmpst" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
 done

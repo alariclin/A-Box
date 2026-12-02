@@ -1746,7 +1746,13 @@ PY_SELFTEST_TAR
     # (leading whitespace, then the command name). A flat substring
     # match also matched a commented-out call, so commenting the
     # prune out left the self-test green while the cleanup no longer
-    # ran. The runtime behaviour (called once, after the rewrite,
+    # ran. FU2-Q2-3: this nail is a FIXED-LAYOUT check only -- it
+    # matches the one-line command-position spelling and misses
+    # one-line `if <call>; then`, trailing-semicolon, and
+    # backslash-continued spellings, so it is NOT proof the call
+    # executes. Call counts, order, and failure paths are asserted
+    # by stub behaviour in tests/fixtures-e/fx-q4-1-argo-uninstall.sh.
+    # The runtime behaviour (called once, after the rewrite,
     # never with zero managed units or a failed gate, warning but
     # completing when the prune fails) is covered by
     # tests/fixtures-e/fx-q4-1-argo-uninstall.sh.

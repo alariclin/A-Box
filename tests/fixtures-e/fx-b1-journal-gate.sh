@@ -157,7 +157,10 @@ setup_case
     echo "old_image_id=$IMG_ID"
   } > "$journal" )
 check_refuse G5 "$(run_recovery G5)" no
-check_refuse_reason G5 'old_container_id'
+# FU2-Q6-1: name the ACTUAL product refusal message, not just the
+# field name -- 'old_container_id' also appears in unrelated
+# diagnostic lines, so the old check could pass on the wrong line.
+check_refuse_reason G5 'journal has no pinned old_container_id'
 
 # --- G6: 7-line old set (no old_image_id, no old_container_id) -> refuse-pin ---
 setup_case
@@ -171,7 +174,7 @@ setup_case
     echo 'was_running=1'
   } > "$journal" )
 check_refuse G6 "$(run_recovery G6)" no
-check_refuse_reason G6 'old_container_id'
+check_refuse_reason G6 'journal has no pinned old_container_id'
 
 # --- G7: 6-line (was_running dropped) -> incomplete ---
 setup_case
@@ -270,7 +273,8 @@ setup_case
     echo 'new_container_id='
   } > "$journal" )
 check_refuse G12 "$(run_recovery G12)" no
-check_refuse_reason G12 'old_bind6'
+# FU2-Q6-1: same fix as G5/G6 -- the actual product message.
+check_refuse_reason G12 'journal old_bind6 value is not a valid IP address'
 
 # --- G13 (FU-Q1-1): 11 lines, old_bind6 present but BARE (no '=') -> incomplete ---
 # A bare key used to pass the key-set gate (awk -F= takes the whole
@@ -297,6 +301,35 @@ check_refuse G13 "$(run_recovery G13)" yes
 # 12 lines (11 + junk) is an illegal count: the count gate must
 # refuse it as incomplete without running sort at all. The logging
 # sort wrapper above proves it: the call log must stay empty.
+# FU2-Q6-2: the old check (`[[ ! -s log ]]`) was also true when the
+# probe log did not exist at all, so a probe that never ran passed
+# the same check. First prove the probe CAN record, with a legal
+# 11-line journal that takes the key-sorting path (G1 shape); then
+# clear the log and run G14, requiring the log to EXIST and be empty.
+# (The product calls plain `sort`, not `command sort`, and no
+# sub-process re-execs it from PATH -- src/12-wallos.sh:2323 -- so no
+# PATH-wrapper coverage is needed here.)
+setup_case
+( umask 077
+  { echo 'phase=stopping'
+    echo 'old_image=bellamy/wallos:2.0.0'
+    echo 'old_port=8080'
+    echo 'old_tz=UTC'
+    echo 'old_bind=0.0.0.0'
+    echo 'old_bind6=::'
+    echo "backup=$BACKUP_PATH"
+    echo 'was_running=1'
+    echo "old_image_id=$IMG_ID"
+    echo "old_container_id=$OLD_ID"
+    echo 'new_container_id='
+  } > "$journal" )
+: > "$TMP/sort-calls.log"
+check_ok G14-PROBE "$(run_recovery G14-PROBE)"
+if [[ -s "$TMP/sort-calls.log" ]]; then
+    good "B-1(G14-PROBE): legal line count takes the key-sorting path (probe records sort calls)"
+else
+    bad "B-1(G14-PROBE): sort probe recorded NOTHING on a legal journal -- the probe itself is blind (sort-calls log missing/empty)"
+fi
 setup_case
 ( umask 077
   { echo 'phase=stopping'
@@ -314,10 +347,10 @@ setup_case
   } > "$journal" )
 : > "$TMP/sort-calls.log"
 check_refuse G14 "$(run_recovery G14)" yes
-if [[ ! -s "$TMP/sort-calls.log" ]]; then
-    good "B-1(G14): illegal line count refused without running sort (sort not called)"
+if [[ -f "$TMP/sort-calls.log" && ! -s "$TMP/sort-calls.log" ]]; then
+    good "B-1(G14): illegal line count refused without running sort (sort log exists and is empty)"
 else
-    bad "B-1(G14): sort RAN while refusing an illegal line count (sort-calls=[$(cat "$TMP/sort-calls.log")])"
+    bad "B-1(G14): sort RAN while refusing an illegal line count (sort-calls=[$(cat "$TMP/sort-calls.log" 2>/dev/null)])"
 fi
 
 printf 'RESULT: %s failures\n' "$failures"

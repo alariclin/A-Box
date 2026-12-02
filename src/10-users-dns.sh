@@ -1289,10 +1289,14 @@ users_reg_lock_acquire() {
         # S1-D1: never put 2>/dev/null on this bare exec: it would
         # redirect the whole shell stderr to /dev/null for the rest
         # of the process (later read -p prompts print to stderr and
-        # would go invisible). A failed FIRST redirection is still
-        # diagnosed to the shell stderr regardless, so the noclobber
-        # failure message is unchanged by dropping it; only the
-        # success path keeps the caller shell stderr.
+        # would go invisible). FU2-Q2-2: the trailing redirect is
+        # dropped for the SUCCESS path only -- on success it lets
+        # the calling shell keep its own stderr. On the FAILURE
+        # path nothing changes: a failed first redirection is
+        # diagnosed to the shell stderr identically with or without
+        # a trailing 2>/dev/null (the noclobber diagnostic is
+        # unchanged), so the dropped redirect buys nothing there
+        # and must not be described as failure-path behaviour.
         exec {_create_fd}>"$lock_file"
         _create_rc=$?
         (( _noclobber_was_set == 1 )) || set +o noclobber

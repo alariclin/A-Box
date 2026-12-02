@@ -77,20 +77,33 @@ check_not_str "P1-2C newly added v4 rule is GONE" "$UFW_DIR/rules.txt" '443|tcp|
 record_restore
 unset UFW_NUMBERED_FAIL_CALLS
 
-echo "=== P1-3: foreign v4 rule must NOT satisfy allowPort ==="
+echo "=== P1-3: foreign v4 rule must make allowPort DIE, not be overwritten ==="
+# B-3 arbitration (2026-12-02): the NEW semantics is correct and the
+# old nail is updated. A `ufw allow ... # A-Box-443-tcp` on top of a
+# foreign same-tuple rule REWRITES the foreign rule's comment in
+# place (real UFW 0.36.2 backend_iptables._update_user_rules, ret < 0
+# path), so A-Box's exact-comment parser then mistakes the foreign
+# rule for its own and uninstall deletes the admin's rule -- proven
+# end to end with the real backend for both ALLOW and LIMIT variants.
+# allowPort therefore dies instead of warning-and-adding.
 ufw_mock_init
+rm -f "$ABOX_FW_STATE"
 export UFW_ALLOW_DUAL=1
 ufw_rule_add 443 tcp 0 'ALLOW IN' ''   # foreign v4, no comment
 ( allowPort 443 tcp ); rc=$?
-check_rc "P1-3 allowPort returns 0 after adding owned rules" 0 "$rc"
-check "P1-3 owned v4 rule was added" grep -q '^443|tcp|0|ALLOW IN|# A-Box-443-tcp$' "$UFW_DIR/rules.txt"
-check "P1-3 owned v6 rule was added" grep -q '^443|tcp|1|ALLOW IN|# A-Box-443-tcp$' "$UFW_DIR/rules.txt"
-echo "=== P1-3b: foreign LIMIT rule must NOT satisfy allowPort ==="
+check_rc "P1-3 allowPort dies on a foreign same-tuple rule" 1 "$rc"
+check "P1-3 foreign v4 rule is UNCHANGED (no comment rewrite)" grep -q '^443|tcp|0|ALLOW IN|$' "$UFW_DIR/rules.txt"
+check_not_str "P1-3 NO owned rule was added" "$UFW_DIR/rules.txt" '# A-Box-443-tcp'
+check "P1-3 no record was written" test ! -e "$ABOX_FW_STATE"
+echo "=== P1-3b: foreign LIMIT rule must make allowPort DIE, not be converted ==="
 ufw_mock_init
+rm -f "$ABOX_FW_STATE"
 ufw_rule_add 443 tcp 0 'LIMIT IN' ''
 ( allowPort 443 tcp ); rc=$?
-check_rc "P1-3b allowPort returns 0 after adding owned rules" 0 "$rc"
-check "P1-3b owned v4 rule was added" grep -q '^443|tcp|0|ALLOW IN|# A-Box-443-tcp$' "$UFW_DIR/rules.txt"
+check_rc "P1-3b allowPort dies on a foreign LIMIT rule" 1 "$rc"
+check "P1-3b foreign LIMIT rule is UNCHANGED (action not silently converted to ALLOW)" grep -q '^443|tcp|0|LIMIT IN|$' "$UFW_DIR/rules.txt"
+check_not_str "P1-3b NO owned rule was added" "$UFW_DIR/rules.txt" '# A-Box-443-tcp'
+check "P1-3b no record was written" test ! -e "$ABOX_FW_STATE"
 unset UFW_ALLOW_DUAL
 
 report

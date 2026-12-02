@@ -5088,7 +5088,7 @@ _wallos_db_repair_copy_sidecar() { # $1=source $2=destination
 # Reads the caller's locals _cid/_was_running/_had_container/_db
 # (bash dynamic scope; only called from wallos_db_repair_poisoned).
 _wallos_db_repair_resume_interrupted() {
-    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash=''
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash='' _phase=''
     [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
     # q13-N2: a journal already marked resumed had its new-db sidecar
     # cleanup done; only the journal drop is left. Never delete
@@ -5101,16 +5101,61 @@ _wallos_db_repair_resume_interrupted() {
         rm -f -- "$_rj" || return 1
         return 0
     fi
-    _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
-    if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
-        msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
-        return 1
-    fi
     # R-B G-N3: read the recorded hashes (empty for journals written
     # before the hash records existed; the branches below treat an
-    # empty record as "no proof", never as a match).
+    # empty record as "no proof", never as a match). Read BEFORE the
+    # backup gate: the terminal-journal branch below needs them.
     _pre_hash=$(awk -F= '$1 == "pre_repair_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     _new_hash=$(awk -F= '$1 == "new_db_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
+        # B-5 (G9b-05 follow-up): a TERMINAL (phase=failed) journal
+        # whose backup is gone must not wedge every later repair:
+        # the journal already gave up, and the backup it records no
+        # longer exists, so refusing forever only preserves the
+        # wedge. But the live state may still be provable from the
+        # recorded hashes alone -- and only then is the journal
+        # dropped without a backup:
+        #  * live == new_db_hash: the template was installed; the
+        #    stale live sidecars are deleted (the same action the
+        #    new-db branch below performs, which needs no backup),
+        #    the journal is marked resumed and dropped.
+        #  * live == pre_repair_hash: the swap never ran; the live
+        #    set is the old db with its own sidecars, and the fresh
+        #    flow re-diagnoses and re-backs it up before mutating.
+        # Anything else (mid-flight phase=active, hashes missing or
+        # merely different) still REFUSES: a blunt drop would let
+        # the fresh diagnosis classify a new-db + stale-WAL set as
+        # healthy (SQLite replays a self-consistent stale -wal onto
+        # the new db while the core tables still look complete),
+        # reporting success on the P2-15-unverified combination.
+        # The container is stopped first so the live hash is read
+        # on a quiesced db (the same quiesce the main flow does
+        # before hashing); a stopped container is restarted by the
+        # fresh flow (repair success) or its abort path.
+        if grep -q '^phase=failed$' "$_rj" 2>/dev/null; then
+            if (( _had_container == 1 )) && (( _was_running == 1 )); then
+                _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
+            fi
+            _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
+            if [[ -n "$_new_hash" && -n "$_live_hash" && "$_live_hash" == "$_new_hash" ]]; then
+                msg "${YELLOW}$(tr_msg wl_repair_resume_sidecars)${NC}"
+                for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+                    rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+                done
+                printf '%s\n' "phase=resumed" >> "$_rj" 2>/dev/null || true
+                rm -f -- "$_rj" || return 1
+                return 0
+            fi
+            if [[ -n "$_pre_hash" && -n "$_live_hash" && "$_live_hash" == "$_pre_hash" ]]; then
+                rm -f -- "$_rj" || return 1
+                return 0
+            fi
+        fi
+        _phase=$(awk -F= '$1 == "phase" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+        msg "${RED}$(tprintf wl_repair_abort "interrupted repair journal has no usable backup; refusing to resume (journal: $_rj, backup: ${_rb:-none recorded}, phase: ${_phase:-unknown}). To clear it by hand, verify the live database first, then run: rm -f -- $_rj")${NC}"
+        return 1
+    fi
     if (( _had_container == 1 )) && (( _was_running == 1 )); then
         _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
     fi

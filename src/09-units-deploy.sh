@@ -3384,6 +3384,15 @@ _hy2hop_ipt_expected_jumps() {
     done
 }
 
+# R-G a08-N7: strip `--comment "..."` segments from iptables -S text,
+# so comment text is never read as a -j/-g/--goto reference. Reads
+# stdin, prints stripped text. A comment body may contain an escaped
+# quote (\"), handled by the ([^"\\]|\\.)* body; an unterminated quote
+# simply leaves the text in place (fail closed: the old behaviour).
+_hy2hop_ipt_strip_comments() {
+    sed -E 's/--comment[[:space:]]+"([^"\\]|\\.)*"//g'
+}
+
 # Status of one iptables chain + its jumps, from a `-t nat -S`
 # listing text ($1), binary name ($2) and chain ($3).
 # Prints absent|match|empty|dangling|mismatch. rc 0 = inspected.
@@ -3395,7 +3404,7 @@ _hy2hop_ipt_expected_jumps() {
 # any non-expected jump, or a partially-present expected set is
 # mismatch and must never be deleted.
 _hy2hop_ipt_chain_status() {
-    local _listing="$1" _bin="$2" _chain="$3" _line='' _norm='' _exp=''
+    local _listing="$1" _bin="$2" _chain="$3" _line='' _norm='' _exp='' _stripped=''
     local _has_chain=0 _chain_rules='' _jumps='' _n_chain=0 _n_jump=0
     local _expected_target='' _expected_jumps=''
     _expected_target=$(_hy2hop_ipt_expected_target "$_bin" "$_chain")
@@ -3413,7 +3422,11 @@ _hy2hop_ipt_chain_status() {
         # flushed the chain while it was still referenced. Any of the
         # three forms is collected as a jump and compared against the
         # expected set, so a foreign goto jump is `mismatch`.
-        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" || " $_line " == *' -g '"$_chain"' '* || " $_line " == *' -g '"$_chain" || " $_line " == *' --goto '"$_chain"' '* || " $_line " == *' --goto '"$_chain" ]]; then
+        # R-G a08-N7: test the comment-stripped line: a --comment value
+        # merely MENTIONING '-g CHAIN' is not a goto reference. The
+        # original line is still what gets normalized/recorded below.
+        _stripped=$(_hy2hop_ipt_strip_comments <<< "$_line")
+        elif [[ " $_stripped " == *' -j '"$_chain"' '* || " $_stripped " == *' -j '"$_chain" || " $_stripped " == *' -g '"$_chain"' '* || " $_stripped " == *' -g '"$_chain" || " $_stripped " == *' --goto '"$_chain"' '* || " $_stripped " == *' --goto '"$_chain" ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _jumps+="$_norm"$'\n'; _n_jump=$(( _n_jump + 1 ))
         fi
@@ -3465,7 +3478,11 @@ _hy2hop_ipt_delete_chain() {
         # jump is never created by A-Box, so it is foreign and must
         # not be deleted -- the reference guard below refuses the
         # flush while any such jump remains instead.
-        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { print; exit } }')
+        # R-G a08-N7: scan a comment-stripped copy (gsub on `line`) so
+        # a `--comment "..."` value merely mentioning '-j CHAIN' is not
+        # read as a jump; `print` still emits the ORIGINAL line, so a
+        # real jump is deleted with its exact spec (comment included).
+        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
         read -r -a _argv <<< "$_line" || return 1
@@ -3477,7 +3494,21 @@ _hy2hop_ipt_delete_chain() {
     # --goto as well as -j. Any remaining jump of any form means the
     # chain is still referenced: return 1 BEFORE flushing, so a failed
     # -X can never leave a destroyed-but-present chain.
-    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if (($i == "-j" || $i == "-g" || $i == "--goto") && $(i+1) == ch) { found=1 } } END { exit !found }'; then
+    # R-G a08-N5: distinguish the guard awk's exit codes. 0 = a jump to
+    # the chain remains (refuse, as before); 1 = no reference (go on to
+    # -F/-X); anything else (awk killed, program error) is UNKNOWN, not
+    # "no reference": refuse the flush and report it instead of
+    # treating an error like an all-clear.
+    # R-G a08-N7: scan a comment-stripped copy (gsub on `line`) so a
+    # `--comment "..."` value merely mentioning '-g CHAIN' is not read
+    # as a reference.
+    local _awk_rc=0
+    printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if ((_f[i] == "-j" || _f[i] == "-g" || _f[i] == "--goto") && _f[i+1] == ch) { found=1 } } END { exit !found }'; _awk_rc=${PIPESTATUS[1]}
+    if (( _awk_rc == 0 )); then
+        return 1
+    fi
+    if (( _awk_rc != 1 )); then
+        msg "${RED}[!] Cannot verify ${_bin} hop chain ${_chain} has no remaining references (reference check failed, rc=${_awk_rc}); refusing to flush.${NC}" >&2
         return 1
     fi
     if printf '%s\n' "$_listing" | grep -qx -- "-N $_chain"; then

@@ -36324,7 +36324,13 @@ EOF_SVC
         # dead links until menu E. Best-effort (see helper): the deploy
         # already committed, so an export failure warns but must not fail it.
         refresh_subscription_after_deploy || true
-        view_config deploy
+        # R-G a05-N5: the display must never fail the deploy. This is
+        # the last command of the NORMAL tail, so a bare `view_config
+        # deploy` would report its rc (and view_config has die paths
+        # in load_abox_env / write_env) as the deployment rc even
+        # though the deployment already committed. A display failure
+        # still prints its own error; it only stops being fatal here.
+        view_config deploy || true
     fi
 }
 
@@ -36762,51 +36768,59 @@ rollback_restart_services_from_backup() {
     # instead. The wrapper's fallback runs after an inner failure
     # that may be a pre-verify failure, so it passes 0; the inner
     # retry and resume paths verified the pin first and pass 1.
-    local backup="${1:-}" trusted="${2:-0}" work state rc=0
-    [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-    work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
-    # N6: do not gate on tar's exit code. A damaged compressed stream
-    # can still yield an intact meta/services.state (tar reports the
-    # gzip CRC error only at the end of the stream, rc=2); the state
-    # file's presence is the gate, not tar's rc. The state must also
-    # pass validate_services_state_file: the strict restore validates
-    # too, but the fallback below parses loosely and would otherwise
-    # start a service from a corrupt/truncated state line.
-    tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-    # G4-03: the archive state is used ONLY when the caller verified
-    # this archive ($2 == 1). Otherwise the extracted state -- however
-    # format-valid -- is ignored and the N6-A snapshot fallback below
-    # decides, so an unverified archive can never start services.
-    if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
-        state="$work/meta/services.state"
-        if restore_managed_service_state "$state"; then
-            rc=0
-        else
-            rc=$?
-            # SYD-B2 E13/E14: strict restore failed; still bring back
-            # whatever the snapshot marks active, best-effort, so a
-            # failed deployment never leaves services down.
-            _rollback_start_snapshot_services "$state" || true
+    local backup="${1:-}" trusted="${2:-0}" work='' state rc=0
+    # R-G a05-N3: a missing archive must not block the N6-A snapshot
+    # fallback below. The snapshot was extracted and validated at
+    # transaction begin, independent of the archive, so the old gate
+    # (missing archive -> return 1 up front) defeated the fallback's
+    # purpose. Only when NEITHER the archive NOR the snapshot can
+    # restart services does this return 1 (at the end).
+    if [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]]; then
+        work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
+        # N6: do not gate on tar's exit code. A damaged compressed stream
+        # can still yield an intact meta/services.state (tar reports the
+        # gzip CRC error only at the end of the stream, rc=2); the state
+        # file's presence is the gate, not tar's rc. The state must also
+        # pass validate_services_state_file: the strict restore validates
+        # too, but the fallback below parses loosely and would otherwise
+        # start a service from a corrupt/truncated state line.
+        tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
+        # G4-03: the archive state is used ONLY when the caller verified
+        # this archive ($2 == 1). Otherwise the extracted state -- however
+        # format-valid -- is ignored and the N6-A snapshot fallback below
+        # decides, so an unverified archive can never start services.
+        if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
+            state="$work/meta/services.state"
+            if restore_managed_service_state "$state"; then
+                rc=0
+            else
+                rc=$?
+                # SYD-B2 E13/E14: strict restore failed; still bring back
+                # whatever the snapshot marks active, best-effort, so a
+                # failed deployment never leaves services down.
+                _rollback_start_snapshot_services "$state" || true
+            fi
+            rm -rf -- "$work"
+            return $rc
         fi
-        rm -rf -- "$work"
-        return $rc
     fi
     # N6-A: the archive's state could not be recovered (S2: gzip damage
-    # before the state member, or a corrupt in-archive state). Fall back
-    # to the pre-deployment snapshot taken at transaction begin.
+    # before the state member, a corrupt in-archive state, or no
+    # archive at all). Fall back to the pre-deployment snapshot taken
+    # at transaction begin.
     # Restart-only: _rollback_start_snapshot_services only starts
     # services the snapshot marks active=1, never restores files, and
     # the snapshot itself must pass validate_services_state_file, so a
-    # corrupt/truncated snapshot starts nothing. The archive file must
-    # still exist (gate above): a missing archive fails closed.
+    # corrupt/truncated snapshot starts nothing. Only when the snapshot
+    # is missing or invalid too does this fail (return 1 below).
     if [[ -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" && ! -L "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" ]] \
         && validate_services_state_file "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
         msg "[!] Rollback fallback: archive state unrecoverable; restarting services from the pre-deployment snapshot."
         _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" || true
-        rm -rf -- "$work"
+        [[ -n "$work" ]] && rm -rf -- "$work"
         return 0
     fi
-    rm -rf -- "$work"
+    [[ -n "$work" ]] && rm -rf -- "$work"
     return 1
 }
 
@@ -37149,6 +37163,10 @@ _tx_resume_cleanup_only() {
     # deployment_transaction_rollback_inner): a cleanup failure
     # above must leave the pin in place so the serial retry can
     # still establish its context and re-attempt the cleanup.
+    # R-G a05-N4: record bundle-cleaned BEFORE the rm (same crash
+    # window as the inner function: rm first, record after, strands
+    # a resume whose pin re-verification then fails on the gone pin).
+    printf 'stage: bundle-cleaned\n' >> "$_state" 2>/dev/null || true
     rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
     ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
@@ -37284,6 +37302,39 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
+    # R-G a05-N4: a recorded 'stage: bundle-cleaned' means the restore
+    # already completed AND the bundle cleanup was recorded as done, so
+    # the pin is EXPECTED to be gone and re-verifying it below would
+    # refuse a resume that has nothing left to verify. (With the
+    # stage-first order, a crash after the record but before the rm
+    # leaves the pin in place; re-attempting the rm here covers that
+    # too.) Only when no 'bundle-cleanup' abort was recorded: an rm
+    # failure records that abort-stage, and then the pin is still
+    # present and must go through the normal reverify + cleanup-only
+    # dispatch below instead of this fast path. 'stage: restored'
+    # must also be present: bundle-cleaned is only ever written after
+    # it, so its absence means a state file that cannot be trusted.
+    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
+    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    if [[ "$last_stage" == bundle-cleaned && "$abort_stage" != bundle-cleanup ]] && grep -qxF 'stage: restored' "$state" 2>/dev/null; then
+        if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
+            rm -rf -- "${ABOX_VERIFY_PINNED_WORK}" 2>/dev/null || { msg "${RED}[!] Rollback resume failed: recorded bundle cleanup could not remove the retained bundle: ${ABOX_VERIFY_PINNED_WORK}${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; ABOX_DEPLOY_TX_RESUMING=0; return 1; }
+        fi
+        ABOX_VERIFY_PINNED_WORK=''
+        ABOX_DEPLOY_TX_TARGETS=''
+        ABOX_DEPLOY_TX_REASON=''
+        ABOX_DEPLOY_TX_BACKUP=''
+        ABOX_DEPLOY_TX_TMP=''
+        ABOX_DEPLOY_TX_BACKUP_DIR=''
+        ABOX_DEPLOY_TX_KEY_FILE=''
+        ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
+        ABOX_DEPLOY_TX_OWNER=''
+        ABOX_DEPLOY_TX_RESUMING=0
+        standalone_preserve_cleanup
+        _tx_clear_services_state_snapshot
+        printf '%s\n' 'rollback: complete' >> "$state" 2>/dev/null || true
+        return 0
+    fi
     # GPT re-review (R1-21d gap): the cleanup-only dispatches below
     # compare live files against the REUSED pin without consulting its
     # sidecars, so a pin rebuilt since the first attempt (flipped bytes,
@@ -37298,8 +37349,8 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
-    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
-    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    # (abort_stage / last_stage were read above, before the R-G a05-N4
+    # fast path; the state file is unchanged since, so reuse them.)
     if [[ "$last_stage" == restored ]] || [[ "$abort_stage" == bundle-cleanup || "$abort_stage" == tx-tmp-cleanup || "$abort_stage" == ephemeral-cleanup ]]; then
         _tx_resume_cleanup_only "${ABOX_VERIFY_PINNED_WORK:-}" "$pinned_archive"
         _rrc=$?
@@ -37580,8 +37631,15 @@ deployment_transaction_rollback_inner() {
     # A failure here still records 'bundle-cleanup' and returns 1,
     # but the earlier cleanups are already done, so the retry only
     # has the bundle deletion left to do.
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    # R-G a05-N4: record bundle-cleaned BEFORE deleting the bundle.
+    # The old order (rm first, record after) left a crash window in
+    # which the pin was gone but no stage recorded it, so a resume's
+    # pin re-verification failed and the resume refused forever.
+    # A stage written first also means a crash between the record and
+    # the rm leaves the pin in place, where re-verification still
+    # passes and the resume's cleanup-only path re-attempts the rm.
     printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
     ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''
@@ -44586,13 +44644,23 @@ _routing_commit_applied_and_restart() {
     # this commit only knows this core's pre-merge rules.
     local _old_abs_xray='[]' _old_abs_sb='[]' _pre_xray='[]' _pre_sb='[]' _new_abs='[]'
     if [[ -f "$applied_file" ]]; then
-        _old_abs_xray=$(jq -c 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
-        _old_abs_sb=$(jq -c 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+        # R-G a07-N7: no `// []` here: it would coerce an explicit
+        # `false` (or any other non-null scalar) to [], silently
+        # dropping absorbed history. Only null/missing defaults to
+        # []; anything else is passed through, and the commit jq's
+        # map() below fails on a non-array (fail closed, record kept).
+        _old_abs_xray=$(jq -c 'if type == "object" then (.absorbed_xray | if . == null then [] else . end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+        _old_abs_sb=$(jq -c 'if type == "object" then (.absorbed_singbox | if . == null then [] else . end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
     fi
     if [[ -f "$live_bak" ]]; then
+        # R-G a06-N4: live_bak is a raw cp of the live JSONC config, so
+        # read it through jsonc_strip_comments (the same pattern the
+        # merge pre-pass uses for the live config, L-01 $_jq_cfg read):
+        # raw jq on a commented file fails and the || printf '[]'
+        # fallback then drops every old absorbed rule.
         case "$core" in
-            xray) _pre_xray=$(jq -c '.routing.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
-            sing-box) _pre_sb=$(jq -c '.route.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
+            xray) _pre_xray=$(jsonc_strip_comments "$live_bak" 2>/dev/null | jq -c '.routing.rules // []' 2>/dev/null || printf '[]') ;;
+            sing-box) _pre_sb=$(jsonc_strip_comments "$live_bak" 2>/dev/null | jq -c '.route.rules // []' 2>/dev/null || printf '[]') ;;
         esac
     fi
     if [[ -n "${6:-}" && -f "$6" ]]; then
@@ -44604,7 +44672,14 @@ _routing_commit_applied_and_restart() {
     # point with no record file and later rule deletions cannot
     # retire the still-live rules. Failure routes to the
     # existing rollback below.
-    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --argjson oldx "$_old_abs_xray" --argjson oldsb "$_old_abs_sb" --argjson newabs "$_new_abs" --argjson prex "$_pre_xray" --argjson presb "$_pre_sb" '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
+    # R-G a06-N3: the rule JSONs below used to travel on the jq argv
+    # (--argjson prex/presb/oldx/oldsb/newabs), where a large rule set
+    # hit E2BIG (single-arg limit 128 KiB) and jq never started, so
+    # the commit failed. Same defect class as G-N10 (R-A leg). Pass
+    # them via --rawfile file descriptors instead and fromjson inside
+    # jq, so the argv carries only /dev/fd paths (cf. the --rawfile
+    # <(printf ...) precedent elsewhere in this file).
+    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --rawfile oldx_j <(printf '%s' "$_old_abs_xray") --rawfile oldsb_j <(printf '%s' "$_old_abs_sb") --rawfile newabs_j <(printf '%s' "$_new_abs") --rawfile prex_j <(printf '%s' "$_pre_xray") --rawfile presb_j <(printf '%s' "$_pre_sb") '(($oldx_j | fromjson) as $oldx | ($oldsb_j | fromjson) as $oldsb | ($newabs_j | fromjson) as $newabs | ($prex_j | fromjson) as $prex | ($presb_j | fromjson) as $presb | {outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)})' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
         :
     else
         rm -f "$atmp"
@@ -44730,15 +44805,18 @@ routing_apply_live() {
         # fails the apply like a syntax error: live config and the
         # record stay untouched. Missing/null fields still mean
         # "no history"; non-string array members are still filtered.
-        if ! prev_applied=$(jq -c -e 'if type == "array" then map(select(type == "string")) elif type == "object" then ((.outbounds // []) | if type == "array" then map(select(type == "string")) else error("applied .outbounds is not an array") end) else error("applied record is not an array or object") end' "$applied_src" 2>/dev/null); then
+        # R-G a07-N7: the default is null-only (`if . == null`), never
+        # `// []`: an explicit `false` is not "no history" and must
+        # error like any other non-array instead of silently becoming [].
+        if ! prev_applied=$(jq -c -e 'if type == "array" then map(select(type == "string")) elif type == "object" then ((.outbounds | if . == null then [] elif type == "array" then map(select(type == "string")) else error("applied .outbounds is not an array") end)) else error("applied record is not an array or object") end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! prev_rules_xray=$(jq -c -e 'if type == "object" then ((.rules_xray // []) | if type == "array" then . else error("applied .rules_xray is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! prev_rules_xray=$(jq -c -e 'if type == "object" then ((.rules_xray | if . == null then [] elif type == "array" then . else error("applied .rules_xray is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! prev_rules_singbox=$(jq -c -e 'if type == "object" then ((.rules_singbox // []) | if type == "array" then . else error("applied .rules_singbox is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! prev_rules_singbox=$(jq -c -e 'if type == "object" then ((.rules_singbox | if . == null then [] elif type == "array" then . else error("applied .rules_singbox is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
@@ -44748,11 +44826,11 @@ routing_apply_live() {
         # to a state rule -- is never retired as managed. Same
         # R33-02 type discipline as the fields above: a non-array
         # fails the apply instead of silently dropping history.
-        if ! absorbed_xray=$(jq -c -e 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else error("applied .absorbed_xray is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! absorbed_xray=$(jq -c -e 'if type == "object" then ((.absorbed_xray | if . == null then [] elif type == "array" then . else error("applied .absorbed_xray is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! absorbed_singbox=$(jq -c -e 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else error("applied .absorbed_singbox is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! absorbed_singbox=$(jq -c -e 'if type == "object" then ((.absorbed_singbox | if . == null then [] elif type == "array" then . else error("applied .absorbed_singbox is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
@@ -52202,6 +52280,15 @@ _hy2hop_ipt_expected_jumps() {
     done
 }
 
+# R-G a08-N7: strip `--comment "..."` segments from iptables -S text,
+# so comment text is never read as a -j/-g/--goto reference. Reads
+# stdin, prints stripped text. A comment body may contain an escaped
+# quote (\"), handled by the ([^"\\]|\\.)* body; an unterminated quote
+# simply leaves the text in place (fail closed: the old behaviour).
+_hy2hop_ipt_strip_comments() {
+    sed -E 's/--comment[[:space:]]+"([^"\\]|\\.)*"//g'
+}
+
 # Status of one iptables chain + its jumps, from a `-t nat -S`
 # listing text ($1), binary name ($2) and chain ($3).
 # Prints absent|match|empty|dangling|mismatch. rc 0 = inspected.
@@ -52213,7 +52300,7 @@ _hy2hop_ipt_expected_jumps() {
 # any non-expected jump, or a partially-present expected set is
 # mismatch and must never be deleted.
 _hy2hop_ipt_chain_status() {
-    local _listing="$1" _bin="$2" _chain="$3" _line='' _norm='' _exp=''
+    local _listing="$1" _bin="$2" _chain="$3" _line='' _norm='' _exp='' _stripped=''
     local _has_chain=0 _chain_rules='' _jumps='' _n_chain=0 _n_jump=0
     local _expected_target='' _expected_jumps=''
     _expected_target=$(_hy2hop_ipt_expected_target "$_bin" "$_chain")
@@ -52231,7 +52318,11 @@ _hy2hop_ipt_chain_status() {
         # flushed the chain while it was still referenced. Any of the
         # three forms is collected as a jump and compared against the
         # expected set, so a foreign goto jump is `mismatch`.
-        elif [[ " $_line " == *' -j '"$_chain"' '* || " $_line " == *' -j '"$_chain" || " $_line " == *' -g '"$_chain"' '* || " $_line " == *' -g '"$_chain" || " $_line " == *' --goto '"$_chain"' '* || " $_line " == *' --goto '"$_chain" ]]; then
+        # R-G a08-N7: test the comment-stripped line: a --comment value
+        # merely MENTIONING '-g CHAIN' is not a goto reference. The
+        # original line is still what gets normalized/recorded below.
+        _stripped=$(_hy2hop_ipt_strip_comments <<< "$_line")
+        elif [[ " $_stripped " == *' -j '"$_chain"' '* || " $_stripped " == *' -j '"$_chain" || " $_stripped " == *' -g '"$_chain"' '* || " $_stripped " == *' -g '"$_chain" || " $_stripped " == *' --goto '"$_chain"' '* || " $_stripped " == *' --goto '"$_chain" ]]; then
             _norm=$(_hy2hop_ipt_norm_line "$_line") || { printf 'mismatch\n'; return 0; }
             _jumps+="$_norm"$'\n'; _n_jump=$(( _n_jump + 1 ))
         fi
@@ -52283,7 +52374,11 @@ _hy2hop_ipt_delete_chain() {
         # jump is never created by A-Box, so it is foreign and must
         # not be deleted -- the reference guard below refuses the
         # flush while any such jump remains instead.
-        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if ($i == "-j" && $(i+1) == ch) { print; exit } }')
+        # R-G a08-N7: scan a comment-stripped copy (gsub on `line`) so
+        # a `--comment "..."` value merely mentioning '-j CHAIN' is not
+        # read as a jump; `print` still emits the ORIGINAL line, so a
+        # real jump is deleted with its exact spec (comment included).
+        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
         read -r -a _argv <<< "$_line" || return 1
@@ -52295,7 +52390,21 @@ _hy2hop_ipt_delete_chain() {
     # --goto as well as -j. Any remaining jump of any form means the
     # chain is still referenced: return 1 BEFORE flushing, so a failed
     # -X can never leave a destroyed-but-present chain.
-    if printf '%s\n' "$_listing" | awk -v ch="$_chain" '$1 == "-A" { for (i=2; i<=NF; i++) if (($i == "-j" || $i == "-g" || $i == "--goto") && $(i+1) == ch) { found=1 } } END { exit !found }'; then
+    # R-G a08-N5: distinguish the guard awk's exit codes. 0 = a jump to
+    # the chain remains (refuse, as before); 1 = no reference (go on to
+    # -F/-X); anything else (awk killed, program error) is UNKNOWN, not
+    # "no reference": refuse the flush and report it instead of
+    # treating an error like an all-clear.
+    # R-G a08-N7: scan a comment-stripped copy (gsub on `line`) so a
+    # `--comment "..."` value merely mentioning '-g CHAIN' is not read
+    # as a reference.
+    local _awk_rc=0
+    printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/--comment[[:space:]]+"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if ((_f[i] == "-j" || _f[i] == "-g" || _f[i] == "--goto") && _f[i+1] == ch) { found=1 } } END { exit !found }'; _awk_rc=${PIPESTATUS[1]}
+    if (( _awk_rc == 0 )); then
+        return 1
+    fi
+    if (( _awk_rc != 1 )); then
+        msg "${RED}[!] Cannot verify ${_bin} hop chain ${_chain} has no remaining references (reference check failed, rc=${_awk_rc}); refusing to flush.${NC}" >&2
         return 1
     fi
     if printf '%s\n' "$_listing" | grep -qx -- "-N $_chain"; then

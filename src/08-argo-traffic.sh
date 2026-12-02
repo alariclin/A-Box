@@ -2941,13 +2941,23 @@ _routing_commit_applied_and_restart() {
     # this commit only knows this core's pre-merge rules.
     local _old_abs_xray='[]' _old_abs_sb='[]' _pre_xray='[]' _pre_sb='[]' _new_abs='[]'
     if [[ -f "$applied_file" ]]; then
-        _old_abs_xray=$(jq -c 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
-        _old_abs_sb=$(jq -c 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else [] end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+        # R-G a07-N7: no `// []` here: it would coerce an explicit
+        # `false` (or any other non-null scalar) to [], silently
+        # dropping absorbed history. Only null/missing defaults to
+        # []; anything else is passed through, and the commit jq's
+        # map() below fails on a non-array (fail closed, record kept).
+        _old_abs_xray=$(jq -c 'if type == "object" then (.absorbed_xray | if . == null then [] else . end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
+        _old_abs_sb=$(jq -c 'if type == "object" then (.absorbed_singbox | if . == null then [] else . end) else [] end' "$applied_file" 2>/dev/null || printf '[]')
     fi
     if [[ -f "$live_bak" ]]; then
+        # R-G a06-N4: live_bak is a raw cp of the live JSONC config, so
+        # read it through jsonc_strip_comments (the same pattern the
+        # merge pre-pass uses for the live config, L-01 $_jq_cfg read):
+        # raw jq on a commented file fails and the || printf '[]'
+        # fallback then drops every old absorbed rule.
         case "$core" in
-            xray) _pre_xray=$(jq -c '.routing.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
-            sing-box) _pre_sb=$(jq -c '.route.rules // []' "$live_bak" 2>/dev/null || printf '[]') ;;
+            xray) _pre_xray=$(jsonc_strip_comments "$live_bak" 2>/dev/null | jq -c '.routing.rules // []' 2>/dev/null || printf '[]') ;;
+            sing-box) _pre_sb=$(jsonc_strip_comments "$live_bak" 2>/dev/null | jq -c '.route.rules // []' 2>/dev/null || printf '[]') ;;
         esac
     fi
     if [[ -n "${6:-}" && -f "$6" ]]; then
@@ -2959,7 +2969,14 @@ _routing_commit_applied_and_restart() {
     # point with no record file and later rule deletions cannot
     # retire the still-live rules. Failure routes to the
     # existing rollback below.
-    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --argjson oldx "$_old_abs_xray" --argjson oldsb "$_old_abs_sb" --argjson newabs "$_new_abs" --argjson prex "$_pre_xray" --argjson presb "$_pre_sb" '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
+    # R-G a06-N3: the rule JSONs below used to travel on the jq argv
+    # (--argjson prex/presb/oldx/oldsb/newabs), where a large rule set
+    # hit E2BIG (single-arg limit 128 KiB) and jq never started, so
+    # the commit failed. Same defect class as G-N10 (R-A leg). Pass
+    # them via --rawfile file descriptors instead and fromjson inside
+    # jq, so the argv carries only /dev/fd paths (cf. the --rawfile
+    # <(printf ...) precedent elsewhere in this file).
+    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --rawfile oldx_j <(printf '%s' "$_old_abs_xray") --rawfile oldsb_j <(printf '%s' "$_old_abs_sb") --rawfile newabs_j <(printf '%s' "$_new_abs") --rawfile prex_j <(printf '%s' "$_pre_xray") --rawfile presb_j <(printf '%s' "$_pre_sb") '(($oldx_j | fromjson) as $oldx | ($oldsb_j | fromjson) as $oldsb | ($newabs_j | fromjson) as $newabs | ($prex_j | fromjson) as $prex | ($presb_j | fromjson) as $presb | {outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)})' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
         :
     else
         rm -f "$atmp"
@@ -3085,15 +3102,18 @@ routing_apply_live() {
         # fails the apply like a syntax error: live config and the
         # record stay untouched. Missing/null fields still mean
         # "no history"; non-string array members are still filtered.
-        if ! prev_applied=$(jq -c -e 'if type == "array" then map(select(type == "string")) elif type == "object" then ((.outbounds // []) | if type == "array" then map(select(type == "string")) else error("applied .outbounds is not an array") end) else error("applied record is not an array or object") end' "$applied_src" 2>/dev/null); then
+        # R-G a07-N7: the default is null-only (`if . == null`), never
+        # `// []`: an explicit `false` is not "no history" and must
+        # error like any other non-array instead of silently becoming [].
+        if ! prev_applied=$(jq -c -e 'if type == "array" then map(select(type == "string")) elif type == "object" then ((.outbounds | if . == null then [] elif type == "array" then map(select(type == "string")) else error("applied .outbounds is not an array") end)) else error("applied record is not an array or object") end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! prev_rules_xray=$(jq -c -e 'if type == "object" then ((.rules_xray // []) | if type == "array" then . else error("applied .rules_xray is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! prev_rules_xray=$(jq -c -e 'if type == "object" then ((.rules_xray | if . == null then [] elif type == "array" then . else error("applied .rules_xray is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! prev_rules_singbox=$(jq -c -e 'if type == "object" then ((.rules_singbox // []) | if type == "array" then . else error("applied .rules_singbox is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! prev_rules_singbox=$(jq -c -e 'if type == "object" then ((.rules_singbox | if . == null then [] elif type == "array" then . else error("applied .rules_singbox is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
@@ -3103,11 +3123,11 @@ routing_apply_live() {
         # to a state rule -- is never retired as managed. Same
         # R33-02 type discipline as the fields above: a non-array
         # fails the apply instead of silently dropping history.
-        if ! absorbed_xray=$(jq -c -e 'if type == "object" then ((.absorbed_xray // []) | if type == "array" then . else error("applied .absorbed_xray is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! absorbed_xray=$(jq -c -e 'if type == "object" then ((.absorbed_xray | if . == null then [] elif type == "array" then . else error("applied .absorbed_xray is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi
-        if ! absorbed_singbox=$(jq -c -e 'if type == "object" then ((.absorbed_singbox // []) | if type == "array" then . else error("applied .absorbed_singbox is not an array") end) else [] end' "$applied_src" 2>/dev/null); then
+        if ! absorbed_singbox=$(jq -c -e 'if type == "object" then ((.absorbed_singbox | if . == null then [] elif type == "array" then . else error("applied .absorbed_singbox is not an array") end)) else [] end' "$applied_src" 2>/dev/null); then
             msg "${RED}[!] $(tr_msg warp_applied_corrupt)${NC}"
             return 1
         fi

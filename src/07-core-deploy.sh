@@ -3404,7 +3404,13 @@ EOF_SVC
         # dead links until menu E. Best-effort (see helper): the deploy
         # already committed, so an export failure warns but must not fail it.
         refresh_subscription_after_deploy || true
-        view_config deploy
+        # R-G a05-N5: the display must never fail the deploy. This is
+        # the last command of the NORMAL tail, so a bare `view_config
+        # deploy` would report its rc (and view_config has die paths
+        # in load_abox_env / write_env) as the deployment rc even
+        # though the deployment already committed. A display failure
+        # still prints its own error; it only stops being fatal here.
+        view_config deploy || true
     fi
 }
 
@@ -3842,51 +3848,59 @@ rollback_restart_services_from_backup() {
     # instead. The wrapper's fallback runs after an inner failure
     # that may be a pre-verify failure, so it passes 0; the inner
     # retry and resume paths verified the pin first and pass 1.
-    local backup="${1:-}" trusted="${2:-0}" work state rc=0
-    [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-    work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
-    # N6: do not gate on tar's exit code. A damaged compressed stream
-    # can still yield an intact meta/services.state (tar reports the
-    # gzip CRC error only at the end of the stream, rc=2); the state
-    # file's presence is the gate, not tar's rc. The state must also
-    # pass validate_services_state_file: the strict restore validates
-    # too, but the fallback below parses loosely and would otherwise
-    # start a service from a corrupt/truncated state line.
-    tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-    # G4-03: the archive state is used ONLY when the caller verified
-    # this archive ($2 == 1). Otherwise the extracted state -- however
-    # format-valid -- is ignored and the N6-A snapshot fallback below
-    # decides, so an unverified archive can never start services.
-    if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
-        state="$work/meta/services.state"
-        if restore_managed_service_state "$state"; then
-            rc=0
-        else
-            rc=$?
-            # SYD-B2 E13/E14: strict restore failed; still bring back
-            # whatever the snapshot marks active, best-effort, so a
-            # failed deployment never leaves services down.
-            _rollback_start_snapshot_services "$state" || true
+    local backup="${1:-}" trusted="${2:-0}" work='' state rc=0
+    # R-G a05-N3: a missing archive must not block the N6-A snapshot
+    # fallback below. The snapshot was extracted and validated at
+    # transaction begin, independent of the archive, so the old gate
+    # (missing archive -> return 1 up front) defeated the fallback's
+    # purpose. Only when NEITHER the archive NOR the snapshot can
+    # restart services does this return 1 (at the end).
+    if [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]]; then
+        work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
+        # N6: do not gate on tar's exit code. A damaged compressed stream
+        # can still yield an intact meta/services.state (tar reports the
+        # gzip CRC error only at the end of the stream, rc=2); the state
+        # file's presence is the gate, not tar's rc. The state must also
+        # pass validate_services_state_file: the strict restore validates
+        # too, but the fallback below parses loosely and would otherwise
+        # start a service from a corrupt/truncated state line.
+        tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
+        # G4-03: the archive state is used ONLY when the caller verified
+        # this archive ($2 == 1). Otherwise the extracted state -- however
+        # format-valid -- is ignored and the N6-A snapshot fallback below
+        # decides, so an unverified archive can never start services.
+        if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
+            state="$work/meta/services.state"
+            if restore_managed_service_state "$state"; then
+                rc=0
+            else
+                rc=$?
+                # SYD-B2 E13/E14: strict restore failed; still bring back
+                # whatever the snapshot marks active, best-effort, so a
+                # failed deployment never leaves services down.
+                _rollback_start_snapshot_services "$state" || true
+            fi
+            rm -rf -- "$work"
+            return $rc
         fi
-        rm -rf -- "$work"
-        return $rc
     fi
     # N6-A: the archive's state could not be recovered (S2: gzip damage
-    # before the state member, or a corrupt in-archive state). Fall back
-    # to the pre-deployment snapshot taken at transaction begin.
+    # before the state member, a corrupt in-archive state, or no
+    # archive at all). Fall back to the pre-deployment snapshot taken
+    # at transaction begin.
     # Restart-only: _rollback_start_snapshot_services only starts
     # services the snapshot marks active=1, never restores files, and
     # the snapshot itself must pass validate_services_state_file, so a
-    # corrupt/truncated snapshot starts nothing. The archive file must
-    # still exist (gate above): a missing archive fails closed.
+    # corrupt/truncated snapshot starts nothing. Only when the snapshot
+    # is missing or invalid too does this fail (return 1 below).
     if [[ -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" && ! -L "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" ]] \
         && validate_services_state_file "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
         msg "[!] Rollback fallback: archive state unrecoverable; restarting services from the pre-deployment snapshot."
         _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" || true
-        rm -rf -- "$work"
+        [[ -n "$work" ]] && rm -rf -- "$work"
         return 0
     fi
-    rm -rf -- "$work"
+    [[ -n "$work" ]] && rm -rf -- "$work"
     return 1
 }
 
@@ -4229,6 +4243,10 @@ _tx_resume_cleanup_only() {
     # deployment_transaction_rollback_inner): a cleanup failure
     # above must leave the pin in place so the serial retry can
     # still establish its context and re-attempt the cleanup.
+    # R-G a05-N4: record bundle-cleaned BEFORE the rm (same crash
+    # window as the inner function: rm first, record after, strands
+    # a resume whose pin re-verification then fails on the gone pin).
+    printf 'stage: bundle-cleaned\n' >> "$_state" 2>/dev/null || true
     rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
     ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
@@ -4364,6 +4382,39 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
+    # R-G a05-N4: a recorded 'stage: bundle-cleaned' means the restore
+    # already completed AND the bundle cleanup was recorded as done, so
+    # the pin is EXPECTED to be gone and re-verifying it below would
+    # refuse a resume that has nothing left to verify. (With the
+    # stage-first order, a crash after the record but before the rm
+    # leaves the pin in place; re-attempting the rm here covers that
+    # too.) Only when no 'bundle-cleanup' abort was recorded: an rm
+    # failure records that abort-stage, and then the pin is still
+    # present and must go through the normal reverify + cleanup-only
+    # dispatch below instead of this fast path. 'stage: restored'
+    # must also be present: bundle-cleaned is only ever written after
+    # it, so its absence means a state file that cannot be trusted.
+    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
+    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    if [[ "$last_stage" == bundle-cleaned && "$abort_stage" != bundle-cleanup ]] && grep -qxF 'stage: restored' "$state" 2>/dev/null; then
+        if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
+            rm -rf -- "${ABOX_VERIFY_PINNED_WORK}" 2>/dev/null || { msg "${RED}[!] Rollback resume failed: recorded bundle cleanup could not remove the retained bundle: ${ABOX_VERIFY_PINNED_WORK}${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; ABOX_DEPLOY_TX_RESUMING=0; return 1; }
+        fi
+        ABOX_VERIFY_PINNED_WORK=''
+        ABOX_DEPLOY_TX_TARGETS=''
+        ABOX_DEPLOY_TX_REASON=''
+        ABOX_DEPLOY_TX_BACKUP=''
+        ABOX_DEPLOY_TX_TMP=''
+        ABOX_DEPLOY_TX_BACKUP_DIR=''
+        ABOX_DEPLOY_TX_KEY_FILE=''
+        ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
+        ABOX_DEPLOY_TX_OWNER=''
+        ABOX_DEPLOY_TX_RESUMING=0
+        standalone_preserve_cleanup
+        _tx_clear_services_state_snapshot
+        printf '%s\n' 'rollback: complete' >> "$state" 2>/dev/null || true
+        return 0
+    fi
     # GPT re-review (R1-21d gap): the cleanup-only dispatches below
     # compare live files against the REUSED pin without consulting its
     # sidecars, so a pin rebuilt since the first attempt (flipped bytes,
@@ -4378,8 +4429,8 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
-    abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
-    last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
+    # (abort_stage / last_stage were read above, before the R-G a05-N4
+    # fast path; the state file is unchanged since, so reuse them.)
     if [[ "$last_stage" == restored ]] || [[ "$abort_stage" == bundle-cleanup || "$abort_stage" == tx-tmp-cleanup || "$abort_stage" == ephemeral-cleanup ]]; then
         _tx_resume_cleanup_only "${ABOX_VERIFY_PINNED_WORK:-}" "$pinned_archive"
         _rrc=$?
@@ -4660,8 +4711,15 @@ deployment_transaction_rollback_inner() {
     # A failure here still records 'bundle-cleanup' and returns 1,
     # but the earlier cleanups are already done, so the retry only
     # has the bundle deletion left to do.
-    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
+    # R-G a05-N4: record bundle-cleaned BEFORE deleting the bundle.
+    # The old order (rm first, record after) left a crash window in
+    # which the pin was gone but no stage recorded it, so a resume's
+    # pin re-verification failed and the resume refused forever.
+    # A stage written first also means a crash between the record and
+    # the rm leaves the pin in place, where re-verification still
+    # passes and the resume's cleanup-only path re-attempts the rm.
     printf 'stage: bundle-cleaned\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    rm -rf -- "$_pinned_dir" || { msg "${RED}[!] Prior state restored, but retained-bundle cleanup failed: $_pinned_dir${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; return 1; }
     ABOX_VERIFY_PINNED_WORK=''
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''

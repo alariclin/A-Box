@@ -61816,7 +61816,17 @@ timezone_apply_with_rollback() {
             # (and keep the directory) instead of treating the
             # rollback point as restored.
             if ! mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null; then
-                msg "${RED}Timezone rollback failed; previous rollback point kept at $_rb_aside (move it back to $ABOX_DIR/.tz-rollback manually)${NC}"
+                # q10-N6: the manual-recovery hint was hard-coded
+                # English; same inline ABOX_LANG case block as the
+                # other messages in this function.
+                case "${ABOX_LANG:-zh}" in
+                    en) msg "${RED}Timezone rollback failed; previous rollback point kept at $_rb_aside (move it back to $ABOX_DIR/.tz-rollback manually)${NC}" ;;
+                    ru) msg "${RED}Не удалось выполнить откат часового пояса; предыдущая точка отката сохранена в $_rb_aside (верните её в $ABOX_DIR/.tz-rollback вручную)${NC}" ;;
+                    fa) msg "${RED}بازگردانی منطقه زمانی شکست خورد؛ نقطه بازگردانی قبلی در $_rb_aside نگه داشته شد (آن را به‌صورت دستی به $ABOX_DIR/.tz-rollback برگردانید)${NC}" ;;
+                    zh-tw) msg "${RED}時區回滾失敗；先前的回滾點保留在 $_rb_aside（請手動移回 $ABOX_DIR/.tz-rollback）${NC}" ;;
+                    ja) msg "${RED}タイムゾーンのロールバックに失敗しました。以前のロールバックポイントは $_rb_aside に残っています（$ABOX_DIR/.tz-rollback に手動で戻してください）${NC}" ;;
+                    *) msg "${RED}时区回滚失败；先前的回滚点保留在 $_rb_aside（请手动移回 $ABOX_DIR/.tz-rollback）${NC}" ;;
+                esac
             fi
         fi
         if ! restore_timezone_snapshot "$snap"; then
@@ -62162,10 +62172,31 @@ _nm_conn_read_snapshot() { # $1=snapshot dir -> prints connection name
 # query failure. Both helpers print the state and return 1 when the
 # state cannot be determined, so the snapshot aborts instead of
 # writing an executable default.
-_dns_probe_enabled() { # $1=unit -> prints raw is-enabled output
-    local _out=''
+# q10-N1 (audit-20261201): the enabled probe must tell "unit not
+# installed" apart from "query failed". Both used to yield empty
+# output and rc 1, so snapshot_dns_state aborted on either and a host
+# without the optional dnscrypt-proxy unit could never snapshot. The
+# probe now returns rc 2 when the unit is absent (an offline
+# list-unit-files existence check answers that even with no bus) and
+# rc 1 only for a genuine query failure; callers record `disabled`
+# for rc 2 and abort for rc 1.
+_dns_probe_enabled() { # $1=unit -> prints raw is-enabled output; rc 0 ok, rc 2 unit not installed, rc 1 query failure
+    local _out='' _list='' _list_rc=0
     _out=$(systemctl is-enabled "$1" 2>/dev/null || true)
-    [[ -n "$_out" ]] || return 1
+    [[ -n "$_out" ]] || {
+        # Empty output: the unit may not exist, or the query itself
+        # may have failed. list-unit-files is an offline operation,
+        # so it answers the existence question even with no bus. A
+        # filtered listing exits 1 when the unit does not exist, so
+        # the rc alone cannot distinguish either; match the unit name
+        # exactly (bare, .service, .socket) in the listing output.
+        _list=$(systemctl list-unit-files --no-legend --no-pager "$1*" 2>/dev/null) || _list_rc=$?
+        if awk -v u="$1" '$1 == u || $1 == u ".service" || $1 == u ".socket" { found=1 } END { exit !found }' <<< "$_list"; then
+            return 1
+        fi
+        (( _list_rc == 0 || _list_rc == 1 )) || return 1
+        return 2
+    }
     printf '%s' "$_out"
 }
 _dns_probe_active() { # $1=unit -> prints active|inactive
@@ -62179,7 +62210,7 @@ _dns_probe_active() { # $1=unit -> prints active|inactive
 }
 
 snapshot_dns_state() {
-    local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode=''
+    local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode='' _ens_rc=0
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" || return 1
     backend=$(dns_backend_detect) || return 1
@@ -62261,7 +62292,13 @@ snapshot_dns_state() {
         printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
     else printf inactive > "$dir/dnscrypt-service-state"; fi
     if command -v systemctl >/dev/null 2>&1; then
-        _ens=$(_dns_probe_enabled dnscrypt-proxy) || return 1
+        # q10-N1: a missing optional unit (rc 2) is not a query
+        # failure: record disabled and continue the snapshot; only a
+        # genuine query failure (rc 1) aborts it.
+        _ens=''; _ens_rc=0
+        _ens=$(_dns_probe_enabled dnscrypt-proxy) || _ens_rc=$?
+        if (( _ens_rc == 2 )); then _ens='disabled'
+        elif (( _ens_rc != 0 )); then return 1; fi
         printf '%s\n' "$_ens" > "$dir/dnscrypt-service-enabled" || return 1
         # R15-F12-04: a `linked` enablement is a symlink created by
         # `systemctl link`; record its target now, while it still
@@ -62298,7 +62335,12 @@ snapshot_dns_state() {
     # (inplay is kept: dns_disable_doh still reads it as the
     # ownership proof); restore applies both below.
     if command -v systemctl >/dev/null 2>&1; then
-        _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || return 1
+        # q10-N1: see the service block above -- a missing optional
+        # socket unit records disabled instead of aborting the snapshot.
+        _ens=''; _ens_rc=0
+        _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || _ens_rc=$?
+        if (( _ens_rc == 2 )); then _ens='disabled'
+        elif (( _ens_rc != 0 )); then return 1; fi
         printf '%s\n' "$_ens" > "$dir/dnscrypt-socket-enabled" || return 1
         _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
         printf '%s' "$_act" > "$dir/dnscrypt-socket-active" || return 1
@@ -62379,9 +62421,21 @@ nm_reapply_connection() {
 # propagates (return 1, snapshot preserved for retry). The active
 # state is verified after applying it.
 _dns_restore_socket_state() {
-    local dir="$1" _ens='' _act='' _list='' _cur_ens=''
+    local dir="$1" _ens='' _act='' _list='' _cur_ens='' _got_ens=''
     [[ -f "$dir/dnscrypt-socket-enabled" && -f "$dir/dnscrypt-socket-active" ]] || return 0
     command -v systemctl >/dev/null 2>&1 || return 0
+    # q10-N5: an empty snapshot value must fail closed, not compare
+    # equal to an empty live query and skip the enabled-state branch.
+    # Read and validate the snapshot BEFORE the enumeration, so the
+    # absent-unit decision below can see what the snapshot requires
+    # (q10-N3).
+    _ens=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-enabled" 2>/dev/null || true)
+    _act=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-active" 2>/dev/null || true)
+    [[ -n "$_ens" && -n "$_act" ]] || return 1
+    case "$_act" in
+        active|inactive) ;;
+        *) return 1 ;;
+    esac
     # R-N18 (audit-20261201): tell enumeration failure apart from
     # "the unit really does not exist". The old pipeline
     # `list-unit-files ... | grep -q ... || return 0` sent both down
@@ -62390,9 +62444,20 @@ _dns_restore_socket_state() {
     # enumeration's own exit status first; only a successful
     # enumeration that finds no such unit may skip the restore.
     _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null) || return 1
-    printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket' || return 0
-    _ens=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-enabled" 2>/dev/null || true)
-    _act=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-active" 2>/dev/null || true)
+    if ! printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket'; then
+        # q10-N3: a successful enumeration that finds no such unit
+        # may only skip the restore when the snapshot asks for
+        # nothing the missing unit could provide. A snapshot that had
+        # the socket enabled or active cannot be honoured without the
+        # unit, so fail instead of reporting success; disabled +
+        # inactive (or a mask, i.e. deliberately not running) is
+        # already satisfied by the unit being absent.
+        case "$_ens" in
+            enabled|enabled-runtime) return 1 ;;
+        esac
+        [[ "$_act" == active ]] && return 1
+        return 0
+    fi
     # R-N17 (audit-20261201): the snapshot records the raw is-enabled
     # output, but systemd has more legal states than the three this
     # function knew (masked, static, linked, ...). A state that needs
@@ -62404,15 +62469,32 @@ _dns_restore_socket_state() {
     # other unproducible states still fail loudly when a change is
     # actually owed, since there is no operation that creates them).
     _cur_ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
+    # q10-N5: an empty live query means the enabled state is unknown;
+    # it must not compare equal to anything (in particular not to an
+    # empty snapshot value, already rejected above).
+    [[ -n "$_cur_ens" ]] || return 1
     if [[ "$_cur_ens" != "$_ens" ]]; then
         case "$_ens" in
             enabled) systemctl enable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
             disabled) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
             enabled-runtime) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; systemctl enable --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
             masked) systemctl mask dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
-            masked-runtime) systemctl mask --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            # q10-N2: a persistent mask survives `mask --runtime`, so
+            # a masked-runtime target on a persistently masked socket
+            # needs the persistent mask removed first; without the
+            # unmask the socket stays `masked` while restore reports
+            # success.
+            masked-runtime)
+                if [[ "$_cur_ens" == masked ]]; then systemctl unmask dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; fi
+                systemctl mask --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
             *) return 1 ;;
         esac
+        # q10-N2: verify the enabled state actually landed. A
+        # mask/enable that silently left the old state behind (e.g. a
+        # persistent mask surviving a runtime mask) must fail instead
+        # of reporting the snapshot restored.
+        _got_ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
+        [[ "$_got_ens" == "$_ens" ]] || return 1
     fi
     case "$_act" in
         active) systemctl start dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
@@ -63323,7 +63405,7 @@ _resolved_dns_probe_any() {
 }
 
 resolved_global_dns_check() {
-    local expected="$1" policy="${2:-strict}" dot_host="${3:-}" line='' tok='' got='' dline='' _dom_out='' _lline='' _ltoks='' _fail_domains='' _ctok=''
+    local expected="$1" policy="${2:-strict}" dot_host="${3:-}" line='' tok='' got='' dline='' _dom_out='' _lline='' _ltoks='' _fail_domains='' _ctok='' _left_sorted='' _right_sorted=''
     local -a exp=() gottok=() norm_exp=() norm_got=()
     # OBS-S1-06: record WHY the check failed so the caller can say it.
     # The verdict itself is unchanged (still fail-closed, F06/R11-15);
@@ -63352,7 +63434,15 @@ resolved_global_dns_check() {
     # has no # suffix.
     for tok in "${exp[@]}"; do _ctok=$(_resolved_dns_canon_token "$tok"); [[ -n "$dot_host" ]] && _ctok="${_ctok}#${dot_host}"; norm_exp+=("$_ctok"); done
     for tok in "${gottok[@]}"; do norm_got+=("$(_resolved_dns_canon_token "$tok")"); done
-    [[ "$(printf '%s\n' "${norm_exp[@]}" | sort -u | tr '\n' ' ')" == "$(printf '%s\n' "${norm_got[@]}" | sort -u | tr '\n' ' ')" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
+    # q10-N4: the old comparison checked only the sorted-output
+    # strings and never the sort exit status, so a sort failure on
+    # both sides collapsed two different endpoint sets to identical
+    # empty strings and compared equal. sort is now the last command
+    # of its pipeline, so the assignment's exit status is sort's own;
+    # any sort failure fails closed instead of comparing empties.
+    _left_sorted=$(printf '%s\n' "${norm_exp[@]}" | LC_ALL=C sort -u) || { RESOLVED_DNS_CHECK_FAIL='dns_sort_failed'; return 1; }
+    _right_sorted=$(printf '%s\n' "${norm_got[@]}" | LC_ALL=C sort -u) || { RESOLVED_DNS_CHECK_FAIL='dns_sort_failed'; return 1; }
+    [[ "${_left_sorted//$'\n'/ }" == "${_right_sorted//$'\n'/ }" ]] || { RESOLVED_DNS_CHECK_FAIL='dns_mismatch'; return 1; }
     # r10b-N8 (audit-20261201): liveness-probe ONLY after the actual
     # set is verified to equal the expected set. The old order probed
     # the actual endpoints first, sending probe traffic to endpoints

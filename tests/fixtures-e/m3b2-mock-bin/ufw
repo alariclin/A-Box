@@ -8,6 +8,10 @@ set -u
 D="${UFW_DIR:?UFW_DIR unset}"
 R="$D/rules.txt"; : >> "$R"
 printf 'UFW:%s\n' "$*" >> "$D/calls.log"
+# FU2-Q3-8: book every MUTATION call separately (parsed from the
+# arguments), so a no-mutation check can assert the log is empty
+# instead of grepping the full call log for a named mutation.
+if [[ "${1:-}" == allow || "${1:-}" == --force ]]; then printf 'UFW:%s\n' "$*" >> "$D/mutations.log"; fi
 render() { # render [numbered]
     local _n=0 _spec _proto _is6 _act _com
     printf 'Status: %s\n' "${UFW_STATUS:-active}"

@@ -165,8 +165,8 @@ fw_mock_init() { # fw_mock_init [v4policy] [v6policy]
     printf '0\n' > "$FW_MOCK_DIR/restore-count"
     rm -rf "$FW_MOCK_DIR/restore-inputs"; mkdir -p "$FW_MOCK_DIR/restore-inputs"
 }
-ufw_mock_init() { : > "$UFW_DIR/rules.txt"; : > "$UFW_DIR/calls.log"; rm -f "$UFW_DIR/numbered-count"; }
-fwd_mock_init() { rm -f "$FW_DIR"/*.runtime "$FW_DIR"/*.permanent "$FW_DIR/query-count"; : > "$FW_DIR/calls.log"; }
+ufw_mock_init() { : > "$UFW_DIR/rules.txt"; : > "$UFW_DIR/calls.log"; : > "$UFW_DIR/mutations.log"; rm -f "$UFW_DIR/numbered-count"; }
+fwd_mock_init() { rm -f "$FW_DIR"/*.runtime "$FW_DIR"/*.permanent "$FW_DIR/query-count"; : > "$FW_DIR/calls.log"; : > "$FW_DIR/mutations.log"; }
 fw_rule() { # fw_rule <v4|v6> <rule-line> : append a -A line to the filter state
     if [[ "$1" == v6 ]]; then printf '%s\n' "$2" >> "$FW_MOCK_DIR/v6filter.txt"; else printf '%s\n' "$2" >> "$FW_MOCK_DIR/v4filter.txt"; fi
 }

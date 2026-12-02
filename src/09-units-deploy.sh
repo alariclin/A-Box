@@ -186,8 +186,12 @@ restore_vnstat_runtime_state() {
 
 # FINAL-AUDIT fix: undo a vnstat installation performed by the current
 # transaction. Stops and disables the service; removes the package ONLY if
-# the transaction installed it (pre.vnstat.binary == 0). Never removes a
-# package that pre-existed, as other tools may depend on it.
+# this transaction installed it, proven by the marker file
+# vnstat.installed_by_txn written by ensure_vnstat_runtime right after
+# its own successful install (R-N30). Never removes a package that
+# pre-existed, as other tools may depend on it -- and never one an admin
+# installed in the transaction window, which pre.vnstat.binary == 0
+# cannot distinguish from this transaction's own install.
 rollback_newly_installed_vnstat() {
     local tx_dir="$1" svc_name="" _rc=0
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -211,10 +215,10 @@ rollback_newly_installed_vnstat() {
     else
         return 0
     fi
-    # Only uninstall the package if this transaction installed it.
-    local pre_binary=1
-    [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r pre_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || pre_binary=1
-    if [[ "$pre_binary" == 0 ]]; then
+    # Only uninstall the package if this transaction installed it, as
+    # proven by the marker file (R-N30). pre.vnstat.binary == 0 only
+    # proves the binary was absent at pre time, not who installed it.
+    if [[ -f "$tx_dir/vnstat.installed_by_txn" ]]; then
         remove_optional_package vnstat 2>/dev/null || _rc=1
     fi
     return "$_rc"
@@ -481,22 +485,24 @@ traffic_quota_transaction_rollback() {
         elif [[ "$vnstat_state" == absent ]]; then
             # FINAL-AUDIT: pre-state was absent. If the transaction installed
             # vnstat, undo the installation: stop/disable the service, and
-            # uninstall the package only if this transaction installed it
-            # (pre.vnstat.binary == 0).
+            # uninstall the package only if this transaction installed it.
             # Audit 20261201 G6-10: the old gate fired only when
             # post.vnstat showed a present unit -- but the capture prints
             # `absent` whenever no unit is registered, even when the
             # package IS installed, so a transaction that installed the
             # package without a unit ever registering left the package
-            # behind. pre.vnstat.binary == 0 is itself proof this
-            # transaction installed it, so it fires the cleanup even when
-            # post.vnstat is absent (or was never captured -- see G6-5).
-            # The helper re-checks the binary flag before uninstalling,
-            # so a pre-existing package is never removed.
-            local _post_vnstat="" _pre_vnstat_binary=1
-            [[ -s "$tx_dir/post.vnstat" ]] && IFS= read -r _post_vnstat < "$tx_dir/post.vnstat" 2>/dev/null || true
-            [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || _pre_vnstat_binary=1
-            if [[ ( -n "$_post_vnstat" && "$_post_vnstat" != absent ) || "$_pre_vnstat_binary" == 0 ]]; then
+            # behind.
+            # R-N30: the gate is the marker file vnstat.installed_by_txn
+            # written by ensure_vnstat_runtime after its own install.
+            # pre.vnstat.binary == 0 is NOT proof this transaction
+            # installed it: an admin installing vnstat in the window
+            # (post.vnstat absent, no unit) would otherwise have their
+            # package -- and a service the helper would stop/disable --
+            # taken away. With no marker, leave the foreign install
+            # entirely alone.
+            local _txn_installed_vnstat=0
+            [[ -f "$tx_dir/vnstat.installed_by_txn" ]] && _txn_installed_vnstat=1
+            if [[ "$_txn_installed_vnstat" == 1 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
             fi
         fi
@@ -548,8 +554,11 @@ prepare_traffic_quota_transaction() {
         printf '%s\n' '0|none' > "$tx_dir/pre.monitor.meta" || return 1
     fi
     capture_vnstat_runtime_state > "$tx_dir/pre.vnstat" || return 1
-    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed, so
-    # rollback only uninstalls it if THIS transaction installed it.
+    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed,
+    # as diagnostic pre-state. Rollback does NOT key on this file (R-N30):
+    # absence at pre time cannot prove this transaction installed it, so
+    # the install event itself is recorded by ensure_vnstat_runtime in
+    # vnstat.installed_by_txn, and only that marker authorises removal.
     if command -v vnstat >/dev/null 2>&1; then
         printf '1\n' > "$tx_dir/pre.vnstat.binary" || return 1
     else
@@ -5444,7 +5453,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1

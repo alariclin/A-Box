@@ -5842,6 +5842,17 @@ ensure_vnstat_runtime() {
     if ! command -v vnstat >/dev/null 2>&1; then
         msg "${YELLOW}[*] $(tr_msg ensure_vnstat_runtime_installing)${NC}"
         install_optional_package vnstat || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
+        # R-N30: record the event "THIS transaction installed vnstat"
+        # itself, in the transaction dir. Rollback must key on this
+        # marker, not on pre.vnstat.binary == 0: absence at pre time
+        # only proves the binary was missing then, not who installed
+        # it -- an admin installing vnstat in the window must never
+        # have their package removed. Best-effort: a failed marker
+        # write only risks leaving a txn-installed package behind
+        # (the old G6-10 gap), never a wrongful removal.
+        if [[ -n "${ABOX_TRAFFIC_TX_DIR:-}" && -d "$ABOX_TRAFFIC_TX_DIR" ]]; then
+            printf '1\n' > "$ABOX_TRAFFIC_TX_DIR/vnstat.installed_by_txn" 2>/dev/null || true
+        fi
     fi
     command -v vnstat >/dev/null 2>&1 || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_still_unavailable)${NC}" >&2; return 1; }
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -6490,7 +6501,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1

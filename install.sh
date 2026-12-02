@@ -9561,6 +9561,12 @@ tr_msg() {
         ru:va_version_mismatch) echo 'Версия бинарного файла ядра не соответствует выбранному тегу Release %s: %s' ;;
         fa:va_version_mismatch) echo 'نسخه باینری هسته با برچسب Release انتخاب‌شده %s مطابقت ندارد: %s' ;;
         ja:va_version_mismatch) echo 'コアバイナリのバージョンが選択した Release タグ %s と一致しません: %s' ;;
+        zh:update_traffic_state_dir_sync_restore_failed) echo '目录同步失败：新 .env 已发布，但旧 .env 无法恢复；新配置已可见，但其持久性未知（备份保留在 %s）。' ;;
+        zh-tw:update_traffic_state_dir_sync_restore_failed) echo '目錄同步失敗：新 .env 已發佈，但舊 .env 無法還原；新組態已可見，但其持久性未知（備份保留在 %s）。' ;;
+        en:update_traffic_state_dir_sync_restore_failed) echo 'Directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at %s).' ;;
+        ru:update_traffic_state_dir_sync_restore_failed) echo 'Не удалось синхронизировать каталог после публикации нового .env, а предыдущий .env восстановить не удалось; новая конфигурация видима, но её долговечность неизвестна (резервная копия сохранена в %s).' ;;
+        fa:update_traffic_state_dir_sync_restore_failed) echo 'همگام‌سازی پوشه پس از انتشار .env جدید ناموفق بود و .env قبلی نیز قابل بازیابی نیست؛ پیکربندی جدید قابل مشاهده است اما پایداری آن نامشخص است (نسخه پشتیبان در %s نگهداری می‌شود).' ;;
+        ja:update_traffic_state_dir_sync_restore_failed) echo '新しい .env の公開後にディレクトリ同期に失敗し、以前の .env を復元できませんでした。新しい設定は表示されていますが、永続性は不明です（バックアップは %s に保持）。' ;;
         zh:fb_budget_expired) echo '获取总预算 %s 秒在 %s 期间耗尽；正在中止以便部署事务回滚。' ;;
         zh-tw:fb_budget_expired) echo '擷取總預算 %s 秒在 %s 期間耗盡；正在中止以便部署交易復原。' ;;
         en:fb_budget_expired) echo 'Total fetch budget of %s seconds expired during %s; aborting so the deployment transaction rolls back.' ;;
@@ -23428,6 +23434,20 @@ nftables_native_rules_present() {
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
             }
         }
+        function expected_type(tbl, chn) {
+            # R-N10: iptables-nft never uses type == table name for
+            # mangle/raw/security. Per the Debian Handbook
+            # iptables-restore-translate output and the nftables
+            # guide, iptables-nft mangle chains are type filter
+            # (PREROUTING/INPUT/FORWARD/POSTROUTING) except OUTPUT,
+            # which is type route; raw and security chains are type
+            # filter; only the nat table uses type nat. Mapping by
+            # (table, chain) instead of deriving the type from the
+            # table name.
+            if (tbl == "nat") return "nat"
+            if (tbl == "mangle" && tolower(chn) == "output") return "route"
+            return "filter"
+        }
         function eval_chain() {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
@@ -23435,13 +23455,13 @@ nftables_native_rules_present() {
             # table is iptables-nft evidence ONLY when its hook matches
             # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
             # PREROUTING->prerouting, POSTROUTING->postrouting) and its
-            # type matches the table (filter->filter, nat->nat, ...). A
-            # mismatched hook/type, or a header that cannot be parsed,
-            # is native nftables evidence: never downgrade it to
-            # "iptables-compatible".
+            # type matches the (table, chain) mapping in
+            # expected_type(). A mismatched hook/type, or a header
+            # that cannot be parsed, is native nftables evidence:
+            # never downgrade it to "iptables-compatible".
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
-                if (pend_type == "" || pend_type != tolower(pend_name)) { native = 1; return }
+                if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {
@@ -27029,7 +27049,7 @@ abox_mktemp_exec_dir() {
 # produced no output -- NOT a version mismatch; callers must report
 # 2 separately (S50, argon P2-2).
 validate_core_asset_binary_version() {
-    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output=''
+    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output='' _probe_out=''
     [[ -s "$f" && -n "$expected_ref" ]] || return 1
     # G3-08 (arb-B): the version probe must never run unbounded: a
     # hanging staged binary stalled the foreground forever. Hard cap
@@ -27053,14 +27073,30 @@ validate_core_asset_binary_version() {
             binary="$workdir/xray"
             if ! extract_zip_member_safely "$f" xray "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
             binary="$workdir/sing-box"
             if ! extract_tar_regular_basename_safely "$f" sing-box "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -27073,7 +27109,15 @@ validate_core_asset_binary_version() {
             binary="$workdir/hysteria"
             cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
@@ -29386,6 +29430,13 @@ update_traffic_state_atomically() {
     cp -p -- "$ABOX_ENV" "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     chmod 600 "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }; fi
+    # R-N12: sync the backup too, before it can ever be restored. The
+    # old code only synced the new config, so a directory-sync failure
+    # after publish restored an unsynced backup: a power loss right
+    # after rollback could leave a torn/empty .env instead of the old
+    # configuration. A backup-sync failure fails before the mv, leaving
+    # the live .env untouched.
+    _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
     mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
@@ -29399,7 +29450,7 @@ update_traffic_state_atomically() {
             _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
             return 1
         fi
-        msg "${RED}[!] update_traffic_state_atomically: directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at ${_env_backup}).${NC}" >&2
+        msg "${RED}[!] $(tprintf update_traffic_state_dir_sync_restore_failed "$_env_backup")${NC}" >&2
         return 1
     fi
     rm -f -- "$_env_backup"
@@ -47580,6 +47631,17 @@ ensure_vnstat_runtime() {
     if ! command -v vnstat >/dev/null 2>&1; then
         msg "${YELLOW}[*] $(tr_msg ensure_vnstat_runtime_installing)${NC}"
         install_optional_package vnstat || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
+        # R-N30: record the event "THIS transaction installed vnstat"
+        # itself, in the transaction dir. Rollback must key on this
+        # marker, not on pre.vnstat.binary == 0: absence at pre time
+        # only proves the binary was missing then, not who installed
+        # it -- an admin installing vnstat in the window must never
+        # have their package removed. Best-effort: a failed marker
+        # write only risks leaving a txn-installed package behind
+        # (the old G6-10 gap), never a wrongful removal.
+        if [[ -n "${ABOX_TRAFFIC_TX_DIR:-}" && -d "$ABOX_TRAFFIC_TX_DIR" ]]; then
+            printf '1\n' > "$ABOX_TRAFFIC_TX_DIR/vnstat.installed_by_txn" 2>/dev/null || true
+        fi
     fi
     command -v vnstat >/dev/null 2>&1 || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_still_unavailable)${NC}" >&2; return 1; }
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -48228,7 +48290,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1
@@ -49128,8 +49196,12 @@ restore_vnstat_runtime_state() {
 
 # FINAL-AUDIT fix: undo a vnstat installation performed by the current
 # transaction. Stops and disables the service; removes the package ONLY if
-# the transaction installed it (pre.vnstat.binary == 0). Never removes a
-# package that pre-existed, as other tools may depend on it.
+# this transaction installed it, proven by the marker file
+# vnstat.installed_by_txn written by ensure_vnstat_runtime right after
+# its own successful install (R-N30). Never removes a package that
+# pre-existed, as other tools may depend on it -- and never one an admin
+# installed in the transaction window, which pre.vnstat.binary == 0
+# cannot distinguish from this transaction's own install.
 rollback_newly_installed_vnstat() {
     local tx_dir="$1" svc_name="" _rc=0
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -49153,10 +49225,10 @@ rollback_newly_installed_vnstat() {
     else
         return 0
     fi
-    # Only uninstall the package if this transaction installed it.
-    local pre_binary=1
-    [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r pre_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || pre_binary=1
-    if [[ "$pre_binary" == 0 ]]; then
+    # Only uninstall the package if this transaction installed it, as
+    # proven by the marker file (R-N30). pre.vnstat.binary == 0 only
+    # proves the binary was absent at pre time, not who installed it.
+    if [[ -f "$tx_dir/vnstat.installed_by_txn" ]]; then
         remove_optional_package vnstat 2>/dev/null || _rc=1
     fi
     return "$_rc"
@@ -49423,22 +49495,24 @@ traffic_quota_transaction_rollback() {
         elif [[ "$vnstat_state" == absent ]]; then
             # FINAL-AUDIT: pre-state was absent. If the transaction installed
             # vnstat, undo the installation: stop/disable the service, and
-            # uninstall the package only if this transaction installed it
-            # (pre.vnstat.binary == 0).
+            # uninstall the package only if this transaction installed it.
             # Audit 20261201 G6-10: the old gate fired only when
             # post.vnstat showed a present unit -- but the capture prints
             # `absent` whenever no unit is registered, even when the
             # package IS installed, so a transaction that installed the
             # package without a unit ever registering left the package
-            # behind. pre.vnstat.binary == 0 is itself proof this
-            # transaction installed it, so it fires the cleanup even when
-            # post.vnstat is absent (or was never captured -- see G6-5).
-            # The helper re-checks the binary flag before uninstalling,
-            # so a pre-existing package is never removed.
-            local _post_vnstat="" _pre_vnstat_binary=1
-            [[ -s "$tx_dir/post.vnstat" ]] && IFS= read -r _post_vnstat < "$tx_dir/post.vnstat" 2>/dev/null || true
-            [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || _pre_vnstat_binary=1
-            if [[ ( -n "$_post_vnstat" && "$_post_vnstat" != absent ) || "$_pre_vnstat_binary" == 0 ]]; then
+            # behind.
+            # R-N30: the gate is the marker file vnstat.installed_by_txn
+            # written by ensure_vnstat_runtime after its own install.
+            # pre.vnstat.binary == 0 is NOT proof this transaction
+            # installed it: an admin installing vnstat in the window
+            # (post.vnstat absent, no unit) would otherwise have their
+            # package -- and a service the helper would stop/disable --
+            # taken away. With no marker, leave the foreign install
+            # entirely alone.
+            local _txn_installed_vnstat=0
+            [[ -f "$tx_dir/vnstat.installed_by_txn" ]] && _txn_installed_vnstat=1
+            if [[ "$_txn_installed_vnstat" == 1 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
             fi
         fi
@@ -49490,8 +49564,11 @@ prepare_traffic_quota_transaction() {
         printf '%s\n' '0|none' > "$tx_dir/pre.monitor.meta" || return 1
     fi
     capture_vnstat_runtime_state > "$tx_dir/pre.vnstat" || return 1
-    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed, so
-    # rollback only uninstalls it if THIS transaction installed it.
+    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed,
+    # as diagnostic pre-state. Rollback does NOT key on this file (R-N30):
+    # absence at pre time cannot prove this transaction installed it, so
+    # the install event itself is recorded by ensure_vnstat_runtime in
+    # vnstat.installed_by_txn, and only that marker authorises removal.
     if command -v vnstat >/dev/null 2>&1; then
         printf '1\n' > "$tx_dir/pre.vnstat.binary" || return 1
     else
@@ -54386,7 +54463,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1
@@ -92660,7 +92743,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一键优化                       ${CYAN}20.${NC}  彻底卸载脚本与核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出脚本"
-                msg "${CYAN}r/R.${NC}  一鍵 Reality"
+                msg "${CYAN}r/R.${NC}  一键 Reality"
                 ;;
         esac
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"

@@ -3201,6 +3201,12 @@ tr_msg() {
         fa:wl_cf_no_resp) echo 'تونل در حال اجراست، اما https://%s/ هنوز پاسخ نمی‌دهد: در داشبورد CF مطمئن شوید تونل Healthy است و سرویس Public Hostname برابر http://127.0.0.1:%s است (نام تازه‌متصل‌شده ممکن است ۱-۲ دقیقه زمان بخواهد).' ;;
         zh-tw:wl_cf_no_resp) echo '隧道已運行，但 https://%s/ 暫時無回應：請在 CF 後台確認隧道狀態為 Healthy、且 Public Hostname 的 Service 為 http://127.0.0.1:%s（域名剛綁定時也可能需要等 1-2 分鐘）。' ;;
         ja:wl_cf_no_resp) echo 'トンネルは実行中ですが、https://%s/ がまだ応答しません。CF ダッシュボードでトンネルが Healthy であることと、Public Hostname の Service が http://127.0.0.1:%s であることを確認してください（バインド直後は 1〜2 分かかる場合があります）。' ;;
+        zh:wl_cf_not_wallos) echo '公共 URL %s 返回 HTTP %s，但未提供 Wallos 页面（未找到 Wallos 页面）；该域名可能指向了另一台服务器。' ;;
+        en:wl_cf_not_wallos) echo 'The public URL %s responded (HTTP %s) but did not serve Wallos (no Wallos page found); the domain may point at a different server.' ;;
+        ru:wl_cf_not_wallos) echo 'Публичный URL %s ответил (HTTP %s), но не обслуживает Wallos (страница Wallos не найдена); домен может указывать на другой сервер.' ;;
+        fa:wl_cf_not_wallos) echo 'URL عمومی %s پاسخ داد (HTTP %s) اما Wallos را ارائه نکرد (صفحه Wallos یافت نشد)؛ ممکن است دامنه به سرور دیگری اشاره کند.' ;;
+        zh-tw:wl_cf_not_wallos) echo '公開 URL %s 返回 HTTP %s，但未提供 Wallos 頁面（未找到 Wallos 頁面）；該網域可能指向了另一台伺服器。' ;;
+        ja:wl_cf_not_wallos) echo '公開 URL %s は HTTP %s を返しましたが、Wallos を提供していません（Wallos ページが見つかりません）。ドメインが別のサーバーを指している可能性があります。' ;;
         zh:wl_rs_nonregular) echo '[!] Wallos 备份包含非常规文件（符号链接/硬链接/特殊文件），拒绝处理。' ;;
         en:wl_rs_nonregular) echo '[!] Wallos backup contains non-regular file (symlink/hardlink/special); refusing.' ;;
         ru:wl_rs_nonregular) echo '[!] Резервная копия Wallos содержит нерегулярный файл (симлинк/хардлинк/специальный); отказ.' ;;
@@ -3645,6 +3651,36 @@ tr_msg() {
         fa:wl_rc_caddy_teardown_fail) echo 'بازسازی در فرایند بازیابی ناموفق بود و فرانت‌اند یتیم Caddy متوقف نشد: ممکن است پورت 80 همچنان اشغال باشد — abox-wallos-caddy را به‌صورت دستی متوقف کنید و بررسی کنید.' ;;
         zh-tw:wl_rc_caddy_teardown_fail) echo '恢復重建失敗，且殘留的 Caddy 前端未能停止：80 連接埠可能仍被佔用，請手動停止 abox-wallos-caddy 並檢查。' ;;
         ja:wl_rc_caddy_teardown_fail) echo '復旧の再構築に失敗し、残存した Caddy フロントエンドを停止できませんでした。ポート 80 が占有されたままの可能性があります。abox-wallos-caddy を手動で停止して確認してください。' ;;
+        zh:wl_rc_token_restore_fail) echo '恢复未能还原隧道令牌；拒绝报告成功，日志保留。' ;;
+        en:wl_rc_token_restore_fail) echo 'Recovery could not restore the tunnel token; refusing to report success, journal kept.' ;;
+        ru:wl_rc_token_restore_fail) echo 'Восстановление не смогло вернуть токен туннеля; отказываюсь сообщать об успехе, журнал сохранён.' ;;
+        fa:wl_rc_token_restore_fail) echo 'بازیابی نتوانست توکن تونل را بازگرداند؛ از گزارش موفقیت خودداری می‌شود، ژورنال حفظ شده است.' ;;
+        zh-tw:wl_rc_token_restore_fail) echo '恢復未能還原隧道權杖；拒絕報告成功，日誌保留。' ;;
+        ja:wl_rc_token_restore_fail) echo '復旧でトンネル トークンを復元できませんでした。成功を報告せず、ジャーナルを保持します。' ;;
+        zh:wl_rc_token_secure_fail) echo '恢复未能加固已还原的隧道令牌；拒绝报告成功，日志保留。' ;;
+        en:wl_rc_token_secure_fail) echo 'Recovery could not secure the restored tunnel token; refusing to report success, journal kept.' ;;
+        ru:wl_rc_token_secure_fail) echo 'Восстановление не смогло защитить возвращённый токен туннеля; отказываюсь сообщать об успехе, журнал сохранён.' ;;
+        fa:wl_rc_token_secure_fail) echo 'بازیابی نتوانست توکن بازیابی‌شده تونل را ایمن کند؛ از گزارش موفقیت خودداری می‌شود، ژورنال حفظ شده است.' ;;
+        zh-tw:wl_rc_token_secure_fail) echo '恢復未能加固已還原的隧道權杖；拒絕報告成功，日誌保留。' ;;
+        ja:wl_rc_token_secure_fail) echo '復旧で復元したトンネル トークンを保護できませんでした。成功を報告せず、ジャーナルを保持します。' ;;
+        zh:wl_rc_caddy_not_running) echo '恢复已还原 Wallos，但 Caddy 前端未在运行；拒绝报告成功，日志保留。' ;;
+        en:wl_rc_caddy_not_running) echo 'Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.' ;;
+        ru:wl_rc_caddy_not_running) echo 'Восстановление вернуло Wallos, но фронтенд Caddy не работает; отказываюсь сообщать об успехе, журнал сохранён.' ;;
+        fa:wl_rc_caddy_not_running) echo 'بازیابی Wallos را بازگرداند اما فرانت‌اند Caddy در حال اجرا نیست؛ از گزارش موفقیت خودداری می‌شود، ژورنال حفظ شده است.' ;;
+        zh-tw:wl_rc_caddy_not_running) echo '恢復已還原 Wallos，但 Caddy 前端未在運行；拒絕報告成功，日誌保留。' ;;
+        ja:wl_rc_caddy_not_running) echo '復旧で Wallos を復元しましたが、Caddy フロントエンドが実行されていません。成功を報告せず、ジャーナルを保持します。' ;;
+        zh:wl_rc_tunnel_not_running) echo '恢复已还原 Wallos，但隧道前端未在运行；拒绝报告成功，日志保留。' ;;
+        en:wl_rc_tunnel_not_running) echo 'Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.' ;;
+        ru:wl_rc_tunnel_not_running) echo 'Восстановление вернуло Wallos, но фронтенд туннеля не работает; отказываюсь сообщать об успехе, журнал сохранён.' ;;
+        fa:wl_rc_tunnel_not_running) echo 'بازیابی Wallos را بازگرداند اما فرانت‌اند تونل در حال اجرا نیست؛ از گزارش موفقیت خودداری می‌شود، ژورنال حفظ شده است.' ;;
+        zh-tw:wl_rc_tunnel_not_running) echo '恢復已還原 Wallos，但隧道前端未在運行；拒絕報告成功，日誌保留。' ;;
+        ja:wl_rc_tunnel_not_running) echo '復旧で Wallos を復元しましたが、トンネル フロントエンドが実行されていません。成功を報告せず、ジャーナルを保持します。' ;;
+        zh:wl_rc_tunnel_reestablish_fail) echo '恢复已还原 Wallos，但未能用已还原的令牌重新建立隧道前端；拒绝报告成功，日志保留。' ;;
+        en:wl_rc_tunnel_reestablish_fail) echo 'Recovery restored Wallos but could not re-establish its tunnel frontend with the restored token; refusing to report success, journal kept.' ;;
+        ru:wl_rc_tunnel_reestablish_fail) echo 'Восстановление вернуло Wallos, но не смогло повторно установить фронтенд туннеля с возвращённым токеном; отказываюсь сообщать об успехе, журнал сохранён.' ;;
+        fa:wl_rc_tunnel_reestablish_fail) echo 'بازیابی Wallos را بازگرداند اما نتوانست فرانت‌اند تونل را با توکن بازیابی‌شده دوباره برقرار کند؛ از گزارش موفقیت خودداری می‌شود، ژورنال حفظ شده است.' ;;
+        zh-tw:wl_rc_tunnel_reestablish_fail) echo '恢復已還原 Wallos，但未能用已還原的權杖重新建立隧道前端；拒絕報告成功，日誌保留。' ;;
+        ja:wl_rc_tunnel_reestablish_fail) echo '復旧で Wallos を復元しましたが、復元したトークンでトンネル フロントエンドを再確立できませんでした。成功を報告せず、ジャーナルを保持します。' ;;
         zh:init_soft_warn) echo '未检测到受支持的初始化系统 (Systemd/OpenRC)，菜单以只读方式打开，部署类操作不可用。' ;;
         en:init_soft_warn) echo 'No supported init system (systemd/OpenRC) detected; the menu opens read-only and deployment operations are unavailable.' ;;
         ru:init_soft_warn) echo 'Поддерживаемая система инициализации (systemd/OpenRC) не обнаружена; меню открыто только для просмотра, операции развёртывания недоступны.' ;;
@@ -3795,6 +3831,24 @@ tr_msg() {
         fa:wl_repair_abort) echo 'تعمیر متوقف شد، هیچ تغییری اعمال نشد: %s' ;;
         zh-tw:wl_repair_abort) echo '修復已中止，未做任何更動：%s' ;;
         ja:wl_repair_abort) echo '修復を中止しました。変更はありません：%s' ;;
+        zh:wl_repair_resume_stale) echo '正在恢复中断的数据库修复：当前数据库仍是修复前的版本；丢弃过期日志并重试。' ;;
+        en:wl_repair_resume_stale) echo 'Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.' ;;
+        ru:wl_repair_resume_stale) echo 'Возобновление прерванного ремонта базы данных: живая база данных всё ещё предремонтная; удаляю устаревший журнал и повторяю попытку.' ;;
+        fa:wl_repair_resume_stale) echo 'ازسرگیری تعمیر ناتمام پایگاه داده: پایگاه داده زنده هنوز نسخه پیش از تعمیر است؛ ژورنال قدیمی حذف و تلاش دوباره انجام می‌شود.' ;;
+        zh-tw:wl_repair_resume_stale) echo '正在恢復中斷的資料庫修復：目前資料庫仍是修復前的版本；丟棄過期日誌並重試。' ;;
+        ja:wl_repair_resume_stale) echo '中断されたデータベース修復を再開しています：ライブデータベースはまだ修復前のものです。古いジャーナルを破棄して再試行します。' ;;
+        zh:wl_repair_resume_restore) echo '正在恢复中断的数据库修复：当前数据库缺失；正在恢复一致的备份集。' ;;
+        en:wl_repair_resume_restore) echo 'Resuming interrupted database repair: live database missing; restoring the consistent backup set.' ;;
+        ru:wl_repair_resume_restore) echo 'Возобновление прерванного ремонта базы данных: живая база данных отсутствует; восстанавливаю согласованный набор резервных копий.' ;;
+        fa:wl_repair_resume_restore) echo 'ازسرگیری تعمیر ناتمام پایگاه داده: پایگاه داده زنده موجود نیست؛ مجموعه پشتیبان سازگار بازیابی می‌شود.' ;;
+        zh-tw:wl_repair_resume_restore) echo '正在恢復中斷的資料庫修復：目前資料庫缺失；正在恢復一致的備份集。' ;;
+        ja:wl_repair_resume_restore) echo '中断されたデータベース修復を再開しています：ライブデータベースがありません。一貫性のあるバックアップセットを復元しています。' ;;
+        zh:wl_repair_resume_sidecars) echo '正在恢复中断的数据库修复：新数据库已安装；正在清理修复前的旧 sidecar 文件。' ;;
+        en:wl_repair_resume_sidecars) echo 'Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.' ;;
+        ru:wl_repair_resume_sidecars) echo 'Возобновление прерванного ремонта базы данных: новая база данных уже установлена; удаляю устаревшие предремонтные sidecar-файлы.' ;;
+        fa:wl_repair_resume_sidecars) echo 'ازسرگیری تعمیر ناتمام پایگاه داده: پایگاه داده جدید قبلاً نصب شده است؛ فایل‌های sidecar قدیمی پیش از تعمیر حذف می‌شوند.' ;;
+        zh-tw:wl_repair_resume_sidecars) echo '正在恢復中斷的資料庫修復：新資料庫已安裝；正在清理修復前的舊 sidecar 檔案。' ;;
+        ja:wl_repair_resume_sidecars) echo '中断されたデータベース修復を再開しています：新しいデータベースは既にインストール済みです。修復前の古い sidecar ファイルを削除しています。' ;;
         zh:wl_repair_start_fail) echo '数据库已替换，但容器无法重启，容器保持停止。原数据库已备份到 %s。' ;;
         en:wl_repair_start_fail) echo 'Database replaced, but the container could not be restarted; container left stopped. Original database backed up to %s.' ;;
         ru:wl_repair_start_fail) echo 'База данных заменена, но контейнер не удалось запустить; контейнер оставлен остановленным. Исходная база сохранена в %s.' ;;
@@ -4569,6 +4623,12 @@ tr_msg() {
         fa:rb_auth_fail) echo 'احراز هویت HMAC/کلید بازیابی پشتیبان ناموفق بود یا مجاز نبود.' ;;
         zh-tw:rb_auth_fail) echo '備份 HMAC/還原金鑰認證失敗或未獲授權。' ;;
         ja:rb_auth_fail) echo 'バックアップの HMAC/復旧キー認証に失敗したか、承認されていません。' ;;
+        zh:rb_safety_backup_invalid) echo '安全备份缺失或未通过恢复模式校验，无法作为本次恢复的回滚点；恢复未开始。' ;;
+        en:rb_safety_backup_invalid) echo 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.' ;;
+        ru:rb_safety_backup_invalid) echo 'Резервная копия безопасности отсутствует или не прошла проверку режима восстановления и не может служить точкой отката; восстановление не начато.' ;;
+        fa:rb_safety_backup_invalid) echo 'پشتیبان ایمنی موجود نیست یا اعتبارسنجی حالت بازیابی را نگذرانده و نمی‌تواند نقطه بازگشت این بازیابی باشد؛ بازیابی آغاز نشد.' ;;
+        zh-tw:rb_safety_backup_invalid) echo '安全備份遺失或未通過還原模式驗證，無法作為本次還原的回復點；還原尚未開始。' ;;
+        ja:rb_safety_backup_invalid) echo '安全バックアップが存在しないか、復元モードの検証に失敗したため、今回の復元のロールバック地点にできません。復元は開始されていません。' ;;
         zh:rb_legacy_convert) echo '该备份是旧版格式（manifest v2），无 HMAC 认证信息，无法直接恢复。请先用备份菜单选项 4 将其转换为 manifest v3 后再恢复。' ;;
         en:rb_legacy_convert) echo 'This backup is in the legacy format (manifest v2) and carries no HMAC authentication, so it cannot be restored directly. Convert it to manifest v3 with backup-menu option 4 first, then restore it.' ;;
         ru:rb_legacy_convert) echo 'Эта резервная копия в старом формате (manifest v2) и не содержит HMAC-аутентификации, поэтому её нельзя восстановить напрямую. Сначала преобразуйте её в manifest v3 (пункт 4 меню резервного копирования), затем восстанавливайте.' ;;
@@ -4731,6 +4791,12 @@ tr_msg() {
         fa:dns_none_valid) echo 'DNS معتبری برای اعمال وجود ندارد؛ لغو شد.' ;;
         zh-tw:dns_none_valid) echo '沒有可用的 DNS，操作已中止。' ;;
         ja:dns_none_valid) echo '適用可能な有効な DNS がありません。中止しました。' ;;
+        zh:dns_dot_tls_name_unread) echo 'DoT 已启用，但无法读取其 TLS 认证名称；DNS 未更改。' ;;
+        en:dns_dot_tls_name_unread) echo 'DoT is active but its TLS authentication name could not be read; DNS was not changed.' ;;
+        ru:dns_dot_tls_name_unread) echo 'DoT активен, но имя TLS-аутентификации прочитать не удалось; DNS не изменён.' ;;
+        fa:dns_dot_tls_name_unread) echo 'DoT فعال است اما نام احراز هویت TLS آن خوانده نشد؛ DNS تغییر نکرد.' ;;
+        zh-tw:dns_dot_tls_name_unread) echo 'DoT 已啟用，但無法讀取其 TLS 驗證名稱；DNS 未變更。' ;;
+        ja:dns_dot_tls_name_unread) echo 'DoT は有効ですが、TLS 認証名を読み取れませんでした。DNS は変更されていません。' ;;
         zh:dns_apply) echo '应用：IPv4=%s IPv6=%s' ;;
         en:dns_apply) echo 'Apply: IPv4=%s IPv6=%s' ;;
         ru:dns_apply) echo 'Применить: IPv4=%s IPv6=%s' ;;
@@ -6716,6 +6782,12 @@ tr_msg() {
         fa:setup_zram_swap_helper_write_fail) echo 'نوشتن اسکریپت کمکی zram ناموفق بود.' ;;
         zh-tw:setup_zram_swap_helper_write_fail) echo 'zram 輔助腳本寫入失敗。' ;;
         ja:setup_zram_swap_helper_write_fail) echo 'zram 補助スクリプトの書き込みに失敗しました。' ;;
+        zh:setup_zram_swap_helper_is_dir) echo 'zram 辅助脚本路径已被同名目录占用，无法写入；请先删除 /usr/local/sbin/abox-zram 目录后重试。' ;;
+        en:setup_zram_swap_helper_is_dir) echo 'The zram helper path is occupied by a directory of the same name and cannot be written; remove /usr/local/sbin/abox-zram first, then retry.' ;;
+        ru:setup_zram_swap_helper_is_dir) echo 'Путь вспомогательного скрипта zram занят одноимённым каталогом, записать невозможно; сначала удалите каталог /usr/local/sbin/abox-zram, затем повторите попытку.' ;;
+        fa:setup_zram_swap_helper_is_dir) echo 'مسیر اسکریپت کمکی zram توسط پوشه‌ای هم‌نام اشغال شده و قابل نوشتن نیست؛ ابتدا پوشه /usr/local/sbin/abox-zram را حذف کنید، سپس دوباره تلاش کنید.' ;;
+        zh-tw:setup_zram_swap_helper_is_dir) echo 'zram 輔助腳本路徑已被同名目錄佔用，無法寫入；請先刪除 /usr/local/sbin/abox-zram 目錄後重試。' ;;
+        ja:setup_zram_swap_helper_is_dir) echo 'zram 補助スクリプトのパスは同名のディレクトリに占有されており、書き込めません。まず /usr/local/sbin/abox-zram を削除してから再試行してください。' ;;
         zh:setup_zram_swap_enable_cleanup_fail) echo 'zram 启用失败，且失败清理未能停用已激活的交换区；已保留助手与配置，请手工 swapoff 后重试。' ;;
         en:setup_zram_swap_enable_cleanup_fail) echo 'Failed to enable zram, and failure cleanup could not deactivate the swap space already activated; the helper and configuration have been retained. Run swapoff manually, then retry.' ;;
         ru:setup_zram_swap_enable_cleanup_fail) echo 'Не удалось включить zram, а очистка после сбоя не смогла отключить уже активированную область подкачки; вспомогательный скрипт и конфигурация сохранены. Выполните swapoff вручную, затем повторите попытку.' ;;
@@ -9543,6 +9615,12 @@ tr_msg() {
         ru:va_version_mismatch) echo 'Версия бинарного файла ядра не соответствует выбранному тегу Release %s: %s' ;;
         fa:va_version_mismatch) echo 'نسخه باینری هسته با برچسب Release انتخاب‌شده %s مطابقت ندارد: %s' ;;
         ja:va_version_mismatch) echo 'コアバイナリのバージョンが選択した Release タグ %s と一致しません: %s' ;;
+        zh:update_traffic_state_dir_sync_restore_failed) echo '目录同步失败：新 .env 已发布，但旧 .env 无法恢复；新配置已可见，但其持久性未知（备份保留在 %s）。' ;;
+        zh-tw:update_traffic_state_dir_sync_restore_failed) echo '目錄同步失敗：新 .env 已發佈，但舊 .env 無法還原；新組態已可見，但其持久性未知（備份保留在 %s）。' ;;
+        en:update_traffic_state_dir_sync_restore_failed) echo 'Directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at %s).' ;;
+        ru:update_traffic_state_dir_sync_restore_failed) echo 'Не удалось синхронизировать каталог после публикации нового .env, а предыдущий .env восстановить не удалось; новая конфигурация видима, но её долговечность неизвестна (резервная копия сохранена в %s).' ;;
+        fa:update_traffic_state_dir_sync_restore_failed) echo 'همگام‌سازی پوشه پس از انتشار .env جدید ناموفق بود و .env قبلی نیز قابل بازیابی نیست؛ پیکربندی جدید قابل مشاهده است اما پایداری آن نامشخص است (نسخه پشتیبان در %s نگهداری می‌شود).' ;;
+        ja:update_traffic_state_dir_sync_restore_failed) echo '新しい .env の公開後にディレクトリ同期に失敗し、以前の .env を復元できませんでした。新しい設定は表示されていますが、永続性は不明です（バックアップは %s に保持）。' ;;
         zh:fb_budget_expired) echo '获取总预算 %s 秒在 %s 期间耗尽；正在中止以便部署事务回滚。' ;;
         zh-tw:fb_budget_expired) echo '擷取總預算 %s 秒在 %s 期間耗盡；正在中止以便部署交易復原。' ;;
         en:fb_budget_expired) echo 'Total fetch budget of %s seconds expired during %s; aborting so the deployment transaction rolls back.' ;;
@@ -18763,9 +18841,11 @@ _shortcut_lock_dir_only_pid() {
 # recycled by an unrelated process. Returns 0 (yes, refuse removal)
 # when the pid is alive AND its start time matches the one recorded in
 # the lock dir; or, for a legacy lock with no recorded start time, when
-# the lock is young (age <= 120 s). Returns 1 when the pid is dead,
-# recycled (start time differs), or a legacy lock older than 120 s
-# (stale by the documented age rule). An unreadable age fails closed.
+# the lock is young (age <= 120 s); or (R-N22) when the lock carries a
+# start file but the start times cannot be compared at all. Returns 1
+# when the pid is dead, recycled (start time differs), or a legacy lock
+# older than 120 s (stale by the documented age rule). An unreadable
+# age fails closed.
 _shortcut_lock_pid_still_original() {
     local _lock="$1" _expect="$2" _live_start='' _rec_start='' _now2='' _mt2=''
     [[ "$_expect" =~ ^[0-9]+$ ]] || return 1
@@ -18775,7 +18855,14 @@ _shortcut_lock_pid_still_original() {
     if [[ "$_rec_start" =~ ^[0-9]+$ && -n "$_live_start" ]]; then
         [[ "$_rec_start" == "$_live_start" ]] && return 0 || return 1
     fi
-    # Legacy lock (no usable recorded start time): the age decides.
+    # R-N22 (20261201): fail closed when the lock carries a start file
+    # but the start times cannot be compared (recorded start
+    # unreadable or garbage, or the live starttime unreadable): the
+    # pid is alive, so the holder may still be the original one, and
+    # the 120 s age rule must not reclaim it. Only a legacy lock (no
+    # start file at all) keeps the age rule below.
+    if [[ -f "$_lock/start" && ! -L "$_lock/start" ]]; then return 0; fi
+    # Legacy lock (no start file): the age decides.
     _now2=$(date +%s 2>/dev/null || echo 0)
     _mt2=$(stat -c %Y "$_lock" 2>/dev/null || echo "$_now2")
     if [[ "$_now2" =~ ^[0-9]+$ && "$_mt2" =~ ^[0-9]+$ ]] && (( _now2 - _mt2 > 120 )); then return 1; fi
@@ -21114,6 +21201,23 @@ remove_abox_firewall_persistence() {
         grep -Fxq '# Managed by A-Box' "$_fw_dropin" 2>/dev/null || return 1
     done
 
+    # R-N21 (20261201): drop the core drop-ins FIRST, then the unit.
+    # The old order deleted the unit first, so a drop-in removal
+    # failure (immutable attr, concurrent change, I/O error) left a
+    # `Requires=A-Box-firewall.service` pointing at a deleted unit
+    # with no rollback (the unit was already gone) and the affected
+    # cores could not restart. Dropping the drop-ins first is
+    # fail-safe at every step: if their removal fails the unit is
+    # still there, so the cores can still start; if it succeeds, the
+    # unit below is no longer required by anyone. The daemon-reload
+    # after the removal makes the dropped Requires effective before
+    # the unit file disappears. Runs even when the firewall unit
+    # itself is already gone, so orphaned drop-ins are cleaned too.
+    if systemd_available; then
+        __abox_fw_dropins_remove || return 1
+        systemctl daemon-reload >/dev/null 2>&1 || return 1
+    fi
+
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
         grep -Fxq '# Managed by A-Box' /etc/systemd/system/A-Box-firewall.service 2>/dev/null || return 1
@@ -21124,16 +21228,6 @@ remove_abox_firewall_persistence() {
         [[ "$enabled_state" == disabled ]] || return 1
         rm -f -- /etc/systemd/system/A-Box-firewall.service || return 1
         [[ ! -e /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
-        systemctl daemon-reload >/dev/null 2>&1 || return 1
-    fi
-
-    # G2-02 (20261201): dropping the firewall service must also drop
-    # the core drop-ins that Require it, or the cores would fail to
-    # start against a unit that no longer exists. Runs even when the
-    # firewall unit itself is already gone, so orphaned drop-ins are
-    # cleaned too.
-    if systemd_available; then
-        __abox_fw_dropins_remove || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
     fi
 
@@ -23432,6 +23526,20 @@ nftables_native_rules_present() {
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
             }
         }
+        function expected_type(tbl, chn) {
+            # R-N10: iptables-nft never uses type == table name for
+            # mangle/raw/security. Per the Debian Handbook
+            # iptables-restore-translate output and the nftables
+            # guide, iptables-nft mangle chains are type filter
+            # (PREROUTING/INPUT/FORWARD/POSTROUTING) except OUTPUT,
+            # which is type route; raw and security chains are type
+            # filter; only the nat table uses type nat. Mapping by
+            # (table, chain) instead of deriving the type from the
+            # table name.
+            if (tbl == "nat") return "nat"
+            if (tbl == "mangle" && tolower(chn) == "output") return "route"
+            return "filter"
+        }
         function eval_chain() {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
@@ -23439,13 +23547,13 @@ nftables_native_rules_present() {
             # table is iptables-nft evidence ONLY when its hook matches
             # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
             # PREROUTING->prerouting, POSTROUTING->postrouting) and its
-            # type matches the table (filter->filter, nat->nat, ...). A
-            # mismatched hook/type, or a header that cannot be parsed,
-            # is native nftables evidence: never downgrade it to
-            # "iptables-compatible".
+            # type matches the (table, chain) mapping in
+            # expected_type(). A mismatched hook/type, or a header
+            # that cannot be parsed, is native nftables evidence:
+            # never downgrade it to "iptables-compatible".
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
-                if (pend_type == "" || pend_type != tolower(pend_name)) { native = 1; return }
+                if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {
@@ -27033,7 +27141,7 @@ abox_mktemp_exec_dir() {
 # produced no output -- NOT a version mismatch; callers must report
 # 2 separately (S50, argon P2-2).
 validate_core_asset_binary_version() {
-    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output=''
+    local asset_name="${1:-}" f="${2:-}" expected_ref="${3:-}" workdir='' binary='' output='' _probe_out=''
     [[ -s "$f" && -n "$expected_ref" ]] || return 1
     # G3-08 (arb-B): the version probe must never run unbounded: a
     # hanging staged binary stalled the foreground forever. Hard cap
@@ -27057,14 +27165,30 @@ validate_core_asset_binary_version() {
             binary="$workdir/xray"
             if ! extract_zip_member_safely "$f" xray "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         singbox_core.tar.gz)
             binary="$workdir/sing-box"
             if ! extract_tar_regular_basename_safely "$f" sing-box "$binary"; then rm -rf -- "$workdir"; return 1; fi
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         hysteria_core)
@@ -27077,7 +27201,15 @@ validate_core_asset_binary_version() {
             binary="$workdir/hysteria"
             cp -- "$f" "$binary" 2>/dev/null || { rm -rf -- "$workdir"; return 1; }
             chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
-            output=$(timeout "$_probe_timeout" "$binary" version 2>&1) || { rm -rf -- "$workdir"; return 2; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            timeout -k 1 "$_probe_timeout" "$binary" version >"$_probe_out" 2>&1 || { rm -rf -- "$workdir"; return 2; }
+            output=$(cat "$_probe_out" 2>/dev/null || true)
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
         *) rm -rf -- "$workdir"; return 1 ;;
@@ -29390,6 +29522,13 @@ update_traffic_state_atomically() {
     cp -p -- "$ABOX_ENV" "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     chmod 600 "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     if [[ $EUID -eq 0 ]]; then chown root:root "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }; fi
+    # R-N12: sync the backup too, before it can ever be restored. The
+    # old code only synced the new config, so a directory-sync failure
+    # after publish restored an unsynced backup: a power loss right
+    # after rollback could leave a torn/empty .env instead of the old
+    # configuration. A backup-sync failure fails before the mv, leaving
+    # the live .env untouched.
+    _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
     mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
@@ -29403,7 +29542,7 @@ update_traffic_state_atomically() {
             _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
             return 1
         fi
-        msg "${RED}[!] update_traffic_state_atomically: directory sync failed after publishing the new .env and the previous .env could not be restored; the new configuration is visible but its durability is unknown (backup kept at ${_env_backup}).${NC}" >&2
+        msg "${RED}[!] $(tprintf update_traffic_state_dir_sync_restore_failed "$_env_backup")${NC}" >&2
         return 1
     fi
     rm -f -- "$_env_backup"
@@ -29737,19 +29876,30 @@ env_set_value() {
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
     _q=$(env_quote "$_val") || return 1
     if grep -q "^${_key}=" "$_envf" 2>/dev/null; then
-        local _tmp _mode _line _replaced=0 _nonl=0
+        local _tmp _mode _line _replaced=0 _nonl=0 _write_ok=1
         _tmp=$(mktemp "$(dirname -- "$_envf")/.env-set.XXXXXX") || return 1
         _mode=$(stat -c %a "$_envf" 2>/dev/null || echo 600)
         [[ -n "$(tail -c 1 "$_envf" 2>/dev/null)" ]] && _nonl=1
+        # R-N14 (20261201): check every printf. The loop's exit status
+        # is its body's last command, so a failed printf on a matching
+        # (last) line used to be masked by the `_replaced=1`
+        # assignment that follows it (rc 0), and the code went on to
+        # mv a truncated temp file over .env. A failed write now
+        # deletes the temp file and keeps the original.
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             if [[ "$_line" == "$_key="* ]]; then
-                printf '%s=%s\n' "$_key" "$_q"; _replaced=1
+                printf '%s=%s\n' "$_key" "$_q" || _write_ok=0
+                _replaced=1
             else
-                printf '%s\n' "$_line"
+                printf '%s\n' "$_line" || _write_ok=0
             fi
         done < "$_envf" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        (( _write_ok == 1 )) || { rm -f -- "$_tmp"; return 1; }
         (( _replaced == 1 )) || { rm -f -- "$_tmp"; return 1; }
-        (( _nonl == 1 )) && truncate -s -1 "$_tmp" 2>/dev/null || true
+        # R-N14 (20261201): the old `&& truncate ... || true` masked a
+        # truncate failure the same way. Fail instead of publishing a
+        # temp file whose trailing-newline state is wrong.
+        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
         chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
@@ -31541,7 +31691,10 @@ check_socket_or_fail() {
     rc=$?
     case "$rc" in
         0) return 0 ;;
-        1) failed_srv="$srv"; return 0 ;;
+        # R-N5 (20261201): record the fault kind + socket identity, so
+        # the G1-01 re-verify below re-tests the SAME check that
+        # failed. Liveness alone must not clear a socket failure.
+        1) failed_srv="$srv"; failed_kind=socket; failed_proto="$proto"; failed_port="$port"; return 0 ;;
         # O1-4: rc 2 is UNKNOWN (ss missing/failed), never healthy:
         # record it in probe_unknown and return non-zero so the
         # caller keeps the failure count instead of clearing it.
@@ -31975,11 +32128,20 @@ hysteria_official_hop_firewall_ok() {
 }
 case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
 failed_srv=''
+# R-N5 (20261201): the kind of the first failure, so the G1-01
+# re-verify below re-tests the SAME check that failed instead of only
+# asking whether the service process is alive: socket =
+# check_socket_or_fail (failed_proto/failed_port name the socket),
+# service = service_active_owned, firewall = hop-firewall check.
+# Non-socket kinds keep the legacy liveness re-verify.
+failed_kind=''
+failed_proto=''
+failed_port=''
 # O1-4: set by check_socket_or_fail when a probe outcome is UNKNOWN
 # (ss missing/failed). Unknown is neither healthy nor failed: the
 # healthy-exit below must not clear the failure count for it.
 probe_unknown=''
-service_active_owned "$MAIN_SRV" || failed_srv="$MAIN_SRV"
+service_active_owned "$MAIN_SRV" || { failed_srv="$MAIN_SRV"; failed_kind=service; }
 MAIN_PID=${SERVICE_PID:-}
 HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # H-probe (2026-11-27): Hy2 is a sidecar of xray while its
@@ -32001,7 +32163,7 @@ HY2_SRV="$MAIN_SRV"; HY2_PID="$MAIN_PID"
 # clears those keys with the unit, but a failed cleanup leaves them
 # stale and the branches would otherwise blame a healthy xray (T5b).
 if [[ "$CORE" == xray ]] && service_is_abox_managed hysteria; then
-    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || failed_srv=hysteria; fi
+    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
 fi
 # H2-probe (2026-11-27): the hop-firewall and HY2_MONITOR_PORT checks
@@ -32017,13 +32179,13 @@ fi
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == official && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" ]]; then
-    hysteria_official_hop_firewall_ok || failed_srv="$HY2_SRV"
+    hysteria_official_hop_firewall_ok || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
 fi
 if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "${HY2_HOP_IMPL:-}" == manual && -n "${HY2_RANGE_START:-}" && -n "${HY2_RANGE_END:-}" && -n "${INGRESS_IF:-}" ]]; then
     redirect_port="${HY2_MONITOR_PORT:-${HY2_BASE_PORT:-${HY2_RANGE_START}}}"
-    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
+    _iptables_q "$IPT" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
     if has_ipv6 && ipv6_nat_redirect_usable; then
-        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || failed_srv="$HY2_SRV"
+        _iptables_q "$IPT6" -t nat -C PREROUTING -i "$INGRESS_IF" -p udp --dport "${HY2_RANGE_START}:${HY2_RANGE_END}" -m comment --comment A-Box-HY2-HOP -j REDIRECT --to-ports "$redirect_port" 2>/dev/null || { failed_srv="$HY2_SRV"; failed_kind=firewall; }
     fi
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
@@ -32145,7 +32307,24 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
     IFS= read -r desired < "$DESIRED" || exit 0
 fi
 [[ "$desired" == RUNNING ]] || exit 0
-if service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
+# R-N5 (20261201): re-verify the SAME check that failed. A socket
+# failure must re-test the listen socket (against the service's
+# current pid, so a service restarted elsewhere is recognised);
+# liveness alone used to clear the count forever while the port
+# stayed silent. Socket re-test rc 2 (ss failed) keeps the count and
+# yields this round; rc 1 (still not listening) falls through to the
+# restart below. Non-socket kinds keep the legacy liveness re-verify.
+if [[ "${failed_kind:-}" == socket ]]; then
+    if service_active_owned "$failed_srv"; then
+        socket_owned_by_pid "${failed_proto:-}" "${failed_port:-}" "${SERVICE_PID:-}"
+        _rsock_rc=$?
+        case "$_rsock_rc" in
+            0) printf '0 %s\n' "$now" > "$STATE"; exit 0 ;;
+            1) : ;;
+            *) exit 0 ;;
+        esac
+    fi
+elif service_active_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
 if restart_owned "$failed_srv"; then printf '0 %s\n' "$now" > "$STATE"; else printf '%s %s\n' "$count" "$now" > "$STATE"; fi
 # F3: orphan diagnostic (read-only report; never rebuilds). Runs only
 # after the failure-count (>=3) and 600s gates above, so a transient
@@ -32522,8 +32701,14 @@ _geo_quarantine_transaction() {
 # manifest.old geo rows exactly when the update committed, and a stale
 # txn must be discarded, never restored: restoring would roll a
 # committed update back to the pre-state.
-# rc: 0 = not stale (restore), 1 = stale (discard), 2 = cannot tell
-# (fail closed: quarantine, do not restore).
+# rc: 0 = not stale (restore), 3 = stale (discard), 2 = cannot tell
+# (fail closed: quarantine, do not restore). R-N6 (20261201): the
+# committed code is 3, not 1: an uncaught interpreter exception
+# (UnicodeDecodeError, OSError, ...) used to exit 1 and was misread
+# as "committed", discarding an uncommitted txn without rollback.
+# Any exception, and any other exit code, now lands on 2 / the
+# caller's quarantine path; SystemExit is a BaseException, so it
+# propagates through the except-Exception guard untouched.
 _geo_txn_stale_check() {
     local _had_manifest="$1" _snap="${2:-}"
     python3 -I - "$ABOX_CORE_OWNERSHIP" "$_had_manifest" "$_snap" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_TXN_STALE'
@@ -32551,16 +32736,23 @@ def _geo_rows(path, required):
     if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
         raise SystemExit(2)
     return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
-if had == '1':
-    snap_rows, _ = _geo_rows(snap, True)
-    cur_rows, cur_exists = _geo_rows(manifest, False)
-    if not cur_exists:
-        raise SystemExit(2)
-    raise SystemExit(0 if sorted(cur_rows) == sorted(snap_rows) else 1)
-if had == '0':
-    cur_rows, cur_exists = _geo_rows(manifest, False)
-    raise SystemExit(1 if cur_exists and cur_rows else 0)
-raise SystemExit(2)
+def _decide():
+    if had == '1':
+        snap_rows, _ = _geo_rows(snap, True)
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        if not cur_exists:
+            return 2
+        return 0 if sorted(cur_rows) == sorted(snap_rows) else 3
+    if had == '0':
+        cur_rows, cur_exists = _geo_rows(manifest, False)
+        return 3 if cur_exists and cur_rows else 0
+    return 2
+try:
+    raise SystemExit(_decide())
+except Exception:
+    # Uncaught error while reading/parsing (UnicodeDecodeError,
+    # OSError, ...): undecidable, never "committed".
+    raise SystemExit(2)
 PY_GEO_TXN_STALE
 }
 restore_geo_transaction() {
@@ -32576,7 +32768,7 @@ restore_geo_transaction() {
         _geo_txn_stale_check "$_mhad" "$txn/manifest.old"; _stale_rc=$?
         case "$_stale_rc" in
             0) : ;;
-            1) return 2 ;;
+            3) return 2 ;;
             *) _geo_quarantine_transaction || true; return 1 ;;
         esac
     fi
@@ -35373,10 +35565,13 @@ PY_HOT_BIND
     # legacy dokodemo-door API; first when .api.listen is set). Any
     # other layout reads as unguarded (fail closed: restart).
     # G4-02 (arb-B): the predicate also requires a resolving
-    # domainStrategy (IPOnDemand or IPIfNonMatch): with AsIs -- or
-    # an absent field, whose Xray default is AsIs -- a domain
-    # destination is never resolved for routing, so the guard rule
-    # cannot match it and the config reads as unguarded.
+    # domainStrategy. With AsIs -- or an absent field, whose Xray
+    # default is AsIs -- a domain destination is never resolved for
+    # routing, so the guard rule cannot match it and the config reads
+    # as unguarded. R-A G-N2: only IPOnDemand counts as resolving.
+    # IPIfNonMatch resolves ONLY when no rule matches the first pass,
+    # so any later domain rule wins pass 1 and the guard never sees
+    # the resolved loopback IP; it must not be treated as equivalent.
     if jsonc_strip_comments "$cfg" 2>/dev/null | jq -e '
         def abox_loopback_rule:
             {type: "field", ip: ["127.0.0.0/8", "::1/128"], outboundTag: "block"};
@@ -35386,7 +35581,7 @@ PY_HOT_BIND
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
         | ($t != "block")
-          and (((.routing.domainStrategy // "AsIs") == "IPOnDemand") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch"))
+          and ((.routing.domainStrategy // "AsIs") == "IPOnDemand")
           and (([.outbounds[]? | select(.tag == "block")] as $blocks
                 | ($blocks | length) == 1 and $blocks[0].protocol == "blackhole")
           and (if .api.listen != null then (.routing.rules[0] == $guard)
@@ -35551,10 +35746,13 @@ xray_apply_loopback_guard() {
         # (the Xray default when the field is absent), a domain
         # destination is never resolved for routing, so the loopback
         # IP rule above never matches it and the domain can resolve
-        # to loopback at the outbound stage. IPOnDemand resolves
-        # domains for routing; IPIfNonMatch is equally safe and is
-        # preserved, as is any other explicit value.
-        | if (.routing.domainStrategy // "AsIs") == "AsIs" then .routing.domainStrategy = "IPOnDemand" else . end
+        # to loopback at the outbound stage. R-A G-N2: IPIfNonMatch
+        # is NOT equally safe -- it resolves only when no rule matches
+        # the first pass, so any later domain rule wins pass 1 and the
+        # guard never sees the resolved loopback IP. Normalize both
+        # unsafe values to IPOnDemand; any other explicit value is
+        # preserved, as before.
+        | if ((.routing.domainStrategy // "AsIs") == "AsIs") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") then .routing.domainStrategy = "IPOnDemand" else . end
     ' "$src" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     # R27b-M2: a stripped-to-empty input makes jq emit nothing with rc
     # 0, and `jq empty` also passes on an empty file: refuse an empty
@@ -42926,11 +43124,23 @@ EOF_SVC
     # its fresh domain within a minute.)
     local _argo_switch_bak_dir='' _argo_switch_fail=0 _argo_switch_restore_fail=0 _u='' _upath=''
     local -a _argo_switch_restored=()
+    local _argo_switch_backup_fail=0 _argo_switch_existed=''
     _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
     for _u in argo-vmess argo-vless; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
-        if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || true; fi
+        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u"; fi
+        if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || _argo_switch_backup_fail=1; fi
     done
+    # R-A G-N7: a failed backup used to be swallowed (`|| true`) and
+    # the unit removed anyway; the restore loop then skipped it (no
+    # backup file) while die() still claimed "the temp deployment was
+    # restored and is kept". Confirm BOTH units are fully backed up
+    # before ANY removal: a backup failure dies here, with the temp
+    # deployment untouched.
+    if (( _argo_switch_backup_fail != 0 )); then
+        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+        die 'Failed to back up the temp Argo units; temp deployment kept.'
+    fi
     argo_remove_unit argo-vmess || _argo_switch_fail=1
     argo_remove_unit argo-vless || _argo_switch_fail=1
     if (( _argo_switch_fail != 0 )); then
@@ -42938,6 +43148,13 @@ EOF_SVC
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
             if [[ -f "$_argo_switch_bak_dir/${_u}" && ! -e "$_upath" && ! -L "$_upath" ]]; then
                 if cp -a -- "$_argo_switch_bak_dir/${_u}" "$_upath" 2>/dev/null; then _argo_switch_restored+=("$_u"); else _argo_switch_restore_fail=1; fi
+            elif [[ "$_argo_switch_existed" == *" $_u "* && ! -e "$_upath" && ! -L "$_upath" ]]; then
+                # R-A G-N7: the unit existed before the switch, was
+                # removed, but has no backup to restore from (e.g. a
+                # symlink the backup loop skips). A missing backup
+                # counts as a restore failure -- never claim the
+                # deployment was restored when a leg is gone for good.
+                _argo_switch_restore_fail=1
             fi
         done
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _argo_switch_restore_fail=1; fi
@@ -44015,7 +44232,11 @@ _menu_info_collect() {
         # boundary. Without one, 127.0.0.11 / 127.0.0.10 (Docker's
         # embedded resolver and friends) prefix-matched 127.0.0.1
         # and the panel misreported them as dnscrypt-proxy DoH.
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[ \t]*nameserver[ \t]+127\.0\.0\.1([[:space:];#]|$)' /etc/resolv.conf 2>/dev/null; then
+        # R-A G-N8: `[ \t]` inside an ERE bracket expression does not
+        # match a real TAB (GNU grep reads `\t` there as literal 't'),
+        # so a TAB-indented nameserver line was missed. [[:blank:]]
+        # matches space and TAB.
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[[:blank:]]*nameserver[[:blank:]]+127\.0\.0\.1([[:space:];#]|$)' /etc/resolv.conf 2>/dev/null; then
             _dnsmode='doh'
         elif grep -qs '^DNSOverTLS=yes' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf 2>/dev/null; then
             _dnsmode='dot'
@@ -44642,7 +44863,15 @@ _routing_commit_applied_and_restart() {
     # point with no record file and later rule deletions cannot
     # retire the still-live rules. Failure routes to the
     # existing rollback below.
-    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --argjson oldx "$_old_abs_xray" --argjson oldsb "$_old_abs_sb" --argjson newabs "$_new_abs" --argjson prex "$_pre_xray" --argjson presb "$_pre_sb" '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
+    # R-A G-N10: the rule JSONs below used to travel on the jq argv
+    # (--argjson prex/presb/oldx/oldsb/newabs), where anyone able to
+    # read another process's command line could see domains, CIDRs
+    # and user identifiers, and a large rule set could hit E2BIG.
+    # Same defect class as G4-06 (secrets off argv). Pass them via
+    # --rawfile file descriptors instead and fromjson inside jq, so
+    # the argv carries only /dev/fd paths (cf. the --rawfile
+    # <(printf ...) precedent elsewhere in this file).
+    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --rawfile oldx_j <(printf '%s' "$_old_abs_xray") --rawfile oldsb_j <(printf '%s' "$_old_abs_sb") --rawfile newabs_j <(printf '%s' "$_new_abs") --rawfile prex_j <(printf '%s' "$_pre_xray") --rawfile presb_j <(printf '%s' "$_pre_sb") '(($oldx_j | fromjson) as $oldx | ($oldsb_j | fromjson) as $oldsb | ($newabs_j | fromjson) as $newabs | ($prex_j | fromjson) as $prex | ($presb_j | fromjson) as $presb | {outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)})' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
         :
     else
         rm -f "$atmp"
@@ -44828,7 +45057,7 @@ routing_apply_live() {
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_xray" --argjson absorbed "$absorbed_xray" '
-                ((.routing.rules // []) | map(select((($prevr | index(.)) | not) and (([$st[0].rules[]?.xray_rule] | index(.)) != null)))) as $newly
+                ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
                 | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
@@ -44843,7 +45072,7 @@ routing_apply_live() {
                 | .routing.rules = (((.routing.rules // []) as $orig
                     | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select((($kept | index(.)) | not))] + $kept[$splice:])))
+                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
@@ -44901,7 +45130,7 @@ routing_apply_live() {
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
-                | ((.route.rules // []) | map(select((($prevr | index(.)) | not) and (($srules | index(.)) != null)))) as $newly
+                | ((.route.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (($srules | index($r)) != null)))) as $newly
                 | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
@@ -44934,7 +45163,7 @@ routing_apply_live() {
                 | .route.rules = (((.route.rules // []) as $orig
                     | ($orig | map((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + ($srules | map(select((($kept | index(.)) | not)))) + $kept[$splice:])))
+                        | $kept[0:$splice] + ($srules | map(select(. as $r | (($kept | index($r)) | not)))) + $kept[$splice:])))
                 | ($prevr | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $prevtags
                 | (.route.rules | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $refd
                 | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($tags | index($t)) | not) and ((($prevtags | index($t)) | not) or (($refd | index($t)) | . != null))))) + ($tags | map({type:"remote", tag:., format:"binary",
@@ -47494,6 +47723,17 @@ ensure_vnstat_runtime() {
     if ! command -v vnstat >/dev/null 2>&1; then
         msg "${YELLOW}[*] $(tr_msg ensure_vnstat_runtime_installing)${NC}"
         install_optional_package vnstat || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
+        # R-N30: record the event "THIS transaction installed vnstat"
+        # itself, in the transaction dir. Rollback must key on this
+        # marker, not on pre.vnstat.binary == 0: absence at pre time
+        # only proves the binary was missing then, not who installed
+        # it -- an admin installing vnstat in the window must never
+        # have their package removed. Best-effort: a failed marker
+        # write only risks leaving a txn-installed package behind
+        # (the old G6-10 gap), never a wrongful removal.
+        if [[ -n "${ABOX_TRAFFIC_TX_DIR:-}" && -d "$ABOX_TRAFFIC_TX_DIR" ]]; then
+            printf '1\n' > "$ABOX_TRAFFIC_TX_DIR/vnstat.installed_by_txn" 2>/dev/null || true
+        fi
     fi
     command -v vnstat >/dev/null 2>&1 || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_still_unavailable)${NC}" >&2; return 1; }
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -48142,7 +48382,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1
@@ -49042,8 +49288,12 @@ restore_vnstat_runtime_state() {
 
 # FINAL-AUDIT fix: undo a vnstat installation performed by the current
 # transaction. Stops and disables the service; removes the package ONLY if
-# the transaction installed it (pre.vnstat.binary == 0). Never removes a
-# package that pre-existed, as other tools may depend on it.
+# this transaction installed it, proven by the marker file
+# vnstat.installed_by_txn written by ensure_vnstat_runtime right after
+# its own successful install (R-N30). Never removes a package that
+# pre-existed, as other tools may depend on it -- and never one an admin
+# installed in the transaction window, which pre.vnstat.binary == 0
+# cannot distinguish from this transaction's own install.
 rollback_newly_installed_vnstat() {
     local tx_dir="$1" svc_name="" _rc=0
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -49067,10 +49317,10 @@ rollback_newly_installed_vnstat() {
     else
         return 0
     fi
-    # Only uninstall the package if this transaction installed it.
-    local pre_binary=1
-    [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r pre_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || pre_binary=1
-    if [[ "$pre_binary" == 0 ]]; then
+    # Only uninstall the package if this transaction installed it, as
+    # proven by the marker file (R-N30). pre.vnstat.binary == 0 only
+    # proves the binary was absent at pre time, not who installed it.
+    if [[ -f "$tx_dir/vnstat.installed_by_txn" ]]; then
         remove_optional_package vnstat 2>/dev/null || _rc=1
     fi
     return "$_rc"
@@ -49337,22 +49587,24 @@ traffic_quota_transaction_rollback() {
         elif [[ "$vnstat_state" == absent ]]; then
             # FINAL-AUDIT: pre-state was absent. If the transaction installed
             # vnstat, undo the installation: stop/disable the service, and
-            # uninstall the package only if this transaction installed it
-            # (pre.vnstat.binary == 0).
+            # uninstall the package only if this transaction installed it.
             # Audit 20261201 G6-10: the old gate fired only when
             # post.vnstat showed a present unit -- but the capture prints
             # `absent` whenever no unit is registered, even when the
             # package IS installed, so a transaction that installed the
             # package without a unit ever registering left the package
-            # behind. pre.vnstat.binary == 0 is itself proof this
-            # transaction installed it, so it fires the cleanup even when
-            # post.vnstat is absent (or was never captured -- see G6-5).
-            # The helper re-checks the binary flag before uninstalling,
-            # so a pre-existing package is never removed.
-            local _post_vnstat="" _pre_vnstat_binary=1
-            [[ -s "$tx_dir/post.vnstat" ]] && IFS= read -r _post_vnstat < "$tx_dir/post.vnstat" 2>/dev/null || true
-            [[ -f "$tx_dir/pre.vnstat.binary" ]] && IFS= read -r _pre_vnstat_binary < "$tx_dir/pre.vnstat.binary" 2>/dev/null || _pre_vnstat_binary=1
-            if [[ ( -n "$_post_vnstat" && "$_post_vnstat" != absent ) || "$_pre_vnstat_binary" == 0 ]]; then
+            # behind.
+            # R-N30: the gate is the marker file vnstat.installed_by_txn
+            # written by ensure_vnstat_runtime after its own install.
+            # pre.vnstat.binary == 0 is NOT proof this transaction
+            # installed it: an admin installing vnstat in the window
+            # (post.vnstat absent, no unit) would otherwise have their
+            # package -- and a service the helper would stop/disable --
+            # taken away. With no marker, leave the foreign install
+            # entirely alone.
+            local _txn_installed_vnstat=0
+            [[ -f "$tx_dir/vnstat.installed_by_txn" ]] && _txn_installed_vnstat=1
+            if [[ "$_txn_installed_vnstat" == 1 ]]; then
                 rollback_newly_installed_vnstat "$tx_dir" || { printf '%s\n' "A-Box traffic rollback incomplete: newly-installed vnStat cleanup failed; recovery state preserved at $tx_dir" >&2; rc=1; }
             fi
         fi
@@ -49404,8 +49656,11 @@ prepare_traffic_quota_transaction() {
         printf '%s\n' '0|none' > "$tx_dir/pre.monitor.meta" || return 1
     fi
     capture_vnstat_runtime_state > "$tx_dir/pre.vnstat" || return 1
-    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed, so
-    # rollback only uninstalls it if THIS transaction installed it.
+    # FINAL-AUDIT: record whether the vnstat binary/package pre-existed,
+    # as diagnostic pre-state. Rollback does NOT key on this file (R-N30):
+    # absence at pre time cannot prove this transaction installed it, so
+    # the install event itself is recorded by ensure_vnstat_runtime in
+    # vnstat.installed_by_txn, and only that marker authorises removal.
     if command -v vnstat >/dev/null 2>&1; then
         printf '1\n' > "$tx_dir/pre.vnstat.binary" || return 1
     else
@@ -54300,7 +54555,13 @@ _core_pid_in_unit_cgroup() {
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
     while IFS= read -r _line || [[ -n "$_line" ]]; do
-        _path="${_line##*:}"
+        # R-N29: split on the SECOND colon, not the last one. A
+        # cgroup line is "hierarchy:controllers:path" (v2: "0::/...")
+        # and the path itself may contain a colon, e.g.
+        # 0::/system.slice/foo:bar.service -- splitting on the last
+        # colon truncated that to "bar.service" and the unit never
+        # matched.
+        _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null
     return 1
@@ -56678,6 +56939,26 @@ users_reg_lock_acquire() {
             break
         fi
         if (umask 077; set -o noclobber; : > "$lock_file") 2>/dev/null; then
+            # G-N12 (audit-20261201): same pin as G3-06 in
+            # _abox_fw_state_lock (src/05): creation inherits the
+            # caller's effective gid (e.g. an SGID registry dir, or
+            # sudo -g <non-root-group>), so without this the first
+            # call leaves a 0:<non-root> lock that every later call
+            # rejects on the stat 0:0 check. Only forced as root; a
+            # non-root caller keeps the existing behaviour. On
+            # failure: return 1 without locking (the file is left
+            # in place, like G3-06).
+            if [[ "$EUID" == 0 ]]; then
+                chown 0:0 "$lock_file" 2>/dev/null || return 1
+                chmod 600 "$lock_file" 2>/dev/null || return 1
+                [[ "$(stat -c %u:%g "$lock_file" 2>/dev/null || true)" == 0:0 ]] || return 1
+                lock_mode=$(stat -c %a "$lock_file" 2>/dev/null) || return 1
+                if [[ "$lock_mode" =~ ^[0-7]{3,4}$ ]]; then
+                    (( (8#$lock_mode & 8#077) == 0 )) || return 1
+                else
+                    return 1
+                fi
+            fi
             break
         fi
         _tries=$((_tries + 1))
@@ -56745,10 +57026,19 @@ users_reg_merge_fresh() {
             ([$fresh[] | select(.name == $u.name)] | .[0])
             // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
         . as $r | ($s[0].users // []) as $fresh
+        # G-N11 (audit-20261201): claim() scans $fresh once per
+        # registry user, and the append branch below re-ran it for
+        # every (fresh, registry) pair -- O(R x F^2), ~580s at n=500
+        # (half-rotation scenario). Compute the claim of each
+        # registry user ONCE into $claims; the main loop and the
+        # append exclusion both read that list, so the merge is
+        # O(R x F). Claim results are compared by value (.c == $f):
+        # claim returns the fresh object itself, so equality holds
+        # exactly when the fresh user was claimed.
+        | ([$r.users[] | {u: ., c: (claim($fresh; .))}]) as $claims
         | .users = (
-            [.users[] | . as $u
+            [$claims[] | .u as $u | .c as $nm
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
-             | (claim($fresh; $u)) as $nm
              # R41a-M4: the $m branch must also take password_only
              # from fresh: a mode switch with the same secret kept the
              # stale mode (the header comment already promises this
@@ -56758,7 +57048,7 @@ users_reg_merge_fresh() {
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
                 ([$r.users[] | select(.secret == $f.secret and (if ($f.password_only // false) then true else (.name == $f.name) end) and (.uuid // "") == ($f.uuid // ""))] | length == 0)
-                and ([$r.users[] | select(claim($fresh; .) == $f)] | length == 0)
+                and ([$claims[] | select(.c == $f)] | length == 0)
               )])[] as $f (
                 {used: [.users[].name], out: []};
                 (.used) as $used
@@ -57032,12 +57322,21 @@ _users_cleanup_todo_write() { # $1=core $2=tag $3=proto $4=kind $5=config-sha $6
     # its commit used to overwrite a pending inbound-removed todo;
     # when the commit then failed, the guard deleted the new
     # inbound-rebuilt todo as moot and the removal steps never ran.
-    # A valid pending todo is therefore kept as-is (return 0: the
-    # caller recorded its intent, the older work still runs first);
-    # only a corrupt/unreadable todo is replaced.
+    # A valid pending todo is therefore kept as-is; only a
+    # corrupt/unreadable todo is replaced.
+    # R-N1 (audit-20261201): keeping the old todo must NOT report
+    # success. The old code returned 0 here and users_sync read rc 0
+    # as "todo recorded" (_cleanup_todo_ok=1), committed, and let
+    # complete_cleanup delete the old inbound-removed todo as moot --
+    # while the rebuilt sync's steps were never recorded and never
+    # ran, yet users_sync returned 0. Return 2 ("not saved: an older
+    # valid todo is still pending") so the caller can tell "kept old
+    # work" apart from "recorded new work" (rc 0) and from a hard
+    # failure (rc 1); users_sync runs the new steps synchronously on
+    # rc 2 instead of believing they are durably recorded.
     if [[ -f "$_todo" && ! -L "$_todo" ]] && _users_cleanup_todo_read "$_todo" >/dev/null 2>&1; then
         rm -f -- "$_tmp"
-        return 0
+        return 2
     fi
     if ! jq -cn --arg core "$1" --arg tag "$2" --arg proto "$3" --arg kind "$4" --arg sha "$5" --arg steps "$6" \
         '{core:$core,tag:$tag,proto:$proto,kind:$kind,config_sha:$sha,steps:($steps|split(","))}' > "$_tmp" 2>/dev/null; then
@@ -57568,10 +57867,25 @@ users_sync() {
         fi
     fi
     if (( _cleanup_needed == 1 )); then
-        local _new_sha=''
+        local _new_sha='' _todo_rc=0
         _new_sha=$(sha256sum -- "$tmp" 2>/dev/null | awk '{print $1}') || _new_sha=''
-        if [[ "$_new_sha" =~ ^[0-9a-f]{64}$ ]] && _users_cleanup_todo_write "$core" "$tag" "$proto" "$_cleanup_kind" "$_new_sha" "$_cleanup_steps"; then
-            _cleanup_todo_ok=1
+        if [[ "$_new_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            _users_cleanup_todo_write "$core" "$tag" "$proto" "$_cleanup_kind" "$_new_sha" "$_cleanup_steps"; _todo_rc=$?
+            if (( _todo_rc == 0 )); then
+                _cleanup_todo_ok=1
+            elif (( _todo_rc == 2 )); then
+                # R-N1 (audit-20261201): an older valid todo is still
+                # pending, so the new todo was NOT recorded. Leave
+                # _cleanup_todo_ok=0: after the commit the new steps
+                # run synchronously (the _cleanup_needed path below),
+                # exactly as when no todo could be recorded at all.
+                # The older todo stays for the guard to finish; when
+                # complete_cleanup later deletes it as moot, the new
+                # steps have already run, so nothing is lost.
+                msg "users_sync stage SYNC-21: an older post-commit cleanup todo is still pending for ${core}/${tag}; the new ${_cleanup_kind} steps were not recorded and will run synchronously after the commit" >&2
+            else
+                msg "users_sync stage SYNC-21: post-commit cleanup todo could not be recorded for ${core}/${tag}; the commit below still proceeds, and cleanup will be attempted synchronously" >&2
+            fi
         else
             msg "users_sync stage SYNC-21: post-commit cleanup todo could not be recorded for ${core}/${tag}; the commit below still proceeds, and cleanup will be attempted synchronously" >&2
         fi
@@ -57793,7 +58107,13 @@ _users_live_inbound_exists() {
     # unverifiable (rc 2): the selector below yields zero matches
     # and used to report confirmed-absent (rc 1). A missing
     # .inbounds key is still a legitimate absence (rc 1).
-    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || return 2
+    # R-N7 (audit-20261201): the array check alone is not enough --
+    # a corrupt config like {"inbounds":[null]} passes it, and the
+    # selector then reads null as "no tag" and reports confirmed
+    # absence (rc 1), so callers delete a registry that must be
+    # kept. Every element must be an object; anything else is
+    # unverifiable (rc 2).
+    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object"))))' >/dev/null 2>&1 || return 2
     printf '%s' "$_stripped" | jq -s -e --arg t "$_tag" '([.[] | (.inbounds[]? | select((.tag // "") == $t))] | length) > 0' >/dev/null 2>&1 || _jq_rc=$?
     case "$_jq_rc" in
         0) return 0 ;;
@@ -59893,16 +60213,24 @@ _nsni_apply() {
             if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "" "" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
             return 1
         fi
-        local _st_b64='' _st_json='' _st_pass='' _st_new=''
+        local _st_b64='' _st_json='' _st_new=''
         _st_b64=$(grep -o 'shadow-tls=[^#&]*' "$_ldir/$_lf" 2>/dev/null | cut -d= -f2- | head -1)
         _st_json=$(users_b64url_dec "$_st_b64" 2>/dev/null)
-        _st_pass=$(printf '%s' "$_st_json" | jq -r '.password // ""' 2>/dev/null)
         # G7a-09 (audit-20261201): the password must never travel on
         # an external process argv (jq --arg p): it is visible to any
         # local user via ps / /proc/*/cmdline. Feed it on stdin and
         # let jq read it with --rawfile /dev/stdin instead; only the
         # host name (public) stays in argv.
-        if [[ -z "$_st_b64" || -z "$_st_json" || -z "$_st_pass" ]] || ! _st_new=$(printf '%s' "$_st_pass" | jq -cn --arg h "$new" --rawfile p /dev/stdin '{version:"3", host:$h, password:$p}' 2>/dev/null | base64 | tr -d '\n\r') || [[ -z "$_st_new" ]]; then
+        # R-N9 (audit-20261201): --rawfile did not go far enough --
+        # the password was first pulled OUT of the JSON into a shell
+        # variable with `$(... jq -r ...)`, and command substitution
+        # strips its trailing LFs, so a password ending in LF was
+        # re-encoded truncated and ShadowTLS auth failed after the
+        # rotation. Keep the password inside jq throughout: read the
+        # original JSON on stdin, update only .host, and let jq
+        # re-encode it. An empty/missing password still fails the
+        # rotation (error() -> empty _st_new -> rollback below).
+        if [[ -z "$_st_b64" || -z "$_st_json" ]] || ! _st_new=$(printf '%s' "$_st_json" | jq -cn --arg h "$new" 'input | ((.password // "") | if type == "string" then . else tostring end) as $p | if $p == "" then error("nsni: empty shadowtls password") else {version:"3", host:$h, password:$p} end' 2>/dev/null | base64 | tr -d '\n\r') || [[ -z "$_st_new" ]]; then
             if _nsni_rollback "$cfg" "$bak" "$key" "$crt" "$_kebak" "$_crtbak" "$core" "$_was_running" "$_ldir/$_lf" "$_lbak" "$_kemode" "$_crtmode"; then rm -f "$bak" "$_kebak" "$_crtbak"; else msg "${RED}[!] $(tr_msg rollback_copy_fail): $bak${NC}"; fi
             return 1
         fi
@@ -60587,8 +60915,7 @@ restore_timezone_snapshot() {
     # zone name. This also covers systems without timedatectl and localtime files
     # that have no discoverable IANA name.
     if [[ -e "$dir/localtime" || -L "$dir/localtime" ]]; then
-        rm -f /etc/localtime || return 1
-        cp -a "$dir/localtime" /etc/localtime || return 1
+        _tz_restore_file "$dir/localtime" /etc/localtime || return 1
     elif [[ -f "$dir/localtime.absent" ]]; then
         rm -f /etc/localtime || return 1
     else
@@ -60598,8 +60925,7 @@ restore_timezone_snapshot() {
     # site above): a snapshot symlink with a relative target
     # dangles inside the snap dir.
     if [[ -e "$dir/etc-timezone" || -L "$dir/etc-timezone" ]]; then
-        rm -f /etc/timezone || return 1
-        cp -a "$dir/etc-timezone" /etc/timezone || return 1
+        _tz_restore_file "$dir/etc-timezone" /etc/timezone || return 1
         # 06c1-M1: if the snapshot held a symlink, also write the
         # saved target content back THROUGH the link (plain cp
         # follows it), or the apply's write to the target survives.
@@ -60640,8 +60966,7 @@ restore_timezone_snapshot() {
         # again after the apply, or set-timezone recreates what the
         # first restore removed.
         if [[ -e "$dir/localtime" || -L "$dir/localtime" ]]; then
-            rm -f /etc/localtime || return 1
-            cp -a "$dir/localtime" /etc/localtime || return 1
+            _tz_restore_file "$dir/localtime" /etc/localtime || return 1
             if [[ -L "$dir/localtime" ]]; then
                 [[ -L /etc/localtime ]] || return 1
                 [[ "$(readlink /etc/localtime 2>/dev/null || true)" == "$(readlink "$dir/localtime" 2>/dev/null || true)" ]] || return 1
@@ -60659,8 +60984,7 @@ restore_timezone_snapshot() {
         # sites above): a snapshot symlink with a relative target
         # dangles inside the snap dir.
         if [[ -e "$dir/etc-timezone" || -L "$dir/etc-timezone" ]]; then
-            rm -f /etc/timezone || return 1
-            cp -a "$dir/etc-timezone" /etc/timezone || return 1
+            _tz_restore_file "$dir/etc-timezone" /etc/timezone || return 1
             # 06c1-M1: same target-content write-back as the initial
             # restore above: set-timezone just wrote through the
             # link, so the saved target content must be put back.
@@ -60671,6 +60995,22 @@ restore_timezone_snapshot() {
             rm -f /etc/timezone || return 1
         fi
     fi
+    return 0
+}
+
+# R-N8 (audit-20261201): restore one snapshot file over a live
+# /etc file WITHOUT rm-then-cp. The old order deleted the live file
+# first, so a failed copy left /etc/localtime (or /etc/timezone)
+# missing -- after timedatectl had just rebuilt /etc/localtime as a
+# working symlink, the rollback made things worse than before it
+# ran. Stage the snapshot copy next to the target and publish it
+# with mv (same filesystem: atomic rename); a failed stage or move
+# leaves the live file untouched. $1=snapshot path $2=live path.
+_tz_restore_file() {
+    local _src="$1" _dst="$2" _stage="${2}.abox-restore.$$"
+    rm -f -- "$_stage" 2>/dev/null || return 1
+    cp -a -- "$_src" "$_stage" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
+    mv -f -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
     return 0
 }
 
@@ -60821,7 +61161,17 @@ timezone_apply_with_rollback() {
         }
     fi
     mv -T -- "$stage" "$ABOX_DIR/.tz-rollback" || {
-        if [[ -n "$_rb_aside" ]]; then mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null || true; fi
+        if [[ -n "$_rb_aside" ]]; then
+            # R-N15 (audit-20261201): a failed move-back must not be
+            # swallowed with `|| true`. The old rollback point then
+            # survives ONLY in the aside directory, which the standard
+            # rollback path never looks at -- report its path loudly
+            # (and keep the directory) instead of treating the
+            # rollback point as restored.
+            if ! mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null; then
+                msg "${RED}Timezone rollback failed; previous rollback point kept at $_rb_aside (move it back to $ABOX_DIR/.tz-rollback manually)${NC}"
+            fi
+        fi
         if ! restore_timezone_snapshot "$snap"; then
             msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
         else
@@ -61111,8 +61461,78 @@ systemd_major_version() {
     printf '%s\n' "$version"
 }
 
+# R-N27 (audit-20261201): NM connection names are stored line-wise
+# in the snapshot (nm-connection), but a name may contain CR/LF --
+# `nmcli --offline connection add` accepts such a name (keyfile
+# `id=Wired\nconn`, verified with nmcli 1.46.0), and `nmcli --escape
+# no` prints it with a real newline. Reading it back with
+# `tr -d '\r\n'` rewrote `Wired\nconn` to `Wiredconn`, so the
+# rollback looked up a connection that does not exist. Store the name
+# percent-encoded (only %, CR, LF are encoded -- everything else
+# passes through byte-identical) with a marker file, and decode on
+# read. Decode order matters: %0A/%0D BEFORE %25, so a literal "%0A"
+# in a name round-trips instead of becoming a newline.
+_nm_conn_encode() { # $1=name -> prints percent-encoded name
+    local _s="$1"
+    _s=${_s//%/%25}
+    _s=${_s//$'\r'/%0D}
+    _s=${_s//$'\n'/%0A}
+    printf '%s' "$_s"
+}
+_nm_conn_decode() { # $1=encoded -> prints original name
+    local _s="$1"
+    _s=${_s//%0A/$'\n'}
+    _s=${_s//%0a/$'\n'}
+    _s=${_s//%0D/$'\r'}
+    _s=${_s//%0d/$'\r'}
+    _s=${_s//%25/%}
+    printf '%s' "$_s"
+}
+_nm_conn_read_snapshot() { # $1=snapshot dir -> prints connection name
+    local _dir="$1" _enc=''
+    if [[ -f "$_dir/nm-connection-encoded" ]]; then
+        _enc=$(cat "$_dir/nm-connection" 2>/dev/null || true)
+        _nm_conn_decode "$_enc"
+    else
+        # Legacy snapshot (raw name, no marker): plain cat preserves
+        # an embedded newline -- the old `tr -d '\r\n'` read here
+        # mangled it. A trailing newline in the name is still lost
+        # (command substitution strips it); only encoded snapshots
+        # preserve that.
+        cat "$_dir/nm-connection" 2>/dev/null || true
+    fi
+}
+
+# R-N16 (audit-20261201): tell a definite systemd state apart from a
+# QUERY FAILURE before recording it in a snapshot. `is-enabled`
+# answers offline and prints a state word; an empty stdout means the
+# query itself failed (verified: an invalid unit name yields empty
+# output, rc 1) -- recording `${out:-disabled}` would turn that
+# failure into an actionable "disabled". `is-active --quiet` returns
+# 0 = active, 3 = inactive, 4 = unit not found (certainly not active,
+# so inactive is truthful); any other rc (rc 1 = no bus and no runtime
+# state, verified in a mount namespace with /run overmounted) is a
+# query failure. Both helpers print the state and return 1 when the
+# state cannot be determined, so the snapshot aborts instead of
+# writing an executable default.
+_dns_probe_enabled() { # $1=unit -> prints raw is-enabled output
+    local _out=''
+    _out=$(systemctl is-enabled "$1" 2>/dev/null || true)
+    [[ -n "$_out" ]] || return 1
+    printf '%s' "$_out"
+}
+_dns_probe_active() { # $1=unit -> prints active|inactive
+    local _rc=0
+    systemctl is-active --quiet "$1" 2>/dev/null || _rc=$?
+    case "$_rc" in
+        0) printf 'active'; return 0 ;;
+        3|4) printf 'inactive'; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 snapshot_dns_state() {
-    local dir="$1" backend iface connection key value _ens _link_target='' _dnscrypt_dir_mode=''
+    local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode=''
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" || return 1
     backend=$(dns_backend_detect) || return 1
@@ -61189,10 +61609,13 @@ snapshot_dns_state() {
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null || true)
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null; then printf active > "$dir/dnscrypt-service-state"; else printf inactive > "$dir/dnscrypt-service-state"; fi
     if command -v systemctl >/dev/null 2>&1; then
-        _ens=$(systemctl is-enabled dnscrypt-proxy 2>/dev/null || true)
-        printf '%s\n' "${_ens:-disabled}" > "$dir/dnscrypt-service-enabled" || return 1
+        _act=$(_dns_probe_active dnscrypt-proxy) || return 1
+        printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
+    else printf inactive > "$dir/dnscrypt-service-state"; fi
+    if command -v systemctl >/dev/null 2>&1; then
+        _ens=$(_dns_probe_enabled dnscrypt-proxy) || return 1
+        printf '%s\n' "$_ens" > "$dir/dnscrypt-service-enabled" || return 1
         # R15-F12-04: a `linked` enablement is a symlink created by
         # `systemctl link`; record its target now, while it still
         # exists, so rollback can re-create it. Without the target
@@ -61228,9 +61651,10 @@ snapshot_dns_state() {
     # (inplay is kept: dns_disable_doh still reads it as the
     # ownership proof); restore applies both below.
     if command -v systemctl >/dev/null 2>&1; then
-        _ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
-        printf '%s\n' "${_ens:-disabled}" > "$dir/dnscrypt-socket-enabled" || return 1
-        if systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then printf active > "$dir/dnscrypt-socket-active" || return 1; else printf inactive > "$dir/dnscrypt-socket-active" || return 1; fi
+        _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || return 1
+        printf '%s\n' "$_ens" > "$dir/dnscrypt-socket-enabled" || return 1
+        _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        printf '%s' "$_act" > "$dir/dnscrypt-socket-active" || return 1
     else
         printf disabled > "$dir/dnscrypt-socket-enabled" || return 1
         printf inactive > "$dir/dnscrypt-socket-active" || return 1
@@ -61273,7 +61697,11 @@ snapshot_dns_state() {
         [[ -n "$iface" ]] || return 1
         connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null) || return 1
         [[ -n "$connection" && "$connection" != '--' ]] || return 1
-        printf '%s\n' "$connection" > "$dir/nm-connection" || return 1
+        # R-N27 (audit-20261201): store the name percent-encoded (see
+        # _nm_conn_encode): a raw newline in the name would be stored
+        # multi-line and mangled back by the old `tr -d` reads.
+        printf '%s\n' "$(_nm_conn_encode "$connection")" > "$dir/nm-connection" || return 1
+        printf present > "$dir/nm-connection-encoded" || return 1
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(nmcli --escape no -g "$key" connection show "$connection" 2>/dev/null) || return 1
             value=${value%%$'\n'*}
@@ -61304,18 +61732,41 @@ nm_reapply_connection() {
 # propagates (return 1, snapshot preserved for retry). The active
 # state is verified after applying it.
 _dns_restore_socket_state() {
-    local dir="$1" _ens='' _act=''
+    local dir="$1" _ens='' _act='' _list='' _cur_ens=''
     [[ -f "$dir/dnscrypt-socket-enabled" && -f "$dir/dnscrypt-socket-active" ]] || return 0
     command -v systemctl >/dev/null 2>&1 || return 0
-    systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket' || return 0
+    # R-N18 (audit-20261201): tell enumeration failure apart from
+    # "the unit really does not exist". The old pipeline
+    # `list-unit-files ... | grep -q ... || return 0` sent both down
+    # the same success path, so a failed enumeration reported the
+    # socket state restored while it was never touched. Check the
+    # enumeration's own exit status first; only a successful
+    # enumeration that finds no such unit may skip the restore.
+    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null) || return 1
+    printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket' || return 0
     _ens=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-enabled" 2>/dev/null || true)
     _act=$(tr -d '[:space:]' < "$dir/dnscrypt-socket-active" 2>/dev/null || true)
-    case "$_ens" in
-        enabled) systemctl enable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
-        disabled) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
-        enabled-runtime) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; systemctl enable --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
-        *) return 1 ;;
-    esac
+    # R-N17 (audit-20261201): the snapshot records the raw is-enabled
+    # output, but systemd has more legal states than the three this
+    # function knew (masked, static, linked, ...). A state that needs
+    # no change must not abort the rollback: when the live state
+    # already equals the snapshot, skip the enable/disable step
+    # entirely -- in particular for states no enable/disable call
+    # can produce. Only when the states differ is an operation
+    # attempted (masked/masked-runtime via mask; static/linked and
+    # other unproducible states still fail loudly when a change is
+    # actually owed, since there is no operation that creates them).
+    _cur_ens=$(systemctl is-enabled dnscrypt-proxy.socket 2>/dev/null || true)
+    if [[ "$_cur_ens" != "$_ens" ]]; then
+        case "$_ens" in
+            enabled) systemctl enable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            disabled) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            enabled-runtime) systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1; systemctl enable --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            masked) systemctl mask dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            masked-runtime) systemctl mask --runtime dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
+            *) return 1 ;;
+        esac
+    fi
     case "$_act" in
         active) systemctl start dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
         inactive) systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1 ;;
@@ -61483,7 +61934,7 @@ restore_dns_snapshot_body() {
     # hosts too. The systemctl gate stays only on steps that truly need
     # the bus (resolved restart / socket reload below).
     if [[ "$backend" == networkmanager && -f "$dir/nm-connection" ]] && command -v nmcli >/dev/null 2>&1; then
-        connection=$(cat "$dir/nm-connection")
+        connection=$(_nm_conn_read_snapshot "$dir")
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(cat "$dir/nm-${key//./-}" 2>/dev/null || true)
             [[ "$value" == '--' ]] && value=''
@@ -62059,11 +62510,20 @@ nm_dns_verify_applied() {
     local -a _req_toks_all=()
     IFS=$', \t' read -ra _req_toks_all <<< "$v4${v6:+,$v6}" || true
     local _ns_line='' _ns_norm='' _tok_norm='' _ns_ok=0
-    while IFS= read -r _ns_line; do
+    # R-N19 (audit-20261201): `read` fails on a final line without a
+    # trailing newline, so the loop body never saw it -- a stale last
+    # nameserver passed verification while still usable as a fallback.
+    # The `|| [[ -n ... ]]` guard processes data read before EOF.
+    while IFS= read -r _ns_line || [[ -n "$_ns_line" ]]; do
         _ns_line=$(printf '%s' "$_ns_line" | awk '/^nameserver[[:space:]]/{print $2}' 2>/dev/null || true)
         [[ -n "$_ns_line" ]] || continue
-        case "$_ns_line" in 127.0.0.1|127.0.0.53|::1) continue ;; esac
+        # R-N20 (audit-20261201): the loopback exemption used to match
+        # the literal spelling before normalization, so an expanded
+        # ::1 (0:0:0:0:0:0:0:1) was compared against the requested
+        # servers and a valid config was rejected. Normalize first,
+        # then exempt on the canonical form.
         _ns_norm=$(normalize_ip_literal "$_ns_line")
+        case "$_ns_norm" in 127.0.0.1|127.0.0.53|::1) continue ;; esac
         _ns_ok=0
         for _req_tok in "${_req_toks_all[@]}"; do
             _tok_norm=$(normalize_ip_literal "$_req_tok")
@@ -62564,7 +63024,7 @@ EOF_DNS
             # restore the wrong one). Only when the snapshot has no
             # connection record (old snapshot layout) fall back to a
             # fresh selection.
-            connection=$(tr -d '\r\n' < "$dns_snap_tmp/nm-connection" 2>/dev/null || true)
+            connection=$(_nm_conn_read_snapshot "$dns_snap_tmp")
             if [[ -n "$connection" && "$connection" != '--' ]]; then
                 iface=$(nmcli -g GENERAL.DEVICES connection show "$connection" 2>/dev/null | head -1 || true)
                 [[ -n "$iface" && "$iface" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
@@ -63316,7 +63776,7 @@ dns_enable_doh() {
         msg "${RED}$(tr_msg dh_snap_install)${NC}"
         return 1
     fi
-    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
+    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
     config='/etc/dnscrypt-proxy/dnscrypt-proxy.toml'
     [[ -f "$config" && ! -L "$config" ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${RED}$(tr_msg dh_cfg_missing)${NC}"; return 1; }
     # R10-F12-4: a top-level forwarding_rules entry would keep some
@@ -64399,24 +64859,39 @@ _dns_state_mode_doh() {
 # DoT state is NOT recorded in $DNS_STATE_FILE (only mode=doh is), so
 # the live drop-in is the source of truth, mirroring the DNSOverTLS=yes
 # probe in 08-argo-traffic.sh.
+# R-N24: systemd honours the LAST DNSOverTLS= assignment, so the
+# verdict comes from the last assignment line (any value), not from
+# any yes line anywhere in the file.
 _dns_state_mode_dot() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf'
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _last
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-    grep -qE '^[[:space:]]*DNSOverTLS=yes[[:space:]]*$' "$_dropin" 2>/dev/null
+    _last=$(grep -E '^[[:space:]]*DNSOverTLS=[^[:space:]]+[[:space:]]*$' "$_dropin" 2>/dev/null | tail -1 || true)
+    [[ "$_last" =~ ^[[:space:]]*DNSOverTLS=yes[[:space:]]*$ ]]
 }
 
 # G8-7: the TLS authentication hostname of the current DoT setup, parsed
-# from the first server#name entry of the drop-in's DNS= line. Fails
+# from the first server#name entry of the drop-in's DNS= lines. Fails
 # (rc 1) when there is no usable name: a dot apply without one is
 # refused by apply_host_dns, so callers must fail closed instead of
 # applying as plain and silently dismantling DoT.
+# R-N25: DNS= is a list, not a single assignment: an empty DNS=
+# clears the list and later DNS= lines append (systemd-resolved
+# semantics). Every DNS= line is folded in order instead of reading
+# only the first one, so a drop-in that starts with an empty DNS=
+# still yields the name from the later lines.
 _dns_dot_tls_name() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name
-    local -a _servers=()
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name _val
+    local -a _servers=() _chunk=()
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-    _line=$(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null | head -1) || return 1
-    [[ -n "$_line" ]] || return 1
-    IFS=$' \t\n' read -ra _servers <<< "${_line#*=}" || true
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _val="${_line#*=}"
+        _val="${_val#"${_val%%[![:space:]]*}"}"
+        _val="${_val%"${_val##*[![:space:]]}"}"
+        if [[ -z "$_val" ]]; then _servers=(); continue; fi
+        IFS=$' \t\n' read -ra _chunk <<< "$_val" || true
+        _servers+=("${_chunk[@]}")
+    done < <(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null)
+    [[ "${#_servers[@]}" -gt 0 ]] || return 1
     for _tok in "${_servers[@]}"; do
         case "$_tok" in
             *'#'*)
@@ -64649,7 +65124,7 @@ dns_setup_tri_mode() {
         # the current TLS name instead; if the name cannot be recovered
         # from the drop-in, refuse rather than silently dismantle DoT.
         elif _dns_state_mode_dot; then
-            _tls_name=$(_dns_dot_tls_name) || { msg "${RED}DoT is active but its TLS authentication name could not be read; DNS was not changed.${NC}"; pause_return; return 1; }
+            _tls_name=$(_dns_dot_tls_name) || { msg "${RED}$(tr_msg dns_dot_tls_name_unread)${NC}"; pause_return; return 1; }
             _apply_mode='dot'
         fi
     fi
@@ -67141,16 +67616,16 @@ case "${1:-}" in
         # state file with an empty BOOT can never be stopped (stop
         # refuses it), so a boot-id read failure at start would strand
         # a live swap with no stop tool. Bring the device back down
-        # instead of writing the record. (The boot id is immutable
-        # within a boot, so the re-read below cannot differ.)
-        if [[ -n "$(_abox_boot_id)" ]]; then
-            _boot_id=$(_abox_boot_id)
-        else
+        # instead of writing the record. R-N23: the id is read ONCE
+        # and reused -- a second, independent read could fail while
+        # the first succeeded, leaving _boot_id empty and the state
+        # file with an unprovable BOOT=.
+        _boot_id=$(_abox_boot_id) || {
             swapoff "$dev" 2>/dev/null || true
             _reset_dev "$dev"
             echo "abox-zram: cannot read boot id; not recording an unprovable device" >&2
             exit 1
-        fi
+        }
         # Record which device this helper activated, bound to this
         # boot: stop only ever swaps off our own device, never a
         # foreign zram swap (distro zram-generator / zram-tools setups
@@ -67502,12 +67977,25 @@ EOF_ZRAM_CONF
         # running device, then fall through to the shared persistence
         # phase below.
         local _active_num='' _disksize='' _size_known=0 _conf_size='' _conf_algo=''
+        local _state_dev='' _state_boot='' _state_algo='' _cur_boot=''
         _active_num=${_active_dev#/dev/zram}
-        algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
-        if [[ -z "$algo" && "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/comp_algorithm" ]]; then
+        # R-N33: prefer the ACTIVE device's sysfs algorithm. The state
+        # record is only a fallback when it names this same device in
+        # this same boot; a stale record (old boot/device) must never
+        # seed the new config with the wrong algorithm.
+        if [[ "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/comp_algorithm" ]]; then
             algo=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null | head -1)
             if [[ -z "$algo" ]]; then
                 algo=$(tr -d '[:space:]' < "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null || true)
+            fi
+        fi
+        if [[ -z "$algo" ]]; then
+            _state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _state_algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _cur_boot=$(_abox_boot_id 2>/dev/null || true)
+            if [[ "$_state_dev" == "$_active_dev" && -n "$_state_boot" && -n "$_cur_boot" && "$_state_boot" == "$_cur_boot" ]]; then
+                algo="$_state_algo"
             fi
         fi
         if [[ "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/disksize" ]]; then
@@ -67536,7 +68024,17 @@ EOF_ZRAM_CONF
                 return 0
             fi
         fi
-        if [[ ! -x /usr/local/sbin/abox-zram ]]; then
+        if [[ -d /usr/local/sbin/abox-zram ]]; then
+            # R-N32: a same-name directory passes -x (searchable), so
+            # the plain -x gate below would skip the helper write and
+            # still report autostart enabled -- while the helper can
+            # never execute. Fail loudly instead of entering the
+            # persistence success path.
+            msg "${RED}$(tr_msg setup_zram_swap_helper_is_dir)${NC}"
+            pause_return
+            return 0
+        fi
+        if [[ ! -f /usr/local/sbin/abox-zram || ! -x /usr/local/sbin/abox-zram ]]; then
             if ! abox_zram_write_helper; then
                 msg "${RED}$(tr_msg setup_zram_swap_helper_write_fail)${NC}"
                 pause_return
@@ -68535,6 +69033,7 @@ validate_abox_cron_file() {
     [[ -f "$file" && ! -L "$file" ]] || return 1
     python3 -I - "$file" "${ABOX_DIR:-/etc/ddr}" <<'PY_ABOX_CRON'
 import sys
+import re
 from pathlib import Path
 # G8-8: the allowlist is written in /etc/ddr spellings, but the generator
 # installs $ABOX_DIR spellings. Fold the current $ABOX_DIR back to
@@ -68543,8 +69042,12 @@ from pathlib import Path
 # validates instead of failing the whole collection/backup.
 _abox_dir = sys.argv[2] if len(sys.argv) > 2 else '/etc/ddr'
 def _norm(_l):
+    # R-N31: fold only at a directory boundary (next char '/' or end
+    # of line). A bare substring fold corrupts /etc/ddr/... lines
+    # when ABOX_DIR is a proper prefix of /etc/ddr (e.g. /etc/dd
+    # turned /etc/ddr/socket_probe.sh into /etc/ddrr/...).
     if _abox_dir and _abox_dir != '/etc/ddr' and _abox_dir != '/':
-        return _l.replace(_abox_dir, '/etc/ddr')
+        return re.sub(re.escape(_abox_dir) + r'(?=/|$)', '/etc/ddr', _l)
     return _l
 lines=[_norm(_l) for _l in Path(sys.argv[1]).read_text(encoding='utf-8',errors='strict').splitlines()]
 # A-06-FIX: Accept BOTH formats (writes only produce new format).
@@ -70710,10 +71213,33 @@ _abox_cron_block_known_lines() {
 # L8: normalise a cron line for recognition: a non-default ABOX_DIR is
 # folded back to /etc/ddr so a block installed from a relocated runtime
 # dir is still recognised as the same schedule.
+# R-N31: fold only at a directory boundary (next char '/' or end of
+# line), mirroring validate_abox_cron_file's _norm. A bare
+# ${var//...} fold corrupts /etc/ddr/... when ABOX_DIR is a proper
+# prefix of /etc/ddr (e.g. /etc/dd -> /etc/ddrr). The line is scanned
+# literally one char at a time; the quoted "$ABOX_DIR" patterns stay
+# literal even when the line holds cron globs.
 _abox_cron_normalize_line() {
-    local _l="$1"
+    local _l="$1" _out='' _rest
     if [[ -n "${ABOX_DIR:-}" && "$ABOX_DIR" != '/etc/ddr' && "$ABOX_DIR" != '/' ]]; then
-        _l="${_l//"$ABOX_DIR"//etc/ddr}"
+        _rest="$_l"
+        while [[ -n "$_rest" ]]; do
+            case "$_rest" in
+                "$ABOX_DIR"/*)
+                    _out+='/etc/ddr/'
+                    _rest="${_rest#"$ABOX_DIR"/}"
+                    ;;
+                "$ABOX_DIR")
+                    _out+='/etc/ddr'
+                    _rest=''
+                    ;;
+                *)
+                    _out+="${_rest:0:1}"
+                    _rest="${_rest:1}"
+                    ;;
+            esac
+        done
+        _l="$_out"
     fi
     printf '%s\n' "$_l"
 }
@@ -71187,11 +71713,20 @@ _fail2ban_expected_param() {
 # negative) integers pass through; a single trailing unit (s/m/h/d/w)
 # is converted. Anything else fails (rc 1) so the caller skips the
 # parameter instead of comparing incomparable shapes.
+# R-N3: values are decimal, never octal. A leading zero must not
+# change the value (010m is 600, not 480; 08m is 480, not an error),
+# and a bare "010" must compare equal to "10", so leading zeros are
+# stripped via 10# before any arithmetic. 10# rejects a sign, so the
+# sign is carried separately (-0 normalises to 0).
 _fail2ban_seconds() {
-    local _v="$1" _n _u
-    if [[ "$_v" =~ ^(-?[0-9]+)$ ]]; then printf '%s' "${_v}"; return 0; fi
+    local _v="$1" _n _u _sign=''
+    if [[ "$_v" =~ ^(-?)([0-9]+)$ ]]; then
+        _sign="${BASH_REMATCH[1]}"; _n=$(( 10#${BASH_REMATCH[2]} ))
+        (( _n == 0 )) && _sign=''
+        printf '%s' "${_sign}${_n}"; return 0
+    fi
     if [[ "$_v" =~ ^([0-9]+)([smhdw])$ ]]; then
-        _n="${BASH_REMATCH[1]}"; _u="${BASH_REMATCH[2]}"
+        _n=$(( 10#${BASH_REMATCH[1]} )); _u="${BASH_REMATCH[2]}"
         case "$_u" in
             s) printf '%s' "$_n" ;;
             m) printf '%s' "$(( _n * 60 ))" ;;
@@ -71209,28 +71744,32 @@ _fail2ban_seconds() {
 # or [DEFAULT]) are compared. A loaded value that cannot be read counts
 # as a mismatch (fail closed): a running jail must answer `get`, and an
 # unreadable parameter must never be reported as converged.
+# R-N2: `filter` is deliberately NOT compared here: fail2ban-client(1)
+# (v1.0.1, Debian) lists no `filter` query under JAIL INFORMATION, so
+# `get <jail> filter` always fails and made this function return 1 for
+# every jail with a non-empty expected filter. Only queryable
+# parameters are compared; a filter-only change does not by itself
+# force a reload (see _fail2ban_loaded_matches_expected).
 _fail2ban_loaded_params_match() {
     local _jail="$1" _param _expected _loaded _expected_s _loaded_s
-    for _param in bantime findtime maxretry filter; do
+    for _param in bantime findtime maxretry; do
         _expected=$(_fail2ban_expected_param "$_jail" "$_param" 2>/dev/null) || _expected=''
         [[ -n "$_expected" ]] || continue
         _loaded=$(fail2ban-client get "$_jail" "$_param" 2>/dev/null | tr -d '[:space:]') || return 1
         [[ -n "$_loaded" ]] || return 1
-        if [[ "$_param" == filter ]]; then
-            [[ "$_loaded" == "$_expected" ]] || return 1
-        else
-            _expected_s=$(_fail2ban_seconds "$_expected") || continue
-            _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
-            [[ "$_loaded_s" == "$_expected_s" ]] || return 1
-        fi
+        _expected_s=$(_fail2ban_seconds "$_expected") || continue
+        _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
+        [[ "$_loaded_s" == "$_expected_s" ]] || return 1
     done
     return 0
 }
 
 # L8: does the loaded A-Box jail set equal the set the restored
 # on-disk config enables? G8-10: names alone are not enough -- a
-# same-name jail with different bantime/findtime/maxretry/filter must
+# same-name jail with different bantime/findtime/maxretry must
 # not count as converged, or the differing parameters are never applied.
+# (R-N2: filter is not compared -- it is not a queryable
+# fail2ban-client `get` parameter.)
 _fail2ban_loaded_matches_expected() {
     local _exp _ld _jail
     _exp=$(fail2ban_expected_jails | sort | paste -sd, - || true)
@@ -72333,7 +72872,7 @@ PY_RB_ENUM
     # file), so there is a single gate here. A binary-missing-managed
     # safety backup passes backup-mode validation but cannot be
     # restored, and must refuse before any destructive step.
-    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.'; }
+    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die "$(tr_msg rb_safety_backup_invalid)"; }
     # SYD-B6m: snapshot the live manifest BEFORE any destructive step;
     # clear + directory restore replace it with the backup manifest.
     local _manifest_snapshot="$work/live-manifest.tsv"
@@ -72998,6 +73537,47 @@ wallos_print_host_info() {
     msg "$(tprintf wl_hi_ip "${ipv4:-$_na}" "${ipv6:-$_na}")"
 }
 
+# R-B G-N13: list the packages a dnf install transaction would
+# actually erase. $@ = the packages to install (the --allowerasing
+# flag is added here, mirroring the real transaction). Prints one
+# package name per line for each package in the transaction's
+# "Removing:" section; prints nothing when nothing would be
+# removed. Returns 1 when the erase set cannot be determined (no
+# Transaction Summary in the dry-run output): the caller must then
+# refuse instead of running a transaction that might erase
+# packages the user never confirmed. The dry run answers "no"
+# (--assumeno) after the summary is printed, so it changes nothing.
+_wallos_dnf_erase_set() { # $@ = packages to install
+    local _dry_out='' _in_removing=0 _line='' _name=''
+    _dry_out=$(dnf install --allowerasing "$@" --assumeno 2>&1 || true)
+    [[ "$_dry_out" == *'Transaction Summary'* ]] || return 1
+    while IFS= read -r _line; do
+        # Strip leading whitespace first: entry lines are indented,
+        # and ${var%%[[:space:]]*} below takes the first field only
+        # when the line starts with it (a leading blank would make
+        # the first-whitespace match at position 0 and yield "").
+        _line=${_line#"${_line%%[![:space:]]*}"}
+        if (( _in_removing == 0 )); then
+            [[ "$_line" =~ ^Removing ]] && _in_removing=1
+            continue
+        fi
+        [[ "$_line" =~ ^Transaction\ Summary ]] && break
+        if [[ "$_line" =~ ^[A-Za-z][A-Za-z\ ]*: ]]; then
+            # Another section header (Installing:/Upgrading:/...).
+            # "Removing dependent packages:" is still a removal
+            # section, so only leave on a non-Removing header.
+            [[ "$_line" =~ ^Removing ]] && continue
+            break
+        fi
+        [[ -z "$_line" ]] && break
+        _name=${_line%%[[:space:]]*}
+        # Skip the column header and the '====' separator lines.
+        [[ "$_name" == 'Package' || ! "$_name" =~ ^[A-Za-z0-9] ]] && continue
+        printf '%s\n' "$_name"
+    done <<< "$_dry_out"
+    return 0
+}
+
 wallos_install_runtime() {
     local os_id='' answer prompt runtime_error
     [[ -r /etc/os-release ]] || return 1
@@ -73092,16 +73672,38 @@ wallos_install_runtime() {
             # resolve/download-stage failure leaves the conflicting
             # packages untouched, and the prerequisite packages and
             # the repo file above are already written by then. The
-            # wl_rt_ce_fail message says so. The consent prompt above
-            # still lists exactly the packages the transaction may
-            # erase.
+            # wl_rt_ce_fail message says so.
+            # R-B G-N13: the 15-name scan above only proves WHICH
+            # conflicting packages are installed; it does NOT prove
+            # what the transaction will erase -- dnf may also have
+            # to drop packages outside the scan (a distro docker
+            # alternative such as `moby-engine`, a dependent pulled
+            # in by the resolve). The consent prompt must therefore
+            # list the transaction's ACTUAL erase set, resolved by a
+            # dry run below, not the scan list. The old comment
+            # claiming the prompt "lists exactly the packages the
+            # transaction may erase" was wrong for exactly this
+            # reason and is replaced by the dry-run flow.
             local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
-                msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"
-                conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
-                read -r -p "$conflict_prompt" answer || return 1
-                is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
-                _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
+                local _wallos_erase_out='' _wallos_erase_rc=0
+                _wallos_erase_out=$(_wallos_dnf_erase_set "${_wallos_dnf_install[@]}") || _wallos_erase_rc=$?
+                if (( _wallos_erase_rc != 0 )); then
+                    msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
+                    return 1
+                fi
+                local -a _wallos_erase_set=()
+                [[ -n "$_wallos_erase_out" ]] && mapfile -t _wallos_erase_set <<< "$_wallos_erase_out"
+                if (("${#_wallos_erase_set[@]}" > 0)); then
+                    msg "${YELLOW}$(tprintf wl_rt_conflicts "${_wallos_erase_set[*]}")${NC}"
+                    conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
+                    read -r -p "$conflict_prompt" answer || return 1
+                    is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
+                    _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
+                fi
+                # Erase set empty: nothing would be removed, so no
+                # prompt and no --allowerasing -- the plain install
+                # below either succeeds or fails loudly.
             fi
             dnf -y install "${_wallos_dnf_install[@]}" || {
                 msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
@@ -73405,12 +74007,20 @@ _wallos_rollback_recover_impl() {
             msg "${RED}Rollback recovery refused: the pre-rollback rescue copy ${_rescue} is missing; refusing to recover to the restored backup data.${NC}" >&2
             return 1
         fi
+        # a14-N2: pre-check ALL three trees for mountpoints BEFORE
+        # replacing any of them. The old per-item check inside the
+        # loop below replaced db, then refused logos -- leaving
+        # mixed trees after the container was already removed.
         for _rb_name in db logos .abox-state; do
             if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
                 if path_tree_has_mountpoint "$WALLOS_DIR/$_rb_name"; then
                     msg "${RED}Rollback recovery refused: $WALLOS_DIR/$_rb_name contains a mountpoint; refusing to replace it with the rescued copy.${NC}" >&2
                     return 1
                 fi
+            fi
+        done
+        for _rb_name in db logos .abox-state; do
+            if [[ -e "$WALLOS_DIR/$_rb_name" || -L "$WALLOS_DIR/$_rb_name" ]]; then
                 rm -rf -- "$WALLOS_DIR/$_rb_name" || return 1
             fi
             if [[ -e "$_rescue/$_rb_name" || -L "$_rescue/$_rb_name" ]]; then
@@ -75577,8 +76187,8 @@ EOF_B15_SIDECAR
     if [[ -f "$WALLOS_DIR/.upgrade-transaction.cftoken" && ! -L "$WALLOS_DIR/.upgrade-transaction.cftoken" ]]; then
         # R14-01: a failed restore must fail recovery — restarting the
         # tunnel with an unrestored token would keep the new identity.
-        cp -a "$WALLOS_DIR/.upgrade-transaction.cftoken" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}Recovery could not restore the tunnel token; refusing to report success, journal kept.${NC}"; return 1; }
-        chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}Recovery could not secure the restored tunnel token; refusing to report success, journal kept.${NC}"; return 1; }
+        cp -a "$WALLOS_DIR/.upgrade-transaction.cftoken" "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_token_restore_fail)${NC}"; return 1; }
+        chmod 600 "$WALLOS_CF_TOKEN_FILE" 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_token_secure_fail)${NC}"; return 1; }
     fi
     # R1-15-01: align both frontends with the recovered mode before
     # deleting the journal; never report success on a misaligned
@@ -75606,7 +76216,7 @@ EOF_B15_SIDECAR
                     if ! wallos_https_teardown >/dev/null 2>&1; then
                         msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
                     fi
-                    msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                     return 1
                 fi
                 if ! is_service_running abox-wallos-caddy 2>/dev/null; then
@@ -75614,7 +76224,7 @@ EOF_B15_SIDECAR
                     # front is already down — drop the stale unit and
                     # config instead of leaving a crash-loop behind.
                     wallos_https_teardown >/dev/null 2>&1 || msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
-                    msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                     return 1
                 fi
             else
@@ -75632,12 +76242,12 @@ EOF_B15_SIDECAR
                         if ! wallos_https_teardown >/dev/null 2>&1; then
                             msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
                         fi
-                        msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                        msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                         return 1
                     fi
                     if ! is_service_running abox-wallos-caddy 2>/dev/null; then
                         wallos_https_teardown >/dev/null 2>&1 || msg "${RED}$(tr_msg wl_rc_caddy_teardown_fail)${NC}"
-                        msg "${RED}Recovery restored Wallos but its Caddy frontend is not running; refusing to report success, journal kept.${NC}"
+                        msg "${RED}$(tr_msg wl_rc_caddy_not_running)${NC}"
                         return 1
                     fi
                 fi
@@ -75648,10 +76258,10 @@ EOF_B15_SIDECAR
             if ! is_service_running abox-wallos-cftunnel 2>/dev/null; then
                 _rec_cfhost=$(wallos_state_value CFHOST 2>/dev/null || true)
                 if [[ ! "$_rec_cfhost" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || ! wallos_cftunnel_setup "$_rec_cfhost"; then
-                    msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"
                     return 1
                 fi
-                is_service_running abox-wallos-cftunnel 2>/dev/null || { msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"; return 1; }
+                is_service_running abox-wallos-cftunnel 2>/dev/null || { msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"; return 1; }
             else
                 # R14-01: the running cloudflared still uses the token it
                 # started with; restart so it re-reads the restored file.
@@ -75659,10 +76269,10 @@ EOF_B15_SIDECAR
                 wallos_cftunnel_restart
                 _rc=$?
                 if (( _rc == 1 )); then
-                    msg "${RED}Recovery restored Wallos but could not re-establish its tunnel frontend with the restored token; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_reestablish_fail)${NC}"
                     return 1
                 elif (( _rc == 2 )); then
-                    msg "${RED}Recovery restored Wallos but its tunnel frontend is not running; refusing to report success, journal kept.${NC}"
+                    msg "${RED}$(tr_msg wl_rc_tunnel_not_running)${NC}"
                     return 1
                 fi
             fi
@@ -75799,7 +76409,11 @@ _wallos_mkdir_parents_safe() {
         if [[ -e "$_acc" ]]; then
             [[ -d "$_acc" ]] || return 1
         else
-            mkdir -- "$_acc" 2>/dev/null || return 1
+            # a14-N4: a concurrent creator may win the race between
+            # the [[ -e ]] check above and this mkdir; EEXIST then
+            # fails the mkdir even though the directory now exists.
+            # Re-check: an existing real directory is success.
+            mkdir -- "$_acc" 2>/dev/null || [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
             [[ -d "$_acc" && ! -L "$_acc" ]] || return 1
         fi
     done
@@ -76078,7 +76692,7 @@ EOF_WF2B_FILTER
 [Definition]
 actionstart =
 actionstop =
-actioncheck = iptables -n -L DOCKER-USER >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1
+actioncheck = case "<ip>" in *:*) ip6tables -n -L DOCKER-USER >/dev/null 2>&1;; *) iptables -n -L DOCKER-USER >/dev/null 2>&1;; esac
 actionban = case "<ip>" in *:*) ip6tables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 actionunban = case "<ip>" in *:*) ip6tables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst6 --dport 80 -s <ip> -j REJECT --reject-with icmp6-port-unreachable;; *) iptables -D DOCKER-USER -p tcp -m conntrack --ctorigdstport <port>$_dst4 --dport 80 -s <ip> -j REJECT --reject-with icmp-port-unreachable;; esac
 
@@ -77267,7 +77881,11 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
     local _tries=0 _resp='' _body=''
     while (( _tries < 6 )); do
         _resp=''
-        if ! _resp=$(curl -sS -L --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
+        # a15-N9: --proto/--proto-redir pin every hop to https, like
+        # the other curl callsites in this file (e.g. 292, 774).
+        # a15-N10: --max-filesize bounds the body: --max-time alone
+        # bounds time only, and the full body is held in $_resp.
+        if ! _resp=$(curl -sS -L --proto =https --proto-redir =https --max-filesize 1048576 --max-time 8 -w '\n%{http_code}' "https://${host}/" 2>/dev/null); then
             sleep 2; _tries=$((_tries + 1)); continue
         fi
         _code="${_resp##*$'\n'}"
@@ -77275,7 +77893,7 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
         case "$_code" in
             200|301|302|303|307|308)
                 if [[ "$_body" == *'Wallos - Subscription Tracker'* ]]; then return 0; fi
-                msg "${RED}The public URL https://${host}/ responded (HTTP ${_code}) but did not serve Wallos (no Wallos page found); the domain may point at a different server.${NC}"
+                msg "${RED}$(tprintf wl_cf_not_wallos "https://${host}/" "$_code")${NC}"
                 return 1 ;;
             ''|000|5*) sleep 2; _tries=$((_tries + 1)); continue ;;
             *) break ;;
@@ -77456,13 +78074,21 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
         fi
         if [[ "$_rbd_created_id" =~ ^[0-9a-f]{64}$ ]]; then
             WALLOS_CREATED_CONTAINER_ID="$_rbd_created_id"
-        else
-            local _rbd_pin=''
-            _rbd_pin=$(_wallos_container_id 2>/dev/null || true)
-            if [[ -n "$_rbd_pin" ]] && [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rbd_pin" 2>/dev/null || true)" == "true" ]]; then
-                WALLOS_CREATED_CONTAINER_ID="$_rbd_pin"
-            fi
         fi
+        # R-B G-N6: no name-based fallback here. The run FAILED, so a
+        # live container named wallos (if any) may belong to another
+        # transaction that won the name first (name conflict); only
+        # the cidfile proves THIS attempt created a container.
+        # Pinning by name + managed label would record the foreign
+        # container as this attempt's product, and the caller's
+        # rollback/cleanup could then delete it while the journal
+        # records the wrong ID. Without a usable cidfile the ID
+        # stays empty and the caller treats the rebind as failed
+        # with no container to clean up by ID. (The success branch
+        # below keeps its pin: a successful `docker run --name
+        # wallos` guarantees the named container is this attempt's
+        # -- docker enforces name uniqueness at creation -- so
+        # there the name is evidence, not a guess.)
         rm -rf -- "$_rbd_cid_dir"; return 1; }
     if [[ -f "$_rbd_cid_dir/id" ]]; then
         IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
@@ -77740,20 +78366,53 @@ _wallos_db_repair_abort() {
     return 1
 }
 
+# R-B G-N5: copy one backup sidecar onto the live set without ever
+# writing through a destination symlink. A planted symlink at the
+# destination would otherwise redirect the copy onto an outside file.
+# The symlink itself is removed (its target is never touched); the
+# copy is verified to have landed as a regular file.
+_wallos_db_repair_copy_sidecar() { # $1=source $2=destination
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    if [[ -L "$2" ]]; then
+        rm -f -- "$2" || return 1
+    fi
+    cp -- "$1" "$2" || return 1
+    [[ -f "$2" && ! -L "$2" ]] || return 1
+    return 0
+}
+
 # G9b-05: resume a database repair interrupted (or failed) by an
 # earlier run, before the fresh diagnosis. The journal names the
 # verified pre-repair backup set (db + sidecars, hash-checked when
-# it was made). The live state is exactly one of:
-#  - live db hash == backup db hash: the interrupt hit BEFORE the
-#    swap; nothing to complete -- drop the stale journal and let the
-#    normal flow retry from scratch.
-#  - live db differs from the backup: the new template was installed
-#    and the interrupt hit after the swap, before/during sidecar
-#    cleanup; the old sidecars are preserved in the backup, so
-#    remove them (they must never attach to the new db), drop the
-#    journal, and let the normal flow re-diagnose the cleaned state.
+# it was made) and records two hashes: pre_repair_hash (the live db
+# hash before the swap) and new_db_hash (the staged template hash,
+# recorded before the rename). The live state is exactly one of:
+#  - live db hash == new_db_hash (R-B G-N3: positive proof the new
+#    template was installed; checked FIRST, so it stays proof even
+#    if the backup was rotated to template content): the interrupt
+#    hit after the swap, before/during sidecar cleanup; the old
+#    sidecars are preserved in the backup, so remove them (they must
+#    never attach to the new db), drop the journal, and let the
+#    normal flow re-diagnose the cleaned state.
+#  - live db hash == pre-repair hash (or, for journals that predate
+#    the hash records, == backup db hash): the interrupt hit BEFORE
+#    the swap. Complete any backup sidecar the live set is missing
+#    (R-B G-N4: the interrupt may have hit during THIS function's
+#    own backup restore -- db copied, WAL not yet -- and a bare
+#    journal drop would accept that half-restored set as complete
+#    and lose the WAL's committed rows), drop the stale journal,
+#    and let the normal flow retry from scratch. A sidecar live
+#    already has is left alone: it may hold newer committed rows
+#    than the backup, and the fresh repair backs it up before
+#    replacing anything.
 #  - live db missing: restore the consistent backup set, drop the
 #    journal, and let the normal flow re-diagnose.
+#  - anything else (hashes merely differ, a hash read failed, the
+#    backup was rotated/replaced, or the journal predates the hash
+#    records while the new db is already installed): REFUSE with
+#    the journal kept. A hash difference proves nothing about
+#    which db is live, and deleting sidecars on that evidence
+#    could discard WAL rows holding committed transactions.
 # A journal whose backup is gone or unreadable refuses (journal
 # kept): without the backup the old/new distinction cannot be made
 # and deleting sidecars would destroy the only copy of old WAL rows.
@@ -77765,40 +78424,69 @@ _wallos_db_repair_abort() {
 # Reads the caller's locals _cid/_was_running/_had_container/_db
 # (bash dynamic scope; only called from wallos_db_repair_poisoned).
 _wallos_db_repair_resume_interrupted() {
-    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side=''
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash=''
     [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
     _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
         msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
         return 1
     fi
+    # R-B G-N3: read the recorded hashes (empty for journals written
+    # before the hash records existed; the branches below treat an
+    # empty record as "no proof", never as a match).
+    _pre_hash=$(awk -F= '$1 == "pre_repair_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    _new_hash=$(awk -F= '$1 == "new_db_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     if (( _had_container == 1 )) && (( _was_running == 1 )); then
         _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
     fi
     _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
     _bak_hash=$(sha256sum "$_rb/wallos.db" 2>/dev/null | awk '{print $1}')
-    if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
-        msg "${YELLOW}Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.${NC}"
+    # R-B G-N3: the new-db branch is checked FIRST. Live == new hash
+    # is positive proof the template was installed, and it stays
+    # proof even if the backup was rotated to template content
+    # (live == backup as well); the pre-repair branch below would
+    # then wrongly keep the stale WAL next to the new db. The
+    # reverse collision (live == pre hash AND == new hash) cannot
+    # occur in a genuine repair: the template differs from the
+    # poisoned db by construction (the diagnose step only repairs
+    # a db that fails the template's own checks).
+    if [[ -n "$_new_hash" && -n "$_live_hash" && "$_live_hash" == "$_new_hash" ]]; then
+        msg "${YELLOW}$(tr_msg wl_repair_resume_sidecars)${NC}"
+        for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+            rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+        done
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    if [[ -n "$_live_hash" && ( ( -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ) || ( -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ) ) ]]; then
+        msg "${YELLOW}$(tr_msg wl_repair_resume_stale)${NC}"
+        for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+            [[ -e "$_rb/$_side" ]] || continue
+            [[ -e "$WALLOS_DIR/db/$_side" ]] && continue
+            _wallos_db_repair_copy_sidecar "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+        done
         rm -f -- "$_rj" || return 1
         return 0
     fi
     if [[ ! -f "$_db" ]]; then
-        msg "${YELLOW}Resuming interrupted database repair: live database missing; restoring the consistent backup set.${NC}"
+        msg "${YELLOW}$(tr_msg wl_repair_resume_restore)${NC}"
         for _side in wallos.db wallos.db-wal wallos.db-shm wallos.db-journal; do
             [[ -e "$_rb/$_side" ]] || continue
-            [[ -f "$_rb/$_side" && ! -L "$_rb/$_side" ]] || return 1
-            cp -- "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+            _wallos_db_repair_copy_sidecar "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
         done
-        [[ "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
+        [[ -n "$_bak_hash" && "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
         rm -f -- "$_rj" || return 1
         return 0
     fi
-    msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
-    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
-        rm -f -- "$WALLOS_DIR/db/$_side" || return 1
-    done
-    rm -f -- "$_rj" || return 1
-    return 0
+    # R-B G-N3: anything else (hashes merely differ, a hash read
+    # failed, the backup was rotated/replaced, or the journal
+    # predates the hash records while the new db is already
+    # installed) REFUSES with the journal kept. A hash difference
+    # proves nothing about which db is live, and deleting sidecars
+    # on that evidence could discard WAL rows holding committed
+    # transactions.
+    msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal state cannot be proven to be the new database; refusing to resume')${NC}"
+    return 1
 }
 
 wallos_db_repair_poisoned() {
@@ -77873,7 +78561,10 @@ wallos_db_repair_poisoned() {
     # G9b-05: a leftover repair journal must be resumed (and cleared)
     # before the fresh diagnosis, or the diagnose gate above would
     # refuse every retry of an interrupted repair.
-    _wallos_db_repair_resume_interrupted || return 1
+    # a15-N5: resume may have stopped a running container before
+    # failing; like every later failure path in this function, route
+    # through the shared abort so the container is restarted.
+    _wallos_db_repair_resume_interrupted || { _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     _diag=$(wallos_db_diagnose "$_image"); _drc=$?
     case "$_drc" in
         1) msg "${GREEN}$(tr_msg wl_repair_healthy)${NC}"; return 0 ;;
@@ -77937,6 +78628,10 @@ wallos_db_repair_poisoned() {
     [[ "$(sha256sum "$_backup_dir/wallos.db" 2>/dev/null | awk '{print $1}')" == "$_hash_after" ]] || { msg "${RED}$(tprintf wl_repair_abort 'backup verification failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     # Journal the repair before the destructive step, so an interrupted
     # run leaves a record of what was backed up.
+    # R-B G-N3: also record the pre-repair hash (the live db hash
+    # revalidated after quiescing) and, below, the staged template
+    # hash: a later resume needs positive proof of which db is live
+    # -- a hash that merely differs from the backup proves nothing.
     _journal="$WALLOS_DIR/.db-repair-journal"
     {
         echo "phase=active"
@@ -77944,6 +78639,7 @@ wallos_db_repair_poisoned() {
         echo "backup=$_backup_dir"
         echo "image=$_image"
         echo "container=$_cid"
+        echo "pre_repair_hash=$_hash_after"
         echo "started=$(now_iso)"
     } > "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     chmod 600 "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal permission failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
@@ -77965,6 +78661,14 @@ wallos_db_repair_poisoned() {
     chown 82:82 "$_staged" || { msg "${RED}$(tprintf wl_repair_abort 'template ownership failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     chmod 600 "$_staged" || { msg "${RED}$(tprintf wl_repair_abort 'template permission failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     _staged_hash=$(sha256sum "$_staged" 2>/dev/null | awk '{print $1}')
+    # R-B G-N3: record the staged template hash BEFORE the rename,
+    # so a resume interrupted anywhere after this point can prove
+    # the live db is the new one. Written before the rename on
+    # purpose: while the live db is still the pre-repair one the
+    # record authorizes nothing (the resume only deletes sidecars
+    # when live == new_db_hash), and a failed rename leaves the
+    # journal -- and the pre-repair db -- for the resume to retry.
+    printf '%s\n' "new_db_hash=${_staged_hash:-}" >> "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     # Exact-destination rename: -T refuses to treat a symlinked $_db
     # as a directory. The live-symlink check is a policy rejection
     # (fail closed on an unexpected live symlink); the device check
@@ -78541,25 +79245,33 @@ _wallos_fw_rule_live() {
 }
 
 # G9b-08(B): print the live managed Wallos container's publicly
-# published HostPorts (one "hostip:hostport" pair per line).
+# published HostPorts (one "hostip:hostport/proto" entry per line).
 # Tri-state: 0 = probed (container absent, or present and managed --
 # pairs printed, possibly none); 1 = a container holds the name but
-# is not A-Box-managed (refuse); 2 = unknown (no docker binary, or
-# an inspect error that is not a proven absence).
+# is not A-Box-managed (refuse); 2 = unknown (no docker binary, an
+# inspect error that is not a proven absence, or a failed Ports
+# query -- a15-N8: a failed query must not masquerade as "no ports").
 # Only non-loopback bindings are printed: a loopback-only HostPort
 # never had a public firewall opening, and its port number alone
 # must never become evidence against another feature's public rule.
 _wallos_fw_container_ports() {
-    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport=''
+    local _err='' _cid='' _lbl='' _pairs='' _pair='' _hip='' _hport='' _proto=''
     if _err=$(docker container inspect wallos 2>&1 >/dev/null); then
         _cid=$(_wallos_container_id 2>/dev/null || true)
         [[ -n "$_cid" ]] || return 2
         _lbl=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_cid" 2>/dev/null || true)
         [[ "$_lbl" == 'true' ]] || return 1
-        _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null || true)
+        # a15-N8: a failed Ports query is unknown (2), not "no ports".
+        # a15-N7: the Go template keeps the protocol key $k, so a UDP
+        # publish is no longer reported as a bare HostIp:HostPort.
+        if ! _pairs=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Ports}}{{range $v}}{{$k}}|{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' "$_cid" 2>/dev/null); then
+            return 2
+        fi
         for _pair in $_pairs; do
-            _hip="${_pair%:*}"; _hport="${_pair##*:}"
-            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s\n' "$_hip" "$_hport" ;; *) continue ;; esac
+            _proto="${_pair%%|*}"; _proto="${_proto##*/}"
+            _hip="${_pair#*|}"; _hip="${_hip%:*}"; _hport="${_pair##*:}"
+            case "$_proto" in tcp|udp) ;; *) continue ;; esac
+            case "$_hip" in ''|0.0.0.0|::) printf '%s:%s/%s\n' "$_hip" "$_hport" "$_proto" ;; *) continue ;; esac
         done
         return 0
     elif _wallos_container_gone "$_err"; then
@@ -78647,19 +79359,23 @@ wallos_fw_import_legacy_registry() {
     # cannot be verified, so a success claim would be unverified);
     # with a registry in place the registry identifies the openings
     # and the probe gap is skipped.
-    local _cports='' _cprc=0 _cport='' _container_ports_found=0
+    local _cports='' _cprc=0 _cport='' _cproto='' _cspec='' _container_ports_found=0
     local -a _ccandidates=()
     _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
     case "$_cprc" in
         0)
             for _cport in $_cports; do
-                _cport="${_cport##*:}"
-                if valid_canonical_port "$_cport" 2>/dev/null; then
+                # a15-N7: helper entries are "hostip:hostport/proto";
+                # register the REAL protocol, never a hardcoded /tcp.
+                _cproto="${_cport##*/}"
+                _cspec="${_cport%/*}"; _cspec="${_cspec##*:}"
+                case "$_cproto" in tcp|udp) ;; *) continue ;; esac
+                if valid_canonical_port "$_cspec" 2>/dev/null; then
                     # Container-derived candidates are probed in their
                     # own loop below: their HostIp was already proven
                     # public by the helper, so the state-BIND gate of
                     # the state-candidate loop must not skip them.
-                    _ccandidates+=("${_cport}/tcp")
+                    _ccandidates+=("${_cspec}/${_cproto}")
                     _container_ports_found=1
                 fi
             done
@@ -92200,7 +92916,7 @@ main_loop() {
                 msg "${CYAN}15.${NC}  VPS 一键优化                       ${CYAN}20.${NC}  彻底卸载脚本与核心${NC}"
                 msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
                 msg "${CYAN}0.${NC}  退出脚本"
-                msg "${CYAN}r/R.${NC}  一鍵 Reality"
+                msg "${CYAN}r/R.${NC}  一键 Reality"
                 ;;
         esac
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"

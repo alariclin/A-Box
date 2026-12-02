@@ -5094,10 +5094,10 @@ extract_abox_iptables_rules() {
         next
       }
       /^-A / {
-        base=($0 ~ /--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        wl=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        drop=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        hop=($0 ~ /--comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
+        base=($0 ~ /-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        wl=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        drop=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        hop=($0 ~ /-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
         owned=(base || wl || drop || hop)
         special=(wl || drop || hop)
         if ((mode=="all" && owned) || special) {

@@ -1016,7 +1016,7 @@ remove_ss_source_whitelist_rules() {
         for proto in tcp udp; do
             while :; do
                 ipt_out=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { failed=1; break; }
-                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("--comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
+                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("-m comment --comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
                 [[ -n "$line" ]] || break
                 line=${line//\"/}
                 rule="${line#-A INPUT }"
@@ -1048,7 +1048,7 @@ sync_ss_whitelist_ip_to_env() {
     # rules still yields an empty list, which is a genuine empty
     # whitelist and is written as before.
     ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-        $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+        $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
             for (i = 1; i < NF; i++) {
                 if ($i == "-s") { sub(/\/32$/, "", $(i+1)); print $(i+1) }
             }
@@ -1063,7 +1063,7 @@ sync_ss_whitelist_ip_to_env() {
             return 1
         fi
         v6ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-            $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+            $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
                 for (i = 1; i < NF; i++) {
                     if ($i == "-s") { sub(/\/128$/, "", $(i+1)); print $(i+1) }
                 }

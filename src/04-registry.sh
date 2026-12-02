@@ -4365,7 +4365,7 @@ firewall_snapshot_is_abox_managed() {
         # is duplicated (awk ERE has no backreferences); the two
         # alternatives anchor at the same position after --comment.
         if (table == "") exit 1
-        if ($0 ~ /--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
+        if ($0 ~ /-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
         exit 1
       }
       {exit 1}
@@ -4892,7 +4892,7 @@ reorder_one() {
     # snapshot_owned) -- the loose `"?([[:space:]]|$)` tail let a
     # foreign "A-Box-443-tcp-DROP maintenance note" count as a
     # target rule, so the rebuild deleted it.
-    local wl_re="--comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="--comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
+    local wl_re="-m comment --comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="-m comment --comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -5158,7 +5158,7 @@ reorder_one() {
         # mid-value (A-Box-8000:<marker>:8010-tcp-WL), which no
         # longer matches the owned grammar and the reorder then
         # failed its own verification and rolled back.
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
+        if [[ "$_in" =~ (.*-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -5488,7 +5488,7 @@ reorder_plain_accepts() {
             # tail let "A-Box-444-tcp maintenance note" count as a
             # managed ACCEPT, and it was then moved before the
             # terminal DROP (fail-open).
-            if [[ "$line" =~ --comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
+            if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
                 # R19a-01: record the normalised spec (same transform
                 # as the delete below) of every A-Box ACCEPT seen
                 # before the terminal rule. A post-terminal candidate
@@ -5576,7 +5576,7 @@ reorder_policy() {
         # which then deleted it as an owned rule. Two branches (not
         # one alternation group) so BASH_REMATCH[1] stays the port
         # and [3] the proto in both branches.
-        if [[ "$line" =~ --comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ --comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
+        if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
             port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[3]}"; key="${port}|${proto}"
             [[ -n "${seen[$key]:-}" ]] && continue
             seen[$key]=1

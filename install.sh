@@ -21501,7 +21501,7 @@ firewall_snapshot_is_abox_managed() {
         # is duplicated (awk ERE has no backreferences); the two
         # alternatives anchor at the same position after --comment.
         if (table == "") exit 1
-        if ($0 ~ /--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
+        if ($0 ~ /-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
         exit 1
       }
       {exit 1}
@@ -22028,7 +22028,7 @@ reorder_one() {
     # snapshot_owned) -- the loose `"?([[:space:]]|$)` tail let a
     # foreign "A-Box-443-tcp-DROP maintenance note" count as a
     # target rule, so the rebuild deleted it.
-    local wl_re="--comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="--comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
+    local wl_re="-m comment --comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="-m comment --comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -22294,7 +22294,7 @@ reorder_one() {
         # mid-value (A-Box-8000:<marker>:8010-tcp-WL), which no
         # longer matches the owned grammar and the reorder then
         # failed its own verification and rolled back.
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
+        if [[ "$_in" =~ (.*-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -22624,7 +22624,7 @@ reorder_plain_accepts() {
             # tail let "A-Box-444-tcp maintenance note" count as a
             # managed ACCEPT, and it was then moved before the
             # terminal DROP (fail-open).
-            if [[ "$line" =~ --comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
+            if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
                 # R19a-01: record the normalised spec (same transform
                 # as the delete below) of every A-Box ACCEPT seen
                 # before the terminal rule. A post-terminal candidate
@@ -22712,7 +22712,7 @@ reorder_policy() {
         # which then deleted it as an owned rule. Two branches (not
         # one alternation group) so BASH_REMATCH[1] stays the port
         # and [3] the proto in both branches.
-        if [[ "$line" =~ --comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ --comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
+        if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
             port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[3]}"; key="${port}|${proto}"
             [[ -n "${seen[$key]:-}" ]] && continue
             seen[$key]=1
@@ -26092,7 +26092,7 @@ __abox_firewall_unlock() {
 reorder_ss_whitelist_rules_one() {
     local cmd="$1" port="$2" proto="$3" wl_suffix="$4" drop_suffix="$5"
     local wl_comment="A-Box-${port}-${proto}-${wl_suffix}" drop_comment="A-Box-${port}-${proto}-${drop_suffix}"
-    local wl_re="--comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="--comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
+    local wl_re="-m comment --comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="-m comment --comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -26376,7 +26376,7 @@ reorder_ss_whitelist_rules_one() {
         [[ "$_in" == *' -j '* ]] || return 1
         [[ "$_in" == *'-m comment'* ]] || return 1
         [[ "$_in" == *'-m comment'*'-m comment'* ]] && return 1
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.-]+)(\"?)(.*) ]]; then
+        if [[ "$_in" =~ (.*-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?)([A-Za-z0-9_.-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -26694,7 +26694,7 @@ _ss_wl_snapshot_rules() {
     local out rc _v4 _v6='' _v6_taken=0 _v6rc
     out="$(_iptables_q "$IPT" -S INPUT 2>/dev/null)"; rc=$?
     (( rc == 0 )) || return 1
-    _v4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+    _v4="$(printf '%s\n' "$out" | grep -E -- "-m comment --comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
     # S34 (GPT-13): snapshot v6 gate is ip6tables_usable alone, aligned
     # with the delete gate. The host check can go false between rule
     # build and reorder (address lost) while ip6tables stays queryable;
@@ -26706,7 +26706,7 @@ _ss_wl_snapshot_rules() {
     if (( _v6rc == 0 )); then
         out="$(_iptables_q "$IPT6" -S INPUT 2>/dev/null)"; rc=$?
         (( rc == 0 )) || return 1
-        _v6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        _v6="$(printf '%s\n' "$out" | grep -E -- "-m comment --comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         _v6_taken=1
     elif (( _v6rc == 2 )); then
         return 1
@@ -26811,7 +26811,7 @@ _ss_wl_rollback_to_snapshot() {
         cur_out="$(_iptables_q "$ipt" -S INPUT 2>/dev/null)"; cur_rc=$?
         if (( cur_rc != 0 )); then failed=1; continue; fi
         local cur
-        cur="$(printf '%s\n' "$cur_out" | grep -E -- "--comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        cur="$(printf '%s\n' "$cur_out" | grep -E -- "-m comment --comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         local restore_input="*filter"
         local line pos
         while IFS= read -r line; do
@@ -26903,7 +26903,7 @@ _ss_wl_rollback_to_snapshot() {
         # Compare normalized full sets (order-independent for this check,
         # as head-order was already verified above)
         local final normalized_final
-        final="$(printf '%s\n' "$final_out" | grep -E -- "--comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        final="$(printf '%s\n' "$final_out" | grep -E -- "-m comment --comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         normalized_final=""
         while IFS= read -r line; do
             [[ -n "$line" ]] || continue
@@ -26986,7 +26986,7 @@ clean_nat_rules() {
     }
     local output rule failed=0 owned_re ipv6_nat_error
     local -a argv=()
-    owned_re='--comment "?A-Box-HY2-HOP"?([ \t\r]|$)'
+    owned_re='-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)'
     while :; do
         output=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>/dev/null) || {
             # M-14(3): a missing nat table (container VPS without
@@ -27106,7 +27106,7 @@ clean_input_rules() {
     }
     local output rule failed=0 owned_re
     local -a argv=()
-    owned_re='--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    owned_re='-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
     remove_native_firewall_rules 2>/dev/null || failed=1
     while :; do
         output=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || { failed=1; break; }
@@ -51548,7 +51548,7 @@ remove_ss_source_whitelist_rules() {
         for proto in tcp udp; do
             while :; do
                 ipt_out=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { failed=1; break; }
-                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("--comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
+                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("-m comment --comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
                 [[ -n "$line" ]] || break
                 line=${line//\"/}
                 rule="${line#-A INPUT }"
@@ -51580,7 +51580,7 @@ sync_ss_whitelist_ip_to_env() {
     # rules still yields an empty list, which is a genuine empty
     # whitelist and is written as before.
     ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-        $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+        $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
             for (i = 1; i < NF; i++) {
                 if ($i == "-s") { sub(/\/32$/, "", $(i+1)); print $(i+1) }
             }
@@ -51595,7 +51595,7 @@ sync_ss_whitelist_ip_to_env() {
             return 1
         fi
         v6ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-            $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+            $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
                 for (i = 1; i < NF; i++) {
                     if ($i == "-s") { sub(/\/128$/, "", $(i+1)); print $(i+1) }
                 }
@@ -71679,10 +71679,10 @@ extract_abox_iptables_rules() {
         next
       }
       /^-A / {
-        base=($0 ~ /--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        wl=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        drop=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        hop=($0 ~ /--comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
+        base=($0 ~ /-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        wl=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        drop=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        hop=($0 ~ /-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
         owned=(base || wl || drop || hop)
         special=(wl || drop || hop)
         if ((mode=="all" && owned) || special) {

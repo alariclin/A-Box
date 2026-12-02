@@ -24,7 +24,32 @@ BIND=0.0.0.0
 MODE=local'
     touch "$WALLOS_DIR/.A-Box-managed"
     docker_present
-    mkdir -p "$WALLOS_DIR/db"; mk_db "$WALLOS_DIR/db/wallos.db"
+    mkdir -p "$WALLOS_DIR/db"
+    # Rebuild the db from scratch (mk_db alone is CREATE TABLE IF NOT
+    # EXISTS, so a second setup_15 call would keep run 1's db and the
+    # INSERT below would fail on the duplicate id=1). The rebuild is
+    # byte-deterministic, so run 2's live hash still equals run 1's
+    # recorded pre_repair_hash.
+    rm -f -- "$WALLOS_DIR/db/wallos.db"; mk_db "$WALLOS_DIR/db/wallos.db"
+    # The old db carries one row, so it is byte-distinct from a fresh
+    # template (a rowless mk_db): the "live db IS the new template"
+    # check below is meaningful only then. NOTE: the INSERT must come
+    # BEFORE the fake sidecars are written -- opening the db with
+    # sqlite3 treats a 12-byte fake -wal/-shm as a corrupt WAL and
+    # deletes them. (Found by isolation debugging: with the INSERT
+    # after the sidecars, they vanish before the repair even runs.)
+    # The row is part of setup_15 (not of the sub-case) on purpose:
+    # run 2 rebuilds the SAME old-db bytes, so its live hash equals
+    # run 1's recorded pre_repair_hash -- the proof the B-5 (a')
+    # hash gate needs to drop run 1's terminal journal once its
+    # backup is gone. mk_db + this INSERT are byte-deterministic
+    # (verified: three independent runs hash identically).
+    python3 - "$WALLOS_DIR/db/wallos.db" <<'PY_ROW'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute('INSERT INTO user(id) VALUES (1)')
+c.commit(); c.close()
+PY_ROW
     printf 'wal-content\n' > "$WALLOS_DIR/db/wallos.db-wal"
     printf 'shm-content\n' > "$WALLOS_DIR/db/wallos.db-shm"
     printf 'journal-content\n' > "$WALLOS_DIR/db/wallos.db-journal"
@@ -99,22 +124,13 @@ setup_15
 # `mkdir -m 700` would collide ("File exists") and abort before the
 # mv. Clear run 1's backup dir first (its assertions are done).
 rm -rf -- "$WALLOS_DIR/backups"
-# Make the old db byte-distinct from a fresh template (a row), so the
-# "live db IS the new template" check below is meaningful: two fresh
-# mk_db outputs would otherwise hash identically. NOTE: the INSERT
-# must come BEFORE the fake sidecars are written -- opening the db
-# with sqlite3 treats a 12-byte fake -wal/-shm as a corrupt WAL and
-# deletes them. (Found by isolation debugging: with the INSERT after
-# the sidecars, they vanish before the repair even runs.)
-python3 - "$WALLOS_DIR/db/wallos.db" <<'PY_ROW'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
-c.execute('INSERT INTO user(id) VALUES (1)')
-c.commit(); c.close()
-PY_ROW
-printf 'wal-content\n' > "$WALLOS_DIR/db/wallos.db-wal"
-printf 'shm-content\n' > "$WALLOS_DIR/db/wallos.db-shm"
-printf 'journal-content\n' > "$WALLOS_DIR/db/wallos.db-journal"
+# setup_15 already rebuilds the old db WITH its row and the fake
+# sidecars (see its comment): run 2's live db hashes to run 1's
+# recorded pre_repair_hash, so the B-5 (a') gate drops run 1's
+# terminal journal and the fresh repair proceeds to the sidecar
+# step. No separate INSERT here: a second INSERT of id=1 would hit
+# the PRIMARY KEY, and rewriting the sidecars after it is what the
+# INSERT-before-sidecars ordering in setup_15 already does.
 hash_before=$(sha256sum "$WALLOS_DIR/db/wallos.db" | awk '{print $1}')
 export hash_before
 mkdir -p "$TMP/bin15b"

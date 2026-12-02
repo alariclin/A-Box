@@ -19,15 +19,25 @@ out=$(firewalld_uncovered_port_specs "4500:4502" tcp runtime ""); rc=$?
 check "P0-3-control uncovered is 4500,4502 (4501 covered)" test "$out" = "4500
 4502"
 
-echo "=== P0-4: range removal must remove the live subrange, not drop the record ==="
+echo "=== P0-4: strictly-contained subrange is left alone, call fails, record kept ==="
+# B-2 arbitration (2026-12-02): the NEW semantics is correct and the
+# old nail is updated. A record for 4500:4509 with only 4500-4504 live
+# is NOT proof the live token is A-Box residue: firewalld coalesces
+# overlapping ranges (fw_policy.add_port / breakPortRange), so an
+# admin who added 4500-4504 after A-Box added 4500:4509 leaves one
+# merged token the record cannot attribute. Deleting it would delete
+# the admin's own allowance (proven by re-running the OLD function
+# extracted from 45024d3f: rc=0, record gone, admin token deleted).
+# The new semantics fails the call loudly and keeps the record for
+# manual handling -- fail-closed, not silent deletion.
 fwd_mock_init; rm -f "$ABOX_FW_STATE"
-fwd_port_add public runtime '4500-4504/tcp'   # actual state covers only a subrange
+fwd_port_add public runtime '4500-4504/tcp'   # may be the admin's own subrange
 printf '%s\n' 'firewalld|4500:4509|tcp|runtime|public' > "$ABOX_FW_STATE"
 chmod 600 "$ABOX_FW_STATE"
 remove_native_firewall_rules; rc=$?
-check_rc "P0-4 removal returns 0 once the residual is really gone" 0 "$rc"
-check "P0-4 state file is gone (record honoured, residual removed)" test ! -e "$ABOX_FW_STATE"
-check_not_str "P0-4 residual 4500-4504 allowance is GONE" "$FW_DIR/public.runtime" '4500-4504/tcp'
+check_rc "P0-4 removal returns 1 (subrange may be the admin's own)" 1 "$rc"
+check "P0-4 state file is KEPT (record retained for manual handling)" test -e "$ABOX_FW_STATE"
+check "P0-4 live 4500-4504 allowance is UNTOUCHED (admin's subrange preserved)" grep -q '4500-4504/tcp' "$FW_DIR/public.runtime"
 
 echo "=== P0-5: legacy record without zone: zone pinned, failure kept ==="
 fwd_mock_init

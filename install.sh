@@ -35568,6 +35568,8 @@ xray_ensure_stats() {
         def abox_api_rule($t):
             {type:"field", inboundTag:[$t], outboundTag:$t};
         (.api.tag // "api") as $t
+        | abox_loopback_rule as $guard
+        | abox_api_rule($t) as $control
         | (.policy.levels // {}) as $levels
         | (([.. | objects | .level? // empty] | unique) as $reflevels
            | (.stats != null)
@@ -35583,7 +35585,13 @@ xray_ensure_stats() {
                    and ([.routing.rules[]? | select(.outboundTag == $t)] | length > 0) )
                  or (.api.listen == ("127.0.0.1:" + ($ap | tostring))) )
            and ($t != "block")
-           and (.routing.domainStrategy == "IPOnDemand")
+           # q06-N2 (R-P): same guard property as
+           # xray_apply_loopback_guard -- IPOnDemand, or IPIfNonMatch
+           # with no surviving rule that can match a domain
+           # destination in the first pass (no ip condition).
+           and (((.routing.domainStrategy // "AsIs") == "IPOnDemand")
+                or (((.routing.domainStrategy // "AsIs") == "IPIfNonMatch")
+                    and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) == 0))
            and (
                [.outbounds[]? | select(.tag == "block")] as $blocks
                | (($blocks | length) == 1
@@ -35651,7 +35659,6 @@ xray_ensure_stats() {
         | (.api.listen == null) as $legacy_api
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
-        | .routing.domainStrategy = "IPOnDemand"
         | .routing.rules = (
               (if $legacy_api then [$control, $guard] else [$guard] end)
               + (
@@ -35662,6 +35669,14 @@ xray_ensure_stats() {
                   ))
               )
           )
+        # q06-N2/N4 (R-P): same conditional strategy normalisation
+        # as xray_apply_loopback_guard (see there): AsIs / "" always
+        # to IPOnDemand; IPIfNonMatch only when a surviving rule
+        # without an ip condition could shadow the guard in pass 1.
+        | ((.routing.domainStrategy | if . == null or . == "" then "AsIs" else . end)) as $ds
+        | if $ds == "AsIs" then .routing.domainStrategy = "IPOnDemand"
+          elif $ds == "IPIfNonMatch" and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) > 0 then .routing.domainStrategy = "IPOnDemand"
+          else . end
     ' > "$tmp"; then rm -f "$tmp"; return 1; fi
     # A stripped-to-empty input makes jq emit nothing with rc 0, and
     # `jq empty` also passes on an empty file: refuse an empty
@@ -35735,6 +35750,12 @@ PY_HOT_BIND
     # IPIfNonMatch resolves ONLY when no rule matches the first pass,
     # so any later domain rule wins pass 1 and the guard never sees
     # the resolved loopback IP; it must not be treated as equivalent.
+    # q06-N2 (R-P): except when no surviving rule can match a domain
+    # destination in the first pass (every other rule carries an ip
+    # condition): then pass 2 re-evaluates from the top and the
+    # first-placed guard still wins for loopback IPs, so IPIfNonMatch
+    # counts as guarded too -- the same conditional property
+    # xray_apply_loopback_guard enforces.
     if jsonc_strip_comments "$cfg" 2>/dev/null | jq -e '
         def abox_loopback_rule:
             {type: "field", ip: ["127.0.0.0/8", "::1/128"], outboundTag: "block"};
@@ -35744,7 +35765,9 @@ PY_HOT_BIND
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
         | ($t != "block")
-          and ((.routing.domainStrategy // "AsIs") == "IPOnDemand")
+          and (((.routing.domainStrategy // "AsIs") == "IPOnDemand")
+               or (((.routing.domainStrategy // "AsIs") == "IPIfNonMatch")
+                   and ([.routing.rules[]? | select(. != $guard and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) == 0)))
           and (([.outbounds[]? | select(.tag == "block")] as $blocks
                 | ($blocks | length) == 1 and $blocks[0].protocol == "blackhole")
           and (if .api.listen != null then (.routing.rules[0] == $guard)
@@ -35870,6 +35893,34 @@ singbox_apply_loopback_guard() {
 # whose first rule lets the api inbound through). Refuses non-object
 # configs and non-array routing.rules/outbounds. The input file is
 # never modified on failure.
+# q06-N2 (R-P): the domainStrategy rewrite below is conditional,
+# not global. IPIfNonMatch is preserved when no surviving rule can
+# match a domain destination in the first pass (every other rule
+# carries an ip condition, so the second pass re-evaluates from the
+# top and the guard -- now first -- wins for loopback IPs). It is
+# rewritten to IPOnDemand only when a rule without an ip condition
+# (domain/geosite/port/inboundTag/...) could win pass 1 and shadow
+# the guard; there the precedence change is unavoidable -- under
+# IPOnDemand an ip rule above a domain rule matches first, where
+# under IPIfNonMatch the domain rule won -- and is accepted as the
+# cost of an effective guard. AsIs (and "" / absent, which Xray reads
+# as AsIs -- q06-N4) never resolves domains for routing, so it is
+# always rewritten: otherwise the guard IP rule could never match a
+# domain destination.
+# q06-N3 (R-P): scope limit -- this guard constrains ROUTING-TIME
+# resolution only. domainStrategy (even IPOnDemand) tells Xray when
+# to resolve a domain to match routing rules; it does not bind the
+# address the outbound dials. Per Xray routing docs, "Regardless of
+# whether resolution occurs, the routing system will not affect the
+# actual destination address"; app/dispatcher PickRoute returns only
+# the outbound tag and the handler re-resolves the original domain at
+# dial time. A domain cleared as public at routing time can therefore
+# still resolve to loopback at dial time (rebinding / split
+# resolvers). Xray exposes no knob to pin the routing-time answer to
+# the dial, so no code in this function can close that window; the
+# guard is a routing check, not a dial-time guarantee. (Arb
+# fx-q06-n3 demonstrates the bypass with a two-hop setup; a
+# single-Xray TOCTOU could not be reproduced in the sandbox.)
 xray_apply_loopback_guard() {
     local src="$1" _tmp _dir
     [[ -f "$src" && ! -L "$src" ]] || return 1
@@ -35905,17 +35956,33 @@ xray_apply_loopback_guard() {
               (if $has_control then [$control, $rule] else [$rule] end)
               + (.routing.rules | map(select(. != $rule and (if $has_control then . != $control else true end))))
           )
-        # G4-02 (arb-B): normalize .routing.domainStrategy. With AsIs
-        # (the Xray default when the field is absent), a domain
+        # G4-02 (arb-B), q06-N2/N4 (R-P): normalize
+        # .routing.domainStrategy. With AsIs (the Xray default when
+        # the field is absent -- and, per Xray-core
+        # infra/conf/router.go getDomainStrategy(), when it is the
+        # empty string "", which the jq `//` operator does NOT replace), a domain
         # destination is never resolved for routing, so the loopback
         # IP rule above never matches it and the domain can resolve
-        # to loopback at the outbound stage. R-A G-N2: IPIfNonMatch
-        # is NOT equally safe -- it resolves only when no rule matches
-        # the first pass, so any later domain rule wins pass 1 and the
-        # guard never sees the resolved loopback IP. Normalize both
-        # unsafe values to IPOnDemand; any other explicit value is
-        # preserved, as before.
-        | if ((.routing.domainStrategy // "AsIs") == "AsIs") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") then .routing.domainStrategy = "IPOnDemand" else . end
+        # to loopback at the outbound stage; "" is therefore treated
+        # exactly like AsIs here. R-A G-N2: IPIfNonMatch is NOT
+        # equally safe -- it resolves only when no rule matches the
+        # first pass, so any later rule that can match a domain
+        # destination without an IP (domain/geosite/port/inboundTag/
+        # ...) wins pass 1 and the guard never sees the resolved
+        # loopback IP. But rewriting it globally also changes the
+        # precedence of the user-supplied rules (an ip rule above a
+        # domain rule matches first under IPOnDemand, where the
+        # domain rule won under IPIfNonMatch). Rewrite IPIfNonMatch
+        # only when such a shadowing rule survives after the guard
+        # prepend (the API control rule excepted: it matches only
+        # the loopback-local API inbound); otherwise preserve it --
+        # with no shadowing rule, pass 2 re-evaluates from the top
+        # and the first-placed guard still wins for loopback IPs.
+        # Any other explicit value is preserved, as before.
+        | ((.routing.domainStrategy | if . == null or . == "" then "AsIs" else . end)) as $ds
+        | if $ds == "AsIs" then .routing.domainStrategy = "IPOnDemand"
+          elif $ds == "IPIfNonMatch" and ([.routing.rules[]? | select(. != $rule and . != $control) | objects | select(((.ip // []) | length) == 0)] | length) > 0 then .routing.domainStrategy = "IPOnDemand"
+          else . end
     ' "$src" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     # R27b-M2: a stripped-to-empty input makes jq emit nothing with rc
     # 0, and `jq empty` also passes on an empty file: refuse an empty
@@ -37094,21 +37161,27 @@ verify_backup_restorable() {
 # snapshot marks active=1 are started, and only the three managed
 # families; anything else is ignored.
 _rollback_start_snapshot_services() {
-    local state_file="$1" _srv _active _enabled _extra
+    local state_file="$1" _srv _active _enabled _extra _failed=0
     [[ -r "$state_file" && -f "$state_file" && ! -L "$state_file" ]] || return 1
     while IFS='|' read -r _srv _active _enabled _extra || [[ -n "$_srv" ]]; do
         [[ -n "$_srv" ]] || continue
         [[ "$_active" == 1 ]] || continue
         case "$_srv" in xray|sing-box|hysteria|xray-latest) ;; *) continue ;; esac
         abox_owns_service "$_srv" || { msg "[!] Rollback fallback: skipping ${_srv} from snapshot (not A-Box-owned)."; continue; }
+        # q06-N5 (R-P): a failed start attempt counts. The old code
+        # swallowed every start failure (|| true) and always returned
+        # 0, so callers could not tell "services back" from "services
+        # still down". Skipped services (not owned / not active) are
+        # not failures; only an attempted start that fails sets the
+        # failure flag. The two || true callers are unaffected.
         if [[ "${INIT_SYS:-}" == systemd ]]; then
-            systemctl start "$_srv" >/dev/null 2>&1 || true
+            systemctl start "$_srv" >/dev/null 2>&1 || _failed=1
         elif command -v rc-service >/dev/null 2>&1; then
-            rc-service "$_srv" start >/dev/null 2>&1 9>&- 10>&- || true
+            rc-service "$_srv" start >/dev/null 2>&1 9>&- 10>&- || _failed=1
         fi
         msg "[!] Rollback fallback: attempted to start ${_srv} from snapshot (strict service-state restore failed)."
     done < "$state_file"
-    return 0
+    return "$_failed"
 }
 
 # N6-A: pre-deployment snapshot of services.state, kept OUTSIDE the
@@ -37174,33 +37247,44 @@ rollback_restart_services_from_backup() {
     # (missing archive -> return 1 up front) defeated the fallback's
     # purpose. Only when NEITHER the archive NOR the snapshot can
     # restart services does this return 1 (at the end).
-    if [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]]; then
-        work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX) || return 1
-        # N6: do not gate on tar's exit code. A damaged compressed stream
-        # can still yield an intact meta/services.state (tar reports the
-        # gzip CRC error only at the end of the stream, rc=2); the state
-        # file's presence is the gate, not tar's rc. The state must also
-        # pass validate_services_state_file: the strict restore validates
-        # too, but the fallback below parses loosely and would otherwise
-        # start a service from a corrupt/truncated state line.
-        tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-        # G4-03: the archive state is used ONLY when the caller verified
-        # this archive ($2 == 1). Otherwise the extracted state -- however
-        # format-valid -- is ignored and the N6-A snapshot fallback below
-        # decides, so an unverified archive can never start services.
-        if [[ "$trusted" == 1 ]] && [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
-            state="$work/meta/services.state"
-            if restore_managed_service_state "$state"; then
-                rc=0
-            else
-                rc=$?
-                # SYD-B2 E13/E14: strict restore failed; still bring back
-                # whatever the snapshot marks active, best-effort, so a
-                # failed deployment never leaves services down.
-                _rollback_start_snapshot_services "$state" || true
+    # q06-N6 (R-P): the extraction work dir is allocated ONLY when
+    # the archive will actually be used -- that is, when the caller
+    # verified it ($2 == 1). With trusted=0 the archive state is
+    # ignored by design (G4-03), so allocating the work dir first
+    # meant a mktemp failure returned 1 before the snapshot fallback
+    # was ever tried. A mktemp failure on the trusted path likewise
+    # falls through to the snapshot below instead of returning 1:
+    # the snapshot is the fallback for an unusable archive state,
+    # and an unallocatable work dir is one more way the archive
+    # state is unusable.
+    if [[ -n "$backup" && -f "$backup" && ! -L "$backup" && "$trusted" == 1 ]]; then
+        if work=$(mktemp -d /tmp/A-Box-rollback-state.XXXXXX); then
+            # N6: do not gate on tar's exit code. A damaged compressed stream
+            # can still yield an intact meta/services.state (tar reports the
+            # gzip CRC error only at the end of the stream, rc=2); the state
+            # file's presence is the gate, not tar's rc. The state must also
+            # pass validate_services_state_file: the strict restore validates
+            # too, but the fallback below parses loosely and would otherwise
+            # start a service from a corrupt/truncated state line.
+            tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
+            # G4-03: the archive state is used ONLY when the caller verified
+            # this archive ($2 == 1). Otherwise the extracted state -- however
+            # format-valid -- is ignored and the N6-A snapshot fallback below
+            # decides, so an unverified archive can never start services.
+            if [[ -f "$work/meta/services.state" ]] && validate_services_state_file "$work/meta/services.state"; then
+                state="$work/meta/services.state"
+                if restore_managed_service_state "$state"; then
+                    rc=0
+                else
+                    rc=$?
+                    # SYD-B2 E13/E14: strict restore failed; still bring back
+                    # whatever the snapshot marks active, best-effort, so a
+                    # failed deployment never leaves services down.
+                    _rollback_start_snapshot_services "$state" || true
+                fi
+                rm -rf -- "$work"
+                return $rc
             fi
-            rm -rf -- "$work"
-            return $rc
         fi
     fi
     # N6-A: the archive's state could not be recovered (S2: gzip damage
@@ -37215,9 +37299,18 @@ rollback_restart_services_from_backup() {
     if [[ -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" && ! -L "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" ]] \
         && validate_services_state_file "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
         msg "[!] Rollback fallback: archive state unrecoverable; restarting services from the pre-deployment snapshot."
-        _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT" || true
+        # q06-N5 (R-P): report the snapshot start's result. The old
+        # code ran the start with `|| true` and then unconditionally
+        # returned 0, so a snapshot whose services all failed to start
+        # was reported as a successful rollback (and the wrapper
+        # recorded ABOX_ROLLBACK_FALLBACK_RC='0' for it). Return the
+        # start's rc: 0 only when every attempted start succeeded.
+        if _rollback_start_snapshot_services "$ABOX_DEPLOY_TX_STATE_SNAPSHOT"; then
+            [[ -n "$work" ]] && rm -rf -- "$work"
+            return 0
+        fi
         [[ -n "$work" ]] && rm -rf -- "$work"
-        return 0
+        return 1
     fi
     [[ -n "$work" ]] && rm -rf -- "$work"
     return 1
@@ -37703,20 +37796,36 @@ _tx_resume_run() {
     fi
     # R-G a05-N4: a recorded 'stage: bundle-cleaned' means the restore
     # already completed AND the bundle cleanup was recorded as done, so
-    # the pin is EXPECTED to be gone and re-verifying it below would
-    # refuse a resume that has nothing left to verify. (With the
-    # stage-first order, a crash after the record but before the rm
-    # leaves the pin in place; re-attempting the rm here covers that
-    # too.) Only when no 'bundle-cleanup' abort was recorded: an rm
-    # failure records that abort-stage, and then the pin is still
-    # present and must go through the normal reverify + cleanup-only
-    # dispatch below instead of this fast path. 'stage: restored'
-    # must also be present: bundle-cleaned is only ever written after
-    # it, so its absence means a state file that cannot be trusted.
+    # the pin is EXPECTED to be gone. (With the stage-first order, a
+    # crash after the record but before the rm leaves the pin in place;
+    # re-attempting the rm here covers that too.) Only when no
+    # 'bundle-cleanup' abort was recorded: an rm failure records that
+    # abort-stage, and then the pin is still present and must go
+    # through the normal reverify + cleanup-only dispatch below
+    # instead of this fast path. 'stage: restored' must also be
+    # present: bundle-cleaned is only ever written after it, so its
+    # absence means a state file that cannot be trusted.
+    # q06-N1 (R-P): the re-attempted rm below must NOT run on an
+    # unverified path. Between the interruption and this resume the
+    # pinned-work path may have been replaced or reused, and the old
+    # code deleted whatever was there on the strength of the stage
+    # record alone. When the path is already gone there is nothing to
+    # verify and the rm is a no-op, so proceed; when it still exists,
+    # re-verify the pinned archive first (checksum + auth + archive
+    # validity, the same gate as below) and refuse -- bundle retained
+    # -- when it fails. A legitimately surviving pin still verifies
+    # (its archive and sidecars are intact), so the crash window the
+    # stage-first order exists for is still covered.
     abort_stage=$(grep '^abort-stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^abort-stage: //')
     last_stage=$(grep '^stage: ' "$state" 2>/dev/null | tail -1 | sed 's/^stage: //')
     if [[ "$last_stage" == bundle-cleaned && "$abort_stage" != bundle-cleanup ]] && grep -qxF 'stage: restored' "$state" 2>/dev/null; then
-        if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
+        if [[ -n "${ABOX_VERIFY_PINNED_WORK:-}" && -e "${ABOX_VERIFY_PINNED_WORK:-}" ]]; then
+            if ! _tx_reverify_pinned_archive "$pinned_archive" "${ABOX_DEPLOY_TX_KEY_FILE:-}"; then
+                msg "${RED}[!] Rollback resume aborted: pinned recovery bundle failed re-verification before the recorded bundle cleanup. Recovery bundle retained: $pinned_archive${NC}" >&2
+                _rollback_record_abort 'pinned-verify' 1
+                ABOX_DEPLOY_TX_RESUMING=0
+                return 1
+            fi
             rm -rf -- "${ABOX_VERIFY_PINNED_WORK}" 2>/dev/null || { msg "${RED}[!] Rollback resume failed: recorded bundle cleanup could not remove the retained bundle: ${ABOX_VERIFY_PINNED_WORK}${NC}" >&2; _rollback_record_abort 'bundle-cleanup' 1; ABOX_DEPLOY_TX_RESUMING=0; return 1; }
         fi
         ABOX_VERIFY_PINNED_WORK=''

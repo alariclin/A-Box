@@ -5977,7 +5977,13 @@ validate_managed_paths_file() {
     # backups; it is never installed, managed, or restored.
     allowed_paths+=$'\n/usr/local/bin/sb'
     for srv in xray sing-box hysteria xray-latest; do
-        core_paths=$(core_family_paths "$srv") || return 1
+        # G8-4 follow-up: on a host with no recognisable init system the
+        # plain enumeration fails closed, which must not break offline
+        # validation (backup/restore/convert on an Alpine container or
+        # any init-less host). Fall back to the union of both families
+        # as the allow-set; live paths are unaffected (they never call
+        # this validator to decide what to deploy or restore).
+        core_paths=$(core_family_paths "$srv") || core_paths=$(core_family_paths_union "$srv") || return 1
         allowed_paths+=$'\n'"$core_paths"
     done
     python3 -I - "$file" "$allowed_paths" <<'PY_MANAGED_PATHS'

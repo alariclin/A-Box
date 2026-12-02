@@ -15603,7 +15603,9 @@ same_name_service_unit_path() {
 
 core_family_paths() {
     local init
-    init=$(effective_init_system) || return 1
+    # Optional $2 pins the init family (systemd|openrc) instead of probing
+    # the live host; callers that omit it keep the previous behaviour.
+    init="${2:-$(effective_init_system)}" || return 1
     case "$init" in
         systemd|openrc) ;;
         *) return 1 ;;
@@ -15627,6 +15629,17 @@ core_family_paths() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# G8-4 follow-up (CI alpine-pure-cli): offline managed-path validation must
+# not hard-fail when the live init system is unknown (no systemd/OpenRC,
+# e.g. an Alpine container). The union of both families is the safe
+# allow-set for validation only: a path valid under either init passes;
+# nothing is written, deployed, or restored from this set. Live
+# deploy/restore/backup paths keep fail-closed behaviour (unknown init
+# still returns 1 from core_family_paths).
+core_family_paths_union() {
+    { core_family_paths "$1" systemd; core_family_paths "$1" openrc; }
 }
 
 
@@ -71776,7 +71789,13 @@ validate_managed_paths_file() {
     # backups; it is never installed, managed, or restored.
     allowed_paths+=$'\n/usr/local/bin/sb'
     for srv in xray sing-box hysteria xray-latest; do
-        core_paths=$(core_family_paths "$srv") || return 1
+        # G8-4 follow-up: on a host with no recognisable init system the
+        # plain enumeration fails closed, which must not break offline
+        # validation (backup/restore/convert on an Alpine container or
+        # any init-less host). Fall back to the union of both families
+        # as the allow-set; live paths are unaffected (they never call
+        # this validator to decide what to deploy or restore).
+        core_paths=$(core_family_paths "$srv") || core_paths=$(core_family_paths_union "$srv") || return 1
         allowed_paths+=$'\n'"$core_paths"
     done
     python3 -I - "$file" "$allowed_paths" <<'PY_MANAGED_PATHS'

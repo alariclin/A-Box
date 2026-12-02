@@ -1008,6 +1008,14 @@ _hy2_decode_block_scalar_lines() {
     return 0
 }
 
+# users_hy2_read_users prints the live Hy2 user list as JSON and
+# returns 0. rc 1 = the live config could not be read or parsed
+# (missing/symlinked file, awk/jq/scalar failure): the live state is
+# unverifiable. rc 2 (q14-N2) = the file parsed but configures no
+# usable credential (no auth: block, password type with no password,
+# userpass section yielding nothing): authoritative, not a read
+# failure. Callers that only need "usable users?" treat any nonzero
+# rc alike; publishability callers fail open on rc 1 only.
 users_hy2_read_users() {
     local cfg="$1" block='' type='' pw='' out='[]' _bs_folded=0 _bs_chomp='' _bs_ind='' _bs_count=0 _bs_line='' _bs_re='' _bs_lines=()
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
@@ -1016,7 +1024,7 @@ users_hy2_read_users() {
     # block scalar needs them); the sentinel ends parsing like a
     # following top-level key would.
     block=$(awk '/^auth:/{f=1} f && /^[^[:space:]#]/{if ($0 !~ /^auth:/) exit} f{print} END { print "__ABOX_HY2_BLOCK_END__" }' "$cfg" 2>/dev/null) || return 1
-    [[ -n "$block" ]] || return 1
+    [[ -n "$block" ]] || return 2 # q14-N2: no auth: block: the file parsed, it just configures no credential
         # R41a-M3: strip a trailing ' #' comment before comparing:
         # tr only deletes quotes/spaces, so 'type: userpass # x'
         # became 'userpass#x' and fell through to the password path
@@ -1153,12 +1161,12 @@ users_hy2_read_users() {
         # R6C11-03 fail-closed: a userpass section that yields nothing is
         # an unrecognized mapping, not an empty user list. Returning []
         # would let adoption revoke the live credentials.
-        if [[ "$list" == '[]' ]]; then return 1; fi
+        if [[ "$list" == '[]' ]]; then return 2; fi # q14-N2: userpass section yields nothing (R6C11-03: still not '[]')
         printf '%s' "$list"
         return 0
     fi
     pw=$(printf '%s\n' "$block" | sed -n 's/^[[:space:]]*password:[[:space:]]*//p' | head -1)
-    [[ -n "$pw" ]] || return 1
+    [[ -n "$pw" ]] || return 2 # q14-N2: password type with no password value: parsed, no credential
     # R15-F11-03: a block-scalar password is read from the block body.
     # The header marker itself ('|-', '|', '>-', ...) is not a password:
     # adopting it would rewrite the server secret to a public constant.

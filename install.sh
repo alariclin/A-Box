@@ -35335,10 +35335,13 @@ PY_HOT_BIND
     # legacy dokodemo-door API; first when .api.listen is set). Any
     # other layout reads as unguarded (fail closed: restart).
     # G4-02 (arb-B): the predicate also requires a resolving
-    # domainStrategy (IPOnDemand or IPIfNonMatch): with AsIs -- or
-    # an absent field, whose Xray default is AsIs -- a domain
-    # destination is never resolved for routing, so the guard rule
-    # cannot match it and the config reads as unguarded.
+    # domainStrategy. With AsIs -- or an absent field, whose Xray
+    # default is AsIs -- a domain destination is never resolved for
+    # routing, so the guard rule cannot match it and the config reads
+    # as unguarded. R-A G-N2: only IPOnDemand counts as resolving.
+    # IPIfNonMatch resolves ONLY when no rule matches the first pass,
+    # so any later domain rule wins pass 1 and the guard never sees
+    # the resolved loopback IP; it must not be treated as equivalent.
     if jsonc_strip_comments "$cfg" 2>/dev/null | jq -e '
         def abox_loopback_rule:
             {type: "field", ip: ["127.0.0.0/8", "::1/128"], outboundTag: "block"};
@@ -35348,7 +35351,7 @@ PY_HOT_BIND
         | abox_loopback_rule as $guard
         | abox_api_rule($t) as $control
         | ($t != "block")
-          and (((.routing.domainStrategy // "AsIs") == "IPOnDemand") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch"))
+          and ((.routing.domainStrategy // "AsIs") == "IPOnDemand")
           and (([.outbounds[]? | select(.tag == "block")] as $blocks
                 | ($blocks | length) == 1 and $blocks[0].protocol == "blackhole")
           and (if .api.listen != null then (.routing.rules[0] == $guard)
@@ -35513,10 +35516,13 @@ xray_apply_loopback_guard() {
         # (the Xray default when the field is absent), a domain
         # destination is never resolved for routing, so the loopback
         # IP rule above never matches it and the domain can resolve
-        # to loopback at the outbound stage. IPOnDemand resolves
-        # domains for routing; IPIfNonMatch is equally safe and is
-        # preserved, as is any other explicit value.
-        | if (.routing.domainStrategy // "AsIs") == "AsIs" then .routing.domainStrategy = "IPOnDemand" else . end
+        # to loopback at the outbound stage. R-A G-N2: IPIfNonMatch
+        # is NOT equally safe -- it resolves only when no rule matches
+        # the first pass, so any later domain rule wins pass 1 and the
+        # guard never sees the resolved loopback IP. Normalize both
+        # unsafe values to IPOnDemand; any other explicit value is
+        # preserved, as before.
+        | if ((.routing.domainStrategy // "AsIs") == "AsIs") or ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") then .routing.domainStrategy = "IPOnDemand" else . end
     ' "$src" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     # R27b-M2: a stripped-to-empty input makes jq emit nothing with rc
     # 0, and `jq empty` also passes on an empty file: refuse an empty
@@ -42888,11 +42894,23 @@ EOF_SVC
     # its fresh domain within a minute.)
     local _argo_switch_bak_dir='' _argo_switch_fail=0 _argo_switch_restore_fail=0 _u='' _upath=''
     local -a _argo_switch_restored=()
+    local _argo_switch_backup_fail=0 _argo_switch_existed=''
     _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
     for _u in argo-vmess argo-vless; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
-        if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || true; fi
+        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u"; fi
+        if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || _argo_switch_backup_fail=1; fi
     done
+    # R-A G-N7: a failed backup used to be swallowed (`|| true`) and
+    # the unit removed anyway; the restore loop then skipped it (no
+    # backup file) while die() still claimed "the temp deployment was
+    # restored and is kept". Confirm BOTH units are fully backed up
+    # before ANY removal: a backup failure dies here, with the temp
+    # deployment untouched.
+    if (( _argo_switch_backup_fail != 0 )); then
+        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+        die 'Failed to back up the temp Argo units; temp deployment kept.'
+    fi
     argo_remove_unit argo-vmess || _argo_switch_fail=1
     argo_remove_unit argo-vless || _argo_switch_fail=1
     if (( _argo_switch_fail != 0 )); then
@@ -42900,6 +42918,13 @@ EOF_SVC
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
             if [[ -f "$_argo_switch_bak_dir/${_u}" && ! -e "$_upath" && ! -L "$_upath" ]]; then
                 if cp -a -- "$_argo_switch_bak_dir/${_u}" "$_upath" 2>/dev/null; then _argo_switch_restored+=("$_u"); else _argo_switch_restore_fail=1; fi
+            elif [[ "$_argo_switch_existed" == *" $_u "* && ! -e "$_upath" && ! -L "$_upath" ]]; then
+                # R-A G-N7: the unit existed before the switch, was
+                # removed, but has no backup to restore from (e.g. a
+                # symlink the backup loop skips). A missing backup
+                # counts as a restore failure -- never claim the
+                # deployment was restored when a leg is gone for good.
+                _argo_switch_restore_fail=1
             fi
         done
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _argo_switch_restore_fail=1; fi
@@ -43977,7 +44002,11 @@ _menu_info_collect() {
         # boundary. Without one, 127.0.0.11 / 127.0.0.10 (Docker's
         # embedded resolver and friends) prefix-matched 127.0.0.1
         # and the panel misreported them as dnscrypt-proxy DoH.
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[ \t]*nameserver[ \t]+127\.0\.0\.1([[:space:];#]|$)' /etc/resolv.conf 2>/dev/null; then
+        # R-A G-N8: `[ \t]` inside an ERE bracket expression does not
+        # match a real TAB (GNU grep reads `\t` there as literal 't'),
+        # so a TAB-indented nameserver line was missed. [[:blank:]]
+        # matches space and TAB.
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dnscrypt-proxy 2>/dev/null && grep -qE '^[[:blank:]]*nameserver[[:blank:]]+127\.0\.0\.1([[:space:];#]|$)' /etc/resolv.conf 2>/dev/null; then
             _dnsmode='doh'
         elif grep -qs '^DNSOverTLS=yes' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf 2>/dev/null; then
             _dnsmode='dot'
@@ -44604,7 +44633,15 @@ _routing_commit_applied_and_restart() {
     # point with no record file and later rule deletions cannot
     # retire the still-live rules. Failure routes to the
     # existing rollback below.
-    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --argjson oldx "$_old_abs_xray" --argjson oldsb "$_old_abs_sb" --argjson newabs "$_new_abs" --argjson prex "$_pre_xray" --argjson presb "$_pre_sb" '{outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)}' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
+    # R-A G-N10: the rule JSONs below used to travel on the jq argv
+    # (--argjson prex/presb/oldx/oldsb/newabs), where anyone able to
+    # read another process's command line could see domains, CIDRs
+    # and user identifiers, and a large rule set could hit E2BIG.
+    # Same defect class as G4-06 (secrets off argv). Pass them via
+    # --rawfile file descriptors instead and fromjson inside jq, so
+    # the argv carries only /dev/fd paths (cf. the --rawfile
+    # <(printf ...) precedent elsewhere in this file).
+    if [[ ! -d "$applied_file" ]] && jq -c --arg core "$core" --rawfile oldx_j <(printf '%s' "$_old_abs_xray") --rawfile oldsb_j <(printf '%s' "$_old_abs_sb") --rawfile newabs_j <(printf '%s' "$_new_abs") --rawfile prex_j <(printf '%s' "$_pre_xray") --rawfile presb_j <(printf '%s' "$_pre_sb") '(($oldx_j | fromjson) as $oldx | ($oldsb_j | fromjson) as $oldsb | ($newabs_j | fromjson) as $newabs | ($prex_j | fromjson) as $prex | ($presb_j | fromjson) as $presb | {outbounds:[.outbounds[].tag], rules_xray:[.rules[]? | (.xray_rule // empty)], rules_singbox:[.rules[]? | (.singbox_rule // empty) | (if has("geosite") then (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite)) else . end)], absorbed_xray:(if $core == "xray" then ((($oldx | map(select(. as $r | ($prex | index($r)) != null))) + $newabs) | unique) else $oldx end), absorbed_singbox:(if $core == "sing-box" then ((($oldsb | map(select(. as $r | ($presb | index($r)) != null))) + $newabs) | unique) else $oldsb end)})' "$ROUTING_STATE_FILE" > "$atmp" 2>/dev/null && mv -f "$atmp" "$applied_file" 2>/dev/null; then
         :
     else
         rm -f "$atmp"
@@ -44790,7 +44827,7 @@ routing_apply_live() {
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_xray" --argjson absorbed "$absorbed_xray" '
-                ((.routing.rules // []) | map(select((($prevr | index(.)) | not) and (([$st[0].rules[]?.xray_rule] | index(.)) != null)))) as $newly
+                ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
                 | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
@@ -44805,7 +44842,7 @@ routing_apply_live() {
                 | .routing.rules = (((.routing.rules // []) as $orig
                     | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select((($kept | index(.)) | not))] + $kept[$splice:])))
+                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
@@ -44863,7 +44900,7 @@ routing_apply_live() {
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
-                | ((.route.rules // []) | map(select((($prevr | index(.)) | not) and (($srules | index(.)) != null)))) as $newly
+                | ((.route.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (($srules | index($r)) != null)))) as $newly
                 | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
@@ -44896,7 +44933,7 @@ routing_apply_live() {
                 | .route.rules = (((.route.rules // []) as $orig
                     | ($orig | map((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outbound as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + $srules) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + ($srules | map(select((($kept | index(.)) | not)))) + $kept[$splice:])))
+                        | $kept[0:$splice] + ($srules | map(select(. as $r | (($kept | index($r)) | not)))) + $kept[$splice:])))
                 | ($prevr | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $prevtags
                 | (.route.rules | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $refd
                 | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($tags | index($t)) | not) and ((($prevtags | index($t)) | not) or (($refd | index($t)) | . != null))))) + ($tags | map({type:"remote", tag:., format:"binary",

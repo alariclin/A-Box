@@ -31635,10 +31635,15 @@ xray_config_autorecover() {
     # stops, restores and restarts the service, so it must verify the
     # unit is A-Box-managed BEFORE any side effect. Destructive
     # ownership decisions require the exact '# Managed by A-Box'
-    # marker in the unit file (service_is_abox_managed); a stale
+    # marker in the unit file (service_file_is_abox_managed); a stale
     # .env file is state, not proof. An unmanaged unit is "not
     # applicable" (rc 2), the same as no xray at all.
-    service_is_abox_managed xray || return 2
+    # H-7/3: service_is_abox_managed exists only inside the EOF_PROBE
+    # heredoc (socket_probe.sh); MAIN never sources it, so the gate
+    # above always failed with "command not found" and autorecover
+    # never ran. service_file_is_abox_managed is the MAIN equivalent
+    # (same '# Managed by A-Box' marker, systemd/openrc aware).
+    service_file_is_abox_managed xray || return 2
     [[ -x "$bin" ]] || return 2
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
     # Desired state must still be RUNNING; a stopped stack is never pulled up.
@@ -69085,7 +69090,13 @@ EOF_ZRAM_CONF
             _state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             _state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             _state_algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
-            _cur_boot=$(_abox_boot_id 2>/dev/null || true)
+            # H-7/2: read the boot id inline. _abox_boot_id exists only
+            # inside the EOF_ZRAM_HELPER heredoc (the standalone
+            # abox-zram helper); MAIN never sources it, so calling it
+            # here always failed silent (rc 127 swallowed by || true)
+            # and the state-record fallback never fired. The -n guard
+            # below keeps G8-11's intent (an empty read must not match).
+            _cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
             if [[ "$_state_dev" == "$_active_dev" && -n "$_state_boot" && -n "$_cur_boot" && "$_state_boot" == "$_cur_boot" ]]; then
                 algo="$_state_algo"
             fi

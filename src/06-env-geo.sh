@@ -1560,10 +1560,15 @@ xray_config_autorecover() {
     # stops, restores and restarts the service, so it must verify the
     # unit is A-Box-managed BEFORE any side effect. Destructive
     # ownership decisions require the exact '# Managed by A-Box'
-    # marker in the unit file (service_is_abox_managed); a stale
+    # marker in the unit file (service_file_is_abox_managed); a stale
     # .env file is state, not proof. An unmanaged unit is "not
     # applicable" (rc 2), the same as no xray at all.
-    service_is_abox_managed xray || return 2
+    # H-7/3: service_is_abox_managed exists only inside the EOF_PROBE
+    # heredoc (socket_probe.sh); MAIN never sources it, so the gate
+    # above always failed with "command not found" and autorecover
+    # never ran. service_file_is_abox_managed is the MAIN equivalent
+    # (same '# Managed by A-Box' marker, systemd/openrc aware).
+    service_file_is_abox_managed xray || return 2
     [[ -x "$bin" ]] || return 2
     [[ -f "$cfg" && ! -L "$cfg" ]] || return 2
     # Desired state must still be RUNNING; a stopped stack is never pulled up.

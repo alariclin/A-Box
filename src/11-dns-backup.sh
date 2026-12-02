@@ -3273,7 +3273,13 @@ EOF_ZRAM_CONF
             _state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             _state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             _state_algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
-            _cur_boot=$(_abox_boot_id 2>/dev/null || true)
+            # H-7/2: read the boot id inline. _abox_boot_id exists only
+            # inside the EOF_ZRAM_HELPER heredoc (the standalone
+            # abox-zram helper); MAIN never sources it, so calling it
+            # here always failed silent (rc 127 swallowed by || true)
+            # and the state-record fallback never fired. The -n guard
+            # below keeps G8-11's intent (an empty read must not match).
+            _cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
             if [[ "$_state_dev" == "$_active_dev" && -n "$_state_boot" && -n "$_cur_boot" && "$_state_boot" == "$_cur_boot" ]]; then
                 algo="$_state_algo"
             fi

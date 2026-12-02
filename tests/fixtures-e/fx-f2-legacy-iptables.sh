@@ -111,6 +111,63 @@ EOF_MOCK_IPT
 cp "$BIN/mock-ipt.sh" "$BIN/iptables"
 cp "$BIN/mock-ipt.sh" "$BIN/ip6tables"
 cp "$BIN/mock-ipt.sh" "$BIN_NO6/iptables"
+# ---- mock iptables-restore/ip6tables-restore ---------------------------
+# H-2 (audit-fix-20261201 follow-up leg H): _hy2hop_ipt_delete_chain now
+# flushes+deletes the chain in ONE restore transaction via
+# _hy2hop_ipt_restore_flush_delete, which resolves `${bin}-restore`
+# through `command -v` under this fixture's PATH ($BIN:/usr/bin:/bin,
+# no /usr/sbin) and requires its --version/--help/--test contract.
+# Without these mock binaries the extracted helper refuses every
+# flush ("not found; refusing"), so extraction alone cannot turn G6
+# green. One script, two names (family from argv[0] basename, like
+# mock-ipt.sh); state is the same $MOCK_STATE/nat.v4|v6 file.
+# --version prints an nf_tables version (helper requires the restore
+# backend to match the iptables backend); --help mentions --test
+# (helper runs a --test pre-check); --test validates only and applies
+# nothing; -w N ignored. A real run applies `-F CHAIN` (drop `-A
+# CHAIN ...` lines) and `-X CHAIN` (drop the `-N CHAIN` line) to the
+# family state file, and appends the applied ops to the family log
+# ($MOCK_LOG/iptables.log or ip6tables.log) so the G6.1 order check
+# (jumps deleted before -F, -F before -X, one ordered log) keeps
+# working across the mechanism change. Mock-mode honours MOCK_MODE_4/6
+# (non-ok refuses the apply), mirroring mock-ipt.sh; --version/--help
+# answer before the mode gate, also mirroring mock-ipt.sh.
+cat > "$BIN/mock-restore.sh" <<'EOF_MOCK_RESTORE'
+#!/usr/bin/env bash
+name="$(basename "$0")"
+printf '%s %s\n' "$name" "$*" >> "$MOCK_LOG/$name.log"
+if [[ "$name" == ip6tables-restore ]]; then suf=v6; else suf=v4; fi
+st="$MOCK_STATE/nat.$suf"
+famlog="$MOCK_LOG/iptables.log"
+[[ "$suf" == v6 ]] && famlog="$MOCK_LOG/ip6tables.log"
+if [[ "$suf" == v6 ]]; then mode="${MOCK_MODE_6:-ok}"; ver="${MOCK_VER_6:-0}"; else mode="${MOCK_MODE_4:-ok}"; ver="${MOCK_VER_4:-0}"; fi
+has_test=0
+for a in "$@"; do
+    case "$a" in
+        --version)
+            if [[ "$ver" == 0 ]]; then echo "iptables v1.8.10 (nf_tables)"; exit 0; else exit 1; fi ;;
+        --help)
+            printf 'Usage: %s [options]\n  --test    test mode, no changes\n  --noflush do not flush tables\n' "$name"
+            exit 0 ;;
+        --test) has_test=1 ;;
+    esac
+done
+if [[ "$mode" != ok ]]; then
+    printf '%s: Permission denied (you must be root).\n' "$name" >&2
+    exit 1
+fi
+(( has_test == 1 )) && exit 0
+# Real run: apply -F/-X ops from the *nat payload, in payload order.
+while IFS= read -r line; do
+    case "$line" in
+        '-F '*) chain="${line#-F }"; grep -v -- "^-A $chain " "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; printf '%s -F %s\n' "$name" "$chain" >> "$famlog" ;;
+        '-X '*) chain="${line#-X }"; grep -v -x -F -- "-N $chain" "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; printf '%s -X %s\n' "$name" "$chain" >> "$famlog" ;;
+    esac
+done
+exit 0
+EOF_MOCK_RESTORE
+cp "$BIN/mock-restore.sh" "$BIN/iptables-restore"
+cp "$BIN/mock-restore.sh" "$BIN/ip6tables-restore"
 # ---- mock nft ------------------------------------------------------------
 # `nft -nn list ruleset` prints $MOCK_STATE/nft.ruleset verbatim.
 cat > "$BIN/nft" <<'EOF_MOCK_NFT'
@@ -119,7 +176,7 @@ printf 'nft %s\n' "$*" >> "$MOCK_LOG/nft.log"
 if [[ "$*" == *list*ruleset* ]]; then cat "$MOCK_STATE/nft.ruleset" 2>/dev/null || true; exit 0; fi
 exit 0
 EOF_MOCK_NFT
-chmod +x "$BIN/mock-ipt.sh" "$BIN/iptables" "$BIN/ip6tables" "$BIN_NO6/iptables" "$BIN/nft"
+chmod +x "$BIN/mock-ipt.sh" "$BIN/iptables" "$BIN/ip6tables" "$BIN_NO6/iptables" "$BIN/mock-restore.sh" "$BIN/iptables-restore" "$BIN/ip6tables-restore" "$BIN/nft"
 
 export MOCK_STATE="$STATE" MOCK_LOG="$LOG"
 export PATH="$BIN:/usr/bin:/bin"
@@ -129,7 +186,7 @@ export PATH="$BIN:/usr/bin:/bin"
 for _fn in _iptables_cmd_approved _iptables_probe_w _iptables_q _iptables_do \
            firewall_backend nftables_native_rules_present ufw_is_active \
            host_has_usable_ipv6 \
-           clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain; do
+           clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain _hy2hop_ipt_restore_flush_delete; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$EXT/fn.$_fn" || exit 2
     cat "$EXT/fn.$_fn" >> "$EXT/functions.sh"
 done

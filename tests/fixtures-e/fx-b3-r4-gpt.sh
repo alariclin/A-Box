@@ -243,11 +243,12 @@ check 'R4-22(a) client tmp_out init: caller sentinel NOT deleted by traps' test 
 # subshell must never execute a saved caller EXIT action (T15i), so
 # the old ( ) harness asserted a contract F-S1-01 deliberately
 # removed; the $?-forwarding contract itself still holds in the owner
-# shell and is what the SNI cases pin. The CDN forwarder has no
-# BASHPID guard, so its variants stay in ( ) subshells as before
-# (the resulting SNI/CDN asymmetry is accepted: a CDN change would
-# need its own evidence of a caller action being replayed where it
-# should not be).
+# shell and is what the SNI cases pin. (residuals-20261202 leg2, G5:
+# the CDN forwarder now has the same BASHPID guard -- the CLOSE-CDN
+# re-check found the GPT "can stay" verdict wrong, a plain subshell
+# with stdout a file replayed the caller's action, reproduced by
+# fx-res2-g5-cdn-fwd.sh -- so its variants run in the driver too,
+# like the SNI ones. The old SNI/CDN asymmetry is gone.)
 cat > "$T/fwd-driver.sh" <<'DRIVER_EOF'
 #!/usr/bin/env bash
 # args: <fw: sni|cdn> <errexit: on|off> <exitcode> <logfile> <T>
@@ -277,21 +278,10 @@ _fwd_rc_case() { # <fw: sni|cdn> <errexit: on|off> <exitcode>
     local _fw="$1" _e="$2" _code="$3"
     FWDRC_LOG="$T/fwd-rc-$_fw-$_e-$_code.log"; export FWDRC_LOG
     : > "$FWDRC_LOG"
-    if [[ "$_fw" == sni ]]; then
-        # Owner-shell child (F-S1-01): the forwarder must run there.
-        bash "$T/fwd-driver.sh" "$_fw" "$_e" "$_code" "$FWDRC_LOG" "$T" >"$T/fwd-out.txt" 2>"$T/fwd-err.txt"
-    else
-    (
-        trap - EXIT  # subshells inherit the fixture EXIT trap (rm -rf $T)
-        [[ "$_e" == on ]] && set -e || set +e
-        trap 'record_rc' EXIT
-        _entry=$(trap -p EXIT); trap - EXIT
-        _CDN_EXIT_STACK=(); _CDN_EXIT_STACK_N=0
-        _CDN_EXIT_STACK_N=1; _CDN_EXIT_STACK[1]="$_entry"
-        _cdn_install_fwd_exit 1
-        exit "$_code"
-    ) >"$T/fwd-out.txt" 2>"$T/fwd-err.txt"
-    fi
+    # Owner-shell child (F-S1-01 for sni, residuals-20261202 leg2 G5
+    # for cdn): the forwarder must run there -- a ( ) subshell is
+    # deliberately suppressed by the BASHPID guard in both forwarders.
+    bash "$T/fwd-driver.sh" "$_fw" "$_e" "$_code" "$FWDRC_LOG" "$T" >"$T/fwd-out.txt" 2>"$T/fwd-err.txt"
     check "R4-22(c) $_fw forwarder: action sees \$?=$_code (errexit $_e)" grep -qx "$_code" "$FWDRC_LOG"
 }
 for _fw in sni cdn; do

@@ -489,8 +489,23 @@ prune_owned_core_families_except() {
             # and `die` here would abort an unrelated deploy. Warn and
             # skip instead, exactly like the tail F1 block: the rules
             # are reclaimed when the service is confirmed stopped.
+            # r02-N4 (20261201): that skip is only safe for a FOREIGN
+            # or absent service. When the service is A-Box-managed
+            # (abox_owns_service) and the stop cannot be confirmed --
+            # the query failed, or the service restarted after the
+            # stop above -- retry once, then die: deleting the family
+            # while hop rules may still be live strands them. (The
+            # tail F1 block needs no such branch: its guard already
+            # requires the service to be neither owned nor
+            # config-only, so a managed service cannot reach it.)
             if _hy2hop_service_stopped_quiet; then
                 remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+            elif abox_owns_service hysteria; then
+                if _hy2hop_service_stopped_quiet; then
+                    remove_hy2_official_hop_rules || die "$(tprintf pr_remove "$srv")"
+                else
+                    die "$(tprintf pr_remove "$srv")"
+                fi
             else
                 msg "${YELLOW}[!] $(tr_msg hy2hop_prune_skipped_running)${NC}"
             fi
@@ -5975,16 +5990,37 @@ __abox_fw_dropin_cores() {
 # Snapshots each pre-existing A-Box drop-in into $1/dropin-<core>.conf
 # and lists present cores in $1/dropins-present (one per line). A
 # same-name foreign file fails before any mutation (fail closed).
+# r02-N7 (20261201): strictness applies only to cores the write would
+# target (A-Box-managed unit). For any other core a foreign same-name
+# file is recorded in $1/dropins-skipped and left alone, so one
+# unrelated foreign core cannot block the whole install; an A-Box
+# file is still snapshotted whatever the unit state, so a later
+# rollback can restore it. r02-N8: $1/dropins-dirs-present records
+# the cores whose .service.d dir already existed, so rollback only
+# removes dirs this write created.
 __abox_fw_dropins_snapshot() {
-    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _unit _target
     : > "$tx_dir/dropins-present" || return 1
+    : > "$tx_dir/dropins-skipped" || return 1
+    : > "$tx_dir/dropins-dirs-present" || return 1
     for _core in $(__abox_fw_dropin_cores); do
-        _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
+        _unit="$unit_dir/${_core}.service"
+        _dropdir="$unit_dir/${_core}.service.d"
+        if [[ -e "$_dropdir" || -L "$_dropdir" ]]; then
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-dirs-present" || return 1
+        fi
+        _dropin="$_dropdir/10-abox-firewall.conf"
         [[ -e "$_dropin" || -L "$_dropin" ]] || continue
-        [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-        grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
-        cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
-        printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+        _target=0
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then _target=1; fi
+        if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+            cp -a -- "$_dropin" "$tx_dir/dropin-${_core}.conf" || return 1
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-present" || return 1
+        elif [[ "$_target" == 1 ]]; then
+            return 1
+        else
+            printf '%s\n' "$_core" >> "$tx_dir/dropins-skipped" || return 1
+        fi
     done
     return 0
 }
@@ -6000,9 +6036,24 @@ __abox_fw_dropins_write() {
     for _core in $(__abox_fw_dropin_cores); do
         _unit="$unit_dir/${_core}.service"
         [[ -f "$_unit" && ! -L "$_unit" ]] || continue
-        grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null || continue
         _dropdir="$unit_dir/${_core}.service.d"
         _dropin="$_dropdir/10-abox-firewall.conf"
+        if ! grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            # r02-N6 (20261201): the unit went foreign -- remove this
+            # core's stale A-Box drop-in instead of bare-continue, or
+            # systemd keeps loading Requires=A-Box-firewall.service
+            # for a foreign-managed core. Only an A-Box-marked file
+            # is removed; a foreign same-name file is left alone.
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+                rm -f -- "$_dropin" || return 1
+            fi
+            continue
+        fi
+        # r02-N3 (20261201): never let install -d follow a symlinked
+        # drop-in dir into foreign ground. (The atomic writer below
+        # would refuse a symlinked parent dir as well; this asserts
+        # the invariant here, before any mutation.)
+        [[ -L "$_dropdir" ]] && return 1
         install -d -m 755 "$_dropdir" || return 1
         write_file_atomically_from_stdin "$_dropin" 644 <<EOF_ABOX_FW_DROPIN || return 1
 # Managed by A-Box
@@ -6019,17 +6070,33 @@ EOF_ABOX_FW_DROPIN
 # $1/dropins-present get their old file back, the rest get any new
 # drop-in removed (plus the now-empty .d dir). A missing snapshot file
 # fails closed instead of deleting files it cannot account for.
+# r02-N5 (20261201): a grep read error (rc 2) on dropins-present is
+# unknown, not "absent" -- that core is refused, never deleted.
+# r02-N8: only a .service.d dir absent from dropins-dirs-present
+# (i.e. created by this write) is removed; a pre-existing dir stays.
+# r02-N7: cores listed in dropins-skipped are left completely alone.
+# r02-N3: a symlinked drop-in dir is never written or deleted through.
 __abox_fw_dropins_rollback() {
-    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0
+    local tx_dir="$1" unit_dir="${2:-/etc/systemd/system}" _core _dropin _dropdir _fail=0 _grc=0 _drc=0
     [[ -f "$tx_dir/dropins-present" ]] || return 1
     for _core in $(__abox_fw_dropin_cores); do
         _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
-        if grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; then
+        _dropdir="$unit_dir/${_core}.service.d"
+        if [[ -f "$tx_dir/dropins-skipped" ]] && grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; then continue; fi
+        if [[ -L "$_dropdir" ]]; then _fail=1; continue; fi
+        grep -Fxq "$_core" "$tx_dir/dropins-present" 2>/dev/null; _grc=$?
+        if (( _grc == 0 )); then
             cp -a -- "$tx_dir/dropin-${_core}.conf" "$_dropin" || _fail=1
+        elif (( _grc == 1 )); then
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]] && grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; then
+                rm -f -- "$_dropin" || _fail=1
+            fi
+            grep -Fxq "$_core" "$tx_dir/dropins-dirs-present" 2>/dev/null; _drc=$?
+            if [[ -d "$_dropdir" && ! -L "$_dropdir" ]] && (( _drc == 1 )); then
+                rmdir -- "$_dropdir" 2>/dev/null || true
+            fi
         else
-            rm -f -- "$_dropin" || _fail=1
-            _dropdir="$unit_dir/${_core}.service.d"
-            rmdir -- "$_dropdir" 2>/dev/null || true
+            _fail=1
         fi
     done
     return "$_fail"

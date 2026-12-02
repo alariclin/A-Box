@@ -315,11 +315,12 @@ nftables_native_rules_present() {
             return ((f == "ip" || f == "ip6") && (n == "filter" || n == "nat" || n == "mangle" || n == "raw" || n == "security"))
         }
         function parse_hook_type(line,    a, n, i) {
-            pend_hook = ""; pend_type = ""
+            pend_hook = ""; pend_type = ""; pend_priority = ""
             n = split(line, a, /[ \t\r;]+/)
             for (i = 1; i <= n; i++) {
                 if (a[i] == "type" && i + 1 <= n) pend_type = tolower(a[i+1])
                 if (a[i] == "hook" && i + 1 <= n) pend_hook = tolower(a[i+1])
+                if (a[i] == "priority" && i + 1 <= n) pend_priority = a[i+1]
             }
         }
         function expected_type(tbl, chn) {
@@ -336,7 +337,37 @@ nftables_native_rules_present() {
             if (tbl == "mangle" && tolower(chn) == "output") return "route"
             return "filter"
         }
-        function eval_chain() {
+        # r03-N2 (20261201): the iptables-nft standard priority for a
+        # (table, hook) pair (wiki.nftables.org, Configuring chains):
+        # raw -300, mangle -150, nat dst -100 / src 100, filter 0,
+        # security 50. "" means the pair has no standard priority.
+        # r03-N2 (20261201): standard iptables-nft base-chain priority
+        # per (table, hook). MERGE CORRECTION (2026-12-02, S1 live
+        # iptables-nft 1.8.10 + iptables-restore-translate): the arb59
+        # verdict mapping was inverted for nat INPUT/OUTPUT and wrong
+        # for security. Live `nft list ruleset` after adding ACCEPT
+        # rules via iptables-nft shows nat INPUT at srcnat (100) and
+        # nat OUTPUT at dstnat (-100) -- the kernel iptable_nat hook
+        # registration (LOCAL_IN at NF_IP_PRI_NAT_SRC, LOCAL_OUT at
+        # NF_IP_PRI_NAT_DST), confirmed by the translator too -- and
+        # security chains at priority 150 (the translator value 0 and
+        # the wiki-derived value 50 are both wrong for what
+        # iptables-nft emits). Using the verdict values would
+        # misclassify a real pure iptables-nft ruleset as native
+        # nftables and re-break R-N10 (fx-rf-rn10.sh FAILs on the
+        # uncorrected merge).
+        function std_priority(tbl, hk) {
+            if (tbl == "raw") return -300
+            if (tbl == "mangle") return -150
+            if (tbl == "filter") return 0
+            if (tbl == "security") return 150
+            if (tbl == "nat") {
+                if (hk == "prerouting" || hk == "output") return -100
+                if (hk == "postrouting" || hk == "input") return 100
+            }
+            return ""
+        }
+        function eval_chain(    _std) {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
             # G3-03 (arb-B): an UPPERCASE standard name inside a compat
@@ -350,6 +381,13 @@ nftables_native_rules_present() {
             if (is_compat_table(pend_family, pend_name)) {
                 if (pend_hook == "" || pend_hook != tolower(pend_cname)) { native = 1; return }
                 if (pend_type == "" || pend_type != expected_type(pend_name, pend_cname)) { native = 1; return }
+                # r03-N2 (20261201): a same-name/hook/type chain is
+                # iptables-nft evidence ONLY when its priority is the
+                # standard one for the pair. A missing, non-numeric,
+                # or different priority (or a pair with no standard,
+                # e.g. nat FORWARD) is native nftables evidence.
+                _std = std_priority(tolower(pend_name), pend_hook)
+                if (pend_priority == "" || pend_priority !~ /^-?[0-9]+$/ || _std == "" || pend_priority + 0 != _std) { native = 1; return }
             }
         }
         /^[ \t\r]*table[ \t\r]+/ {

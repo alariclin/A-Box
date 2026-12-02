@@ -31,7 +31,7 @@
 更多协议（菜单 18）：
 
 ![更多协议](docs/showcase-more-protocols-zh.png)
-选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、VLESS-XHTTP-Reality
+选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality
 
 ## 这是什么
 
@@ -91,6 +91,8 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | 4 | SOCKS5 / Mixed | 独立 SOCKS5，带账号密码认证，可选核心 |
 | 5 | ShadowTLS | sing-box 的 ShadowTLS v3，转接到内部 Shadowsocks-2022 入站 |
 | 6 | Argo (CDN) | VMess / VLESS 经 WebSocket 走 Cloudflare 隧道，服务器不开任何入站端口。临时隧道是随机 `*.trycloudflare.com` 地址，重启即变；固定隧道用你自己的域名和隧道令牌 |
+| 7 | Snell-V6 | sing-box 的 Snell v6，TCP/UDP，默认随机端口（20000–55000），UUID 作 PSK；需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne，v1–v4 客户端无法连接 v6 节点 |
+| 8 | VLESS-XHTTP-Reality | Xray 的 VLESS + XHTTP + Reality，默认端口 2053；直连部署（Reality SNI，mode auto，path /xhttp）。其子菜单里的 CDN 选项仅为结构入口，不会实际部署 |
 
 ## 状态面板
 
@@ -110,9 +112,9 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | 8 | IP / DNS / 时区 / 下载源设置 | 16 | SS-2022 访问白名单 |
 | 0 | 返回主菜单 | 17 | 自定义快捷键 |
 
-第 2、3 项的测试脚本默认拉取上游最新版并做结构校验；拉取或校验失败时，回退到经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名与 SHA-256 双重校验）；两者都不可用时不执行任何脚本。第 1 项 A-Check 同样实时拉取最新版，失败时依次回退签名镜像钉版与本机已验证缓存。
+第 2、3 项的测试脚本默认拉取上游最新版并做结构校验；拉取或校验失败时，回退到经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名与 SHA-256 双重校验）；两者都不可用时不执行任何脚本。第 1 项 A-Check 则只运行经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名 SHA256SUMS + SHA-256 + 结构校验）；任一校验失败即不执行，不实时拉取、也不回退本机缓存。
 
-第 1 项 **A-Check** 是配套项目 [A-Check](https://github.com/alariclin/A-Check) 的 IP 纯净度检测工具。脚本从 A-Check 仓库实时拉取最新版，运行前做结构校验（shebang、VERSION 标记、大小、py_compile），并缓存在 `/etc/ddr/tools`；实时拉取失败时，依次回退到签名校验的镜像钉版与本机已验证缓存。需要 Python 3.8 或更高版本。
+第 1 项 **A-Check** 是配套项目 [A-Check](https://github.com/alariclin/A-Check) 的 IP 纯净度检测工具。脚本只运行经校验的 `test-tools-mirror` 发布中的钉版备份：须与 Ed25519 签名的 SHA256SUMS 条目一致并通过结构校验（shebang、VERSION 标记、大小、py_compile）才运行，且从校验过的临时文件执行、而非共享缓存路径（校验过的副本同时会安装到 `/etc/ddr/tools`）。任一校验失败即不执行，不从 A-Check 仓库实时拉取、也不回退旧缓存。需要 Python 3.8 或更高版本。
 
 **多用户管理（工具箱 14）。** 每个已部署的节点——组合与独立协议均可，覆盖 Xray、sing-box 与 Hy2 官方版——都能添加多个命名用户，每人独立凭据、独立分享链接与二维码。可按用户设置每月流量限额 (GB)、到期天数与可用时段；后台每 5 分钟检查一次并自动执行：到期、超限额或时段外的用户会被自动吊销（Xray 家族为热吊销、无需重启）。按用户流量统计与限额执行仅 Xray 家族可用 (StatsService)；sing-box 官方二进制无按用户统计，该核心上仅到期与时段规则生效；Hy2 官方二进制虽提供按用户流量统计 API，但本脚本当前未接入统计源，因此配额不生效。全部用户链接可一键导出为订阅文件。
 
@@ -136,7 +138,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **核心版本。** Xray、sing-box 与 Hysteria 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。上游下载失败后，自动恢复先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式 `pinned` 策略选择 `install.sh` 中配置的默认兼容版本；显式版本覆盖则请求其指定标签，并优先于更新策略。两者通过镜像恢复时都必须匹配所选标签。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 锁定为 `2026.10.2`，Wallos 的 HTTPS 前端 Caddy 锁定为 `2.11.7`，两者均带 SHA-256 校验。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
 
-**SNI 候选。** 仓库自带 4,154 条候选域名种子列表（`data/sni-candidates.txt`）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
+**SNI 候选。** 仓库自带 4,092 条候选域名种子列表（`data/sni-candidates.txt`）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
 
 ## 命令行
 

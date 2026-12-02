@@ -31,7 +31,7 @@ Toolbox (menu 11):
 More protocols (menu 18):
 
 ![More protocols](docs/showcase-more-protocols-en.png)
-Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), VLESS-XHTTP-Reality
+Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality
 
 ## What it is
 
@@ -91,6 +91,8 @@ Standalone deployments, independent of the combined bundles above. Each one asks
 | 4 | SOCKS5 / Mixed | Standalone SOCKS5 with authentication; choose the core |
 | 5 | ShadowTLS | ShadowTLS v3 on sing-box, detouring to an internal Shadowsocks-2022 inbound |
 | 6 | Argo (CDN) | VMess / VLESS over WebSocket through a Cloudflare Tunnel — no inbound port is opened on the server. Temporary quick tunnels get a random `*.trycloudflare.com` address that changes on restart; fixed tunnels use your own domain and tunnel token |
+| 7 | Snell-V6 | Snell v6 on sing-box, TCP/UDP, random default port (20000–55000), UUID as PSK; requires sing-box 1.14+ / Shadowrocket / Surge 5.20+ / 6.7+ / Throne — v1–v4 clients cannot connect to a v6 node |
+| 8 | VLESS-XHTTP-Reality | VLESS + XHTTP + Reality on Xray, default port 2053; direct deployment (Reality SNI, mode auto, path /xhttp). The CDN option in its submenu is a structural entry only and never deploys |
 
 ## Status panel
 
@@ -110,9 +112,9 @@ The top of the menu shows a 16-cell status matrix (running / not started / fault
 | 8 | IP / DNS / timezone / source settings | 16 | SS-2022 access allowlist |
 | 0 | Back to main menu | 17 | Custom shortcut |
 
-The test scripts (items 2–3) run the latest upstream version by default after a structural sanity check. If the upstream fetch or check fails, they fall back to the pinned copies in the verified `test-tools-mirror` release (Ed25519 signature + SHA-256 verified); if both are unavailable, nothing is executed. A-Check (item 1) likewise fetches the latest version live and falls back first to the signed mirror pin, then to the last verified local cache.
+The test scripts (items 2–3) run the latest upstream version by default after a structural sanity check. If the upstream fetch or check fails, they fall back to the pinned copies in the verified `test-tools-mirror` release (Ed25519 signature + SHA-256 verified); if both are unavailable, nothing is executed. A-Check (item 1) instead runs only the pinned copy from the verified `test-tools-mirror` release (Ed25519-signed SHA256SUMS + SHA-256 + structural checks); if any check fails, nothing is executed — there is no live fetch and no fallback to a local cache.
 
-Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](https://github.com/alariclin/A-Check) project. The script fetches the latest version live from the A-Check repository, validates its structure (shebang, VERSION marker, size, py_compile) before running it, and caches it under `/etc/ddr/tools`; if the live fetch fails, it falls back to the signature-verified pinned mirror copy, then to the last verified local cache. It requires Python 3.8 or newer.
+Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](https://github.com/alariclin/A-Check) project. The script runs only the pinned copy from the verified `test-tools-mirror` release: it must match the Ed25519-signed SHA256SUMS entry and pass structural checks (shebang, VERSION marker, size, py_compile) before it runs, and it is executed from the verified temporary file rather than the shared cache path (a verified copy is also installed under `/etc/ddr/tools`). If any check fails, nothing is executed — there is no live fetch from the A-Check repository and no fallback to a previously cached copy. It requires Python 3.8 or newer.
 
 **Multi-user management (toolbox item 14).** Every deployed node — combos and standalone protocols alike, on Xray, sing-box and the official Hysteria 2 — can carry multiple named users, each with an own credential and share link / QR code. Per user you can set a monthly traffic quota (GB), an expiry (in days) and an allowed time window. A background check runs every 5 minutes and enforces them: expired, over-quota or out-of-window users are revoked automatically (on Xray cores the revocation is hot, with no restart). Per-user traffic statistics and quota enforcement exist on the Xray family (StatsService); the official sing-box binary exposes no per-user statistics, so on sing-box only expiry and time-window rules apply. The official Hysteria 2 binary does provide a per-user Traffic Stats API, but this script does not currently consume any statistics source, so quotas do not take effect on Hysteria 2 either. All user links can be exported at once as subscription files.
 
@@ -136,7 +138,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Core versions.** Xray, sing-box and Hysteria all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure, automatic recovery tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit `pinned` policy selects the compatibility default configured in `install.sh`; an explicit version override instead requests its specified tag and takes precedence over policy. Mirror recovery for either must match the selected tag. Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo uses cloudflared `2026.10.2` and the Wallos HTTPS frontend uses Caddy `2.11.7`, both pinned with SHA-256 verification. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
 
-**SNI candidates.** The repository ships a seed list of 4,154 candidate hostnames (`data/sni-candidates.txt`). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
+**SNI candidates.** The repository ships a seed list of 4,092 candidate hostnames (`data/sni-candidates.txt`). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
 
 ## Command line
 

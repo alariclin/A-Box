@@ -90,20 +90,31 @@ ufw_mock_init
 rm -f "$ABOX_FW_STATE"
 export UFW_ALLOW_DUAL=1
 ufw_rule_add 443 tcp 0 'ALLOW IN' ''   # foreign v4, no comment
+# FU-Q2-7: snapshot the FULL rules file before the call; the old
+# assertions (one exact line + no owned comment) still passed after
+# an extra uncommented ALLOW rule was appended.
+_p13_rules_before=$(cat "$UFW_DIR/rules.txt")
+: > "$UFW_DIR/calls.log"
 ( allowPort 443 tcp ); rc=$?
 check_rc "P1-3 allowPort dies on a foreign same-tuple rule" 1 "$rc"
 check "P1-3 foreign v4 rule is UNCHANGED (no comment rewrite)" grep -q '^443|tcp|0|ALLOW IN|$' "$UFW_DIR/rules.txt"
 check_not_str "P1-3 NO owned rule was added" "$UFW_DIR/rules.txt" '# A-Box-443-tcp'
 check "P1-3 no record was written" test ! -e "$ABOX_FW_STATE"
+check "P1-3 rules file is byte-identical after the call" test "$(cat "$UFW_DIR/rules.txt")" = "$_p13_rules_before"
+check_not_str "P1-3 no 'ufw allow' mutation was issued" "$UFW_DIR/calls.log" 'UFW:allow'
 echo "=== P1-3b: foreign LIMIT rule must make allowPort DIE, not be converted ==="
 ufw_mock_init
 rm -f "$ABOX_FW_STATE"
 ufw_rule_add 443 tcp 0 'LIMIT IN' ''
+_p13b_rules_before=$(cat "$UFW_DIR/rules.txt")
+: > "$UFW_DIR/calls.log"
 ( allowPort 443 tcp ); rc=$?
 check_rc "P1-3b allowPort dies on a foreign LIMIT rule" 1 "$rc"
 check "P1-3b foreign LIMIT rule is UNCHANGED (action not silently converted to ALLOW)" grep -q '^443|tcp|0|LIMIT IN|$' "$UFW_DIR/rules.txt"
 check_not_str "P1-3b NO owned rule was added" "$UFW_DIR/rules.txt" '# A-Box-443-tcp'
 check "P1-3b no record was written" test ! -e "$ABOX_FW_STATE"
+check "P1-3b rules file is byte-identical after the call" test "$(cat "$UFW_DIR/rules.txt")" = "$_p13b_rules_before"
+check_not_str "P1-3b no 'ufw allow' mutation was issued" "$UFW_DIR/calls.log" 'UFW:allow'
 unset UFW_ALLOW_DUAL
 
 report

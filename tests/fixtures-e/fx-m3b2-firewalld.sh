@@ -34,10 +34,24 @@ fwd_mock_init; rm -f "$ABOX_FW_STATE"
 fwd_port_add public runtime '4500-4504/tcp'   # may be the admin's own subrange
 printf '%s\n' 'firewalld|4500:4509|tcp|runtime|public' > "$ABOX_FW_STATE"
 chmod 600 "$ABOX_FW_STATE"
+# FU-Q2-6: snapshot BEFORE the call, and confirm the setup is what
+# the test claims -- the old assertions (file exists + a substring
+# grep) still passed after the record was truncated to 0 bytes and
+# another live token was deleted.
+_p04_state_before=$(cat "$ABOX_FW_STATE")
+_p04_live_before=$(cat "$FW_DIR/public.runtime")
+check "P0-4 setup: record written as expected" test "$_p04_state_before" = 'firewalld|4500:4509|tcp|runtime|public'
+check "P0-4 setup: live token 4500-4504/tcp present before the call" grep -q '4500-4504/tcp' "$FW_DIR/public.runtime"
+: > "$FW_DIR/calls.log"
 remove_native_firewall_rules; rc=$?
 check_rc "P0-4 removal returns 1 (subrange may be the admin's own)" 1 "$rc"
 check "P0-4 state file is KEPT (record retained for manual handling)" test -e "$ABOX_FW_STATE"
 check "P0-4 live 4500-4504 allowance is UNTOUCHED (admin's subrange preserved)" grep -q '4500-4504/tcp' "$FW_DIR/public.runtime"
+# FU-Q2-6: compare the FULL snapshots, not just existence/substring.
+check "P0-4 state record is byte-identical after the call" test "$(cat "$ABOX_FW_STATE")" = "$_p04_state_before"
+check "P0-4 live rules snapshot is byte-identical after the call" test "$(cat "$FW_DIR/public.runtime")" = "$_p04_live_before"
+check_not_str "P0-4 no firewall-cmd mutation was issued (no --remove-port)" "$FW_DIR/calls.log" '--remove-port'
+check_not_str "P0-4 no firewall-cmd mutation was issued (no --add-port)" "$FW_DIR/calls.log" '--add-port'
 
 echo "=== P0-5: legacy record without zone: zone pinned, failure kept ==="
 fwd_mock_init

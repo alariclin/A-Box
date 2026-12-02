@@ -98,7 +98,11 @@ if [[ "${args[0]:-}" == "-t" && "${args[1]:-}" == "nat" ]]; then
             (( found == 1 )) ;;
         -F)
             chain="${args[3]}"
-            grep -v -- "^-A $chain " "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
+            # FU-Q4-4: compare the chain field literally (awk $2 == c),
+            # never interpolate the chain into a regex: with '-F A.B'
+            # the old grep pattern '^-A A.B ' matched '-A AxB ' too.
+            # (-X below already uses -x -F literal matching.)
+            awk -v c="$chain" '$1 == "-A" && $2 == c { next } { print }' "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
         -X)
             chain="${args[3]}"
             grep -v -x -F -- "-N $chain" "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
@@ -156,13 +160,78 @@ if [[ "$mode" != ok ]]; then
     printf '%s: Permission denied (you must be root).\n' "$name" >&2
     exit 1
 fi
-(( has_test == 1 )) && exit 0
-# Real run: apply -F/-X ops from the *nat payload, in payload order.
-while IFS= read -r line; do
+(( has_test == 1 )) && _is_test=1 || _is_test=0
+# FU-Q4-2: ONE shared parser validates the whole payload BEFORE
+# anything is applied, and the pre-check (--test) and the real run
+# use the same code, so a payload the pre-check accepts cannot
+# surprise the apply. Rules: the first non-empty/non-comment line
+# must be *nat; only '-F <chain>' / '-X <chain>' op lines are
+# accepted (chain = one token, no whitespace); the last non-empty
+# line must be COMMIT; empty input is rejected; a final line
+# without a trailing newline is rejected (a truncated payload must
+# not half-apply). Any violation refuses (rc 1) and changes nothing.
+_input=$(mktemp "$MOCK_STATE/.restore-in.XXXXXX") || exit 1
+cat > "$_input" || { rm -f -- "$_input"; exit 1; }
+if [[ ! -s "$_input" ]]; then
+    printf '%s: empty payload\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+if [[ -n "$(tail -c 1 "$_input")" ]]; then
+    printf '%s: payload has no trailing newline on its last line\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+_ops=(); _seen_table=0; _last_op=''
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" == \#* ]] && continue
+    if (( _seen_table == 0 )); then
+        if [[ "$line" != '*nat' ]]; then
+            printf '%s: first line must be *nat, got: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+        fi
+        _seen_table=1; continue
+    fi
     case "$line" in
-        '-F '*) chain="${line#-F }"; grep -v -- "^-A $chain " "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; printf '%s -F %s\n' "$name" "$chain" >> "$famlog" ;;
-        '-X '*) chain="${line#-X }"; grep -v -x -F -- "-N $chain" "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; printf '%s -X %s\n' "$name" "$chain" >> "$famlog" ;;
+        COMMIT) _last_op='COMMIT' ;;
+        '-F '*|'-X '*)
+            _kind="${line:0:2}"; _chain="${line:3}"
+            if [[ -z "$_chain" || "$_chain" == *[[:space:]]* ]]; then
+                printf '%s: bad chain in line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+            fi
+            _ops+=("${_kind:1} $_chain"); _last_op="${_kind:1} $_chain" ;;
+        *)
+            printf '%s: unsupported line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1 ;;
     esac
+done < "$_input"
+rm -f -- "$_input"
+if (( _seen_table == 0 )); then
+    printf '%s: empty payload (no *nat table)\n' "$name" >&2; exit 1
+fi
+if [[ "$_last_op" != 'COMMIT' ]]; then
+    printf '%s: payload must end with COMMIT\n' "$name" >&2; exit 1
+fi
+(( _is_test == 1 )) && exit 0
+# FU-Q4-3: apply the validated ops to a COPY of the state, then
+# commit the copy with one mv; only after the mv succeeds append
+# the ops to the family log, so a failed commit is never logged as
+# applied. Temp-file writes and every mv are checked (the old code
+# ignored mv failures yet logged success and returned 0).
+_tmpst=$(mktemp "$MOCK_STATE/.restore-st.XXXXXX") || exit 1
+if [[ -e "$st" ]]; then
+    cat -- "$st" > "$_tmpst" || { rm -f -- "$_tmpst"; exit 1; }
+else
+    : > "$_tmpst" || { rm -f -- "$_tmpst"; exit 1; }
+fi
+for _op in "${_ops[@]}"; do
+    _kind="${_op%% *}"; _chain="${_op#* }"
+    _tmp2=$(mktemp "$MOCK_STATE/.restore-st2.XXXXXX") || { rm -f -- "$_tmpst"; exit 1; }
+    if [[ "$_kind" == F ]]; then
+        awk -v c="$_chain" '$1 == "-A" && $2 == c { next } { print }' "$_tmpst" > "$_tmp2" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
+    else
+        grep -v -x -F -- "-N $_chain" "$_tmpst" > "$_tmp2" || true
+    fi
+    mv -- "$_tmp2" "$_tmpst" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
+done
+mv -- "$_tmpst" "$st" || { rm -f -- "$_tmpst"; exit 1; }
+for _op in "${_ops[@]}"; do
+    printf '%s -%s %s\n' "$name" "${_op%% *}" "${_op#* }" >> "$famlog" || exit 1
 done
 exit 0
 EOF_MOCK_RESTORE

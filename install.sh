@@ -72958,6 +72958,47 @@ wallos_print_host_info() {
     msg "$(tprintf wl_hi_ip "${ipv4:-$_na}" "${ipv6:-$_na}")"
 }
 
+# R-B G-N13: list the packages a dnf install transaction would
+# actually erase. $@ = the packages to install (the --allowerasing
+# flag is added here, mirroring the real transaction). Prints one
+# package name per line for each package in the transaction's
+# "Removing:" section; prints nothing when nothing would be
+# removed. Returns 1 when the erase set cannot be determined (no
+# Transaction Summary in the dry-run output): the caller must then
+# refuse instead of running a transaction that might erase
+# packages the user never confirmed. The dry run answers "no"
+# (--assumeno) after the summary is printed, so it changes nothing.
+_wallos_dnf_erase_set() { # $@ = packages to install
+    local _dry_out='' _in_removing=0 _line='' _name=''
+    _dry_out=$(dnf install --allowerasing "$@" --assumeno 2>&1 || true)
+    [[ "$_dry_out" == *'Transaction Summary'* ]] || return 1
+    while IFS= read -r _line; do
+        # Strip leading whitespace first: entry lines are indented,
+        # and ${var%%[[:space:]]*} below takes the first field only
+        # when the line starts with it (a leading blank would make
+        # the first-whitespace match at position 0 and yield "").
+        _line=${_line#"${_line%%[![:space:]]*}"}
+        if (( _in_removing == 0 )); then
+            [[ "$_line" =~ ^Removing ]] && _in_removing=1
+            continue
+        fi
+        [[ "$_line" =~ ^Transaction\ Summary ]] && break
+        if [[ "$_line" =~ ^[A-Za-z][A-Za-z\ ]*: ]]; then
+            # Another section header (Installing:/Upgrading:/...).
+            # "Removing dependent packages:" is still a removal
+            # section, so only leave on a non-Removing header.
+            [[ "$_line" =~ ^Removing ]] && continue
+            break
+        fi
+        [[ -z "$_line" ]] && break
+        _name=${_line%%[[:space:]]*}
+        # Skip the column header and the '====' separator lines.
+        [[ "$_name" == 'Package' || ! "$_name" =~ ^[A-Za-z0-9] ]] && continue
+        printf '%s\n' "$_name"
+    done <<< "$_dry_out"
+    return 0
+}
+
 wallos_install_runtime() {
     local os_id='' answer prompt runtime_error
     [[ -r /etc/os-release ]] || return 1
@@ -73047,15 +73088,38 @@ wallos_install_runtime() {
             # install transaction (--allowerasing): dnf resolves the
             # conflicts and the install atomically, so a failed
             # transaction changes nothing and the old runtime stays
-            # installed. The consent prompt above still lists exactly
-            # the packages the transaction may erase.
+            # installed.
+            # R-B G-N13: the 15-name scan above only proves WHICH
+            # conflicting packages are installed; it does NOT prove
+            # what the transaction will erase -- dnf may also have
+            # to drop packages outside the scan (a distro docker
+            # alternative such as `moby-engine`, a dependent pulled
+            # in by the resolve). The consent prompt must therefore
+            # list the transaction's ACTUAL erase set, resolved by a
+            # dry run below, not the scan list. The old comment
+            # claiming the prompt "lists exactly the packages the
+            # transaction may erase" was wrong for exactly this
+            # reason and is replaced by the dry-run flow.
             local -a _wallos_dnf_install=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin)
             if (("${#docker_conflicts[@]}" > 0)); then
-                msg "${YELLOW}$(tprintf wl_rt_conflicts "${docker_conflicts[*]}")${NC}"
-                conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
-                read -r -p "$conflict_prompt" answer || return 1
-                is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
-                _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
+                local _wallos_erase_out='' _wallos_erase_rc=0
+                _wallos_erase_out=$(_wallos_dnf_erase_set "${_wallos_dnf_install[@]}") || _wallos_erase_rc=$?
+                if (( _wallos_erase_rc != 0 )); then
+                    msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
+                    return 1
+                fi
+                local -a _wallos_erase_set=()
+                [[ -n "$_wallos_erase_out" ]] && mapfile -t _wallos_erase_set <<< "$_wallos_erase_out"
+                if (("${#_wallos_erase_set[@]}" > 0)); then
+                    msg "${YELLOW}$(tprintf wl_rt_conflicts "${_wallos_erase_set[*]}")${NC}"
+                    conflict_prompt=$(tr_msg wl_rt_conflict_prompt)
+                    read -r -p "$conflict_prompt" answer || return 1
+                    is_yes "$answer" || { msg "${YELLOW}$(tr_msg wl_rt_declined)${NC}"; return 1; }
+                    _wallos_dnf_install=(--allowerasing "${_wallos_dnf_install[@]}")
+                fi
+                # Erase set empty: nothing would be removed, so no
+                # prompt and no --allowerasing -- the plain install
+                # below either succeeds or fails loudly.
             fi
             dnf -y install "${_wallos_dnf_install[@]}" || {
                 msg "${RED}$(tr_msg wl_rt_ce_fail)${NC}"
@@ -77410,13 +77474,21 @@ wallos_http_rebind() { # $1=public port $2=image $3=tz $4=container ID (optional
         fi
         if [[ "$_rbd_created_id" =~ ^[0-9a-f]{64}$ ]]; then
             WALLOS_CREATED_CONTAINER_ID="$_rbd_created_id"
-        else
-            local _rbd_pin=''
-            _rbd_pin=$(_wallos_container_id 2>/dev/null || true)
-            if [[ -n "$_rbd_pin" ]] && [[ "$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' "$_rbd_pin" 2>/dev/null || true)" == "true" ]]; then
-                WALLOS_CREATED_CONTAINER_ID="$_rbd_pin"
-            fi
         fi
+        # R-B G-N6: no name-based fallback here. The run FAILED, so a
+        # live container named wallos (if any) may belong to another
+        # transaction that won the name first (name conflict); only
+        # the cidfile proves THIS attempt created a container.
+        # Pinning by name + managed label would record the foreign
+        # container as this attempt's product, and the caller's
+        # rollback/cleanup could then delete it while the journal
+        # records the wrong ID. Without a usable cidfile the ID
+        # stays empty and the caller treats the rebind as failed
+        # with no container to clean up by ID. (The success branch
+        # below keeps its pin: a successful `docker run --name
+        # wallos` guarantees the named container is this attempt's
+        # -- docker enforces name uniqueness at creation -- so
+        # there the name is evidence, not a guess.)
         rm -rf -- "$_rbd_cid_dir"; return 1; }
     if [[ -f "$_rbd_cid_dir/id" ]]; then
         IFS= read -r _rbd_created_id < "$_rbd_cid_dir/id" || true
@@ -77694,20 +77766,53 @@ _wallos_db_repair_abort() {
     return 1
 }
 
+# R-B G-N5: copy one backup sidecar onto the live set without ever
+# writing through a destination symlink. A planted symlink at the
+# destination would otherwise redirect the copy onto an outside file.
+# The symlink itself is removed (its target is never touched); the
+# copy is verified to have landed as a regular file.
+_wallos_db_repair_copy_sidecar() { # $1=source $2=destination
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    if [[ -L "$2" ]]; then
+        rm -f -- "$2" || return 1
+    fi
+    cp -- "$1" "$2" || return 1
+    [[ -f "$2" && ! -L "$2" ]] || return 1
+    return 0
+}
+
 # G9b-05: resume a database repair interrupted (or failed) by an
 # earlier run, before the fresh diagnosis. The journal names the
 # verified pre-repair backup set (db + sidecars, hash-checked when
-# it was made). The live state is exactly one of:
-#  - live db hash == backup db hash: the interrupt hit BEFORE the
-#    swap; nothing to complete -- drop the stale journal and let the
-#    normal flow retry from scratch.
-#  - live db differs from the backup: the new template was installed
-#    and the interrupt hit after the swap, before/during sidecar
-#    cleanup; the old sidecars are preserved in the backup, so
-#    remove them (they must never attach to the new db), drop the
-#    journal, and let the normal flow re-diagnose the cleaned state.
+# it was made) and records two hashes: pre_repair_hash (the live db
+# hash before the swap) and new_db_hash (the staged template hash,
+# recorded before the rename). The live state is exactly one of:
+#  - live db hash == new_db_hash (R-B G-N3: positive proof the new
+#    template was installed; checked FIRST, so it stays proof even
+#    if the backup was rotated to template content): the interrupt
+#    hit after the swap, before/during sidecar cleanup; the old
+#    sidecars are preserved in the backup, so remove them (they must
+#    never attach to the new db), drop the journal, and let the
+#    normal flow re-diagnose the cleaned state.
+#  - live db hash == pre-repair hash (or, for journals that predate
+#    the hash records, == backup db hash): the interrupt hit BEFORE
+#    the swap. Complete any backup sidecar the live set is missing
+#    (R-B G-N4: the interrupt may have hit during THIS function's
+#    own backup restore -- db copied, WAL not yet -- and a bare
+#    journal drop would accept that half-restored set as complete
+#    and lose the WAL's committed rows), drop the stale journal,
+#    and let the normal flow retry from scratch. A sidecar live
+#    already has is left alone: it may hold newer committed rows
+#    than the backup, and the fresh repair backs it up before
+#    replacing anything.
 #  - live db missing: restore the consistent backup set, drop the
 #    journal, and let the normal flow re-diagnose.
+#  - anything else (hashes merely differ, a hash read failed, the
+#    backup was rotated/replaced, or the journal predates the hash
+#    records while the new db is already installed): REFUSE with
+#    the journal kept. A hash difference proves nothing about
+#    which db is live, and deleting sidecars on that evidence
+#    could discard WAL rows holding committed transactions.
 # A journal whose backup is gone or unreadable refuses (journal
 # kept): without the backup the old/new distinction cannot be made
 # and deleting sidecars would destroy the only copy of old WAL rows.
@@ -77719,20 +77824,47 @@ _wallos_db_repair_abort() {
 # Reads the caller's locals _cid/_was_running/_had_container/_db
 # (bash dynamic scope; only called from wallos_db_repair_poisoned).
 _wallos_db_repair_resume_interrupted() {
-    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side=''
+    local _rj="$WALLOS_DIR/.db-repair-journal" _rb='' _live_hash='' _bak_hash='' _side='' _pre_hash='' _new_hash=''
     [[ -f "$_rj" && ! -L "$_rj" ]] || return 0
     _rb=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     if [[ -z "$_rb" || ! -f "$_rb/wallos.db" || -L "$_rb/wallos.db" ]]; then
         msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal has no usable backup; refusing to resume')${NC}"
         return 1
     fi
+    # R-B G-N3: read the recorded hashes (empty for journals written
+    # before the hash records existed; the branches below treat an
+    # empty record as "no proof", never as a match).
+    _pre_hash=$(awk -F= '$1 == "pre_repair_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
+    _new_hash=$(awk -F= '$1 == "new_db_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     if (( _had_container == 1 )) && (( _was_running == 1 )); then
         _wallos_stop_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'container stop failed while resuming interrupted repair')${NC}"; return 1; }
     fi
     _live_hash=$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')
     _bak_hash=$(sha256sum "$_rb/wallos.db" 2>/dev/null | awk '{print $1}')
-    if [[ -n "$_live_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
+    # R-B G-N3: the new-db branch is checked FIRST. Live == new hash
+    # is positive proof the template was installed, and it stays
+    # proof even if the backup was rotated to template content
+    # (live == backup as well); the pre-repair branch below would
+    # then wrongly keep the stale WAL next to the new db. The
+    # reverse collision (live == pre hash AND == new hash) cannot
+    # occur in a genuine repair: the template differs from the
+    # poisoned db by construction (the diagnose step only repairs
+    # a db that fails the template's own checks).
+    if [[ -n "$_new_hash" && -n "$_live_hash" && "$_live_hash" == "$_new_hash" ]]; then
+        msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
+        for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+            rm -f -- "$WALLOS_DIR/db/$_side" || return 1
+        done
+        rm -f -- "$_rj" || return 1
+        return 0
+    fi
+    if [[ -n "$_live_hash" && ( ( -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ) || ( -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ) ) ]]; then
         msg "${YELLOW}Resuming interrupted database repair: live database is still the pre-repair one; dropping the stale journal and retrying.${NC}"
+        for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
+            [[ -e "$_rb/$_side" ]] || continue
+            [[ -e "$WALLOS_DIR/db/$_side" ]] && continue
+            _wallos_db_repair_copy_sidecar "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+        done
         rm -f -- "$_rj" || return 1
         return 0
     fi
@@ -77740,19 +77872,21 @@ _wallos_db_repair_resume_interrupted() {
         msg "${YELLOW}Resuming interrupted database repair: live database missing; restoring the consistent backup set.${NC}"
         for _side in wallos.db wallos.db-wal wallos.db-shm wallos.db-journal; do
             [[ -e "$_rb/$_side" ]] || continue
-            [[ -f "$_rb/$_side" && ! -L "$_rb/$_side" ]] || return 1
-            cp -- "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
+            _wallos_db_repair_copy_sidecar "$_rb/$_side" "$WALLOS_DIR/db/$_side" || return 1
         done
-        [[ "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
+        [[ -n "$_bak_hash" && "$(sha256sum "$_db" 2>/dev/null | awk '{print $1}')" == "$_bak_hash" ]] || return 1
         rm -f -- "$_rj" || return 1
         return 0
     fi
-    msg "${YELLOW}Resuming interrupted database repair: new database already installed; removing the stale pre-repair sidecars.${NC}"
-    for _side in wallos.db-wal wallos.db-shm wallos.db-journal; do
-        rm -f -- "$WALLOS_DIR/db/$_side" || return 1
-    done
-    rm -f -- "$_rj" || return 1
-    return 0
+    # R-B G-N3: anything else (hashes merely differ, a hash read
+    # failed, the backup was rotated/replaced, or the journal
+    # predates the hash records while the new db is already
+    # installed) REFUSES with the journal kept. A hash difference
+    # proves nothing about which db is live, and deleting sidecars
+    # on that evidence could discard WAL rows holding committed
+    # transactions.
+    msg "${RED}$(tprintf wl_repair_abort 'interrupted repair journal state cannot be proven to be the new database; refusing to resume')${NC}"
+    return 1
 }
 
 wallos_db_repair_poisoned() {
@@ -77891,6 +78025,10 @@ wallos_db_repair_poisoned() {
     [[ "$(sha256sum "$_backup_dir/wallos.db" 2>/dev/null | awk '{print $1}')" == "$_hash_after" ]] || { msg "${RED}$(tprintf wl_repair_abort 'backup verification failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     # Journal the repair before the destructive step, so an interrupted
     # run leaves a record of what was backed up.
+    # R-B G-N3: also record the pre-repair hash (the live db hash
+    # revalidated after quiescing) and, below, the staged template
+    # hash: a later resume needs positive proof of which db is live
+    # -- a hash that merely differs from the backup proves nothing.
     _journal="$WALLOS_DIR/.db-repair-journal"
     {
         echo "phase=active"
@@ -77898,6 +78036,7 @@ wallos_db_repair_poisoned() {
         echo "backup=$_backup_dir"
         echo "image=$_image"
         echo "container=$_cid"
+        echo "pre_repair_hash=$_hash_after"
         echo "started=$(now_iso)"
     } > "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     chmod 600 "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal permission failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
@@ -77919,6 +78058,14 @@ wallos_db_repair_poisoned() {
     chown 82:82 "$_staged" || { msg "${RED}$(tprintf wl_repair_abort 'template ownership failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     chmod 600 "$_staged" || { msg "${RED}$(tprintf wl_repair_abort 'template permission failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     _staged_hash=$(sha256sum "$_staged" 2>/dev/null | awk '{print $1}')
+    # R-B G-N3: record the staged template hash BEFORE the rename,
+    # so a resume interrupted anywhere after this point can prove
+    # the live db is the new one. Written before the rename on
+    # purpose: while the live db is still the pre-repair one the
+    # record authorizes nothing (the resume only deletes sidecars
+    # when live == new_db_hash), and a failed rename leaves the
+    # journal -- and the pre-repair db -- for the resume to retry.
+    printf '%s\n' "new_db_hash=${_staged_hash:-}" >> "$_journal" || { msg "${RED}$(tprintf wl_repair_abort 'journal write failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     # Exact-destination rename: -T refuses to treat a symlinked $_db
     # as a directory. The live-symlink check is a policy rejection
     # (fail closed on an unexpected live symlink); the device check

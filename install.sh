@@ -7892,6 +7892,12 @@ tr_msg() {
         fa:argo_done) echo 'Argo مستقر شد، لینک‌ها در زیر:' ;;
         zh-tw:argo_done) echo 'Argo 部署完成，連結如下：' ;;
         ja:argo_done) echo 'Argo をデプロイしました。リンク：' ;;
+        zh:argo_switch_backup_fail) echo '备份临时 Argo 单元失败；临时部署保持不变。' ;;
+        en:argo_switch_backup_fail) echo 'Failed to back up the temp Argo units; temp deployment kept.' ;;
+        ru:argo_switch_backup_fail) echo 'Не удалось создать резервную копию временных юнитов Argo; временное развёртывание сохранено.' ;;
+        fa:argo_switch_backup_fail) echo 'پشتیبان‌گیری از واحدهای موقت Argo ناموفق بود؛ استقرار موقت حفظ شد.' ;;
+        zh-tw:argo_switch_backup_fail) echo '備份臨時 Argo 單元失敗；臨時部署保持不變。' ;;
+        ja:argo_switch_backup_fail) echo '一時 Argo ユニットのバックアップに失敗しました。一時デプロイは保持されます。' ;;
         zh:acheck_no_python) echo '未找到 python3：A-Check 需要 Python 3.8 或更高版本，装好后重试。' ;;
         en:acheck_no_python) echo 'python3 not found: A-Check requires Python 3.8 or newer. Install it and retry.' ;;
         ru:acheck_no_python) echo 'python3 не найден: для A-Check нужен Python 3.8 или новее. Установите его и повторите.' ;;
@@ -12477,6 +12483,36 @@ tr_msg() {
         fa:main_loop_relock_failed) echo 'گرفتن دوبارهٔ قفل اجرای A-Box ناموفق بود؛ ممکن است نمونهٔ دیگری شروع شده باشد.' ;;
         zh-tw:main_loop_relock_failed) echo '重新取得 A-Box 執行鎖定失敗；可能已有其他執行個體啟動。' ;;
         ja:main_loop_relock_failed) echo 'A-Box の実行ロックの再取得に失敗しました；別のインスタンスが起動した可能性があります。' ;;
+        zh:lock_reacquire_fd_unusable) echo '无法重新获取运行时锁（flock 返回码=%s：%s）；锁文件描述符已不可用，拒绝在无锁状态下继续。' ;;
+        en:lock_reacquire_fd_unusable) echo 'cannot re-acquire the runtime lock (flock rc=%s: %s); the lock fd is unusable, refusing to continue without the lock.' ;;
+        ru:lock_reacquire_fd_unusable) echo 'Не удаётся повторно захватить блокировку времени выполнения (flock вернул %s: %s); дескриптор блокировки непригоден, продолжение без блокировки запрещено.' ;;
+        fa:lock_reacquire_fd_unusable) echo 'قفل زمان اجرا را نمی‌توان دوباره گرفت (flock کد %s را برگرداند: %s)؛ توصیف‌کننده قفل قابل استفاده نیست، ادامه بدون قفل رد می‌شود.' ;;
+        zh-tw:lock_reacquire_fd_unusable) echo '無法重新取得執行階段鎖定（flock 回傳碼=%s：%s）；鎖定檔案描述元已無法使用，拒絕在無鎖定狀態下繼續。' ;;
+        ja:lock_reacquire_fd_unusable) echo 'ランタイムロックを再取得できません（flock 戻り値=%s: %s）。ロック fd が使用できないため、ロックなしでの続行を拒否します。' ;;
+        zh:lock_reacquire_failed) echo '重新获取运行时锁失败' ;;
+        en:lock_reacquire_failed) echo 'runtime lock re-acquire failed' ;;
+        ru:lock_reacquire_failed) echo 'Не удалось повторно захватить блокировку времени выполнения' ;;
+        fa:lock_reacquire_failed) echo 'گرفتن دوباره قفل زمان اجرا ناموفق بود' ;;
+        zh-tw:lock_reacquire_failed) echo '重新取得執行階段鎖定失敗' ;;
+        ja:lock_reacquire_failed) echo 'ランタイムロックの再取得に失敗しました' ;;
+        zh:lock_reacquire_timeout) echo '重试 %s 次后仍无法重新获取运行时锁（仍被占用）；拒绝在无锁状态下继续。' ;;
+        en:lock_reacquire_timeout) echo 'cannot re-acquire the runtime lock after %s retries (still contended); refusing to continue without the lock.' ;;
+        ru:lock_reacquire_timeout) echo 'Не удаётся повторно захватить блокировку времени выполнения после %s попыток (всё ещё занята); продолжение без блокировки запрещено.' ;;
+        fa:lock_reacquire_timeout) echo 'پس از %s تلاش دوباره، قفل زمان اجرا همچنان قابل گرفتن نیست (هنوز درگیر است)؛ ادامه بدون قفل رد می‌شود.' ;;
+        zh-tw:lock_reacquire_timeout) echo '重試 %s 次後仍無法重新取得執行階段鎖定（仍被佔用）；拒絕在無鎖定狀態下繼續。' ;;
+        ja:lock_reacquire_timeout) echo '%s 回再試行してもランタイムロックを再取得できません（依然競合中）。ロックなしでの続行を拒否します。' ;;
+        zh:lock_reacquire_timeout_die) echo '重新获取运行时锁超时' ;;
+        en:lock_reacquire_timeout_die) echo 'runtime lock re-acquire timed out' ;;
+        ru:lock_reacquire_timeout_die) echo 'Время ожидания повторного захвата блокировки времени выполнения истекло' ;;
+        fa:lock_reacquire_timeout_die) echo 'گرفتن دوباره قفل زمان اجرا به پایان مهلت رسید' ;;
+        zh-tw:lock_reacquire_timeout_die) echo '重新取得執行階段鎖定逾時' ;;
+        ja:lock_reacquire_timeout_die) echo 'ランタイムロックの再取得がタイムアウトしました' ;;
+        zh:lock_reacquire_waiting) echo '仍在等待运行时锁（第 %s 次重试）…' ;;
+        en:lock_reacquire_waiting) echo 'still waiting for the runtime lock (retry %s)...' ;;
+        ru:lock_reacquire_waiting) echo 'всё ещё ожидается блокировка времени выполнения (попытка %s)...' ;;
+        fa:lock_reacquire_waiting) echo 'هنوز در انتظار قفل زمان اجرا (تلاش %s)...' ;;
+        zh-tw:lock_reacquire_waiting) echo '仍在等待執行階段鎖定（第 %s 次重試）…' ;;
+        ja:lock_reacquire_waiting) echo 'ランタイムロックを待機中です（再試行 %s 回目）…' ;;
         zh:one_click_reality_deploy_cancel_back) echo '返回' ;;
         en:one_click_reality_deploy_cancel_back) echo 'Back' ;;
         ru:one_click_reality_deploy_cancel_back) echo 'Назад' ;;
@@ -13405,34 +13441,48 @@ pause_return() {
             # rc (e.g. 65 on a closed/invalid fd 9) is permanent and
             # can never recover, so it aborts loudly with the flock
             # error instead of spinning forever in silence. Even
-            # contention is bounded (12 x ~6 s): past that the session
-            # also aborts with a diagnostic rather than hanging
-            # without the lock. (M-03 "must not kill the session"
-            # still holds for transient contention -- it is retried,
-            # not fatal; only a lock that can never come back, or a
-            # contention that never clears, ends the session.)
+            # contention is bounded: past that the session also aborts
+            # with a diagnostic rather than hanging without the lock.
+            # (M-03 "must not kill the session" still holds for
+            # transient contention -- it is retried, not fatal; only
+            # a lock that can never come back, or a contention that
+            # never clears, ends the session.)
+            # q02-N1 (audit-20261201): the old bound was 12 x ~6 s
+            # (~87 s nominal), so ~87 s of ordinary contention
+            # killed the menu session. A/B/C comparison (same test
+            # set: clear at retry 20/150, permanent rc, never clears,
+            # clear at once): A unbounded survives everything but
+            # hangs forever on a stuck holder; B 120 retries (~12 min)
+            # still dies when a second session holds the lock through
+            # a long deploy (~15 min); C 600 retries (~60 min) passes
+            # all five. C wins: it covers any realistic holder while
+            # keeping the q01b-N1 bounded property. A progress notice
+            # every 10 retries keeps a long wait visible, not silent.
             # NOTE: flock runs inside $(...) so its stderr is captured;
             # it still locks the shared fd 9 open file description,
             # so the lock survives the subshell.
             _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
             if (( _relock_rc != 0 )); then
                 if (( _relock_rc != 1 )); then
-                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
-                    die 'runtime lock re-acquire failed'
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                    die "$(tr_msg lock_reacquire_failed)"
                 fi
-                while (( _relock_tries < 12 )); do
+                while (( _relock_tries < 600 )); do
                     _relock_tries=$(( _relock_tries + 1 ))
                     _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
                     if (( _relock_rc == 0 )); then break; fi
                     if (( _relock_rc != 1 )); then
-                        printf '%s\n' "A-Box: cannot re-acquire the runtime lock (flock rc=${_relock_rc}: ${_relock_err:-no detail}); the lock fd is unusable, refusing to continue without the lock." >&2
-                        die 'runtime lock re-acquire failed'
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
+                        die "$(tr_msg lock_reacquire_failed)"
+                    fi
+                    if (( _relock_tries % 10 == 0 )); then
+                        printf '%s\n' "A-Box: $(tprintf lock_reacquire_waiting "$_relock_tries")" >&2
                     fi
                     sleep 1
                 done
                 if (( _relock_rc != 0 )); then
-                    printf '%s\n' "A-Box: cannot re-acquire the runtime lock after ${_relock_tries} retries (still contended); refusing to continue without the lock." >&2
-                    die 'runtime lock re-acquire timed out'
+                    printf '%s\n' "A-Box: $(tprintf lock_reacquire_timeout "$_relock_tries")" >&2
+                    die "$(tr_msg lock_reacquire_timeout_die)"
                 fi
             fi
         fi
@@ -43756,7 +43806,7 @@ EOF_SVC
     _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
     for _u in argo-vmess argo-vless; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
-        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u"; fi
+        if [[ -e "$_upath" || -L "$_upath" ]]; then _argo_switch_existed+=" $_u "; fi
         if [[ -f "$_upath" && ! -L "$_upath" ]]; then cp -a -- "$_upath" "$_argo_switch_bak_dir/${_u}" 2>/dev/null || _argo_switch_backup_fail=1; fi
     done
     # R-A G-N7: a failed backup used to be swallowed (`|| true`) and
@@ -43767,7 +43817,7 @@ EOF_SVC
     # deployment untouched.
     if (( _argo_switch_backup_fail != 0 )); then
         rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
-        die 'Failed to back up the temp Argo units; temp deployment kept.'
+        die "$(tr_msg argo_switch_backup_fail)"
     fi
     argo_remove_unit argo-vmess || _argo_switch_fail=1
     argo_remove_unit argo-vless || _argo_switch_fail=1
@@ -45699,14 +45749,21 @@ routing_apply_live() {
             # helper reads this file ($6). The RETURN trap installed
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_xray" --argjson absorbed "$absorbed_xray" '
-                ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
-                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+            # q07-N2 (audit-20261201): same defect class as R-A G-N10
+            # above -- rule history on the jq argv is readable from
+            # /proc/PID/cmdline and can hit E2BIG. Pass via --rawfile
+            # and fromjson, like the commit helper. Same for the merge
+            # call below and the sing-box twin.
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --rawfile prevr_j <(printf '%s' "$prev_rules_xray") --rawfile absorbed_j <(printf '%s' "$absorbed_xray") '
+                (($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ((.routing.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (([$st[0].rules[]?.xray_rule] | index($r)) != null)))) as $newly
+                | ($absorbed + $newly | unique))' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
             printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_xray" --argjson absorbed "$_absorbed_all" '
-                ($st[0].outbounds | map(.tag)) as $managed
+            jq --slurpfile st "$ROUTING_STATE_FILE" --rawfile prev_j <(printf '%s' "$prev_applied") --rawfile force_j <(printf '%s' "$force_json") --rawfile prevr_j <(printf '%s' "$prev_rules_xray") --rawfile absorbed_j <(printf '%s' "$_absorbed_all") '
+                ($prev_j | fromjson) as $prev | ($force_j | fromjson) as $force | ($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | .outbounds |= (((. // []) as $orig
                     | ($orig | map(.tag as $t | ($managed + $retired) | index($t) | . != null) | index(true) // ($orig | length)) as $splice
@@ -45715,7 +45772,7 @@ routing_apply_live() {
                 | .routing.rules = (((.routing.rules // []) as $orig
                     | ($orig | map((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null))) | not) | index(true) // ($orig | length)) as $splice
                     | (($orig | map(select((.outboundTag as $t | $retired | index($t) | not) and ((. as $r | ((($prevr + [$st[0].rules[]?.xray_rule]) | index($r)) | not) or (($absorbed | index($r)) != null)))))) as $kept
-                        | $kept[0:$splice] + [$st[0].rules[]?.xray_rule | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
+                        | $kept[0:$splice] + [$st[0].rules[]? | (.xray_rule // empty) | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
@@ -45768,18 +45825,20 @@ routing_apply_live() {
             # helper reads this file ($6). The RETURN trap installed
             # with $_jq_cfg above also removes this file on return.
             _absorbed_file=$(mktemp /tmp/A-Box-routing-absorbed.XXXXXX) || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$absorbed_singbox" '
-                ($st[0].rules | map(.singbox_rule
+            if ! _absorbed_all=$(jq -c --slurpfile st "$ROUTING_STATE_FILE" --rawfile prevr_j <(printf '%s' "$prev_rules_singbox") --rawfile absorbed_j <(printf '%s' "$absorbed_singbox") '
+                (($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].rules | map((.singbox_rule // empty)
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
                 | ((.route.rules // []) | map(select(. as $r | (($prevr | index($r)) | not) and (($srules | index($r)) != null)))) as $newly
-                | ($absorbed + $newly | unique)' "$_jq_cfg" 2>/dev/null); then
+                | ($absorbed + $newly | unique))' "$_jq_cfg" 2>/dev/null); then
                 rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1
             fi
             printf '%s' "$_absorbed_all" > "$_absorbed_file" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
-            jq --slurpfile st "$ROUTING_STATE_FILE" --argjson prev "$prev_applied" --argjson force "$force_json" --argjson prevr "$prev_rules_singbox" --argjson absorbed "$_absorbed_all" '
-                ($st[0].outbounds | map(.tag)) as $managed
+            jq --slurpfile st "$ROUTING_STATE_FILE" --rawfile prev_j <(printf '%s' "$prev_applied") --rawfile force_j <(printf '%s' "$force_json") --rawfile prevr_j <(printf '%s' "$prev_rules_singbox") --rawfile absorbed_j <(printf '%s' "$_absorbed_all") '
+                ($prev_j | fromjson) as $prev | ($force_j | fromjson) as $force | ($prevr_j | fromjson) as $prevr | ($absorbed_j | fromjson) as $absorbed
+                | ($st[0].outbounds | map(.tag)) as $managed
                 | ((($prev - $managed) + $force) | unique) as $retired
                 | ($st[0].outbounds | map(.singbox
                     | if (.type == "wireguard" and has("server")) then
@@ -45793,7 +45852,7 @@ routing_apply_live() {
                       else . end)) as $frag
                 | ($frag | map(select(.type == "wireguard"))) as $eps
                 | ($frag | map(select(.type != "wireguard"))) as $obs
-                | ($st[0].rules | map(.singbox_rule
+                | ($st[0].rules | map((.singbox_rule // empty)
                     | if has("geosite") then
                         (.rule_set = (((.rule_set) // []) + (.geosite | map("geosite-" + .))) | del(.geosite))
                       else . end)) as $srules
@@ -48365,7 +48424,21 @@ EOF_SVC
 ensure_vnstat_runtime() {
     if ! command -v vnstat >/dev/null 2>&1; then
         msg "${YELLOW}[*] $(tr_msg ensure_vnstat_runtime_installing)${NC}"
-        install_optional_package vnstat || { msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
+        install_optional_package vnstat || {
+            # q07-N4 (audit-20261201): apt can land the files and
+            # then fail in postinst, returning non-zero -- but the
+            # marker below only runs on success, so marker-keyed
+            # rollback would skip a package this transaction just
+            # installed. Record the marker on the failure path too:
+            # the rollback's remove is a no-op when nothing landed.
+            # (Narrow R-N30 residual: a package an admin installs in
+            # the seconds between this failed install and the
+            # rollback would also be removed; apt-lock serialisation
+            # keeps that window negligible.)
+            if [[ -n "${ABOX_TRAFFIC_TX_DIR:-}" && -d "$ABOX_TRAFFIC_TX_DIR" ]]; then
+                printf '1\n' > "$ABOX_TRAFFIC_TX_DIR/vnstat.installed_by_txn" 2>/dev/null || true
+            fi
+            msg "${RED}[!] $(tr_msg ensure_vnstat_runtime_install_fail)${NC}" >&2; return 1; }
         # R-N30: record the event "THIS transaction installed vnstat"
         # itself, in the transaction dir. Rollback must key on this
         # marker, not on pre.vnstat.binary == 0: absence at pre time
@@ -49020,7 +49093,7 @@ core_process_matches() {
 # of it). An unbound process, or an unreadable ControlGroup, refuses
 # (rc 1, fail-closed). rc 0 = the process belongs to this unit.
 _core_pid_in_unit_cgroup() {
-    local _srv="$1" _pid="$2" _cg='' _line='' _path=''
+    local _srv="$1" _pid="$2" _cg='' _line='' _path='' _hier='' _ctrl=''
     [[ "$_pid" =~ ^[0-9]+$ && "$_pid" -gt 1 ]] || return 1
     _cg=$(systemctl show -p ControlGroup --value "$_srv" 2>/dev/null || true)
     [[ -n "$_cg" ]] || return 1
@@ -49031,6 +49104,17 @@ _core_pid_in_unit_cgroup() {
         # 0::/system.slice/foo:bar.service -- splitting on the last
         # colon truncated that to "bar.service" and the unit never
         # matched.
+        # q07-N5 (audit-20261201): the path alone does not prove
+        # membership -- a non-systemd v1 controller (e.g. cpu) with
+        # the same path matched. Only the systemd hierarchy binds a
+        # process to a unit: cgroup v2 ("0::/path", no controllers)
+        # or the v1 name=systemd controller.
+        _hier="${_line%%:*}"
+        _ctrl="${_line#*:}"; _ctrl="${_ctrl%%:*}"
+        case ",${_ctrl}," in
+            *,name=systemd,*) ;;
+            *) [[ "$_hier" == "0" && -z "$_ctrl" ]] || continue ;;
+        esac
         _path="${_line#*:*:}"
         [[ "$_path" == "$_cg" || "$_path" == "$_cg"/* ]] && return 0
     done < "/proc/$_pid/cgroup" 2>/dev/null

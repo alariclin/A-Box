@@ -2469,6 +2469,18 @@ tr_msg() {
         fa:hy2_acme_parent_untraversable) echo 'پوشه والد /etc/hysteria برای هویت زمان اجرای Hysteria قابل عبور نیست و گروه آن تحت مدیریت A-Box نیست؛ پوشه والد بدون تغییر رها شد. مجوزهای پوشه والد را به‌صورت دستی تنظیم کنید و دوباره تلاش کنید.' ;;
         zh-tw:hy2_acme_parent_untraversable) echo '父目錄 /etc/hysteria 對 Hysteria 執行階段身分不可遍歷，且其屬群不屬於 A-Box，未更動父目錄；請手動調整父目錄權限後重試。' ;;
         ja:hy2_acme_parent_untraversable) echo '親ディレクトリ /etc/hysteria は Hysteria ランタイム ID から走査できず、そのグループは A-Box 管理下にありません。親ディレクトリは変更していません。親ディレクトリの権限を手動で調整してから再試行してください。' ;;
+        zh:hy2_staged_acme_skipped) echo '警告：已跳过本次 A-Box ACME 配置的 Hysteria 分阶段启动预检（已由 ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 明确允许）。启动时会同步执行 ACME 证书管理，可能联系外部服务或修改证书存储。分阶段二进制文件未启动。升级将继续使用现有的安装后重启/回滚检查。' ;;
+        en:hy2_staged_acme_skipped) echo 'WARNING: Hysteria staged startup precheck skipped for this A-Box ACME configuration (explicitly allowed by ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1). Startup performs synchronous ACME certificate management and may contact external services or modify certificate storage. The staged binary was not started. Upgrade will proceed using the existing post-install restart/rollback checks.' ;;
+        ru:hy2_staged_acme_skipped) echo 'ПРЕДУПРЕЖДЕНИЕ: поэтапная проверка запуска Hysteria для этой конфигурации A-Box ACME пропущена (явно разрешено параметром ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1). При запуске выполняется синхронное управление сертификатами ACME, возможны обращения к внешним службам и изменение хранилища сертификатов. Поэтапно проверяемый двоичный файл не запускался. Обновление продолжится с использованием имеющихся проверок перезапуска и отката после установки.' ;;
+        fa:hy2_staged_acme_skipped) echo 'هشدار: پیش‌بررسی راه‌اندازی مرحله‌ای Hysteria برای این پیکربندی A-Box ACME رد شد (با ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 به‌صراحت مجاز شده است). راه‌اندازی مدیریت هم‌زمان گواهی ACME را انجام می‌دهد و ممکن است با سرویس‌های خارجی تماس بگیرد یا مخزن گواهی را تغییر دهد. باینری مرحله‌ای راه‌اندازی نشد. ارتقا با بررسی‌های موجود راه‌اندازی مجدد و بازگشت پس از نصب ادامه می‌یابد.' ;;
+        zh-tw:hy2_staged_acme_skipped) echo '警告：已跳過本次 A-Box ACME 設定的 Hysteria 分階段啟動預檢（已由 ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 明確允許）。啟動時會同步執行 ACME 憑證管理，可能聯繫外部服務或修改憑證儲存。分階段二進位檔案未啟動。升級將繼續使用現有的安裝後重新啟動／回復檢查。' ;;
+        ja:hy2_staged_acme_skipped) echo '警告: この A-Box ACME 設定に対する Hysteria ステージ起動事前チェックをスキップしました（ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 で明示的に許可されています）。起動時には ACME 証明書管理が同期実行され、外部サービスへの接続や証明書ストアの変更が発生する可能性があります。ステージ用バイナリは起動していません。アップグレードは既存のインストール後再起動／ロールバックチェックを使って続行します。' ;;
+        zh:hy2_staged_acme_refused) echo '已拒绝本次 A-Box ACME 配置的 Hysteria 分阶段启动预检：分阶段二进制文件无法安全启动（启动时会同步执行 ACME 证书管理），因此新二进制文件未经验证。设置 ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 可在不做分阶段启动检查的情况下继续；已安装的二进制文件未更改。' ;;
+        en:hy2_staged_acme_refused) echo 'Hysteria staged startup precheck refused for this A-Box ACME configuration: the staged binary cannot be started safely (startup performs synchronous ACME certificate management), so the new binary is unverified. Set ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 to proceed without a staged startup check; the installed binary was not changed.' ;;
+        ru:hy2_staged_acme_refused) echo 'Поэтапная проверка запуска Hysteria для этой конфигурации A-Box ACME отклонена: поэтапно проверяемый двоичный файл нельзя безопасно запустить (при запуске выполняется синхронное управление сертификатами ACME), поэтому новый двоичный файл не проверен. Установите ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1, чтобы продолжить без поэтапной проверки запуска; установленный двоичный файл не изменён.' ;;
+        fa:hy2_staged_acme_refused) echo 'پیش‌بررسی راه‌اندازی مرحله‌ای Hysteria برای این پیکربندی A-Box ACME رد شد: باینری مرحله‌ای را نمی‌توان به‌صورت ایمن راه‌اندازی کرد (راه‌اندازی مدیریت هم‌زمان گواهی ACME را انجام می‌دهد)، بنابراین باینری جدید تأیید نشده است. برای ادامه بدون پیش‌بررسی راه‌اندازی مرحله‌ای، ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 را تنظیم کنید؛ باینری نصب‌شده تغییر نکرد.' ;;
+        zh-tw:hy2_staged_acme_refused) echo '已拒絕本次 A-Box ACME 設定的 Hysteria 分階段啟動預檢：分階段二進位檔案無法安全啟動（啟動時會同步執行 ACME 憑證管理），因此新的二進位檔案未經驗證。設定 ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 即可在不做分階段啟動檢查的情況下繼續；已安裝的二進位檔案未變更。' ;;
+        ja:hy2_staged_acme_refused) echo 'この A-Box ACME 設定に対する Hysteria ステージ起動事前チェックは拒否されました。ステージ用バイナリは安全に起動できません（起動時には ACME 証明書管理が同期実行されます）ので、新しいバイナリは未検証です。ステージ起動チェックなしで続行するには ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 を設定してください。インストール済みのバイナリは変更されていません。' ;;
         zh:pi_hy2_masq_closed) echo 'HY2 伪装 URL 输入已结束。' ;;
         en:pi_hy2_masq_closed) echo 'HY2 masquerade URL input closed.' ;;
         ru:pi_hy2_masq_closed) echo 'Ввод URL маскировки HY2 завершён.' ;;
@@ -12189,6 +12201,12 @@ tr_msg() {
         fa:core_ports_listening_no_expected) echo '%s هیچ پورت مورد انتظاری برای گوش‌دادن ندارد.' ;;
         zh-tw:core_ports_listening_no_expected) echo '%s 沒有預期的接聽連接埠。' ;;
         ja:core_ports_listening_no_expected) echo '%s には待ち受けが想定されるポートがありません。' ;;
+        zh:core_ports_listening_pid_unknown) echo '无法确定 %s 的托管进程 PID，监听归属无法验证。' ;;
+        en:core_ports_listening_pid_unknown) echo 'Cannot determine the managed process PID for %s; listener ownership cannot be verified.' ;;
+        ru:core_ports_listening_pid_unknown) echo 'Не удаётся определить PID управляемого процесса %s; принадлежность прослушивателя проверить невозможно.' ;;
+        fa:core_ports_listening_pid_unknown) echo 'نمی‌توان شناسهٔ فرایند مدیریت‌شده برای %s را تعیین کرد؛ مالکیت شنونده قابل تأیید نیست.' ;;
+        zh-tw:core_ports_listening_pid_unknown) echo '無法確定 %s 的託管處理程序 PID，無法驗證接聽歸屬。' ;;
+        ja:core_ports_listening_pid_unknown) echo '%s の管理プロセス PID を特定できないため、リスナーの所有権を確認できません。' ;;
         zh:core_ports_listening_port_not_listening) echo '%s 端口 %s/%s 未处于监听状态。' ;;
         en:core_ports_listening_port_not_listening) echo '%s port %s/%s is not listening.' ;;
         ru:core_ports_listening_port_not_listening) echo '%s: порт %s/%s не прослушивается.' ;;
@@ -86044,7 +86062,13 @@ core_expected_listen_ports() {
             # an empty method counts as unset). The `effnet` def in
             # the jq below encodes it; core_expected_listen_targets
             # and core_expected_tls_tcp_targets use the same def.
-            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit) | (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif .protocol == "socks" then (if .settings.udp == true then "tcp/\(.port | norm)\nudp/\(.port | norm)" else "tcp/\(.port | norm)" end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then "udp/\(.port | norm)" else "tcp/\(.port | norm)" end)) , (.inbounds[]? | select(.port == null and (.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
+            # q15-N6: a listen that is a Unix path (or "@abstract") with a
+            # port is not a TCP/UDP listener: only the unix item is
+            # emitted (same rule core_expected_listen_targets already
+            # applies; the bare-port enumerator used to emit tcp/<port>
+            # for that contradictory shape, which could only fail the
+            # health check).
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif .protocol == "socks" then (if .settings.udp == true then "tcp/\(.port | norm)\nudp/\(.port | norm)" else "tcp/\(.port | norm)" end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then "tcp/\(.port | norm)" elif (.settings.network // "tcp") == "udp" then "udp/\(.port | norm)" else "tcp/\(.port | norm)\nudp/\(.port | norm)" end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then "udp/\(.port | norm)" else "tcp/\(.port | norm)" end)) , (.inbounds[]? | select((.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
             ;;
         singbox)
             jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then "udp/\(.listen_port | norm)" elif .type == "shadowsocks" then (if .network == "tcp" then "tcp/\(.listen_port | norm)" elif .network == "udp" then "udp/\(.listen_port | norm)" else "tcp/\(.listen_port | norm)", "udp/\(.listen_port | norm)" end) elif .type == "socks" or .type == "mixed" then "tcp/\(.listen_port | norm)" elif .type == "direct" then (if .network == "tcp" then "tcp/\(.listen_port | norm)" elif .network == "udp" then "udp/\(.listen_port | norm)" else "tcp/\(.listen_port | norm)", "udp/\(.listen_port | norm)" end) else "tcp/\(.listen_port | norm)" end)' 2>/dev/null
@@ -86147,6 +86171,27 @@ core_ports_listening() {
         singbox) _names='sing-box' ;;
         hysteria) _names='hysteria' ;;
     esac
+    # q15-N3: the ss users field must name the MANAGED core process, not
+    # just any same-named binary: a foreign xray on the expected
+    # endpoint used to satisfy the check. Resolve the managed PID
+    # (systemd MainPID or the OpenRC pidfile, via managed_service_pid)
+    # and require pid=<that> in the users entry. When the managed PID
+    # cannot be determined, ownership cannot be proven, so the check
+    # fails closed -- the same doctrine as a missing users field.
+    # (A/B-tested 2026-12-01: a name-only fallback would still pass a
+    # foreign process whenever the PID is undetermined.)
+    local _svc='' _mpid=''
+    case "$core" in
+        xray) _svc='xray' ;;
+        singbox) _svc='sing-box' ;;
+        hysteria) _svc='hysteria' ;;
+    esac
+    _mpid=$(managed_service_pid "$_svc" 2>/dev/null || true)
+    _mpid=${_mpid%%$'\n'*}
+    if [[ ! "$_mpid" =~ ^[0-9]+$ || "$_mpid" -le 1 ]]; then
+        msg "${RED}[!] $(tprintf core_ports_listening_pid_unknown "${core}")${NC}"
+        return 1
+    fi
     enum_out=$(core_expected_listen_targets "$core" "$cfg" 2>/dev/null); enum_rc=$?
     if (( enum_rc != 0 )); then
         msg "${RED}[!] $(tprintf core_ports_listening_enum_failed "${core}" "${cfg}")${NC}"
@@ -86180,7 +86225,14 @@ core_ports_listening() {
             # prove ownership and does not count (fail closed).
             # a18-N1: ss needs -p here (like -lntp/-lnup on the
             # TCP/UDP branches) or no users field is ever emitted.
-            if ! ss -H -lnxp 2>/dev/null | awk -v p="$sockpath" -v names="$_names" '$5 == p { u = index($0, "users:((\""); if (u > 0 && match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
+            # q15-N7: match the path as a whole field span, not $5: ss
+            # pads columns and a path containing spaces spans several
+            # whitespace fields, so $5 held only its first word and
+            # such a listener could never match. Strip the first four
+            # columns, require the remainder to start with the full
+            # path at a field boundary, and (q15-N3) require the
+            # managed PID in the users entry.
+            if ! ss -H -lnxp 2>/dev/null | awk -v p="$sockpath" -v names="$_names" -v mpid="$_mpid" '{ rest = $0; sub(/^[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, "", rest); if (index(rest, p) != 1) next; after = substr(rest, length(p) + 1); if (after !~ /^[ \t]/) next; u = index($0, "users:((\""); if (u == 0) next; if (match(substr($0, u), "\"(" names ")\",pid=" mpid "[,)]")) found=1 } END{exit !found}'; then
                 msg "${RED}[!] $(tprintf core_ports_listening_unix_not_listening "${core}" "${sockpath}")${NC}"
                 return 1
             fi
@@ -86200,8 +86252,56 @@ core_ports_listening() {
         # a19-N1: ss renders a dual-stack :: listener as *:port, so an
         # expected :: must also accept * (the enumerator never emits
         # *, and an explicit * listen is matched by the same rule).
+        # q15-N3: the users entry must carry pid=<managed PID>, not
+        # just a matching binary name (see the _mpid gate above).
+        # q15-N5: compare addresses in canonical expanded form
+        # (canon6): a config spelling like 0:0:0:0:0:0:0:1 is the same
+        # listener ss prints as ::1, and only the :: <-> * wildcard
+        # special case existed before.
         # shellcheck disable=SC2086
-        if ! ss $flags 2>/dev/null | awk -v addr="$addr" -v port="$port" -v names="$_names" '{ local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next; aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa); if (aa != addr && !(addr == "::" && aa == "*")) next; u = index($0, "users:((\""); if (u == 0) next; if (match(substr($0, u), "\"(" names ")\"")) found=1 } END{exit !found}'; then
+        if ! ss $flags 2>/dev/null | awk -v addr="$addr" -v port="$port" -v names="$_names" -v mpid="$_mpid" '
+            function canon6(a,    n, g, i, k, x, out, miss, start, expl, emitted) {
+                if (a !~ /:/) return a
+                if (a ~ /\./) return a
+                a = tolower(a)
+                n = split(a, g, ":")
+                start = 0
+                for (i = 1; i <= n; i++) if (g[i] == "") { start = i; break }
+                if (start == 0) {
+                    out = ""
+                    for (i = 1; i <= n; i++) {
+                        x = g[i]; sub(/^0+/, "", x); if (x == "") x = "0"
+                        out = out (i > 1 ? ":" : "") x
+                    }
+                    return out
+                }
+                expl = 0
+                for (i = 1; i <= n; i++) if (g[i] != "") expl++
+                miss = 8 - expl
+                if (miss < 0) miss = 0
+                out = ""; emitted = 0
+                i = 1
+                while (i <= n) {
+                    if (i == start) {
+                        for (k = 1; k <= miss; k++) { out = out (emitted ? ":" : "") "0"; emitted++ }
+                        while (i <= n && g[i] == "") i++
+                        continue
+                    }
+                    x = g[i]; sub(/^0+/, "", x); if (x == "") x = "0"
+                    out = out (emitted ? ":" : "") x; emitted++
+                    i++
+                }
+                return out
+            }
+            {
+                local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next
+                aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa)
+                if (canon6(aa) != canon6(addr) && !(addr == "::" && aa == "*")) next
+                u = index($0, "users:((\""); if (u == 0) next
+                if (match(substr($0, u), "\"(" names ")\",pid=" mpid "[,)]")) found=1
+            }
+            END { exit !found }
+        '; then
             msg "${RED}[!] $(tprintf core_ports_listening_port_not_listening "${core}" "${port}" "${proto}")${NC}"
             return 1
         fi
@@ -86269,7 +86369,7 @@ core_expected_tls_tcp_targets() {
             # its first port (the probe target is a single port; the
             # range's other ports are not probed). Anything else is
             # still a diagnostic, never silently skipped.
-            _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tag != "api") | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","websocket","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port} end elif $net == "kcp" or $net == "mkcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
+            _targets=$(printf '%s' "$_doc" | jq -c '(.api.tag // "__no_api__") as $apit | .inbounds[]? | select(.tag != $apit) | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","websocket","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port} end elif $net == "kcp" or $net == "mkcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
             ;;
         singbox)
             _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tls.enabled == true) | select(.type != "tuic" and .type != "hysteria2" and .type != "hysteria") | select((.network // "tcp") != "udp") | if (.listen | type != "string") and .listen != null then {"diag": "non-string listen on a TLS inbound"} elif ((.listen // "") | contains("/") or startswith("@")) then empty else (if (.listen == null or .listen == "") then "127.0.0.1" elif .listen == "0.0.0.0" then "127.0.0.1" elif .listen == "::" then "::1" elif (.listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then (.listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.listen_port) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + .listen + " is not a dialable address")} else {"host": $host, "port": $port} end end' 2>/dev/null); _enum_rc=$?
@@ -86980,11 +87080,14 @@ PY_HY2_STAGED
             # stopped -- a binary that cannot start with the ACME
             # config would have been committed. Fail closed unless
             # the operator explicitly accepts an unverified install.
+            # q15-N8: these two messages used to be hard-coded English
+            # passed straight to msg; route them through tprintf so all
+            # six languages render them.
             if [[ "${ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE:-0}" == "1" ]]; then
-                msg "${YELLOW}[!] WARNING: Hysteria staged startup precheck skipped for this A-Box ACME configuration (explicitly allowed by ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1). Startup performs synchronous ACME certificate management and may contact external services or modify certificate storage. The staged binary was not started. Upgrade will proceed using the existing post-install restart/rollback checks.${NC}"
+                msg "${YELLOW}[!] $(tprintf hy2_staged_acme_skipped)${NC}"
                 rc=0; break
             fi
-            msg "${RED}[!] Hysteria staged startup precheck refused for this A-Box ACME configuration: the staged binary cannot be started safely (startup performs synchronous ACME certificate management), so the new binary is unverified. Set ABOX_ALLOW_HY2_ACME_UNVERIFIED_SMOKE=1 to proceed without a staged startup check; the installed binary was not changed.${NC}" >&2
+            msg "${RED}[!] $(tprintf hy2_staged_acme_refused)${NC}" >&2
             rc=1; break
         fi
         # Collision already present on the fresh port: retry with a new one.
@@ -87106,8 +87209,17 @@ restore_core_upgrade_transaction_traps() {
     trap - EXIT
     local _t=''
     for _t in INT TERM HUP; do
+        # q15-N2: the probe runs in a command-substitution subshell; a
+        # signal landing mid-probe kills it and yields EMPTY output,
+        # which used to fall through to `trap -` and clear a live
+        # protection handler. An empty probe proves nothing: only
+        # clear when the probe positively reports a non-recording
+        # handler. (No handler installed also probes empty, and
+        # clearing an unset handler is a no-op, so keeping it changes
+        # nothing there.)
         case "$(trap -p "$_t" || true)" in
             *_core_tx_record_terminate_request*) : ;;
+            '') : ;;
             *) trap - "$_t" ;;
         esac
     done
@@ -87792,17 +87904,25 @@ validate_owned_fallback_runtime_lock() {
 # never unlock when the ownership cannot be proven). The walk stops
 # at pid 1: an orphaned inheritor whose owner is gone may release.
 _runtime_lock_ancestor_holds_flock() {
-    local lock_id='' p='' f='' _ppid=''
+    local lock_id='' p='' f='' _ppid='' _fid=''
     [[ -n "${LOCK_FILE:-}" && -e "$LOCK_FILE" ]] || return 0
     lock_id=$(stat -Lc '%d:%i' "$LOCK_FILE" 2>/dev/null) || return 0
     [[ -n "$lock_id" ]] || return 0
     p="${PPID:-}"
     while [[ -n "$p" && "$p" != 0 && "$p" != 1 ]]; do
+        # q15-N1: an ancestor whose fd directory cannot be listed
+        # (another uid's /proc/<pid>/fd, hidepid) proves nothing about
+        # absence: the old walk skipped the unreadable entries, found
+        # zero hits and returned 1, so the inheritor unlocked a lock
+        # an ancestor may still hold. Fail closed: an uninspectable
+        # ancestor counts as holding.
+        [[ -r "/proc/$p/fd" ]] || return 0
         for f in /proc/$p/fd/*; do
             [[ -e "$f" ]] || continue
-            if [[ "$(stat -Lc '%d:%i' "$f" 2>/dev/null || true)" == "$lock_id" ]]; then
-                return 0
-            fi
+            # A stat failure on an existing entry is the same unknown:
+            # the fd may be the lock; never read it as not-the-lock.
+            _fid=$(stat -Lc '%d:%i' "$f" 2>/dev/null) || return 0
+            [[ "$_fid" == "$lock_id" ]] && return 0
         done
         _ppid=$(grep '^PPid:' "/proc/$p/status" 2>/dev/null | awk '{print $2}' || true)
         [[ -n "$_ppid" ]] || return 0

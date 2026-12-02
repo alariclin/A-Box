@@ -1514,12 +1514,12 @@ tr_msg() {
         fa:wl_rt_declined) echo '[!] کاربر حذف بسته‌های متعارض را تأیید نکرد؛ نصب Docker CE ادامه نیافت.' ;;
         zh-tw:wl_rt_declined) echo '[!] 使用者未授權刪除衝突套件；未繼續安裝 Docker CE。' ;;
         ja:wl_rt_declined) echo '[!] 競合パッケージの削除が承認されませんでした。Docker CE のインストールを続行しません。' ;;
-        zh:wl_rt_ce_fail) echo '[!] Docker CE 安装失败；冲突包未被移除（安装与移除在同一事务内执行，失败时系统保持不变）。' ;;
-        en:wl_rt_ce_fail) echo '[!] Docker CE installation failed; the conflicting packages were left untouched (install and removal run as a single transaction, so a failure changes nothing).' ;;
-        ru:wl_rt_ce_fail) echo '[!] Установка Docker CE не удалась; конфликтующие пакеты не тронуты (установка и удаление выполняются одной транзакцией, поэтому при сбое ничего не меняется).' ;;
-        fa:wl_rt_ce_fail) echo '[!] نصب Docker CE ناموفق بود؛ بسته‌های متعارض دست‌نخورده باقی ماندند (نصب و حذف در یک تراکنش انجام می‌شوند، پس در صورت شکست چیزی تغییر نمی‌کند).' ;;
-        zh-tw:wl_rt_ce_fail) echo '[!] Docker CE 安裝失敗；衝突套件未被移除（安裝與移除在同一交易內執行，失敗時系統保持不變）。' ;;
-        ja:wl_rt_ce_fail) echo '[!] Docker CE のインストールに失敗しました。競合パッケージは削除されていません（インストールと削除は単一のトランザクションで実行されるため、失敗しても何も変わりません）。' ;;
+        zh:wl_rt_ce_fail) echo '[!] Docker CE 安装失败；冲突包是否被移除取决于失败的阶段：解析／下载阶段失败则未被移除，运行期失败可能已写入部分变更，请用 dnf history 检查并按需回滚。' ;;
+        en:wl_rt_ce_fail) echo '[!] Docker CE installation failed; whether the conflicting packages were removed depends on when it failed: a resolve/download failure leaves them untouched, but a run-time failure may have partially applied -- check with `dnf history` and roll back if needed.' ;;
+        ru:wl_rt_ce_fail) echo '[!] Установка Docker CE не удалась; были ли удалены конфликтующие пакеты, зависит от этапа сбоя: сбой на этапе разрешения/загрузки их не трогает, а сбой во время выполнения может частично примениться -- проверьте `dnf history` и при необходимости откатите.' ;;
+        fa:wl_rt_ce_fail) echo '[!] نصب Docker CE ناموفق بود؛ اینکه بسته‌های متعارض حذف شده‌اند یا نه به مرحلهٔ شکست بستگی دارد: شکست در مرحلهٔ حل/دانلود آن‌ها را دست‌نخورده می‌گذارد، اما شکست هنگام اجرا ممکن است بخشی را اعمال کرده باشد -- با `dnf history` بررسی و در صورت نیاز بازگردانید.' ;;
+        zh-tw:wl_rt_ce_fail) echo '[!] Docker CE 安裝失敗；衝突套件是否被移除取決於失敗階段：解析／下載失敗則未動，執行期失敗可能已部分變更，請用 dnf history 檢查並按需回復。' ;;
+        ja:wl_rt_ce_fail) echo '[!] Docker CE のインストールに失敗しました。競合パッケージが削除されたかどうかは失敗した段階によります。解決／ダウンロード段階での失敗なら変更はありませんが、実行時の失敗では部分的に適用されている可能性があります。`dnf history` で確認し、必要に応じてロールバックしてください。' ;;
         zh:wl_rt_unsupported) echo '当前系统 %s 暂不支持自动安装 Docker，未修改系统。' ;;
         en:wl_rt_unsupported) echo 'OS %s does not support automatic Docker installation; no system changes made.' ;;
         ru:wl_rt_unsupported) echo 'ОС %s не поддерживается автоматической установкой Docker; системные изменения не выполнены.' ;;

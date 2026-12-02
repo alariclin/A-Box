@@ -88616,9 +88616,18 @@ check_i18n_parity_file() {
 # leaves the sleep alive holding the lock until it exits. pgrep -P
 # lists children by parent pid (no -f pattern, so no self-match
 # hazard -- see AGENTS.md pgrep note).
+# q16-N1 (audit-20261201): $2 is the expected exe path of the fake
+# core (its private copy under the C-1 temp dir). Verify it with
+# pid_exe_matches before killing anything: a PID waited on earlier
+# may have been reused by an unrelated process, and killing by bare
+# PID would SIGKILL that process's children. An identity that cannot
+# be proven (process gone, zombie, or exe mismatch) fails closed:
+# kill nothing. Same P1-4b rule as kill_managed_residual_pids: a
+# stored PID alone is not an identity.
 _c1_kill_tree() {
-    local _c1_pid="${1:-}" _c1_child=''
-    [[ -n "$_c1_pid" ]] || return 0
+    local _c1_pid="${1:-}" _c1_exe="${2:-}" _c1_child=''
+    [[ -n "$_c1_pid" && -n "$_c1_exe" ]] || return 0
+    pid_exe_matches "$_c1_pid" "$_c1_exe" || return 0
     for _c1_child in $(pgrep -P "$_c1_pid" 2>/dev/null); do
         kill -KILL "$_c1_child" 2>/dev/null || true
     done
@@ -92433,8 +92442,9 @@ PY_SELFTEST_YAML
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 traffic find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/traffic_fns.sh" xray || { echo 'FAIL: C-1 traffic stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 traffic stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; fi
                 wait "$_c1_pid" 2>/dev/null || true
+                _c1_pid=''
                 "$_c1_tmp/xray" -c 'sleep 120; :' /usr/local/etc/xray/config.json >"$_c1_tmp/spawn-main.err" 2>&1 &
                 _c1_pid=$!
                 sleep 0.3
@@ -92447,13 +92457,14 @@ PY_SELFTEST_YAML
                 [[ "$_c1_out" == "$_c1_pid" ]] || { echo 'FAIL: C-1 main find_core_residual_pid returned the wrong pid'; failures=$((failures + 1)); }
                 ABOX_C1_FAKE_XRAY="$_c1_tmp/xray" bash -u -c 'source "$0"; stop_core_residual_process "$1"' "$_c1_tmp/main_fns.sh" xray || { echo 'FAIL: C-1 main stop_core_residual_process failed'; failures=$((failures + 1)); }
                 sleep 0.5
-                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid"; fi
+                if kill -0 "$_c1_pid" 2>/dev/null; then echo 'FAIL: C-1 main stop reported success but the fake core is still alive'; failures=$((failures + 1)); _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; fi
                 wait "$_c1_pid" 2>/dev/null || true
+                _c1_pid=''
                 rm -f "$_c1_tmp/xray"
                 _c1_fake=0
             fi
         fi
-        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && _c1_kill_tree "$_c1_pid"; rm -f "$_c1_tmp/xray"; fi
+        if (( _c1_fake == 1 )); then [[ -n "$_c1_pid" ]] && _c1_kill_tree "$_c1_pid" "$_c1_tmp/xray"; rm -f "$_c1_tmp/xray"; fi
         rm -rf "$_c1_tmp"
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }

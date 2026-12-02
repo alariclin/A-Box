@@ -1897,9 +1897,11 @@ _shortcut_lock_dir_only_pid() {
 # recycled by an unrelated process. Returns 0 (yes, refuse removal)
 # when the pid is alive AND its start time matches the one recorded in
 # the lock dir; or, for a legacy lock with no recorded start time, when
-# the lock is young (age <= 120 s). Returns 1 when the pid is dead,
-# recycled (start time differs), or a legacy lock older than 120 s
-# (stale by the documented age rule). An unreadable age fails closed.
+# the lock is young (age <= 120 s); or (R-N22) when the lock carries a
+# start file but the start times cannot be compared at all. Returns 1
+# when the pid is dead, recycled (start time differs), or a legacy lock
+# older than 120 s (stale by the documented age rule). An unreadable
+# age fails closed.
 _shortcut_lock_pid_still_original() {
     local _lock="$1" _expect="$2" _live_start='' _rec_start='' _now2='' _mt2=''
     [[ "$_expect" =~ ^[0-9]+$ ]] || return 1
@@ -1909,7 +1911,14 @@ _shortcut_lock_pid_still_original() {
     if [[ "$_rec_start" =~ ^[0-9]+$ && -n "$_live_start" ]]; then
         [[ "$_rec_start" == "$_live_start" ]] && return 0 || return 1
     fi
-    # Legacy lock (no usable recorded start time): the age decides.
+    # R-N22 (20261201): fail closed when the lock carries a start file
+    # but the start times cannot be compared (recorded start
+    # unreadable or garbage, or the live starttime unreadable): the
+    # pid is alive, so the holder may still be the original one, and
+    # the 120 s age rule must not reclaim it. Only a legacy lock (no
+    # start file at all) keeps the age rule below.
+    if [[ -f "$_lock/start" && ! -L "$_lock/start" ]]; then return 0; fi
+    # Legacy lock (no start file): the age decides.
     _now2=$(date +%s 2>/dev/null || echo 0)
     _mt2=$(stat -c %Y "$_lock" 2>/dev/null || echo "$_now2")
     if [[ "$_now2" =~ ^[0-9]+$ && "$_mt2" =~ ^[0-9]+$ ]] && (( _now2 - _mt2 > 120 )); then return 1; fi
@@ -4248,6 +4257,23 @@ remove_abox_firewall_persistence() {
         grep -Fxq '# Managed by A-Box' "$_fw_dropin" 2>/dev/null || return 1
     done
 
+    # R-N21 (20261201): drop the core drop-ins FIRST, then the unit.
+    # The old order deleted the unit first, so a drop-in removal
+    # failure (immutable attr, concurrent change, I/O error) left a
+    # `Requires=A-Box-firewall.service` pointing at a deleted unit
+    # with no rollback (the unit was already gone) and the affected
+    # cores could not restart. Dropping the drop-ins first is
+    # fail-safe at every step: if their removal fails the unit is
+    # still there, so the cores can still start; if it succeeds, the
+    # unit below is no longer required by anyone. The daemon-reload
+    # after the removal makes the dropped Requires effective before
+    # the unit file disappears. Runs even when the firewall unit
+    # itself is already gone, so orphaned drop-ins are cleaned too.
+    if systemd_available; then
+        __abox_fw_dropins_remove || return 1
+        systemctl daemon-reload >/dev/null 2>&1 || return 1
+    fi
+
     if [[ -e /etc/systemd/system/A-Box-firewall.service || -L /etc/systemd/system/A-Box-firewall.service ]]; then
         [[ -f /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
         grep -Fxq '# Managed by A-Box' /etc/systemd/system/A-Box-firewall.service 2>/dev/null || return 1
@@ -4258,16 +4284,6 @@ remove_abox_firewall_persistence() {
         [[ "$enabled_state" == disabled ]] || return 1
         rm -f -- /etc/systemd/system/A-Box-firewall.service || return 1
         [[ ! -e /etc/systemd/system/A-Box-firewall.service && ! -L /etc/systemd/system/A-Box-firewall.service ]] || return 1
-        systemctl daemon-reload >/dev/null 2>&1 || return 1
-    fi
-
-    # G2-02 (20261201): dropping the firewall service must also drop
-    # the core drop-ins that Require it, or the cores would fail to
-    # start against a unit that no longer exists. Runs even when the
-    # firewall unit itself is already gone, so orphaned drop-ins are
-    # cleaned too.
-    if systemd_available; then
-        __abox_fw_dropins_remove || return 1
         systemctl daemon-reload >/dev/null 2>&1 || return 1
     fi
 

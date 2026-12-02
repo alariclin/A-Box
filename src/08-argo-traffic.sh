@@ -5104,6 +5104,14 @@ deploy_xray() {
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
     if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    # N-2 follow-up (2026-12-02): the clean block below deletes live
+    # owned firewall rules before the wizard prompts; set the flag
+    # first so a prompt abort can restore them. The count is the
+    # pre-clean owned-rule total the restore accounts against (-1
+    # when it cannot be read: the restore then skips the consistency
+    # check, never blocks the deploy).
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
     residue_takeover_clear || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
@@ -5645,6 +5653,14 @@ deploy_singbox() {
     confirm_deployment_replacement singbox "$MODE_IN"
     standalone_preserve_snapshot sing-box /etc/sing-box/config.json || return 1
     begin_deployment_transaction "sing-box ${MODE_IN} deployment" sing-box || return 1
+    # N-2 follow-up (2026-12-02): the clean block below deletes live
+    # owned firewall rules before the wizard prompts; set the flag
+    # first so a prompt abort can restore them. The count is the
+    # pre-clean owned-rule total the restore accounts against (-1
+    # when it cannot be read: the restore then skips the consistency
+    # check, never blocks the deploy).
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
     residue_takeover_clear || { deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"

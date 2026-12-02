@@ -10088,6 +10088,12 @@ tr_msg() {
         ru:hy2hop_history_only) echo 'В живой конфигурации/.env Hy2 не осталось пригодной идентификации; очистка %s записанных идентификаций из истории.' ;;
         fa:hy2hop_history_only) echo 'هویت قابل‌استفاده‌ای از Hy2 در پیکربندی زنده/.env باقی نمانده است؛ در حال پاک‌سازی %s هویت ثبت‌شده از تاریخچه.' ;;
         ja:hy2hop_history_only) echo 'ライブ設定／.env に使用可能な Hy2 識別情報が残っていないため、履歴から記録済みの %s 件の識別情報をクリーンアップします。' ;;
+        zh:hy2hop_refcheck_failed) echo '无法确认 %s 跳链 %s 已无剩余引用（引用检查失败，rc=%s）；拒绝清空。' ;;
+        zh-tw:hy2hop_refcheck_failed) echo '無法確認 %s 跳鏈 %s 已無剩餘引用（引用檢查失敗，rc=%s）；拒絕清空。' ;;
+        en:hy2hop_refcheck_failed) echo 'Cannot verify %s hop chain %s has no remaining references (reference check failed, rc=%s); refusing to flush.' ;;
+        ru:hy2hop_refcheck_failed) echo 'Не удаётся подтвердить, что на цепочку прыжков %s (%s) не осталось ссылок (проверка ссылок не удалась, rc=%s); очистка отклонена.' ;;
+        fa:hy2hop_refcheck_failed) echo 'نمی‌توان تأیید کرد که زنجیره پرش %s (%s) هیچ ارجاع باقی‌مانده‌ای ندارد (بررسی ارجاع ناموفق بود، rc=%s)؛ از پاک‌سازی خودداری می‌شود.' ;;
+        ja:hy2hop_refcheck_failed) echo '%s のホップチェーン %s に残存する参照がないことを確認できません（参照チェックに失敗しました、rc=%s）。フラッシュを拒否します。' ;;
         zh:hy2hop_restore_history_noted) echo '备份含 %s 个已记录的 Hy2 跳跃身份，仅作诊断参考，不并入当前记录；本次恢复实际启动并核验的实例将重新记账。' ;;
         zh-tw:hy2hop_restore_history_noted) echo '備份含 %s 個已記錄的 Hy2 跳躍身份，僅作診斷參考，不併入目前記錄；本次還原實際啟動並核驗的執行個體將重新記帳。' ;;
         en:hy2hop_restore_history_noted) echo 'The backup contains %s recorded Hy2 hop identities; kept as diagnostic reference only and not merged into the live record. Instances actually started and verified by this restore will be recorded again.' ;;

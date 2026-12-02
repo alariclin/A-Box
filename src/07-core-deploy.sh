@@ -3215,6 +3215,14 @@ deploy_official_hy2() {
         assert_no_foreign_core_conflicts hysteria
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || confirm_deployment_replacement hysteria HY2
         begin_deployment_transaction 'official Hysteria 2 deployment' hysteria || return 1
+        # N-2 follow-up (2026-12-02): the clean block below deletes
+        # live owned firewall rules before the wizard prompts; set
+        # the flag first so a prompt abort can restore them. The
+        # count is the pre-clean owned-rule total the restore
+        # accounts against (-1 when it cannot be read: the restore
+        # then skips the consistency check, never blocks the deploy).
+        ABOX_DEPLOY_TX_FW_PRECLEANED=1
+        ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
         residue_takeover_clear || { deployment_transaction_rollback; return 1; }
         clean_nat_rules || die "$(tr_msg cl_nat)"
         clean_input_rules || die "$(tr_msg cl_input)"
@@ -3673,7 +3681,13 @@ _tx_arm_rollback_critical_section() {
 # commit still takes the conservative (mutated) path. Pre-prompt
 # firewall preparation (residue_takeover_clear, clean_nat_rules,
 # clean_input_rules, save_firewall_rules) does NOT mark: it only
-# touches A-Box-owned rules the deploy itself recreates. The SS
+# touches A-Box-owned rules the deploy itself recreates. N-2
+# follow-up (2026-12-02): it DOES set ABOX_DEPLOY_TX_FW_PRECLEANED
+# (direct assignment at each deploy site, before the block) plus the
+# pre-clean owned-rule count ABOX_DEPLOY_TX_FW_PRECLEANED_RULES, so
+# the no-op rollback can restore the rules it deleted from the
+# pre-backup's firewall snapshots and verify the count; without the
+# flag the no-op branch restores nothing. The SS
 # whitelist apply (_apply_ss_whitelist_txn) DOES mark (O3-01): it runs
 # after the wizard prompts and its DROP rules are not recreated by a
 # deploy that never happens, so an abort must take the full rollback. The rollback
@@ -4591,6 +4605,166 @@ _tx_resume_run() {
     return "$_rrc"
 }
 
+# N-2 follow-up (2026-12-02): restore the firewall rules the
+# pre-cleanup block deleted, for the unmutated-abort path.
+#
+# The pre-cleanup block (residue_takeover_clear, clean_nat_rules,
+# clean_input_rules, save_firewall_rules) runs after begin and before
+# the wizard prompts, and it does NOT mark the transaction mutated
+# (by design: it only touches A-Box's own rules, which a completed
+# deploy rebuilds). An abort at a prompt therefore takes the no-op
+# rollback branch, and the deleted live rules never came back until
+# the next full deploy -- the known limitation recorded in the N-2
+# DESIGN.md ("no rule snapshot to restore from").
+#
+# That premise no longer holds: begin takes its pre-backup with
+# backup_current_config, which captures fresh meta/iptables.snapshot
+# + meta/ip6tables.snapshot from the live kernel (see
+# capture_abox_iptables_snapshot), so the pre-clean state IS
+# restorable. _tx_restore_preclean_fw_rules re-adds ONLY the snapshot
+# rules currently missing from the kernel (diff-based), so rules the
+# cleanup did not touch are never duplicated. It is best-effort: any
+# failure returns 1 and the caller records it, but the no-op rollback
+# itself still completes (the abort succeeded; the firewall gap is
+# then a recorded residual, not a silent one).
+#
+# The caller gates on ABOX_DEPLOY_TX_FW_PRECLEANED, set by the three
+# deploy sites immediately before their clean block and cleared by
+# begin / commit / both rollback tails. The helper is guarded by
+# declare -F at the call site (extraction fixtures that do not pull
+# it in must never see rc 127 from the no-op branch), and every call
+# inside it is in an || / if context, so a missing callee fails
+# closed as rc 1 instead of leaking 127.
+_tx_fw_missing_rules() {
+    # _tx_fw_missing_rules <snapshot> <family 4|6> <out-file>
+    # Writes the snapshot's owned rules that are missing from the live
+    # kernel to <out-file>, grouped by table (*table / -A ... / COMMIT)
+    # for iptables-restore. Empty <out-file> means nothing is missing.
+    # Returns 1 when the live state cannot be read.
+    local snap="$1" fam="$2" out="$3" cmd="" all="" norm_snap="" norm_live=""
+    [[ -f "$snap" && ! -L "$snap" ]] || return 1
+    if [[ "$fam" == 6 ]]; then cmd=ip6tables-save; else cmd=iptables-save; fi
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        # No v6 userspace binary and no usable IPv6: there is no v6
+        # kernel state to compare against (same exemption as
+        # capture_abox_iptables_snapshot). Any other missing binary
+        # is a failure, never an empty diff.
+        if [[ "$fam" == 6 ]] && ! host_has_usable_ipv6 2>/dev/null; then
+            : > "$out" || return 1
+            return 0
+        fi
+        return 1
+    fi
+    all=$(mktemp) || return 1
+    if ! "$cmd" > "$all" 2>/dev/null; then rm -f -- "$all"; return 1; fi
+    norm_snap=$(mktemp) || { rm -f -- "$all"; return 1; }
+    norm_live=$(mktemp) || { rm -f -- "$all" "$norm_snap"; return 1; }
+    extract_abox_iptables_rules "$snap" all > "$norm_snap" 2>/dev/null || { rm -f -- "$all" "$norm_snap" "$norm_live"; return 1; }
+    extract_abox_iptables_rules "$all" all > "$norm_live" 2>/dev/null || { rm -f -- "$all" "$norm_snap" "$norm_live"; return 1; }
+    rm -f -- "$all"
+    # Two-file awk keyed on FILENAME, not FNR==NR: when the live file
+    # is empty (every owned rule was cleaned), FNR==NR stays true
+    # into the second file and the snapshot rules would be recorded
+    # as live instead of emitted as missing (verified by fixture).
+    awk -v livefile="$norm_live" '
+        FILENAME == livefile {
+            if (/^\*/) { t = $0; next }
+            if (/^-A /) seen[t SUBSEP $0] = 1
+            next
+        }
+        {
+            if (/^\*/) { t = $0; next }
+            if (/^-A / && !((t SUBSEP $0) in seen)) {
+                if (t != emitted) { if (emitted != "") print "COMMIT"; print t; emitted = t }
+                print
+            }
+        }
+        END { if (emitted != "") print "COMMIT" }
+    ' "$norm_live" "$norm_snap" > "$out" || { rm -f -- "$norm_snap" "$norm_live"; return 1; }
+    rm -f -- "$norm_snap" "$norm_live"
+    return 0
+}
+
+_tx_count_owned_fw_rules() {
+    # Prints the number of live owned firewall rules (v4 + v6) on
+    # stdout. Best-effort: prints -1 and returns 1 when the live
+    # state cannot be read (the caller treats -1 as "unknown" and
+    # skips the consistency check, never blocks the deploy).
+    local cmd="" all="" norm="" n=0 total=0
+    for cmd in iptables-save ip6tables-save; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            if [[ "$cmd" == ip6tables-save ]] && ! host_has_usable_ipv6 2>/dev/null; then
+                continue
+            fi
+            printf '%s\n' "-1"
+            return 1
+        fi
+        all=$(mktemp) || { printf '%s\n' "-1"; return 1; }
+        if ! "$cmd" > "$all" 2>/dev/null; then rm -f -- "$all"; printf '%s\n' "-1"; return 1; fi
+        norm=$(mktemp) || { rm -f -- "$all"; printf '%s\n' "-1"; return 1; }
+        if ! extract_abox_iptables_rules "$all" all > "$norm" 2>/dev/null; then rm -f -- "$all" "$norm"; printf '%s\n' "-1"; return 1; fi
+        rm -f -- "$all"
+        n=$(grep -c '^-A ' "$norm" 2>/dev/null || true)
+        rm -f -- "$norm"
+        [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "-1"; return 1; }
+        total=$((total + n))
+    done
+    printf '%s\n' "$total"
+    return 0
+}
+
+_tx_restore_preclean_fw_rules() {
+    # _tx_restore_preclean_fw_rules <backup-archive> <expected-count>
+    # Re-adds the A-Box firewall rules the pre-cleanup block deleted,
+    # from the pre-backup's meta snapshots. <expected-count> is the
+    # owned-rule count taken at the clean-block site (-1 = unknown).
+    # Sets _TX_FW_RESTORED_COUNT to the number of rules re-added.
+    # Returns 0 when nothing was missing or the restore (plus
+    # post-restore verification) passed; 1 on any failure -- including
+    # an inconsistent snapshot: when the expected count is known, the
+    # live owned-rule count after the restore must cover it, otherwise
+    # some pre-clean rule is unrecoverable (e.g. an empty/corrupt
+    # snapshot) and the loss must be recorded, not silently reported
+    # as restored. Never dies, never touches services or files.
+    local backup="${1:-}" expected="${2:--1}" tmpdir="" f="" snap="" rc=0
+    local miss_n=0 live_total=0
+    _TX_FW_RESTORED_COUNT=0
+    [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
+    [[ "$expected" =~ ^-?[0-9]+$ ]] || expected=-1
+    tmpdir=$(mktemp -d /run/A-Box-tx-fw-restore.XXXXXX 2>/dev/null) || return 1
+    chmod 700 -- "$tmpdir" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
+    if ! tar -xzf "$backup" -C "$tmpdir" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    for f in 4 6; do
+        if [[ "$f" == 6 ]]; then snap="$tmpdir/meta/ip6tables.snapshot"; else snap="$tmpdir/meta/iptables.snapshot"; fi
+        [[ -f "$snap" ]] || { rc=1; continue; }
+        if ! _tx_fw_missing_rules "$snap" "$f" "$tmpdir/missing.$f"; then rc=1; continue; fi
+        if [[ -s "$tmpdir/missing.$f" ]]; then
+            miss_n=$((miss_n + $(grep -c '^-A ' "$tmpdir/missing.$f" 2>/dev/null || true)))
+            if ! restore_abox_iptables_snapshot "$tmpdir/missing.$f" "$f" all 2>/dev/null; then rc=1; continue; fi
+            # Verify the restore closed the gap; a silent no-op
+            # restore must not report success.
+            if ! _tx_fw_missing_rules "$snap" "$f" "$tmpdir/verify.$f"; then rc=1; continue; fi
+            [[ -s "$tmpdir/verify.$f" ]] && rc=1
+        fi
+    done
+    rm -rf -- "$tmpdir"
+    _TX_FW_RESTORED_COUNT="$miss_n"
+    if (( rc != 0 )); then return 1; fi
+    # Post-restore accounting: every pre-clean rule must be live
+    # again. The per-snapshot verify above only proves the snapshot's
+    # own rules are back; it cannot see rules the snapshot never
+    # held. The site-taken expected count closes that gap.
+    if (( expected >= 0 )); then
+        live_total=$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)
+        [[ "$live_total" =~ ^[0-9]+$ ]] || return 1
+        (( live_total >= expected )) || return 1
+    fi
+    return 0
+}
+
 deployment_transaction_rollback_inner() {
     # F3 A2: a serial retry runs with ACTIVE already cleared by the
     # first attempt; RESUMING (established by
@@ -4650,9 +4824,37 @@ deployment_transaction_rollback_inner() {
     # extraction fixture) that never ran a marked primitive would also
     # no-op -- and report success -- while its restore is failing.
     if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" != 1 && "${ABOX_DEPLOY_TX_MUTATED:-0}" != 1 && "${ABOX_DEPLOY_TX_BEGUN:-0}" == 1 ]]; then
-        msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
+        # N-2 follow-up (2026-12-02): the pre-cleanup block runs
+        # before the wizard prompts without marking the transaction,
+        # so an abort at a prompt lands here with live owned firewall
+        # rules already deleted. Restore them from the pre-backup's
+        # firewall snapshots when the block ran (flag-gated, diff
+        # based, best-effort). A failed restore is recorded in the
+        # state file but never fails this no-op rollback: the abort
+        # itself succeeded, and the firewall gap is then a recorded
+        # residual instead of a silent one.
+        local _fw_restored=0 _fw_failed=0
+        if [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
+            _TX_FW_RESTORED_COUNT=0
+            if declare -F _tx_restore_preclean_fw_rules >/dev/null 2>&1 && _tx_restore_preclean_fw_rules "${ABOX_DEPLOY_TX_BACKUP:-}" "${ABOX_DEPLOY_TX_FW_PRECLEANED_RULES:--1}"; then
+                (( _TX_FW_RESTORED_COUNT > 0 )) && _fw_restored=1
+            else
+                _fw_failed=1
+            fi
+        fi
+        if (( _fw_restored == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; the pre-cleanup rules were restored.${NC}"
+        elif (( _fw_failed == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; restoring the pre-cleanup rules FAILED (see rollback state).${NC}"
+        elif [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; no rules needed restoring.${NC}"
+        else
+            msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
+        fi
         {
             printf 'rollback: noop (unmutated)\n'
+            (( _fw_restored == 1 )) && printf 'rollback: fw-restored\n'
+            (( _fw_failed == 1 )) && printf 'rollback: fw-restore-failed\n'
             printf 'rollback: complete\n'
         } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
         if [[ -n "$tx_tmp" ]]; then
@@ -4672,6 +4874,8 @@ deployment_transaction_rollback_inner() {
         ABOX_DEPLOY_TX_RESUMING=0
         ABOX_DEPLOY_TX_MUTATED=0
         ABOX_DEPLOY_TX_BEGUN=0
+        ABOX_DEPLOY_TX_FW_PRECLEANED=0
+        ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
         standalone_preserve_cleanup
         return 0
     fi
@@ -4846,6 +5050,8 @@ deployment_transaction_rollback_inner() {
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     # Carbon H-11(4): a deploy that reached rollback may have left a
     # preserve snapshot behind; reap it now that the pre-operation
     # state is restored (diagnostics copy first, then remove).
@@ -4998,6 +5204,8 @@ begin_deployment_transaction() {
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0
@@ -5086,6 +5294,8 @@ commit_deployment_transaction() {
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0

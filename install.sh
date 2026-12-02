@@ -4569,6 +4569,12 @@ tr_msg() {
         fa:rb_auth_fail) echo 'احراز هویت HMAC/کلید بازیابی پشتیبان ناموفق بود یا مجاز نبود.' ;;
         zh-tw:rb_auth_fail) echo '備份 HMAC/還原金鑰認證失敗或未獲授權。' ;;
         ja:rb_auth_fail) echo 'バックアップの HMAC/復旧キー認証に失敗したか、承認されていません。' ;;
+        zh:rb_safety_backup_invalid) echo '安全备份缺失或未通过恢复模式校验，无法作为本次恢复的回滚点；恢复未开始。' ;;
+        en:rb_safety_backup_invalid) echo 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.' ;;
+        ru:rb_safety_backup_invalid) echo 'Резервная копия безопасности отсутствует или не прошла проверку режима восстановления и не может служить точкой отката; восстановление не начато.' ;;
+        fa:rb_safety_backup_invalid) echo 'پشتیبان ایمنی موجود نیست یا اعتبارسنجی حالت بازیابی را نگذرانده و نمی‌تواند نقطه بازگشت این بازیابی باشد؛ بازیابی آغاز نشد.' ;;
+        zh-tw:rb_safety_backup_invalid) echo '安全備份遺失或未通過還原模式驗證，無法作為本次還原的回復點；還原尚未開始。' ;;
+        ja:rb_safety_backup_invalid) echo '安全バックアップが存在しないか、復元モードの検証に失敗したため、今回の復元のロールバック地点にできません。復元は開始されていません。' ;;
         zh:rb_legacy_convert) echo '该备份是旧版格式（manifest v2），无 HMAC 认证信息，无法直接恢复。请先用备份菜单选项 4 将其转换为 manifest v3 后再恢复。' ;;
         en:rb_legacy_convert) echo 'This backup is in the legacy format (manifest v2) and carries no HMAC authentication, so it cannot be restored directly. Convert it to manifest v3 with backup-menu option 4 first, then restore it.' ;;
         ru:rb_legacy_convert) echo 'Эта резервная копия в старом формате (manifest v2) и не содержит HMAC-аутентификации, поэтому её нельзя восстановить напрямую. Сначала преобразуйте её в manifest v3 (пункт 4 меню резервного копирования), затем восстанавливайте.' ;;
@@ -4731,6 +4737,12 @@ tr_msg() {
         fa:dns_none_valid) echo 'DNS معتبری برای اعمال وجود ندارد؛ لغو شد.' ;;
         zh-tw:dns_none_valid) echo '沒有可用的 DNS，操作已中止。' ;;
         ja:dns_none_valid) echo '適用可能な有効な DNS がありません。中止しました。' ;;
+        zh:dns_dot_tls_name_unread) echo 'DoT 已启用，但无法读取其 TLS 认证名称；DNS 未更改。' ;;
+        en:dns_dot_tls_name_unread) echo 'DoT is active but its TLS authentication name could not be read; DNS was not changed.' ;;
+        ru:dns_dot_tls_name_unread) echo 'DoT активен, но имя TLS-аутентификации прочитать не удалось; DNS не изменён.' ;;
+        fa:dns_dot_tls_name_unread) echo 'DoT فعال است اما نام احراز هویت TLS آن خوانده نشد؛ DNS تغییر نکرد.' ;;
+        zh-tw:dns_dot_tls_name_unread) echo 'DoT 已啟用，但無法讀取其 TLS 驗證名稱；DNS 未變更。' ;;
+        ja:dns_dot_tls_name_unread) echo 'DoT は有効ですが、TLS 認証名を読み取れませんでした。DNS は変更されていません。' ;;
         zh:dns_apply) echo '应用：IPv4=%s IPv6=%s' ;;
         en:dns_apply) echo 'Apply: IPv4=%s IPv6=%s' ;;
         ru:dns_apply) echo 'Применить: IPv4=%s IPv6=%s' ;;
@@ -6716,6 +6728,12 @@ tr_msg() {
         fa:setup_zram_swap_helper_write_fail) echo 'نوشتن اسکریپت کمکی zram ناموفق بود.' ;;
         zh-tw:setup_zram_swap_helper_write_fail) echo 'zram 輔助腳本寫入失敗。' ;;
         ja:setup_zram_swap_helper_write_fail) echo 'zram 補助スクリプトの書き込みに失敗しました。' ;;
+        zh:setup_zram_swap_helper_is_dir) echo 'zram 辅助脚本路径已被同名目录占用，无法写入；请先删除 /usr/local/sbin/abox-zram 目录后重试。' ;;
+        en:setup_zram_swap_helper_is_dir) echo 'The zram helper path is occupied by a directory of the same name and cannot be written; remove /usr/local/sbin/abox-zram first, then retry.' ;;
+        ru:setup_zram_swap_helper_is_dir) echo 'Путь вспомогательного скрипта zram занят одноимённым каталогом, записать невозможно; сначала удалите каталог /usr/local/sbin/abox-zram, затем повторите попытку.' ;;
+        fa:setup_zram_swap_helper_is_dir) echo 'مسیر اسکریپت کمکی zram توسط پوشه‌ای هم‌نام اشغال شده و قابل نوشتن نیست؛ ابتدا پوشه /usr/local/sbin/abox-zram را حذف کنید، سپس دوباره تلاش کنید.' ;;
+        zh-tw:setup_zram_swap_helper_is_dir) echo 'zram 輔助腳本路徑已被同名目錄佔用，無法寫入；請先刪除 /usr/local/sbin/abox-zram 目錄後重試。' ;;
+        ja:setup_zram_swap_helper_is_dir) echo 'zram 補助スクリプトのパスは同名のディレクトリに占有されており、書き込めません。まず /usr/local/sbin/abox-zram を削除してから再試行してください。' ;;
         zh:setup_zram_swap_enable_cleanup_fail) echo 'zram 启用失败，且失败清理未能停用已激活的交换区；已保留助手与配置，请手工 swapoff 后重试。' ;;
         en:setup_zram_swap_enable_cleanup_fail) echo 'Failed to enable zram, and failure cleanup could not deactivate the swap space already activated; the helper and configuration have been retained. Run swapoff manually, then retry.' ;;
         ru:setup_zram_swap_enable_cleanup_fail) echo 'Не удалось включить zram, а очистка после сбоя не смогла отключить уже активированную область подкачки; вспомогательный скрипт и конфигурация сохранены. Выполните swapoff вручную, затем повторите попытку.' ;;
@@ -63276,7 +63294,7 @@ dns_enable_doh() {
         msg "${RED}$(tr_msg dh_snap_install)${NC}"
         return 1
     fi
-    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
+    dns_install_dnscrypt_proxy || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${YELLOW}$(tr_msg dh_unavailable)${NC}"; return 1; }
     config='/etc/dnscrypt-proxy/dnscrypt-proxy.toml'
     [[ -f "$config" && ! -L "$config" ]] || { dns_doh_cleanup_fresh_proxy "$_doh_pre_installed" "$_doh_dropin_written"; rm -rf -- "$_doh_snap_keep" 2>/dev/null || true; msg "${RED}$(tr_msg dh_cfg_missing)${NC}"; return 1; }
     # R10-F12-4: a top-level forwarding_rules entry would keep some
@@ -64359,24 +64377,39 @@ _dns_state_mode_doh() {
 # DoT state is NOT recorded in $DNS_STATE_FILE (only mode=doh is), so
 # the live drop-in is the source of truth, mirroring the DNSOverTLS=yes
 # probe in 08-argo-traffic.sh.
+# R-N24: systemd honours the LAST DNSOverTLS= assignment, so the
+# verdict comes from the last assignment line (any value), not from
+# any yes line anywhere in the file.
 _dns_state_mode_dot() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf'
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _last
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-    grep -qE '^[[:space:]]*DNSOverTLS=yes[[:space:]]*$' "$_dropin" 2>/dev/null
+    _last=$(grep -E '^[[:space:]]*DNSOverTLS=[^[:space:]]+[[:space:]]*$' "$_dropin" 2>/dev/null | tail -1 || true)
+    [[ "$_last" =~ ^[[:space:]]*DNSOverTLS=yes[[:space:]]*$ ]]
 }
 
 # G8-7: the TLS authentication hostname of the current DoT setup, parsed
-# from the first server#name entry of the drop-in's DNS= line. Fails
+# from the first server#name entry of the drop-in's DNS= lines. Fails
 # (rc 1) when there is no usable name: a dot apply without one is
 # refused by apply_host_dns, so callers must fail closed instead of
 # applying as plain and silently dismantling DoT.
+# R-N25: DNS= is a list, not a single assignment: an empty DNS=
+# clears the list and later DNS= lines append (systemd-resolved
+# semantics). Every DNS= line is folded in order instead of reading
+# only the first one, so a drop-in that starts with an empty DNS=
+# still yields the name from the later lines.
 _dns_dot_tls_name() {
-    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name
-    local -a _servers=()
+    local _dropin='/etc/systemd/resolved.conf.d/99-abox-dns.conf' _line _tok _name _val
+    local -a _servers=() _chunk=()
     [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
-    _line=$(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null | head -1) || return 1
-    [[ -n "$_line" ]] || return 1
-    IFS=$' \t\n' read -ra _servers <<< "${_line#*=}" || true
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _val="${_line#*=}"
+        _val="${_val#"${_val%%[![:space:]]*}"}"
+        _val="${_val%"${_val##*[![:space:]]}"}"
+        if [[ -z "$_val" ]]; then _servers=(); continue; fi
+        IFS=$' \t\n' read -ra _chunk <<< "$_val" || true
+        _servers+=("${_chunk[@]}")
+    done < <(grep -E '^[[:space:]]*DNS=' "$_dropin" 2>/dev/null)
+    [[ "${#_servers[@]}" -gt 0 ]] || return 1
     for _tok in "${_servers[@]}"; do
         case "$_tok" in
             *'#'*)
@@ -64609,7 +64642,7 @@ dns_setup_tri_mode() {
         # the current TLS name instead; if the name cannot be recovered
         # from the drop-in, refuse rather than silently dismantle DoT.
         elif _dns_state_mode_dot; then
-            _tls_name=$(_dns_dot_tls_name) || { msg "${RED}DoT is active but its TLS authentication name could not be read; DNS was not changed.${NC}"; pause_return; return 1; }
+            _tls_name=$(_dns_dot_tls_name) || { msg "${RED}$(tr_msg dns_dot_tls_name_unread)${NC}"; pause_return; return 1; }
             _apply_mode='dot'
         fi
     fi
@@ -67101,16 +67134,16 @@ case "${1:-}" in
         # state file with an empty BOOT can never be stopped (stop
         # refuses it), so a boot-id read failure at start would strand
         # a live swap with no stop tool. Bring the device back down
-        # instead of writing the record. (The boot id is immutable
-        # within a boot, so the re-read below cannot differ.)
-        if [[ -n "$(_abox_boot_id)" ]]; then
-            _boot_id=$(_abox_boot_id)
-        else
+        # instead of writing the record. R-N23: the id is read ONCE
+        # and reused -- a second, independent read could fail while
+        # the first succeeded, leaving _boot_id empty and the state
+        # file with an unprovable BOOT=.
+        _boot_id=$(_abox_boot_id) || {
             swapoff "$dev" 2>/dev/null || true
             _reset_dev "$dev"
             echo "abox-zram: cannot read boot id; not recording an unprovable device" >&2
             exit 1
-        fi
+        }
         # Record which device this helper activated, bound to this
         # boot: stop only ever swaps off our own device, never a
         # foreign zram swap (distro zram-generator / zram-tools setups
@@ -67462,12 +67495,25 @@ EOF_ZRAM_CONF
         # running device, then fall through to the shared persistence
         # phase below.
         local _active_num='' _disksize='' _size_known=0 _conf_size='' _conf_algo=''
+        local _state_dev='' _state_boot='' _state_algo='' _cur_boot=''
         _active_num=${_active_dev#/dev/zram}
-        algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
-        if [[ -z "$algo" && "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/comp_algorithm" ]]; then
+        # R-N33: prefer the ACTIVE device's sysfs algorithm. The state
+        # record is only a fallback when it names this same device in
+        # this same boot; a stale record (old boot/device) must never
+        # seed the new config with the wrong algorithm.
+        if [[ "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/comp_algorithm" ]]; then
             algo=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null | head -1)
             if [[ -z "$algo" ]]; then
                 algo=$(tr -d '[:space:]' < "/sys/block/zram${_active_num}/comp_algorithm" 2>/dev/null || true)
+            fi
+        fi
+        if [[ -z "$algo" ]]; then
+            _state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _state_algo=$(sed -n 's/^ALGO=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+            _cur_boot=$(_abox_boot_id 2>/dev/null || true)
+            if [[ "$_state_dev" == "$_active_dev" && -n "$_state_boot" && -n "$_cur_boot" && "$_state_boot" == "$_cur_boot" ]]; then
+                algo="$_state_algo"
             fi
         fi
         if [[ "$_active_num" =~ ^[0-9]+$ && -r "/sys/block/zram${_active_num}/disksize" ]]; then
@@ -67496,7 +67542,17 @@ EOF_ZRAM_CONF
                 return 0
             fi
         fi
-        if [[ ! -x /usr/local/sbin/abox-zram ]]; then
+        if [[ -d /usr/local/sbin/abox-zram ]]; then
+            # R-N32: a same-name directory passes -x (searchable), so
+            # the plain -x gate below would skip the helper write and
+            # still report autostart enabled -- while the helper can
+            # never execute. Fail loudly instead of entering the
+            # persistence success path.
+            msg "${RED}$(tr_msg setup_zram_swap_helper_is_dir)${NC}"
+            pause_return
+            return 0
+        fi
+        if [[ ! -f /usr/local/sbin/abox-zram || ! -x /usr/local/sbin/abox-zram ]]; then
             if ! abox_zram_write_helper; then
                 msg "${RED}$(tr_msg setup_zram_swap_helper_write_fail)${NC}"
                 pause_return
@@ -68495,6 +68551,7 @@ validate_abox_cron_file() {
     [[ -f "$file" && ! -L "$file" ]] || return 1
     python3 -I - "$file" "${ABOX_DIR:-/etc/ddr}" <<'PY_ABOX_CRON'
 import sys
+import re
 from pathlib import Path
 # G8-8: the allowlist is written in /etc/ddr spellings, but the generator
 # installs $ABOX_DIR spellings. Fold the current $ABOX_DIR back to
@@ -68503,8 +68560,12 @@ from pathlib import Path
 # validates instead of failing the whole collection/backup.
 _abox_dir = sys.argv[2] if len(sys.argv) > 2 else '/etc/ddr'
 def _norm(_l):
+    # R-N31: fold only at a directory boundary (next char '/' or end
+    # of line). A bare substring fold corrupts /etc/ddr/... lines
+    # when ABOX_DIR is a proper prefix of /etc/ddr (e.g. /etc/dd
+    # turned /etc/ddr/socket_probe.sh into /etc/ddrr/...).
     if _abox_dir and _abox_dir != '/etc/ddr' and _abox_dir != '/':
-        return _l.replace(_abox_dir, '/etc/ddr')
+        return re.sub(re.escape(_abox_dir) + r'(?=/|$)', '/etc/ddr', _l)
     return _l
 lines=[_norm(_l) for _l in Path(sys.argv[1]).read_text(encoding='utf-8',errors='strict').splitlines()]
 # A-06-FIX: Accept BOTH formats (writes only produce new format).
@@ -70670,10 +70731,33 @@ _abox_cron_block_known_lines() {
 # L8: normalise a cron line for recognition: a non-default ABOX_DIR is
 # folded back to /etc/ddr so a block installed from a relocated runtime
 # dir is still recognised as the same schedule.
+# R-N31: fold only at a directory boundary (next char '/' or end of
+# line), mirroring validate_abox_cron_file's _norm. A bare
+# ${var//...} fold corrupts /etc/ddr/... when ABOX_DIR is a proper
+# prefix of /etc/ddr (e.g. /etc/dd -> /etc/ddrr). The line is scanned
+# literally one char at a time; the quoted "$ABOX_DIR" patterns stay
+# literal even when the line holds cron globs.
 _abox_cron_normalize_line() {
-    local _l="$1"
+    local _l="$1" _out='' _rest
     if [[ -n "${ABOX_DIR:-}" && "$ABOX_DIR" != '/etc/ddr' && "$ABOX_DIR" != '/' ]]; then
-        _l="${_l//"$ABOX_DIR"//etc/ddr}"
+        _rest="$_l"
+        while [[ -n "$_rest" ]]; do
+            case "$_rest" in
+                "$ABOX_DIR"/*)
+                    _out+='/etc/ddr/'
+                    _rest="${_rest#"$ABOX_DIR"/}"
+                    ;;
+                "$ABOX_DIR")
+                    _out+='/etc/ddr'
+                    _rest=''
+                    ;;
+                *)
+                    _out+="${_rest:0:1}"
+                    _rest="${_rest:1}"
+                    ;;
+            esac
+        done
+        _l="$_out"
     fi
     printf '%s\n' "$_l"
 }
@@ -71147,11 +71231,20 @@ _fail2ban_expected_param() {
 # negative) integers pass through; a single trailing unit (s/m/h/d/w)
 # is converted. Anything else fails (rc 1) so the caller skips the
 # parameter instead of comparing incomparable shapes.
+# R-N3: values are decimal, never octal. A leading zero must not
+# change the value (010m is 600, not 480; 08m is 480, not an error),
+# and a bare "010" must compare equal to "10", so leading zeros are
+# stripped via 10# before any arithmetic. 10# rejects a sign, so the
+# sign is carried separately (-0 normalises to 0).
 _fail2ban_seconds() {
-    local _v="$1" _n _u
-    if [[ "$_v" =~ ^(-?[0-9]+)$ ]]; then printf '%s' "${_v}"; return 0; fi
+    local _v="$1" _n _u _sign=''
+    if [[ "$_v" =~ ^(-?)([0-9]+)$ ]]; then
+        _sign="${BASH_REMATCH[1]}"; _n=$(( 10#${BASH_REMATCH[2]} ))
+        (( _n == 0 )) && _sign=''
+        printf '%s' "${_sign}${_n}"; return 0
+    fi
     if [[ "$_v" =~ ^([0-9]+)([smhdw])$ ]]; then
-        _n="${BASH_REMATCH[1]}"; _u="${BASH_REMATCH[2]}"
+        _n=$(( 10#${BASH_REMATCH[1]} )); _u="${BASH_REMATCH[2]}"
         case "$_u" in
             s) printf '%s' "$_n" ;;
             m) printf '%s' "$(( _n * 60 ))" ;;
@@ -71169,28 +71262,32 @@ _fail2ban_seconds() {
 # or [DEFAULT]) are compared. A loaded value that cannot be read counts
 # as a mismatch (fail closed): a running jail must answer `get`, and an
 # unreadable parameter must never be reported as converged.
+# R-N2: `filter` is deliberately NOT compared here: fail2ban-client(1)
+# (v1.0.1, Debian) lists no `filter` query under JAIL INFORMATION, so
+# `get <jail> filter` always fails and made this function return 1 for
+# every jail with a non-empty expected filter. Only queryable
+# parameters are compared; a filter-only change does not by itself
+# force a reload (see _fail2ban_loaded_matches_expected).
 _fail2ban_loaded_params_match() {
     local _jail="$1" _param _expected _loaded _expected_s _loaded_s
-    for _param in bantime findtime maxretry filter; do
+    for _param in bantime findtime maxretry; do
         _expected=$(_fail2ban_expected_param "$_jail" "$_param" 2>/dev/null) || _expected=''
         [[ -n "$_expected" ]] || continue
         _loaded=$(fail2ban-client get "$_jail" "$_param" 2>/dev/null | tr -d '[:space:]') || return 1
         [[ -n "$_loaded" ]] || return 1
-        if [[ "$_param" == filter ]]; then
-            [[ "$_loaded" == "$_expected" ]] || return 1
-        else
-            _expected_s=$(_fail2ban_seconds "$_expected") || continue
-            _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
-            [[ "$_loaded_s" == "$_expected_s" ]] || return 1
-        fi
+        _expected_s=$(_fail2ban_seconds "$_expected") || continue
+        _loaded_s=$(_fail2ban_seconds "$_loaded") || return 1
+        [[ "$_loaded_s" == "$_expected_s" ]] || return 1
     done
     return 0
 }
 
 # L8: does the loaded A-Box jail set equal the set the restored
 # on-disk config enables? G8-10: names alone are not enough -- a
-# same-name jail with different bantime/findtime/maxretry/filter must
+# same-name jail with different bantime/findtime/maxretry must
 # not count as converged, or the differing parameters are never applied.
+# (R-N2: filter is not compared -- it is not a queryable
+# fail2ban-client `get` parameter.)
 _fail2ban_loaded_matches_expected() {
     local _exp _ld _jail
     _exp=$(fail2ban_expected_jails | sort | paste -sd, - || true)
@@ -72293,7 +72390,7 @@ PY_RB_ENUM
     # file), so there is a single gate here. A binary-missing-managed
     # safety backup passes backup-mode validation but cannot be
     # restored, and must refuse before any destructive step.
-    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.'; }
+    validate_safety_backup_restorable "$ABOX_LAST_BACKUP" "$work" || { rm -rf "$work"; die "$(tr_msg rb_safety_backup_invalid)"; }
     # SYD-B6m: snapshot the live manifest BEFORE any destructive step;
     # clear + directory restore replace it with the backup manifest.
     local _manifest_snapshot="$work/live-manifest.tsv"

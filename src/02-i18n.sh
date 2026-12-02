@@ -2972,6 +2972,12 @@ tr_msg() {
         fa:rb_auth_fail) echo 'احراز هویت HMAC/کلید بازیابی پشتیبان ناموفق بود یا مجاز نبود.' ;;
         zh-tw:rb_auth_fail) echo '備份 HMAC/還原金鑰認證失敗或未獲授權。' ;;
         ja:rb_auth_fail) echo 'バックアップの HMAC/復旧キー認証に失敗したか、承認されていません。' ;;
+        zh:rb_safety_backup_invalid) echo '安全备份缺失或未通过恢复模式校验，无法作为本次恢复的回滚点；恢复未开始。' ;;
+        en:rb_safety_backup_invalid) echo 'Safety backup is missing or failed restore-mode validation and cannot serve as the restore rollback point; restore was not started.' ;;
+        ru:rb_safety_backup_invalid) echo 'Резервная копия безопасности отсутствует или не прошла проверку режима восстановления и не может служить точкой отката; восстановление не начато.' ;;
+        fa:rb_safety_backup_invalid) echo 'پشتیبان ایمنی موجود نیست یا اعتبارسنجی حالت بازیابی را نگذرانده و نمی‌تواند نقطه بازگشت این بازیابی باشد؛ بازیابی آغاز نشد.' ;;
+        zh-tw:rb_safety_backup_invalid) echo '安全備份遺失或未通過還原模式驗證，無法作為本次還原的回復點；還原尚未開始。' ;;
+        ja:rb_safety_backup_invalid) echo '安全バックアップが存在しないか、復元モードの検証に失敗したため、今回の復元のロールバック地点にできません。復元は開始されていません。' ;;
         zh:rb_legacy_convert) echo '该备份是旧版格式（manifest v2），无 HMAC 认证信息，无法直接恢复。请先用备份菜单选项 4 将其转换为 manifest v3 后再恢复。' ;;
         en:rb_legacy_convert) echo 'This backup is in the legacy format (manifest v2) and carries no HMAC authentication, so it cannot be restored directly. Convert it to manifest v3 with backup-menu option 4 first, then restore it.' ;;
         ru:rb_legacy_convert) echo 'Эта резервная копия в старом формате (manifest v2) и не содержит HMAC-аутентификации, поэтому её нельзя восстановить напрямую. Сначала преобразуйте её в manifest v3 (пункт 4 меню резервного копирования), затем восстанавливайте.' ;;
@@ -3134,6 +3140,12 @@ tr_msg() {
         fa:dns_none_valid) echo 'DNS معتبری برای اعمال وجود ندارد؛ لغو شد.' ;;
         zh-tw:dns_none_valid) echo '沒有可用的 DNS，操作已中止。' ;;
         ja:dns_none_valid) echo '適用可能な有効な DNS がありません。中止しました。' ;;
+        zh:dns_dot_tls_name_unread) echo 'DoT 已启用，但无法读取其 TLS 认证名称；DNS 未更改。' ;;
+        en:dns_dot_tls_name_unread) echo 'DoT is active but its TLS authentication name could not be read; DNS was not changed.' ;;
+        ru:dns_dot_tls_name_unread) echo 'DoT активен, но имя TLS-аутентификации прочитать не удалось; DNS не изменён.' ;;
+        fa:dns_dot_tls_name_unread) echo 'DoT فعال است اما نام احراز هویت TLS آن خوانده نشد؛ DNS تغییر نکرد.' ;;
+        zh-tw:dns_dot_tls_name_unread) echo 'DoT 已啟用，但無法讀取其 TLS 驗證名稱；DNS 未變更。' ;;
+        ja:dns_dot_tls_name_unread) echo 'DoT は有効ですが、TLS 認証名を読み取れませんでした。DNS は変更されていません。' ;;
         zh:dns_apply) echo '应用：IPv4=%s IPv6=%s' ;;
         en:dns_apply) echo 'Apply: IPv4=%s IPv6=%s' ;;
         ru:dns_apply) echo 'Применить: IPv4=%s IPv6=%s' ;;
@@ -5119,6 +5131,12 @@ tr_msg() {
         fa:setup_zram_swap_helper_write_fail) echo 'نوشتن اسکریپت کمکی zram ناموفق بود.' ;;
         zh-tw:setup_zram_swap_helper_write_fail) echo 'zram 輔助腳本寫入失敗。' ;;
         ja:setup_zram_swap_helper_write_fail) echo 'zram 補助スクリプトの書き込みに失敗しました。' ;;
+        zh:setup_zram_swap_helper_is_dir) echo 'zram 辅助脚本路径已被同名目录占用，无法写入；请先删除 /usr/local/sbin/abox-zram 目录后重试。' ;;
+        en:setup_zram_swap_helper_is_dir) echo 'The zram helper path is occupied by a directory of the same name and cannot be written; remove /usr/local/sbin/abox-zram first, then retry.' ;;
+        ru:setup_zram_swap_helper_is_dir) echo 'Путь вспомогательного скрипта zram занят одноимённым каталогом, записать невозможно; сначала удалите каталог /usr/local/sbin/abox-zram, затем повторите попытку.' ;;
+        fa:setup_zram_swap_helper_is_dir) echo 'مسیر اسکریپت کمکی zram توسط پوشه‌ای هم‌نام اشغال شده و قابل نوشتن نیست؛ ابتدا پوشه /usr/local/sbin/abox-zram را حذف کنید، سپس دوباره تلاش کنید.' ;;
+        zh-tw:setup_zram_swap_helper_is_dir) echo 'zram 輔助腳本路徑已被同名目錄佔用，無法寫入；請先刪除 /usr/local/sbin/abox-zram 目錄後重試。' ;;
+        ja:setup_zram_swap_helper_is_dir) echo 'zram 補助スクリプトのパスは同名のディレクトリに占有されており、書き込めません。まず /usr/local/sbin/abox-zram を削除してから再試行してください。' ;;
         zh:setup_zram_swap_enable_cleanup_fail) echo 'zram 启用失败，且失败清理未能停用已激活的交换区；已保留助手与配置，请手工 swapoff 后重试。' ;;
         en:setup_zram_swap_enable_cleanup_fail) echo 'Failed to enable zram, and failure cleanup could not deactivate the swap space already activated; the helper and configuration have been retained. Run swapoff manually, then retry.' ;;
         ru:setup_zram_swap_enable_cleanup_fail) echo 'Не удалось включить zram, а очистка после сбоя не смогла отключить уже активированную область подкачки; вспомогательный скрипт и конфигурация сохранены. Выполните swapoff вручную, затем повторите попытку.' ;;

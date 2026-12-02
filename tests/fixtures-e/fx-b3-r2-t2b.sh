@@ -38,7 +38,13 @@ _trap_cleanup() { command rm -rf -- "$T"; true; }
 trap '_trap_cleanup' EXIT
 
 # ---- extract the REAL functions from the built install.sh ----
-for _fn in save_firewall_rules _iptables_save_complete _snapshot_has_header extract_abox_iptables_rules apply_native_firewall_rules_from_state _ufw_rollback_first_creation _ufw_owned_family_counts ufw_owned_rule_exists ufw_rule_exists ufw_rule_state ufw_global_rule_numbers _ufw_matching_rules _ufw_matching_rules_retry _ufw_owned_families_complete _ufw_missing_family_has_foreign ufw_delete_owned_rules ufw_ipv6_enabled normalize_port_spec valid_port valid_port_range valid_decimal_upto validate_native_firewall_state_file firewall_state_file_safe native_firewall_record_valid firewalld_port_state port_spec_for_firewalld firewalld_cmd_zone firewalld_zone_for_abox host_has_usable_ipv6; do
+# H-1 (audit-fix-20261201 follow-up leg H): apply_native_firewall_rules_from_state
+# now takes _abox_fw_state_lock at entry and installs a RETURN trap calling
+# _abox_fw_state_unlock; both are extracted verbatim from the built
+# install.sh (src/05-firewall.sh:576/622). Without the lock every apply
+# fails rc 1; without the unlock the RETURN trap prints "command not
+# found" and leaks the lock fd on every successful apply.
+for _fn in save_firewall_rules _iptables_save_complete _snapshot_has_header extract_abox_iptables_rules apply_native_firewall_rules_from_state _abox_fw_state_lock _abox_fw_state_unlock _ufw_rollback_first_creation _ufw_owned_family_counts ufw_owned_rule_exists ufw_rule_exists ufw_rule_state ufw_global_rule_numbers _ufw_matching_rules _ufw_matching_rules_retry _ufw_owned_families_complete _ufw_missing_family_has_foreign ufw_delete_owned_rules ufw_ipv6_enabled normalize_port_spec valid_port valid_port_range valid_decimal_upto validate_native_firewall_state_file firewall_state_file_safe native_firewall_record_valid firewalld_port_state port_spec_for_firewalld firewalld_cmd_zone firewalld_zone_for_abox host_has_usable_ipv6; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"

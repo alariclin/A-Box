@@ -98,10 +98,25 @@ if [[ "${args[0]:-}" == "-t" && "${args[1]:-}" == "nat" ]]; then
             (( found == 1 )) ;;
         -F)
             chain="${args[3]}"
-            grep -v -- "^-A $chain " "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
+            # FU-Q4-4: compare the chain field literally (awk $2 == c),
+            # never interpolate the chain into a regex: with '-F A.B'
+            # the old grep pattern '^-A A.B ' matched '-A AxB ' too.
+            # (-X below already uses -x -F literal matching.)
+            # FU2-Q4-3: pass the chain through the environment (awk -v
+            # turned octal escapes like \056 into '.') and compare
+            # with the same non-numeric prefix on both sides, so awk
+            # compares literally instead of numerically; an awk
+            # failure is an error, not a silent empty flush.
+            CHAIN_NAME="$chain" awk '$1 == "-A" && ("x" $2) == ("x" ENVIRON["CHAIN_NAME"]) { next } { print }' "$st" > "$st.tmp" || exit 1; mv -- "$st.tmp" "$st"; exit 0 ;;
         -X)
             chain="${args[3]}"
-            grep -v -x -F -- "-N $chain" "$st" > "$st.tmp" || true; mv -- "$st.tmp" "$st"; exit 0 ;;
+            # FU2-Q4-3: distinguish grep rc=1 (no lines selected)
+            # from rc=2 (read error); a read error must fail.
+            grep -v -x -F -- "-N $chain" "$st" > "$st.tmp"; _grc=$?
+            case "$_grc" in
+                0|1) mv -- "$st.tmp" "$st"; exit 0 ;;
+                *) rm -f -- "$st.tmp"; exit 1 ;;
+            esac ;;
         -N)
             printf -- '-N %s\n' "${args[3]}" >> "$st"; exit 0 ;;
     esac
@@ -111,6 +126,170 @@ EOF_MOCK_IPT
 cp "$BIN/mock-ipt.sh" "$BIN/iptables"
 cp "$BIN/mock-ipt.sh" "$BIN/ip6tables"
 cp "$BIN/mock-ipt.sh" "$BIN_NO6/iptables"
+# ---- mock iptables-restore/ip6tables-restore ---------------------------
+# H-2 (audit-fix-20261201 follow-up leg H): _hy2hop_ipt_delete_chain now
+# flushes+deletes the chain in ONE restore transaction via
+# _hy2hop_ipt_restore_flush_delete, which resolves `${bin}-restore`
+# through `command -v` under this fixture's PATH ($BIN:/usr/bin:/bin,
+# no /usr/sbin) and requires its --version/--help/--test contract.
+# Without these mock binaries the extracted helper refuses every
+# flush ("not found; refusing"), so extraction alone cannot turn G6
+# green. One script, two names (family from argv[0] basename, like
+# mock-ipt.sh); state is the same $MOCK_STATE/nat.v4|v6 file.
+# --version prints an nf_tables version (helper requires the restore
+# backend to match the iptables backend); --help mentions --test
+# (helper runs a --test pre-check); --test validates only and applies
+# nothing; -w N ignored. A real run applies `-F CHAIN` (drop `-A
+# CHAIN ...` lines) and `-X CHAIN` (drop the `-N CHAIN` line) to the
+# family state file, and appends the applied ops to the family log
+# ($MOCK_LOG/iptables.log or ip6tables.log) so the G6.1 order check
+# (jumps deleted before -F, -F before -X, one ordered log) keeps
+# working across the mechanism change. Mock-mode honours MOCK_MODE_4/6
+# (non-ok refuses the apply), mirroring mock-ipt.sh; --version/--help
+# answer before the mode gate, also mirroring mock-ipt.sh.
+cat > "$BIN/mock-restore.sh" <<'EOF_MOCK_RESTORE'
+#!/usr/bin/env bash
+name="$(basename "$0")"
+printf '%s %s\n' "$name" "$*" >> "$MOCK_LOG/$name.log"
+if [[ "$name" == ip6tables-restore ]]; then suf=v6; else suf=v4; fi
+st="$MOCK_STATE/nat.$suf"
+famlog="$MOCK_LOG/iptables.log"
+[[ "$suf" == v6 ]] && famlog="$MOCK_LOG/ip6tables.log"
+if [[ "$suf" == v6 ]]; then mode="${MOCK_MODE_6:-ok}"; ver="${MOCK_VER_6:-0}"; else mode="${MOCK_MODE_4:-ok}"; ver="${MOCK_VER_4:-0}"; fi
+has_test=0
+for a in "$@"; do
+    case "$a" in
+        --version)
+            if [[ "$ver" == 0 ]]; then echo "iptables v1.8.10 (nf_tables)"; exit 0; else exit 1; fi ;;
+        --help)
+            printf 'Usage: %s [options]\n  --test    test mode, no changes\n  --noflush do not flush tables\n' "$name"
+            exit 0 ;;
+        --test) has_test=1 ;;
+    esac
+done
+if [[ "$mode" != ok ]]; then
+    printf '%s: Permission denied (you must be root).\n' "$name" >&2
+    exit 1
+fi
+(( has_test == 1 )) && _is_test=1 || _is_test=0
+# FU-Q4-2: ONE shared parser validates the whole payload BEFORE
+# anything is applied, and the pre-check (--test) and the real run
+# use the same code, so a payload the pre-check accepts cannot
+# surprise the apply. Rules: the first non-empty/non-comment line
+# must be *nat; only '-F <chain>' / '-X <chain>' op lines are
+# accepted (chain = one token, no whitespace); the last non-empty
+# line must be COMMIT; empty input is rejected; a final line
+# without a trailing newline is rejected (a truncated payload must
+# not half-apply). Any violation refuses (rc 1) and changes nothing.
+_input=$(mktemp "$MOCK_STATE/.restore-in.XXXXXX") || exit 1
+cat > "$_input" || { rm -f -- "$_input"; exit 1; }
+if [[ ! -s "$_input" ]]; then
+    printf '%s: empty payload\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+# FU2-Q4-2: a text payload must not contain NUL bytes, and the last
+# byte must be proven to be a newline. The old test
+# `[[ -n "$(tail -c 1 ...)" ]]` lost NUL bytes in command
+# substitution, so a payload ending in NUL (no newline) was
+# ACCEPTED. Byte counts with NULs stripped expose any NUL, and the
+# last byte is read through od so no byte value can be lost; the
+# tail exit status is checked too.
+if [[ "$(tr -d '\0' < "$_input" | command wc -c)" != "$(command wc -c < "$_input")" ]]; then
+    printf '%s: payload contains NUL byte\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+_last_byte=$(tail -c 1 "$_input" 2>/dev/null | od -An -tu1 | tr -d ' \n'); _tail_rc=${PIPESTATUS[0]}
+if (( _tail_rc != 0 )); then
+    printf '%s: cannot read last byte of payload\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+if [[ "$_last_byte" != 10 ]]; then
+    printf '%s: payload has no trailing newline on its last line\n' "$name" >&2; rm -f -- "$_input"; exit 1
+fi
+_ops=(); _seen_table=0; _committed=0
+# FU2-Q4-2: the payload is proven to end with a newline above, so
+# the `|| [[ -n "$line" ]]` fallback that used to process a
+# newline-less final line is removed -- a truncated payload must
+# not half-apply.
+while IFS= read -r line; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    [[ "$line" == \#* ]] && continue
+    if (( _seen_table == 0 )); then
+        if [[ "$line" != '*nat' ]]; then
+            printf '%s: first line must be *nat, got: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+        fi
+        _seen_table=1; continue
+    fi
+    case "$line" in
+        COMMIT)
+            # FU2-Q4-1: an explicit committed state replaces
+            # _last_op. The first COMMIT closes the transaction;
+            # after it only blank lines and comments (skipped
+            # above) are allowed -- a second COMMIT or any
+            # operation line is refused.
+            if (( _committed == 1 )); then
+                printf '%s: second COMMIT after transaction closed\n' "$name" >&2; rm -f -- "$_input"; exit 1
+            fi
+            _committed=1 ;;
+        '-F '*|'-X '*)
+            if (( _committed == 1 )); then
+                printf '%s: operation after COMMIT: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+            fi
+            _kind="${line:0:2}"; _chain="${line:3}"
+            if [[ -z "$_chain" || "$_chain" == *[[:space:]]* ]]; then
+                printf '%s: bad chain in line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1
+            fi
+            _ops+=("${_kind:1} $_chain") ;;
+        *)
+            printf '%s: unsupported line: %s\n' "$name" "$line" >&2; rm -f -- "$_input"; exit 1 ;;
+    esac
+done < "$_input"
+rm -f -- "$_input"
+if (( _seen_table == 0 )); then
+    printf '%s: empty payload (no *nat table)\n' "$name" >&2; exit 1
+fi
+if (( _committed == 0 )); then
+    printf '%s: payload must end with COMMIT\n' "$name" >&2; exit 1
+fi
+(( _is_test == 1 )) && exit 0
+# FU-Q4-3: apply the validated ops to a COPY of the state, then
+# commit the copy with one mv; only after the mv succeeds append
+# the ops to the family log, so a failed commit is never logged as
+# applied. Temp-file writes and every mv are checked (the old code
+# ignored mv failures yet logged success and returned 0).
+_tmpst=$(mktemp "$MOCK_STATE/.restore-st.XXXXXX") || exit 1
+if [[ -e "$st" ]]; then
+    cat -- "$st" > "$_tmpst" || { rm -f -- "$_tmpst"; exit 1; }
+else
+    : > "$_tmpst" || { rm -f -- "$_tmpst"; exit 1; }
+fi
+for _op in "${_ops[@]}"; do
+    _kind="${_op%% *}"; _chain="${_op#* }"
+    _tmp2=$(mktemp "$MOCK_STATE/.restore-st2.XXXXXX") || { rm -f -- "$_tmpst"; exit 1; }
+    if [[ "$_kind" == F ]]; then
+        # FU2-Q4-3: pass the chain through the environment (awk -v
+        # turned octal escapes like \056 into '.') and compare with
+        # the same non-numeric prefix on both sides, so awk compares
+        # literally instead of numerically.
+        CHAIN_NAME="$_chain" awk '$1 == "-A" && ("x" $2) == ("x" ENVIRON["CHAIN_NAME"]) { next } { print }' "$_tmpst" > "$_tmp2" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
+    else
+        # FU2-Q4-3: distinguish grep's rc=1 (no lines selected --
+        # every line was a -N line, or the file is empty) from rc=2
+        # (read error); a read error must fail, never be mv'd in as
+        # a successful flush.
+        grep -v -x -F -- "-N $_chain" "$_tmpst" > "$_tmp2"; _grc=$?
+        case "$_grc" in
+            0|1) : ;;
+            *) rm -f -- "$_tmpst" "$_tmp2"; exit 1 ;;
+        esac
+    fi
+    mv -- "$_tmp2" "$_tmpst" || { rm -f -- "$_tmpst" "$_tmp2"; exit 1; }
+done
+mv -- "$_tmpst" "$st" || { rm -f -- "$_tmpst"; exit 1; }
+for _op in "${_ops[@]}"; do
+    printf '%s -%s %s\n' "$name" "${_op%% *}" "${_op#* }" >> "$famlog" || exit 1
+done
+exit 0
+EOF_MOCK_RESTORE
+cp "$BIN/mock-restore.sh" "$BIN/iptables-restore"
+cp "$BIN/mock-restore.sh" "$BIN/ip6tables-restore"
 # ---- mock nft ------------------------------------------------------------
 # `nft -nn list ruleset` prints $MOCK_STATE/nft.ruleset verbatim.
 cat > "$BIN/nft" <<'EOF_MOCK_NFT'
@@ -119,7 +298,7 @@ printf 'nft %s\n' "$*" >> "$MOCK_LOG/nft.log"
 if [[ "$*" == *list*ruleset* ]]; then cat "$MOCK_STATE/nft.ruleset" 2>/dev/null || true; exit 0; fi
 exit 0
 EOF_MOCK_NFT
-chmod +x "$BIN/mock-ipt.sh" "$BIN/iptables" "$BIN/ip6tables" "$BIN_NO6/iptables" "$BIN/nft"
+chmod +x "$BIN/mock-ipt.sh" "$BIN/iptables" "$BIN/ip6tables" "$BIN_NO6/iptables" "$BIN/mock-restore.sh" "$BIN/iptables-restore" "$BIN/ip6tables-restore" "$BIN/nft"
 
 export MOCK_STATE="$STATE" MOCK_LOG="$LOG"
 export PATH="$BIN:/usr/bin:/bin"
@@ -129,7 +308,7 @@ export PATH="$BIN:/usr/bin:/bin"
 for _fn in _iptables_cmd_approved _iptables_probe_w _iptables_q _iptables_do \
            firewall_backend nftables_native_rules_present ufw_is_active \
            host_has_usable_ipv6 \
-           clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain; do
+           clean_nat_rules _hy2hop_fetch_ipt_listing _hy2hop_ipt_delete_chain _hy2hop_ipt_restore_flush_delete; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$EXT/fn.$_fn" || exit 2
     cat "$EXT/fn.$_fn" >> "$EXT/functions.sh"
 done

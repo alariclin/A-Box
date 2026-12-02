@@ -1742,6 +1742,21 @@ PY_SELFTEST_TAR
     grep -Fq '_cf_target_clear' "$source_body_file" || { echo 'FAIL: cf target clear helper missing'; failures=$((failures + 1)); }
     if awk '/^argo_remove_unit\(\) \{/{f=1; next} f && /^}/{f=0} f && /ABOX_CF_VERSION_FILE/{found=1} END{exit !found}' "$source_body_file"; then echo 'FAIL: cf single-unit removal must not touch the shared target'; failures=$((failures + 1)); fi
     if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf argo_uninstall must clear the target on full uninstall'; failures=$((failures + 1)); fi
+    # FU-Q4-1: the nail must match the call in COMMAND position only
+    # (leading whitespace, then the command name). A flat substring
+    # match also matched a commented-out call, so commenting the
+    # prune out left the self-test green while the cleanup no longer
+    # ran. FU2-Q2-3: this nail is a FIXED-LAYOUT check only -- it
+    # matches the one-line command-position spelling and misses
+    # one-line `if <call>; then`, trailing-semicolon, and
+    # backslash-continued spellings, so it is NOT proof the call
+    # executes. Call counts, order, and failure paths are asserted
+    # by stub behaviour in tests/fixtures-e/fx-q4-1-argo-uninstall.sh.
+    # The runtime behaviour (called once, after the rewrite,
+    # never with zero managed units or a failed gate, warning but
+    # completing when the prune fails) is covered by
+    # tests/fixtures-e/fx-q4-1-argo-uninstall.sh.
+    if awk '/^argo_uninstall\(\) \{/{f=1; next} f && /^}/{f=0} f && /^[ \t]*users_reg_prune_stale_after_deploy sing-box([ \t]|$)/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: S1-O1 argo_uninstall must prune stale sing-box registries'; failures=$((failures + 1)); fi
     if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
     if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"

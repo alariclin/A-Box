@@ -1601,6 +1601,25 @@ argo_uninstall() {
             return 1
         fi
     fi
+    # S1-O1: the live-config rewrite above drops the vmess-ws-in /
+    # vless-ws-in inbounds, but their users.d registries survive:
+    # any protocol_inventory + users_reg_ensure pass (deploy tail,
+    # user-management menu, guard tick) adopts them while Argo is
+    # live, and nothing on the uninstall path ever removed them --
+    # users_reg_prune_stale_after_deploy was only ever wired into
+    # the deploy tails. Prune them now that the rewrite is committed
+    # and every gate passed; the prune keeps live tags (e.g. a
+    # socks5-landing inbound still serving) and snapshot-carrying
+    # registries, so only genuinely stale Argo WS registries go.
+    # Best-effort: a prune failure warns but never fails an
+    # otherwise complete uninstall. Only when this uninstall
+    # actually owned Argo units (the rewrite ran); with zero
+    # managed units the ws-in inbounds may be an admin's own config
+    # and the rewrite above was skipped, so there is nothing of
+    # ours to prune.
+    if (( ${#_argo_remove_targets[@]} > 0 )); then
+        users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
+    fi
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 

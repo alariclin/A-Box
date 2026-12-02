@@ -131,6 +131,10 @@ fx_extract_func "$INSTALL_SH" _cdn_fwd_exit "$TMP/cdnfwd.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _cdn_install_fwd_exit "$TMP/cdninstallfwd.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_inbound "$TMP/gen.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_render_xhttp_cdn_client "$TMP/client.sh" || exit 1
+# H-3 (audit-fix-20261201 follow-up leg H): abox_render_xhttp_cdn_client
+# now calls uri_host (src/12-wallos.sh:8504, install.sh:83226); extracted
+# verbatim like the other renderers, never a hand copy.
+fx_extract_func "$INSTALL_SH" uri_host "$TMP/urihost.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_cdn_leaf_pin "$TMP/leafpin.sh" || exit 1
 fx_extract_func "$INSTALL_SH" abox_validate_xhttp_cdn_cert "$TMP/cert.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _abox_cdn_cert_covers_host "$TMP/covershost.sh" || exit 1
@@ -159,7 +163,7 @@ fx_extract_colors "$TMP/colors.sh" || exit 1
     cat "$TMP/cdnfwd.sh" "$TMP/cdninstallfwd.sh"
     cat "$TMP/valid_domain.sh" "$TMP/valid_decimal_upto.sh" "$TMP/valid_port.sh" "$TMP/is_reserved.sh" "$TMP/port_is_free.sh"
     cat "$TMP/valid_ip.sh" "$TMP/valid_ipv4.sh" "$TMP/valid_ipv6.sh"
-    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/covershost.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh"
+    cat "$TMP/sockopt.sh" "$TMP/hostcovered.sh" "$TMP/covershost.sh" "$TMP/cert.sh" "$TMP/leafpin.sh" "$TMP/gen.sh" "$TMP/client.sh" "$TMP/urihost.sh"
     # wildcard_listen_address is stubbed: this fixture asserts inbound
     # security/mode/path/SNI fields, not the listen address. Its real
     # implementation has duplicate definitions across modules, so

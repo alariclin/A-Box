@@ -21,6 +21,10 @@ trap 'rm -rf -- "$TMP"' EXIT
 mkdir -p "$TMP/ddr" "$TMP/bin" "$TMP/units" "$TMP/units2"
 export MSG_LOG="$TMP/msg.log" CURL_LOG="$TMP/curl.log" RESTART_LOG="$TMP/restarts.log"
 : > "$MSG_LOG"; : > "$CURL_LOG"; : > "$RESTART_LOG"
+# FU2-Q3-1: the mock binary's own write failures are recorded here as
+# an independent fixture error -- a mock that silently fails to log
+# an execution must never be read as "the product never executed it".
+: > "$TMP/mock-errors.log"
 
 failures=0
 ok()   { printf 'ok: %s\n' "$*"; }
@@ -62,6 +66,17 @@ source "$TMP/cf.sh"
 # ---- stubs AFTER sourcing (harness lesson) ----
 msg() { printf 'MSG|%s\n' "$*" >> "$MSG_LOG"; }
 die() { printf 'DIE|%s\n' "$*" >> "$MSG_LOG"; exit 1; }
+# FU-Q3-4: record every i18n message KEY the product asks for, so a
+# check can tell cf_installed_unverified_replace apart from any other
+# message that happens to share its wording (and can check the
+# YELLOW level on the rendered line). The rendered text alone, which
+# is all msg() ever sees, cannot distinguish keys or levels.
+# FU2-Q3-2: the TPRINTF|key line is written while the msg argument
+# is expanded, so it immediately precedes its own MSG line -- a
+# check must match the key AND the level on that one adjacent pair,
+# never the key from one message and the level from another.
+eval "$(declare -f tprintf | sed '1s/^tprintf/_tprintf_real/')"
+tprintf() { printf 'TPRINTF|%s\n' "${1:-}" >> "$MSG_LOG"; _tprintf_real "$@"; }
 # Real comparator, wrapped so CMP_FAIL=1 makes it fail (Q4-5 repro).
 eval "$(declare -f core_version_compare | sed '1s/^core_version_compare/_core_version_compare_real/')"
 core_version_compare() { if [[ -n "${CMP_FAIL:-}" ]]; then return 2; fi; _core_version_compare_real "$@"; }
@@ -95,6 +110,46 @@ sha256sum() {
     if [[ "${_CF_SHA_MODE:-real}" == 'fail' ]]; then return 1; fi
     if [[ "${_CF_SHA_MODE:-real}" == 'fake' ]]; then printf '%s  %s\n' "${_CF_SHA_VALUE:-}" "${1:-}"; return 0; fi
     if [[ "${_CF_SHA_MODE:-real}" == 'lie-rc1' ]]; then printf '%s  %s\n' "${_CF_SHA_VALUE:-}" "${1:-}"; return 1; fi
+    if [[ "${_CF_SHA_MODE:-real}" == 'swap-after' || "${_CF_SHA_MODE:-real}" == 'fail-after' ]]; then
+        # Stateful TOCTOU stub (B-4 arbitration, Q4-6r1/6r12): the FIRST
+        # hash of the installed binary returns the trusted digest, so
+        # identification succeeds and the already-current branch is
+        # entered; LATER hashes of the same file return a different
+        # digest (swap-after) or fail (fail-after), exercising the
+        # pending gate's defence in depth. Other files hash for real.
+        # The counter is a file: upa hashes inside subshells, so a
+        # shell variable would not survive. _CF_SHA_COUNT must be set
+        # by the test (and the count file removed before the run).
+        # FU-Q3-2: the counter is load-bearing, so a missing or
+        # unreadable count path is an explicit FIXTURE ERROR (stderr
+        # + rc 2), never a silent reset to "always the first digest":
+        # with the counter reset every call the TOCTOU swap never
+        # fires, and with a missing second digest the all-zeros
+        # default still differs from any trusted digest, so a broken
+        # input used to PASS 6r1 as a "mismatch".
+        if [[ "${1:-}" == "$ABOX_CF_BIN" ]]; then
+            local _n=0
+            if [[ -z "${_CF_SHA_COUNT:-}" ]]; then printf 'FIXTURE-ERROR: stateful sha mode requires _CF_SHA_COUNT to be set\n' >&2; return 2; fi
+            if [[ -e "$_CF_SHA_COUNT" ]]; then
+                _n=$(cat "$_CF_SHA_COUNT" 2>/dev/null) || { printf 'FIXTURE-ERROR: cannot read _CF_SHA_COUNT=%s\n' "$_CF_SHA_COUNT" >&2; return 2; }
+                [[ "$_n" =~ ^[0-9]+$ ]] || { printf 'FIXTURE-ERROR: _CF_SHA_COUNT holds non-numeric content\n' >&2; return 2; }
+            fi
+            _n=$((_n + 1))
+            printf '%s' "$_n" > "$_CF_SHA_COUNT" 2>/dev/null || { printf 'FIXTURE-ERROR: cannot write _CF_SHA_COUNT=%s\n' "$_CF_SHA_COUNT" >&2; return 2; }
+            if (( _n == 1 )); then printf '%s  %s\n' "${_CF_SHA_VALUE:-}" "$1"; return 0; fi
+            if [[ "$_CF_SHA_MODE" == 'fail-after' ]]; then return 1; fi
+            # FU-Q3-2: in swap-after mode the second digest is the
+            # point of the test: an unset VALUE2 must be an explicit
+            # FIXTURE ERROR, never a silent all-zeros stand-in (the
+            # all-zeros digest still differs from any trusted digest,
+            # so a broken input used to PASS 6r1 as a "mismatch").
+            if [[ -z "${_CF_SHA_VALUE2:-}" ]]; then printf 'FIXTURE-ERROR: swap-after mode requires _CF_SHA_VALUE2 to be set\n' >&2; return 2; fi
+            printf '%s  %s\n' "$_CF_SHA_VALUE2" "$1"; return 0
+        fi
+        # FU-Q3-1: pass the REAL exit status through: a hash failure
+        # of any OTHER file used to be rewritten to rc 0 here.
+        command sha256sum "$@"; return $?
+    fi
     command sha256sum "$@"
 }
 systemctl() {
@@ -106,6 +161,10 @@ systemctl() {
         if [[ -n "${_CF_CAPTURE_PENDING:-}" && ! -e "$_CF_CAPTURE_PENDING" ]]; then
             cat "$(_cf_restart_pending_path)" > "$_CF_CAPTURE_PENDING" 2>/dev/null || true
         fi
+        # FU-Q3-6: also record the restart in the shared event log,
+        # so 6r8b can assert the relative order of publish, swap and
+        # restart events in a single file.
+        printf 'restart %s\n' "$2" >> "$TMP/cf-events.log"
         [[ " ${_CF_FAIL_RESTART:-} " == *" $2 "* ]] && return 1
         return 0
     fi
@@ -136,7 +195,12 @@ make_fake_bin() { # $1=path $2=version
     chmod 755 "$1"
 }
 make_exec_log_bin() { # $1=path $2=version $3=log
-    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$3\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1"
+    # FU2-Q3-1: if the log append fails (bad path, symlink to
+    # /dev/null), the mock records it as an independent fixture
+    # error instead of silently returning 0 with no log -- the old
+    # mock returned 0 either way and `[[ ! -s log ]]` then read a
+    # never-created log as "never executed".
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$3\" 2>/dev/null || printf 'MOCK-WRITE-FAIL:%s\n' \"$3\" >> \"$TMP/mock-errors.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1"
     chmod 755 "$1"
 }
 hold_lock() { # background holder of the state lock; sets LOCK_HOLDER pid
@@ -272,6 +336,14 @@ make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
 rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
 _pin_fixture_sha=$(command sha256sum "$TMP/fixture-2026.10.2" | awk '{print $1}')
 export CLOUDFLARED_SHA256_AMD64="$_pin_fixture_sha"
+# B-4 arbitration: install/upa never execute the installed binary --
+# they identify it by digest. For the comparator to be reached at
+# all, the installed 2026.11.2 binary must be IDENTIFIABLE: its real
+# digest is registered as the trusted 2026.11.2 digest (the Q4-4b
+# pattern). An unidentified binary is replaced, not compared -- that
+# is Q4-5d's case, not this one.
+_installed_112_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_installed_112_sha"
 export _CF_STUB_SERVE="$TMP/fixture-2026.10.2" _CF_STUB_SHA='' _CF_SHA_MODE='real'
 export CMP_FAIL=1
 : > "$CURL_LOG"; : > "$MSG_LOG"
@@ -281,7 +353,8 @@ if [[ "$_rc" != 0 && "$_newver" == "2026.11.2" ]]; then ok "Q4-5a comparator fai
 else bad "Q4-5a comparator failure: rc=$_rc installed=$_newver (downgrade to 2026.10.2 must not happen)"; fi
 if grep -q 'download/' "$CURL_LOG"; then bad "Q4-5b comparator failure still downloaded (guard passed)"; else ok "Q4-5b comparator failure downloads nothing"; fi
 unset CMP_FAIL
-# upa comparator failure: installed 2026.11.2, latest stub 2026.10.2.
+# upa comparator failure: installed 2026.11.2 (identifiable via the
+# Q4-5a override above), latest stub 2026.10.2.
 export _CF_STUB_LATEST='2026.10.2' CMP_FAIL=1
 : > "$CURL_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
@@ -290,16 +363,64 @@ if [[ "$_rc" != 0 && "$_newver" == "2026.11.2" ]]; then ok "Q4-5c upa comparator
 else bad "Q4-5c upa comparator failure: rc=$_rc installed=$_newver"; fi
 unset CMP_FAIL
 export _CF_STUB_LATEST='2026.11.2'
-# Unparsable installed version: explicit refusal, binary untouched.
-{ printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'not a version string\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
-chmod 755 "$ABOX_CF_BIN"
+# B-4 arbitration: Q4-5's refusal for an unparsable binary is
+# SUPERSEDED. install/upa never execute the installed binary, so
+# "old release" and "unparsable" are indistinguishable without
+# execution -- an unidentified binary is replaced with verified
+# bytes, loudly (cf_installed_unverified_replace), once the download
+# verifies. The pin digest is still the 2026.10.2 fixture's real sha
+# and _CF_STUB_SERVE still supplies it (both set in Q4-5a above), so
+# the replacement bytes are the verified fixture.
+make_exec_log_bin "$ABOX_CF_BIN" 'unparsable' "$TMP/exec-5d.log"
 _hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
-: > "$MSG_LOG"
+: > "$MSG_LOG"; : > "$TMP/exec-5d.log"
+# FU2-Q3-1: check the log initialisation result -- the prebuilt log
+# must still be a regular file and empty (a symlink to /dev/null, or
+# a path in a missing directory, used to satisfy `[[ ! -s log ]]`
+# while the mock never logged anything).
+if [[ -f "$TMP/exec-5d.log" && ! -s "$TMP/exec-5d.log" ]]; then :; else bad "Q4-5d exec-log init failed (log is not a regular empty file)"; fi
+# FU2-Q3-2: YELLOW must be non-empty before it is used as evidence
+# for the message level (an empty YELLOW matches every line).
+if [[ -n "$YELLOW" ]]; then :; else bad "Q4-5d YELLOW is empty; the message level cannot be verified"; fi
 ( ABOX_LANG='en'; install_cloudflared ) >/dev/null 2>&1; _rc=$?
 _hash_after=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
-if [[ "$_rc" != 0 && "$_hash_before" == "$_hash_after" ]] && grep -q 'Cannot determine' "$MSG_LOG"; then ok "Q4-5d unparsable installed version is explicitly refused, binary untouched";
-else bad "Q4-5d unparsable installed version: rc=$_rc hash-changed=$([ "$_hash_before" == "$_hash_after" ] && echo no || echo yes) msg-mentions=$(grep -q 'Cannot determine' "$MSG_LOG" && echo yes || echo no)"; fi
+# FU-Q3-3: the unverified binary must never have been executed (its
+# exec log must stay empty). FU-Q3-4: the warning must be the YELLOW
+# cf_installed_unverified_replace message (key + level), not just any
+# line containing the phrase.
+# FU2-Q3-2: the key and the level must belong to ONE record -- the
+# old check joined the key from one message with the yellow phrase
+# from another. The TPRINTF|key line is written while the msg
+# argument is expanded, so it immediately precedes its own MSG line;
+# the check below requires that adjacency, with YELLOW and the phrase
+# on the same MSG line. FU2-Q3-1: a mock write failure is an
+# independent fixture error (mock-errors.log must stay empty), not
+# something the product rc can stand in for.
+if [[ "$_rc" == 0 && "$_hash_after" == "$_pin_fixture_sha" ]] && [[ ! -s "$TMP/mock-errors.log" ]] && awk -v y="$YELLOW" '
+    /^TPRINTF\|cf_installed_unverified_replace$/ { want=1; next }
+    want == 1 && /^MSG\|/ && index($0, y) && index($0, "could not be authenticated") { found=1 }
+    { want=0 }
+    END { exit !found }' "$MSG_LOG" && [[ ! -s "$TMP/exec-5d.log" ]]; then ok "Q4-5d unidentified installed binary is replaced with verified bytes (rc 0), warned by the YELLOW cf_installed_unverified_replace message (key and level on one record), and never executed";
+else bad "Q4-5d unidentified installed binary: rc=$_rc replaced=$([ "$_hash_after" == "$_pin_fixture_sha" ] && echo yes || echo no) warned-key=$(grep -q 'TPRINTF|cf_installed_unverified_replace' "$MSG_LOG" && echo yes || echo no) warned-yellow-one-record=$(awk -v y="$YELLOW" '/^TPRINTF\|cf_installed_unverified_replace$/ { want=1; next } want == 1 && /^MSG\|/ && index($0, y) && index($0, "could not be authenticated") { found=1 } { want=0 } END { exit !found }' "$MSG_LOG" && echo yes || echo no) executed=$([ -s "$TMP/exec-5d.log" ] && echo yes || echo no) mock-errors=$([ -s "$TMP/mock-errors.log" ] && echo yes || echo no)"; fi
+# Negative: with no verifiable download available the replacement
+# cannot happen -- the install must fail and leave the binary alone.
+make_exec_log_bin "$ABOX_CF_BIN" 'unparsable' "$TMP/exec-5d2.log"
+_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+export _CF_STUB_SERVE=''
+: > "$MSG_LOG"; : > "$CURL_LOG"; : > "$TMP/exec-5d2.log"
+# FU2-Q3-1: same log-init check as 5d (regular empty file).
+if [[ -f "$TMP/exec-5d2.log" && ! -s "$TMP/exec-5d2.log" ]]; then :; else bad "Q4-5d2 exec-log init failed (log is not a regular empty file)"; fi
+( ABOX_LANG='en'; install_cloudflared ) >/dev/null 2>&1; _rc=$?
+_hash_after=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+# FU-Q3-3/FU-Q3-4: the refusal must come AFTER a real download
+# attempt at the expected release URL (a lock failure with zero
+# download attempts used to satisfy the same rc/hash assertions),
+# and the unverified binary must never have been executed.
+# FU2-Q3-1: a mock write failure is an independent fixture error.
+if [[ "$_rc" != 0 && "$_hash_before" == "$_hash_after" ]] && grep -q 'releases/download/2026.10.2/cloudflared-linux-amd64' "$CURL_LOG" && [[ ! -s "$TMP/exec-5d2.log" ]] && [[ ! -s "$TMP/mock-errors.log" ]]; then ok "Q4-5d2 unidentified binary with no verifiable download is refused after a download attempt at the expected URL, binary untouched, never executed";
+else bad "Q4-5d2 unidentified binary, no download: rc=$_rc hash-changed=$([ "$_hash_before" == "$_hash_after" ] && echo no || echo yes) download-attempted=$(grep -q 'releases/download/2026.10.2/cloudflared-linux-amd64' "$CURL_LOG" && echo yes || echo no) executed=$([ -s "$TMP/exec-5d2.log" ] && echo yes || echo no) mock-errors=$([ -s "$TMP/mock-errors.log" ] && echo yes || echo no)"; fi
 export CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 export _CF_STUB_SERVE=''
 
 # ================= Q4-6: restart loop tries every unit; upa retry restarts =================
@@ -318,7 +439,19 @@ make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
 make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
 rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)"
 export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
-export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+# B-4 arbitration: the 'fake' sha mode is GONE here. It made every
+# file hash to the same value, so the installed 2026.10.2 fixture was
+# misidentified as 2026.11.2 and upa took the already-current branch
+# (no upgrade, no restarts) -- the 6b/6b2 failures were a fixture
+# artifact, not a product defect. Real digests + dual overrides make
+# the upgrade path genuinely run: the pin digest is the installed
+# fixture's real sha, the 2026.11.2 override is the staged fixture's
+# real sha.
+_installed_102_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+_staged_112_sha=$(command sha256sum "$TMP/fixture-2026.11.2" | awk '{print $1}')
+export CLOUDFLARED_SHA256_AMD64="$_installed_102_sha"
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_staged_112_sha"
+export _CF_SHA_MODE='real'
 : > "$RESTART_LOG"; : > "$MSG_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
 if [[ "$_rc" == 0 ]] && grep -q "restart argo-vmess" "$RESTART_LOG" && grep -q "restart argo-vless" "$RESTART_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6b fresh upa records the failed vmess restart as pending";
@@ -331,6 +464,10 @@ else bad "Q4-6b2 upa retry: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") pen
 : > "$RESTART_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
 export _CF_SHA_MODE='real' _CF_STUB_SERVE=''
+# Restore the dummy digests the later fake-sha tests rely on (their
+# fake value 56f133... must equal the trusted 2026.11.2 digest).
+export CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 if [[ "$_rc" == 0 && ! -s "$RESTART_LOG" ]]; then ok "Q4-6b3 upa with nothing pending restarts nothing";
 else bad "Q4-6b3 upa with nothing pending: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG")"; fi
 export _CF_FAIL_RESTART=''
@@ -552,30 +689,62 @@ export _RM_FAIL_PATHS=''
 if [[ "$_rc" == 1 && -x "$ABOX_CF_BIN" && -e "$ABOX_CF_VERSION_FILE" && ! -s "$ABOX_CF_VERSION_FILE" ]]; then ok "Q4-2r6 empty target is restored as an empty file when binary removal fails";
 else bad "Q4-2r6 empty target after failed binary removal: rc=$_rc bin=$([ -x "$ABOX_CF_BIN" ] && echo present || echo gone) target=$([ -e "$ABOX_CF_VERSION_FILE" ] && echo present || echo gone) size=$([ -e "$ABOX_CF_VERSION_FILE" ] && wc -c < "$ABOX_CF_VERSION_FILE" || echo none)"; fi
 rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_BIN" "$ABOX_CF_OWNED_FILE"
-# digest must NOT restart the tunnels (version-string match alone must
-# not authorize restarts of unverified bytes) -- and must FAIL visibly
+# B-4 arbitration: the OLD scenario (identified by an executed
+# --version, digest mismatch in the gate) is unreachable under digest
+# identification -- a binary whose digest mismatches is never
+# identified as current in the first place. The reachable form is a
+# TOCTOU: the bytes change between identification and the gate. The
+# stateful 'swap-after' stub returns the trusted digest on the FIRST
+# hash of the installed binary (identification succeeds, the
+# already-current branch is entered) and a different digest
+# afterwards, so the gate sees the mismatch and must fail visibly
 # (rc 1), not report "current" success. A pending restart must exist
 # for the gate to be reached.
 make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
 printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
 printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
-export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='real'
+_installed_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+_staged102_sha=$(command sha256sum "$TMP/fixture-2026.10.2" | awk '{print $1}')
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_installed_sha"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='swap-after' _CF_SHA_VALUE="$_installed_sha" _CF_SHA_VALUE2="$_staged102_sha"
+rm -f "$TMP/sha-count"; export _CF_SHA_COUNT="$TMP/sha-count"
 : > "$RESTART_LOG"; : > "$MSG_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
-if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'does not match its trusted digest' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6r1 upa retry with digest mismatch skips restarts, fails visibly (rc 1), and keeps the pending record";
-else bad "Q4-6r1 upa retry with digest mismatch: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") warned=$(grep -q 'does not match its trusted digest' "$MSG_LOG" && echo yes || echo no) pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone)"; fi
+_count_after=$(cat "$TMP/sha-count" 2>/dev/null || echo 0)
+export _CF_SHA_MODE='real' _CF_SHA_COUNT='' _CF_SHA_VALUE='' _CF_SHA_VALUE2=''
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+# FU-Q3-2: the second digest is what 6r1 is FOR: it must be a
+# well-formed hex digest and DIFFERENT from the first one (an all-
+# zeros VALUE2, or a counter that never advanced, both used to pass
+# 6r1 as a "mismatch"). The count file must show at least two hashes
+# of the installed binary during the run.
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'does not match its trusted digest' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]] && [[ "$_staged102_sha" =~ ^[0-9a-f]{64}$ && "$_staged102_sha" != "$_installed_sha" ]] && (( _count_after >= 2 )); then ok "Q4-6r1 upa retry with digest mismatch skips restarts, fails visibly (rc 1), and keeps the pending record (second digest well-formed and different, installed binary hashed $_count_after times)";
+else bad "Q4-6r1 upa retry with digest mismatch: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") warned=$(grep -q 'does not match its trusted digest' "$MSG_LOG" && echo yes || echo no) pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone) second-well-formed=$([[ "$_staged102_sha" =~ ^[0-9a-f]{64}$ ]] && echo yes || echo no) second-differs=$([ "$_staged102_sha" != "$_installed_sha" ] && echo yes || echo no) hash-count=$_count_after"; fi
 rm -f "$(_cf_restart_pending_path)"
 # Q4-6r3: a pending restart for a version with NO trusted digest at
 # all must also be refused (rc 1), not restarted on the version
 # string alone.
-make_fake_bin "$ABOX_CF_BIN" '2026.12.1'
-printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+# B-4 arbitration: the OLD scenario (refused IN the gate) is
+# unreachable -- a version with no trusted digest can never be
+# identified as current, so upa never reaches the gate for it. The
+# reachable behaviour is the refusal at the digest LOOKUP: the
+# unidentified binary is reported loudly, then the update dies for
+# want of a trusted digest for the latest version
+# (cf_no_trusted_sha), before any restart or target commit. The
+# pending record and the target are both kept.
+make_fake_bin "$ABOX_CF_BIN" '2026.12.0'
+# FU-Q3-5: the initial target must be a value the product would
+# actually have written (2026.12.0 is a real release and differs from
+# the latest 2026.12.1); with the old 2026.12.1 start, a republish of
+# 2026.12.1 by the product was indistinguishable from "nothing was
+# written".
+printf '%s\n' '2026.12.0' > "$ABOX_CF_VERSION_FILE"
 printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
 export _CF_STUB_LATEST='2026.12.1' _CF_SHA_MODE='real'
 : > "$RESTART_LOG"; : > "$MSG_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
-if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6r3 upa retry with no trusted digest refuses the restart (rc 1) and keeps the pending record";
-else bad "Q4-6r3 upa retry with no trusted digest: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") warned=$(grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && echo yes || echo no) pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone)"; fi
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'No trusted SHA-256 digest exists for version 2026.12.1' "$MSG_LOG" && grep -q 'could not be authenticated' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]] && [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.0' ]]; then ok "Q4-6r3 upa with no trusted digest for the latest version dies at the digest lookup (rc 1), no restarts, pending and target kept";
+else bad "Q4-6r3 upa with no trusted digest: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") no-digest=$(grep -q 'No trusted SHA-256 digest exists for version 2026.12.1' "$MSG_LOG" && echo yes || echo no) warned=$(grep -q 'could not be authenticated' "$MSG_LOG" && echo yes || echo no) pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone) target=[$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)]"; fi
 rm -f "$(_cf_restart_pending_path)"
 export _CF_STUB_LATEST='2026.11.2'
 # Q4-6r2: a unit that FAILED mid-restart stays restart-eligible on retry
@@ -636,7 +805,40 @@ else bad "Q4-10r3 install lying sha: rc=$_rc bin=$([ -e "$ABOX_CF_BIN" ] && echo
 eval "$(declare -f install_file_atomically | sed '1s/^install_file_atomically/_install_file_atomically_real/')"
 # Fail ONLY atomic publishes of the pending-restart record while the flag
 # is set -- the target commit uses the same helper and must not fail.
-install_file_atomically() { if [[ -n "${_CF_FAIL_INSTALL_ATOMIC:-}" && "${2:-}" == *'.abox-cf-restart-pending' ]]; then return 1; fi; _install_file_atomically_real "$@"; }
+# Counting failure (Q4-6r8b): fail only the Nth pending-record publish
+# while _CF_FAIL_INSTALL_ATOMIC_AFTER is set, so the earlier saves run.
+# The counter is a file: upa runs inside a subshell, so a shell
+# variable would not survive across the calls the test must observe.
+install_file_atomically() {
+    if [[ -n "${_CF_FAIL_INSTALL_ATOMIC:-}" && "${2:-}" == *'.abox-cf-restart-pending' ]]; then return 1; fi
+    if [[ -n "${_CF_FAIL_INSTALL_ATOMIC_AFTER:-}" && "${2:-}" == *'.abox-cf-restart-pending' ]]; then
+        # FU-Q3-6: the contract is a SINGLE injected failure, so the
+        # comparison is == (the old >= failed the 4th publish too,
+        # had there been one). The counter is load-bearing, so a
+        # missing or unreadable count path is an explicit FIXTURE
+        # ERROR (stderr + rc 2), never a silent reset to "always the
+        # first publish". Every pending publish attempt is recorded
+        # in the shared event log for the 6r8b order assertion.
+        if [[ -z "${_CF_INSTALL_COUNT:-}" ]]; then printf 'FIXTURE-ERROR: _CF_FAIL_INSTALL_ATOMIC_AFTER requires _CF_INSTALL_COUNT to be set\n' >&2; return 2; fi
+        local _c=0
+        if [[ -e "$_CF_INSTALL_COUNT" ]]; then
+            _c=$(cat "$_CF_INSTALL_COUNT" 2>/dev/null) || { printf 'FIXTURE-ERROR: cannot read _CF_INSTALL_COUNT=%s\n' "$_CF_INSTALL_COUNT" >&2; return 2; }
+            [[ "$_c" =~ ^[0-9]+$ ]] || { printf 'FIXTURE-ERROR: _CF_INSTALL_COUNT holds non-numeric content\n' >&2; return 2; }
+        fi
+        _c=$((_c + 1))
+        printf '%s' "$_c" > "$_CF_INSTALL_COUNT" 2>/dev/null || { printf 'FIXTURE-ERROR: cannot write _CF_INSTALL_COUNT=%s\n' "$_CF_INSTALL_COUNT" >&2; return 2; }
+        printf 'publish-pending %s\n' "$_c" >> "$TMP/cf-events.log"
+        if (( _c == _CF_FAIL_INSTALL_ATOMIC_AFTER )); then return 1; fi
+    fi
+    _install_file_atomically_real "$@"
+}
+# FU-Q3-6: record the binary swap in the same event log, so 6r8b can
+# assert publish-1 < swap < publish-2 < restart < publish-3.
+eval "$(declare -f install_binary_atomically | sed '1s/^install_binary_atomically/_install_binary_atomically_real/')"
+# FU2-Q3-4: log the swap only AFTER the real call succeeds, and pass
+# its return code through -- the old wrapper logged at entry, so the
+# log proved the call was attempted, not that the binary was swapped.
+install_binary_atomically() { _install_binary_atomically_real "$@" || return $?; printf 'swap\n' >> "$TMP/cf-events.log"; }
 wc() { if [[ -n "${_CF_WC_LIE:-}" ]]; then printf '10\n'; return 0; fi; command wc "$@"; }
 # Q4-9f: an over-1-KiB but GRAMMATICALLY VALID version must be refused.
 # The wc lie makes the size check observe a small file while od reads
@@ -714,20 +916,124 @@ _r7_rec='gone'; [[ -e "$(_cf_restart_pending_path)" ]] && _r7_rec=$(cat "$(_cf_r
 if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" && "$_r7_rec" == 'argo-vmess;not-a-unit;' ]]; then ok "Q4-6r7 unknown name in the pending record is refused (rc 1), no restarts, record kept";
 else bad "Q4-6r7 unknown pending name: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") record=[$_r7_rec]"; fi
 rm -f "$(_cf_restart_pending_path)"
-# Q4-6r8: a fresh upa whose restart fails AND whose pending save fails
-# must fail visibly (rc 1) -- losing the only retry record while
-# returning 0 is not equivalent to recording it.
+# Q4-6r8: a fresh upa whose PRE-STORE pending save fails must fail
+# visibly (rc 1) with the OLD binary still in place and NO restart
+# attempted. B-4 arbitration: the pre-store runs BEFORE the swap, so
+# a failing save refuses the update before any binary is replaced --
+# the old test's "restart attempted" expectation belonged to the
+# post-restart save failure, which is now Q4-6r8b below. The target
+# commit precedes the pre-store, so the new target IS recorded (the
+# next run resumes toward it). Real digests + dual overrides here too
+# (same 'fake'-sha removal as Q4-6b: the fake mode misidentified the
+# installed 2026.10.2 as 2026.11.2 and the upgrade never ran).
 make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
 make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
 rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)"
+_installed_102_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+_staged_112_sha=$(command sha256sum "$TMP/fixture-2026.11.2" | awk '{print $1}')
+export CLOUDFLARED_SHA256_AMD64="$_installed_102_sha"
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_staged_112_sha"
 export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
-export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' _CF_FAIL_INSTALL_ATOMIC=1
+export _CF_SHA_MODE='real' _CF_FAIL_INSTALL_ATOMIC=1
 : > "$RESTART_LOG"; : > "$MSG_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
 export _CF_SHA_MODE='real' _CF_STUB_SERVE='' _CF_FAIL_INSTALL_ATOMIC=''
-if [[ "$_rc" == 1 ]] && grep -q "restart argo-vmess" "$RESTART_LOG"; then ok "Q4-6r8 fresh upa with a failed restart and a failed pending save fails visibly (rc 1)";
-else bad "Q4-6r8 fresh upa save failure: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG")"; fi
+export CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+_installed_after=$(command sha256sum "$ABOX_CF_BIN" 2>/dev/null | awk '{print $1}')
+if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" && ! -e "$(_cf_restart_pending_path)" ]] && grep -q 'could not be saved' "$MSG_LOG" && [[ "$_installed_after" == "$_installed_102_sha" ]] && [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]]; then ok "Q4-6r8 pre-store save failure fails visibly (rc 1), old binary intact, no restart, no pending record, new target recorded";
+else bad "Q4-6r8 pre-store save failure: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") pending=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo gone) old-bin-intact=$([ "$_installed_after" == "$_installed_102_sha" ] && echo yes || echo no) target=[$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)]"; fi
 rm -f "$(_cf_restart_pending_path)"
+export _CF_FAIL_RESTART=''
+# Q4-6r8b: the POST-RESTART save failure. The counting wrapper fails
+# only the 3rd pending-record publish: 1 = pre-store (before the
+# swap), 2 = post-swap pre-record (best-effort), 3 = post-restart
+# save (strict). The upgrade and the restarts happen, the final save
+# fails, and the pre-recorded SUPERSET record (all four units)
+# survives -- the next upa retries at most that superset.
+make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
+make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
+rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)" "$TMP/install-count"
+_installed_102_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+_staged_112_sha=$(command sha256sum "$TMP/fixture-2026.11.2" | awk '{print $1}')
+export CLOUDFLARED_SHA256_AMD64="$_installed_102_sha"
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_staged_112_sha"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
+export _CF_SHA_MODE='real' _CF_FAIL_INSTALL_ATOMIC_AFTER=3 _CF_INSTALL_COUNT="$TMP/install-count"
+: > "$RESTART_LOG"; : > "$MSG_LOG"; : > "$TMP/cf-events.log"
+# FU2-Q3-4: check the log truncation succeeded before the round --
+# the event log must be a regular empty file, or a stale event from
+# an earlier round would pollute this round's sequence check.
+if [[ -f "$TMP/cf-events.log" && ! -s "$TMP/cf-events.log" ]]; then :; else bad "Q4-6r8b event-log truncation failed (log is not a regular empty file)"; fi
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
+export _CF_SHA_MODE='real' _CF_STUB_SERVE='' _CF_FAIL_INSTALL_ATOMIC_AFTER=''
+export CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+# FU-Q3-8: the pending record is a SET of units, not an ordered
+# string: compare the sorted lines against the expected set, keeping
+# line boundaries and duplicates -- FU2-Q3-6: the old `sort -u` made
+# a duplicated unit (5 lines) compare EQUAL to the exact 4-unit set,
+# and a single space-joined line compare EQUAL to four records.
+# The record must hold EXACTLY four lines, sorted without dedup.
+mapfile -t _pending_lines_6r8b < "$(_cf_restart_pending_path)" 2>/dev/null || _pending_lines_6r8b=()
+_pending_sorted_6r8b=$(printf '%s\n' "${_pending_lines_6r8b[@]}" | LC_ALL=C sort | tr '\n' ' ')
+_count_6r8b=$(cat "$TMP/install-count" 2>/dev/null || echo 0)
+_installed_digest_6r8b=$(command sha256sum "$ABOX_CF_BIN" 2>/dev/null | awk '{print $1}')
+if [[ "$_rc" == 1 ]] && grep -q "restart argo-vmess" "$RESTART_LOG" && [[ "${#_pending_lines_6r8b[@]}" == 4 ]] && [[ "$_pending_sorted_6r8b" == 'abox-wallos-cftunnel argo argo-vless argo-vmess ' ]] && [[ "$_count_6r8b" == 3 ]] && [[ "$_installed_digest_6r8b" == "$_staged_112_sha" ]]; then ok "Q4-6r8b post-restart save failure fails visibly (rc 1) with the pre-recorded 4-unit superset record surviving (exactly four lines, exact unit set, installed digest matches staged)";
+else bad "Q4-6r8b post-restart save failure: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") pending-lines=${#_pending_lines_6r8b[@]} pending-set=[$_pending_sorted_6r8b] saves=$_count_6r8b installed-digest=$_installed_digest_6r8b staged-digest=$_staged_112_sha"; fi
+# FU-Q3-6: the event log must show the real sequence: the pre-store
+# publish (1) happens BEFORE the binary swap, the post-swap
+# pre-record (2) after it, the restarts after that, and the final
+# strict save (3) last.
+# FU2-Q3-4: assert the COMPLETE event sequence, not just first
+# occurrences -- the old check passed [p1,swap,p2,restart,p3,
+# restart,swap] (a late restart and an extra swap invisible).
+# The sequence must be exactly: publish-pending 1, ONE swap,
+# publish-pending 2, one or more restart lines, publish-pending 3.
+_ev_6r8b=$(tr '\n' ' ' < "$TMP/cf-events.log")
+mapfile -t _ev_lines_6r8b < "$TMP/cf-events.log"
+_ev_ok_6r8b=0
+if (( ${#_ev_lines_6r8b[@]} >= 5 )) && [[ "${_ev_lines_6r8b[0]}" == 'publish-pending 1' && "${_ev_lines_6r8b[1]}" == 'swap' && "${_ev_lines_6r8b[2]}" == 'publish-pending 2' ]]; then
+    _ev_last_6r8b=$(( ${#_ev_lines_6r8b[@]} - 1 ))
+    if [[ "${_ev_lines_6r8b[$_ev_last_6r8b]}" == 'publish-pending 3' && "$(grep -c '^swap$' "$TMP/cf-events.log")" == 1 ]]; then
+        _ev_ok_6r8b=1
+        for (( _ev_i_6r8b=3; _ev_i_6r8b<_ev_last_6r8b; _ev_i_6r8b++ )); do
+            [[ "${_ev_lines_6r8b[$_ev_i_6r8b]}" == restart\ * ]] || _ev_ok_6r8b=0
+        done
+    fi
+fi
+if (( _ev_ok_6r8b == 1 )); then ok "Q4-6r8b event order: exactly [publish-pending 1, swap, publish-pending 2, restart(s), publish-pending 3] with one swap (events=[$_ev_6r8b])";
+else bad "Q4-6r8b event order: expected exactly publish-pending 1 < swap < publish-pending 2 < restart(s) < publish-pending 3 with one swap, got events=[$_ev_6r8b]"; fi
+# FU-Q3-7: retry the upgrade with the pending record kept, the real
+# digest override restored, and all faults off. The retry must
+# actually restart (non-empty restart set), only units in the kept
+# record, and clear the pending record on success. (p37b form.)
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_staged_112_sha"
+export _CF_FAIL_RESTART='' _CF_SHA_MODE='real' _CF_STUB_SERVE=''
+# FU2-Q3-5: the kept set is read BEFORE the retry clears the record.
+_kept_6r8b=$(LC_ALL=C sort -u "$(_cf_restart_pending_path)" 2>/dev/null | tr '\n' ' ')
+: > "$RESTART_LOG"
+( argo_update_cloudflared ) >/dev/null 2>&1; _rc2_6r8b=$?
+_pending_after_retry_6r8b=$([ -e "$(_cf_restart_pending_path)" ] && echo kept || echo cleared)
+_retried_6r8b=$(tr '\n' ' ' < "$RESTART_LOG")
+# FU2-Q3-5: the systemctl stub records every restart call's unit
+# operands, so the check compares the ACTUAL restarted-unit SET
+# (non-empty) against the kept record -- the old check required
+# every log line to be a single-unit call, so a batch restart of
+# exactly the kept units (`systemctl restart argo-vmess argo-vless`)
+# failed it although it restarts the right set. Single-unit form is
+# NOT a contract here; what matters is that every restarted unit is
+# in the kept record (the retry restarts the ACTIVE subset of the
+# pre-recorded superset) and the set is non-empty.
+_actual_6r8b=$(grep '^systemctl restart ' "$RESTART_LOG" 2>/dev/null | sed 's/^systemctl restart //' | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort -u | tr '\n' ' ')
+_actual_subset_6r8b=1
+for _u_6r8b in $_actual_6r8b; do
+    case " $_kept_6r8b " in *" $_u_6r8b "*) : ;; *) _actual_subset_6r8b=0 ;; esac
+done
+if [[ "$_rc2_6r8b" == 0 && -n "$_actual_6r8b" && "$_actual_subset_6r8b" == 1 && "$_pending_after_retry_6r8b" == 'cleared' ]]; then ok "Q4-6r8b-retry upa retry with the kept record and real digest restarts a non-empty subset of the kept unit set ([$_retried_6r8b]) and clears the pending record";
+else bad "Q4-6r8b-retry upa retry: rc=$_rc2_6r8b restarts=[$_retried_6r8b] actual-set=[$_actual_6r8b] kept-set=[$_kept_6r8b] pending=$_pending_after_retry_6r8b"; fi
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
+rm -f "$(_cf_restart_pending_path)" "$TMP/install-count"
 export _CF_FAIL_RESTART=''
 # Q4-6r9: same, on the retry branch -- a failing restart whose save
 # fails must fail visibly instead of returning 0 with the record lost.
@@ -766,13 +1072,23 @@ else bad "Q4-6r11 failed owned-binary removal: rc=$_rc pending=[$(cat "$(_cf_res
 rm -f "$ABOX_CF_VERSION_FILE" "$ABOX_CF_BIN" "$ABOX_CF_OWNED_FILE" "$(_cf_restart_pending_path)"
 # Q4-6r12: a hash-command failure in the pending gate is "cannot be
 # verified", not "mismatch" -- the bytes were never authenticated.
+# B-4 arbitration: the OLD scenario (a hash failure on the FIRST
+# hash -- identification itself fails) never reaches the gate, so it
+# cannot test the gate's 'unavailable' handling. The reachable form
+# is a TOCTOU: identification succeeds, the gate's re-hash fails.
+# The stateful 'fail-after' stub returns the trusted digest on the
+# first hash of the installed binary and fails afterwards.
 make_fake_bin "$ABOX_CF_BIN" '2026.11.2'
 printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
 printf '%s\n' 'argo-vmess' > "$(_cf_restart_pending_path)"
-export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='fail'
+_installed_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_installed_sha"
+export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='' _CF_SHA_MODE='fail-after' _CF_SHA_VALUE="$_installed_sha"
+rm -f "$TMP/sha-count"; export _CF_SHA_COUNT="$TMP/sha-count"
 : > "$RESTART_LOG"; : > "$MSG_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
-export _CF_SHA_MODE='real'
+export _CF_SHA_MODE='real' _CF_SHA_COUNT='' _CF_SHA_VALUE=''
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 if [[ "$_rc" == 1 && ! -s "$RESTART_LOG" ]] && grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && [[ "$(cat "$(_cf_restart_pending_path)" 2>/dev/null)" == 'argo-vmess' ]]; then ok "Q4-6r12 hash failure in the pending gate reports unverified (rc 1), no restarts, record kept";
 else bad "Q4-6r12 hash failure in the pending gate: rc=$_rc restarts=$(tr '\n' ';' < "$RESTART_LOG") unverified=$(grep -q 'cannot be verified against the trusted table' "$MSG_LOG" && echo yes || echo no) mismatch=$(grep -q 'does not match its trusted digest' "$MSG_LOG" && echo yes || echo no)"; fi
 rm -f "$(_cf_restart_pending_path)"
@@ -783,11 +1099,20 @@ rm -f "$(_cf_restart_pending_path)"
 make_fake_bin "$ABOX_CF_BIN" '2026.10.2'
 make_fake_bin "$TMP/fixture-2026.11.2" '2026.11.2'
 rm -f "$ABOX_CF_VERSION_FILE" "$(_cf_restart_pending_path)" "$TMP/pending-at-restart.txt"
+# B-4 arbitration: same 'fake'-sha removal as Q4-6b -- with the fake
+# mode the installed 2026.10.2 fixture misidentified as 2026.11.2
+# and the upgrade never ran, so nothing was ever pre-recorded.
+_installed_102_sha=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
+_staged_112_sha=$(command sha256sum "$TMP/fixture-2026.11.2" | awk '{print $1}')
+export CLOUDFLARED_SHA256_AMD64="$_installed_102_sha"
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_staged_112_sha"
 export _CF_STUB_LATEST='2026.11.2' _CF_FAIL_RESTART='argo-vmess' _CF_STUB_SERVE="$TMP/fixture-2026.11.2"
-export _CF_SHA_MODE='fake' _CF_SHA_VALUE='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' _CF_CAPTURE_PENDING="$TMP/pending-at-restart.txt"
+export _CF_SHA_MODE='real' _CF_CAPTURE_PENDING="$TMP/pending-at-restart.txt"
 : > "$RESTART_LOG"
 ( argo_update_cloudflared ) >/dev/null 2>&1; _rc=$?
 export _CF_SHA_MODE='real' _CF_STUB_SERVE='' _CF_FAIL_RESTART='' _CF_CAPTURE_PENDING=''
+export CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+export CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 _cap=$(cat "$TMP/pending-at-restart.txt" 2>/dev/null | tr '\n' ' ')
 if [[ "$_rc" == 0 ]] && [[ "$_cap" == *'argo-vmess'* && "$_cap" == *'argo-vless'* && "$_cap" == *'argo '* && "$_cap" == *'abox-wallos-cftunnel'* ]]; then ok "Q4-6r13 fresh upa pre-records all managed units before the first restart";
 else bad "Q4-6r13 pre-record at first restart: rc=$_rc captured=[$_cap]"; fi

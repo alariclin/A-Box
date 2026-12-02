@@ -232,7 +232,16 @@ iptables-restore() {
         rollback-ok)
             (( _has_test == 1 )) && return 0
             (( _has_noflush == 1 )) && return 1
-            _mock_restore_apply "$_in" replace; return 0 ;;
+            _mock_restore_apply "$_in" replace
+            # RES-LEG1 (P0-3c): a concurrent rule added after the
+            # flush's table processing survives the flush. Fires
+            # once per mock dir (a second flush apply must not
+            # re-add it and mask a wipe).
+            if [[ "${INJECT_F2_AFTER_FLUSH:-0}" == 1 && ! -e "$MOCK_DIR/.f2-after-flush-fired" ]]; then
+                : > "$MOCK_DIR/.f2-after-flush-fired"
+                printf -- '-A INPUT -s 192.0.2.2 -j ACCEPT -m comment --comment "F2"\n' >> "$MOCK_DIR/filter.txt"
+            fi
+            return 0 ;;
         rollback-partial)
             # M3-P0-2 (20261130): a failed flush-restore that already
             # committed the tables (iptables-restore is not atomic
@@ -242,7 +251,16 @@ iptables-restore() {
             # restore-fail.
             (( _has_test == 1 )) && return 0
             (( _has_noflush == 1 )) && return 1
-            _mock_restore_apply "$_in" replace; return 1 ;;
+            _mock_restore_apply "$_in" replace
+            # RES-LEG1 (P0-3d): a concurrent rule added after a
+            # failed first flush attempt, before the retry. Fires
+            # once per mock dir: the retry (attempt 2) must wipe
+            # it on the baseline, proving the retry ran unguarded.
+            if [[ "${INJECT_F2_AFTER_FAIL:-0}" == 1 && ! -e "$MOCK_DIR/.f2-after-fail-fired" ]]; then
+                : > "$MOCK_DIR/.f2-after-fail-fired"
+                printf -- '-A INPUT -s 192.0.2.2 -j ACCEPT -m comment --comment "F2"\n' >> "$MOCK_DIR/filter.txt"
+            fi
+            return 1 ;;
         *) # happy: --test ok; --noflush appends; flush replaces
             (( _has_test == 1 )) && return 0
             if (( _has_noflush == 1 )); then _mock_restore_apply "$_in" append; else _mock_restore_apply "$_in" replace; fi
@@ -846,6 +864,185 @@ _rc=$(run_gen "$GEN18B/firewall_restore.sh")
 unset -f grep
 ok_rc 'P1-18b binary present, query failed, no usable IPv6: exit 1' 1 "$_rc"
 ok_str 'P1-18b failure says the v6 state could not be verified' "$T/gen-out.txt" 'could not be verified'
+ABOX_DIR="$T/ddr"
+
+echo '=== P0-1c (RES-LEG1 follow-up): the clamp exclusion must be anchored, not a substring ==='
+# A foreign rule whose comment merely CONTAINS the clamp token
+# ("A-Box-restore-clamp-stale") is a real terminal rule: the
+# substring skip in reorder_plain_accepts ignored it, so the
+# managed ACCEPT was never moved before it. The anchored form
+# (same as _fw_restore_leg's _clamp_re) counts it as terminal.
+: > "$MOCK_DIR/calls.log"
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -j DROP -m comment --comment "A-Box-restore-clamp"
+-A INPUT -m comment --comment "A-Box-restore-clamp-stale" -j DROP
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp" -j ACCEPT
+EOF
+reorder_plain_accepts iptables > "$T/p01c.out" 2>&1; _rc=$?
+ok_rc 'P0-1c reorder_plain_accepts rc' 0 "$_rc"
+_iptables_do iptables -D INPUT -j DROP -m comment --comment "A-Box-restore-clamp" >/dev/null 2>&1
+cp -- "$MOCK_DIR/filter.txt" "$T/p01c-final.txt"
+_accept_ln=$(grep -n 'A-Box-443-tcp.*-j ACCEPT' "$T/p01c-final.txt" | cut -d: -f1)
+_stale_ln=$(grep -n 'A-Box-restore-clamp-stale' "$T/p01c-final.txt" | cut -d: -f1)
+echo "accept_line=$_accept_ln stale_drop_line=$_stale_ln"
+if [[ -n "$_accept_ln" && -n "$_stale_ln" && "$_accept_ln" -lt "$_stale_ln" ]]; then
+    PASS=$((PASS+1)); echo 'PASS: P0-1c ACCEPT moves before the foreign DROP whose comment merely mentions the clamp token'
+else
+    FAIL=$((FAIL+1)); echo 'FAIL: P0-1c ACCEPT stayed after the clamp-mentioning foreign DROP (treated as the clamp itself)'
+fi
+ok_str 'P0-1c insert at terminal_idx=2 (the foreign DROP, not the clamp)' "$MOCK_DIR/calls.log" '-I INPUT 2 -p tcp -m tcp --dport 443'
+
+echo '=== P0-1d (RES-LEG1 follow-up): _fw_foreign_rules must not hide a clamp-mentioning foreign rule ==='
+cat > "$T/ff-clamp.txt" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -j DROP -m comment --comment "A-Box-restore-clamp"
+-A INPUT -m comment --comment "A-Box-restore-clamp-stale" -j DROP
+COMMIT
+EOF
+if _fw_foreign_rules "$T/ff-clamp.txt" 2>/dev/null | grep -Fq 'A-Box-restore-clamp-stale'; then PASS=$((PASS+1)); echo 'PASS: P0-1d the clamp-mentioning foreign rule IS foreign to _fw_foreign_rules';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-1d the clamp-mentioning foreign rule was hidden by the substring exclusion'; fi
+if _fw_foreign_rules "$T/ff-clamp.txt" 2>/dev/null | grep -Fq -- '-A INPUT -j DROP -m comment --comment "A-Box-restore-clamp"'; then FAIL=$((FAIL+1)); echo 'FAIL: P0-1d control: the real clamp line was listed as foreign';
+else PASS=$((PASS+1)); echo 'PASS: P0-1d control: the real clamp line is still excluded'; fi
+
+echo '=== P0-1e (RES-LEG1 item 6 extension): the reorder ACCEPT regex must not match a foreign maintenance note ==='
+# A foreign ACCEPT whose comment starts with an owned tag plus
+# extra words ("A-Box-444-tcp maintenance note") is not a managed
+# rule. The loose `"?([[:space:]]|$)` tail let the space after
+# the tag satisfy the terminator, so reorder_plain_accepts moved
+# it before the terminal DROP (fail-open). Same tightening as
+# snapshot_owned / _fw_foreign_rules / clean_chain.
+: > "$MOCK_DIR/calls.log"
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -j DROP
+-A INPUT -p tcp -m tcp --dport 444 -m comment --comment "A-Box-444-tcp maintenance note" -j ACCEPT
+EOF
+reorder_plain_accepts iptables > "$T/p01e.out" 2>&1; _rc=$?
+ok_rc 'P0-1e reorder_plain_accepts rc' 0 "$_rc"
+_accept_ln=$(grep -n 'A-Box-444-tcp maintenance note' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+_drop_ln=$(grep -n '^-A INPUT -j DROP$' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+echo "note_accept_line=$_accept_ln drop_line=$_drop_ln"
+if [[ -n "$_accept_ln" && -n "$_drop_ln" && "$_accept_ln" -gt "$_drop_ln" ]]; then
+    PASS=$((PASS+1)); echo 'PASS: P0-1e foreign maintenance-note ACCEPT stays after the terminal DROP (not moved)'
+else
+    FAIL=$((FAIL+1)); echo 'FAIL: P0-1e foreign maintenance-note ACCEPT was moved before the terminal DROP'
+fi
+ok_not_str 'P0-1e no insert at terminal_idx=1 for the foreign note ACCEPT' "$MOCK_DIR/calls.log" '-I INPUT 1 -p tcp -m tcp --dport 444'
+
+echo '=== P0-1f/g (RES-LEG1 item 6): reorder_one / reorder_policy must not treat a maintenance-note DROP as owned ==='
+# (f) scan case: ONLY a foreign DROP whose comment starts with an
+# owned DROP tag plus extra words. The loose DROP-pair scan
+# dispatched reorder_one for it, and the loose wl/drop_re then
+# classified it as a target, so the rebuild deleted it.
+: > "$SPY"
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP maintenance note" -j DROP
+EOF
+reorder_policy iptables WL DROP > "$T/p01f.out" 2>&1; _rc=$?
+ok_rc 'P0-1f reorder_policy rc' 0 "$_rc"
+if grep -Fq 'A-Box-443-tcp-DROP maintenance note' "$MOCK_DIR/filter.txt"; then PASS=$((PASS+1)); echo 'PASS: P0-1f foreign maintenance-note DROP survives reorder_policy';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-1f foreign maintenance-note DROP was deleted as an owned rule'; fi
+command rm -f -- /run/A-Box-firewall-reorder.lock 2>/dev/null
+# (g) classify case: a genuine misordered WL/DROP pair for 443 plus
+# a foreign maintenance-note DROP for the same port. The pair must
+# still be reordered (WL before DROP) while the foreign note rule
+# is preserved as foreign by the rebuild.
+: > "$SPY"
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT
+-A INPUT -p tcp -m tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP maintenance note" -j DROP
+EOF
+reorder_policy iptables WL DROP > "$T/p01g.out" 2>&1; _rc=$?
+ok_rc 'P0-1g reorder_policy rc' 0 "$_rc"
+cp -- "$MOCK_DIR/filter.txt" "$T/p01g-final.txt"
+echo 'P0-1g final chain:'; cat "$MOCK_DIR/filter.txt"
+if grep -Fq 'A-Box-443-tcp-DROP maintenance note' "$MOCK_DIR/filter.txt"; then PASS=$((PASS+1)); echo 'PASS: P0-1g foreign maintenance-note DROP survives the pair rebuild';
+else FAIL=$((FAIL+1)); echo 'FAIL: P0-1g foreign maintenance-note DROP was deleted by the pair rebuild'; fi
+_wl_ln=$(grep -n 'A-Box-443-tcp-WL' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+# The rebuilt DROP is unquoted in the mock chain (reorder strips
+# quotes when it re-inserts), so match the tag followed by -j DROP
+# -- not a closing quote. The note rule has extra words before -j.
+_dr_ln=$(grep -n 'A-Box-443-tcp-DROP -j DROP' "$MOCK_DIR/filter.txt" | cut -d: -f1)
+if [[ -n "$_wl_ln" && -n "$_dr_ln" && "$_wl_ln" -lt "$_dr_ln" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-1g control: genuine WL still moved before genuine DROP';
+else FAIL=$((FAIL+1)); echo "FAIL: P0-1g control: genuine pair not reordered (WL=$_wl_ln DROP=$_dr_ln)"; fi
+command rm -f -- /run/A-Box-firewall-reorder.lock 2>/dev/null
+
+echo '=== P0-3c (RES-LEG1 follow-up): a foreign rule that survives the flush must fail the rollback ==='
+# (c): the pre-flush comparison cannot cover the window between
+# the fresh save and the flush. A foreign rule added after the
+# flush (e.g. into an already-processed table) survives it, so a
+# successful flush must be verified AFTER it -- otherwise the leg
+# claims "backup restored" although live state moved under it.
+# Mock hook INJECT_F2_AFTER_FLUSH appends F2 after the flush apply.
+GEN03C="$T/gen03c"; ABOX_DIR="$GEN03C"
+write_abox_firewall_restore_script > "$T/p03c-render.out" 2>&1 || { fx_fail 'P0-3c render failed'; exit 1; }
+seed_owned_v4 "$GEN03C"
+mock_ipt_init "$T/mock03c"
+cat > "$MOCK_DIR/save-fixed.txt" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -s 192.0.2.1 -j ACCEPT -m comment --comment "F1"
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+COMMIT
+EOF
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -s 192.0.2.1 -j ACCEPT -m comment --comment "F1"
+EOF
+printf '0\n' > "$T/save-count"
+MOCK_MODE=rollback-ok; SAVE_COUNT_MODE=1; INJECT_F2=0; INJECT_F2_AFTER_FLUSH=1; INJECT_F2_AFTER_FAIL=0
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2 INJECT_F2_AFTER_FLUSH INJECT_F2_AFTER_FAIL
+_rc=$(run_gen "$GEN03C/firewall_restore.sh")
+ok_rc 'P0-3c generated script rc (1=leg failed)' 1 "$_rc"
+ok_str 'P0-3c hook fired: F2 is live after the flush' "$MOCK_DIR/filter.txt" 'F2'
+ok_not_str 'P0-3c rollback is NOT claimed successful' "$T/gen-out.txt" 'pre-delete backup restored'
+ok_str 'P0-3c failure reports the rollback changed during recovery' "$T/gen-out.txt" 'changed during rollback'
+ok_str 'P0-3c head clamp was re-inserted (rollback not claimed)' "$T/gen-out.txt" 're-inserted'
+if [[ "$(cat "$T/save-count")" == 3 ]]; then PASS=$((PASS+1)); echo 'PASS: P0-3c the leg re-saved live state after the flush (3 saves)';
+else FAIL=$((FAIL+1)); echo "FAIL: P0-3c save count=$(cat "$T/save-count"), expected 3 (backup + pre-flush + post-flush)"; fi
+ABOX_DIR="$T/ddr"
+
+echo '=== P0-3d (RES-LEG1 follow-up): the flush retry must re-compare before retrying ==='
+# (d): the first flush attempt may fail after a partial apply, and
+# the blind `-w` retry would then flush-restore over any foreign
+# rule added in between. Mock hook INJECT_F2_AFTER_FAIL appends F2
+# after a failed flush apply (rollback-partial), before the retry.
+GEN03D="$T/gen03d"; ABOX_DIR="$GEN03D"
+write_abox_firewall_restore_script > "$T/p03d-render.out" 2>&1 || { fx_fail 'P0-3d render failed'; exit 1; }
+seed_owned_v4 "$GEN03D"
+mock_ipt_init "$T/mock03d"
+cat > "$MOCK_DIR/save-fixed.txt" <<'EOF'
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -s 192.0.2.1 -j ACCEPT -m comment --comment "F1"
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+COMMIT
+EOF
+cat > "$MOCK_DIR/filter.txt" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -s 192.0.2.1 -j ACCEPT -m comment --comment "F1"
+EOF
+printf '0\n' > "$T/save-count"
+MOCK_MODE=rollback-partial; SAVE_COUNT_MODE=1; INJECT_F2=0; INJECT_F2_AFTER_FLUSH=0; INJECT_F2_AFTER_FAIL=1
+export MOCK_MODE SAVE_COUNT_MODE INJECT_F2 INJECT_F2_AFTER_FLUSH INJECT_F2_AFTER_FAIL
+_rc=$(run_gen "$GEN03D/firewall_restore.sh")
+ok_rc 'P0-3d generated script rc (1=leg failed)' 1 "$_rc"
+ok_str 'P0-3d concurrently added rule F2 was KEPT (retry refused)' "$MOCK_DIR/filter.txt" 'F2'
+ok_str 'P0-3d failure reports the retry was refused' "$T/gen-out.txt" 'refusing flush-restore retry'
+ok_str 'P0-3d head clamp was re-inserted' "$T/gen-out.txt" 're-inserted'
+if [[ "$(cat "$T/save-count")" == 3 ]]; then PASS=$((PASS+1)); echo 'PASS: P0-3d the leg re-saved live state before the retry (3 saves)';
+else FAIL=$((FAIL+1)); echo "FAIL: P0-3d save count=$(cat "$T/save-count"), expected 3 (backup + pre-flush + pre-retry)"; fi
+# P0-2b already covers the retry-still-works control
+# (rollback-partial, no injection: the retry runs, clamp re-inserted).
 ABOX_DIR="$T/ddr"
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

@@ -35,6 +35,15 @@ for _fn in clean_chain _fw_nat_guard _iptables_q _iptables_do _iptables_probe_w 
     source "$T/fn-$_fn.sh"
 done
 
+# v9 (residuals-20261202 leg2): the bare-AF exemption is gated on
+# `! host_has_usable_ipv6`, so this fixture's AF tests must run with
+# a host that has NO usable IPv6 -- otherwise the real helper (which
+# answers 0 on a host with IPv6, e.g. this sandbox) would close the
+# exemption and the two AF checks below would fail. The host state is
+# the test's premise, not its subject; the has-IPv6-must-refuse
+# direction is covered by fx-res2-g3-r214.sh (A1b).
+host_has_usable_ipv6() { return 1; }
+
 # ---- file-backed fake iptables/ip6tables ----
 # Env knobs: NAT_FAIL=1 makes `-t nat -S` fail; NAT_ERR is the exact
 # diagnostic on stderr; NAT_RC is its exit code (default 1).

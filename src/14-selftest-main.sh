@@ -953,6 +953,15 @@ PY_SELFTEST_TAR
     grep -Fq 'ip_preference_menu()' "$source_body_file" || { echo 'FAIL: IP preference menu missing'; failures=$((failures + 1)); }
     grep -Fq 'dns_menu()' "$source_body_file" || { echo 'FAIL: DNS menu missing'; failures=$((failures + 1)); }
     grep -Fq 'dns_auto_prefer()' "$source_body_file" || { echo 'FAIL: DNS auto benchmark missing'; failures=$((failures + 1)); }
+    # RES-LEG0: v4/v6 measured preference -- the paired-IPv6 probe and
+    # its per-language report must exist, and all three prefer paths
+    # must call the probe (a prefer function that never measures v6
+    # is the pre-fix shape).
+    grep -Fq 'dns_measure_v6_pair()' "$source_body_file" || { echo 'FAIL: DNS v6 pair measurement missing'; failures=$((failures + 1)); }
+    grep -Fq 'dns_report_v6_pair()' "$source_body_file" || { echo 'FAIL: DNS v6 pair report missing'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_probe_once' "$source_body_file" || { echo 'FAIL: plain DNS prefer does not measure its IPv6 pair'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_dot_probe_once' "$source_body_file" || { echo 'FAIL: DoT prefer does not measure its IPv6 pair'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_doh_probe_once' "$source_body_file" || { echo 'FAIL: DoH prefer does not measure its IPv6 endpoint'; failures=$((failures + 1)); }
     grep -Fq 'dns_enable_doh()' "$source_body_file" || { echo 'FAIL: DoH implementation missing'; failures=$((failures + 1)); }
     grep -Fq 'timezone_choose_from_list()' "$source_body_file" || { echo 'FAIL: numbered timezone selector missing'; failures=$((failures + 1)); }
     grep -Fq 'run_mirrored_test_script()' "$source_body_file" || { echo 'FAIL: test-script disaster fallback missing'; failures=$((failures + 1)); }

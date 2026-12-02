@@ -5094,10 +5094,10 @@ extract_abox_iptables_rules() {
         next
       }
       /^-A / {
-        base=($0 ~ /--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        wl=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        drop=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        hop=($0 ~ /--comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
+        base=($0 ~ /-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        wl=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        drop=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        hop=($0 ~ /-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
         owned=(base || wl || drop || hop)
         special=(wl || drop || hop)
         if ((mode=="all" && owned) || special) {
@@ -5135,15 +5135,90 @@ capture_abox_iptables_snapshot() {
 }
 
 restore_abox_iptables_snapshot() {
-    local snapshot="$1" family="${2:-4}" mode="${3:-all}" cmd tmp
+    local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
+    local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
+    local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
+    local _i=0 _j=0 _k=0 _pos=-1 _ins=0 _found=0 _seen=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
-    [[ "$family" == 6 ]] && cmd=ip6tables-restore || cmd=iptables-restore
+    if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
     tmp=$(mktemp) || return 1
     extract_abox_iptables_rules "$snapshot" "$mode" > "$tmp" || { rm -f "$tmp"; return 1; }
+    # GPT-B1 (residuals-20261202 gpt1): the old `iptables-restore -w
+    # --noflush` appended every missing rule to the END of its chain,
+    # so a restored ACCEPT landed after a DROP that the snapshot
+    # places after it, and the ACCEPT was shadowed while the restore
+    # reported success (the post-restore check only verified presence
+    # + count). Restore each missing rule at its snapshot position
+    # instead: walk the snapshot rules in order per (table, chain)
+    # against the live listing, and `iptables -I <chain> <n>` each
+    # missing rule directly after its nearest preceding snapshot rule
+    # already live (chain head when there is none). Rules already
+    # live are anchors, never duplicated. A failed insert fails
+    # closed (the caller verifies and records it); a partial insert
+    # is possible, exactly as a partial iptables-restore was.
+    # Inline: this function is extracted alone by fixtures, so no
+    # helper defined elsewhere in this file may be used here.
     if grep -q '^\*' "$tmp"; then
-        command -v "$cmd" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
-        "$cmd" -w --noflush < "$tmp" >/dev/null 2>&1 || "$cmd" --noflush < "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        command -v "$ipt" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            case "$_line" in
+                \**) _table="${_line#\*}" ;;
+                COMMIT) _table='' ;;
+                -A\ *)
+                    [[ -n "$_table" ]] || { rm -f "$tmp"; return 1; }
+                    _rest="${_line#-A }"
+                    _chain="${_rest%% *}"
+                    _snap_tables+=("$_table")
+                    _snap_chains+=("$_chain")
+                    _snap_rules+=("$_line")
+                    ;;
+            esac
+        done < "$tmp"
+        for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+            _pair="${_snap_tables[$_i]}|${_snap_chains[$_i]}"
+            _seen=0
+            for _p in "${_pairs[@]}"; do
+                [[ "$_p" == "$_pair" ]] && _seen=1 && break
+            done
+            (( _seen == 0 )) && _pairs+=("$_pair")
+        done
+        for _pair in "${_pairs[@]}"; do
+            _table="${_pair%%|*}"; _chain="${_pair#*|}"
+            _live_out=$("$ipt" -t "$_table" -S "$_chain" 2>/dev/null) || { rm -f "$tmp"; return 1; }
+            _live=()
+            while IFS= read -r _line || [[ -n "$_line" ]]; do
+                case "$_line" in -A\ *) _live+=("$_line") ;; esac
+            done <<< "$_live_out"
+            _pos=-1
+            for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+                [[ "${_snap_tables[$_i]}" == "$_table" && "${_snap_chains[$_i]}" == "$_chain" ]] || continue
+                _line="${_snap_rules[$_i]}"
+                _found=0
+                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                    if [[ "${_live[$_j]}" == "$_line" ]]; then _pos="$_j"; _found=1; break; fi
+                done
+                (( _found == 1 )) && continue
+                _ins=$(( _pos + 2 ))
+                _rest="${_line#-A }"
+                _args="${_rest#* }"
+                _args=${_args//\"/}
+                read -r -a _argv <<< "$_args" || true
+                if ! "$ipt" -w -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                    if ! "$ipt" -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                        rm -f "$tmp"; return 1
+                    fi
+                fi
+                _new_live=()
+                for (( _k=0; _k<${#_live[@]}; _k++ )); do
+                    (( _k == _pos + 1 )) && _new_live+=("$_line")
+                    _new_live+=("${_live[$_k]}")
+                done
+                (( _pos + 1 >= ${#_live[@]} )) && _new_live+=("$_line")
+                _live=( "${_new_live[@]}" )
+                _pos=$(( _pos + 1 ))
+            done
+        done
     fi
     rm -f "$tmp"
 }

@@ -267,6 +267,21 @@ _cdn_fwd_exit() {
     # caller's EXIT action must not run there (its output would pollute
     # the capture, and a cleanup action would delete the caller's temp
     # state while the caller is still using it).
+    # F-S1-01 twin (residuals-20261202 leg2, CLOSE-CDN re-check): the
+    # pipe guard above cannot see a plain subshell whose stdout is a
+    # FILE (`( ... ) >file`) -- at exit time its stdout is still a
+    # file, so it would execute the caller's saved EXIT action in a
+    # child. Only the owner shell itself, exiting (BASHPID == $$),
+    # may run the saved action, exactly as the SNI twin enforces.
+    # The `${BASHPID:-}` form is deliberate: a bare `$BASHPID`
+    # aborts under `set -u` if some caller ever unsets it; unset
+    # reads as "not the owner", which fails closed. Trade-off (same
+    # as the SNI twin, GPT r1 accepted): a forwarder installed for a
+    # subshell that genuinely owns its EXIT action is suppressed too.
+    # No caller in the tree does this -- the CDN renderer's callers
+    # are the self-test main shell, $( ) captures and deploy
+    # main-shell paths -- so the blanket rule stands.
+    [[ "${BASHPID:-}" == "$$" ]] || return 0
     [[ ! -p /dev/stdout ]] || return 0
     _c="${_t#trap -- }"
     _c="${_c% *}"

@@ -10,7 +10,8 @@
 # host paths /usr/local/bin/xray, /usr/local/etc/xray and
 # /usr/local/share/xray are created and removed again here; no live
 # service is touched. `rm` is stubbed only inside the F6 sections and
-# restored right after (fixture cleanup always uses `command rm`).
+# restored right after (fixture cleanup uses fx_rm, fx-lib.sh, which
+# refuses paths that pre-existed the run).
 # NOTE: the F10 check waits out the 30 s lock-acquire window; total
 # fixture time is ~35 s.
 set -u
@@ -29,11 +30,18 @@ export ABOX_USERS_DIR="$T/users.d"; mkdir -p "$ABOX_USERS_DIR"
 # delete paths this run created. Snapshot the trap paths that already
 # exist at startup; the cleanup skips those, so an early exit can
 # never delete a real install.
-_trap_paths='/usr/local/bin/xray /usr/local/bin/m3core16 /usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/fixtureAlias /usr/local/bin/aa /usr/local/bin/bb /usr/local/etc/xray /usr/local/share/xray'
+_trap_paths='/usr/local/bin/xray /usr/local/bin/m3core16 /usr/local/bin/m3tx1 /usr/local/bin/m3new1 /usr/local/bin/fixtureOld /usr/local/bin/fixtureAlias /usr/local/bin/aa /usr/local/bin/bb /usr/local/etc/xray /usr/local/share/xray /usr/local/share/xray/geoip.dat'
+# RES-LEG1 (item 7): /usr/local/share/xray/geoip.dat is a real
+# file a real install carries -- the snapshot must record the file
+# itself, not just its directory, or fx_rm would delete it.
+# The _trap_preexisting snapshot itself is taken AFTER the
+# /usr/local/etc/xray pre-guard below (not here): the guard may
+# rmdir an empty pre-existing dir at startup, and the fixture
+# recreates it in F6a -- a snapshot taken before the guard would
+# then make fx_rm refuse the fixture's own dir. The trap function
+# reads the global at EXIT time, so defining it early and
+# populating it later is safe.
 _trap_preexisting=''
-for _tp in $_trap_paths; do
-    [[ -e "$_tp" || -L "$_tp" ]] && _trap_preexisting="$_trap_preexisting $_tp"
-done
 _trap_cleanup() {
     local _p _q _skip
     for _p in "$T" $_trap_paths; do
@@ -151,6 +159,11 @@ if [[ -d /usr/local/etc/xray ]]; then
     if [[ -z "$(ls -A /usr/local/etc/xray 2>/dev/null)" ]]; then rmdir /usr/local/etc/xray 2>/dev/null || true;
     else { fx_fail '/usr/local/etc/xray is non-empty; refusing to model orphan fixtures here'; exit 1; }; fi
 fi
+# RES-LEG1 (item 7): snapshot the pre-existing trap paths only
+# now, after the pre-guard above (see the note at _trap_paths).
+for _tp in $_trap_paths; do
+    [[ -e "$_tp" || -L "$_tp" ]] && _trap_preexisting="$_trap_preexisting $_tp"
+done
 
 # ================= F6a: FIFO at the binary slot must fail, never reach rm =================
 rm() { printf 'RM:%s\n' "$*" >> "$SPY"; command rm "$@"; }
@@ -161,7 +174,7 @@ export ABOX_RESIDUE_TAKEOVER='xray|/usr/local/bin/xray xray|/usr/local/etc/xray'
 ok_rc 'F6a FIFO binary fails the clear (rc 1)' 1 residue_takeover_clear
 ok 'F6a FIFO binary survives' test -p /usr/local/bin/xray
 not_str 'F6a FIFO never reaches rm -f' "$SPY" 'RM:-f -- /usr/local/bin/xray'
-command rm -f -- /usr/local/bin/xray 2>/dev/null; : > "$SPY"
+fx_rm -f -- /usr/local/bin/xray 2>/dev/null; : > "$SPY"
 unset -f rm
 
 # ================= F6b (control): non-empty aux dir survives, clear fails =================
@@ -173,15 +186,15 @@ export ABOX_RESIDUE_TAKEOVER='xray|/usr/local/bin/xray xray|/usr/local/etc/xray 
 : > "$SPY"
 ok_rc 'F6b non-empty aux dir fails the clear (rc 1)' 1 residue_takeover_clear
 ok 'F6b non-empty aux dir survives' test -e /usr/local/share/xray/geoip.dat
-command rm -f -- /usr/local/share/xray/geoip.dat /usr/local/bin/xray
-rmdir /usr/local/share/xray /usr/local/etc/xray 2>/dev/null; : > "$SPY"
+fx_rm -f -- /usr/local/share/xray/geoip.dat /usr/local/bin/xray
+fx_rmdir /usr/local/share/xray /usr/local/etc/xray 2>/dev/null; : > "$SPY"
 unset -f rm
 
 # ================= F14B: vanished config is idempotent success =================
 mkdir -p /usr/local/etc/xray
 printf 'x' > /usr/local/bin/xray; chmod 755 /usr/local/bin/xray
 export ABOX_RESIDUE_TAKEOVER='xray|/usr/local/bin/xray xray|/usr/local/etc/xray'
-command rm -rf -- /usr/local/etc/xray   # config vanishes after approval
+fx_rm -rf -- /usr/local/etc/xray   # config vanishes after approval
 ok_rc 'F14B vanished config clears successfully (rc 0)' 0 residue_takeover_clear
 ok 'F14B binary is removed by the clear' test ! -e /usr/local/bin/xray
 ok 'F14B plan is cleared after success' test -z "${ABOX_RESIDUE_TAKEOVER:-}"
@@ -207,7 +220,7 @@ ok 'F14A binary survives the refusal' test -e /usr/local/bin/xray
 # fixture's i18n section.)
 has_str 'F14A refusal message is emitted' "$MSGLOG" 'tr_msg:dp_refuse_overwrite_foreign'
 unset -f list_foreign_core_conflicts
-command rm -f -- /usr/local/bin/xray; command rm -rf -- /usr/local/etc/xray
+fx_rm -f -- /usr/local/bin/xray; fx_rm -rf -- /usr/local/etc/xray
 
 # ================= F6-race: aux dir that gains a child is rmdir'd, not rm -rf'd =================
 # The real residue listers only ever return EMPTY aux dirs, so the
@@ -228,18 +241,18 @@ ok 'F6-race raced child survives (rmdir, not rm -rf)' test -e /usr/local/share/x
 ok 'F6-race aux dir itself survives' test -d /usr/local/share/xray
 ok 'F6-race binary is still removed' test ! -e /usr/local/bin/xray
 ok 'F6-race config dir is still removed' test ! -e /usr/local/etc/xray
-command rm -f -- /usr/local/share/xray/geoip.dat
-rmdir /usr/local/share/xray 2>/dev/null; : > "$SPY"
+fx_rm -f -- /usr/local/share/xray/geoip.dat
+fx_rmdir /usr/local/share/xray 2>/dev/null; : > "$SPY"
 unset -f rm core_family_residue_paths core_family_residue_aux_paths
 eval "$REAL_RP"; eval "$REAL_RPA"
 
 # ================= F15: directory at the binary slot is not an orphan =================
 mkdir -p /usr/local/bin/xray; chmod 755 /usr/local/bin/xray
 ok_rc 'F15 directory at the binary slot is NOT an orphan (rc 1)' 1 core_family_binary_orphaned xray
-command rm -rf -- /usr/local/bin/xray
+fx_rm -rf -- /usr/local/bin/xray
 printf 'x' > /usr/local/bin/xray; chmod 755 /usr/local/bin/xray
 ok_rc 'F15+ regular executable file IS an orphan (rc 0)' 0 core_family_binary_orphaned xray
-command rm -f -- /usr/local/bin/xray
+fx_rm -f -- /usr/local/bin/xray
 
 # ================= F16: malformed digest + contradictory F/D rows are refused =================
 CF=/usr/local/bin/m3core16; printf 'hello\n' > "$CF"; chmod 755 "$CF"
@@ -265,7 +278,7 @@ chmod 600 "$MF16"; chown root:root "$MF16"
 ok_rc 'F16 contradictory F+D rows for one path are duplicates (rc 1)' 1 core_family_reregister_changed xray
 has_str 'F16 duplicate rows leave the manifest unchanged' "$MF16" "$WRONGH"
 not_str 'F16 duplicate rows are NOT rewritten to the real digest' "$MF16" "$REALH"
-command rm -f -- "$CF"
+fx_rm -f -- "$CF"
 
 # ================= F9: migration record is a trust anchor =================
 MIG="$ABOX_DIR/.shortcut-migrate"
@@ -294,7 +307,7 @@ ok 'F9e transaction with incomplete 0600 record fails (rc 1)' test "$rc9e" -eq 1
 ok 'F9e failure reason is migrate_schema' test "${SHORTCUT_ERR:-}" = "migrate_schema"
 ok 'F9e record is kept after the refusal' test -e "$MIG"
 ok 'F9e no wrapper is installed' test ! -e /usr/local/bin/m3tx1
-command rm -f -- "$MIG" /usr/local/bin/m3tx1
+fx_rm -f -- "$MIG" /usr/local/bin/m3tx1
 
 # ================= F22: rolled-back new= debt is NOT inherited by the next transaction =================
 shortcut_write_state "aa" || { fx_fail 'F22 write_state failed'; exit 1; }
@@ -304,7 +317,7 @@ shortcut_change_transaction "m3new1"; rc22=$?
 ok 'F22 transaction succeeds without the rolled-back debt (rc 0)' test "$rc22" -eq 0
 ok 'F22 new wrapper is installed' test -e /usr/local/bin/m3new1
 ok 'F22 foreign file at the rolled-back name is untouched' test -e /usr/local/bin/fixtureOld
-command rm -f -- /usr/local/bin/m3new1 /usr/local/bin/fixtureOld "$ABOX_DIR/.shortcut" "$MIG"
+fx_rm -f -- /usr/local/bin/m3new1 /usr/local/bin/fixtureOld "$ABOX_DIR/.shortcut" "$MIG"
 
 # ================= F10: stale-lock reclaim refuses a directory with unrelated contents =================
 LOCKD="$ABOX_DIR/.shortcut.lock"
@@ -324,7 +337,7 @@ rc10=$(cat "$T/f10rc" 2>/dev/null || echo timeout)
 ok 'F10 acquire refuses the foreign lock dir (rc 1, ~30 s wait)' test "$rc10" = "1"
 ok 'F10 sentinel survives the refused reclaim' test -e "$LOCKD/sentinel.txt"
 ok 'F10 lock dir itself survives' test -d "$LOCKD"
-command rm -rf -- "$LOCKD"
+fx_rm -rf -- "$LOCKD"
 
 # ================= F13: prune retry re-opens after registry cleanup fails once =================
 mkdir -p "$ABOX_DIR/standalone-links.d"
@@ -338,7 +351,7 @@ export OWNS_SVC="" OWNS_CFGONLY=""
 ( prune_owned_core_families_except "hysteria sing-box" ); rc13b=$?
 ok 'F13 phase2 prune succeeds on retry (rc 0)' test "$rc13b" -eq 0
 ok 'F13 phase2 registry remover IS retried (2 calls)' test "$(wc -l < "$USERS_CALLS")" -eq 2
-command rm -f -- "$ABOX_USERS_DIR/xray__panel.json"
+fx_rm -f -- "$ABOX_USERS_DIR/xray__panel.json"
 ok_rc 'F13+ no registry file and no hop history: no debt' 1 _prune_family_cleanup_debt xray
 export OWNS_SVC='' OWNS_CFGONLY=''
 
@@ -349,7 +362,7 @@ OUT17=$(shortcut_primary_names); rc17=$?
 ok 'F17 corrupt state prints the defaults' test "$OUT17" = "ab abox"
 ok 'F17 corrupt state returns 1 from primary_names' test "$rc17" -eq 1
 ok_rc 'F17 corrupt state returns 1 from primary_paths' 1 shortcut_primary_paths
-command rm -f -- "$ABOX_DIR/.shortcut"
+fx_rm -f -- "$ABOX_DIR/.shortcut"
 OUT17M=$(shortcut_primary_paths); rc17m=$?
 ok 'F17+ missing state file prints the defaults' test "$OUT17M" = "$(printf '/usr/local/bin/ab\n/usr/local/bin/abox')"
 ok 'F17+ missing state file returns 0 from primary_paths' test "$rc17m" -eq 0
@@ -360,7 +373,7 @@ chmod 600 "$ABOX_DIR/.shortcut"; chown root:root "$ABOX_DIR/.shortcut"
 shortcut_parse_state_file "$ABOX_DIR/.shortcut"; rc18=$?
 ok 'F18 NUL in the state file is rejected (rc 1)' test "$rc18" -eq 1
 ok 'F18 state NUL reason is bad_nul' test "${SHORTCUT_ERR:-}" = "bad_nul"
-command rm -f -- "$ABOX_DIR/.shortcut"
+fx_rm -f -- "$ABOX_DIR/.shortcut"
 # NUL in the migration record: the strict parser rejects it.
 python3 -c "open('$MIG','wb').write(b'# A-Box shortcut migration record v1\nversion=1\nold=aa\nnew=\nstage=committed\npending=fixture\x00Alias\n')"
 chmod 600 "$MIG"; chown root:root "$MIG"
@@ -368,7 +381,7 @@ ok_rc 'F18 NUL in the migration record: no membership' 1 shortcut_is_managed_pat
 shortcut_parse_migrate_file "$MIG"; rc18m=$?
 ok 'F18 migration-record NUL is rejected (rc 1)' test "$rc18m" -eq 1
 ok 'F18 migration NUL reason is bad_nul' test "${SHORTCUT_ERR:-}" = "bad_nul"
-command rm -f -- "$MIG"
+fx_rm -f -- "$MIG"
 # NUL in the legacy file: rejected before the cat into a substitution.
 LEG="$T/legacy-state"
 python3 -c "open('$LEG','wb').write(b'version=1\nnames=ab\x00ox\n')"
@@ -378,7 +391,7 @@ ok 'F18 NUL in the legacy file is rejected (rc 1)' test "$rc18l" -eq 1
 ok 'F18 legacy NUL reason is bad_nul' test "${SHORTCUT_ERR:-}" = "bad_nul"
 printf 'version=1\nnames=ab abox\n' > "$LEG"; chmod 600 "$LEG"; chown root:root "$LEG"
 ok_rc 'F18+ clean legacy file without the retired token returns 2' 2 shortcut_migrate_legacy_file "$LEG"
-command rm -f -- "$LEG"
+fx_rm -f -- "$LEG"
 
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 (( FAIL == 0 ))

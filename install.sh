@@ -11451,6 +11451,18 @@ tr_msg() {
         fa:vless_enc_status_on) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s).' ;;
         zh-tw:vless_enc_status_on) echo '原生加密：已啟用（Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s）。' ;;
         ja:vless_enc_status_on) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s、XHTTP-ENC ポート %s）。' ;;
+        zh:vless_enc_status_on_vision) echo '原生加密：已启用（Vision-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on_vision) echo 'Native encryption: enabled (Vision-ENC port %s).' ;;
+        ru:vless_enc_status_on_vision) echo 'Нативное шифрование: включено (порт Vision-ENC %s).' ;;
+        fa:vless_enc_status_on_vision) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on_vision) echo '原生加密：已啟用（Vision-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on_vision) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s）。' ;;
+        zh:vless_enc_status_on_xhttp) echo '原生加密：已启用（XHTTP-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on_xhttp) echo 'Native encryption: enabled (XHTTP-ENC port %s).' ;;
+        ru:vless_enc_status_on_xhttp) echo 'Нативное шифрование: включено (порт XHTTP-ENC %s).' ;;
+        fa:vless_enc_status_on_xhttp) echo 'رمزگذاری بومی: فعال (پورت XHTTP-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on_xhttp) echo '原生加密：已啟用（XHTTP-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on_xhttp) echo 'ネイティブ暗号化：有効（XHTTP-ENC ポート %s）。' ;;
         zh:vless_enc_status_off) echo '原生加密：未启用。兼容链接（encryption=none）正常工作。' ;;
         en:vless_enc_status_off) echo 'Native encryption: disabled. The compatible links (encryption=none) work as before.' ;;
         ru:vless_enc_status_off) echo 'Нативное шифрование: отключено. Совместимые ссылки (encryption=none) работают как прежде.' ;;
@@ -13682,6 +13694,21 @@ _cdn_fwd_exit() {
     # caller's EXIT action must not run there (its output would pollute
     # the capture, and a cleanup action would delete the caller's temp
     # state while the caller is still using it).
+    # F-S1-01 twin (residuals-20261202 leg2, CLOSE-CDN re-check): the
+    # pipe guard above cannot see a plain subshell whose stdout is a
+    # FILE (`( ... ) >file`) -- at exit time its stdout is still a
+    # file, so it would execute the caller's saved EXIT action in a
+    # child. Only the owner shell itself, exiting (BASHPID == $$),
+    # may run the saved action, exactly as the SNI twin enforces.
+    # The `${BASHPID:-}` form is deliberate: a bare `$BASHPID`
+    # aborts under `set -u` if some caller ever unsets it; unset
+    # reads as "not the owner", which fails closed. Trade-off (same
+    # as the SNI twin, GPT r1 accepted): a forwarder installed for a
+    # subshell that genuinely owns its EXIT action is suppressed too.
+    # No caller in the tree does this -- the CDN renderer's callers
+    # are the self-test main shell, $( ) captures and deploy
+    # main-shell paths -- so the blanket rule stands.
+    [[ "${BASHPID:-}" == "$$" ]] || return 0
     [[ ! -p /dev/stdout ]] || return 0
     _c="${_t#trap -- }"
     _c="${_c% *}"
@@ -18567,6 +18594,17 @@ SHORTCUT_RESERVED_NAMES='xray sing-box hysteria bash sh sudo env xray-latest'
 
 # SHORTCUT_ERR: machine-readable reason set by the validators/checkers.
 SHORTCUT_ERR=''
+# M3-F24 (follow-up, 20261202): the state-derived name set that a
+# state-following caller (shortcut_ensure) resolved its desired set
+# from. The transaction compares it, inside the lock, against the
+# in-lock re-read: a mismatch means another operation repaired or
+# renamed the shortcuts between the caller's read and the lock, and
+# the transaction refuses (SHORTCUT_ERR='state_moved') instead of
+# committing a stale desired set over the repaired state. Only
+# shortcut_ensure sets it; it is cleared after each transaction
+# call. Explicit menu/installer requests never set it, so an
+# explicit request still wins over a concurrent repair.
+SHORTCUT_TX_EXPECT_NAMES=''
 # Migration-record parse results (set by shortcut_parse_migrate_file).
 SHORTCUT_MIGRATE_OLD=''
 SHORTCUT_MIGRATE_NEW=''
@@ -19310,6 +19348,19 @@ shortcut_change_transaction() {
         # the caller's (already confirmed) new set.
         _old_names="$SHORTCUT_NAMES"
     fi
+    # M3-F24 (follow-up, 20261202): a state-following caller (ensure)
+    # resolved its desired set FROM the state it read. If the state
+    # moved between that read and this lock, the desired set is
+    # stale: committing it would undo the concurrent repair/rename
+    # that produced the new state. Refuse (SHORTCUT_ERR='state_moved')
+    # so the caller can re-read and retry from the new state. An
+    # explicit caller never sets SHORTCUT_TX_EXPECT_NAMES, so an
+    # explicit request still wins over a concurrent repair.
+    if [[ -n "${SHORTCUT_TX_EXPECT_NAMES:-}" && "$SHORTCUT_NAMES" != "$SHORTCUT_TX_EXPECT_NAMES" ]]; then
+        shortcut_lock_release
+        SHORTCUT_ERR='state_moved'
+        return 1
+    fi
     for _n in $_new_names; do
         if ! shortcut_check_candidate "$_n"; then
             _rc=$?
@@ -19756,7 +19807,7 @@ shortcut_migrate_legacy_xray_latest() {
 
 
 shortcut_ensure() {
-    local _desired='' _rc=0 _reset_confirmed=0
+    local _desired='' _rc=0 _reset_confirmed=0 _ensure_attempt=0
     SHORTCUT_ERR=''
     # C2 (D5): migrate the retired xray-latest name before the strict read.
     shortcut_migrate_legacy_xray_latest || true
@@ -19806,16 +19857,48 @@ shortcut_ensure() {
             return 1
         fi
     fi
-    shortcut_change_transaction $SHORTCUT_RESOLVED
-    _rc=$?
-    if (( _rc == 0 )); then
-        printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
-        return 0
-    elif (( _rc == 2 )); then
-        printf '%s\n' "$(tprintf sc_cleanup_blocked "$SHORTCUT_ERR")" >&2
-        printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
-        return 0
-    fi
+    # M3-F24 (follow-up, 20261202): the re-read above is a fast
+    # path only -- a repair can still land between it and the
+    # transaction's lock, and the transaction then refuses with
+    # SHORTCUT_ERR='state_moved' (see step 4). Retry from the new
+    # state instead of committing the stale set: re-read, re-resolve,
+    # re-attempt. Three attempts bound a live-locking repair loop;
+    # after the third failure the generic path below reports it.
+    # The basis is set per attempt (the state the resolve used) and
+    # cleared right after the transaction call, so no stale basis
+    # can leak into a later call.
+    while (( _ensure_attempt < 3 )); do
+        _ensure_attempt=$(( _ensure_attempt + 1 ))
+        SHORTCUT_TX_EXPECT_NAMES="$_desired"
+        shortcut_change_transaction $SHORTCUT_RESOLVED
+        _rc=$?
+        SHORTCUT_TX_EXPECT_NAMES=''
+        if (( _rc == 0 )); then
+            printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
+            return 0
+        elif (( _rc == 2 )); then
+            printf '%s\n' "$(tprintf sc_cleanup_blocked "$SHORTCUT_ERR")" >&2
+            printf '%s\n' "$(tprintf sc_installed "$SHORTCUT_RESOLVED")" >&2
+            return 0
+        fi
+        if [[ "$SHORTCUT_ERR" != 'state_moved' ]]; then
+            break
+        fi
+        shortcut_read_state
+        _rc=$?
+        if (( _rc == 1 )); then
+            printf '%s\n' "$(tprintf sc_state_corrupt "$SHORTCUT_ERR")" >&2
+            return 1
+        elif (( _rc == 2 )); then
+            _desired='ab abox'
+        else
+            _desired="$SHORTCUT_NAMES"
+        fi
+        if ! shortcut_resolve_desired $_desired; then
+            printf '%s\n' "$(tr_msg sc_none_installed)" >&2
+            return 1
+        fi
+    done
     printf '%s\n' "$(tr_msg sc_none_installed)" >&2
     return 1
 }
@@ -20729,6 +20812,29 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
         # is visible at snapshot time instead of surfacing as a
         # silent loss at restore time.
         msg "[*] $(tprintf dp_preserved_inbounds "$n" "$(jq -r '[.[].tag] | join(", ")' "$out" 2>/dev/null)")"
+        # P0-4 (follow-up, 20261202): plant the ownership marker
+        # BEFORE publishing the reference -- without it the dir is
+        # indistinguishable from a lookalike and can never be
+        # deleted. A marker failure fails the snapshot closed (no
+        # globals are published, the temp dir is removed).
+        # GPT-A3 (residuals-20261202 gpt1): chown the marker 0:0
+        # after the chmod -- a UID-0 process running with a
+        # non-root fsgid plants it as 0:<fsgid>, and the 0:0
+        # ownership check below would fail-closed the snapshot.
+        # A chown failure fails closed here too (same chain);
+        # the 0:0 check itself is unchanged. Precedent:
+        # write_private_sidecar chown root:root.
+        local _ptok
+        _ptok=$(_preserve_new_token)
+        ABOX_PRESERVE_TOKEN="$_ptok"
+        export ABOX_PRESERVE_TOKEN
+        if [[ -z "$_ptok" ]] || ! printf '%s' "$_ptok" > "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chmod 600 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! chown 0:0 -- "$tmpd/.abox-preserve-owner" 2>/dev/null || ! _preserve_dir_is_owned "$tmpd"; then
+            ABOX_PRESERVE_TOKEN=''
+            export ABOX_PRESERVE_TOKEN
+            rm -f -- "$out" "$tmpd/.abox-preserve-owner"; rm -rf -- "$tmpd"
+            msg "${YELLOW}[!] $(tr_msg dp_preserve_snapshot_fail)${NC}"
+            return 1
+        fi
         ABOX_PRESERVE_FILE="$out"
         export ABOX_PRESERVE_FILE
         ABOX_PRESERVE_DIR="$tmpd"
@@ -20785,6 +20891,14 @@ _preserve_sync_env_ports() {
 # directory (never a symlink), owned by root, mode 0700 (mktemp -d).
 # Anything else is refused, never deleted: ABOX_PRESERVE_DIR is a
 # path variable, not proof of mktemp identity.
+# P0-4 (follow-up, 20261202): genuineness is still not ownership --
+# a lookalike dir (right name, root-owned, mode 0700) planted by
+# another process passes the checks above. The snapshot plants an
+# ownership marker (.abox-preserve-owner: a random token only this
+# operation knows, mode 0600 root:root) and records the token in
+# ABOX_PRESERVE_TOKEN; a dir is deletable only when the marker
+# matches the recorded token (_preserve_dir_is_owned). A dir
+# without a matching marker is refused, never deleted.
 _preserve_dir_is_genuine() {
     local _d="${1:-}" _uid='' _mode=''
     [[ -n "$_d" ]] || return 1
@@ -20796,14 +20910,54 @@ _preserve_dir_is_genuine() {
     return 0
 }
 
+# P0-4 (follow-up, 20261202): a fresh random ownership token for
+# one snapshot. /dev/urandom, 16 bytes as 32 hex chars (the od
+# idiom src/05-firewall.sh already uses); the $$-$RANDOM fallback
+# only covers a missing /dev/urandom, and the shape check rejects
+# a short/failed read instead of publishing a weak token.
+_preserve_new_token() {
+    local _t=''
+    if [[ -r /dev/urandom ]]; then
+        _t=$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' 2>/dev/null || true)
+    fi
+    if [[ ! "$_t" =~ ^[0-9a-f]{32}$ ]]; then
+        _t="$$-$RANDOM$RANDOM"
+    fi
+    printf '%s' "$_t"
+}
+
+# P0-4 (follow-up, 20261202): the dir is deletable only when it
+# is genuine AND carries an ownership marker whose content equals
+# this operation's recorded ABOX_PRESERVE_TOKEN. The marker must
+# be a regular non-symlink file, root:root, mode 0600, with no NUL
+# (a NUL cannot survive command substitution, so a NUL-bearing
+# marker is refused outright instead of compared after silent
+# alteration).
+_preserve_dir_is_owned() {
+    local _d="${1:-}" _tok="${ABOX_PRESERVE_TOKEN:-}" _m=''
+    [[ -n "$_tok" ]] || return 1
+    _preserve_dir_is_genuine "$_d" || return 1
+    _m="$_d/.abox-preserve-owner"
+    [[ -f "$_m" && ! -L "$_m" ]] || return 1
+    [[ "$(stat -c %u:%g "$_m" 2>/dev/null || echo -1:-1)" == '0:0' ]] || return 1
+    [[ "$(stat -c %a "$_m" 2>/dev/null || echo 999)" == '600' ]] || return 1
+    _file_contains_nul "$_m" && return 1
+    [[ "$(cat -- "$_m" 2>/dev/null)" == "$_tok" ]]
+}
+
 standalone_preserve_cleanup() {
     local _diag_dir="${ABOX_PRESERVE_DIAG_DIR:-/etc/ddr/diagnostics}" _diag_tmp=''
     ABOX_PRESERVE_DIAG_SAVED=''
     if [[ -n "${ABOX_PRESERVE_DIR:-}" ]]; then
-        if ! _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
-            # P0-4: not a genuine mktemp preserve dir: refuse to
-            # delete it and keep the path variables, so the
-            # suspicious path is not silently forgotten.
+        if ! _preserve_dir_is_owned "$ABOX_PRESERVE_DIR"; then
+            # P0-4 (follow-up, 20261202): not a preserve dir this
+            # operation created -- either it fails the mktemp
+            # identity checks or it carries no ownership marker
+            # matching this run's token. Refuse to delete it and
+            # keep the path variables (and the token), so the
+            # suspicious path is not silently forgotten. The
+            # plaintext preserve.json stays on disk for the
+            # operator; /tmp reaps it eventually.
             msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
             return 1
         fi
@@ -20845,6 +20999,11 @@ standalone_preserve_cleanup() {
     fi
     ABOX_PRESERVE_FILE=''
     ABOX_PRESERVE_DIR=''
+    # P0-4 (follow-up, 20261202): the token is set and cleared
+    # together with the dir -- a stale token must never authorise
+    # the deletion of a later dir.
+    ABOX_PRESERVE_TOKEN=''
+    export ABOX_PRESERVE_TOKEN
     # M-5: drops belong to one deploy only; a stale value must never
     # survive into the next snapshot/restore in this process.
     ABOX_PRESERVE_DROP_PORTS=''
@@ -21185,8 +21344,9 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
             return 1
         fi
     fi
-    # P0-4: the snapshot file/dir are only unlinked when they are the
-    # genuine mktemp-created preserve pair; a tampered path variable
+    # P0-4: the snapshot file/dir are only unlinked when they are
+    # the preserve pair this operation created (ownership marker +
+    # token, not just the mktemp identity); a tampered path variable
     # must never turn this into an arbitrary delete. The restore
     # itself already succeeded, so a refusal warns and keeps rc 0.
     # P0-4 (second half, GPT arbitration, 20261130): a refused file
@@ -21197,7 +21357,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     # its own removal succeeded; a retained path keeps its handle
     # for retry instead of being silently forgotten.
     local _file_refused=0 _dir_kept=0
-    if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_genuine "${ABOX_PRESERVE_DIR:-}"; then
+    if [[ -n "${ABOX_PRESERVE_FILE:-}" && "${ABOX_PRESERVE_FILE:-}" == "${ABOX_PRESERVE_DIR:-}/preserve.json" ]] && _preserve_dir_is_owned "${ABOX_PRESERVE_DIR:-}"; then
         rm -f -- "$ABOX_PRESERVE_FILE"
     elif [[ -n "${ABOX_PRESERVE_FILE:-}" ]]; then
         msg "${YELLOW}[!] Refusing to remove non-preserve snapshot file: ${ABOX_PRESERVE_FILE}${NC}" >&2 || true
@@ -21209,7 +21369,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         if (( _file_refused == 1 )); then
             msg "${YELLOW}[!] preserve dir retained: the snapshot file was refused, so the directory is not removed: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
             _dir_kept=1
-        elif _preserve_dir_is_genuine "$ABOX_PRESERVE_DIR"; then
+        elif _preserve_dir_is_owned "$ABOX_PRESERVE_DIR"; then
             rm -rf -- "$ABOX_PRESERVE_DIR" 2>/dev/null || { msg "${YELLOW}[!] preserve dir removal failed; path retained: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true; _dir_kept=1; }
         else
             msg "${YELLOW}[!] Refusing to remove non-preserve dir: ${ABOX_PRESERVE_DIR}${NC}" >&2 || true
@@ -21217,7 +21377,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         fi
     fi
     if (( _file_refused == 0 )); then ABOX_PRESERVE_FILE=''; fi
-    if (( _dir_kept == 0 )); then ABOX_PRESERVE_DIR=''; fi
+    if (( _dir_kept == 0 )); then ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; export ABOX_PRESERVE_TOKEN; fi
     # P1-5: the drops were consumed by this restore; clear them so a
     # stale value cannot leak into the next deploy's snapshot.
     ABOX_PRESERVE_DROP_PORTS=''
@@ -21341,7 +21501,7 @@ firewall_snapshot_is_abox_managed() {
         # is duplicated (awk ERE has no backreferences); the two
         # alternatives anchor at the same position after --comment.
         if (table == "") exit 1
-        if ($0 ~ /--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
+        if ($0 ~ /-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)/) next
         exit 1
       }
       {exit 1}
@@ -21582,7 +21742,15 @@ _iptables_do() {
 }
 clean_chain() {
     local cmd="$1" table="$2" chain="$3" output rule
-    local owned_re='--comment "?A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    local owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # RES-LEG1 (item 6): the quoted-or-unquoted owned grammar,
+    # ported from snapshot_owned / _fw_foreign_rules (M3-P0-6).
+    # The old `"?([ \t\r]|$)` tail let the space after the tag
+    # satisfy the terminator, so "A-Box-444-tcp maintenance note"
+    # counted as owned and clean_chain deleted a foreign rule.
+    # GPT-A2 (residuals-20261202 gpt1): anchored on the real
+    # '-m comment --comment' option -- a foreign comment VALUE
+    # merely containing '--comment A-Box-...' text is not owned.
     local -a argv=()
     if ! command -v "$cmd" >/dev/null 2>&1; then
         # N-04: use objective host_has_usable_ipv6 (not preference-aware has_ipv6)
@@ -21733,19 +21901,55 @@ clean_chain() {
                 # report shows this exact stock form) -- so the
                 # preamble strip also matches unprefixed
                 # `FATAL: Module * not found*`.
+                # v9 (residuals-20261202 leg2, LIM-R214-1): (1) the
+                # bare-AF exemption is now also gated on
+                # `! host_has_usable_ipv6` -- the diagnostic text
+                # cannot distinguish "family absent" from "caller
+                # restricted" (systemd RestrictAddressFamilies prints
+                # the identical stock form while the table EXISTS),
+                # and the host check reads /proc/net/if_inet6 + `ip
+                # -6 addr` (procfs/netlink, no AF_INET6 socket), so
+                # a restriction cannot fake it; a host WITH usable
+                # IPv6 reporting AF-unsupported is restricted, fail
+                # closed. (2) BusyBox modprobe with no /lib/modules
+                # prints `modprobe: can't change directory to
+                # '/lib/modules': No such file or directory` (real
+                # BusyBox 1.35.0, 20261202) -- a 4th strippable
+                # preamble, else the veto misfires on "No such file
+                # or directory" and the table is falsely refused.
+                # (3) the veto now reads the STRIPPED body, not the
+                # full raw diagnostic: the strip matches only exact
+                # stock modprobe forms, and the only veto phrase any
+                # stock preamble contains is the chdir line's "No
+                # such file or directory" (modules dir absent =
+                # genuinely no loadable NAT backend); a permission
+                # failure on any later line survives the strip and
+                # still vetoes, so a preamble cannot launder a real
+                # failure.
+                # GPT-A1 (residuals-20261202 gpt1): the chdir form
+                # is strippable ONLY when its reason is exactly
+                # `No such file or directory`; a `Permission denied`
+                # chdir line is NOT a preamble and is never stripped,
+                # so the veto still sees it and fails closed. The
+                # match is anchored on the first line alone
+                # (`_fw_nat_first`): a bare `*` in the body pattern
+                # would span newlines and match a reason on a later
+                # line.
                 # Inline (not a helper): clean_chain is extracted
                 # alone by fixtures, so a helper defined elsewhere in
                 # this file would be undefined there.
                 local _fw_nat_body="$_nat_err"
-                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
-                done
                 local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                    _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                    _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+                done
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
                 local _fw_nat_norm
                 _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
                 local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-                [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+                if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                     && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                     && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                     return 0
@@ -21820,7 +22024,11 @@ __abox_normalize_managed_rule_line() {
 reorder_one() {
     local cmd="$1" port="$2" proto="$3" wl_suffix="$4" drop_suffix="$5"
     local wl_comment="A-Box-${port}-${proto}-${wl_suffix}" drop_comment="A-Box-${port}-${proto}-${drop_suffix}"
-    local wl_re="--comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="--comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
+    # RES-LEG1 (item 6): quoted-or-unquoted owned grammar (same as
+    # snapshot_owned) -- the loose `"?([[:space:]]|$)` tail let a
+    # foreign "A-Box-443-tcp-DROP maintenance note" count as a
+    # target rule, so the rebuild deleted it.
+    local wl_re="-m comment --comment[[:space:]]+(\"${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)" drop_re="-m comment --comment[[:space:]]+(\"${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"|${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?)([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -22086,7 +22294,7 @@ reorder_one() {
         # mid-value (A-Box-8000:<marker>:8010-tcp-WL), which no
         # longer matches the owned grammar and the reorder then
         # failed its own verification and rolled back.
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
+        if [[ "$_in" =~ (.*-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?)([A-Za-z0-9_.:-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -22334,6 +22542,10 @@ reorder_one() {
 # ACCEPT before the first terminal rule.
 reorder_plain_accepts() {
     local cmd="$1" line terminal_idx accept_idx i spec rule_no iter accept_line_idx max_moves _qout _rc=0
+    # P0-1 (follow-up, 20261202): the clamp exclusion is the exact
+    # comment token, quoted or unquoted -- the same anchored form as
+    # _fw_restore_leg's _clamp_re.
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
     local _fresh='' _fline='' _frule_no=0 _spec=''
     local -A _seen_before=()
     local lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
@@ -22397,11 +22609,22 @@ reorder_plain_accepts() {
                 # clamp is removed the ACCEPT would precede and
                 # shadow that deny. Only a real terminal rule below
                 # the clamp counts.
-                [[ "$line" == *'A-Box-restore-clamp'* ]] && continue
+                # P0-1 (follow-up, 20261202): the exclusion must be
+                # the exact clamp comment, not a substring -- a
+                # foreign rule whose comment merely contains the
+                # token (e.g. '...-stale') is a real terminal rule
+                # and must count (anchored _clamp_re above).
+                [[ "$line" =~ $_clamp_re ]] && continue
                 [[ "$terminal_idx" == 0 ]] && terminal_idx=$rule_no
                 continue
             fi
-            if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"?([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
+            # RES-LEG1 (item 6): the ACCEPT matcher must use the
+            # quoted-or-unquoted owned grammar (same as
+            # snapshot_owned) -- the loose `"?([[:space:]]|$)`
+            # tail let "A-Box-444-tcp maintenance note" count as a
+            # managed ACCEPT, and it was then moved before the
+            # terminal DROP (fail-open).
+            if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+(\"A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp)\"|A-Box-[0-9]{1,5}(:[0-9]{1,5})?-(tcp|udp))([[:space:]]|$) && "$line" =~ [[:space:]]-j[[:space:]]+ACCEPT([[:space:]]|$) ]]; then
                 # R19a-01: record the normalised spec (same transform
                 # as the delete below) of every A-Box ACCEPT seen
                 # before the terminal rule. A post-terminal candidate
@@ -22483,7 +22706,13 @@ reorder_policy() {
         # reorder_plain_accepts already do. The old
         # `A-Box-([0-9]{1,5})-...` pattern missed range pairs, so a
         # -WL/-DROP range pair was never dispatched to reorder_one.
-        if [[ "$line" =~ --comment[[:space:]]+\"?A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$) ]]; then
+        # RES-LEG1 (item 6): quoted-or-unquoted owned grammar (same
+        # as snapshot_owned) -- the loose tail let a foreign
+        # "A-Box-443-tcp-DROP maintenance note" dispatch reorder_one,
+        # which then deleted it as an owned rule. Two branches (not
+        # one alternation group) so BASH_REMATCH[1] stays the port
+        # and [3] the proto in both branches.
+        if [[ "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?\"([[:space:]]|$) || "$line" =~ -m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+A-Box-([0-9]{1,5}(:[0-9]{1,5})?)-(tcp|udp)-${drop_suffix}(:A-Box-tmp-[0-9]+-[0-9]+)?([[:space:]]|$) ]]; then
             port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[3]}"; key="${port}|${proto}"
             [[ -n "${seen[$key]:-}" ]] && continue
             seen[$key]=1
@@ -22523,6 +22752,8 @@ snapshot_owned() {
     # after the tag satisfy the terminator, so "A-Box-443-tcp
     # maintenance note" passed as owned. The tag is duplicated
     # (awk ERE has no backreferences).
+    # GPT-A2 (residuals-20261202 gpt1): same '-m comment
+    # --comment' anchoring as clean_chain / _fw_foreign_rules.
     # M3-P0-7(a) (GPT arbitration, 20261130): checking only -A
     # lines lets a foreign :INPUT policy or chain declaration
     # pass. Port the structural check from
@@ -22531,7 +22762,7 @@ snapshot_owned() {
     # nothing else. Real snapshots contain only *table / :INPUT /
     # owned -A lines / COMMIT (written by
     # extract_abox_iptables_rules), so the strict shape is safe.
-    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    local _owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
     [[ -f "$1" && ! -L "$1" ]] || return 1
     awk -v re="$_owned_re" '
       /^\*[^ \t\r]+$/ {if (table != "") exit 1; table=$0; next}
@@ -22587,18 +22818,23 @@ _fw_nat_guard() {
         # bare-AF exemption gated on the ip6tables binary, `who?`
         # alternative, modprobe preambles incl. BusyBox and
         # unprefixed FATAL, nft-init wrapper strip);
+        # v9 (residuals-20261202 leg2): AF exemption also needs no
+        # usable IPv6; BusyBox chdir preamble stripped; veto reads
+        # the stripped body -- see clean_chain for the rationale.
         # inline here because _fw_nat_guard is
         # extracted alone by fixtures.
         local _fw_nat_body="$err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-            _fw_nat_body="${_fw_nat_body#*$'\n'}"
-        done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        done
+        _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-        [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$err" \
+        if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
             && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
             && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             return 0
@@ -22626,7 +22862,18 @@ _fw_foreign_rules() {
     # `"?([ \t\r]|$)` tail let the space after the tag satisfy the
     # terminator, so "A-Box-443-tcp maintenance note" counted as
     # owned instead of foreign.
-    local _owned_re='--comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # GPT-A2 (residuals-20261202 gpt1): the match is anchored on
+    # the real '-m comment --comment' option, so a foreign rule
+    # whose comment VALUE contains '--comment A-Box-...' text is
+    # still listed as foreign. The _clamp_re below is anchored
+    # the same way, for the same reason.
+    local _owned_re='-m comment --comment ("A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?"|A-Box-(HY2-HOP|[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?)(:A-Box-tmp-[0-9]+-[0-9]+)?)([ \t\r]|$)'
+    # P0-1 (follow-up, 20261202): the clamp exclusion must be the
+    # exact comment token, not a substring -- a foreign rule whose
+    # comment merely contains it (e.g. '...-stale') is foreign and
+    # must be listed, or the P0-3 comparison would never see it.
+    # Same anchored form as _fw_restore_leg's _clamp_re.
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([ \t\r]|$)'
     # M3-P0-3(b) (GPT arbitration, 20261130): the comparison must
     # also cover the table structure -- a foreign policy or chain
     # change is invisible if only -A lines are compared. Counters
@@ -22634,7 +22881,7 @@ _fw_foreign_rules() {
     # filter :INPUT policy is normalised to a bare :INPUT because
     # the leg itself sets it to DROP (its value cannot distinguish
     # a foreign change from our own clamp step).
-    awk -v re="$_owned_re" '
+    awk -v re="$_owned_re" -v clamp_re="$_clamp_re" '
         /^\*/ { print; next }
         /^COMMIT[ \t\r]*$/ { print "COMMIT"; next }
         /^:INPUT[ \t]/ { print ":INPUT"; next }
@@ -22644,7 +22891,7 @@ _fw_foreign_rules() {
             print
             next
         }
-        /^-A / && $0 !~ re && $0 !~ /A-Box-restore-clamp/ { print }
+        /^-A / && $0 !~ re && $0 !~ clamp_re { print }
     ' "$_f" 2>/dev/null
 }
 _fw_foreign_rules_match() {
@@ -22673,6 +22920,29 @@ _fw_foreign_rules_match() {
 # Only after restore + reorder fully succeed is the snapshot's own
 # policy restored explicitly. On any failure the leg re-enforces DROP
 # and keeps the pre-delete backup for manual recovery.
+# P0-3 (follow-up, 20261202): save the live rules right now and
+# compare the foreign part against a reference snapshot (the
+# pre-operation backup). Returns 0 only when the save succeeded
+# and the foreign rules match; any failure (mktemp, save, compare)
+# fails closed (returns 1), so a caller that cannot prove the live
+# rules are unchanged must refuse to flush-restore over them.
+# Used twice in the rollback below: before the flush retry, and
+# after a successful flush (a foreign rule can survive the flush
+# when it is added mid-restore to an already-processed table).
+_fw_live_matches_backup() {
+    local _save_cmd="$1" _ref="$2" _live=''
+    _live=$(mktemp /run/A-Box-firewall-restore-live.XXXXXX 2>/dev/null) || return 1
+    if [[ -z "$_live" ]] || ! "$_save_cmd" > "$_live" 2>/dev/null; then
+        rm -f -- "$_live" 2>/dev/null
+        return 1
+    fi
+    if _fw_foreign_rules_match "$_ref" "$_live"; then
+        rm -f -- "$_live"
+        return 0
+    fi
+    rm -f -- "$_live"
+    return 1
+}
 _fw_restore_leg() {
     local cmd="$1" save_cmd="$2" restore_cmd="$3"
     local snapshot="$4" wl_tag="$5" drop_tag="$6"
@@ -22687,7 +22957,7 @@ _fw_restore_leg() {
     # matches a foreign rule whose comment merely contains
     # 'A-Box-restore-clamp' (e.g. '...-stale'), which proves nothing
     # about OUR clamp.
-    local _clamp_re='--comment "?A-Box-restore-clamp"?([[:space:]]|$)'
+    local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
 
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     "$save_cmd" > "$backup" 2>/dev/null || {
@@ -22784,18 +23054,21 @@ _fw_restore_leg() {
             # R2-14(b): strict classifier, same as clean_chain /
             # _fw_nat_guard -- a mixed diagnostic must fail closed,
             # never read as "no NAT table" (v8 rationale at
-            # clean_chain). Inline: the leg is extracted alone by
+            # clean_chain; v9: AF gate, chdir preamble, veto on
+            # stripped body). Inline: the leg is extracted alone by
             # fixtures.
             local _fw_nat_body="$_leg_nat_err"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-            [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_leg_nat_err" \
+            if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                 && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                 && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 _leg_nat=''
@@ -22940,8 +23213,46 @@ _fw_restore_leg() {
                 # recovery and report failure instead.
                 _rb_src=''
             fi
-            if [[ -n "$_rb_src" ]] && { "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1 || "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; }; then
-                _rb_ok=1
+            if [[ -n "$_rb_src" ]]; then
+                # P0-3 (follow-up, 20261202): the flush is two
+                # attempts (-w, then plain), and the live rules can
+                # move between them or during the flush itself.
+                # (d) When attempt 1 fails, a foreign rule may
+                # have been added after the failure; retrying the
+                # flush would wipe it. Re-compare before attempt 2
+                # and refuse the retry on a mismatch. A partial
+                # apply moves live toward the backup, so a
+                # matching re-compare does not block a legitimate
+                # retry; only a detected concurrent change does.
+                # (c) After a successful flush, a foreign rule can
+                # still have survived it (added mid-restore to an
+                # already-processed table). Re-save live and
+                # compare before claiming the backup was restored;
+                # a mismatch reports a recovery conflict instead.
+                # Undetectable residual: a foreign rule added
+                # between the last compare and the flush, then
+                # wiped by the flush, leaves live-after equal to
+                # the backup -- no two snapshots can observe it.
+                # (No cross-manager serialisation exists, and the
+                # xtables lock cannot be held across the
+                # save-compare-restore window: our own iptables
+                # children open the lock file fresh and would
+                # deadlock.) The window is a mktemp+awk compare
+                # (milliseconds), so this is accepted and
+                # documented, not silently assumed away.
+                if "$restore_cmd" -w < "$_rb_src" >/dev/null 2>&1; then
+                    _rb_ok=1
+                elif _fw_live_matches_backup "$save_cmd" "$backup"; then
+                    if "$restore_cmd" < "$_rb_src" >/dev/null 2>&1; then
+                        _rb_ok=1
+                    fi
+                else
+                    echo "A-Box firewall restore: $cmd live rules changed during rollback; refusing flush-restore retry (recovery conflict). Pre-delete backup preserved: $backup (restore manually)" >&2
+                fi
+                if (( _rb_ok == 1 )) && ! _fw_live_matches_backup "$save_cmd" "$backup"; then
+                    _rb_ok=0
+                    echo "A-Box firewall restore: $cmd live rules changed during rollback; flush-restore result does not match the backup (recovery conflict). Pre-delete backup preserved: $backup (restore manually)" >&2
+                fi
             fi
             if [[ -n "$_rb_clamped" ]]; then rm -f -- "$_rb_clamped"; fi
         else
@@ -25781,7 +26092,7 @@ __abox_firewall_unlock() {
 reorder_ss_whitelist_rules_one() {
     local cmd="$1" port="$2" proto="$3" wl_suffix="$4" drop_suffix="$5"
     local wl_comment="A-Box-${port}-${proto}-${wl_suffix}" drop_comment="A-Box-${port}-${proto}-${drop_suffix}"
-    local wl_re="--comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="--comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
+    local wl_re="-m comment --comment[[:space:]]+\"?${wl_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" drop_re="-m comment --comment[[:space:]]+\"?${drop_comment}(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)"
     local save_cmd="${cmd}-save" rules_output='' recovery_snapshot='' lock_file=/run/A-Box-firewall-reorder.lock lock_fd=''
     local original_rules_output='' current_rules_output='' current_line line i j n rule_no target_idx del_idx check_rc=0 mutated=0
     # R9 (F06-2, 加固): temporary markers distinguish the copies this
@@ -26065,7 +26376,7 @@ reorder_ss_whitelist_rules_one() {
         [[ "$_in" == *' -j '* ]] || return 1
         [[ "$_in" == *'-m comment'* ]] || return 1
         [[ "$_in" == *'-m comment'*'-m comment'* ]] && return 1
-        if [[ "$_in" =~ (.*--comment[[:space:]]+\"?)([A-Za-z0-9_.-]+)(\"?)(.*) ]]; then
+        if [[ "$_in" =~ (.*-m[[:space:]]+comment[[:space:]]+--comment[[:space:]]+\"?)([A-Za-z0-9_.-]+)(\"?)(.*) ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${_tmp_marker}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
         else
             return 1
@@ -26383,7 +26694,7 @@ _ss_wl_snapshot_rules() {
     local out rc _v4 _v6='' _v6_taken=0 _v6rc
     out="$(_iptables_q "$IPT" -S INPUT 2>/dev/null)"; rc=$?
     (( rc == 0 )) || return 1
-    _v4="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+    _v4="$(printf '%s\n' "$out" | grep -E -- "-m comment --comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
     # S34 (GPT-13): snapshot v6 gate is ip6tables_usable alone, aligned
     # with the delete gate. The host check can go false between rule
     # build and reorder (address lost) while ip6tables stays queryable;
@@ -26395,7 +26706,7 @@ _ss_wl_snapshot_rules() {
     if (( _v6rc == 0 )); then
         out="$(_iptables_q "$IPT6" -S INPUT 2>/dev/null)"; rc=$?
         (( rc == 0 )) || return 1
-        _v6="$(printf '%s\n' "$out" | grep -E -- "--comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        _v6="$(printf '%s\n' "$out" | grep -E -- "-m comment --comment \"?A-Box-${port}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         _v6_taken=1
     elif (( _v6rc == 2 )); then
         return 1
@@ -26500,7 +26811,7 @@ _ss_wl_rollback_to_snapshot() {
         cur_out="$(_iptables_q "$ipt" -S INPUT 2>/dev/null)"; cur_rc=$?
         if (( cur_rc != 0 )); then failed=1; continue; fi
         local cur
-        cur="$(printf '%s\n' "$cur_out" | grep -E -- "--comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        cur="$(printf '%s\n' "$cur_out" | grep -E -- "-m comment --comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         local restore_input="*filter"
         local line pos
         while IFS= read -r line; do
@@ -26592,7 +26903,7 @@ _ss_wl_rollback_to_snapshot() {
         # Compare normalized full sets (order-independent for this check,
         # as head-order was already verified above)
         local final normalized_final
-        final="$(printf '%s\n' "$final_out" | grep -E -- "--comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
+        final="$(printf '%s\n' "$final_out" | grep -E -- "-m comment --comment \"?A-Box-${_SS_WL_SNAP_PORT}-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([[:space:]]|$)" | sed 's/^-A INPUT //')"
         normalized_final=""
         while IFS= read -r line; do
             [[ -n "$line" ]] || continue
@@ -26675,7 +26986,7 @@ clean_nat_rules() {
     }
     local output rule failed=0 owned_re ipv6_nat_error
     local -a argv=()
-    owned_re='--comment "?A-Box-HY2-HOP"?([ \t\r]|$)'
+    owned_re='-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)'
     while :; do
         output=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>/dev/null) || {
             # M-14(3): a missing nat table (container VPS without
@@ -26694,18 +27005,23 @@ clean_nat_rules() {
             # branch below now uses the same strict classifier
             # (O2-02); only the P1-12a "incompatible" exemption is
             # kept there, as an anchored pattern alternative.
+            # v9 (residuals-20261202 leg2): same as clean_chain --
+            # see its comment (AF gate, chdir preamble, veto on
+            # stripped body).
             local _nat_err
             _nat_err=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>&1 >/dev/null || true)
             local _fw_nat_body="$_nat_err"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-            [[ "${IPT##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+            if [[ "${IPT##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                 && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                 && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 break
@@ -26746,16 +27062,21 @@ clean_nat_rules() {
             # unseen), an incompatible table was not created by the
             # iptables API, so no iptables-managed v6 NAT rules can
             # be in it; v4 has no such exemption (F2 G4.6).
+            # v9 (residuals-20261202 leg2): same as clean_chain --
+            # see its comment (AF gate, chdir preamble, veto on
+            # stripped body).
             local _fw_nat_body="$ipv6_nat_error"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-                _fw_nat_body="${_fw_nat_body#*$'\n'}"
-            done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+                _fw_nat_body="${_fw_nat_body#*$'\n'}"
+                _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+            done
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
-            [[ "${IPT6##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$ipv6_nat_error" \
+            if [[ "${IPT6##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                 && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                 && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 : # Exempt: genuinely no v6 NAT table (or incompatible table).
@@ -26785,7 +27106,7 @@ clean_input_rules() {
     }
     local output rule failed=0 owned_re
     local -a argv=()
-    owned_re='--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    owned_re='-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
     remove_native_firewall_rules 2>/dev/null || failed=1
     while :; do
         output=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || { failed=1; break; }
@@ -35242,14 +35563,22 @@ allow_enc_tcp_if_present() {
 # already wrote VLESS_ENC='1' must not leave the flag enabled while the
 # config is rolled back, and a re-enable failure must not clear a flag
 # whose ENC inbounds were restored.
+# F-S1-02 residual (LIM-FS102-1, residuals-20261202 leg2): a rule is
+# removed ONLY for a port whose ENC inbound is NOT in the restored
+# config. The old code removed every port in $@ unconditionally, so a
+# failed RE-enable deleted the still-live rules for 24139/20414 while
+# the restored config still served ENC on them, xray still listened,
+# and VLESS_ENC stayed '1' -- ENC unreachable until the next
+# successful enable. The restored config is the pre-attempt state, so
+# a port it still serves predates this attempt and keeps its rule; a
+# port it no longer serves was opened by this attempt and is removed.
+# The skip needs POSITIVE jq evidence (tag + port in the restored
+# config): an unreadable config or a jq failure removes the rule, the
+# same direction as the _enc_flag derivation below (which also needs
+# positive evidence), so flag and firewall state stay consistent.
 _vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
     local _bak="$1"; shift
     local _p _failed='' _enc_flag='0' _stripped=''
-    for _p in "$@"; do
-        if [[ -n "$_p" ]] && ! remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1; then
-            _failed="${_failed:+$_failed, }firewall rule for port $_p remains"
-        fi
-    done
     if [[ -n "$_bak" && -f "$_bak" ]]; then
         _vless_enc_restore_bak "$_bak" "$XRAY_SLOT_CFG" || _failed="${_failed:+$_failed, }config not restored"
         restart_service_soft xray >/dev/null 2>&1 || _failed="${_failed:+$_failed, }service restart failed"
@@ -35262,6 +35591,24 @@ _vless_enc_rollback_enable() { # $1=snapshot $2...=allowed ports
             _enc_flag='1'
         fi
     fi
+    for _p in "$@"; do
+        # F-S1-02 residual: keep the rule for a port the restored
+        # config still serves (pre-existing rule, not this attempt's).
+        if [[ -n "$_p" && -n "$_stripped" ]]; then
+            local _keep_tag=''
+            if [[ "$_p" == "${VLESS_ENC_PORT:-}" ]]; then
+                _keep_tag='vision-enc'
+            elif [[ "$_p" == "${VLESS_ENC_XHTTP_PORT:-}" ]]; then
+                _keep_tag='xhttp-enc'
+            fi
+            if [[ -n "$_keep_tag" ]] && jq -e --arg t "$_keep_tag" --argjson p "$_p" 'any(.inbounds[]?; .tag == $t and .port == $p)' <<< "$_stripped" >/dev/null 2>&1; then
+                continue
+            fi
+        fi
+        if [[ -n "$_p" ]] && ! remove_abox_native_firewall_rule "$_p" tcp >/dev/null 2>&1; then
+            _failed="${_failed:+$_failed, }firewall rule for port $_p remains"
+        fi
+    done
     # Do not invent state: when the flag is 0 and .env never carried the
     # key, leave .env alone (absent means disabled); likewise leave an
     # unset shell variable unset when the derived flag is 0.
@@ -35405,12 +35752,36 @@ _vless_enc_reg_snapshot() { # $1=dir $2...=tags
 # (both substitutions yield ""), and the trailing 'X' sentinel stops
 # command substitution stripping trailing newlines (a file ending in
 # "\n" would otherwise compare equal to the same bytes without it).
+# C2 fallback known limits (residuals-20261202 leg2, LIM-C2f-1/2):
+# the cat branch cannot see NUL bytes -- command substitution strips
+# them, so a\0b compared equal to ab -- and a file vanishing mid-read
+# compared equal to an empty file (both reads yield ""). Both are
+# hardened below: when cmp is absent, od is tried first (its hex dump
+# is byte-exact, NULs included, and a failed od returns 1); the cat
+# branch keeps a byte-count guard (a NUL-containing file cannot equal
+# its NUL-stripped twin unless the sizes also match) and a post-read
+# -f re-check (a file that vanished mid-read must not compare equal).
+# Residual hole, documented not asserted: a\0b vs ab\0 with NO od --
+# same size, same stripped content, still compares equal. od is
+# coreutils like cat, so it is present wherever cat is in practice.
 _vless_enc_reg_files_equal() { # $1 $2
     [[ -f "$1" && -f "$2" ]] || return 1
     if command -v cmp >/dev/null 2>&1; then
         cmp -s -- "$1" "$2"
+    elif command -v od >/dev/null 2>&1; then
+        local _d1 _d2 _o1 _o2
+        _d1=$(od -An -v -tx1 "$1" 2>/dev/null); _o1=$?
+        _d2=$(od -An -v -tx1 "$2" 2>/dev/null); _o2=$?
+        (( _o1 == 0 && _o2 == 0 )) || return 1
+        [[ "$_d1" == "$_d2" ]] || return 1
+        [[ -f "$1" && -f "$2" ]]
     else
-        [[ "$(cat -- "$1" 2>/dev/null; printf 'X')" == "$(cat -- "$2" 2>/dev/null; printf 'X')" ]]
+        local _s1 _s2
+        _s1=$(wc -c <"$1" 2>/dev/null) || return 1
+        _s2=$(wc -c <"$2" 2>/dev/null) || return 1
+        [[ "$_s1" == "$_s2" ]] || return 1
+        [[ "$(cat -- "$1" 2>/dev/null; printf 'X')" == "$(cat -- "$2" 2>/dev/null; printf 'X')" ]] || return 1
+        [[ -f "$1" && -f "$2" ]]
     fi
 }
 
@@ -35874,7 +36245,22 @@ vless_enc_status() {
         _vless_enc_fw_residual "${VLESS_ENC_XHTTP_PORT:-}" && _runtime_ok=0
     fi
     if [[ "$_flag" == '1' ]]; then
-        msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
+        # F-S1-02 residual (LIM-FS102-2): name only the legs the live
+        # config actually has (mirroring the enable success message).
+        # The old code always printed both .env ports, so a
+        # vision-only deploy claimed an XHTTP-ENC port 20414 that has
+        # no inbound. No leg at all (flag set, config empty) keeps the
+        # legacy two-port line; the unverified note below already fires
+        # there via _runtime_ok=0.
+        if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
+            msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
+        elif (( _has_xhttp_enc == 1 )); then
+            msg "$(tprintf vless_enc_status_on_xhttp "${VLESS_ENC_XHTTP_PORT:-}")"
+        elif (( _has_vision_enc == 1 )); then
+            msg "$(tprintf vless_enc_status_on_vision "${VLESS_ENC_PORT:-}")"
+        else
+            msg "$(tprintf vless_enc_status_on "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")"
+        fi
     else
         msg "$(tr_msg vless_enc_status_off)"
     fi
@@ -36930,6 +37316,14 @@ deploy_official_hy2() {
         assert_no_foreign_core_conflicts hysteria
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || confirm_deployment_replacement hysteria HY2
         begin_deployment_transaction 'official Hysteria 2 deployment' hysteria || return 1
+        # N-2 follow-up (2026-12-02): the clean block below deletes
+        # live owned firewall rules before the wizard prompts; set
+        # the flag first so a prompt abort can restore them. The
+        # count is the pre-clean owned-rule total the restore
+        # accounts against (-1 when it cannot be read: the restore
+        # then skips the consistency check, never blocks the deploy).
+        ABOX_DEPLOY_TX_FW_PRECLEANED=1
+        ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
         residue_takeover_clear || { deployment_transaction_rollback; return 1; }
         clean_nat_rules || die "$(tr_msg cl_nat)"
         clean_input_rules || die "$(tr_msg cl_input)"
@@ -37388,7 +37782,13 @@ _tx_arm_rollback_critical_section() {
 # commit still takes the conservative (mutated) path. Pre-prompt
 # firewall preparation (residue_takeover_clear, clean_nat_rules,
 # clean_input_rules, save_firewall_rules) does NOT mark: it only
-# touches A-Box-owned rules the deploy itself recreates. The SS
+# touches A-Box-owned rules the deploy itself recreates. N-2
+# follow-up (2026-12-02): it DOES set ABOX_DEPLOY_TX_FW_PRECLEANED
+# (direct assignment at each deploy site, before the block) plus the
+# pre-clean owned-rule count ABOX_DEPLOY_TX_FW_PRECLEANED_RULES, so
+# the no-op rollback can restore the rules it deleted from the
+# pre-backup's firewall snapshots and verify the count; without the
+# flag the no-op branch restores nothing. The SS
 # whitelist apply (_apply_ss_whitelist_txn) DOES mark (O3-01): it runs
 # after the wizard prompts and its DROP rules are not recreated by a
 # deploy that never happens, so an abort must take the full rollback. The rollback
@@ -38306,6 +38706,166 @@ _tx_resume_run() {
     return "$_rrc"
 }
 
+# N-2 follow-up (2026-12-02): restore the firewall rules the
+# pre-cleanup block deleted, for the unmutated-abort path.
+#
+# The pre-cleanup block (residue_takeover_clear, clean_nat_rules,
+# clean_input_rules, save_firewall_rules) runs after begin and before
+# the wizard prompts, and it does NOT mark the transaction mutated
+# (by design: it only touches A-Box's own rules, which a completed
+# deploy rebuilds). An abort at a prompt therefore takes the no-op
+# rollback branch, and the deleted live rules never came back until
+# the next full deploy -- the known limitation recorded in the N-2
+# DESIGN.md ("no rule snapshot to restore from").
+#
+# That premise no longer holds: begin takes its pre-backup with
+# backup_current_config, which captures fresh meta/iptables.snapshot
+# + meta/ip6tables.snapshot from the live kernel (see
+# capture_abox_iptables_snapshot), so the pre-clean state IS
+# restorable. _tx_restore_preclean_fw_rules re-adds ONLY the snapshot
+# rules currently missing from the kernel (diff-based), so rules the
+# cleanup did not touch are never duplicated. It is best-effort: any
+# failure returns 1 and the caller records it, but the no-op rollback
+# itself still completes (the abort succeeded; the firewall gap is
+# then a recorded residual, not a silent one).
+#
+# The caller gates on ABOX_DEPLOY_TX_FW_PRECLEANED, set by the three
+# deploy sites immediately before their clean block and cleared by
+# begin / commit / both rollback tails. The helper is guarded by
+# declare -F at the call site (extraction fixtures that do not pull
+# it in must never see rc 127 from the no-op branch), and every call
+# inside it is in an || / if context, so a missing callee fails
+# closed as rc 1 instead of leaking 127.
+_tx_fw_missing_rules() {
+    # _tx_fw_missing_rules <snapshot> <family 4|6> <out-file>
+    # Writes the snapshot's owned rules that are missing from the live
+    # kernel to <out-file>, grouped by table (*table / -A ... / COMMIT)
+    # for iptables-restore. Empty <out-file> means nothing is missing.
+    # Returns 1 when the live state cannot be read.
+    local snap="$1" fam="$2" out="$3" cmd="" all="" norm_snap="" norm_live=""
+    [[ -f "$snap" && ! -L "$snap" ]] || return 1
+    if [[ "$fam" == 6 ]]; then cmd=ip6tables-save; else cmd=iptables-save; fi
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        # No v6 userspace binary and no usable IPv6: there is no v6
+        # kernel state to compare against (same exemption as
+        # capture_abox_iptables_snapshot). Any other missing binary
+        # is a failure, never an empty diff.
+        if [[ "$fam" == 6 ]] && ! host_has_usable_ipv6 2>/dev/null; then
+            : > "$out" || return 1
+            return 0
+        fi
+        return 1
+    fi
+    all=$(mktemp) || return 1
+    if ! "$cmd" > "$all" 2>/dev/null; then rm -f -- "$all"; return 1; fi
+    norm_snap=$(mktemp) || { rm -f -- "$all"; return 1; }
+    norm_live=$(mktemp) || { rm -f -- "$all" "$norm_snap"; return 1; }
+    extract_abox_iptables_rules "$snap" all > "$norm_snap" 2>/dev/null || { rm -f -- "$all" "$norm_snap" "$norm_live"; return 1; }
+    extract_abox_iptables_rules "$all" all > "$norm_live" 2>/dev/null || { rm -f -- "$all" "$norm_snap" "$norm_live"; return 1; }
+    rm -f -- "$all"
+    # Two-file awk keyed on FILENAME, not FNR==NR: when the live file
+    # is empty (every owned rule was cleaned), FNR==NR stays true
+    # into the second file and the snapshot rules would be recorded
+    # as live instead of emitted as missing (verified by fixture).
+    awk -v livefile="$norm_live" '
+        FILENAME == livefile {
+            if (/^\*/) { t = $0; next }
+            if (/^-A /) seen[t SUBSEP $0] = 1
+            next
+        }
+        {
+            if (/^\*/) { t = $0; next }
+            if (/^-A / && !((t SUBSEP $0) in seen)) {
+                if (t != emitted) { if (emitted != "") print "COMMIT"; print t; emitted = t }
+                print
+            }
+        }
+        END { if (emitted != "") print "COMMIT" }
+    ' "$norm_live" "$norm_snap" > "$out" || { rm -f -- "$norm_snap" "$norm_live"; return 1; }
+    rm -f -- "$norm_snap" "$norm_live"
+    return 0
+}
+
+_tx_count_owned_fw_rules() {
+    # Prints the number of live owned firewall rules (v4 + v6) on
+    # stdout. Best-effort: prints -1 and returns 1 when the live
+    # state cannot be read (the caller treats -1 as "unknown" and
+    # skips the consistency check, never blocks the deploy).
+    local cmd="" all="" norm="" n=0 total=0
+    for cmd in iptables-save ip6tables-save; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            if [[ "$cmd" == ip6tables-save ]] && ! host_has_usable_ipv6 2>/dev/null; then
+                continue
+            fi
+            printf '%s\n' "-1"
+            return 1
+        fi
+        all=$(mktemp) || { printf '%s\n' "-1"; return 1; }
+        if ! "$cmd" > "$all" 2>/dev/null; then rm -f -- "$all"; printf '%s\n' "-1"; return 1; fi
+        norm=$(mktemp) || { rm -f -- "$all"; printf '%s\n' "-1"; return 1; }
+        if ! extract_abox_iptables_rules "$all" all > "$norm" 2>/dev/null; then rm -f -- "$all" "$norm"; printf '%s\n' "-1"; return 1; fi
+        rm -f -- "$all"
+        n=$(grep -c '^-A ' "$norm" 2>/dev/null || true)
+        rm -f -- "$norm"
+        [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "-1"; return 1; }
+        total=$((total + n))
+    done
+    printf '%s\n' "$total"
+    return 0
+}
+
+_tx_restore_preclean_fw_rules() {
+    # _tx_restore_preclean_fw_rules <backup-archive> <expected-count>
+    # Re-adds the A-Box firewall rules the pre-cleanup block deleted,
+    # from the pre-backup's meta snapshots. <expected-count> is the
+    # owned-rule count taken at the clean-block site (-1 = unknown).
+    # Sets _TX_FW_RESTORED_COUNT to the number of rules re-added.
+    # Returns 0 when nothing was missing or the restore (plus
+    # post-restore verification) passed; 1 on any failure -- including
+    # an inconsistent snapshot: when the expected count is known, the
+    # live owned-rule count after the restore must cover it, otherwise
+    # some pre-clean rule is unrecoverable (e.g. an empty/corrupt
+    # snapshot) and the loss must be recorded, not silently reported
+    # as restored. Never dies, never touches services or files.
+    local backup="${1:-}" expected="${2:--1}" tmpdir="" f="" snap="" rc=0
+    local miss_n=0 live_total=0
+    _TX_FW_RESTORED_COUNT=0
+    [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
+    [[ "$expected" =~ ^-?[0-9]+$ ]] || expected=-1
+    tmpdir=$(mktemp -d /run/A-Box-tx-fw-restore.XXXXXX 2>/dev/null) || return 1
+    chmod 700 -- "$tmpdir" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
+    if ! tar -xzf "$backup" -C "$tmpdir" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null; then
+        rm -rf -- "$tmpdir"
+        return 1
+    fi
+    for f in 4 6; do
+        if [[ "$f" == 6 ]]; then snap="$tmpdir/meta/ip6tables.snapshot"; else snap="$tmpdir/meta/iptables.snapshot"; fi
+        [[ -f "$snap" ]] || { rc=1; continue; }
+        if ! _tx_fw_missing_rules "$snap" "$f" "$tmpdir/missing.$f"; then rc=1; continue; fi
+        if [[ -s "$tmpdir/missing.$f" ]]; then
+            miss_n=$((miss_n + $(grep -c '^-A ' "$tmpdir/missing.$f" 2>/dev/null || true)))
+            if ! restore_abox_iptables_snapshot "$tmpdir/missing.$f" "$f" all 2>/dev/null; then rc=1; continue; fi
+            # Verify the restore closed the gap; a silent no-op
+            # restore must not report success.
+            if ! _tx_fw_missing_rules "$snap" "$f" "$tmpdir/verify.$f"; then rc=1; continue; fi
+            [[ -s "$tmpdir/verify.$f" ]] && rc=1
+        fi
+    done
+    rm -rf -- "$tmpdir"
+    _TX_FW_RESTORED_COUNT="$miss_n"
+    if (( rc != 0 )); then return 1; fi
+    # Post-restore accounting: every pre-clean rule must be live
+    # again. The per-snapshot verify above only proves the snapshot's
+    # own rules are back; it cannot see rules the snapshot never
+    # held. The site-taken expected count closes that gap.
+    if (( expected >= 0 )); then
+        live_total=$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)
+        [[ "$live_total" =~ ^[0-9]+$ ]] || return 1
+        (( live_total >= expected )) || return 1
+    fi
+    return 0
+}
+
 deployment_transaction_rollback_inner() {
     # F3 A2: a serial retry runs with ACTIVE already cleared by the
     # first attempt; RESUMING (established by
@@ -38365,9 +38925,55 @@ deployment_transaction_rollback_inner() {
     # extraction fixture) that never ran a marked primitive would also
     # no-op -- and report success -- while its restore is failing.
     if [[ "${ABOX_DEPLOY_TX_RESUMING:-0}" != 1 && "${ABOX_DEPLOY_TX_MUTATED:-0}" != 1 && "${ABOX_DEPLOY_TX_BEGUN:-0}" == 1 ]]; then
-        msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
+        # N-2 follow-up (2026-12-02): the pre-cleanup block runs
+        # before the wizard prompts without marking the transaction,
+        # so an abort at a prompt lands here with live owned firewall
+        # rules already deleted. Restore them from the pre-backup's
+        # firewall snapshots when the block ran (flag-gated, diff
+        # based, best-effort). A failed restore is recorded in the
+        # state file but never fails this no-op rollback: the abort
+        # itself succeeded, and the firewall gap is then a recorded
+        # residual instead of a silent one.
+        local _fw_restored=0 _fw_failed=0 _fw_repersist_failed=0
+        if [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
+            _TX_FW_RESTORED_COUNT=0
+            if declare -F _tx_restore_preclean_fw_rules >/dev/null 2>&1 && _tx_restore_preclean_fw_rules "${ABOX_DEPLOY_TX_BACKUP:-}" "${ABOX_DEPLOY_TX_FW_PRECLEANED_RULES:--1}"; then
+                (( _TX_FW_RESTORED_COUNT > 0 )) && _fw_restored=1
+            else
+                _fw_failed=1
+            fi
+        fi
+        # GPT-B2 (residuals-20261202 gpt1): the pre-cleanup block
+        # persisted the CLEANED kernel state to $ABOX_DIR/iptables.v4/v6,
+        # and the kernel restore above does not re-persist it -- the
+        # next boot (firewall_restore.sh) would reload the cleaned
+        # rules and drop the restored ones again. Re-save the restored
+        # kernel state when rules were actually restored. A save
+        # failure is recorded only, never fails this no-op rollback;
+        # and when the restore failed (_fw_failed==1) never re-save,
+        # or the still-broken state would be persisted as good.
+        if (( _fw_restored == 1 )); then
+            if ! { declare -F save_firewall_rules >/dev/null 2>&1 && save_firewall_rules 2>/dev/null; }; then
+                _fw_repersist_failed=1
+            fi
+        fi
+        if (( _fw_restored == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; the pre-cleanup rules were restored.${NC}"
+        elif (( _fw_failed == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; restoring the pre-cleanup rules FAILED (see rollback state).${NC}"
+        elif [[ "${ABOX_DEPLOY_TX_FW_PRECLEANED:-0}" == 1 ]]; then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; no rules needed restoring.${NC}"
+        else
+            msg "${YELLOW}[!] ${reason} aborted before any live change; nothing to restore.${NC}"
+        fi
+        if (( _fw_repersist_failed == 1 )); then
+            msg "${YELLOW}[!] ${reason} aborted after firewall pre-cleanup; the restored rules could NOT be re-saved to disk (see rollback state) -- the next boot would reload the pre-cleanup rules.${NC}"
+        fi
         {
             printf 'rollback: noop (unmutated)\n'
+            (( _fw_restored == 1 )) && printf 'rollback: fw-restored\n'
+            (( _fw_failed == 1 )) && printf 'rollback: fw-restore-failed\n'
+            (( _fw_repersist_failed == 1 )) && printf 'rollback: fw-repersist-failed\n'
             printf 'rollback: complete\n'
         } >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
         if [[ -n "$tx_tmp" ]]; then
@@ -38387,6 +38993,8 @@ deployment_transaction_rollback_inner() {
         ABOX_DEPLOY_TX_RESUMING=0
         ABOX_DEPLOY_TX_MUTATED=0
         ABOX_DEPLOY_TX_BEGUN=0
+        ABOX_DEPLOY_TX_FW_PRECLEANED=0
+        ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
         standalone_preserve_cleanup
         return 0
     fi
@@ -38561,6 +39169,8 @@ deployment_transaction_rollback_inner() {
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     # Carbon H-11(4): a deploy that reached rollback may have left a
     # preserve snapshot behind; reap it now that the pre-operation
     # state is restored (diagnostics copy first, then remove).
@@ -38713,6 +39323,8 @@ begin_deployment_transaction() {
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0
@@ -38801,6 +39413,8 @@ commit_deployment_transaction() {
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED=0
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     ABOX_TX_TERMINATE_PENDING_SIG=''
     ABOX_TX_TERMINATE_PENDING_CODE=''
     ABOX_TX_ROLLBACK_TERMINATING=0
@@ -47717,6 +48331,14 @@ deploy_xray() {
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
     if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    # N-2 follow-up (2026-12-02): the clean block below deletes live
+    # owned firewall rules before the wizard prompts; set the flag
+    # first so a prompt abort can restore them. The count is the
+    # pre-clean owned-rule total the restore accounts against (-1
+    # when it cannot be read: the restore then skips the consistency
+    # check, never blocks the deploy).
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
     residue_takeover_clear || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
@@ -48258,6 +48880,14 @@ deploy_singbox() {
     confirm_deployment_replacement singbox "$MODE_IN"
     standalone_preserve_snapshot sing-box /etc/sing-box/config.json || return 1
     begin_deployment_transaction "sing-box ${MODE_IN} deployment" sing-box || return 1
+    # N-2 follow-up (2026-12-02): the clean block below deletes live
+    # owned firewall rules before the wizard prompts; set the flag
+    # first so a prompt abort can restore them. The count is the
+    # pre-clean owned-rule total the restore accounts against (-1
+    # when it cannot be read: the restore then skips the consistency
+    # check, never blocks the deploy).
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
     residue_takeover_clear || { deployment_transaction_rollback; return 1; }
     clean_nat_rules || die "$(tr_msg cl_nat)"
     clean_input_rules || die "$(tr_msg cl_input)"
@@ -50918,7 +51548,7 @@ remove_ss_source_whitelist_rules() {
         for proto in tcp udp; do
             while :; do
                 ipt_out=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { failed=1; break; }
-                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("--comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
+                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("-m comment --comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
                 [[ -n "$line" ]] || break
                 line=${line//\"/}
                 rule="${line#-A INPUT }"
@@ -50950,7 +51580,7 @@ sync_ss_whitelist_ip_to_env() {
     # rules still yields an empty list, which is a genuine empty
     # whitelist and is written as before.
     ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-        $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+        $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
             for (i = 1; i < NF; i++) {
                 if ($i == "-s") { sub(/\/32$/, "", $(i+1)); print $(i+1) }
             }
@@ -50965,7 +51595,7 @@ sync_ss_whitelist_ip_to_env() {
             return 1
         fi
         v6ips=$(set -o pipefail; awk -v port="$SS_PORT" '
-            $0 ~ ("--comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
+            $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL6(:A-Box-tmp-[0-9]+-[0-9]+)?\"?([ \t\r]|$)") && $0 ~ /-j ACCEPT([ \t\r]|$)/ {
                 for (i = 1; i < NF; i++) {
                     if ($i == "-s") { sub(/\/128$/, "", $(i+1)); print $(i+1) }
                 }
@@ -53565,16 +54195,21 @@ _hy2hop_fetch_ipt_listing() {
         # chains". Classify the whole diagnostic the strict way
         # instead; only a genuinely missing (or nft-incompatible)
         # nat table returns rc 0 with an empty listing.
+        # v9 (residuals-20261202 leg2): same as clean_chain -- see
+        # its comment (AF gate, chdir preamble, veto on stripped
+        # body).
         local _fw_nat_body="$_err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
-            _fw_nat_body="${_fw_nat_body#*$'\n'}"
-        done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_first" == 'modprobe: can'"'"'t change directory to '*': No such file or directory') && "$_fw_nat_body" == *$'\n'* ]]; do
+            _fw_nat_body="${_fw_nat_body#*$'\n'}"
+            _fw_nat_first="${_fw_nat_body%%$'\n'*}"
+        done
+        _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$|^table [\x27\x22]?nat[\x27\x22]? is incompatible, use [\x27\x22]?nft[\x27\x22]? tool$'
-        [[ "${_bin##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_err" \
+        if [[ "${_bin##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
             && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
             && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             printf '%s' ''; return 0
@@ -64213,6 +64848,57 @@ EOF_DNS
     rm -rf -- "$dns_snap_tmp"
 }
 
+# RES-LEG0 (2026-12-02): measure a winner's paired IPv6 resolver with
+# real queries before it is applied. The probe function is passed by
+# name: dns_probe_once (plain UDP, 2nd arg = port 53) or
+# dns_dot_probe_once / dns_doh_probe_once (2nd arg = TLS hostname).
+# Three rounds, same >=2/3 availability gate as the IPv4 benchmark.
+# Sets DNS_V6_SUCCESSES and (on pass) DNS_V6_MEDIAN; returns 0 only
+# when the pair passed. It prints nothing itself: the caller reports
+# via dns_report_v6_pair.
+DNS_V6_MEDIAN=''
+DNS_V6_SUCCESSES=0
+dns_measure_v6_pair() {
+    local probe_fn="$1" v6="$2" x="$3" result successes=0 round
+    local -a timings=()
+    DNS_V6_MEDIAN=''; DNS_V6_SUCCESSES=0
+    for round in 1 2 3; do
+        result=$("$probe_fn" "$v6" "$x" example.com 2>/dev/null || true)
+        if [[ "$result" =~ ^[0-9]+([.][0-9]+)?$ ]]; then timings+=("$result"); successes=$((successes+1)); fi
+    done
+    DNS_V6_SUCCESSES="$successes"
+    (( successes >= 2 )) || return 1
+    DNS_V6_MEDIAN=$(printf '%s\n' "${timings[@]}" | LC_ALL=C sort -n | awk '{v[NR]=$1} END {if (NR%2) print v[(NR+1)/2]; else printf "%.1f", (v[NR/2]+v[NR/2+1])/2}')
+    return 0
+}
+
+# RES-LEG0: one-line per-language report of a paired-IPv6 measurement.
+# $1 = ok|fail, $2 = IPv6 address, $3 = successes, $4 = median ms (ok only).
+dns_report_v6_pair() {
+    local status="$1" v6="$2" successes="$3" median="${4:-}" line=''
+    case "$status" in
+        ok)
+            case "${ABOX_LANG:-zh}" in
+                en) line="IPv6 $v6: $successes/3 successful, median ${median} ms; the IPv6 resolver is reachable." ;;
+                ru) line="IPv6 $v6: успешно $successes/3, медиана ${median} мс; IPv6-резолвер доступен." ;;
+                fa) line="IPv6 $v6: موفق $successes/3، میانه ${median} میلی‌ثانیه؛ resolver IPv6 در دسترس است." ;;
+                zh-tw) line="IPv6 $v6：成功 $successes/3，中位數 ${median} ms，IPv6 解析器可用。" ;;
+                ja) line="IPv6 $v6: 成功 $successes/3、中央値 ${median} ms。IPv6 リゾルバーは利用可能です。" ;;
+                *) line="IPv6 $v6：成功 $successes/3，中位数 ${median} ms，IPv6 解析器可用。" ;;
+            esac ;;
+        *)
+            case "${ABOX_LANG:-zh}" in
+                en) line="IPv6 $v6: $successes/3 successful, below the availability threshold; no separate IPv6 resolver is applied." ;;
+                ru) line="IPv6 $v6: успешно $successes/3, ниже порога доступности; отдельный IPv6-резолвер не применяется." ;;
+                fa) line="IPv6 $v6: موفق $successes/3، کمتر از آستانه دسترس‌پذیری؛ resolver IPv6 جداگانه اعمال نمی‌شود." ;;
+                zh-tw) line="IPv6 $v6：成功 $successes/3，未通過可用性門檻，不單獨應用 IPv6。" ;;
+                ja) line="IPv6 $v6: 成功 $successes/3、可用性のしきい値未満のため、IPv6 を別途適用しません。" ;;
+                *) line="IPv6 $v6：成功 $successes/3，未通过可用性门槛，不单独应用 IPv6。" ;;
+            esac ;;
+    esac
+    msg "${YELLOW}${line}${NC}"
+}
+
 dns_probe_once() {
     local server="$1" port="${2:-53}" name="${3:-example.com}"
     command -v python3 >/dev/null 2>&1 || return 1
@@ -64284,12 +64970,12 @@ dns_dot_prefer() {
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DoT preference test: three real example.com queries per candidate (TLS handshake included)${NC}" ;;
-        ru) msg "${CYAN}Проверка DoT: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие)${NC}" ;;
-        fa) msg "${CYAN}آزمون DoT: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS)${NC}" ;;
-        zh-tw) msg "${CYAN}DoT 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）${NC}" ;;
-        ja) msg "${CYAN}DoT 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）${NC}" ;;
-        *) msg "${CYAN}DoT 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）${NC}" ;;
+        en) msg "${CYAN}DoT preference test: three real example.com queries per candidate (TLS handshake included); when this host has IPv6, the winner's IPv6 pair is measured too${NC}" ;;
+        ru) msg "${CYAN}Проверка DoT: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие); при наличии IPv6 у хоста дополнительно измеряется IPv6-пара победителя${NC}" ;;
+        fa) msg "${CYAN}آزمون DoT: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS)؛ در صورت داشتن IPv6، جفت IPv6 برنده نیز اندازه‌گیری می‌شود${NC}" ;;
+        zh-tw) msg "${CYAN}DoT 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）；本機有 IPv6 時另測勝出者的 IPv6 配對${NC}" ;;
+        ja) msg "${CYAN}DoT 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。このホストに IPv6 がある場合、勝者の IPv6 ペアも測定します${NC}" ;;
+        *) msg "${CYAN}DoT 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）；本机有 IPv6 时另测胜出者的 IPv6 配对${NC}" ;;
     esac
     for i in 0 1 2 3; do
         name="${names[$i]}"; v4="${v4s[$i]}"; v6="${v6s[$i]}"; host="${hosts[$i]}"; label="$name ($v4)"
@@ -64331,35 +65017,50 @@ dns_dot_prefer() {
         esac
         pause_return; return 1;
     }
+    # RES-LEG0: measure the winner's paired IPv6 DoT endpoint with real
+    # TLS queries before applying it. Only when the host has usable
+    # IPv6; a pair that fails the >=2/3 gate is NOT written (best_v6
+    # is cleared), and without usable IPv6 no v6 is applied at all --
+    # the old code wrote the unmeasured pair in every case.
+    local _v6_pair="$best_v6"
+    best_v6=''
+    if host_has_usable_ipv6 2>/dev/null && [[ -n "$_v6_pair" ]]; then
+        if dns_measure_v6_pair dns_dot_probe_once "$_v6_pair" "$best_host"; then
+            best_v6="$_v6_pair"
+            dns_report_v6_pair ok "$best_v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+        else
+            dns_report_v6_pair fail "$_v6_pair" "$DNS_V6_SUCCESSES"
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured DoT candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
-            msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4, IPv6 and TLS hostname.'
+            msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4 and TLS hostname; its IPv6 pair is applied only if it also passed measurement.'
             prompt='Apply this DoT resolver as host DNS? [Y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoT сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
-            msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4, IPv6 и TLS-имя победителя.'
+            msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4 и TLS-имя победителя; его IPv6-пара — только если она тоже прошла измерение.'
             prompt='Применить этот DoT для системы? [Y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoT فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
-            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و IPv6 و نام TLS برنده اعمال می‌شود.'
+            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و نام TLS برنده اعمال می‌شود؛ جفت IPv6 آن تنها در صورت گذراندن اندازه‌گیری اعمال می‌شود.'
             prompt='این DoT برای سیستم اعمال شود؟ [Y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoT 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
-            msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4、IPv6 與 TLS 主機名應用。'
+            msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4 與 TLS 主機名應用，IPv6 配對僅在通過實測後一併應用。'
             prompt='將該 DoT 解析器應用為本機 DNS？[Y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoT 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
-            msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 / IPv6 / TLS ホスト名で適用します。'
+            msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 と TLS ホスト名で適用します。IPv6 ペアは測定に合格した場合にのみ併せて適用します。'
             prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoT 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
-            msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4、IPv6 与 TLS 主机名应用。'
+            msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4 与 TLS 主机名应用，IPv6 配对仅在通过实测后一并应用。'
             prompt='将该 DoT 解析器应用为本机 DNS？[Y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
@@ -64456,22 +65157,23 @@ dns_doh_prefer() {
     local result successes median best='' best_ms=999999 best_success=0 round prompt canceled
     local -a names=('Cloudflare' 'Google' 'AdGuard')
     local -a v4s=('1.1.1.1' '8.8.8.8' '94.140.14.14')
+    local -a v6s=('2606:4700:4700::1111' '2001:4860:4860::8888' '2a10:50c0::ad1:ff')
     local -a hosts=('cloudflare-dns.com' 'dns.google' 'dns.adguard-dns.com')
     local -a srvs=('cloudflare' 'google' 'adguard-dns-doh')
-    local i name v4 host srv label best_srv=''
+    local i name v4 v6 host srv label best_srv='' best_v6='' best_host=''
     local -a timings=()
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DoH preference test: three real example.com queries per candidate (TLS handshake included). Quad9 is excluded: its DoH requires HTTP/2, which this probe cannot speak.${NC}" ;;
-        ru) msg "${CYAN}Проверка DoH: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие). Quad9 исключён: его DoH требует HTTP/2.${NC}" ;;
-        fa) msg "${CYAN}آزمون DoH: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS). Quad9 حذف شده: DoH آن HTTP/2 می‌خواهد.${NC}" ;;
-        zh-tw) msg "${CYAN}DoH 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）。Quad9 的 DoH 強制 HTTP/2，探針無法測量，未納入。${NC}" ;;
-        ja) msg "${CYAN}DoH 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。Quad9 は DoH に HTTP/2 を必須とするため除外。${NC}" ;;
-        *) msg "${CYAN}DoH 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）。Quad9 的 DoH 强制 HTTP/2，探针无法测量，未纳入。${NC}" ;;
+        en) msg "${CYAN}DoH preference test: three real example.com queries per candidate (TLS handshake included). When this host has IPv6, the winner's IPv6 endpoint is measured too. Quad9 is excluded: its DoH requires HTTP/2, which this probe cannot speak.${NC}" ;;
+        ru) msg "${CYAN}Проверка DoH: три реальных запроса example.com к каждому серверу (включая TLS-рукопожатие). При наличии IPv6 у хоста дополнительно измеряется IPv6-адрес победителя. Quad9 исключён: его DoH требует HTTP/2.${NC}" ;;
+        fa) msg "${CYAN}آزمون DoH: سه پرس‌وجوی واقعی example.com برای هر سرور (شامل دست‌دهی TLS). در صورت داشتن IPv6، نقطه پایانی IPv6 برنده نیز اندازه‌گیری می‌شود. Quad9 حذف شده: DoH آن HTTP/2 می‌خواهد.${NC}" ;;
+        zh-tw) msg "${CYAN}DoH 自動測速：每個候選對 example.com 發起 3 次真實查詢（含 TLS 握手）。本機有 IPv6 時另測勝出者的 IPv6 端點。Quad9 的 DoH 強制 HTTP/2，探針無法測量，未納入。${NC}" ;;
+        ja) msg "${CYAN}DoH 優先度テスト: 各候補について example.com への実際のクエリを 3 回（TLS ハンドシェイク込み）。このホストに IPv6 がある場合、勝者の IPv6 エンドポイントも測定します。Quad9 は DoH に HTTP/2 を必須とするため除外。${NC}" ;;
+        *) msg "${CYAN}DoH 自动测速：每个候选对 example.com 发起 3 次真实查询（含 TLS 握手）。本机有 IPv6 时另测胜出者的 IPv6 端点。Quad9 的 DoH 强制 HTTP/2，探针无法测量，未纳入。${NC}" ;;
     esac
     for i in 0 1 2; do
-        name="${names[$i]}"; v4="${v4s[$i]}"; host="${hosts[$i]}"; srv="${srvs[$i]}"; label="$name ($v4)"
+        name="${names[$i]}"; v4="${v4s[$i]}"; v6="${v6s[$i]}"; host="${hosts[$i]}"; srv="${srvs[$i]}"; label="$name ($v4)"
         timings=(); successes=0
         for round in 1 2 3; do
             result=$(dns_doh_probe_once "$v4" "$host" example.com 2>/dev/null || true)
@@ -64487,7 +65189,7 @@ dns_doh_prefer() {
                 ja) msg "${YELLOW}$label${NC}: 成功: $successes/3、中央値: ${median} ms" ;;
                 *) msg "${YELLOW}$label${NC}: 成功 $successes/3，中位数 ${median} ms" ;;
             esac
-            if (( successes > best_success )) || { (( successes == best_success )) && awk -v a="$median" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then best="$label"; best_ms="$median"; best_success=$successes; best_srv="$srv"; fi
+            if (( successes > best_success )) || { (( successes == best_success )) && awk -v a="$median" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then best="$label"; best_ms="$median"; best_success=$successes; best_srv="$srv"; best_v6="$v6"; best_host="$host"; fi
         else
             case "${ABOX_LANG:-zh}" in
                 en) msg "${YELLOW}$label${NC}: 0/3 successful" ;;
@@ -64510,6 +65212,20 @@ dns_doh_prefer() {
         esac
         pause_return; return 1;
     }
+    # RES-LEG0: measure the winner's IPv6 DoH endpoint with real TLS
+    # queries, only when the host has usable IPv6. The result is
+    # reported, not applied: DoH is applied through the local
+    # dnscrypt-proxy forwarder (dns_enable_doh), whose upstream
+    # address selection lives in its server stamp, not in this code --
+    # so there is no v6 address to pass, and a failed v6 endpoint
+    # never blocks the working IPv4 DoH path.
+    if host_has_usable_ipv6 2>/dev/null && [[ -n "$best_v6" ]]; then
+        if dns_measure_v6_pair dns_doh_probe_once "$best_v6" "$best_host"; then
+            dns_report_v6_pair ok "$best_v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+        else
+            dns_report_v6_pair fail "$best_v6" "$DNS_V6_SUCCESSES"
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured DoH candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
@@ -64559,13 +65275,13 @@ dns_auto_prefer() {
     command -v python3 >/dev/null 2>&1 || { msg "${RED}DNS benchmark requires Python 3.${NC}"; pause_return; return 1; }
     clear
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}DNS preference test: three real example.com queries per candidate${NC}" ;;
-        ru) msg "${CYAN}Проверка DNS: три реальных запроса example.com к каждому серверу${NC}" ;;
-        fa) msg "${CYAN}آزمون DNS: سه پرس‌وجوی واقعی example.com برای هر سرور${NC}" ;;
-        zh-tw) msg "${CYAN}DNS 自動測速：每個候選對 example.com 發起 3 次真實查詢${NC}" ;;
+        en) msg "${CYAN}DNS preference test: three real example.com queries per candidate; when this host has IPv6, the winner's IPv6 pair is measured too${NC}" ;;
+        ru) msg "${CYAN}Проверка DNS: три реальных запроса example.com к каждому серверу; при наличии IPv6 у хоста дополнительно измеряется IPv6-пара победителя${NC}" ;;
+        fa) msg "${CYAN}آزمون DNS: سه پرس‌وجوی واقعی example.com برای هر سرور؛ در صورت داشتن IPv6، جفت IPv6 برنده نیز اندازه‌گیری می‌شود${NC}" ;;
+        zh-tw) msg "${CYAN}DNS 自動測速：每個候選對 example.com 發起 3 次真實查詢；本機有 IPv6 時另測勝出者的 IPv6 配對${NC}" ;;
         ja)
-            msg "${CYAN}DNS 優先度テスト: 各候補について example.com への実際のクエリを 3 回実行します${NC}" ;;
-        *) msg "${CYAN}DNS 自动测速：每个候选对 example.com 发起 3 次真实查询${NC}" ;;
+            msg "${CYAN}DNS 優先度テスト: 各候補について example.com への実際のクエリを 3 回実行します。このホストに IPv6 がある場合、勝者の IPv6 ペアも測定します${NC}" ;;
+        *) msg "${CYAN}DNS 自动测速：每个候选对 example.com 发起 3 次真实查询；本机有 IPv6 时另测胜出者的 IPv6 配对${NC}" ;;
     esac
     for server in "${candidates[@]}"; do
         timings=(); successes=0
@@ -64609,37 +65325,59 @@ dns_auto_prefer() {
         esac
         pause_return; return 1;
     }
-    # Only the measured IPv4 resolver is applied; IPv6 resolvers require their own measurement.
+    # RES-LEG0: measure the winner's paired IPv6 resolver with real
+    # queries before applying it. Only when the host has usable IPv6
+    # (host_has_usable_ipv6 is address evidence, not reachability);
+    # a pair that fails the >=2/3 gate is never written, and without
+    # usable IPv6 the behaviour is exactly the old one (v6 empty).
     v6=''
+    local _v6_cand=''
+    if host_has_usable_ipv6 2>/dev/null; then
+        case "$best" in
+            1.1.1.1) _v6_cand='2606:4700:4700::1111' ;;
+            8.8.8.8) _v6_cand='2001:4860:4860::8888' ;;
+            9.9.9.9) _v6_cand='2620:fe::fe' ;;
+            208.67.222.222) _v6_cand='2620:0:ccc::2' ;;
+            *) _v6_cand='' ;;
+        esac
+        if [[ -n "$_v6_cand" ]]; then
+            if dns_measure_v6_pair dns_probe_once "$_v6_cand" 53; then
+                v6="$_v6_cand"
+                dns_report_v6_pair ok "$v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
+            else
+                dns_report_v6_pair fail "$_v6_cand" "$DNS_V6_SUCCESSES"
+            fi
+        fi
+    fi
     case "${ABOX_LANG:-zh}" in
         en)
             msg "${GREEN}Best measured candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
-            msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only the measured IPv4 resolver is applied.'
+            msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only resolvers that passed real measurement are applied; an IPv6 pair is applied only if it passed its own measurement.'
             prompt='Apply this resolver as host DNS? [Y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший результат сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
-            msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяется только измеренный IPv4-резолвер.'
+            msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяются только резолверы, прошедшие реальное измерение; IPv6-пара применяется только после собственного измерения.'
             prompt='Применить этот DNS для системы? [Y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین نتیجه فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
-            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط DNS IPv4 اندازه‌گیری‌شده اعمال می‌شود.'
+            msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط resolverهایی که اندازه‌گیری واقعی را گذرانده‌اند اعمال می‌شوند و جفت IPv6 تنها پس از اندازه‌گیری جداگانه اعمال می‌شود.'
             prompt='این DNS برای سیستم اعمال شود؟ [Y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
-            msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用已實測的 IPv4 解析器。'
+            msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用實測通過的解析器；IPv6 配對須單獨通過實測才會一併應用。'
             prompt='將該解析器應用為本機 DNS？[Y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
-            msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測済みの IPv4 リゾルバーのみを適用します。'
+            msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測に合格したリゾルバーのみを適用します。IPv6 ペアは独自の測定に合格した場合にのみ併せて適用します。'
             prompt='このリゾルバーをホストの DNS として適用しますか？[Y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
-            msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用已实测的 IPv4 解析器。'
+            msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用实测通过的解析器；IPv6 配对须单独通过实测才会一并应用。'
             prompt='将该解析器应用为本机 DNS？[Y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
@@ -70941,10 +71679,10 @@ extract_abox_iptables_rules() {
         next
       }
       /^-A / {
-        base=($0 ~ /--comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        wl=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        drop=($0 ~ /--comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
-        hop=($0 ~ /--comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
+        base=($0 ~ /-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        wl=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        drop=($0 ~ /-m comment --comment "?A-Box-[0-9]+-(tcp|udp)-DROP6?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)/)
+        hop=($0 ~ /-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)/)
         owned=(base || wl || drop || hop)
         special=(wl || drop || hop)
         if ((mode=="all" && owned) || special) {
@@ -70982,15 +71720,90 @@ capture_abox_iptables_snapshot() {
 }
 
 restore_abox_iptables_snapshot() {
-    local snapshot="$1" family="${2:-4}" mode="${3:-all}" cmd tmp
+    local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
+    local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
+    local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
+    local _i=0 _j=0 _k=0 _pos=-1 _ins=0 _found=0 _seen=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
-    [[ "$family" == 6 ]] && cmd=ip6tables-restore || cmd=iptables-restore
+    if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
     tmp=$(mktemp) || return 1
     extract_abox_iptables_rules "$snapshot" "$mode" > "$tmp" || { rm -f "$tmp"; return 1; }
+    # GPT-B1 (residuals-20261202 gpt1): the old `iptables-restore -w
+    # --noflush` appended every missing rule to the END of its chain,
+    # so a restored ACCEPT landed after a DROP that the snapshot
+    # places after it, and the ACCEPT was shadowed while the restore
+    # reported success (the post-restore check only verified presence
+    # + count). Restore each missing rule at its snapshot position
+    # instead: walk the snapshot rules in order per (table, chain)
+    # against the live listing, and `iptables -I <chain> <n>` each
+    # missing rule directly after its nearest preceding snapshot rule
+    # already live (chain head when there is none). Rules already
+    # live are anchors, never duplicated. A failed insert fails
+    # closed (the caller verifies and records it); a partial insert
+    # is possible, exactly as a partial iptables-restore was.
+    # Inline: this function is extracted alone by fixtures, so no
+    # helper defined elsewhere in this file may be used here.
     if grep -q '^\*' "$tmp"; then
-        command -v "$cmd" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
-        "$cmd" -w --noflush < "$tmp" >/dev/null 2>&1 || "$cmd" --noflush < "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        command -v "$ipt" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            case "$_line" in
+                \**) _table="${_line#\*}" ;;
+                COMMIT) _table='' ;;
+                -A\ *)
+                    [[ -n "$_table" ]] || { rm -f "$tmp"; return 1; }
+                    _rest="${_line#-A }"
+                    _chain="${_rest%% *}"
+                    _snap_tables+=("$_table")
+                    _snap_chains+=("$_chain")
+                    _snap_rules+=("$_line")
+                    ;;
+            esac
+        done < "$tmp"
+        for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+            _pair="${_snap_tables[$_i]}|${_snap_chains[$_i]}"
+            _seen=0
+            for _p in "${_pairs[@]}"; do
+                [[ "$_p" == "$_pair" ]] && _seen=1 && break
+            done
+            (( _seen == 0 )) && _pairs+=("$_pair")
+        done
+        for _pair in "${_pairs[@]}"; do
+            _table="${_pair%%|*}"; _chain="${_pair#*|}"
+            _live_out=$("$ipt" -t "$_table" -S "$_chain" 2>/dev/null) || { rm -f "$tmp"; return 1; }
+            _live=()
+            while IFS= read -r _line || [[ -n "$_line" ]]; do
+                case "$_line" in -A\ *) _live+=("$_line") ;; esac
+            done <<< "$_live_out"
+            _pos=-1
+            for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
+                [[ "${_snap_tables[$_i]}" == "$_table" && "${_snap_chains[$_i]}" == "$_chain" ]] || continue
+                _line="${_snap_rules[$_i]}"
+                _found=0
+                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                    if [[ "${_live[$_j]}" == "$_line" ]]; then _pos="$_j"; _found=1; break; fi
+                done
+                (( _found == 1 )) && continue
+                _ins=$(( _pos + 2 ))
+                _rest="${_line#-A }"
+                _args="${_rest#* }"
+                _args=${_args//\"/}
+                read -r -a _argv <<< "$_args" || true
+                if ! "$ipt" -w -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                    if ! "$ipt" -t "$_table" -I "$_chain" "$_ins" "${_argv[@]}" >/dev/null 2>&1; then
+                        rm -f "$tmp"; return 1
+                    fi
+                fi
+                _new_live=()
+                for (( _k=0; _k<${#_live[@]}; _k++ )); do
+                    (( _k == _pos + 1 )) && _new_live+=("$_line")
+                    _new_live+=("${_live[$_k]}")
+                done
+                (( _pos + 1 >= ${#_live[@]} )) && _new_live+=("$_line")
+                _live=( "${_new_live[@]}" )
+                _pos=$(( _pos + 1 ))
+            done
+        done
     fi
     rm -f "$tmp"
 }
@@ -91312,6 +92125,15 @@ PY_SELFTEST_TAR
     grep -Fq 'ip_preference_menu()' "$source_body_file" || { echo 'FAIL: IP preference menu missing'; failures=$((failures + 1)); }
     grep -Fq 'dns_menu()' "$source_body_file" || { echo 'FAIL: DNS menu missing'; failures=$((failures + 1)); }
     grep -Fq 'dns_auto_prefer()' "$source_body_file" || { echo 'FAIL: DNS auto benchmark missing'; failures=$((failures + 1)); }
+    # RES-LEG0: v4/v6 measured preference -- the paired-IPv6 probe and
+    # its per-language report must exist, and all three prefer paths
+    # must call the probe (a prefer function that never measures v6
+    # is the pre-fix shape).
+    grep -Fq 'dns_measure_v6_pair()' "$source_body_file" || { echo 'FAIL: DNS v6 pair measurement missing'; failures=$((failures + 1)); }
+    grep -Fq 'dns_report_v6_pair()' "$source_body_file" || { echo 'FAIL: DNS v6 pair report missing'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_probe_once' "$source_body_file" || { echo 'FAIL: plain DNS prefer does not measure its IPv6 pair'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_dot_probe_once' "$source_body_file" || { echo 'FAIL: DoT prefer does not measure its IPv6 pair'; failures=$((failures + 1)); }
+    grep -Fq 'dns_measure_v6_pair dns_doh_probe_once' "$source_body_file" || { echo 'FAIL: DoH prefer does not measure its IPv6 endpoint'; failures=$((failures + 1)); }
     grep -Fq 'dns_enable_doh()' "$source_body_file" || { echo 'FAIL: DoH implementation missing'; failures=$((failures + 1)); }
     grep -Fq 'timezone_choose_from_list()' "$source_body_file" || { echo 'FAIL: numbered timezone selector missing'; failures=$((failures + 1)); }
     grep -Fq 'run_mirrored_test_script()' "$source_body_file" || { echo 'FAIL: test-script disaster fallback missing'; failures=$((failures + 1)); }

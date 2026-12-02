@@ -9854,6 +9854,18 @@ tr_msg() {
         fa:vless_enc_status_on) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s، پورت XHTTP-ENC ‏%s).' ;;
         zh-tw:vless_enc_status_on) echo '原生加密：已啟用（Vision-ENC 連接埠 %s，XHTTP-ENC 連接埠 %s）。' ;;
         ja:vless_enc_status_on) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s、XHTTP-ENC ポート %s）。' ;;
+        zh:vless_enc_status_on_vision) echo '原生加密：已启用（Vision-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on_vision) echo 'Native encryption: enabled (Vision-ENC port %s).' ;;
+        ru:vless_enc_status_on_vision) echo 'Нативное шифрование: включено (порт Vision-ENC %s).' ;;
+        fa:vless_enc_status_on_vision) echo 'رمزگذاری بومی: فعال (پورت Vision-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on_vision) echo '原生加密：已啟用（Vision-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on_vision) echo 'ネイティブ暗号化：有効（Vision-ENC ポート %s）。' ;;
+        zh:vless_enc_status_on_xhttp) echo '原生加密：已启用（XHTTP-ENC 端口 %s）。' ;;
+        en:vless_enc_status_on_xhttp) echo 'Native encryption: enabled (XHTTP-ENC port %s).' ;;
+        ru:vless_enc_status_on_xhttp) echo 'Нативное шифрование: включено (порт XHTTP-ENC %s).' ;;
+        fa:vless_enc_status_on_xhttp) echo 'رمزگذاری بومی: فعال (پورت XHTTP-ENC ‏%s).' ;;
+        zh-tw:vless_enc_status_on_xhttp) echo '原生加密：已啟用（XHTTP-ENC 連接埠 %s）。' ;;
+        ja:vless_enc_status_on_xhttp) echo 'ネイティブ暗号化：有効（XHTTP-ENC ポート %s）。' ;;
         zh:vless_enc_status_off) echo '原生加密：未启用。兼容链接（encryption=none）正常工作。' ;;
         en:vless_enc_status_off) echo 'Native encryption: disabled. The compatible links (encryption=none) work as before.' ;;
         ru:vless_enc_status_off) echo 'Нативное шифрование: отключено. Совместимые ссылки (encryption=none) работают как прежде.' ;;

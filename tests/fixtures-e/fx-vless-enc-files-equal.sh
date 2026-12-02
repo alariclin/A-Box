@@ -44,10 +44,14 @@ printf '%s' '{"users":[1]}' > "$T/d.json"
 : > "$T/empty.json"
 printf '\n' > "$T/nl-only.json"
 
-# ---- fallback path: hide cmp (fixture-only shadow) ----
-command() { if [[ "${1:-}" == "-v" && "${2:-}" == "cmp" ]]; then return 1; fi; builtin command "$@"; }
-# sanity: the shadow really hides cmp from the helper's check
-if command -v cmp >/dev/null 2>&1; then printf 'FAIL: cmp shadow did not hide cmp\n'; failures=$((failures + 1)); fi
+# ---- fallback path: hide cmp AND od (fixture-only shadow) ----
+# v9 (residuals-20261202 leg2): the helper now tries od before cat,
+# so hiding cmp alone would exercise the od branch, not the cat
+# branch this fixture pins. Hide od too; the od branch is covered by
+# fx-res2-g6-files-equal.sh (sections A/C).
+command() { if [[ "${1:-}" == "-v" && ( "${2:-}" == "cmp" || "${2:-}" == "od" ) ]]; then return 1; fi; builtin command "$@"; }
+# sanity: the shadow really hides cmp and od from the helper's checks
+if command -v cmp >/dev/null 2>&1 || command -v od >/dev/null 2>&1; then printf 'FAIL: cmp/od shadow did not hide cmp/od\n'; failures=$((failures + 1)); fi
 
 check "fallback: identical files equal" 0 "$T/a.json" "$T/b.json"
 check "fallback: different content not equal" 1 "$T/a.json" "$T/d.json"

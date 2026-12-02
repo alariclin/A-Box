@@ -4624,19 +4624,44 @@ clean_chain() {
                 # report shows this exact stock form) -- so the
                 # preamble strip also matches unprefixed
                 # `FATAL: Module * not found*`.
+                # v9 (residuals-20261202 leg2, LIM-R214-1): (1) the
+                # bare-AF exemption is now also gated on
+                # `! host_has_usable_ipv6` -- the diagnostic text
+                # cannot distinguish "family absent" from "caller
+                # restricted" (systemd RestrictAddressFamilies prints
+                # the identical stock form while the table EXISTS),
+                # and the host check reads /proc/net/if_inet6 + `ip
+                # -6 addr` (procfs/netlink, no AF_INET6 socket), so
+                # a restriction cannot fake it; a host WITH usable
+                # IPv6 reporting AF-unsupported is restricted, fail
+                # closed. (2) BusyBox modprobe with no /lib/modules
+                # prints `modprobe: can't change directory to
+                # '/lib/modules': No such file or directory` (real
+                # BusyBox 1.35.0, 20261202) -- a 4th strippable
+                # preamble, else the veto misfires on "No such file
+                # or directory" and the table is falsely refused.
+                # (3) the veto now reads the STRIPPED body, not the
+                # full raw diagnostic: the strip matches only exact
+                # stock modprobe forms, and the only veto phrase any
+                # stock preamble contains is the chdir line's "No
+                # such file or directory" (modules dir absent =
+                # genuinely no loadable NAT backend); a permission
+                # failure on any later line survives the strip and
+                # still vetoes, so a preamble cannot launder a real
+                # failure.
                 # Inline (not a helper): clean_chain is extracted
                 # alone by fixtures, so a helper defined elsewhere in
                 # this file would be undefined there.
                 local _fw_nat_body="$_nat_err"
-                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+                while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
                     _fw_nat_body="${_fw_nat_body#*$'\n'}"
                 done
                 local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
                 local _fw_nat_norm
                 _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
                 local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-                [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_nat_err" \
+                if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+                if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                     && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                     && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                     return 0
@@ -5478,18 +5503,21 @@ _fw_nat_guard() {
         # bare-AF exemption gated on the ip6tables binary, `who?`
         # alternative, modprobe preambles incl. BusyBox and
         # unprefixed FATAL, nft-init wrapper strip);
+        # v9 (residuals-20261202 leg2): AF exemption also needs no
+        # usable IPv6; BusyBox chdir preamble stripped; veto reads
+        # the stripped body -- see clean_chain for the rationale.
         # inline here because _fw_nat_guard is
         # extracted alone by fixtures.
         local _fw_nat_body="$err"
-        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+        while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
             _fw_nat_body="${_fw_nat_body#*$'\n'}"
         done
         local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
         local _fw_nat_norm
         _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
         local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-        [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$err" \
+        if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+        if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
             && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
             && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
             return 0
@@ -5675,18 +5703,19 @@ _fw_restore_leg() {
             # R2-14(b): strict classifier, same as clean_chain /
             # _fw_nat_guard -- a mixed diagnostic must fail closed,
             # never read as "no NAT table" (v8 rationale at
-            # clean_chain). Inline: the leg is extracted alone by
+            # clean_chain; v9: AF gate, chdir preamble, veto on
+            # stripped body). Inline: the leg is extracted alone by
             # fixtures.
             local _fw_nat_body="$_leg_nat_err"
-            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"*) && "$_fw_nat_body" == *$'\n'* ]]; do
+            while [[ ("$_fw_nat_body" == 'modprobe: FATAL: Module '* || "$_fw_nat_body" == 'modprobe: module '*" not found"* || "$_fw_nat_body" == 'FATAL: Module '*" not found"* || "$_fw_nat_body" == 'modprobe: can'"'"'t change directory to '*) && "$_fw_nat_body" == *$'\n'* ]]; do
                 _fw_nat_body="${_fw_nat_body#*$'\n'}"
             done
             local _fw_nat_first="${_fw_nat_body%%$'\n'*}"
             local _fw_nat_norm
             _fw_nat_norm=$(LC_ALL=C sed -e "s/^\(iptables\|ip6tables\)[^:]*: //" -e 's/^Failed to initialize nft: //' -e $'s/^can\\(not\\|\x27t\\|t\\) initialize \\(iptables\\|ip6tables\\) table [\x60\x27\x22]\\?nat[\x60\x27\x22]\\?: //' -e 's/ *(do you need to insmod?)[ .]*$//' -e 's/[ .]*$//' <<<"$_fw_nat_first")
             local _fw_nat_pat=$'^table (((ip|ip6)|"(ip|ip6)"|\x27(ip|ip6)\x27|`(ip|ip6)\x27) )?((nat)|"(nat)"|\x27(nat)\x27|`(nat)\x27) does not exist$|^table does not exist$|^table nat is not supported$|^protocol not supported$|^ip6?tables who[?]$'
-            [[ "${cmd##*/}" == ip6tables ]] && _fw_nat_pat+='|^address family not supported by protocol$'
-            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_leg_nat_err" \
+            if [[ "${cmd##*/}" == ip6tables ]] && ! host_has_usable_ipv6; then _fw_nat_pat+='|^address family not supported by protocol$'; fi
+            if ! LC_ALL=C grep -qiE 'denied|permission|not permitted|must be root|lock|resource temporarily unavailable|timed out|no such file or directory|invalid argument|eperm|eacces' <<<"$_fw_nat_body" \
                 && ! printf '%s' "$_fw_nat_body" | tail -n +2 | LC_ALL=C grep -vEi '^[[:space:]]*(perhaps ip6?tables or your kernel needs to be upgraded\.?)?[[:space:]]*$' >/dev/null \
                 && LC_ALL=C grep -qiE "$_fw_nat_pat" <<<"$_fw_nat_norm"; then
                 _leg_nat=''

@@ -3968,31 +3968,86 @@ _tx_clear_services_state_snapshot() {
     ABOX_DEPLOY_TX_STATE_SNAPSHOT=''
 }
 
-# deployment_transaction_snapshot_services_state <backup>: copy the
-# backup's own recorded meta/services.state into a private file
-# outside the archive (mode 600, validated) and point
-# ABOX_DEPLOY_TX_STATE_SNAPSHOT at it. The copy records exactly the
-# state the rollback would have used. Fails closed (non-zero, no
-# pointer left) when the state cannot be extracted or fails
-# validation: deploying without the snapshot would silently reopen
-# the N6 hole. Tar's exit code is not the gate (see the N6 note in
-# rollback_restart_services_from_backup): file presence plus
-# validate_services_state_file decides.
+# Virgin-deploy fix: transaction-private empty-state marker. A bare
+# 0-byte file can never be a verified snapshot: resume restores only
+# the pointer (see _tx_resume_establish_context) and a snapshot
+# truncated to 0 bytes afterwards is indistinguishable from a genuine
+# virgin pre-state. The marker below is recognised ONLY by the
+# transaction snapshot parser; it is an illegal row for
+# validate_services_state_file, so it can never leak into an archive,
+# a restore, a journal or an expected-file as a valid state.
+# _tx_snapshot_is_none <file>: 0 iff the file is exactly the verified
+# empty-pre-state marker: a regular file, not a symlink, owned by the
+# effective uid, mode exactly 600, byte-identical to the marker line.
+_tx_snapshot_is_none() {
+    local file="${1:-}"
+    [[ -n "$file" && -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
+    [[ "$(stat -c '%a' -- "$file" 2>/dev/null)" == 600 ]] || return 1
+    cmp -s -- "$file" <(printf '%s\n' 'ABOX-TX-SERVICES/v1:none')
+}
+
+# _tx_encode_checked_services_state <src> <dst>: encode an already
+# validated services.state into a private snapshot file. A non-empty
+# source must pass the strict validator; an empty source is encoded
+# as the marker (never as a bare 0-byte file). Fails closed on a
+# missing/symlinked source, a pre-existing destination, or a chmod
+# failure. The caller must already have decided the empty file is
+# truthful (backup-time G8-4 in validate_extracted_backup_content).
+_tx_encode_checked_services_state() {
+    local src="$1" dst="$2"
+    [[ -n "$src" && -n "$dst" && -f "$src" && ! -L "$src" ]] || return 1
+    # The destination may already exist as the caller's fresh mktemp
+    # file (snapshot path); it must never be a symlink. Refusing a
+    # symlinked destination keeps the handoff use safe against a
+    # planted link, without rejecting the snapshot's own temp file.
+    [[ ! -L "$dst" ]] || return 1
+    if [[ -s "$src" ]]; then
+        validate_services_state_file "$src" || return 1
+        cat -- "$src" > "$dst" || return 1
+    else
+        printf '%s\n' 'ABOX-TX-SERVICES/v1:none' > "$dst" || return 1
+    fi
+    chmod 600 "$dst" || { rm -f -- "$dst"; return 1; }
+}
+
+# _tx_archive_matches_created_digest <archive> <expected>: 0 iff the
+# archive's bytes still match the SHA-256 the backup producer computed
+# over the private temp archive just before publishing it. The digest
+# is a pre-publish fact carried through the transaction handoff; a
+# sidecar re-read from the (replaceable) backup directory is never
+# used as the trust anchor here.
+_tx_archive_matches_created_digest() {
+    local archive="$1" expected="$2" sum
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ -n "$archive" && -f "$archive" && ! -L "$archive" ]] || return 1
+    sum=$(sha256sum < "$archive") || return 1
+    [[ "${sum%% *}" == "$expected" ]]
+}
+
+# deployment_transaction_snapshot_services_state <backup> <expected-sha256> <handoff>:
+# copy the backup producer's already-validated service state out of the
+# transaction handoff into a private file outside the archive (mode
+# 600) and point ABOX_DEPLOY_TX_STATE_SNAPSHOT at it. The archive
+# itself is never re-parsed for state here: the handoff snapshot is
+# the producer's verdict, bound to these exact archive bytes by the
+# pre-publish digest. There is no "no handoff, trust the tar" branch.
+# Fails closed (non-zero, no pointer left) when the digest mismatches,
+# the handoff snapshot is missing, or the copied snapshot is neither
+# the empty-state marker nor a strictly valid state file.
 deployment_transaction_snapshot_services_state() {
-    local backup="${1:-}" snap work
+    local backup="${1:-}" expected="${2:-}" handoff="${3:-}" snap
     _tx_clear_services_state_snapshot
     [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
+    _tx_archive_matches_created_digest "$backup" "$expected" || return 1
+    [[ -n "$handoff" && -f "$handoff/services.snapshot" && ! -L "$handoff/services.snapshot" ]] || return 1
     snap=$(mktemp /tmp/A-Box-tx-services-state.XXXXXX) || return 1
-    chmod 600 "$snap" || { rm -f -- "$snap"; return 1; }
-    work=$(mktemp -d /tmp/A-Box-tx-state-extract.XXXXXX) || { rm -f -- "$snap"; return 1; }
-    tar -xzf "$backup" -C "$work" meta/services.state 2>/dev/null || true
-    if [[ ! -f "$work/meta/services.state" ]] || ! validate_services_state_file "$work/meta/services.state"; then
-        rm -rf -- "$work" "$snap"
+    if ! cp -- "$handoff/services.snapshot" "$snap" ||
+       ! chmod 600 "$snap" ||
+       ! { _tx_snapshot_is_none "$snap" || validate_services_state_file "$snap"; }
+    then
+        rm -f -- "$snap"
         return 1
     fi
-    cp -- "$work/meta/services.state" "$snap" || { rm -rf -- "$work" "$snap"; return 1; }
-    chmod 600 "$snap" || { rm -rf -- "$work" "$snap"; return 1; }
-    rm -rf -- "$work"
     ABOX_DEPLOY_TX_STATE_SNAPSHOT="$snap"
     return 0
 }
@@ -4007,6 +4062,16 @@ rollback_restart_services_from_backup() {
     # that may be a pre-verify failure, so it passes 0; the inner
     # retry and resume paths verified the pin first and pass 1.
     local backup="${1:-}" trusted="${2:-0}" work='' state rc=0
+    # Virgin-deploy fix: a verified empty pre-state restarts nothing.
+    # The marker means "begin proved there were no services"; it must
+    # win over any archive state (the archive may have changed since
+    # begin). Without this early return the snapshot fallback below
+    # would reject the marker via validate_services_state_file and
+    # report failure for a transaction whose pre-state was
+    # legitimately empty.
+    if _tx_snapshot_is_none "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}"; then
+        return 0
+    fi
     # R-G a05-N3: a missing archive must not block the N6-A snapshot
     # fallback below. The snapshot was extracted and validated at
     # transaction begin, independent of the archive, so the old gate
@@ -5296,13 +5361,34 @@ begin_deployment_transaction() {
     ABOX_VERIFY_PINNED_WORK=''
     ABOX_LAST_BACKUP=''
     local backup_dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-$ABOX_DIR/backups}"
-    auto_backup_silent "$reason" "$backup_dir" || return 1
-    [[ -n "$ABOX_LAST_BACKUP" && -f "$ABOX_LAST_BACKUP" ]] || return 1
+    local handoff='' expected=''
+    handoff=$(mktemp -d /tmp/A-Box-tx-backup.XXXXXX) || { msg '[!] Deployment transaction failed: could not create the backup handoff directory.' >&2; return 1; }
+    chmod 700 "$handoff" || { rm -rf -- "$handoff"; msg '[!] Deployment transaction failed: could not secure the backup handoff directory.' >&2; return 1; }
+    if ! auto_backup_silent "$reason" "$backup_dir" "$handoff"; then
+        rm -rf -- "$handoff"
+        msg '[!] Deployment transaction failed: pre-deployment backup failed.' >&2
+        return 1
+    fi
+    if [[ -n "$ABOX_LAST_BACKUP" && -f "$ABOX_LAST_BACKUP" ]] && [[ -f "$handoff/archive.sha256" && ! -L "$handoff/archive.sha256" ]] && IFS= read -r expected < "$handoff/archive.sha256" && [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        :
+    else
+        rm -rf -- "$handoff"
+        msg '[!] Deployment transaction failed: pre-deployment backup digest is missing or invalid.' >&2
+        return 1
+    fi
     # N6-A: snapshot services.state outside the archive before any
     # service is stopped, so a later in-place tamper of the tarball
     # cannot take the restart fallback down with it. Fails closed: a
     # transaction that cannot snapshot its pre-state must not start.
-    deployment_transaction_snapshot_services_state "$ABOX_LAST_BACKUP" || return 1
+    # The snapshot comes from the backup producer's handoff (already
+    # G8-4-validated there), bound to the archive by the pre-publish
+    # digest -- never re-derived from the published archive.
+    if ! deployment_transaction_snapshot_services_state "$ABOX_LAST_BACKUP" "$expected" "$handoff"; then
+        rm -rf -- "$handoff"
+        msg '[!] Deployment transaction failed: could not snapshot the pre-deployment service state.' >&2
+        return 1
+    fi
+    rm -rf -- "$handoff"
     ABOX_DEPLOY_TX_BACKUP_DIR="$backup_dir"
     ABOX_DEPLOY_TX_ACTIVE=1
     ABOX_DEPLOY_TX_BEGUN=1

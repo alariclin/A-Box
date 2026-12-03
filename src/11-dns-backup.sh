@@ -7716,6 +7716,16 @@ backup_current_config() {
     shortcut_migrate_legacy_file "$root$ABOX_DIR/.shortcut" || true
     create_backup_manifest "$work" "$work/meta/manifest.sha256" || { rm -rf "$work"; die 'Backup manifest creation failed.'; }
     validate_extracted_backup_content "$root" backup || { rm -rf "$work"; die 'Backup content validation failed.'; }
+    # Virgin-deploy fix (C1): when a transaction handoff directory was
+    # forwarded (ABOX_TX_HANDOFF_DIR), encode the already-validated
+    # services.state into it. The empty file is truthful here exactly
+    # because the validation above just admitted it (G8-4); the marker
+    # encoding keeps a truncated 0-byte snapshot distinguishable from
+    # a verified empty pre-state downstream. Ordinary backups never
+    # set the variable and are unaffected.
+    if [[ -n "${ABOX_TX_HANDOFF_DIR:-}" ]]; then
+        _tx_encode_checked_services_state "$work/meta/services.state" "$ABOX_TX_HANDOFF_DIR/services.snapshot" || { rm -rf "$work"; die 'Backup transaction handoff failed: could not encode the pre-deployment service state.'; }
+    fi
     tarball="$backup_dir/A-Box-backup-${ts}-${unique}.tar.gz"
     # R13-03: create the archive as a private temp file in the same
     # directory (umask 077 mktemp, so no 0644-readable window under
@@ -7725,6 +7735,19 @@ backup_current_config() {
     archive_tmp=$(umask 077; mktemp "$backup_dir/.A-Box-backup.XXXXXXXXXX") || { rm -rf "$work"; die 'Backup temporary file creation failed.'; }
     (umask 077; tar -C "$work" --hard-dereference -czf "$archive_tmp" root meta) || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball creation failed.'; }
     chmod 600 "$archive_tmp" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball permission setting failed.'; }
+    # Virgin-deploy fix (C1): digest the private temp archive BEFORE
+    # it is published (the publish is already tmp+rename, so no
+    # restructure is needed). The handoff digest binds the snapshot to
+    # exactly these bytes; a post-publish truncation or swap is caught
+    # at transaction begin instead of being trusted.
+    if [[ -n "${ABOX_TX_HANDOFF_DIR:-}" ]]; then
+        local _tx_sum=''
+        _tx_sum=$(sha256sum < "$archive_tmp" | awk '{print $1}') || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: could not digest the backup archive.'; }
+        [[ "$_tx_sum" =~ ^[0-9a-f]{64}$ ]] || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: backup archive digest is invalid.'; }
+        [[ ! -e "$ABOX_TX_HANDOFF_DIR/archive.sha256" && ! -L "$ABOX_TX_HANDOFF_DIR/archive.sha256" ]] || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: backup archive digest path already exists.'; }
+        printf '%s\n' "$_tx_sum" > "$ABOX_TX_HANDOFF_DIR/archive.sha256" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: could not record the backup archive digest.'; }
+        chmod 600 "$ABOX_TX_HANDOFF_DIR/archive.sha256" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: could not secure the backup archive digest.'; }
+    fi
     [[ ! -d "$tarball" ]] || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup destination is a directory.'; }
     mv -f -- "$archive_tmp" "$tarball" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball publication failed.'; }
     validate_backup_archive "$tarball" || { rm -rf "$work"; rm -f "$tarball"; die 'Backup archive validation failed.'; }
@@ -7881,7 +7904,14 @@ auto_backup_prompt() {
 }
 
 auto_backup_silent() {
-    local reason="${1:-operation}" dest="${2:-$ABOX_DIR/backups}" newest
+    # $3 (optional) is a transaction handoff directory: forwarded into
+    # the backup subshell as ABOX_TX_HANDOFF_DIR so the producer can
+    # hand back the validated service state and the pre-publish archive
+    # digest (C1-2: a plain local cannot cross the subshell boundary,
+    # and the subshell's own variables never return to the caller).
+    # Ordinary callers omit it and behave exactly as before.
+    local reason="${1:-operation}" dest="${2:-$ABOX_DIR/backups}" handoff="${3:-}" newest
+    [[ -z "$handoff" || ( -d "$handoff" && ! -L "$handoff" ) ]] || return 1
     msg "${YELLOW}[*] Auto backup before: ${reason}${NC}"
     # L6: a backup landing in the uninstall transaction directory is a
     # temporary transaction copy, not a safe backup yet -- say so, or the
@@ -7900,7 +7930,7 @@ auto_backup_silent() {
     local result_file=''
     result_file=$(mktemp /tmp/A-Box-backup-result.XXXXXX) || return 1
     chmod 600 "$result_file" || { rm -f "$result_file"; return 1; }
-    ( ABOX_DIE_HOOK=''; ABOX_BACKUP_RESULT_FILE="$result_file"; backup_current_config "$dest" ) || { rm -f "$result_file"; return 1; }
+    ( ABOX_DIE_HOOK=''; ABOX_BACKUP_RESULT_FILE="$result_file"; ABOX_TX_HANDOFF_DIR="$handoff"; backup_current_config "$dest" ) || { rm -f "$result_file"; return 1; }
     newest=$(cat "$result_file" 2>/dev/null || true)
     rm -f "$result_file"
     [[ -n "$newest" && -f "$newest" ]] || return 1

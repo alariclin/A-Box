@@ -6482,7 +6482,11 @@ _dns_restore_socket_state() {
     # closed, while an absent unit in a successful listing flows
     # into the acceptance branch below.
     _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager 2>/dev/null) || return 1
-    if ! printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket'; then
+    # Audit 20261203 DNS-03 (re-review): the prefix grep
+    # '^dnscrypt-proxy\.socket' also matched a similarly-named
+    # unit (e.g. dnscrypt-proxy.socket-backup.socket). Match the
+    # first field exactly instead.
+    if ! printf '%s' "$_list" | awk '$1 == "dnscrypt-proxy.socket" { f=1; exit } END { exit !f }'; then
         # q10-N3: a successful enumeration that finds no such unit
         # may only skip the restore when the snapshot asks for
         # nothing the missing unit could provide. A snapshot that had
@@ -6595,7 +6599,15 @@ restore_dns_snapshot_body() {
         rm -f /etc/systemd/resolved.conf || return 1
         cp -a "$dir/resolved.conf" /etc/systemd/resolved.conf || return 1
         if [[ -f "$dir/resolved.conf-target" ]]; then
-            cp "$dir/resolved.conf-target" /etc/systemd/resolved.conf || return 1
+            # Audit 20261203 DNS-07 (re-review): GNU cp refuses to
+            # write through a DANGLING symlink (rc 1), so a live
+            # target removed before rollback aborted the whole
+            # restore here. `cat >` follows the link and creates
+            # the target (the DNS-01 idiom); chmod --reference
+            # restores the saved target's mode best-effort (a plain
+            # `>` would create it 644).
+            cat "$dir/resolved.conf-target" > /etc/systemd/resolved.conf || return 1
+            chmod --reference="$dir/resolved.conf-target" /etc/systemd/resolved.conf 2>/dev/null || true
         fi
     elif [[ -f "$dir/resolved.conf.absent" ]]; then rm -f /etc/systemd/resolved.conf || return 1; fi
     if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" || -L "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
@@ -6607,7 +6619,10 @@ restore_dns_snapshot_body() {
         # else branch, which unconditionally deleted the live
         # drop-in and never restored it.
         if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf-target" ]]; then
-            cp "$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+            # Audit 20261203 DNS-07 (re-review): same write-through
+            # as resolved.conf above -- cp refuses a dangling link.
+            cat "$dir/resolved.conf.d/99-abox-dns.conf-target" > /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+            chmod --reference="$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
         fi
     else
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
@@ -7695,7 +7710,15 @@ dns_disable_doh() {
         # deployment could enable DoH but never switch back. Skip
         # the socket steps when it is neither enabled nor active;
         # a socket in play is still stopped/disabled fail-closed.
-        if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
+        # Audit 20261203 DNS-06 (re-review): `is-active` returns
+        # rc 3 while a unit is `activating`, so a disabled-but-
+        # starting socket was missed by the gate above and kept
+        # starting (it then listens and can reactivate DoH). Gate
+        # on unit EXISTENCE instead (LoadState == loaded): a
+        # loaded socket is stopped/disabled whatever its state
+        # (inactive, active, activating); a missing unit is
+        # skipped, preserving the DNS-06 fix.
+        if [[ "$(systemctl show -p LoadState --value dnscrypt-proxy.socket 2>/dev/null || true)" == loaded ]]; then
             systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
             systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
         fi
@@ -8262,7 +8285,19 @@ try:
         data = conn.recv(65536)
         if not data: raise RuntimeError('eof before headers')
         buf += data
-        if len(buf) > 65536: raise RuntimeError('headers too large')
+        # Audit 20261203 DNS-10 (re-review): recv returns what is
+        # AVAILABLE, not a full 64KB, and the buffer already holds
+        # body bytes once the delimiter arrives in the same record.
+        # Counting the whole buffer rejected small headers whenever
+        # a record carried the headers' remainder plus a large body
+        # (reproduced with 60KB headers: buffer 66384 > 65536).
+        # Only the header portion counts: once the delimiter is
+        # present, check it alone; only raise on the full buffer
+        # while the delimiter is still absent.
+        if b'\r\n\r\n' in buf:
+            if buf.index(b'\r\n\r\n') + 4 > 65536: raise RuntimeError('headers too large')
+        elif len(buf) > 65536:
+            raise RuntimeError('headers too large')
     head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')

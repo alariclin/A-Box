@@ -4879,9 +4879,17 @@ PY_F05_TPUB
     # the .env expectations exactly to be usable for auto-recovery.
     {
         local _w2d="$tmp/w2f1" _w2_env='' _w2_cov=0 _l4_st=0
-        local _w2_old_slot="${XRAY_SLOT_CFG:-}" _w2_old_dir="${ABOX_DIR:-}" _w2_old_env="${ABOX_ENV:-}" _w2_old_sb="${ABOX_SB_CFG:-}" _w2_old_hy2="${ABOX_HY2_CFG:-}" _w2_old_xbin="${XRAY_BIN:-}"
+        local _w2_old_slot="${XRAY_SLOT_CFG:-}" _w2_old_dir="${ABOX_DIR:-}" _w2_old_env="${ABOX_ENV:-}" _w2_old_sb="${ABOX_SB_CFG:-}" _w2_old_hy2="${ABOX_HY2_CFG:-}" _w2_old_xbin="${XRAY_BIN:-}" _w2_old_xcfg="${XRAY_CFG:-}"
         mkdir -p "$_w2d/ddr" || { echo 'FAIL: W2-FAIL-1 test dir'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_w2d/xray.json"
+        # Assemble fix (20261203): NEW-03 made _xrc_desired_config_usable
+        # compare staged inbound identities against the LIVE config
+        # (${XRAY_CFG:-/usr/local/etc/xray/config.json}). The block never
+        # controlled XRAY_CFG, so on any machine with a live xray config
+        # whose identities differ from the staged api-only file the gate
+        # failed (S1: live vision+ss vs staged api-only). Point the live
+        # config at the staged file, like the other overrides above.
+        XRAY_CFG="$_w2d/xray.json"
         ABOX_DIR="$_w2d/ddr"
         ABOX_ENV="$_w2d/.env"
         ABOX_SB_CFG="$_w2d/sb.json"
@@ -5111,12 +5119,21 @@ EOF_W2F1
             _xrc_publish_desired_config >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 desired-config publish'; failures=$((failures + 1)); }
             [[ "$(stat -c %a "$_w2d/ddr/.xray-desired-config.json" 2>/dev/null || echo '')" == '600' ]] || { echo 'FAIL: W2-FAIL-1 desired config must be 0600'; failures=$((failures + 1)); }
             _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 exact-match desired config must be usable'; failures=$((failures + 1)); }
+            # NEW-03 negative case: same port sets, but the live config
+            # carries different inbound identities -- the gate must
+            # reject the staged file (this is the production behaviour
+            # that keeps a stale desired file from resurrecting a
+            # deleted credential).
+            printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]}}]}' > "$_w2d/live-other.json"
+            XRAY_CFG="$_w2d/live-other.json"
+            if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 desired config must be rejected when live identities differ'; failures=$((failures + 1)); fi
+            XRAY_CFG="$_w2d/xray.json"
             printf 'VLESS_PORT="443"\nXHTTP_PORT="8443"\nSS_PORT="2053"\n' > "$_w2d/.env"
             if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 stale desired config must be rejected'; failures=$((failures + 1)); fi
         else
             echo 'SKIP: W2-FAIL-1 desired-config publish/gate (needs root)'
         fi
-        XRAY_SLOT_CFG="$_w2_old_slot"; ABOX_DIR="$_w2_old_dir"; ABOX_ENV="$_w2_old_env"; ABOX_SB_CFG="$_w2_old_sb"; ABOX_HY2_CFG="$_w2_old_hy2"; XRAY_BIN="$_w2_old_xbin"
+        XRAY_SLOT_CFG="$_w2_old_slot"; ABOX_DIR="$_w2_old_dir"; ABOX_ENV="$_w2_old_env"; ABOX_SB_CFG="$_w2_old_sb"; ABOX_HY2_CFG="$_w2_old_hy2"; XRAY_BIN="$_w2_old_xbin"; XRAY_CFG="$_w2_old_xcfg"
     }
     # 9. L2 (fix-leftover-20261126): generalize the W7-OBS-4 Hy2
     # non-port cleanup to SS_PASS / SOCKS_USER / SOCKS_PASS / UUID /

@@ -5211,6 +5211,22 @@ _hy2_heal_stale_manifest_rows() {
     # Both helpers are best-effort here: nothing destructive remains
     # in this state, so a drop failure must not turn a completed
     # uninstall into a reported failure.
+    # GPT assembly review M1 (follow-up 20261203): re-verify the
+    # preconditions immediately before the drop -- a restore that
+    # recreates /etc/hysteria between the entry check and the drop
+    # must not lose its manifest rows. Best-effort: return 0
+    # (nothing to heal) rather than fail the caller. Residual gap:
+    # no lock is shared with restore/deploy, so a recreation landing
+    # between this recheck and the mv below is still possible;
+    # concurrent interactive sessions are excluded by the exclusive
+    # runtime lock (acquire_runtime_lock dies on contention), and no
+    # cron/tick actor recreates /etc/hysteria.
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        [[ ! -e /etc/systemd/system/hysteria.service && ! -L /etc/systemd/system/hysteria.service ]] || return 0
+    elif [[ "${INIT_SYS:-}" == 'openrc' ]]; then
+        [[ ! -e /etc/init.d/hysteria && ! -L /etc/init.d/hysteria && ! -e /etc/conf.d/hysteria && ! -L /etc/conf.d/hysteria ]] || return 0
+    fi
+    [[ ! -e /etc/hysteria && ! -L /etc/hysteria ]] || return 0
     local -a _hy2_stale=()
     mapfile -t _hy2_stale < <(_hy2_manifest_doomed_paths) || true
     (( ${#_hy2_stale[@]} > 0 )) && _manifest_drop_paths "${_hy2_stale[@]}" || true

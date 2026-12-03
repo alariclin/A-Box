@@ -55757,6 +55757,22 @@ _hy2_heal_stale_manifest_rows() {
     # Both helpers are best-effort here: nothing destructive remains
     # in this state, so a drop failure must not turn a completed
     # uninstall into a reported failure.
+    # GPT assembly review M1 (follow-up 20261203): re-verify the
+    # preconditions immediately before the drop -- a restore that
+    # recreates /etc/hysteria between the entry check and the drop
+    # must not lose its manifest rows. Best-effort: return 0
+    # (nothing to heal) rather than fail the caller. Residual gap:
+    # no lock is shared with restore/deploy, so a recreation landing
+    # between this recheck and the mv below is still possible;
+    # concurrent interactive sessions are excluded by the exclusive
+    # runtime lock (acquire_runtime_lock dies on contention), and no
+    # cron/tick actor recreates /etc/hysteria.
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        [[ ! -e /etc/systemd/system/hysteria.service && ! -L /etc/systemd/system/hysteria.service ]] || return 0
+    elif [[ "${INIT_SYS:-}" == 'openrc' ]]; then
+        [[ ! -e /etc/init.d/hysteria && ! -L /etc/init.d/hysteria && ! -e /etc/conf.d/hysteria && ! -L /etc/conf.d/hysteria ]] || return 0
+    fi
+    [[ ! -e /etc/hysteria && ! -L /etc/hysteria ]] || return 0
     local -a _hy2_stale=()
     mapfile -t _hy2_stale < <(_hy2_manifest_doomed_paths) || true
     (( ${#_hy2_stale[@]} > 0 )) && _manifest_drop_paths "${_hy2_stale[@]}" || true
@@ -95802,6 +95818,17 @@ PY_F05_TPUB
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
     }
+    # GPT assembly review M2 (follow-up 20261203): g2_func_contains
+    # is function-wide, so it cannot tell one call site from two.
+    # Count lines matching pat inside fn and require exactly want.
+    g2_func_count() {
+        awk -v fn="$1" -v pat="$2" -v want="$3" '
+            $0 == fn "() {" { in_fn = 1; next }
+            in_fn && $0 == "}" { exit }
+            in_fn && index($0, pat) { n++ }
+            END { exit(n == want ? 0 : 1) }
+        ' "$source_body_file"
+    }
     # 1. H7-F1 (33b): recovery must accept the container this transaction
     # created. The journal's new_container_id is the expected live pin
     # after B is built; comparing live only against the old container A
@@ -96122,7 +96149,11 @@ EOF_W2F1
         g2_func_contains _remove_hy2_official '_hy2_heal_stale_manifest_rows' || { echo 'FAIL: leg4 _remove_hy2_official must delegate the idempotent repeat to _hy2_heal_stale_manifest_rows'; failures=$((failures + 1)); }
         g2_func_contains _hy2_heal_stale_manifest_rows '_manifest_drop_paths "${_hy2_stale[@]}"' || { echo 'FAIL: leg4 _hy2_heal_stale_manifest_rows must drop exactly the collected stale rows'; failures=$((failures + 1)); }
         g2_func_contains clear_all_protocols '_hy2_heal_stale_manifest_rows' || { echo 'FAIL: leg4 clear_all_protocols must heal pre-F4 leaked hysteria manifest rows'; failures=$((failures + 1)); }
-        g2_func_contains prune_owned_core_families_except '_hy2_heal_stale_manifest_rows' || { echo 'FAIL: leg4 prune_owned_core_families_except must heal pre-F4 leaked hysteria manifest rows'; failures=$((failures + 1)); }
+        # GPT assembly review M2 (follow-up 20261203): the prune
+        # heal has TWO call sites (gate-fail and post-removal); a
+        # function-wide contains check passes with either one
+        # missing. Require exactly two occurrences.
+        g2_func_count prune_owned_core_families_except '_hy2_heal_stale_manifest_rows' 2 || { echo 'FAIL: leg4 prune_owned_core_families_except must heal pre-F4 leaked hysteria manifest rows in both branches (gate-fail and post-removal)'; failures=$((failures + 1)); }
         # Post-delete verification helper.
         printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$_w2d/xray.json"
         if _removed_tags_absent_from_config "$_w2d/xray.json" vision; then echo 'FAIL: W2-FAIL-1 present tag must fail verification'; failures=$((failures + 1)); fi

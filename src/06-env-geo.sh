@@ -1363,8 +1363,11 @@ _xrc_config_has_expected_data_inbound() {
     for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
         # NEW-01: parse like the shell does (export prefix, trailing
         # comment); a present-but-unparseable line is recorded, not
-        # silently dropped.
+        # silently dropped. An EMPTY value is the syncer's "cleared"
+        # state (same as absent): only a non-empty unparseable value
+        # makes the expected set unknown.
         if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+            [[ -n "$_val" ]] || continue
             [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
             [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
             (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
@@ -1382,6 +1385,7 @@ _xrc_config_has_expected_data_inbound() {
     if [[ "$_enc_flag" != '0' ]]; then
         for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
             if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                [[ -n "$_val" ]] || continue
                 [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
                 [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
                 (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
@@ -1587,6 +1591,10 @@ _xrc_desired_config_usable() {
     if [[ -f "$envf" && ! -L "$envf" && -r "$envf" ]]; then
         for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
             if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                # An empty value is the syncer's "cleared" state (same
+                # as absent); only a non-empty unparseable value makes
+                # the expected set unknown.
+                [[ -n "$_val" ]] || continue
                 [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
                 [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
                 (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
@@ -1600,6 +1608,7 @@ _xrc_desired_config_usable() {
         if [[ "$_enc_flag" != '0' ]]; then
             for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
                 if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                    [[ -n "$_val" ]] || continue
                     [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
                     [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
                     (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }

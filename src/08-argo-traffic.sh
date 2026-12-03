@@ -1018,7 +1018,7 @@ vless_domain=${d2}"
 # unit is still active; returns 1 on auth failure or timeout. A token
 # rejected by Cloudflare must fail the deploy, not commit mode=fixed.
 argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
-    local log="$1" timeout="${2:-60}" i _line _fresh_since _start
+    local log="$1" timeout="${2:-60}" i _line _fresh_since _auth_since _start
     # L-07(D): see argo_capture_domain: only a FRESH 'Registered
     # tunnel connection' line proves the current tunnel; only a fresh
     # auth-failure line fails the wait.
@@ -1030,15 +1030,27 @@ argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
     # check runs first in every poll iteration. The -5 s margin
     # absorbs skew between the unit start and its first log line;
     # when the start epoch is unknown, fall back to now-300.
+    # GPT-REV-G5a-01 (20261203): the -5 s margin must NOT apply to
+    # the auth check. A previous process that failed auth and exited
+    # less than 5 s before this unit started leaves an auth-failure
+    # line inside [_start-5, _start); the auth check runs first, so
+    # it rejects a healthy retry even after the new process has
+    # registered. The auth cutoff is the start epoch exactly: a bad
+    # token fails auth repeatedly, so a current-process failure
+    # still produces fresh lines after _start. Registration keeps
+    # the -5 s margin (it is a one-time line; skew must not lose
+    # it).
     _start=$(_argo_unit_start_epoch argo 2>/dev/null || true)
     if [[ "$_start" =~ ^[0-9]+$ ]]; then
         _fresh_since=$((_start - 5))
+        _auth_since="$_start"
     else
         _fresh_since=$(($(date +%s) - 300))
+        _auth_since="$_fresh_since"
     fi
     for i in $(seq 1 "$timeout"); do
         _line=$(grep -aiE 'authentication failed|failed to authenticate|unable to authenticate' "$log" 2>/dev/null | tail -1)
-        if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
+        if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_auth_since"; then
             return 1
         fi
         _line=$(grep -a 'Registered tunnel connection' "$log" 2>/dev/null | tail -1)
@@ -1140,6 +1152,14 @@ _argo_switch_restore_temp_units() {
         [[ "$_existed" == *" $_u "* ]] || continue
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
         if [[ -e "$_upath" || -L "$_upath" ]]; then
+            # GPT-REV-G5a-02 (20261203): a surviving path is not
+            # authorization to operate on it. If the unit is foreign
+            # (no A-Box marker), argo_remove_unit refused to remove
+            # it -- and that refusal is what triggered this rollback.
+            # Enabling/restarting it would interrupt an admin's
+            # service and change its boot policy. Only restart units
+            # A-Box owns; a foreign survivor is a restore conflict.
+            if ! argo_unit_managed "$_u" 2>/dev/null; then _fail=1; continue; fi
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
                 systemctl enable "${_u}.service" >/dev/null 2>&1 || _fail=1
                 systemctl restart "${_u}.service" >/dev/null 2>&1 || _fail=1
@@ -1379,9 +1399,20 @@ uuid=${ARGO_UUID}
 vmess_port=${ARGO_VMESS_PORT}
 vless_port=${ARGO_VLESS_PORT}
 domain=${domain}" ); then
-        _argo_switch_restore_temp_units "$_argo_switch_bak_dir" "$_argo_switch_existed" 2>/dev/null || true
-        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
-        die 'Fixed Argo tunnel is ready but the new state could not be committed; the temp deployment was restored and is kept.'
+        # GPT-REV-G5a-03 (20261203): the old `|| true` discarded the
+        # restore result, deleted the backups, and died claiming the
+        # temp deployment "was restored and is kept" even when the
+        # restore had failed. Check the result like the branch above:
+        # on success the backups go and the message stands; on
+        # failure the backups are PRESERVED (they are the only
+        # recoverable unit definitions) and the message reports the
+        # path and the incomplete rollback.
+        if _argo_switch_restore_temp_units "$_argo_switch_bak_dir" "$_argo_switch_existed" 2>/dev/null; then
+            rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+            die 'Fixed Argo tunnel is ready but the new state could not be committed; the temp deployment was restored and is kept.'
+        else
+            die "Fixed Argo tunnel is ready but the new state could not be committed and the temp deployment could not be fully restored; the unit backups are kept at ${_argo_switch_bak_dir} -- inspect the temp units manually before retrying."
+        fi
     fi
     rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
     # M-20(3): record the expected state like the other standalone
@@ -1484,14 +1515,24 @@ _argo_uninstall_restore_cfg() { # $1 = cfg_bak, $2 = cfg [$3 = unit bak dir]
     # stopped/removed). A fully restored backup dir is removed;
     # a partial one is left behind with its path messaged.
     if [[ -n "$_ubak" && -d "$_ubak" ]]; then
-        local _u='' _ufile='' _restored=0 _failed=0
+        local _u='' _ufile='' _failed=0 _any_bak=0
         for _u in argo argo-vmess argo-vless; do
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _ufile="/etc/systemd/system/${_u}.service"; else _ufile="/etc/init.d/${_u}"; fi
-            if [[ -f "$_ubak/${_u}" && ! -L "$_ubak/${_u}" && ! -e "$_ufile" && ! -L "$_ufile" ]]; then
-                if cp -a -- "$_ubak/${_u}" "$_ufile" 2>/dev/null; then _restored=1; else _failed=1; fi
+            # GPT-REV-G5a-04 (20261203): the reload/restart below must
+            # run whenever a unit HAS a backup -- not only when a file
+            # had to be copied. A leg whose file survived was still
+            # stopped during uninstall; with no copy the old
+            # `_restored` gate stayed 0, the restart was skipped, and
+            # the backup dir was deleted as though recovery had
+            # succeeded, leaving a stopped deployment behind.
+            if [[ -f "$_ubak/${_u}" && ! -L "$_ubak/${_u}" ]]; then
+                _any_bak=1
+                if [[ ! -e "$_ufile" && ! -L "$_ufile" ]]; then
+                    cp -a -- "$_ubak/${_u}" "$_ufile" 2>/dev/null || _failed=1
+                fi
             fi
         done
-        if (( _restored == 1 )); then
+        if (( _any_bak == 1 )); then
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _failed=1; fi
             for _u in argo argo-vmess argo-vless; do
                 if [[ -f "$_ubak/${_u}" && ! -L "$_ubak/${_u}" ]]; then
@@ -1582,6 +1623,30 @@ argo_uninstall() {
     if [[ -n "$_argo_state_uuid" && -n "$_argo_cfg_uuid" && "$_argo_state_uuid" == "$_argo_cfg_uuid" ]]; then
         _argo_ws_owned=1
     fi
+    # A08-09: back up the managed unit files BEFORE the stop phase
+    # (and, since GPT-REV-G5a-05, BEFORE the config rewrite below):
+    # a failed uninstall after the units are deleted must restore
+    # them (and restart them), not leave a deleted deployment
+    # behind. The backup is consumed by the restore helper on
+    # failure and removed on success. It must be secured before ANY
+    # live mutation: the old position (after the config rewrite)
+    # meant a mktemp/copy failure died with the sing-box inbounds
+    # already removed and sing-box restarted, while the Argo units
+    # were still running -- an inconsistent state. A copy failure
+    # is now fail-closed (the old `|| true` let uninstall delete a
+    # unit it could not restore).
+    local _argo_uninstall_unit_bak_dir='' _bak_upath='' _bak_fail=0
+    if (( ${#_argo_remove_targets[@]} > 0 )); then
+        _argo_uninstall_unit_bak_dir=$(mktemp -d /tmp/A-Box-argo-uninstall-units.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        for _u in "${_argo_remove_targets[@]}"; do
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _bak_upath="/etc/systemd/system/${_u}.service"; else _bak_upath="/etc/init.d/${_u}"; fi
+            if [[ -f "$_bak_upath" && ! -L "$_bak_upath" ]]; then cp -a -- "$_bak_upath" "$_argo_uninstall_unit_bak_dir/${_u}" 2>/dev/null || _bak_fail=1; fi
+        done
+        if (( _bak_fail != 0 )); then
+            rm -rf -- "$_argo_uninstall_unit_bak_dir" 2>/dev/null || true
+            die 'Argo unit backup failed; refusing to uninstall without a complete backup.'
+        fi
+    fi
     if (( ${#_argo_remove_targets[@]} > 0 )) && (( _argo_ws_owned == 1 )) && [[ -f "$cfg" && ! -L "$cfg" ]]; then
         if ! command -v jq >/dev/null 2>&1; then
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
@@ -1661,19 +1726,6 @@ argo_uninstall() {
         # admin's own configuration. The units are still removed
         # below; remove the inbounds manually if they are Argo's.
         msg "${YELLOW}[!] The sing-box ws inbounds (vmess-ws-in/vless-ws-in) were kept: their uuid does not match the Argo state, so they may belong to another configuration; remove them manually if they are Argo's.${NC}"
-    fi
-    # A08-09: back up the managed unit files BEFORE the stop phase:
-    # a failed uninstall after the units are deleted must restore
-    # them (and restart them), not leave a deleted deployment
-    # behind. The backup is consumed by the restore helper on
-    # failure and removed on success.
-    local _argo_uninstall_unit_bak_dir='' _bak_upath=''
-    if (( ${#_argo_remove_targets[@]} > 0 )); then
-        _argo_uninstall_unit_bak_dir=$(mktemp -d /tmp/A-Box-argo-uninstall-units.XXXXXX) || die "$(tr_msg dp_tmpfile)"
-        for _u in "${_argo_remove_targets[@]}"; do
-            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _bak_upath="/etc/systemd/system/${_u}.service"; else _bak_upath="/etc/init.d/${_u}"; fi
-            if [[ -f "$_bak_upath" && ! -L "$_bak_upath" ]]; then cp -a -- "$_bak_upath" "$_argo_uninstall_unit_bak_dir/${_u}" 2>/dev/null || true; fi
-        done
     fi
     # R1-09-C05: verify the units actually stop BEFORE deleting
     # their files. Checking after deletion is vacuous: a deleted
@@ -7399,6 +7451,33 @@ valid_traffic_limit_gb() {
 }
 desired=$(read_desired) || { traffic_fail_closed 'desired state unreadable or invalid' || traffic_error 'desired state could not be fail-closed enforced'; exit 1; }
 blocked_period=$(read_block_period 2>/dev/null || true)
+# GPT-REV-G5b-01 (20261203): the persisted-limit validation runs HERE,
+# right after read_desired and before migration/rollover/recovery -- not
+# after them. A08-19 placed it after rollover so a corrupt limit could
+# not overwrite an operator's MANUAL_STOPPED via traffic_fail_closed;
+# but that let a new-period rollover (or an interrupted-rollover
+# recovery) START the services before validation failed, leaving them
+# running unblocked under a corrupt quota. A manual stop still wins:
+# it exits just below, before any validation. Every other state fails
+# closed here, before any service can be started.
+[[ "$desired" == MANUAL_STOPPED ]] && exit 0
+[[ -z "${TRAFFIC_LIMIT_GB:-}" ]] || valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || {
+    traffic_fail_closed 'persisted traffic limit is invalid' || traffic_error 'invalid persisted traffic limit could not be fail-closed enforced'
+    exit 1
+}
+case "${TRAFFIC_LIMIT_MODE:-}" in
+    ''|total|rx|tx) ;;
+    *)
+        traffic_fail_closed 'persisted traffic limit mode is invalid' || traffic_error 'invalid persisted traffic limit mode could not be fail-closed enforced'
+        exit 1
+        ;;
+esac
+if [[ -z "${TRAFFIC_LIMIT_GB:-}" ]]; then
+    if [[ "$desired" == TRAFFIC_BLOCKED ]]; then
+        for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic remains blocked but service stop could not be verified'; exit 1; }
+    fi
+    exit 0
+fi
 if [[ "$desired" == TRAFFIC_BLOCKED && -z "$blocked_period" ]]; then
     commit_traffic_pair TRAFFIC_BLOCKED "$current_period" || {
         _crc=$?
@@ -7423,10 +7502,20 @@ fi
 # A08-18: a backwards clock (blocked period LATER than the current
 # period, e.g. 2026-12 -> 2026-11) must not lift the block: the
 # rollover below only runs when the blocked period is strictly
-# EARLIER than the current period. Log and continue (do not exit --
-# the U49 block below keeps enforcing the stop).
+# EARLIER than the current period.
+# GPT-REV-G5b-02 (20261203): logging alone is not enough. The tick
+# used to continue to the usage query, and an over-quota result for
+# the BACKDATED month then committed TRAFFIC_BLOCKED with the current
+# (backdated) period, overwriting the December block with a November
+# one; when the clock caught up, the November block looked expired
+# and the rollover resumed services during December. Enforce the
+# existing block with the verified stop, then END the tick here --
+# the saved period is never rewritten and no new pre-block snapshot
+# is taken.
 if [[ "$desired" == TRAFFIC_BLOCKED && -n "$blocked_period" && "$blocked_period" > "$current_period" ]]; then
     traffic_error "system clock moved backwards (blocked period ${blocked_period} is later than current period ${current_period}); leaving traffic block in place"
+    for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic-blocked state could not be fully enforced'; exit 1; }
+    exit 0
 fi
 if [[ "$desired" == TRAFFIC_BLOCKED && "$blocked_period" != "$current_period" && "$blocked_period" < "$current_period" ]]; then
     # R6C10-01: mark the rollover before the MAINTENANCE commit so
@@ -7494,30 +7583,6 @@ elif [[ -f "$ROLLOVER_MARKER" ]]; then
     rm -f -- "$ROLLOVER_MARKER"
 fi
 [[ "$desired" == MANUAL_STOPPED || "$desired" == MAINTENANCE ]] && exit 0
-# A08-19: the persisted-limit validation runs HERE, after
-# read_desired, migration and rollover -- not before them. Validating
-# first turned a corrupt limit into a fail-closed TRAFFIC_BLOCKED via
-# traffic_fail_closed, which overwrote an operator's MANUAL_STOPPED
-# state; the next month's rollover then resumed the services and the
-# manual stop silently died. A manual stop now wins; every other
-# state still fails closed before any usage query below.
-[[ -z "${TRAFFIC_LIMIT_GB:-}" ]] || valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || {
-    traffic_fail_closed 'persisted traffic limit is invalid' || traffic_error 'invalid persisted traffic limit could not be fail-closed enforced'
-    exit 1
-}
-case "${TRAFFIC_LIMIT_MODE:-}" in
-    ''|total|rx|tx) ;;
-    *)
-        traffic_fail_closed 'persisted traffic limit mode is invalid' || traffic_error 'invalid persisted traffic limit mode could not be fail-closed enforced'
-        exit 1
-        ;;
-esac
-if [[ -z "${TRAFFIC_LIMIT_GB:-}" ]]; then
-    if [[ "$desired" == TRAFFIC_BLOCKED ]]; then
-        for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic remains blocked but service stop could not be verified'; exit 1; }
-    fi
-    exit 0
-fi
 iface="${INGRESS_IF:-}"
 if [[ -z "$iface" ]]; then
     # H-05 (Carbon) defense-in-depth: with no owned service there is
@@ -7596,6 +7661,17 @@ elif (( _compare_rc == 1 )); then
         for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic-blocked state could not be fully enforced'; exit 1; }
     fi
 else
+    # GPT-REV-G5b-03 (20261203): a comparison error must not skip the
+    # stop check. The old code enforced the block on ANY unsuccessful
+    # comparison while blocked; A08-20 narrowed the stop to rc 1
+    # (below quota) only, so a killed/failed comparison (rc 2+) left
+    # a core that restarted after the U49 gate serving until a later
+    # pass. Keep the error distinct from below-quota, but enforce
+    # the existing block first; the recorded block period is
+    # preserved (no state is committed here).
+    if [[ "$desired" == TRAFFIC_BLOCKED ]]; then
+        for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic-blocked state could not be fully enforced'; exit 1; }
+    fi
     traffic_error "traffic usage comparison failed (python3 rc=${_compare_rc}); leaving prior desired state unchanged"
     exit 1
 fi

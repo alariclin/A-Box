@@ -116,34 +116,53 @@ jobs:
           if not readme_files:
               print("ERROR: No README*.md files found", file=sys.stderr)
               sys.exit(1)
-
-          def blob_of(spec, what):
-              try:
-                  blob = subprocess.check_output(
-                      ["git", "rev-parse", spec], text=True
-                  ).strip()
-              except subprocess.CalledProcessError:
-                  print(f"ERROR: Cannot verify {what}: no install.sh at that ref", file=sys.stderr)
-                  sys.exit(1)
-              try:
-                  objtype = subprocess.check_output(
-                      ["git", "cat-file", "-t", blob], text=True
-                  ).strip()
-              except subprocess.CalledProcessError:
-                  print(f"ERROR: Cannot verify {what}: object {blob} is unreadable", file=sys.stderr)
-                  sys.exit(1)
-              if objtype != "blob":
-                  print(f"ERROR: {what}: install.sh is not a regular file blob (type {objtype})", file=sys.stderr)
-                  sys.exit(1)
-              return blob
-
-          head_blob = blob_of("HEAD:install.sh", "HEAD")
+          pins = {}
           for path in readme_files:
               content = path.read_text(encoding="utf-8")
               matches = pattern.findall(content)
               if not matches:
                   print(f"ERROR: No pinned install.sh URL found in {path}", file=sys.stderr)
                   sys.exit(1)
+              pins[path] = matches
+
+          def git_out(args, what):
+              try:
+                  return subprocess.check_output(["git", *args], text=True).strip()
+              except subprocess.CalledProcessError:
+                  print(f"ERROR: Cannot verify {what}: git {' '.join(args)} failed", file=sys.stderr)
+                  sys.exit(1)
+
+          def blob_of(spec, what):
+              blob = git_out(["rev-parse", spec], what)
+              objtype = git_out(["cat-file", "-t", blob], what)
+              if objtype != "blob":
+                  print(f"ERROR: {what}: install.sh is not a regular file blob (type {objtype})", file=sys.stderr)
+                  sys.exit(1)
+              return blob
+
+          head_blob = blob_of("HEAD:install.sh", "HEAD")
+
+          # A squash merge leaves the pinned branch-tip commit outside
+          # main's history, so a fresh main checkout cannot resolve it
+          # (verified 2026-12-03: rev-parse fails in a fresh clone).
+          # GitHub serves unadvertised commit SHAs on explicit fetch, so
+          # fetch every distinct pin first. If a fetch ever stops working,
+          # this fails loudly as "Cannot verify" (remedy: a re-pin PR)
+          # instead of silently passing. Also confirm each pin is a commit:
+          # rev-parse <sha>:install.sh accepts tree SHAs, which GitHub Raw
+          # cannot serve as a pin.
+          for sha in sorted({s for ms in pins.values() for s in ms}):
+              r = subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", sha],
+                                 capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(f"ERROR: Cannot verify pin {sha}: git fetch origin {sha} failed", file=sys.stderr)
+                  sys.exit(1)
+              objtype = git_out(["cat-file", "-t", sha], f"pin {sha}")
+              if objtype != "commit":
+                  print(f"ERROR: Pin {sha} is not a commit (type {objtype})", file=sys.stderr)
+                  sys.exit(1)
+
+          for path, matches in pins.items():
               for sha in matches:
                   pin_blob = blob_of(f"{sha}:install.sh", f"pin {sha} in {path}")
                   if pin_blob != head_blob:

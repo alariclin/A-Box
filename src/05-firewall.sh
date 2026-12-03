@@ -6220,7 +6220,12 @@ read_traffic_pair_fields() {
     # blank) is corrupt; EOF on the second read is the clean case.
     {
         IFS= read -r line || return 1
-        IFS= read -r _second_line && return 1
+        # A08-13: a second line WITHOUT a trailing newline still
+        # proves a second record exists (read returns 1 on EOF but
+        # still assigns the partial line), so it must be rejected
+        # too; only a clean EOF (empty _second_line) is valid.
+        if IFS= read -r _second_line; then return 1; fi
+        if [[ -n "$_second_line" ]]; then return 1; fi
     } < "$ABOX_TRAFFIC_PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}

@@ -2,7 +2,7 @@
 #   Source: install.sh lines 32421-38401 @ baseline 800a419bab03e7448533eb99072b3f07c8abba18
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
-argo_remove_unit() { # $1 = unit name; best-effort, refuses foreign units
+argo_remove_unit() { # $1 = unit name [$2 = keep-log]; best-effort, refuses foreign units
     local name="$1" unit
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
         unit="/etc/systemd/system/${name}.service"
@@ -64,7 +64,12 @@ argo_remove_unit() { # $1 = unit name; best-effort, refuses foreign units
         [[ ! -e "/etc/init.d/${name}" && ! -L "/etc/init.d/${name}" ]] || return 1
     fi
     # Non-critical log cleanup: must not decide the return value.
-    rm -f "/etc/ddr/${name}.log" || true
+    # A08-12: keep the diagnostic log when the caller asks (a
+    # first-deploy readiness failure deletes the unit but the log
+    # is the only evidence for the die message that follows).
+    if [[ "${2:-}" != 'keep-log' ]]; then
+        rm -f "/etc/ddr/${name}.log" || true
+    fi
     return 0
 }
 
@@ -288,7 +293,7 @@ _argo_build_links() {
     return 0
 }
 
-argo_links_for() { # $1 = vmess domain, $2 = vless domain
+argo_links_for() { # $1 = vmess domain, $2 = vless domain [$3 = no-register]
     local _links _vm _vl
     _links=$(_argo_build_links "$1" "$2" "$ARGO_UUID") || die "$(tr_msg ag_vmess_link)"
     _vm=${_links%%$'\n'*}
@@ -297,7 +302,14 @@ argo_links_for() { # $1 = vmess domain, $2 = vless domain
     msg "VMess: ${_vm}"
     msg "VLESS: ${_vl}"
     generate_qr "$_vl"
-    register_standalone_link argo "Argo (CDN)" "$_vm" "$_vl"
+    # A08-05: a read-only status view must not rewrite the published
+    # link registry: temp domains change on restart, so registering
+    # the live domain here would overwrite the saved state domain
+    # (and a stale live read would publish a dead domain). Callers
+    # that display links without committing them pass no-register.
+    if [[ "${3:-}" != 'no-register' ]]; then
+        register_standalone_link argo "Argo (CDN)" "$_vm" "$_vl"
+    fi
 }
 
 # R15C9-01: temp tunnels must prove edge connections before the fixed
@@ -586,7 +598,7 @@ _argo_refresh_temp_domains_locked() { # $1 = pre-lock state snapshot (raw bytes)
     local _snap2='' _nd1='' _nd2='' _ok1=0 _ok2=0
     local _new_d1='' _new_d2='' _links='' _vm='' _vl='' _link_file=''
     local _content='' _now='' _note=''
-    local _out1='' _out2='' _rc1=1 _rc2=1 _live1='' _live2='' _e1='' _e2='' _fb1='' _fb2='' _ce1='' _ce2=''
+    local _out1='' _out2='' _rc1=1 _rc2=1 _live1='' _live2='' _e1='' _e2='' _fb1='' _fb2='' _ce1='' _ce2='' _pl1='' _pl2=''
     [[ -f "$ARGO_STATE_FILE" && ! -L "$ARGO_STATE_FILE" ]] || return 2
     # Optimistic-concurrency check: abort when the state file changed
     # between the pre-lock snapshot ($1) and this in-lock read (a
@@ -651,7 +663,18 @@ _argo_refresh_temp_domains_locked() { # $1 = pre-lock state snapshot (raw bytes)
             if [[ -z "${_ARGO_REFRESH_QUIET:-}" ]]; then msg "${YELLOW}$(tr_msg argo_refresh_deferred)${NC}"; fi
             return 1
         fi
-        return 0
+        # A08-06: the domains did not drift, but the PUBLISHED links
+        # may still be stale or missing (a previous run wrote state
+        # but failed the link publish, or the link file was deleted).
+        # A silent no-op would certify stale/missing links as
+        # current. Verify the published link matches state; on
+        # mismatch or a missing link, fall through to the publish
+        # path below, which rebuilds and registers the state domains.
+        _pl1=$(_argo_link_domain vmess 2>/dev/null || true)
+        _pl2=$(_argo_link_domain vless 2>/dev/null || true)
+        if [[ "$_pl1" == "$_d1" && "$_pl2" == "$_d2" ]]; then
+            return 0
+        fi
     fi
     # B6-GPT3: generation re-check. A unit restarted after its
     # verify (manual systemctl restart / Restart=on-failure) got a
@@ -800,6 +823,14 @@ _argo_temp_switch_exit_restore() {
         else
             if [[ -f "$_ufile" ]]; then rc-service argo restart >/dev/null 2>&1 9>&- 10>&- || msg "${RED}[!] Argo switch rollback: the fixed tunnel could not be restarted; the token and unit were restored, start it manually.${NC}"; fi
         fi
+        # A08-04: the switch failed, so the temp deployment never
+        # committed: remove the quick tunnels and the ws inbounds the
+        # temp deploy created. _argo_pre_vmess/_argo_pre_vless are
+        # deploy_argo_temp's locals (visible here via dynamic
+        # scoping); 1 = the inbound pre-existed and is kept, 0 = the
+        # temp deploy created it and it is removed. Default 1 when
+        # unset (fail closed: keep the inbounds).
+        argo_temp_cleanup_on_failure "${_argo_pre_vmess:-1}" "${_argo_pre_vless:-1}" 2>/dev/null || true
         rm -rf -- "${_argo_temp_switch_bak_dir:-}" 2>/dev/null || true
     fi
     if [[ -n "${_argo_temp_switch_prev_trap:-}" ]]; then
@@ -987,20 +1018,33 @@ vless_domain=${d2}"
 # unit is still active; returns 1 on auth failure or timeout. A token
 # rejected by Cloudflare must fail the deploy, not commit mode=fixed.
 argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
-    local log="$1" timeout="${2:-60}" i _line _fresh_since
+    local log="$1" timeout="${2:-60}" i _line _fresh_since _start
     # L-07(D): see argo_capture_domain: only a FRESH 'Registered
     # tunnel connection' line proves the current tunnel; only a fresh
     # auth-failure line fails the wait.
-    _fresh_since=$(($(date +%s) - 300))
+    # A08-01: anchor freshness to the CURRENT process, not a fixed
+    # 300 s window. A 'Registered tunnel connection' line written by
+    # a previous process (started before this deploy) must not
+    # satisfy this wait, and an auth failure from the current
+    # process must beat any older fresh registration, so the auth
+    # check runs first in every poll iteration. The -5 s margin
+    # absorbs skew between the unit start and its first log line;
+    # when the start epoch is unknown, fall back to now-300.
+    _start=$(_argo_unit_start_epoch argo 2>/dev/null || true)
+    if [[ "$_start" =~ ^[0-9]+$ ]]; then
+        _fresh_since=$((_start - 5))
+    else
+        _fresh_since=$(($(date +%s) - 300))
+    fi
     for i in $(seq 1 "$timeout"); do
+        _line=$(grep -aiE 'authentication failed|failed to authenticate|unable to authenticate' "$log" 2>/dev/null | tail -1)
+        if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
+            return 1
+        fi
         _line=$(grep -a 'Registered tunnel connection' "$log" 2>/dev/null | tail -1)
         if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
             argo_unit_active argo || return 1
             return 0
-        fi
-        _line=$(grep -aiE 'authentication failed|failed to authenticate|unable to authenticate' "$log" 2>/dev/null | tail -1)
-        if [[ -n "$_line" ]] && _argo_line_fresh "$_line" "$_fresh_since"; then
-            return 1
         fi
         sleep 1
     done
@@ -1049,7 +1093,9 @@ _argo_token_exit_restore() {
         # rather than restarted whatever _argo_was_running says.
         rm -f -- /etc/ddr/.argo-token 2>/dev/null || true
         if [[ "${_argo_service_touched:-0}" == "1" ]]; then
-            argo_remove_unit argo 2>/dev/null || true
+            # A08-12: first deploy -- keep the diagnostic log (see
+            # the explicit removal in deploy_argo_fixed).
+            argo_remove_unit argo keep-log 2>/dev/null || true
         fi
     fi
     if [[ -n "${_argo_prev_trap_exit:-}" ]]; then
@@ -1058,6 +1104,53 @@ _argo_token_exit_restore() {
         (exit "$_code")
         eval "eval $_prev_cmd" || true
     fi
+}
+
+# A08-02/A08-03: restore the pre-switch temp units from a backup
+# directory. $1=bak dir, $2=existed list (" _u " words, as recorded
+# before the switch). Every leg that existed before the switch is
+# restored from backup when its file is missing (a missing leg with
+# no backup fails), then EVERY existed leg whose file is present is
+# re-enabled and restarted -- including a leg that survived the
+# removal attempt stopped: the old inline loop only restarted legs
+# it had restored from backup, so a surviving stopped leg was left
+# stopped while the kept mode=temp state claimed a running
+# deployment. Returns 0 iff every pre-existing leg is back and
+# restarted.
+_argo_switch_restore_temp_units() {
+    local _bak="$1" _existed="$2" _u='' _upath='' _fail=0
+    for _u in argo-vmess argo-vless; do
+        [[ "$_existed" == *" $_u "* ]] || continue
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
+        if [[ ! -e "$_upath" && ! -L "$_upath" ]]; then
+            if [[ -f "$_bak/${_u}" && ! -L "$_bak/${_u}" ]]; then
+                cp -a -- "$_bak/${_u}" "$_upath" 2>/dev/null || _fail=1
+            else
+                # The unit existed before the switch, was removed,
+                # but has no backup to restore from (e.g. a symlink
+                # the backup loop skips). A missing backup counts as
+                # a restore failure -- never claim the deployment was
+                # restored when a leg is gone for good.
+                _fail=1
+            fi
+        fi
+    done
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _fail=1; fi
+    for _u in argo-vmess argo-vless; do
+        [[ "$_existed" == *" $_u "* ]] || continue
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
+        if [[ -e "$_upath" || -L "$_upath" ]]; then
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+                systemctl enable "${_u}.service" >/dev/null 2>&1 || _fail=1
+                systemctl restart "${_u}.service" >/dev/null 2>&1 || _fail=1
+            else
+                rc-service "$_u" restart >/dev/null 2>&1 || _fail=1
+            fi
+        else
+            _fail=1
+        fi
+    done
+    return "$_fail"
 }
 
 deploy_argo_fixed() {
@@ -1215,7 +1308,10 @@ EOF_SVC
                 rc-service argo stop >/dev/null 2>&1 9>&- 10>&- || true
             fi
         else
-            argo_remove_unit argo 2>/dev/null || true
+            # A08-12: first deploy -- keep the diagnostic log: the
+            # readiness failure dies right after this, and the log
+            # is the only evidence for the failure.
+            argo_remove_unit argo keep-log 2>/dev/null || true
         fi
         die 'Fixed Argo tunnel did not become ready (authentication or connection failed); check /etc/ddr/argo.log.'
     fi
@@ -1241,8 +1337,7 @@ EOF_SVC
     # half-torn-down one. (Temp tunnels are tokenless quick tunnels,
     # so a restarted leg re-registers and the refresh loop picks up
     # its fresh domain within a minute.)
-    local _argo_switch_bak_dir='' _argo_switch_fail=0 _argo_switch_restore_fail=0 _u='' _upath=''
-    local -a _argo_switch_restored=()
+    local _argo_switch_bak_dir='' _argo_switch_fail=0 _u='' _upath=''
     local _argo_switch_backup_fail=0 _argo_switch_existed=''
     _argo_switch_bak_dir=$(mktemp -d /tmp/A-Box-argo-switch.XXXXXX) || die 'Failed to create the Argo switch backup directory; temp deployment kept.'
     for _u in argo-vmess argo-vless; do
@@ -1263,38 +1358,32 @@ EOF_SVC
     argo_remove_unit argo-vmess || _argo_switch_fail=1
     argo_remove_unit argo-vless || _argo_switch_fail=1
     if (( _argo_switch_fail != 0 )); then
-        for _u in argo-vmess argo-vless; do
-            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
-            if [[ -f "$_argo_switch_bak_dir/${_u}" && ! -e "$_upath" && ! -L "$_upath" ]]; then
-                if cp -a -- "$_argo_switch_bak_dir/${_u}" "$_upath" 2>/dev/null; then _argo_switch_restored+=("$_u"); else _argo_switch_restore_fail=1; fi
-            elif [[ "$_argo_switch_existed" == *" $_u "* && ! -e "$_upath" && ! -L "$_upath" ]]; then
-                # R-A G-N7: the unit existed before the switch, was
-                # removed, but has no backup to restore from (e.g. a
-                # symlink the backup loop skips). A missing backup
-                # counts as a restore failure -- never claim the
-                # deployment was restored when a leg is gone for good.
-                _argo_switch_restore_fail=1
-            fi
-        done
-        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _argo_switch_restore_fail=1; fi
-        for _u in "${_argo_switch_restored[@]}"; do
-            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-                systemctl enable "${_u}.service" >/dev/null 2>&1 || _argo_switch_restore_fail=1
-                systemctl restart "${_u}.service" >/dev/null 2>&1 || _argo_switch_restore_fail=1
-            else
-                rc-service "$_u" restart >/dev/null 2>&1 || _argo_switch_restore_fail=1
-            fi
-        done
-        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
-        if (( _argo_switch_restore_fail != 0 )); then die 'Failed to remove the temp Argo units and the temp deployment could not be fully restored; inspect the temp units manually before retrying.'; fi
-        die 'Failed to remove the temp Argo units; the temp deployment was restored and is kept.'
+        # A08-02/A08-03: restore every pre-existing temp leg (and
+        # restart it, including a leg that survived stopped).
+        if _argo_switch_restore_temp_units "$_argo_switch_bak_dir" "$_argo_switch_existed"; then
+            rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+            die 'Failed to remove the temp Argo units; the temp deployment was restored and is kept.'
+        else
+            rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+            die 'Failed to remove the temp Argo units and the temp deployment could not be fully restored; inspect the temp units manually before retrying.'
+        fi
     fi
-    rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
-    _argo_state_write "mode=fixed
+    # A08-02: the temp units are gone but the backup directory must
+    # stay until the new state is committed. _argo_state_write dies
+    # on failure, and a bare call here would die with the temp
+    # deployment already torn down and no rollback possible. Run it
+    # in a subshell (the die then only exits the subshell, mirroring
+    # the refresh path) so a failed commit restores the temp units.
+    if ! ( trap - EXIT; _argo_state_write "mode=fixed
 uuid=${ARGO_UUID}
 vmess_port=${ARGO_VMESS_PORT}
 vless_port=${ARGO_VLESS_PORT}
-domain=${domain}"
+domain=${domain}" ); then
+        _argo_switch_restore_temp_units "$_argo_switch_bak_dir" "$_argo_switch_existed" 2>/dev/null || true
+        rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
+        die 'Fixed Argo tunnel is ready but the new state could not be committed; the temp deployment was restored and is kept.'
+    fi
+    rm -rf -- "$_argo_switch_bak_dir" 2>/dev/null || true
     # M-20(3): record the expected state like the other standalone
     # deployers, so the health probe and the manual start/stop paths
     # supervise this stack (without it the desired gate never runs).
@@ -1348,7 +1437,7 @@ argo_status() {
         live2=$(_argo_status_live_domain argo-vless /etc/ddr/argo-vless.log 2>/dev/null || true)
         [[ -n "$live1" ]] || live1="$(_argo_state_get vmess_domain)"
         [[ -n "$live2" ]] || live2="$(_argo_state_get vless_domain)"
-        argo_links_for "$live1" "$live2"
+        argo_links_for "$live1" "$live2" no-register
         msg "${YELLOW}$(tr_msg argo_temp_note)${NC}"
     else
         local u=''
@@ -1379,11 +1468,53 @@ argo_unit_managed() { # $1 = unit name -> 0 iff A-Box-managed /etc unit
 # Consumes the backup (restore_cfg_backup deletes it); safe to call
 # when no backup exists. The on-disk config is restored even if the
 # reload fails, so the state stays retryable instead of a lie.
-_argo_uninstall_restore_cfg() { # $1 = cfg_bak, $2 = cfg
-    local _bak="${1:-}" _cfg="${2:-}"
-    [[ -n "$_bak" && -f "$_bak" ]] || return 0
-    restore_cfg_backup "$_bak" "$_cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"
-    restart_service_soft sing-box || true
+_argo_uninstall_restore_cfg() { # $1 = cfg_bak, $2 = cfg [$3 = unit bak dir]
+    local _bak="${1:-}" _cfg="${2:-}" _ubak="${3:-}"
+    if [[ -n "$_bak" && -f "$_bak" ]]; then
+        restore_cfg_backup "$_bak" "$_cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"
+        restart_service_soft sing-box || true
+    fi
+    # A08-09: restore the managed unit files too, then restart
+    # them: a failed uninstall must restore a RUNNING deployment,
+    # not just the config. Only units with a backup file are
+    # restored; a unit that was stopped before the uninstall is
+    # restarted as well (a minor edge -- the common case is units
+    # running before uninstall). Runs even without a config backup
+    # (the rewrite may have been skipped while units were still
+    # stopped/removed). A fully restored backup dir is removed;
+    # a partial one is left behind with its path messaged.
+    if [[ -n "$_ubak" && -d "$_ubak" ]]; then
+        local _u='' _ufile='' _restored=0 _failed=0
+        for _u in argo argo-vmess argo-vless; do
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _ufile="/etc/systemd/system/${_u}.service"; else _ufile="/etc/init.d/${_u}"; fi
+            if [[ -f "$_ubak/${_u}" && ! -L "$_ubak/${_u}" && ! -e "$_ufile" && ! -L "$_ufile" ]]; then
+                if cp -a -- "$_ubak/${_u}" "$_ufile" 2>/dev/null; then _restored=1; else _failed=1; fi
+            fi
+        done
+        if (( _restored == 1 )); then
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then systemctl daemon-reload >/dev/null 2>&1 || _failed=1; fi
+            for _u in argo argo-vmess argo-vless; do
+                if [[ -f "$_ubak/${_u}" && ! -L "$_ubak/${_u}" ]]; then
+                    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _ufile="/etc/systemd/system/${_u}.service"; else _ufile="/etc/init.d/${_u}"; fi
+                    if [[ -e "$_ufile" || -L "$_ufile" ]]; then
+                        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+                            systemctl enable "${_u}.service" >/dev/null 2>&1 || _failed=1
+                            systemctl restart "${_u}.service" >/dev/null 2>&1 || _failed=1
+                        else
+                            rc-service "$_u" restart >/dev/null 2>&1 || _failed=1
+                        fi
+                    else
+                        _failed=1
+                    fi
+                fi
+            done
+        fi
+        if (( _failed == 0 )); then
+            rm -rf -- "$_ubak" 2>/dev/null || true
+        else
+            msg "${YELLOW}[!] The Argo unit backup could not be fully restored; it is kept at ${_ubak}.${NC}"
+        fi
+    fi
     return 0
 }
 
@@ -1424,9 +1555,37 @@ argo_uninstall() {
     # configuration sharing the tag. Skip the rewrite entirely in
     # that case (state/token cleanup below still runs -- that state
     # is A-Box-owned, not shared).
-    if (( ${#_argo_remove_targets[@]} > 0 )) && [[ -f "$cfg" && ! -L "$cfg" ]]; then
+    # A08-07: take the cf state lock for the rest of the uninstall,
+    # so a concurrent refresh cannot rewrite the state (or the
+    # shared config) while this uninstall is mid-flight. The lock
+    # is re-entrant: _cf_lock_acquire returns 0 without taking it
+    # when the caller already holds it, so track ownership by the
+    # fd: only release when this call actually took the lock, never
+    # break an outer holder's lock. die paths need no release (the
+    # process exit closes the flock fd); every return below does.
+    local _argo_cf_had="${_CF_STATE_LOCK_FD:-}" _argo_cf_ours=0
+    if ! _cf_lock_acquire; then
+        msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+        msg "${YELLOW}[!] Could not take the Cloudflare state lock; refusing to uninstall while a refresh may be running.${NC}"
+        return 1
+    fi
+    if [[ "${_CF_STATE_LOCK_FD:-}" != "$_argo_cf_had" ]]; then _argo_cf_ours=1; fi
+    # A08-08: gate the inbound deletion on CONFIG ownership, not
+    # unit ownership. The ws inbounds are Argo's only when the
+    # state's uuid matches the uuid the live config actually
+    # carries (both inbounds, paths and user uuids -- see
+    # _argo_config_uuid). An admin's own vmess-ws-in/vless-ws-in
+    # inbounds (different uuid) must survive the uninstall.
+    local _argo_ws_owned=0 _argo_state_uuid='' _argo_cfg_uuid=''
+    _argo_state_uuid=$(_argo_state_get uuid 2>/dev/null || true)
+    _argo_cfg_uuid=$(_argo_config_uuid 2>/dev/null || true)
+    if [[ -n "$_argo_state_uuid" && -n "$_argo_cfg_uuid" && "$_argo_state_uuid" == "$_argo_cfg_uuid" ]]; then
+        _argo_ws_owned=1
+    fi
+    if (( ${#_argo_remove_targets[@]} > 0 )) && (( _argo_ws_owned == 1 )) && [[ -f "$cfg" && ! -L "$cfg" ]]; then
         if ! command -v jq >/dev/null 2>&1; then
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
         tmp_cfg=$(mktemp /tmp/A-Box-singbox-cfg.XXXXXX) || die "$(tr_msg dp_tmpfile)"
@@ -1488,13 +1647,33 @@ argo_uninstall() {
             cp -a -- "$cfg" "$cfg_bak" && chmod 600 -- "$cfg_bak" || { rm -f -- "$cfg_bak"; cfg_bak=''; die 'Config backup failed; refusing to rewrite the shared config without a backup.'; }
             install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f -- "$cfg_bak"; die "$(tr_msg dp_sb_cfg)"; }
             prepare_abox_runtime_permissions sing-box || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; die "$(tr_msg dp_sb_runtime)"; }
-            restart_service_soft sing-box || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"; return 1; }
+            restart_service_soft sing-box || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"; (( _argo_cf_ours == 1 )) && _cf_lock_release; return 1; }
         else
             rm -f "$tmp_cfg"
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
         rm -f "$tmp_cfg"
+    elif (( ${#_argo_remove_targets[@]} > 0 )) && [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        # A08-08: the rewrite was skipped because config ownership
+        # could not be proven. The ws inbounds stay: they may be an
+        # admin's own configuration. The units are still removed
+        # below; remove the inbounds manually if they are Argo's.
+        msg "${YELLOW}[!] The sing-box ws inbounds (vmess-ws-in/vless-ws-in) were kept: their uuid does not match the Argo state, so they may belong to another configuration; remove them manually if they are Argo's.${NC}"
+    fi
+    # A08-09: back up the managed unit files BEFORE the stop phase:
+    # a failed uninstall after the units are deleted must restore
+    # them (and restart them), not leave a deleted deployment
+    # behind. The backup is consumed by the restore helper on
+    # failure and removed on success.
+    local _argo_uninstall_unit_bak_dir='' _bak_upath=''
+    if (( ${#_argo_remove_targets[@]} > 0 )); then
+        _argo_uninstall_unit_bak_dir=$(mktemp -d /tmp/A-Box-argo-uninstall-units.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        for _u in "${_argo_remove_targets[@]}"; do
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _bak_upath="/etc/systemd/system/${_u}.service"; else _bak_upath="/etc/init.d/${_u}"; fi
+            if [[ -f "$_bak_upath" && ! -L "$_bak_upath" ]]; then cp -a -- "$_bak_upath" "$_argo_uninstall_unit_bak_dir/${_u}" 2>/dev/null || true; fi
+        done
     fi
     # R1-09-C05: verify the units actually stop BEFORE deleting
     # their files. Checking after deletion is vacuous: a deleted
@@ -1514,16 +1693,18 @@ argo_uninstall() {
     done
     for _u in "${_argo_remove_targets[@]}"; do
         if ! argo_unit_stopped_confirmed "$_u"; then
-            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg"
+            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg" "$_argo_uninstall_unit_bak_dir"
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
             msg "${YELLOW}[!] Argo unit ${_u} could not be confirmed stopped (${_ARGO_STOPPED_DETAIL:-unknown reason}); refusing to uninstall.${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     done
     for _u in "${_argo_remove_targets[@]}"; do
         if ! argo_remove_unit "$_u"; then
-            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg"
+            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg" "$_argo_uninstall_unit_bak_dir"
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     done
@@ -1531,14 +1712,15 @@ argo_uninstall() {
     # units must be gone (no file, no dangling link); reload so a previous
     # run that deleted files but failed reload can still be retried to green.
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || { _argo_uninstall_restore_cfg "$cfg_bak" "$cfg"; msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"; return 1; }
+        systemctl daemon-reload >/dev/null 2>&1 || { _argo_uninstall_restore_cfg "$cfg_bak" "$cfg" "$_argo_uninstall_unit_bak_dir"; msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"; (( _argo_cf_ours == 1 )) && _cf_lock_release; return 1; }
     fi
     local _upath
     for _u in "${_argo_remove_targets[@]}"; do
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then _upath="/etc/systemd/system/${_u}.service"; else _upath="/etc/init.d/${_u}"; fi
         if [[ -e "$_upath" || -L "$_upath" ]]; then
-            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg"
+            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg" "$_argo_uninstall_unit_bak_dir"
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     done
@@ -1552,9 +1734,10 @@ argo_uninstall() {
     # uninstall can be retried or the leftover unit inspected.
     for _u in argo argo-vmess argo-vless; do
         if ! argo_unit_stopped_confirmed "$_u"; then
-            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg"
+            _argo_uninstall_restore_cfg "$cfg_bak" "$cfg" "$_argo_uninstall_unit_bak_dir"
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
             msg "${YELLOW}[!] Argo unit ${_u} could not be confirmed stopped (${_ARGO_STOPPED_DETAIL:-unknown reason}); refusing to uninstall.${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     done
@@ -1562,16 +1745,42 @@ argo_uninstall() {
     # failure above restores it, and only a fully gated uninstall
     # drops it together with the temp file.
     rm -f "$tmp_cfg" "$cfg_bak"
+    if [[ -n "$_argo_uninstall_unit_bak_dir" ]]; then rm -rf -- "$_argo_uninstall_unit_bak_dir" 2>/dev/null || true; fi
+    # S1-O1: the live-config rewrite above drops the vmess-ws-in /
+    # vless-ws-in inbounds, but their users.d registries survive:
+    # any protocol_inventory + users_reg_ensure pass (deploy tail,
+    # user-management menu, guard tick) adopts them while Argo is
+    # live, and nothing on the uninstall path ever removed them --
+    # users_reg_prune_stale_after_deploy was only ever wired into
+    # the deploy tails. Prune them now that the rewrite is committed
+    # and every gate passed; the prune keeps live tags (e.g. a
+    # socks5-landing inbound still serving) and snapshot-carrying
+    # registries, so only genuinely stale Argo WS registries go.
+    # Best-effort: a prune failure warns but never fails an
+    # otherwise complete uninstall.
+    # A08-10: prune HERE, right after the config commit and before
+    # credential cleanup -- not at the end after the credential rm.
+    # A first-run credential/binary failure used to skip the prune,
+    # and a retry (zero targets, config already rewritten) skipped
+    # it again behind the targets gate, so the registries were never
+    # pruned. The prune only removes registries for inbounds
+    # CONFIRMED absent from the live config, so running it
+    # unconditionally is safe.
+    users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
     # R31-M3: credential cleanup must be verified: an unchecked rm
     # reports success while a token or UUID-bearing link survives
     # (read-only fs, immutable flag). Fail instead of printing success.
-    if ! rm -f "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/standalone-links.d/argo.link; then
+    # A08-11: the refresh log is UUID-bearing too -- remove and
+    # verify it with the rest of the credentials.
+    if ! rm -f "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/standalone-links.d/argo.link "$(_argo_refresh_log_path)"; then
         msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+        (( _argo_cf_ours == 1 )) && _cf_lock_release
         return 1
     fi
-    for _upath in "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/standalone-links.d/argo.link; do
+    for _upath in "$ARGO_STATE_FILE" /etc/ddr/.argo-token /etc/ddr/standalone-links.d/argo.link "$(_argo_refresh_log_path)"; do
         if [[ -e "$_upath" || -L "$_upath" ]]; then
             msg "${YELLOW}[!] $(tr_msg dp_argo_uninstall_fail)${NC}"
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     done
@@ -1598,28 +1807,11 @@ argo_uninstall() {
             if [[ -n "${_CF_TARGET_RESTORE_BACKUP:-}" ]]; then
                 msg "${YELLOW}[!] The recorded target could not be restored; its backup is kept at ${_CF_TARGET_RESTORE_BACKUP}.${NC}"
             fi
+            (( _argo_cf_ours == 1 )) && _cf_lock_release
             return 1
         fi
     fi
-    # S1-O1: the live-config rewrite above drops the vmess-ws-in /
-    # vless-ws-in inbounds, but their users.d registries survive:
-    # any protocol_inventory + users_reg_ensure pass (deploy tail,
-    # user-management menu, guard tick) adopts them while Argo is
-    # live, and nothing on the uninstall path ever removed them --
-    # users_reg_prune_stale_after_deploy was only ever wired into
-    # the deploy tails. Prune them now that the rewrite is committed
-    # and every gate passed; the prune keeps live tags (e.g. a
-    # socks5-landing inbound still serving) and snapshot-carrying
-    # registries, so only genuinely stale Argo WS registries go.
-    # Best-effort: a prune failure warns but never fails an
-    # otherwise complete uninstall. Only when this uninstall
-    # actually owned Argo units (the rewrite ran); with zero
-    # managed units the ws-in inbounds may be an admin's own config
-    # and the rewrite above was skipped, so there is nothing of
-    # ours to prune.
-    if (( ${#_argo_remove_targets[@]} > 0 )); then
-        users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
-    fi
+    (( _argo_cf_ours == 1 )) && _cf_lock_release
     msg "${GREEN}$(tr_msg argo_uninstalled)${NC}"
 }
 
@@ -5995,14 +6187,14 @@ setup_traffic_monitor() {
 umask 077
 set -o pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-ENV=/etc/ddr/.env
-DESIRED=/etc/ddr/.desired_state
-BLOCK_STATE=/etc/ddr/.traffic-block-state
-PAIR_STATE=/etc/ddr/.traffic-pair-state
+ENV='/etc/ddr/.env'
+DESIRED='/etc/ddr/.desired_state'
+BLOCK_STATE='/etc/ddr/.traffic-block-state'
+PAIR_STATE='/etc/ddr/.traffic-pair-state'
 # R6C10-01: rollover-in-progress marker (see recovery below).
-ROLLOVER_MARKER=/etc/ddr/.traffic-rollover-in-progress
+ROLLOVER_MARKER='/etc/ddr/.traffic-rollover-in-progress'
 # R7C10-01: pre-block service-state snapshot prefix (see capture/restore below).
-PRE_BLOCK_STATES_PREFIX=/etc/ddr/.traffic-pre-block-states
+PRE_BLOCK_STATES_PREFIX='/etc/ddr/.traffic-pre-block-states'
 INIT_SYS_EXPECTED='unknown'
 # R14-F10-01: canonical is_systemd for this generated script (same
 # one-liner as geo_update.sh and the main script). The template calls
@@ -6112,7 +6304,10 @@ write_private_line() {
         *) return 1 ;;
     esac
     parent=$(dirname -- "$dest") || return 1
-    [[ "$parent" == /etc/ddr && -d "$parent" && ! -L "$parent" ]] || return 1
+    # A08-21: the comparison value is quoted: setup_traffic_monitor
+    # seds /etc/ddr to $ABOX_DIR, and an ABOX_DIR with a space would
+    # otherwise split the pattern word.
+    [[ "$parent" == "/etc/ddr" && -d "$parent" && ! -L "$parent" ]] || return 1
     uid=$(stat -c %u "$parent" 2>/dev/null) || return 1
     gid=$(stat -c %g "$parent" 2>/dev/null) || return 1
     mode=$(stat -c %a "$parent" 2>/dev/null) || return 1
@@ -6139,7 +6334,12 @@ read_traffic_pair_fields() {
     # the second read is the clean case.
     {
         IFS= read -r line || return 1
-        IFS= read -r _second_line && return 1
+        # A08-13: a second line WITHOUT a trailing newline still
+        # proves a second record exists (read returns 1 on EOF but
+        # still assigns the partial line), so it must be rejected
+        # too; only a clean EOF (empty _second_line) is valid.
+        if IFS= read -r _second_line; then return 1; fi
+        if [[ -n "$_second_line" ]]; then return 1; fi
     } < "$PAIR_STATE"
     [[ "$line" == *'|'* ]] || return 1
     desired=${line%%|*}
@@ -6239,22 +6439,45 @@ commit_traffic_pair() {
     if [[ -n "$period" ]]; then
         [[ "$period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || return 1
     fi
-    if [[ -f "$PAIR_STATE" ]]; then
-        pair_existed=1; pair_backup=$(umask 077; mktemp) || return 1
-        cp -p -- "$PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+    # A08-14: snapshot like commit_traffic_pair_state (05): existence
+    # is -e, not -f. A pre-existing FIFO, socket or directory cannot
+    # be backed up by cp, but recording it as absent (existed=0)
+    # makes rollback delete it. Such files are marked existed=2
+    # (present, unbacked-up); rollback leaves an intact one alone.
+    # A symlink is damaged, not a file to snapshot (-f alone is true
+    # for a link to a regular file): it fails loudly at the atomic
+    # write step and rollback removes the link itself (existed=0).
+    if [[ -e "$PAIR_STATE" && ! -L "$PAIR_STATE" ]]; then
+        if [[ -f "$PAIR_STATE" ]]; then
+            pair_existed=1; pair_backup=$(umask 077; mktemp) || return 1
+            cp -p -- "$PAIR_STATE" "$pair_backup" || { rm -f -- "$pair_backup"; return 1; }
+        else
+            pair_existed=2
+        fi
     fi
-    if [[ -f "$DESIRED" ]]; then
-        desired_existed=1; desired_backup=$(umask 077; mktemp) || { rm -f -- "$pair_backup"; return 1; }
-        cp -p -- "$DESIRED" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+    if [[ -e "$DESIRED" && ! -L "$DESIRED" ]]; then
+        if [[ -f "$DESIRED" ]]; then
+            desired_existed=1; desired_backup=$(umask 077; mktemp) || { rm -f -- "$pair_backup"; return 1; }
+            cp -p -- "$DESIRED" "$desired_backup" || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+        else
+            desired_existed=2
+        fi
     fi
-    if [[ -f "$BLOCK_STATE" ]]; then
-        block_existed=1; block_backup=$(umask 077; mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
-        cp -p -- "$BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+    if [[ -e "$BLOCK_STATE" && ! -L "$BLOCK_STATE" ]]; then
+        if [[ -f "$BLOCK_STATE" ]]; then
+            block_existed=1; block_backup=$(umask 077; mktemp) || { rm -f -- "$pair_backup" "$desired_backup"; return 1; }
+            cp -p -- "$BLOCK_STATE" "$block_backup" || { rm -f -- "$pair_backup" "$desired_backup" "$block_backup"; return 1; }
+        else
+            block_existed=2
+        fi
     fi
-    write_private_line "$PAIR_STATE" "${desired}|${period}" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE"; return 1; }
-    write_private_line "$DESIRED" "$desired" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE"; return 1; }
+    # A08-15: a write failure runs the rollback; rc 2 means the
+    # rollback itself failed (state may be inconsistent), rc 1 means
+    # the commit failed with a successful rollback.
+    write_private_line "$PAIR_STATE" "${desired}|${period}" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE" || return 2; return 1; }
+    write_private_line "$DESIRED" "$desired" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE" || return 2; return 1; }
     if [[ -n "$period" ]]; then
-        write_private_line "$BLOCK_STATE" "$period" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE"; return 1; }
+        write_private_line "$BLOCK_STATE" "$period" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE" || return 2; return 1; }
     else
         if [[ -e "$BLOCK_STATE" || -L "$BLOCK_STATE" ]]; then
             rm -f -- "$BLOCK_STATE" || { __abox_tm_state_rollback "$pair_existed" "$pair_backup" "$PAIR_STATE" "$desired_existed" "$desired_backup" "$DESIRED" "$block_existed" "$block_backup" "$BLOCK_STATE"; return 1; }
@@ -6482,16 +6705,19 @@ _manifest_rows_valid() {
     return 0
 }
 
-# R3-NEW-04: a family recorded in the ownership manifest was deployed by
-# A-Box. Recording requires abox_owns_service, i.e. a marked unit at
-# record time, and the manifest row below names this exact unit path, so
-# a recorded row is proof of A-Box deployment even if the unit file has
-# since lost its marker, gone missing, or become a symlink. The manifest
-# gates mirror remove_recorded_core_family: regular non-symlink file,
-# root-owned 0600, at most 4 MiB, and every row well-formed
-# (_manifest_rows_valid). Anything else fails closed (return 1).
+# A08-16: a family recorded in the ownership manifest was deployed
+# by A-Box -- but the row alone is no longer proof the LIVE unit is
+# still A-Box's. A foreign service may have replaced the file at the
+# same path, so a matching row must also verify the live file: a
+# regular non-symlink file carrying the A-Box marker whose bytes hash
+# to the recorded hash. (This supersedes the R3-NEW-04 design, which
+# treated the recorded row as proof even after the marker was lost.)
+# The manifest gates mirror remove_recorded_core_family: regular
+# non-symlink file, root-owned 0600, at most 4 MiB, and every row
+# well-formed (_manifest_rows_valid). Anything else fails closed
+# (return 1).
 core_family_unit_registered() {
-    local srv="$1" u mf line t f p h rest _notabs TAB=$'\t'
+    local srv="$1" u mf line t f p h rest _notabs TAB=$'\t' _live_h=''
     u=$(managed_unit_path "$srv") || return 1
     mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
     [[ -f "$mf" && ! -L "$mf" ]] || return 1
@@ -6504,7 +6730,14 @@ core_family_unit_registered() {
         [[ "$(( ${#line} - ${#_notabs} ))" -eq 3 ]] || return 1
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
-        if [[ "$t" == F && "$f" == "$srv" && "$p" == "$u" ]]; then return 0; fi
+        if [[ "$t" == F && "$f" == "$srv" && "$p" == "$u" ]]; then
+            [[ -f "$u" && ! -L "$u" ]] || return 1
+            grep -Fxq '# Managed by A-Box' "$u" 2>/dev/null || return 1
+            command -v sha256sum >/dev/null 2>&1 || return 1
+            _live_h=$(sha256sum -- "$u" 2>/dev/null | awk '{print $1}') || return 1
+            [[ -n "$_live_h" && "$_live_h" == "$h" ]] || return 1
+            return 0
+        fi
     done < "$mf"
     return 1
 }
@@ -7036,6 +7269,25 @@ restore_pre_block_states() {
     (( _handled > 0 )) || _rc=1
     return "$_rc"
 }
+# A08-17: counting fallback for the no-snapshot rollover path,
+# mirroring restore_pre_block_states' _handled > 0 guard (05c2-M1).
+# start_owned returns 0 for an unowned service (nothing to start),
+# so a bare for_expected_services start_owned reports success even
+# when NO service was started. Count the owned services handled;
+# zero handled means nothing was restored and the rollover must fail
+# (the block stays) instead of committing RUNNING over a stopped core.
+_restore_start_owned_all() {
+    local list='' _handled=0 _rc=0 srv
+    list=$(expected_service_list) || return 1
+    while IFS= read -r srv; do
+        [[ -n "$srv" ]] || continue
+        owned "$srv" 2>/dev/null || continue
+        _handled=$(( _handled + 1 ))
+        start_owned "$srv" || _rc=1
+    done <<< "$list"
+    (( _handled > 0 )) || return 1
+    return "$_rc"
+}
 # R7C10-01: rollover entry point. With a snapshot for the blocked
 # period, restore exactly that; without one (legacy blocks, snapshot
 # failure), keep the old start-everything-owned behavior.
@@ -7044,7 +7296,7 @@ restore_or_start_owned() {
     if [[ -f "$file" && ! -L "$file" ]]; then
         restore_pre_block_states "$1"
     else
-        for_expected_services start_owned
+        _restore_start_owned_all
     fi
 }
 traffic_error() {
@@ -7064,7 +7316,15 @@ traffic_error() {
 import os, stat as _stat, sys
 from datetime import datetime
 try:
-    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    # A08-22: reject a non-regular log path BEFORE opening it: a FIFO
+    # would block the O_WRONLY open forever with no reader. O_NONBLOCK
+    # is the race-proof backstop (a FIFO swapped in between the check
+    # and the open then fails immediately with ENXIO instead of
+    # blocking); it is ignored for regular files. A symlink to a
+    # regular file passes isfile here but O_NOFOLLOW still rejects it.
+    if os.path.lexists(sys.argv[1]) and not os.path.isfile(sys.argv[1]):
+        sys.exit(1)
+    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
 except OSError:
     sys.exit(1)
 try:
@@ -7137,38 +7397,53 @@ valid_traffic_limit_gb() {
     [[ "$input" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
     (( 10#$input <= 8589934591 ))
 }
-[[ -z "${TRAFFIC_LIMIT_GB:-}" ]] || valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || {
-    traffic_fail_closed 'persisted traffic limit is invalid' || traffic_error 'invalid persisted traffic limit could not be fail-closed enforced'
-    exit 1
-}
-case "${TRAFFIC_LIMIT_MODE:-}" in
-    ''|total|rx|tx) ;;
-    *)
-        traffic_fail_closed 'persisted traffic limit mode is invalid' || traffic_error 'invalid persisted traffic limit mode could not be fail-closed enforced'
-        exit 1
-        ;;
-esac
 desired=$(read_desired) || { traffic_fail_closed 'desired state unreadable or invalid' || traffic_error 'desired state could not be fail-closed enforced'; exit 1; }
 blocked_period=$(read_block_period 2>/dev/null || true)
 if [[ "$desired" == TRAFFIC_BLOCKED && -z "$blocked_period" ]]; then
     commit_traffic_pair TRAFFIC_BLOCKED "$current_period" || {
+        _crc=$?
         # R36a-H1: the migration failure used to exit here, leaving the
         # U49 stop gate below unreachable while services kept running
         # under a persisted TRAFFIC_BLOCKED state (fail-open). Stop
         # best-effort first -- same pattern as the over-quota branch --
-        # then exit 1; the state is still unchanged.
+        # then exit 1. A08-15: the state is unchanged only when the
+        # rollback succeeded (_crc 1); when the rollback itself failed
+        # (_crc 2) the state may be partially committed.
         for_expected_services stop_owned >/dev/null 2>&1 || stop_all_owned_services >/dev/null 2>&1 || true
-        traffic_error 'traffic-blocked state migration commit failed; services stopped best-effort, state unchanged'
+        if (( _crc == 2 )); then
+            traffic_error 'traffic-blocked state migration commit failed and the rollback could not restore the prior state; state may be inconsistent'
+        else
+            traffic_error 'traffic-blocked state migration commit failed; services stopped best-effort, state unchanged'
+        fi
         exit 1
     }
     blocked_period="$current_period"
     traffic_error "migrated legacy traffic-blocked state into billing period ${current_period}"
 fi
-if [[ "$desired" == TRAFFIC_BLOCKED && "$blocked_period" != "$current_period" ]]; then
+# A08-18: a backwards clock (blocked period LATER than the current
+# period, e.g. 2026-12 -> 2026-11) must not lift the block: the
+# rollover below only runs when the blocked period is strictly
+# EARLIER than the current period. Log and continue (do not exit --
+# the U49 block below keeps enforcing the stop).
+if [[ "$desired" == TRAFFIC_BLOCKED && -n "$blocked_period" && "$blocked_period" > "$current_period" ]]; then
+    traffic_error "system clock moved backwards (blocked period ${blocked_period} is later than current period ${current_period}); leaving traffic block in place"
+fi
+if [[ "$desired" == TRAFFIC_BLOCKED && "$blocked_period" != "$current_period" && "$blocked_period" < "$current_period" ]]; then
     # R6C10-01: mark the rollover before the MAINTENANCE commit so
     # a kill in the window below is recoverable, not permanent.
     printf '%s\n' "$blocked_period" > "$ROLLOVER_MARKER" && chmod 600 -- "$ROLLOVER_MARKER" || { traffic_error 'monthly quota rollover marker write failed; leaving prior desired state unchanged'; exit 1; }
-    commit_traffic_pair MAINTENANCE "$blocked_period" || { traffic_error 'monthly quota rollover state commit failed; leaving prior desired state unchanged'; exit 1; }
+    # A08-15: the state is unchanged only when the rollback
+    # succeeded (_crc 1); when the rollback itself failed (_crc 2)
+    # the state may be partially committed.
+    commit_traffic_pair MAINTENANCE "$blocked_period" || {
+        _crc=$?
+        if (( _crc == 2 )); then
+            traffic_error 'monthly quota rollover state commit failed and the rollback could not restore the prior state; state may be inconsistent'
+        else
+            traffic_error 'monthly quota rollover state commit failed; leaving prior desired state unchanged'
+        fi
+        exit 1
+    }
     if ! restore_or_start_owned "$blocked_period"; then
         for_expected_services stop_owned >/dev/null 2>&1 || stop_all_owned_services >/dev/null 2>&1 || true
         commit_traffic_pair TRAFFIC_BLOCKED "$blocked_period" || traffic_error 'CRITICAL: failed to restore TRAFFIC_BLOCKED state after service start failure; state may be inconsistent'
@@ -7219,6 +7494,24 @@ elif [[ -f "$ROLLOVER_MARKER" ]]; then
     rm -f -- "$ROLLOVER_MARKER"
 fi
 [[ "$desired" == MANUAL_STOPPED || "$desired" == MAINTENANCE ]] && exit 0
+# A08-19: the persisted-limit validation runs HERE, after
+# read_desired, migration and rollover -- not before them. Validating
+# first turned a corrupt limit into a fail-closed TRAFFIC_BLOCKED via
+# traffic_fail_closed, which overwrote an operator's MANUAL_STOPPED
+# state; the next month's rollover then resumed the services and the
+# manual stop silently died. A manual stop now wins; every other
+# state still fails closed before any usage query below.
+[[ -z "${TRAFFIC_LIMIT_GB:-}" ]] || valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || {
+    traffic_fail_closed 'persisted traffic limit is invalid' || traffic_error 'invalid persisted traffic limit could not be fail-closed enforced'
+    exit 1
+}
+case "${TRAFFIC_LIMIT_MODE:-}" in
+    ''|total|rx|tx) ;;
+    *)
+        traffic_fail_closed 'persisted traffic limit mode is invalid' || traffic_error 'invalid persisted traffic limit mode could not be fail-closed enforced'
+        exit 1
+        ;;
+esac
 if [[ -z "${TRAFFIC_LIMIT_GB:-}" ]]; then
     if [[ "$desired" == TRAFFIC_BLOCKED ]]; then
         for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic remains blocked but service stop could not be verified'; exit 1; }
@@ -7264,24 +7557,47 @@ print(limit)
 PY_TRAFFIC_LIMIT
 ) || { traffic_error 'traffic limit conversion failed; leaving prior desired state unchanged'; exit 1; }
 [[ "$used" =~ ^[0-9]+$ && "$limit" =~ ^[0-9]+$ ]] || { traffic_error 'traffic accounting result was invalid; leaving prior desired state unchanged'; exit 1; }
-if python3 -I - "$used" "$limit" <<PY_TRAFFIC_COMPARE
+# A08-20: distinguish a genuine below-quota result (rc 1) from an
+# execution failure (any other non-zero rc): python3 exiting 127, a
+# heredoc failure, or being killed must fail closed, not silently
+# pass as "below quota". The python exits 2 on a parse error so rc 1
+# can only come from the explicit below-quota raise.
+python3 -I - "$used" "$limit" <<PY_TRAFFIC_COMPARE
 import sys
-raise SystemExit(0 if int(sys.argv[1]) >= int(sys.argv[2]) else 1)
+try:
+    used = int(sys.argv[1]); limit = int(sys.argv[2])
+except (ValueError, IndexError):
+    raise SystemExit(2)
+raise SystemExit(0 if used >= limit else 1)
 PY_TRAFFIC_COMPARE
-then
+_compare_rc=$?
+if (( _compare_rc == 0 )); then
     # R7C10-01: snapshot pre-block states before the first stop (see capture).
     capture_pre_block_states_once "$current_period" || traffic_error 'pre-block service state snapshot failed; rollover will fall back to starting all owned services'
-    if ! commit_traffic_pair TRAFFIC_BLOCKED "$current_period"; then
+    commit_traffic_pair TRAFFIC_BLOCKED "$current_period" || {
+        _crc=$?
         # The state commit failed (e.g. disk full): still attempt the
-        # stop, otherwise the quota protection fails open.
+        # stop, otherwise the quota protection fails open. A08-15:
+        # the state is unchanged only when the rollback succeeded
+        # (_crc 1); when the rollback itself failed (_crc 2) the
+        # state may be partially committed.
         for_expected_services stop_owned >/dev/null 2>&1 || stop_all_owned_services >/dev/null 2>&1 || true
-        traffic_error 'over-quota state commit failed; services stopped best-effort, state unchanged'
+        if (( _crc == 2 )); then
+            traffic_error 'over-quota state commit failed and the rollback could not restore the prior state; state may be inconsistent'
+        else
+            traffic_error 'over-quota state commit failed; services stopped best-effort, state unchanged'
+        fi
         exit 1
-    fi
+    }
     for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic limit reached but at least one owned service could not be stopped'; exit 1; }
-elif [[ "$desired" == TRAFFIC_BLOCKED ]]; then
-    # Same-period blocks remain fail-closed even if vnStat later reports a lower value.
-    for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic-blocked state could not be fully enforced'; exit 1; }
+elif (( _compare_rc == 1 )); then
+    if [[ "$desired" == TRAFFIC_BLOCKED ]]; then
+        # Same-period blocks remain fail-closed even if vnStat later reports a lower value.
+        for_expected_services stop_owned || stop_all_owned_services || { traffic_error 'traffic-blocked state could not be fully enforced'; exit 1; }
+    fi
+else
+    traffic_error "traffic usage comparison failed (python3 rc=${_compare_rc}); leaving prior desired state unchanged"
+    exit 1
 fi
 EOF_TRAFFIC
     # R11C10-01 + R4N10-03: bake state paths and the init marker into

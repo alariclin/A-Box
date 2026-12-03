@@ -3703,10 +3703,15 @@ _core_upgrade_commit_install() {
     local svc="$1" health_arg="$2" bin_path="$3" staged_path="$4" tmp="$5" was_active="$6" old_ver="$7" new_ver="$8"
     local backup_fail_msg="$9" install_fail_msg="${10}" ownership_fail_key="${11}" ok_msg="${12}" smoke_fn="${13:-}"
     local backup=''
-    # M-11: prechecks are done; arm the transaction now, immediately
-    # before the first mutating step (old-binary backup + install).
-    core_upgrade_transaction_arm
+    # G10a CL-02: the local binary backup (cp -a) runs BEFORE arming.
+    # A copy failure dies with the die hook still empty, so no
+    # full-stack rollback fires for a failure that changed nothing.
+    # Only the atomic install itself is a mutating step, so the arm
+    # sits between the backup copy and the install.
     [[ -f "$bin_path" ]] && { backup="$tmp/$(basename "$bin_path").backup"; cp -a "$bin_path" "$backup" || { rm -rf "$tmp"; die "$backup_fail_msg"; }; }
+    # M-11: prechecks are done; arm the transaction now, immediately
+    # before the first mutating step (the atomic binary install).
+    core_upgrade_transaction_arm
     install_binary_atomically "$staged_path" "$bin_path" || { rm -rf "$tmp"; die "$install_fail_msg"; }
     if [[ "$was_active" == '1' ]]; then
         if ! restart_service_soft "$svc" || ! core_post_upgrade_health_gate "$health_arg"; then
@@ -4709,8 +4714,18 @@ begin_core_upgrade_transaction() {
 # rollback. No-op when no prepared transaction exists (an upgrade
 # function called outside a transaction keeps its old behaviour).
 core_upgrade_transaction_arm() {
-    [[ -n "${ABOX_CORE_UPGRADE_BACKUP:-}" && -f "${ABOX_CORE_UPGRADE_BACKUP:-}" ]] || return 0
+    # G10a CL-01: distinguish "no prepared transaction" (no backup
+    # recorded: legitimate no-op) from "a prepared transaction whose
+    # backup vanished" (must fail: arming would leave the status at
+    # not-modified with no rollback hook while the install proceeds).
+    # The status is set to failed before dying so the parent loop
+    # stops instead of treating it as a precheck failure.
+    [[ -z "${ABOX_CORE_UPGRADE_BACKUP:-}" ]] && return 0
     [[ "${ABOX_CORE_UPGRADE_ACTIVE:-0}" == 1 ]] && return 0
+    if [[ ! -f "${ABOX_CORE_UPGRADE_BACKUP:-}" ]]; then
+        core_upgrade_transaction_set_status failed
+        die 'Core-upgrade transaction backup is missing; refusing to arm the transaction.'
+    fi
     ABOX_CORE_UPGRADE_ACTIVE=1
     core_upgrade_transaction_set_status active
     ABOX_DIE_HOOK=core_upgrade_transaction_rollback
@@ -4803,7 +4818,7 @@ upgrade_current_cores_only() {
         # parent never claims a rollback it did not observe.
         # S163: not-started -> active -> ok/failed; a missing or
         # unexpected state (e.g. SIGKILL mid-transaction) is unknown.
-        local rb_status rb_state
+        local rb_status rb_state _attempt_rc=0
         rb_status=$(mktemp) || { msg "${RED}[!] [$t] cannot create rollback status file; aborting core upgrades.${NC}"; return 1; }
         printf 'not-started\n' > "$rb_status" || { rm -f -- "$rb_status"; msg "${RED}[!] [$t] cannot create rollback status file; aborting core upgrades.${NC}"; return 1; }
         ABOX_CORE_TX_RB_STATUS="$rb_status"
@@ -4811,8 +4826,21 @@ upgrade_current_cores_only() {
             rm -f -- "$rb_status"
             msg "${GREEN}[$t] upgrade completed.${NC}"
         else
+            _attempt_rc=$?
             rb_state=$(cat "$rb_status" 2>/dev/null || echo unknown)
             rm -f -- "$rb_status"
+            # G10a CL-06: the attempt subshell exits 129/130/143 only
+            # via core_upgrade_transaction_signal_abort (user Ctrl-C /
+            # TERM / HUP after a successful rollback, status ok). The
+            # rb status alone cannot tell that from an ordinary
+            # per-core failure, so the exit code is the discriminator:
+            # a signal abort stops the whole loop, never continues to
+            # the next core.
+            if (( _attempt_rc == 129 || _attempt_rc == 130 || _attempt_rc == 143 )); then
+                msg "${RED}[!] [$t] upgrade interrupted by signal; stopping further core upgrades.${NC}"
+                failed_cores+=("$t"); stopped=1
+                break
+            fi
             case "$rb_state" in
                 ok)
                     msg "${YELLOW}[!] [$t] upgrade failed and was rolled back independently; continuing.${NC}"

@@ -1403,9 +1403,11 @@ _xrc_config_has_expected_data_inbound() {
     command -v jq >/dev/null 2>&1 || return 2
     _ports=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
-        # NEW-02: keep range entries verbatim; the coverage test below
-        # matches them with _xrc_port_entry_covers.
-        [[ "$_p" =~ ^[0-9]+$ || "$_p" =~ ^[0-9]+-[0-9]+$ ]] || continue
+        # NEW-02 / GPT-REV-02: keep number, range, and comma-list entries
+        # verbatim; the coverage test below matches them with
+        # _xrc_port_entry_covers (which rejects anything else, e.g.
+        # "env:..." ports, by returning 1).
+        [[ "$_p" =~ ^[0-9,\-]+$ ]] || continue
         _live_ports+=("$_p")
     done <<< "$_ports"
     for _e in "${_expected[@]}"; do
@@ -1422,9 +1424,14 @@ _xrc_config_has_expected_data_inbound() {
 # read it: an optional leading `export `, optional quotes, and a trailing
 # ` # comment` are all stripped. Prints the raw value; rc 0 = the var
 # line is present (the value may still be non-numeric), rc 1 = no line.
+# GPT-REV-01 (20261203): take the LAST matching assignment, not the
+# first: bash sources the file, so the last assignment wins. A file with
+# `export VLESS_PORT=443` followed by `VLESS_PORT=8443` serves 8443;
+# grep -m1 returned 443. (env_set_value only rewrites bare `KEY=` lines,
+# so an `export` line can survive alongside a later bare line.)
 _xrc_env_port_value() {
     local _file="$1" _var="$2" _line
-    _line=$(grep -m1 -E "^(export[[:space:]]+)?${_var}=" "$_file" 2>/dev/null || true)
+    _line=$(grep -E "^(export[[:space:]]+)?${_var}=" "$_file" 2>/dev/null | tail -n 1 || true)
     [[ -n "$_line" ]] || return 1
     _line=${_line#*=}
     _line=$(printf '%s' "$_line" | sed -e 's/[[:space:]]#.*$//' -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
@@ -1435,9 +1442,27 @@ _xrc_env_port_value() {
 # NEW-02 (20261203): a live port entry may be a single number or a
 # "lo-hi" range string (same shape the monitor's config_has_inbound_port
 # already handles). rc 0 = the entry covers port $2.
+# GPT-REV-02 (20261203): Xray also accepts comma-segmented port lists
+# ("11,13,15-17", per the official inbound docs). Split on commas and
+# test each segment; a segment that is neither a number nor a range
+# covers nothing.
 _xrc_port_entry_covers() {
-    local _entry="$1" _want="$2" _lo _hi
+    local _entry="$1" _want="$2" _lo _hi _seg _rest
     [[ "$_want" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$_entry" == *,* ]]; then
+        _rest="$_entry"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            _xrc_port_entry_covers "$_seg" "$_want" && return 0
+        done
+        return 1
+    fi
     if [[ "$_entry" =~ ^[0-9]+$ ]]; then
         [[ "${#_entry}" -le 5 ]] || return 1
         (( 10#$_entry >= 1 && 10#$_entry <= 65535 && 10#$_entry == 10#$_want )) && return 0 || return 1
@@ -1453,10 +1478,17 @@ _xrc_port_entry_covers() {
 # NEW-03 (20261203): inbound identity (tag + protocol + client ids) of a
 # config file, one TSV line per inbound per client, sorted. Prints
 # nothing and returns 1 when the file does not parse.
+# GPT-REV-03 (20261203): propagate a parse failure instead of masking it
+# behind `sort -u` (which succeeds on empty input). A malformed config
+# must report failure so the caller keeps the port-only verdict instead
+# of comparing against an empty identity set and rejecting a usable
+# staged config.
 _xrc_inbound_identities() {
-    local _cfg="$1"
+    local _cfg="$1" _out=''
     command -v jq >/dev/null 2>&1 || return 1
-    jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | [.tag, (.protocol // ""), ((.settings.clients[]? | (.id // .password // "")) | tostring)] | @tsv' 2>/dev/null | sort -u || return 1
+    _out=$(set -o pipefail; jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | [.tag, (.protocol // ""), ((.settings.clients[]? | (.id // .password // "")) | tostring)] | @tsv' 2>/dev/null | sort -u) || return 1
+    [[ -n "$_out" ]] && printf '%s\n' "$_out"
+    return 0
 }
 
 # F-NEW-04/CD: post-restore divergence check. Compares the restored xray
@@ -1504,7 +1536,10 @@ _xrc_restore_divergence_check() {
     fi
     _ports=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
-        [[ "$_p" =~ ^[0-9]+$ || "$_p" =~ ^[0-9]+-[0-9]+$ ]] || continue
+        # NEW-02 / GPT-REV-02: keep number, range, and comma-list entries
+        # verbatim; _xrc_port_entry_covers decides coverage (and rejects
+        # anything else, e.g. "env:..." ports, by returning 1).
+        [[ "$_p" =~ ^[0-9,\-]+$ ]] || continue
         _live_ports+=("$_p")
     done <<< "$_ports"
     if (( ${#_expected[@]} )); then
@@ -1563,7 +1598,7 @@ _xrc_cleanup_todo_pending() {
 _xrc_desired_config_usable() {
     local dest="$1" src='' _sz='' _mode='' _test_rc=0
     local _expected='' _have='' _have_raw='' _var='' _val='' _enc_flag='' _unparseable=0
-    local _live_cfg='' _want_ident='' _live_ident='' _hp='' _lo='' _hi='' _pp=''
+    local _live_cfg='' _want_ident='' _live_ident='' _hp='' _lo='' _hi='' _pp='' _rest='' _seg=''
     local bin="${XRAY_BIN:-/usr/local/bin/xray}"
     local envf="${ABOX_ENV:-/etc/ddr/.env}"
     [[ -n "$dest" ]] || return 1
@@ -1620,23 +1655,41 @@ _xrc_desired_config_usable() {
     # NEW-01: a port var that is present but unparseable makes the
     # expected set unknown; a stale file must not be adopted on a guess.
     (( _unparseable == 0 )) || return 1
-    # NEW-02: a string port may be a "lo-hi" range. Expand ranges into
-    # their ports for the equality comparison below; a range wider than
-    # 4096 ports cannot be proven equal to the expected set, so the
-    # file is not usable. (A non-range string port is still invalid
-    # xray input and the offline test above already rejected it.)
-    _have_raw=$(jsonc_strip_comments "$dest" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty | if type == "number" then tostring elif type == "string" and test("^[0-9]+-[0-9]+$") then . else empty end' 2>/dev/null) || return 1
+    # NEW-02 / GPT-REV-02: a string port may be a "lo-hi" range or a
+    # comma-segmented list ("11,13,15-17", per the official inbound
+    # docs). Extract the raw port value and expand every segment below;
+    # a segment that is neither a number nor a range (e.g. "env:...") is
+    # unrepresentable, so the file is not usable. (Dropping such a
+    # segment with `else empty` would undercount the staged port set and
+    # let a file with extra listeners pass the equality check.)
+    _have_raw=$(jsonc_strip_comments "$dest" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty | if type == "number" then tostring elif type == "string" then . else empty end' 2>/dev/null) || return 1
     _have=''
     while IFS= read -r _hp; do
         [[ -n "$_hp" ]] || continue
-        if [[ "$_hp" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-            _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
-            (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 1
-            (( 10#$_hi - 10#$_lo <= 4096 )) || return 1
-            for (( _pp=10#$_lo; _pp<=10#$_hi; _pp++ )); do _have+="${_pp}"$'\n'; done
-        else
-            _have+="$_hp"$'\n'
-        fi
+        _rest="$_hp"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            if [[ "$_seg" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+                (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 1
+                (( 10#$_hi - 10#$_lo <= 4096 )) || return 1
+                for (( _pp=10#$_lo; _pp<=10#$_hi; _pp++ )); do _have+="${_pp}"$'\n'; done
+            elif [[ "$_seg" =~ ^[0-9]+$ ]]; then
+                [[ "${#_seg}" -le 5 ]] || return 1
+                (( 10#$_seg >= 1 && 10#$_seg <= 65535 )) || return 1
+                _have+="$_seg"$'\n'
+            else
+                # Unrepresentable port form (e.g. "env:..."): cannot prove
+                # the port set equals the expected set.
+                return 1
+            fi
+        done
     done <<< "$_have_raw"
     _expected=$(printf '%s' "$_expected" | sort -n -u | tr '\n' ' ' || true)
     _have=$(printf '%s' "$_have" | sort -n -u | tr '\n' ' ' || true)
@@ -1650,10 +1703,15 @@ _xrc_desired_config_usable() {
     # parses; an unparsable live config keeps the port-only verdict.
     _live_cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}"
     if [[ -f "$_live_cfg" && ! -L "$_live_cfg" && -r "$_live_cfg" ]]; then
-        _want_ident=$(_xrc_inbound_identities "$dest" 2>/dev/null || true)
-        _live_ident=$(_xrc_inbound_identities "$_live_cfg" 2>/dev/null || true)
-        if [[ -n "$_want_ident" || -n "$_live_ident" ]]; then
-            [[ "$_want_ident" == "$_live_ident" ]] || return 1
+        # GPT-REV-03: compare identities only when BOTH extractions
+        # succeed. A malformed live config (extraction failure) keeps
+        # the port-only verdict; comparing a valid staged identity set
+        # against an empty (unparseable) live set would reject a usable
+        # staged config.
+        if _want_ident=$(_xrc_inbound_identities "$dest" 2>/dev/null) && _live_ident=$(_xrc_inbound_identities "$_live_cfg" 2>/dev/null); then
+            if [[ -n "$_want_ident" || -n "$_live_ident" ]]; then
+                [[ "$_want_ident" == "$_live_ident" ]] || return 1
+            fi
         fi
     fi
     return 0

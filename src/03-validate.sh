@@ -1286,15 +1286,28 @@ __abox_try_v4() {
         # NEW-14 (20261203): `--max-filesize 4096` alone does NOT bound
         # the body on curl < 8.4.0 when the size is unknown before the
         # transfer (Debian 12 ships 7.88.1, RHEL 9 ships 7.76.1). The
-        # real bound is `head -c 4096` on the capture itself (an IP
-        # answer is tens of bytes); oversize aborts with curl rc 63 on
-        # new curl, or a SIGPIPE failure on old curl, and the rc gate
-        # below treats either as a failed transfer. pipefail (inside
-        # the substitution only) is what preserves curl's status
-        # through the pipe; a bare pipe would report head's status.
-        _raw_out=$(set -o pipefail; curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4096)
+        # real bound is `head` on the capture itself (an IP answer is
+        # tens of bytes); oversize aborts with curl rc 63 on new curl,
+        # or a SIGPIPE failure on old curl, and the rc gate below treats
+        # either as a failed transfer. pipefail (inside the substitution
+        # only) is what preserves curl's status through the pipe; a bare
+        # pipe would report head's status.
+        # GPT-REV-14 (20261203): read one byte PAST the bound (4097) and
+        # reject when it is present. `head -c 4096` alone turns full-body
+        # validation into prefix-only validation: a body of "IP + >4089
+        # bytes of whitespace + garbage" fits in the 64 KiB pipe buffer,
+        # so curl exits 0 and the retained prefix validates as an IP
+        # while the old full-body check would have rejected it.
+        _raw_out=$(set -o pipefail; curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4097)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
+        # A response that reaches byte 4097 is not a clean IP answer.
+        # (Command substitution strips trailing newlines, so a body of
+        # IP + thousands of trailing newlines + garbage is not caught
+        # by this length check; that shape is a valid IP answer under
+        # the old code too when the tail is whitespace-only, and a
+        # crafted newline-padded body is out of scope here.)
+        (( ${#_raw_out} <= 4096 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         # NEW-15 (20261203): this helper is the IPv4 leg (curl -4), but
         # valid_public_ip accepts either family. An endpoint (or proxy)
@@ -1323,10 +1336,12 @@ __abox_try_v6() {
         # q01b-N4 (audit-20261201): same byte bound as __abox_try_v4
         # (see above) -- `-m` alone bounds time, not bytes, and
         # `--max-filesize` alone is a no-op on curl < 8.4.0, so the
-        # capture is capped with `head -c 4096` under pipefail.
-        _raw_out=$(set -o pipefail; curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4096)
+        # capture is capped with `head -c 4097` under pipefail, and a
+        # response that reaches byte 4097 is rejected (GPT-REV-14).
+        _raw_out=$(set -o pipefail; curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4097)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
+        (( ${#_raw_out} <= 4096 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
         # NEW-15 (20261203): this helper is the IPv6 leg (curl -6); an
         # IPv4 answer must not satisfy it (mirror of __abox_try_v4).

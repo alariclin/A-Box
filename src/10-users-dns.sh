@@ -5159,7 +5159,7 @@ try_latest_cores_danger() {
     local failed_cores=() stopped=0 idx=0
     for t in "${targets[@]}"; do
         msg "${CYAN}$(tprintf tl_trying "$t")${NC}"
-        local rb_status rb_state
+        local rb_status rb_state _attempt_rc=0
         rb_status=$(mktemp) || { msg "${RED}[!] [$t] cannot create rollback status file; aborting latest-core attempts.${NC}"; return 1; }
         printf 'not-started\n' > "$rb_status" || { rm -f -- "$rb_status"; msg "${RED}[!] [$t] cannot create rollback status file; aborting latest-core attempts.${NC}"; return 1; }
         ABOX_CORE_TX_RB_STATUS="$rb_status"
@@ -5167,8 +5167,18 @@ try_latest_cores_danger() {
             rm -f -- "$rb_status"
             msg "${GREEN}$(tprintf tl_done_one "$t")${NC}"
         else
+            _attempt_rc=$?
             rb_state=$(cat "$rb_status" 2>/dev/null || echo unknown)
             rm -f -- "$rb_status"
+            # G10a CL-06: same signal discriminator as
+            # upgrade_current_cores_only: exit 129/130/143 means the
+            # user interrupted the attempt (rollback status ok), and
+            # the loop must stop, never try the next core.
+            if (( _attempt_rc == 129 || _attempt_rc == 130 || _attempt_rc == 143 )); then
+                msg "${RED}[!] [$t] latest attempt interrupted by signal; stopping further latest-core attempts.${NC}"
+                failed_cores+=("$t"); stopped=1
+                break
+            fi
             case "$rb_state" in
                 ok)
                     msg "${YELLOW}$(tprintf tl_failed_one "$t")${NC}"

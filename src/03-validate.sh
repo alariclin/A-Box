@@ -3,7 +3,10 @@
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
 tprintf() {
-    local key="$1" fmt placeholder_count=0 i=0 len next
+    local key="${1:-}" fmt placeholder_count=0 i=0 len next
+    # G11n I18N-01 (same one-liner as tr_msg): a no-arg call must
+    # return 1, not abort the script on an unbound $1 under set -u.
+    [[ -n "$key" ]] || { printf '%s\n' "WARNING: tprintf: missing key" >&2; return 1; }
     shift
     fmt=$(tr_msg "$key")
     # Translation strings are internal, but validate their printf grammar before

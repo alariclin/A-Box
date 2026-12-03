@@ -25,13 +25,36 @@ _snapshot_has_header() {
     return "$_rc"
 }
 
-# R2-26: a raw *-save dump is complete only when EVERY table section is
-# COMMIT-terminated. A single COMMIT anywhere is not enough: a dump
-# truncated after the first table's COMMIT would otherwise publish a
-# snapshot missing the later tables' rules. An empty dump (no table at
-# all) is incomplete too.
+# R2-26 (revised FW-05/FW-06, 20261203): a raw *-save dump is complete
+# when every table section is COMMIT-terminated AND the dump holds every
+# table the previous snapshot had. An empty dump (no table at all) is
+# complete too: it means "no rules" (an IPv4-only host's ip6tables-save
+# legitimately returns rc 0 with zero tables) -- the old gate rejected
+# it and the valid v4 snapshot was never published. A dump truncated at
+# a table boundary still has >=1 COMMIT, so the table-set comparison
+# against the old snapshot ($2, the file being replaced) is what
+# catches it. With no old snapshot, only well-formedness is checked.
 _iptables_save_complete() {
-    awk '/^\*/ { if (pending) exit 1; pending=1; next } /^COMMIT$/ { pending=0; committed=1; next } END { exit !(committed && !pending) }' "$1"
+    local _f="$1" _old="${2:-}" _tables='' _old_tables='' _t
+    _tables=$(awk '
+        /^#/ || /^[[:space:]]*$/ { next }
+        /^\*/ { if (pending) exit 1; pending=1; tbl=$0; sub(/^\*/, "", tbl); sub(/[[:space:]]+$/, "", tbl); tables = tables " " tbl; next }
+        /^COMMIT[[:space:]]*$/ { pending=0; committed=1; next }
+        { nonempty=1 }
+        END {
+            if (pending) exit 1
+            if (nonempty && !committed) exit 1
+            print tables
+        }' "$_f") || return 1
+    # An empty dump (zero tables) is "no rules", not a truncation.
+    [[ -n "${_tables//[[:space:]]/}" ]] || return 0
+    if [[ -n "$_old" && -f "$_old" ]]; then
+        _old_tables=$(awk '/^\*/ { sub(/^\*/, ""); sub(/[[:space:]]+$/, ""); print }' "$_old" | sort -u)
+        for _t in $_old_tables; do
+            [[ " $_tables " == *" $_t "* ]] || return 1
+        done
+    fi
+    return 0
 }
 
 save_firewall_rules() {
@@ -91,13 +114,19 @@ save_firewall_rules() {
     # snapshot, which the publish phase below would mistake for "no
     # rules" and use to delete the previously good snapshot. Reject an
     # incomplete raw dump here, before any publish, keeping the old pair.
-    _iptables_save_complete "${tmp4}.all" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
+    # FW-06: pass the old snapshot so a table-boundary truncation (a
+    # prefix that still has >=1 COMMIT) is caught by the table-set
+    # comparison instead of passing.
+    _iptables_save_complete "${tmp4}.all" "$target4" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     extract_abox_iptables_rules "${tmp4}.all" all 1 > "$tmp4" || { rm -f "$tmp4" "$tmp6" "${tmp4}.all" "$backup4" "$backup6"; return 1; }
     rm -f "${tmp4}.all"
     if command -v ip6tables-save >/dev/null 2>&1; then
         if ip6tables-save > "${tmp6}.all" 2>/dev/null; then
             # R2-26: same completeness check as the v4 dump above.
-            _iptables_save_complete "${tmp6}.all" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
+            # FW-05: an empty v6 dump (zero tables) is valid -- it means
+            # "no v6 rules", not a truncation. FW-06: pass the old v6
+            # snapshot for the table-set comparison.
+            _iptables_save_complete "${tmp6}.all" "$target6" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             extract_abox_iptables_rules "${tmp6}.all" all 1 > "$tmp6" || { rm -f "$tmp4" "$tmp6" "${tmp6}.all" "$backup4" "$backup6"; return 1; }
             rm -f "${tmp6}.all"
         elif ! host_has_usable_ipv6; then
@@ -268,8 +297,8 @@ nftables_native_rules_present() {
     # stage-2 classifier below still sees it. f2b logic untouched.
     ruleset=$(printf '%s\n' "$ruleset" | awk '
         function flush() {
-            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook))) printf "%s", buf
-            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0
+            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook && !hy_has_foreign_type))) printf "%s", buf
+            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0; hy_has_foreign_type=0
         }
         /^[ \t\r]*table[ \t\r]+/ {
             flush()
@@ -277,7 +306,7 @@ nftables_native_rules_present() {
             f2b_table = (nm == "f2b" || nm ~ /^f2b[-_]/)
             f2b_only = 1
             hy_table = (nm ~ /^hysteria_[0-9a-fA-F]+$/)
-            hy_only = 1; hy_has_foreign_hook = 0
+            hy_only = 1; hy_has_foreign_hook = 0; hy_has_foreign_type = 0
             buf = buf $0 "\n"
             in_table = 1
             next
@@ -287,6 +316,15 @@ nftables_native_rules_present() {
             if (!(cn == "f2b" || cn ~ /^f2b[-_]/)) f2b_only = 0
             if (!(cn == "prerouting" || cn == "output")) hy_only = 0
             if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1
+            # FW-03 (20261203): hysteria only builds nat redirect
+            # chains. A chain that carries a base-chain header with a
+            # type other than nat (e.g. `type filter hook output` with
+            # a drop policy) is a real filter chain, not a hysteria
+            # redirect: it must keep the table. The header may sit on
+            # the chain line (single-line declaration, handled here)
+            # or on a following line (handled by the generic rule
+            # below); both set hy_has_foreign_type.
+            if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /type[ \t\r]+nat[ \t\r]+hook[ \t\r]+[A-Za-z]+/) hy_has_foreign_type = 1
             buf = buf $0 "\n"
             next
         }
@@ -296,7 +334,7 @@ nftables_native_rules_present() {
             in_table = 0
             next
         }
-        { if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1; if (in_table) buf = buf $0 "\n"; else print }
+        { if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /hook[ \t\r]+(prerouting|output)([ \t\r;}]|$)/) hy_has_foreign_hook = 1; if ($0 ~ /type[ \t\r]+[A-Za-z]+[ \t\r]+hook[ \t\r]+[A-Za-z]+/ && $0 !~ /type[ \t\r]+nat[ \t\r]+hook[ \t\r]+[A-Za-z]+/) hy_has_foreign_type = 1; if (in_table) buf = buf $0 "\n"; else print }
         END { flush() }
     ') || return 2
     printf '%s\n' "$ruleset" | awk '
@@ -422,6 +460,12 @@ nftables_native_rules_present() {
         function eval_chain(    _std, _pri) {
             if (!is_std(pend_cname)) { native = 1; return }
             if (is_lower_std(pend_cname)) { native = 1; return }
+            # FW-02 (20261203): iptables-nft base chains are ALL
+            # UPPERCASE (INPUT/FORWARD/OUTPUT/...). A mixed-case
+            # standard name such as `Input` with a matching hook/type/
+            # priority is a native nftables chain, not an iptables-nft
+            # one -- the compat-table path below must not downgrade it.
+            if (pend_cname != toupper(pend_cname)) { native = 1; return }
             # G3-03 (arb-B): an UPPERCASE standard name inside a compat
             # table is iptables-nft evidence ONLY when its hook matches
             # the name (INPUT->input, FORWARD->forward, OUTPUT->output,
@@ -1149,14 +1193,21 @@ _firewalld_remove_overlapping_ports() {
 # remove each recorded runtime subrange and forget its record only after
 # removal succeeded AND absence is confirmed. Returns 1 when any
 # subrange could not be rolled back (caller reports it, never swallows).
+# FW-08 (20261203): $3 is the FULL spec that was added. firewalld
+# coalesces the ADD into one merged token, so a --remove-port=<subrange>
+# never matches the live token and the opening survived the rollback.
+# Remove the merged token by the full spec with the exact-token helper
+# (a token extending beyond the spec is refused, not deleted), then
+# verify each recorded subrange is uncovered before forgetting it.
 _allowport_firewalld_rollback_runtime() {
-    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
-    shift 2
+    local type="$1" zone="$2" _full_spec="$3" _sub _sirc _rb_failed=0
+    shift 3
+    if ! _firewalld_remove_overlapping_ports "$_full_spec" "$type" runtime "$zone"; then
+        return 1
+    fi
     for _sub in "$@"; do
-        _rrc=0
-        firewalld_cmd_zone "$zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
         firewalld_port_state "$_sub" "$type" runtime "$zone"; _sirc=$?
-        if (( _rrc == 0 && _sirc == 1 )); then
+        if (( _sirc == 1 )); then
             forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" runtime >/dev/null 2>&1 || _rb_failed=1
         else
             _rb_failed=1
@@ -1166,14 +1217,18 @@ _allowport_firewalld_rollback_runtime() {
 }
 
 # M3-B2 (P1-4): permanent counterpart of the runtime rollback above.
+# FW-08 (20261203): same full-spec exact-token removal as the runtime
+# helper -- a --remove-port=<subrange> cannot match the coalesced
+# permanent token either.
 _allowport_firewalld_rollback_permanent() {
-    local type="$1" zone="$2" _sub _rrc _sirc _rb_failed=0
-    shift 2
+    local type="$1" zone="$2" _full_spec="$3" _sub _sirc _rb_failed=0
+    shift 3
+    if ! _firewalld_remove_overlapping_ports "$_full_spec" "$type" permanent "$zone"; then
+        return 1
+    fi
     for _sub in "$@"; do
-        _rrc=0
-        firewalld_cmd_zone "$zone" --permanent --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
         firewalld_port_state "$_sub" "$type" permanent "$zone"; _sirc=$?
-        if (( _rrc == 0 && _sirc == 1 )); then
+        if (( _sirc == 1 )); then
             forget_native_firewall_rule "$_sub" "$type" firewalld "$zone" permanent >/dev/null 2>&1 || _rb_failed=1
         else
             _rb_failed=1
@@ -1384,7 +1439,18 @@ remove_abox_native_firewall_rule() {
                     _did_delete=1
                     break
                 done < "$ABOX_FW_STATE"
-                (( _did_delete == 1 )) && { forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1; }
+                if (( _did_delete == 1 )); then
+                    forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1
+                    # FW-07 (20261203): the delete above ran outside the
+                    # state lock (the lock is only taken inside forget),
+                    # so a replay between the delete and the forget could
+                    # have re-added the rule; the forget then drops the
+                    # record and the live rule is left without ownership.
+                    # Re-delete after the forget: no record remains, so
+                    # no replay can re-add after this point. A failure
+                    # here reports failure instead of silent success.
+                    ufw_delete_owned_rules "$spec" "$proto" || return 1
+                fi
             fi
             return 0
             ;;
@@ -1453,6 +1519,28 @@ remove_abox_native_firewall_rule() {
                 if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
                     if [[ "$_unc2" == "$_spec" ]]; then
                         forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                        # FW-07 (20261203): same race as the ufw branch
+                        # -- the live delete above ran outside the state
+                        # lock, so a replay between it and the forget
+                        # could have re-added the port. Re-verify after
+                        # the forget and delete again if it is back: no
+                        # record remains, so no replay can re-add after
+                        # this point.
+                        if (( failed == 0 )); then
+                            if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
+                                if [[ "$_unc2" != "$_spec" ]]; then
+                                    if ! _firewalld_remove_overlapping_ports "$_spec" "$proto" "$_scope" "$_rzone2"; then
+                                        failed=1
+                                    elif _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
+                                        [[ "$_unc2" == "$_spec" ]] || failed=1
+                                    else
+                                        failed=1
+                                    fi
+                                fi
+                            else
+                                failed=1
+                            fi
+                        fi
                     else
                         failed=1
                     fi
@@ -1605,6 +1693,18 @@ apply_native_firewall_rules_from_state() {
         echo "A-Box firewall replay: state file changed during replay; refusing to replay." >&2
         return 1
     fi
+    # FW-09 (20261203): pin the firewalld zone once for the whole
+    # replay (as allowPort does, R9C6-01). Zone-less records used to
+    # resolve the zone per call through firewalld_cmd /
+    # firewalld_port_state, so a default-zone change between the
+    # absence check and the add put the port in another zone while the
+    # verify passed there. A failed pin leaves _replay_zone empty and
+    # zone-less records fall back to per-call resolution (which then
+    # fails closed on its own query errors, as before).
+    local _replay_zone='' _rzone=''
+    if [[ "$backend_out" == firewalld ]]; then
+        _replay_zone=$(firewalld_zone_for_abox 2>/dev/null) || _replay_zone=''
+    fi
     while IFS='|' read -r backend spec proto scope zone extra || [[ -n "$backend$spec$proto$scope$zone$extra" ]]; do
         [[ -n "$backend" ]] || continue
         _replay_done=$(( _replay_done + 1 ))
@@ -1693,22 +1793,26 @@ apply_native_firewall_rules_from_state() {
             firewalld)
                 fw_spec=$(port_spec_for_firewalld "$spec") || { failed=1; continue; }
                 command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1 || { failed=1; continue; }
+                # FW-09: a zone-less record uses the zone pinned before
+                # the loop; a record with its own zone keeps it.
+                _rzone="$_replay_zone"
+                [[ -n "$zone" ]] && _rzone="$zone"
                 if [[ "$scope" == runtime ]]; then
-                    firewalld_port_state "$spec" "$proto" runtime "$zone"
+                    firewalld_port_state "$spec" "$proto" runtime "$_rzone"
                     case $? in
                         0) : ;;
-                        1) if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; else firewalld_cmd --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; fi || { failed=1; continue; } ;;
+                        1) if [[ -n "$_rzone" ]]; then command firewall-cmd --zone="$_rzone" --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; else firewalld_cmd --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; fi || { failed=1; continue; } ;;
                         *) failed=1; continue ;;
                     esac
-                    firewalld_port_state "$spec" "$proto" runtime "$zone" || failed=1
+                    firewalld_port_state "$spec" "$proto" runtime "$_rzone" || failed=1
                 elif [[ "$scope" == permanent ]]; then
-                    firewalld_port_state "$spec" "$proto" permanent "$zone"
+                    firewalld_port_state "$spec" "$proto" permanent "$_rzone"
                     case $? in
                         0) : ;;
-                        1) if [[ -n "$zone" ]]; then command firewall-cmd --zone="$zone" --permanent --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; else firewalld_cmd --permanent --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; fi || { failed=1; continue; } ;;
+                        1) if [[ -n "$_rzone" ]]; then command firewall-cmd --zone="$_rzone" --permanent --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; else firewalld_cmd --permanent --add-port="${fw_spec}/${proto}" >/dev/null 2>&1; fi || { failed=1; continue; } ;;
                         *) failed=1; continue ;;
                     esac
-                    firewalld_port_state "$spec" "$proto" permanent "$zone" || failed=1
+                    firewalld_port_state "$spec" "$proto" permanent "$_rzone" || failed=1
                 else
                     failed=1
                 fi
@@ -1828,7 +1932,7 @@ _allowport_ipt_apply_v6() {
 # F12: removed zero-call restore_iptables_saved_snapshot (duplicate dead code)
 
 allowPort() {
-    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 added_permanent=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0
+    local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 added_permanent=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0 _allow_rc=0
     local _before_counts='' _before_c4=0 _before_c6=0
     local -a _uncovered_runtime=() _uncovered_permanent=()
     spec=$(normalize_port_spec "$raw_port") || die "$(tprintf fw2_bad_port "$raw_port")"
@@ -1865,7 +1969,25 @@ allowPort() {
                             # family's rule.
                             _before_counts=$(_ufw_owned_family_counts "$spec" "$type" 2>/dev/null) || die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
                             read -r _before_c4 _before_c6 <<< "$_before_counts"
-                            ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                            # FW-10 (20261203): a non-zero `ufw allow`
+                            # can still have added one family -- the old
+                            # `|| die` skipped the family check and the
+                            # rollback below, leaving a single-family
+                            # opening with no record. Capture the rc,
+                            # run the same check+rollback, then die.
+                            _allow_rc=0
+                            ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || _allow_rc=$?
+                            if (( _allow_rc != 0 )); then
+                                if ! _ufw_owned_families_complete "$spec" "$type"; then
+                                    _rb_failed=0
+                                    _ufw_rollback_added_family "$spec" "$type" 0 "$_before_c4" >/dev/null 2>&1 || _rb_failed=1
+                                    _ufw_rollback_added_family "$spec" "$type" 1 "$_before_c6" >/dev/null 2>&1 || _rb_failed=1
+                                    if (( _rb_failed == 1 )); then
+                                        msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                                    fi
+                                fi
+                                die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                            fi
                             if ! _ufw_owned_families_complete "$spec" "$type"; then
                                 # M3-B2 (P1-2B1): verify failure rolls
                                 # back ONLY the families this call
@@ -1921,7 +2043,20 @@ allowPort() {
                 elif (( _rrc == 2 )); then
                     die "$(tprintf fw2_ufw_unknown "${spec}/${type}")"
                 fi
-                ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                # FW-10 (20261203): same as the completion path above:
+                # a non-zero allow can still have added one family.
+                # First creation had no owned rules before, so a blanket
+                # delete removes only what this call added.
+                _allow_rc=0
+                ufw allow proto "$type" from any to any port "$spec" comment "A-Box-${spec}-${type}" >/dev/null 2>&1 || _allow_rc=$?
+                if (( _allow_rc != 0 )); then
+                    if ! _ufw_owned_families_complete "$spec" "$type"; then
+                        if ! ufw_delete_owned_rules "$spec" "$type" >/dev/null 2>&1; then
+                            msg "${YELLOW}$(tprintf fw2_ufw_rb_fail "${spec}/${type}")${NC}"
+                        fi
+                    fi
+                    die "$(tprintf fw2_ufw_allow "${spec}/${type}")"
+                fi
                 # 03d-M02: first creation must verify ALL
                 # families, not just any: a single surviving
                 # family is a failed install, compensated by
@@ -1977,21 +2112,11 @@ allowPort() {
                     # each runtime port is really gone, forget its
                     # record only then; a failed forget still counts
                     # as rollback failure (do not swallow it).
+                    # FW-08: use the helper (full-spec exact-token
+                    # removal) instead of the subrange --remove-port
+                    # loop, which cannot match the coalesced token.
                     _rb_failed=0
-                    for _sub in "${_uncovered_runtime[@]}"; do
-                        _rrc=0
-                        firewalld_cmd_zone "$_zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
-                        if firewalld_port_state "$_sub" "$type" runtime "$_zone"; then
-                            _sirc=0
-                        else
-                            _sirc=$?
-                        fi
-                        if (( _rrc == 0 && _sirc == 1 )); then
-                            forget_native_firewall_rule "$_sub" "$type" firewalld "$_zone" runtime >/dev/null 2>&1 || _rb_failed=1
-                        else
-                            _rb_failed=1
-                        fi
-                    done
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
                     if (( _rb_failed == 1 )); then
                         msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                     fi
@@ -2004,7 +2129,7 @@ allowPort() {
                 # before dying -- the old `|| die` left both behind.
                 if ! _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone"); then
                     if [[ "$added_runtime" == 1 ]]; then
-                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}"; then
+                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}"; then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
                     fi
@@ -2019,17 +2144,11 @@ allowPort() {
                         # removal succeeded AND absence is confirmed
                         # (state query == 1). A failed removal keeps its
                         # record, or the still-open port becomes untracked.
+                        # FW-08: use the helper (full-spec exact-token
+                        # removal) instead of the subrange --remove-port
+                        # loop, which cannot match the coalesced token.
                         _rb_failed=0
-                        for _sub in "${_uncovered_runtime[@]}"; do
-                            _rrc=0
-                            firewalld_cmd_zone "$_zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
-                            firewalld_port_state "$_sub" "$type" runtime "$_zone"; _sirc=$?
-                            if (( _rrc == 0 && _sirc == 1 )); then
-                                forget_native_firewall_rule "$_sub" "$type" firewalld "$_zone" "runtime" >/dev/null 2>&1 || _rb_failed=1
-                            else
-                                _rb_failed=1
-                            fi
-                        done
+                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
                         if (( _rb_failed == 1 )); then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
@@ -2048,17 +2167,11 @@ allowPort() {
                     # confirmed (state query == 1). A failed removal
                     # keeps its record; a later cleanup finds the port
                     # already absent and forgets the stale record.
+                    # FW-08: use the helpers (full-spec exact-token
+                    # removal) instead of the subrange --remove-port
+                    # loops, which cannot match the coalesced token.
                     _rb_failed=0
-                    for _sub in "${_uncovered_permanent[@]}"; do
-                        _rrc=0
-                        firewalld_cmd_zone "$_zone" --permanent --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
-                        firewalld_port_state "$_sub" "$type" permanent "$_zone"; _sirc=$?
-                        if (( _rrc == 0 && _sirc == 1 )); then
-                            forget_native_firewall_rule "$_sub" "$type" firewalld "$_zone" "permanent" >/dev/null 2>&1 || _rb_failed=1
-                        else
-                            _rb_failed=1
-                        fi
-                    done
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
                     if (( _rb_failed == 1 )); then
                         msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                     fi
@@ -2068,16 +2181,7 @@ allowPort() {
                         # (state query == 1). A failed removal keeps its
                         # record, or the still-open port becomes untracked.
                         _rb_failed=0
-                        for _sub in "${_uncovered_runtime[@]}"; do
-                            _rrc=0
-                            firewalld_cmd_zone "$_zone" --remove-port="$(port_spec_for_firewalld "$_sub")/${type}" >/dev/null 2>&1 || _rrc=1
-                            firewalld_port_state "$_sub" "$type" runtime "$_zone"; _sirc=$?
-                            if (( _rrc == 0 && _sirc == 1 )); then
-                                forget_native_firewall_rule "$_sub" "$type" firewalld "$_zone" "runtime" >/dev/null 2>&1 || _rb_failed=1
-                            else
-                                _rb_failed=1
-                            fi
-                        done
+                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
                         if (( _rb_failed == 1 )); then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
@@ -2092,10 +2196,10 @@ allowPort() {
             if ! firewalld_port_state "$spec" "$type" runtime "$_zone"; then
                 _rb_failed=0
                 if [[ "$added_runtime" == 1 ]]; then
-                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
                 fi
                 if [[ "$added_permanent" == 1 ]]; then
-                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
                 fi
                 if (( _rb_failed == 1 )); then
                     msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
@@ -2105,10 +2209,10 @@ allowPort() {
             if ! firewalld_port_state "$spec" "$type" permanent "$_zone"; then
                 _rb_failed=0
                 if [[ "$added_runtime" == 1 ]]; then
-                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "${_uncovered_runtime[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
                 fi
                 if [[ "$added_permanent" == 1 ]]; then
-                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "${_uncovered_permanent[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
                 fi
                 if (( _rb_failed == 1 )); then
                     msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
@@ -2516,6 +2620,16 @@ reorder_ss_whitelist_rules_one() {
         _inner_rc=$?
         if (( _clamped )); then
             if (( _inner_rc != 0 )); then
+                # FW-01 (20261203): the inner rollback failed, but the
+                # clamp already set INPUT DROP -- restore the saved
+                # policy before returning, or the host is left
+                # default-deny. The restore is best-effort: if it
+                # fails, the hint below names the snapshot and the
+                # manual restore command, and the snapshot is kept
+                # (R5-07) either way.
+                if ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
+                    printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
+                fi
                 printf '%s\n' "$(tprintf rb_inner_fail "$recovery_snapshot" "${cmd}-restore < $recovery_snapshot")" >&2
             elif ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
                 printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
@@ -3142,6 +3256,12 @@ enforce_ss_whitelist_order() {
 
 clean_nat_rules() {
     _iptables_cmds_init
+    # FW-11 (20261203): the v6 branch only checks that the ip6tables
+    # binary exists but executes the configured $IPT6 -- a v4-named
+    # $IPT6 would run both passes against the v4 table and leave the
+    # real v6 rules untouched. Validate the family mapping at entry,
+    # as the other callers do.
+    _iptables_family_ok || return 1
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12
@@ -3155,7 +3275,14 @@ clean_nat_rules() {
     }
     local output rule failed=0 owned_re ipv6_nat_error
     local -a argv=()
-    owned_re='-m comment --comment "?A-Box-HY2-HOP"?([ \t\r]|$)'
+    # FW-04 (20261203): the old tail `"?([ \t\r]|$)` let the space
+    # inside a longer comment satisfy the terminator, so an admin rule
+    # `--comment "A-Box-HY2-HOP maintenance"` matched as owned; the
+    # cleaner then word-split it, the delete argv gained a stray word
+    # and failed, and the loop broke before the genuine owned rules.
+    # Require the closing quote when one opened, or EOL after an
+    # unquoted exact value.
+    owned_re='-m comment --comment ("A-Box-HY2-HOP"([ \t\r]|$)|A-Box-HY2-HOP([ \t\r]|$))'
     while :; do
         output=$(_iptables_q "$IPT" -t nat -S PREROUTING 2>/dev/null) || {
             # M-14(3): a missing nat table (container VPS without
@@ -3262,6 +3389,10 @@ clean_nat_rules() {
 
 clean_input_rules() {
     _iptables_cmds_init
+    # FW-11 (20261203): same family-mapping validation as
+    # clean_nat_rules above -- the v6 branch executes $IPT6 after only
+    # checking the ip6tables binary exists.
+    _iptables_family_ok || return 1
     # R9 (F06-3): check the probe exit code, not just its output: a
     # failed probe used to fall through and delete rules. Empty output
     # is not a backend identity either (hardening on top of the R5-12
@@ -3275,7 +3406,10 @@ clean_input_rules() {
     }
     local output rule failed=0 owned_re
     local -a argv=()
-    owned_re='-m comment --comment "?A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"?([ \t\r]|$)'
+    # FW-04 (20261203): same closing-quote fix as clean_nat_rules
+    # above -- the old `"?([ \t\r]|$)` tail matched a longer comment
+    # such as "A-Box-123-tcp maintenance" as owned.
+    owned_re='-m comment --comment ("A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?"([ \t\r]|$)|A-Box-[0-9]+(:[0-9]+)?-(tcp|udp)(-(WL6?|DROP6?))?(:A-Box-tmp-[0-9]+-[0-9]+)?([ \t\r]|$))'
     remove_native_firewall_rules 2>/dev/null || failed=1
     while :; do
         output=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || { failed=1; break; }

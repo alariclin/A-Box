@@ -2841,6 +2841,13 @@ PY_TAMPER_ACME
     # manifest is generated BEFORE planting the symlink
     # (create_backup_manifest refuses non-regular files), and the
     # same tree without the link must validate (positive control).
+    # GPT re-review (2026-12-03): create_backup_manifest needs
+    # python3, and validate_backup_archive requires
+    # meta/manifest.sha256, so on a GNU-tar host WITHOUT python3 the
+    # bad archive was rejected for the missing manifest, not the
+    # symlink -- assert_bad passed vacuously and the positive control
+    # never ran. Gate the whole case on python3; without it the case
+    # is skipped, not passed.
     mkdir -p "$tmp/archive-bad/root/etc/ddr" "$tmp/archive-bad/meta"
     printf 'CORE=xray\n' > "$tmp/archive-bad/root/etc/ddr/.env"
     printf '%s\n' 'A-Box backup manifest v3' > "$tmp/archive-bad/meta/manifest.version"
@@ -2850,20 +2857,16 @@ PY_TAMPER_ACME
     : > "$tmp/archive-bad/meta/iptables.snapshot"
     : > "$tmp/archive-bad/meta/ip6tables.snapshot"
     : > "$tmp/archive-bad/meta/cron.abox.txt"
-    if selftest_has python3 || tar --help 2>&1 | grep -Fq -- '--owner='; then
-        if selftest_has python3; then
-            assert_ok create_backup_manifest "$tmp/archive-bad" "$tmp/archive-bad/meta/manifest.sha256"
-        fi
+    if selftest_has python3; then
+        assert_ok create_backup_manifest "$tmp/archive-bad" "$tmp/archive-bad/meta/manifest.sha256"
         ln -s ../../../../etc/shadow "$tmp/archive-bad/root/etc/ddr/escape"
         selftest_pack_tar_gz "$tmp/archive-bad" "$tmp/bad.tar.gz" 1 || { echo 'FAIL: bad backup fixture tar creation'; failures=$((failures + 1)); }
         assert_bad validate_backup_archive "$tmp/bad.tar.gz"
-        if selftest_has python3; then
-            rm -f -- "$tmp/archive-bad/root/etc/ddr/escape"
-            selftest_pack_tar_gz "$tmp/archive-bad" "$tmp/bad-clean.tar.gz" 1 || { echo 'FAIL: bad-clean backup fixture tar creation'; failures=$((failures + 1)); }
-            assert_ok validate_backup_archive "$tmp/bad-clean.tar.gz"
-        fi
+        rm -f -- "$tmp/archive-bad/root/etc/ddr/escape"
+        selftest_pack_tar_gz "$tmp/archive-bad" "$tmp/bad-clean.tar.gz" 1 || { echo 'FAIL: bad-clean backup fixture tar creation'; failures=$((failures + 1)); }
+        assert_ok validate_backup_archive "$tmp/bad-clean.tar.gz"
     else
-        selftest_note 'malicious backup archive rejection skipped (no python3/GNU tar)'
+        selftest_note 'malicious backup archive rejection skipped (no python3: manifest cannot be generated)'
     fi
 
     if selftest_has python3; then
@@ -4362,13 +4365,20 @@ EOF_SVC_TEST_RCUPDATE
     # test only asserted the overall non-zero return, which also holds
     # when the function aborts on the query failure WITHOUT consulting
     # the user (never prompting) or when the prompt itself errors.
+    # GPT re-review (2026-12-03): the prompt text must be the -p
+    # ARGUMENT, not merely present somewhere in the argv -- with -p
+    # dropped, bash treats the text as a variable name and shows no
+    # prompt, yet a substring check still passes. Record the -p value.
     _confirm_read_calls=0
-    _confirm_read_prompt=''
+    _confirm_read_p_arg=''
     _confirm_expect_prompt=$(tr_msg dp_choice_prompt 2>/dev/null)
     read() {
         _confirm_read_calls=$((_confirm_read_calls + 1))
-        local _ra=''
-        for _ra in "$@"; do _confirm_read_prompt="$_confirm_read_prompt|$_ra"; done
+        local _ra='' _prev=''
+        for _ra in "$@"; do
+            if [[ "$_prev" == '-p' ]]; then _confirm_read_p_arg="$_ra"; fi
+            _prev="$_ra"
+        done
         answer='N'; return 0
     }
     die() { return 99; }
@@ -4396,7 +4406,7 @@ EOF_SVC_TEST_RCUPDATE
     # ST-11: the query failure must reach the confirmation prompt (the
     # user is actually asked), not merely produce a non-zero return.
     (( _confirm_read_calls >= 1 )) || { echo 'FAIL: query failure must reach the confirmation prompt (read never called)'; failures=$((failures + 1)); }
-    [[ -n "$_confirm_expect_prompt" && "$_confirm_read_prompt" == *"$_confirm_expect_prompt"* ]] || { echo 'FAIL: query failure must present the deployment choice prompt'; failures=$((failures + 1)); }
+    [[ -n "$_confirm_expect_prompt" && "$_confirm_read_p_arg" == "$_confirm_expect_prompt" ]] || { echo 'FAIL: query failure must present the deployment choice prompt via read -p'; failures=$((failures + 1)); }
     if [[ -n "$_confirm_old_env" ]]; then ABOX_ENV="$_confirm_old_env"; else unset ABOX_ENV; fi
     eval "$managed_services_active__orig"
     eval "$die__orig"
@@ -4515,7 +4525,18 @@ PY_F05_TPUB
                         # ctypes regression in real-key handling had
                         # no coverage. ABOX_SIGNING_PUBKEYS already
                         # holds the throwaway real pubkey here.
-                        if ! verify_ed25519_detached_ctypes "$_f05_tdir/data.txt" "$_f05_tdir/data.txt.sig"; then
+                        # GPT re-review (2026-12-03): the ctypes
+                        # verifier is tri-state (0 valid, 1 invalid,
+                        # 2 unavailable -- no loadable libcrypto).
+                        # On a host with a working Ed25519 CLI but no
+                        # loadable libcrypto, rc 2 is "fallback
+                        # unavailable", not a verification failure:
+                        # skip, do not fail the self-test.
+                        verify_ed25519_detached_ctypes "$_f05_tdir/data.txt" "$_f05_tdir/data.txt.sig"
+                        _f05_ct_rc=$?
+                        if (( _f05_ct_rc == 2 )); then
+                            selftest_note 'F-05 ctypes fallback unavailable (no loadable libcrypto); skipped'
+                        elif (( _f05_ct_rc != 0 )); then
                             echo 'FAIL: F-05 ctypes fallback rejected a real-key signature'; failures=$((failures + 1))
                         fi
                     else
@@ -4704,8 +4725,9 @@ PY_F05_TPUB
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn && bl == 0 && index($0, before) { bl = NR }
-            in_fn && al == 0 && index($0, after) { al = NR }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn && bl == 0 && index(line, before) { bl = NR }
+            in_fn && al == 0 && index(line, after) { al = NR }
             END { exit (bl > 0 && al > 0 && bl < al) ? 0 : 1 }
         ' "$source_body_file"
     }
@@ -4714,7 +4736,8 @@ PY_F05_TPUB
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn && index($0, pat) { found = 1; exit 0 }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn && index(line, pat) { found = 1; exit 0 }
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
     }
@@ -4724,12 +4747,16 @@ PY_F05_TPUB
     # GPT re-review: a commented-out call still matches index(), so
     # full-line comments are skipped -- otherwise commenting out one
     # call leaves the count at 2 and the assertion false-passes.
+    # GPT re-review (2026-12-03, 2nd round): an INLINE comment still
+    # counted (": # pattern"), so all three helpers now strip the
+    # " #..." tail before matching as well.
     g2_func_count() {
         awk -v fn="$1" -v pat="$2" -v want="$3" '
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn && index($0, pat) { n++ }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn && index(line, pat) { n++ }
             END { exit(n == want ? 0 : 1) }
         ' "$source_body_file"
     }

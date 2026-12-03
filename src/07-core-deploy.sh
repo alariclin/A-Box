@@ -1223,12 +1223,19 @@ vless_enc_pick_ports() {
     # rewrites .env before the apply, and the rollback used to restore
     # only the VLESS_ENC flag, leaving .env pointing at ports the
     # restored config does not serve.
-    _VLESS_ENC_PORT_PREV="${VLESS_ENC_PORT:-}"
-    _VLESS_ENC_XHTTP_PORT_PREV="${VLESS_ENC_XHTTP_PORT:-}"
+    # GPT-REV-G4-03 (20261203): read BOTH the value and the presence
+    # from disk (.env), not the value from the shell: if .env was
+    # edited after this shell loaded it, the shell value is stale and
+    # the rollback would write it back over the operator's newer
+    # value. _xrc_env_port_value (06) reads the last assignment from
+    # the file, stripping quotes and trailing comments; rc 1 means
+    # the key is absent.
+    _VLESS_ENC_PORT_PREV=''
+    _VLESS_ENC_XHTTP_PORT_PREV=''
     _VLESS_ENC_PORT_PREV_SET=0
     _VLESS_ENC_XHTTP_PORT_PREV_SET=0
-    if grep -q '^VLESS_ENC_PORT=' "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null; then _VLESS_ENC_PORT_PREV_SET=1; fi
-    if grep -q '^VLESS_ENC_XHTTP_PORT=' "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null; then _VLESS_ENC_XHTTP_PORT_PREV_SET=1; fi
+    if _VLESS_ENC_PORT_PREV=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC_PORT 2>/dev/null); then _VLESS_ENC_PORT_PREV_SET=1; fi
+    if _VLESS_ENC_XHTTP_PORT_PREV=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC_XHTTP_PORT 2>/dev/null); then _VLESS_ENC_XHTTP_PORT_PREV_SET=1; fi
     if [[ -n "${XRAY_SLOT_CFG:-}" && -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
         if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
             _strip_ok=1
@@ -2189,7 +2196,7 @@ vless_enc_disable() {
     # Removal is idempotent on every backend, so a retry after a refused
     # disable reaches the remaining rule.
     local -a _rm_ports=() _revoked=() _live_ports=()
-    local _dp='' _lp='' _seen=0 _stripped='' _cfg_read=0
+    local _dp='' _lp='' _seen=0 _stripped='' _cfg_read=0 _jq_out=''
     # CD-06 (20261203): saved ports can be stale (an edited .env, or
     # a port since taken by another inbound); the live ENC inbounds
     # are the authority. Collect the live ENC ports first; when the
@@ -2198,17 +2205,29 @@ vless_enc_disable() {
     # revoked. When the live config cannot be read at all, fall back
     # to the saved ports so a disable still revokes the ENC rules it
     # knows about.
+    # GPT-REV-G4-02 (20261203): "readable" must mean the jq query
+    # SUCCEEDED, not just that comment-stripping succeeded. A
+    # malformed config strips fine but makes jq fail; the old
+    # `|| true` discarded jq's status, so a failed/partial query was
+    # read as a valid empty list and the disable revoked nothing (or
+    # only the ports emitted before the failure). Capture the query
+    # output and its rc first: only a successful query sets _cfg_read.
+    # A failed query (malformed JSON, missing jq) falls back to the
+    # saved ports, like an unreadable config. A successful query with
+    # no ENC inbounds is a genuine empty list.
     if [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
         if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
-            _cfg_read=1
-            while IFS= read -r _lp; do
-                [[ -n "$_lp" ]] || continue
-                _seen=0
-                if (( ${#_live_ports[@]} > 0 )); then
-                    for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
-                fi
-                (( _seen == 0 )) && _live_ports+=("$_lp")
-            done < <(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null || true)
+            if _jq_out=$(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null); then
+                _cfg_read=1
+                while IFS= read -r _lp; do
+                    [[ -n "$_lp" ]] || continue
+                    _seen=0
+                    if (( ${#_live_ports[@]} > 0 )); then
+                        for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
+                    fi
+                    (( _seen == 0 )) && _live_ports+=("$_lp")
+                done <<< "$_jq_out"
+            fi
         fi
     fi
     if (( _cfg_read == 1 )); then
@@ -3311,7 +3330,7 @@ hy2_resync_running_config() {
 # script runs as ExecStartPre, so a live unit could re-apply the grant
 # after revoke. Returns non-zero on failure.
 hy2_hop_xtables_lock_revoke() {
-    local lock _first_inode='' _inode _gid _gname _reset _grant_existed=0
+    local lock _first_inode='' _inode _gid _gname _uid _mode _reset _grant_existed=0
     # 04c2-M1: the unnamed-GID branch below is only valid while
     # removing A-Box's own grant artifacts, so record whether either
     # grant file existed BEFORE deleting them: rm -f succeeds on a
@@ -3326,6 +3345,8 @@ hy2_hop_xtables_lock_revoke() {
         _first_inode="$_inode"
         _gid=$(stat -c %g "$lock" 2>/dev/null) || return 1
         _gname=$(stat -c %G "$lock" 2>/dev/null) || return 1
+        _uid=$(stat -c %u "$lock" 2>/dev/null) || return 1
+        _mode=$(stat -c %a "$lock" 2>/dev/null) || return 1
         _reset=0
         if [[ "$_gname" == abox-hysteria ]]; then
             _reset=1
@@ -3336,13 +3357,22 @@ hy2_hop_xtables_lock_revoke() {
             # nothing about ownership (another program's lock, a
             # container GID) and the lock is left untouched.
             _reset=1
-        elif (( _grant_existed == 1 )) && [[ "$(stat -c %a "$lock" 2>/dev/null)" != 600 ]]; then
+        elif (( _grant_existed == 1 )) && [[ "$_uid" == 0 && "$_gid" == 0 && "$_mode" == 660 ]]; then
             # CD-10 (20261203): a previous chown-ok/chmod-fail (or any
             # earlier revoke) can leave the lock root-owned with the
             # old mode; the group name then proves nothing, so the mode
             # itself is the retry evidence. Gated on the grant
             # artifacts like the unnamed-GID branch above, so a
             # foreign lock is never touched on mode alone.
+            # GPT-REV-G4-04 (20261203): narrow this to the KNOWN
+            # partial-revoke state -- root:root + 0660, the exact
+            # state the old chown-first order left (the grant sets
+            # 0660; a failed chmod kept it). The old bare `!= 600`
+            # test also matched a foreign manager's lock (its own
+            # group, mode 0660) and would have taken it over, and a
+            # failed stat (empty string) satisfied `!= 600` too.
+            # The uid/gid/mode are captured above with `|| return 1`,
+            # so a failed stat fails closed instead of triggering.
             _reset=1
         fi
         if (( _reset == 1 )); then
@@ -4806,7 +4836,7 @@ _tx_state_has_unresolved_rollback() {
 # stage, and stops: there is no second retry.
 _tx_resume_run() {
     local state="${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}"
-    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0 _bin_rc=0 _fw_ok=0
+    local abort_stage='' last_stage='' pinned_archive='' _srv _mrc _any_restored=0 _any_not=0 _unknown=0 _rrc=0 _cfg_rc=0 _unit_rc=0 _bin_rc=0 _fw_ok=0 _restore_started=0
     pinned_archive="${ABOX_VERIFY_PINNED_WORK:-}/$(basename -- "${ABOX_DEPLOY_TX_BACKUP:-}")"
     # R1-22: the wrapper records the `retry:` line before calling this
     # function. A resume that cannot find its own record refuses
@@ -4889,6 +4919,24 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return "$_rrc"
     fi
+    # GPT-REV-G4-01 (20261203): a byte match cannot tell an untouched
+    # family from a restored one. When the journal shows file restore
+    # never started (no family-removed and no restored stage -- the
+    # rollback was interrupted after firewall cleanup, before any file
+    # was removed), a match means "untouched". Feeding that into the
+    # mixed-state verdict refuses the full re-run that is the correct
+    # recovery (e.g. a binary-only upgrade of one target plus an
+    # untouched second target: the upgraded one counts "not restored",
+    # the untouched one counts "restored", mixed -> refuse, firewall
+    # left cleared). Skip the per-family comparison in that case, so
+    # _any_restored/_any_not stay 0 and the code falls through to the
+    # full re-run below (which re-restores everything idempotently).
+    # The cleanup-only gate also cannot fire (_any_restored == 0), so
+    # a modified target is never skipped over.
+    if grep -q '^stage: family-removed:' "$state" 2>/dev/null || grep -qxF 'stage: restored' "$state" 2>/dev/null; then
+        _restore_started=1
+    fi
+    if (( _restore_started == 1 )); then
     for _srv in ${ABOX_DEPLOY_TX_TARGETS:-}; do
         # R1-19: a family counts as restored only when its config AND
         # its unit match the pinned backup -- config equality alone is
@@ -4907,6 +4955,7 @@ _tx_resume_run() {
             _unknown=1
         fi
     done
+    fi
     # CD-04 (20261203): the firewall is not a per-family file, so it
     # is verified once, globally: the pin's firewall snapshots must be
     # fully live in the kernel. A cleared firewall with matching files
@@ -5035,7 +5084,15 @@ _tx_fw_snapshots_live() {
     [[ -n "$pinned_archive" && -f "$pinned_archive" && ! -L "$pinned_archive" ]] || return 1
     work=$(mktemp -d /tmp/A-Box-tx-fw-verify.XXXXXX) || return 1
     chmod 700 -- "$work" 2>/dev/null || { rm -rf -- "$work"; return 1; }
-    tar -xzf "$pinned_archive" -C "$work" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null || true
+    # GPT-REV-G4-05 (20261203): the old `|| true` swallowed a failed
+    # extraction, and a write error can leave a regular but empty or
+    # truncated snapshot behind -- the `-f` check below then passes and
+    # the verifier certifies only the surviving rules, sending resume
+    # down the cleanup-only path with rules still missing. Reject a
+    # failed extraction outright. (A member missing from the archive
+    # already returns 1 via the loop below, so this adds no new
+    # strictness for that case.)
+    tar -xzf "$pinned_archive" -C "$work" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null || { rm -rf -- "$work"; return 1; }
     for f in 4 6; do
         if [[ "$f" == 6 ]]; then snap="$work/meta/ip6tables.snapshot"; else snap="$work/meta/iptables.snapshot"; fi
         [[ -f "$snap" && ! -L "$snap" ]] || { rm -rf -- "$work"; return 1; }
@@ -5088,7 +5145,7 @@ _tx_restore_preclean_fw_rules() {
     # some pre-clean rule is unrecoverable (e.g. an empty/corrupt
     # snapshot) and the loss must be recorded, not silently reported
     # as restored. Never dies, never touches services or files.
-    local backup="${1:-}" expected="${2:--1}" tmpdir="" f="" snap="" rc=0
+    local backup="${1:-}" expected="${2:--1}" tmpdir="" f="" snap="" rc=0 _priv="" _side=""
     local miss_n=0 live_total=0
     _TX_FW_RESTORED_COUNT=0
     [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
@@ -5100,14 +5157,29 @@ _tx_restore_preclean_fw_rules() {
     # archive's own sidecars (checksum + HMAC + validity). Either
     # failure refuses the restore (the caller records it; the abort
     # itself still completes).
-    if [[ -n "${ABOX_DEPLOY_TX_BACKUP_SHA256:-}" ]]; then
-        _tx_archive_matches_created_digest "$backup" "$ABOX_DEPLOY_TX_BACKUP_SHA256" || return 1
-    else
-        _tx_reverify_pinned_archive "$backup" "${ABOX_DEPLOY_TX_KEY_FILE:-}" || return 1
-    fi
+    # GPT-REV-G4-06 (20261203): verify-then-open on the shared path is
+    # still a TOCTOU -- a replacement between the check and the tar
+    # would replay the replacement's rules. Copy the backup into the
+    # private tmpdir FIRST and verify + extract THAT copy, so the
+    # bytes checked are the bytes read. The digest path needs only
+    # the archive; the reverify path also copies the sidecars
+    # alongside it (they are derived from the archive path). A torn
+    # copy fails the check, so the copy itself needs no atomicity.
     tmpdir=$(mktemp -d /run/A-Box-tx-fw-restore.XXXXXX 2>/dev/null) || return 1
     chmod 700 -- "$tmpdir" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
-    if ! tar -xzf "$backup" -C "$tmpdir" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null; then
+    _priv="$tmpdir/backup.tar.gz"
+    cp -- "$backup" "$_priv" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
+    chmod 600 -- "$_priv" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
+    if [[ -n "${ABOX_DEPLOY_TX_BACKUP_SHA256:-}" ]]; then
+        _tx_archive_matches_created_digest "$_priv" "$ABOX_DEPLOY_TX_BACKUP_SHA256" || { rm -rf -- "$tmpdir"; return 1; }
+    else
+        for _side in sha256 hmac; do
+            [[ -f "${backup}.${_side}" && ! -L "${backup}.${_side}" ]] || { rm -rf -- "$tmpdir"; return 1; }
+            cp -- "${backup}.${_side}" "${_priv}.${_side}" 2>/dev/null || { rm -rf -- "$tmpdir"; return 1; }
+        done
+        _tx_reverify_pinned_archive "$_priv" "${ABOX_DEPLOY_TX_KEY_FILE:-}" || { rm -rf -- "$tmpdir"; return 1; }
+    fi
+    if ! tar -xzf "$_priv" -C "$tmpdir" meta/iptables.snapshot meta/ip6tables.snapshot 2>/dev/null; then
         rm -rf -- "$tmpdir"
         return 1
     fi
@@ -6002,6 +6074,36 @@ EOF_SVC
     return 0
 }
 
+# GPT-REV-G4-07 (20261203): returns 0 ONLY when sing-box is
+# confirmed not running, so a missing config file can be read as
+# "port free". A running sing-box keeps serving the config it loaded
+# even after the file is moved or its symlink dangles; a running or
+# unverifiable service returns 1 (fail closed -- the caller keeps
+# the firewall rules). systemd: is-active --quiet is non-zero both
+# for confirmed-inactive and for a query failure, so read the state
+# back verbatim (R14-F10-03 pattern); only a known inactive state
+# counts. "Not installed" counts as stopped (no unit to run).
+# OpenRC: no init script means not installed; otherwise the
+# rc-service status output must say stopped.
+_singbox_confirmed_stopped() {
+    local _st=''
+    if is_systemd; then
+        if systemctl is-active --quiet sing-box.service 2>/dev/null; then return 1; fi
+        _st=$(systemctl is-active sing-box.service 2>/dev/null) || true
+        case "$_st" in
+            inactive|failed) return 0 ;;
+            *) return 1 ;;
+        esac
+    else
+        [[ -e /etc/init.d/sing-box ]] || return 0
+        _st=$(rc-service sing-box status 2>&1) || true
+        case "$_st" in
+            *stopped*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
 # R29b-M1/M2/M3: recycle a port's A-Box native firewall rules only
 # when no live inbound in any core still uses it. Each coverage query
 # outputs an explicit boolean (true = port free); only an explicit
@@ -6035,6 +6137,13 @@ _recycle_port_rules_if_unused() {
             ([.inbounds[] | select(if type == "object" then .listen_port == $p else true end)] | length) == 0
         elif (.inbounds | type) == "null" then true
         else false end' >/dev/null 2>&1 || return 0
+    elif ! _singbox_confirmed_stopped; then
+        # GPT-REV-G4-07 (20261203): the config file is gone but the
+        # service may still be running (it serves the config it
+        # loaded). A missing file alone does not prove the port free;
+        # only a confirmed-stopped service lets the leg be skipped.
+        # Anything else (running, unverifiable) keeps the rules.
+        return 0
     fi
     # Xray config: a missing file counts as free; a present one must
     # parse and explicitly show the port free.
@@ -7566,10 +7675,19 @@ EOF_SVC
     # retry the start after the restore, like the firewall branches
     # below do -- a restored config with the service still down is
     # not a rollback.
-    restart_service_soft sing-box || { restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg" || cfg_bak=''; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; die "$(tr_msg dp_sb_restart)"; }
+    # GPT-REV-G4-08 (20261203): the retry must be gated on the
+    # restore SUCCEEDING. The old `|| cfg_bak=''; restart ...` made
+    # the restart unconditional: if the first restart failed
+    # transiently and the restore then failed, the retry could start
+    # sing-box with the new (uncommitted) config or partially
+    # restored TLS, while the deploy reports failure. On restore
+    # failure the backup is preserved (cfg_bak='') and the service
+    # is left stopped for a manual recovery. Same gate in all three
+    # branches below.
+    restart_service_soft sing-box || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; die "$(tr_msg dp_sb_restart)"; }
 
-    ( allowPort "$port" udp ) || { restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg" || cfg_bak=''; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; die "$(tprintf dp_fw_allow "${port}/udp")"; }
-    save_firewall_rules || { restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg" || cfg_bak=''; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ( allowPort "$port" udp ) || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; die "$(tprintf dp_fw_allow "${port}/udp")"; }
+    save_firewall_rules || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"

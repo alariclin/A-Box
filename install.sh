@@ -95821,10 +95821,14 @@ PY_F05_TPUB
     # GPT assembly review M2 (follow-up 20261203): g2_func_contains
     # is function-wide, so it cannot tell one call site from two.
     # Count lines matching pat inside fn and require exactly want.
+    # GPT re-review: a commented-out call still matches index(), so
+    # full-line comments are skipped -- otherwise commenting out one
+    # call leaves the count at 2 and the assertion false-passes.
     g2_func_count() {
         awk -v fn="$1" -v pat="$2" -v want="$3" '
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
             in_fn && index($0, pat) { n++ }
             END { exit(n == want ? 0 : 1) }
         ' "$source_body_file"

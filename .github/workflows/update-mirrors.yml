@@ -419,7 +419,7 @@ jobs:
           validate_shell_script Check.Place.sh
           # acheck.py is a Python tool: sizeable, python3 shebang, compiles.
           (( $(wc -c < acheck.py) >= 100000 )) || { echo "::error::acheck.py unexpectedly small"; exit 1; }
-          head -n 1 acheck.py | grep -qx '#!/usr/bin/env python3' || { echo "::error::acheck.py shebang mismatch"; exit 1; }
+          grep -qx '#!/usr/bin/env python3' < <(head -n 1 acheck.py) || { echo "::error::acheck.py shebang mismatch"; exit 1; }
           grep -Eq '^VERSION = "[0-9]+\.[0-9]+\.[0-9]+"' acheck.py || { echo "::error::acheck.py VERSION marker missing"; exit 1; }
           python3 -m py_compile acheck.py
           test "$(wc -c < YABS-LICENSE)" -gt 100

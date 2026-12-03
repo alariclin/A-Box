@@ -5096,11 +5096,27 @@ user_guard_tick() {
     # mechanism is unchanged (the marker is planted before the
     # commit, so the next tick retries). Diagnostic is core/tag
     # only -- no credentials.
-    local _eval_failed=0
+    local _eval_failed=0 _read_failed=0
     for reg in "${ABOX_USERS_DIR:-$USERS_DIR}"/*.json; do
         [[ -f "$reg" ]] || continue
-        rcore=$(jq -r '.core // ""' "$reg" 2>/dev/null); rtag=$(jq -r '.tag // ""' "$reg" 2>/dev/null)
-        [[ -n "$rcore" && -n "$rtag" ]] || continue
+        # Audit 20261203 GUARD-01: the two jq reads used to swallow
+        # their diagnostics (2>/dev/null) and ignore their exit
+        # status, so a malformed registry was silently `continue`d
+        # past -- the guard never enforced expiry/window/quota for
+        # that user while the tick reported success. R43-02 fixed
+        # the same silent-success for eval failures, not for the
+        # reads. An unreadable registry, a failed parse, or a
+        # missing core/tag is an evaluation failure: keep
+        # processing the other registries, but fail the tick.
+        # Diagnostic is the file name only -- no file content.
+        _read_failed=0
+        rcore=$(jq -r '.core // ""' "$reg" 2>/dev/null) || _read_failed=1
+        rtag=$(jq -r '.tag // ""' "$reg" 2>/dev/null) || _read_failed=1
+        if (( _read_failed == 1 )) || [[ -z "$rcore" || -z "$rtag" ]]; then
+            _eval_failed=1
+            msg "${RED}[!] A-Box user guard: registry ${reg##*/} is unreadable or malformed; enforcement skipped for it and the tick fails.${NC}" >&2
+            continue
+        fi
         case "$rcore" in
             xray) stats="$stats_xray"; have=$have_xray; gen="$gen_xray" ;;
             hy2) stats=''; have=0; gen='' ;;  # M-38: this script does not currently consume any Hy2 stats source; only expiry/window are enforced, quota never triggers
@@ -6082,10 +6098,22 @@ _nm_conn_decode() { # $1=encoded -> prints original name
     printf '%s' "$_s"
 }
 _nm_conn_read_snapshot() { # $1=snapshot dir -> prints connection name
+    # Audit 20261203 DNS-09: a trailing newline in the name was lost
+    # TWICE -- command substitution strips trailing newlines, so a
+    # decoded "Foo\n" came back as "Foo" at every call site. For an
+    # ENCODED snapshot the helper now prints the decoded name plus
+    # one terminator newline and a \x01 sentinel: callers must strip
+    # the sentinel and then exactly one newline
+    #   connection=$(_nm_conn_read_snapshot "$dir")
+    #   connection=${connection%$'\x01'}; connection=${connection%$'\n'}
+    # (the legacy branch below prints the raw file with no sentinel:
+    # a trailing newline there was already lost by the caller's
+    # substitution, and the two strips are no-ops on it).
     local _dir="$1" _enc=''
     if [[ -f "$_dir/nm-connection-encoded" ]]; then
         _enc=$(cat "$_dir/nm-connection" 2>/dev/null || true)
         _nm_conn_decode "$_enc"
+        printf '\n\x01'
     else
         # Legacy snapshot (raw name, no marker): plain cat preserves
         # an embedded newline -- the old `tr -d '\r\n'` read here
@@ -6149,14 +6177,43 @@ snapshot_dns_state() {
     local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode='' _ens_rc=0
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" || return 1
+    # Audit 20261203 DNS-04: the is-active probes below were gated
+    # only on `command -v systemctl`, not on systemd availability.
+    # On a host with systemctl installed but no working bus,
+    # is-active fails rc 1, _dns_probe_active returns 1, and the
+    # mandatory snapshot aborted -- so even a plain DNS change could
+    # not be applied. Same _dns_no_systemd idiom as
+    # restore_dns_snapshot_body: without a bus, record the
+    # no-systemd defaults instead of probing. The PID 1 check alone
+    # is not enough: a namespace with /run masked leaves PID 1 as
+    # systemd while the bus is unreachable, so the manager's
+    # runtime directory must exist in THIS namespace too.
+    local _dns_no_systemd=0
+    systemd_available 2>/dev/null || _dns_no_systemd=1
+    [[ -d /run/systemd/system ]] || _dns_no_systemd=1
     backend=$(dns_backend_detect) || return 1
     printf '%s\n' "$backend" > "$dir/backend" || return 1
     if command -v lsattr >/dev/null 2>&1 && lsattr /etc/resolv.conf 2>/dev/null | grep -q 'i'; then printf '1\n' > "$dir/resolv-immutable"; else printf '0\n' > "$dir/resolv-immutable"; fi
     if [[ -f /etc/resolv.conf || -L /etc/resolv.conf ]]; then cp -a /etc/resolv.conf "$dir/resolv.conf" || return 1; else printf absent > "$dir/resolv.conf.absent"; fi
-    if [[ -f /etc/systemd/resolved.conf ]]; then cp -a /etc/systemd/resolved.conf "$dir/resolved.conf" || return 1; else printf absent > "$dir/resolved.conf.absent"; fi
+    if [[ -f /etc/systemd/resolved.conf ]]; then
+        cp -a /etc/systemd/resolved.conf "$dir/resolved.conf" || return 1
+        # Audit 20261203 DNS-07 (R44-M2 idiom, same as the dnscrypt
+        # toml): a symlinked live file stores the link itself above,
+        # but its relative target is not in the snapshot dir, so the
+        # snapshot link dangles and the restore either skipped the
+        # record (resolved.conf, -f re-test) or deleted the live
+        # file (99-abox-dns.conf, else branch). Save the target
+        # content too.
+        if [[ -L /etc/systemd/resolved.conf ]]; then
+            cp -aL /etc/systemd/resolved.conf "$dir/resolved.conf-target" || return 1
+        fi
+    else printf absent > "$dir/resolved.conf.absent"; fi
     if [[ -f /etc/systemd/resolved.conf.d/99-abox-dns.conf ]]; then
         mkdir -p "$dir/resolved.conf.d" || return 1
         cp -a /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf" || return 1
+        if [[ -L /etc/systemd/resolved.conf.d/99-abox-dns.conf ]]; then
+            cp -aL /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf-target" || return 1
+        fi
     fi
     # R11-06: capture the OTHER DNS-bearing drop-ins into this
     # snapshot's resolved-cleanup/ (the layout
@@ -6220,10 +6277,19 @@ snapshot_dns_state() {
         return 1
     fi
     if command -v systemctl >/dev/null 2>&1; then
+        # Audit 20261203 DNS-02: an absent socket unit makes the
+        # query return empty, and the old code still wrote that
+        # empty result as the Listen record. A later restore then
+        # compared live endpoints against the empty record and
+        # aborted before any socket/service state was restored.
+        # Only record a non-empty Listen list; an absent unit is
+        # recorded by the .absent marker in the M-09 block below.
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null || true)
-        printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
+        if [[ -n "$_sock_listen" ]]; then
+            printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
+        fi
     fi
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         _act=$(_dns_probe_active dnscrypt-proxy) || return 1
         printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
     else printf inactive > "$dir/dnscrypt-service-state"; fi
@@ -6278,7 +6344,14 @@ snapshot_dns_state() {
         if (( _ens_rc == 2 )); then _ens='disabled'
         elif (( _ens_rc != 0 )); then return 1; fi
         printf '%s\n' "$_ens" > "$dir/dnscrypt-socket-enabled" || return 1
-        _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        # Audit 20261203 DNS-04: same no-bus gate as the service
+        # block above -- is-active is a bus query, not an offline
+        # one, and must not abort the snapshot on a bus-less host.
+        if (( _dns_no_systemd == 0 )); then
+            _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        else
+            _act='inactive'
+        fi
         printf '%s' "$_act" > "$dir/dnscrypt-socket-active" || return 1
     else
         printf disabled > "$dir/dnscrypt-socket-enabled" || return 1
@@ -6300,6 +6373,11 @@ snapshot_dns_state() {
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || return 1
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     else
+        # Audit 20261203 DNS-02: never leave an empty listen record
+        # next to the .absent marker (older snapshots did): the
+        # restore would compare live endpoints against the empty
+        # record and abort. The .absent marker alone says "no unit".
+        rm -f "$dir/dnscrypt-socket-listen" 2>/dev/null || true
         printf absent > "$dir/dnscrypt-socket-listen.absent" || return 1
     fi
     # S4 (R44-M2 follow-up): refuse a symlinked live drop-in here too.
@@ -6320,7 +6398,15 @@ snapshot_dns_state() {
     if [[ "$backend" == networkmanager ]] && command -v nmcli >/dev/null 2>&1; then
         iface=$(nm_effective_device 2>/dev/null || true)
         [[ -n "$iface" ]] || return 1
-        connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null) || return 1
+        # Audit 20261203 DNS-09(a): command substitution strips ALL
+        # trailing newlines, so a profile named "Foo\n" (nmcli prints
+        # "Foo\n\n") was captured as "Foo" and the snapshot could
+        # never contain a trailing %0A. Append a \x01 sentinel so
+        # the substitution strips nothing, then remove the sentinel
+        # and exactly one terminator newline.
+        connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null; _rc=$?; printf '\x01'; exit "$_rc") || return 1
+        connection=${connection%$'\x01'}
+        connection=${connection%$'\n'}
         [[ -n "$connection" && "$connection" != '--' ]] || return 1
         # R-N27 (audit-20261201): store the name percent-encoded (see
         # _nm_conn_encode): a raw newline in the name would be stored
@@ -6379,7 +6465,14 @@ _dns_restore_socket_state() {
     # socket state restored while it was never touched. Check the
     # enumeration's own exit status first; only a successful
     # enumeration that finds no such unit may skip the restore.
-    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null) || return 1
+    # Audit 20261203 DNS-03: the FILTERED listing above exited 1
+    # when the unit does not exist (W5-FAIL-1, same as the service
+    # block below), so an absent socket never reached the
+    # disabled+inactive acceptance branch. List UNFILTERED (same
+    # idiom as the service block): a listing error still fails
+    # closed, while an absent unit in a successful listing flows
+    # into the acceptance branch below.
+    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager 2>/dev/null) || return 1
     if ! printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket'; then
         # q10-N3: a successful enumeration that finds no such unit
         # may only skip the restore when the snapshot asks for
@@ -6474,15 +6567,39 @@ restore_dns_snapshot_body() {
                 return 1
             fi
         else
-            cp -a "$dir/resolv.conf" /etc/resolv.conf || return 1
+            # Audit 20261203 DNS-01: cp -a can fail AFTER rm -f
+            # removed the live file, leaving the host with NO
+            # resolver config. Recreate it in place from the
+            # snapshot (cat follows a symlink target, the lesser
+            # evil vs no resolv.conf at all); only if that too
+            # fails is the restore allowed to fail.
+            if ! cp -a "$dir/resolv.conf" /etc/resolv.conf; then
+                cat "$dir/resolv.conf" > /etc/resolv.conf || return 1
+            fi
         fi
     elif [[ -f "$dir/resolv.conf.absent" ]]; then rm -f /etc/resolv.conf || return 1; fi
-    if [[ -f "$dir/resolved.conf" ]]; then rm -f /etc/systemd/resolved.conf || return 1; cp -a "$dir/resolved.conf" /etc/systemd/resolved.conf || return 1
+    # Audit 20261203 DNS-07: the -f re-test below used to skip a
+    # dangling snapshot link, silently losing the record; accept a
+    # link too, and write the saved target content back through the
+    # restored link (R44-M2 idiom, same as the dnscrypt toml).
+    if [[ -f "$dir/resolved.conf" || -L "$dir/resolved.conf" ]]; then
+        rm -f /etc/systemd/resolved.conf || return 1
+        cp -a "$dir/resolved.conf" /etc/systemd/resolved.conf || return 1
+        if [[ -f "$dir/resolved.conf-target" ]]; then
+            cp "$dir/resolved.conf-target" /etc/systemd/resolved.conf || return 1
+        fi
     elif [[ -f "$dir/resolved.conf.absent" ]]; then rm -f /etc/systemd/resolved.conf || return 1; fi
-    if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
+    if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" || -L "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
         install -d -m 755 /etc/systemd/resolved.conf.d || return 1
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
         cp -a "$dir/resolved.conf.d/99-abox-dns.conf" /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+        # Audit 20261203 DNS-07: same write-through as resolved.conf
+        # above; without it a dangling snapshot link fell into the
+        # else branch, which unconditionally deleted the live
+        # drop-in and never restored it.
+        if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf-target" ]]; then
+            cp "$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+        fi
     else
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
     fi
@@ -6599,7 +6716,13 @@ restore_dns_snapshot_body() {
     # hosts too. The systemctl gate stays only on steps that truly need
     # the bus (resolved restart / socket reload below).
     if [[ "$backend" == networkmanager && -f "$dir/nm-connection" ]] && command -v nmcli >/dev/null 2>&1; then
+        # Audit 20261203 DNS-09(b): strip the \x01 sentinel and one
+        # terminator newline the read helper appends (see its
+        # comment); without this a trailing-newline name lost its
+        # newline here and the rollback looked up the wrong profile.
         connection=$(_nm_conn_read_snapshot "$dir")
+        connection=${connection%$'\x01'}
+        connection=${connection%$'\n'}
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(cat "$dir/nm-${key//./-}" 2>/dev/null || true)
             [[ "$value" == '--' ]] && value=''
@@ -6659,7 +6782,12 @@ restore_dns_snapshot_body() {
     # 06c2-01: same _dns_no_systemd gate as above: list-unit-files
     # succeeds offline on a bus-less host, and the daemon-reload
     # inside would then fail and truncate the rest of the restore.
-    if (( _dns_no_systemd == 0 )) && [[ -f "$dir/dnscrypt-socket-listen" ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
+    # Audit 20261203 DNS-02: a legacy snapshot may hold BOTH an
+    # empty dnscrypt-socket-listen and the .absent marker (the unit
+    # did not exist at snapshot time). The marker wins: there is no
+    # recorded Listen list to compare against, so skip the
+    # comparison instead of aborting the restore.
+    if (( _dns_no_systemd == 0 )) && [[ -f "$dir/dnscrypt-socket-listen" ]] && [[ ! -f "$dir/dnscrypt-socket-listen.absent" ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
         local _sock_listen_now='' _sock_listen_want=''
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
@@ -6965,6 +7093,12 @@ dns_rollback_drop_staging() {
         # baselines. Keep it for manual rollback and say so; the
         # caller already reports the failure.
         msg "${RED}[!] $(tr_msg dns_rollback_failed_staging_kept): $_dir${NC}"
+        # Audit 20261203 DNS-11: the old `return 0` here made every
+        # caller report success -- in particular the teardown error
+        # in apply_host_dns unconditionally said "the DNS change was
+        # rolled back" when the rollback itself had failed. Propagate
+        # the failure so callers can say so honestly.
+        return 1
     fi
     return 0
 }
@@ -7188,7 +7322,24 @@ nm_dns_verify_applied() {
         # servers and a valid config was rejected. Normalize first,
         # then exempt on the canonical form.
         _ns_norm=$(normalize_ip_literal "$_ns_line")
-        case "$_ns_norm" in 127.0.0.1|127.0.0.53|::1) continue ;; esac
+        case "$_ns_norm" in
+            127.0.0.1|127.0.0.53)
+                # Audit 20261203 DNS-08: the loopback exemption used
+                # to cover EVERY loopback entry, but the provenance
+                # check (_nm_dns_loopback_trusted) only ever ran on
+                # the FIRST nameserver. A second, unmanaged loopback
+                # resolver stayed usable as a fallback while
+                # verification passed. Every loopback entry must
+                # prove it is NM-fed.
+                _nm_dns_loopback_trusted "$_ns_norm" || return 1
+                continue ;;
+            ::1)
+                # No provenance check exists for ::1 (the first-entry
+                # logic already treats it as an ordinary entry): it
+                # must be one of the requested servers, checked
+                # below like any non-loopback entry.
+                ;;
+        esac
         _ns_ok=0
         for _req_tok in "${_req_toks_all[@]}"; do
             _tok_norm=$(normalize_ip_literal "$_req_tok")
@@ -7526,9 +7677,20 @@ dns_disable_doh() {
     if (( _abox_owned == 1 )); then
         command -v systemctl >/dev/null 2>&1 || return 1
         systemctl stop dnscrypt-proxy >/dev/null 2>&1 || return 1
-        systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+        # Audit 20261203 DNS-06: the enable side
+        # (dns_normalize_dnscrypt_socket) treats a socket that is
+        # neither enabled nor active -- including a MISSING unit --
+        # as a no-op, but this disable side unconditionally
+        # stopped/disabled it. The real binary fails both for a
+        # missing unit (stop rc 5, disable rc 1), so a service-only
+        # deployment could enable DoH but never switch back. Skip
+        # the socket steps when it is neither enabled nor active;
+        # a socket in play is still stopped/disabled fail-closed.
+        if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
+            systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+            systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+        fi
         systemctl disable dnscrypt-proxy >/dev/null 2>&1 || return 1
-        systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
     fi
     # Socket drop-in: only A-Box's own marker-carrying file is ever
     # removed; a foreign override stays.
@@ -7621,6 +7783,25 @@ apply_host_dns() {
         rm -rf -- "$dns_snap_tmp"
         die "Failed to snapshot DNS state; previous rollback snapshot preserved."
     fi
+    # Audit 20261203 DNS-05: the backend was detected once before
+    # confirmation ($backend) and again inside the snapshot, but the
+    # two were never compared. If it flipped in between (e.g.
+    # networkmanager -> resolved), the snapshot recorded the NEW
+    # backend (and no NM profile) while the apply below would still
+    # run the OLD backend's branch -- modifying an NM profile the
+    # rollback snapshot can never restore. Abort before any
+    # mutation: nothing has been applied yet, so no rollback is
+    # needed; the user can retry.
+    local _snap_backend=''
+    _snap_backend=$(tr -d '[:space:]' < "$dns_snap_tmp/backend" 2>/dev/null || true)
+    if [[ -n "$_snap_backend" && "$_snap_backend" != "$backend" ]]; then
+        rm -rf -- "$dns_snap_tmp"
+        case "${ABOX_LANG:-zh}" in
+            en) msg "${YELLOW}DNS backend changed during confirmation (${backend} -> ${_snap_backend}); DNS was not changed. Please retry.${NC}" ;;
+            *) msg "${YELLOW}确认期间 DNS 后端已变化（${backend} -> ${_snap_backend}）；未修改 DNS，请重试。${NC}" ;;
+        esac
+        return 1
+    fi
     printf '%s\n' "$immutable_before" > "$dns_snap_tmp/resolv-immutable" || { rm -rf -- "$dns_snap_tmp"; die "Failed to save DNS immutable-flag state."; }
     # R4C12-03: the per-attempt snapshot must survive for failure
     # rollback. install_new consumes its argument (moves it as the
@@ -7643,7 +7824,18 @@ apply_host_dns() {
     # loses the drop-in). Runs before the new plain/DoT config is written
     # so a failure here still rolls back to the pre-change snapshot.
     if [[ "$mode" != doh ]]; then
-        dns_disable_doh || { dns_rollback_drop_staging "$dns_snap_tmp"; die "Failed to tear down the DoH proxy; the DNS change was rolled back."; }
+        # Audit 20261203 DNS-11: dns_rollback_drop_staging now
+        # returns 1 when the restore itself fails, so say honestly
+        # whether the rollback happened (and where the kept snapshot
+        # is for manual rollback) instead of unconditionally
+        # claiming "the DNS change was rolled back".
+        dns_disable_doh || {
+            if dns_rollback_drop_staging "$dns_snap_tmp"; then
+                die "Failed to tear down the DoH proxy; the DNS change was rolled back."
+            else
+                die "Failed to tear down the DoH proxy; automatic rollback FAILED -- the pre-change snapshot is kept at $dns_snap_tmp for manual rollback."
+            fi
+        }
     fi
     case "$backend" in
         resolved)
@@ -7697,14 +7889,22 @@ EOF_DNS
             # restore the wrong one). Only when the snapshot has no
             # connection record (old snapshot layout) fall back to a
             # fresh selection.
+            # Audit 20261203 DNS-09(b): same sentinel strip as the
+            # restore call site (see _nm_conn_read_snapshot).
             connection=$(_nm_conn_read_snapshot "$dns_snap_tmp")
+            connection=${connection%$'\x01'}
+            connection=${connection%$'\n'}
             if [[ -n "$connection" && "$connection" != '--' ]]; then
                 iface=$(nmcli -g GENERAL.DEVICES connection show "$connection" 2>/dev/null | head -1 || true)
                 [[ -n "$iface" && "$iface" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
             else
                 iface=$(nm_effective_device 2>/dev/null || true)
                 [[ -n "$iface" ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
-                connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)
+                # Audit 20261203 DNS-09(a): same sentinel capture as
+                # the snapshot (nmcli output keeps its terminator).
+                connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true; printf '\x01')
+                connection=${connection%$'\x01'}
+                connection=${connection%$'\n'}
             fi
             [[ -n "$connection" && "$connection" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_conn)"; }
             # M-26(1): NetworkManager verify() refuses dns/dns-search
@@ -7872,9 +8072,16 @@ try:
     conn = ctx.wrap_socket(raw, server_hostname=host)
     conn.settimeout(4)
     conn.sendall(struct.pack('!H', len(query)) + query)
+    # Audit 20261203 DNS-10: the 4s socket timeout is PER recv, so
+    # a server trickling 1 byte just under 4s kept the probe alive
+    # indefinitely (a <=64KB response at that rate is days). Bound
+    # the whole read phase: 8s from here covers any legitimate
+    # response many times over, and a trickle dies at the deadline.
+    deadline = time.monotonic() + 8
     def readn(n):
         buf = b''
         while len(buf) < n:
+            if time.monotonic() > deadline: raise RuntimeError('total deadline exceeded')
             chunk = conn.recv(n - len(buf))
             if not chunk: raise RuntimeError('eof')
             buf += chunk
@@ -8025,6 +8232,15 @@ try:
     conn.settimeout(4)
     req = (f"POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n").encode('ascii') + query
     conn.sendall(req)
+    # Audit 20261203 DNS-10: same missing total deadline as the DoT
+    # probe (the 4s socket timeout is per recv), and no bound on
+    # accumulated headers/body -- a trickling server kept the probe
+    # alive indefinitely. Bound the whole read phase to 8s, cap
+    # headers at 64KB, and cap the body at 64KB (a DNS message over
+    # TCP cannot exceed 65535 bytes, so anything larger is invalid).
+    deadline = time.monotonic() + 8
+    def check_deadline():
+        if time.monotonic() > deadline: raise RuntimeError('total deadline exceeded')
     # O5-02 (audit-20261201): read by framing, not to EOF. A server
     # that keeps the connection open (or ignores Connection: close)
     # used to stall the probe until the 4s timeout even after a
@@ -8033,9 +8249,11 @@ try:
     # at all) to EOF as a last resort.
     buf = b''
     while b'\r\n\r\n' not in buf:
+        check_deadline()
         data = conn.recv(65536)
         if not data: raise RuntimeError('eof before headers')
         buf += data
+        if len(buf) > 65536: raise RuntimeError('headers too large')
     head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')
@@ -8044,6 +8262,7 @@ try:
         out = b''
         while True:
             while b'\r\n' not in body:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in chunked body')
                 body += data
@@ -8053,10 +8272,12 @@ try:
             n = int(line.split(b';', 1)[0].strip(), 16)
             if n == 0: break
             while len(body) < n + 2:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in chunk')
                 body += data
             out += body[:n]; body = body[n + 2:]
+            if len(out) > 65535: raise RuntimeError('body too large')
         body = out
     else:
         clen = None
@@ -8065,16 +8286,20 @@ try:
                 clen = int(hline.split(b':', 1)[1].strip())
                 break
         if clen is not None:
+            if clen > 65535: raise RuntimeError('body too large')
             while len(body) < clen:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in body')
                 body += data
             body = body[:clen]
         else:
             while True:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: break
                 body += data
+                if len(body) > 65535: raise RuntimeError('body too large')
     elapsed = (time.monotonic() - start) * 1000
     conn.close()
     if len(body) < 12: raise RuntimeError('short response')

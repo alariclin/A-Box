@@ -5111,15 +5111,19 @@ validate_owned_fallback_runtime_lock() {
 # ABOX_INHERITED_LOCK_MODE=flock) always has the owner as an ancestor.
 # An exec'd owner (OTA exec: same process, new image) has no such
 # ancestor. Any probe failure is treated as "held" (fail closed:
-# never unlock when the ownership cannot be proven). The walk stops
-# at pid 1: an orphaned inheritor whose owner is gone may release.
+# never unlock when the ownership cannot be proven). The walk checks
+# pid 1 as well: a containerised owner can itself be pid 1, and
+# stopping the walk before it let an inheritor release a lock its
+# pid-1 ancestor still holds (G10a CL-03). The walk ends when the
+# parent chain reaches 0 (pid 1's parent): an orphaned inheritor
+# whose owner is gone may release.
 _runtime_lock_ancestor_holds_flock() {
     local lock_id='' p='' f='' _ppid='' _fid=''
     [[ -n "${LOCK_FILE:-}" && -e "$LOCK_FILE" ]] || return 0
     lock_id=$(stat -Lc '%d:%i' "$LOCK_FILE" 2>/dev/null) || return 0
     [[ -n "$lock_id" ]] || return 0
     p="${PPID:-}"
-    while [[ -n "$p" && "$p" != 0 && "$p" != 1 ]]; do
+    while [[ -n "$p" && "$p" != 0 ]]; do
         # q15-N1: an ancestor whose fd directory cannot be listed
         # (another uid's /proc/<pid>/fd, hidepid) proves nothing about
         # absence: the old walk skipped the unreadable entries, found
@@ -5363,8 +5367,33 @@ upgrade_runtime_lock_to_flock_if_possible() {
         return 1
     }
     if validate_owned_fallback_runtime_lock; then
-        rm -f -- "$LOCK_FALLBACK_DIR/pid" "$LOCK_FALLBACK_DIR/starttime" 2>/dev/null || true
-        rmdir -- "$LOCK_FALLBACK_DIR" 2>/dev/null || true
+        # G10a CL-09: the promotion commits only when the canonical
+        # fallback dir is actually gone. The rename is atomic: a
+        # failure before it leaves the dir (and its metadata) intact
+        # for the fallback path, and the flock is released so the
+        # process never holds two lock objects. A failure after the
+        # rename cannot resurrect the canonical path: the renamed copy
+        # is removed best-effort (tmpfs residue, never a live lock),
+        # and a canonical path that reappears (a new instance took
+        # the fallback lock in the gap) aborts the promotion instead
+        # of double-holding. The old code rm -f'd the metadata and
+        # swallowed rmdir failures, then set mode=flock anyway: the
+        # dir leaked (cleanup no longer owned it) and a half-deleted
+        # dir made fallback_runtime_lock_held return 2 (unknown), so
+        # later acquisitions refused.
+        local _fb_old="${LOCK_FALLBACK_DIR}.migrating-$$"
+        if ! mv -- "$LOCK_FALLBACK_DIR" "$_fb_old" 2>/dev/null; then
+            eval "exec 9>&-" 2>/dev/null || true
+            return 1
+        fi
+        rm -rf -- "$_fb_old" 2>/dev/null || true
+        if [[ -e "$LOCK_FALLBACK_DIR" || -L "$LOCK_FALLBACK_DIR" ]]; then
+            eval "exec 9>&-" 2>/dev/null || true
+            return 1
+        fi
+    else
+        eval "exec 9>&-" 2>/dev/null || true
+        return 1
     fi
     ABOX_RUNTIME_LOCK_MODE='flock'
 }

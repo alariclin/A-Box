@@ -5056,6 +5056,12 @@ wallos_write_state() {
         rm -f -- "$WALLOS_DIR/.abox-state/$(basename -- "$tmp")" 2>/dev/null || true
         return 1
     fi
+    # Audit 20261203 G9b-WL-18 (re-review): record that THIS run wrote
+    # the state, so _wallos_abort_started_install can tell a state
+    # this run wrote (safe to remove on abort) from a pre-existing
+    # state it never touched (must be kept). Reset by
+    # wallos_install_or_update at the start of each run.
+    WALLOS_STATE_WRITTEN_BY_THIS_RUN=1
     return 0
 }
 
@@ -5883,8 +5889,15 @@ _wallos_db_repair_restore_snapshot() {
 #      itself, so the manifest is completed by discarding.
 _wallos_db_repair_reconcile_generation() {
     local _rj="$1" _live_hash='' _pre_hash='' _new_hash='' _bak_hash='' _rb2=''
+    # Audit 20261203 G9b-WL-02 (re-review, a): an existing but
+    # unreadable live db (I/O error) used to yield an empty hash and
+    # be treated as missing, authorizing a restore over it. Only a
+    # MISSING live db authorizes a restore; a present but non-regular
+    # (symlink, directory) or unreadable db refuses.
+    [[ -e "$WALLOS_DIR/db/wallos.db" ]] || return 0
+    [[ -f "$WALLOS_DIR/db/wallos.db" && ! -L "$WALLOS_DIR/db/wallos.db" ]] || return 1
     _live_hash=$(sha256sum "$WALLOS_DIR/db/wallos.db" 2>/dev/null | awk '{print $1}')
-    [[ -n "$_live_hash" ]] || return 0
+    [[ -n "$_live_hash" ]] || return 1
     _pre_hash=$(awk -F= '$1 == "pre_repair_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     _new_hash=$(awk -F= '$1 == "new_db_hash" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
     _rb2=$(awk -F= '$1 == "backup" { value = substr($0, index($0, "=") + 1) } END { if (value != "") print value }' "$_rj" 2>/dev/null || true)
@@ -5897,7 +5910,13 @@ _wallos_db_repair_reconcile_generation() {
     if [[ -n "$_pre_hash" && "$_live_hash" == "$_pre_hash" ]]; then
         return 0
     fi
-    if [[ -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
+    # Audit 20261203 G9b-WL-02 (re-review, b): the backup-hash
+    # comparison below must run only for journals that predate the
+    # hash records (empty _pre_hash). By transitivity a legitimate
+    # backup == the pre-repair db == _pre_hash, so live==bak_hash
+    # with live!=pre_hash can only mean the backup was replaced
+    # with the live db -- that must refuse, not restore.
+    if [[ -z "$_pre_hash" && -n "$_bak_hash" && "$_live_hash" == "$_bak_hash" ]]; then
         return 0
     fi
     return 1
@@ -6244,7 +6263,6 @@ _wallos_db_repair_resume_interrupted() {
     _wallos_db_repair_maintenance_lock_acquire || { msg "${RED}$(tprintf wl_repair_abort 'another database repair holds the maintenance lock; refusing to resume (journal kept)')${NC}"; return 1; }
     _resume_stopped=0
     _wallos_db_repair_resume_interrupted_locked; _rrc=$?
-    _wallos_db_repair_maintenance_lock_release
     # Audit 20261203 G9b-WL-01: the locked resume stops a running
     # container to quiesce writers and drops the journal on success
     # without restarting it; the caller then diagnoses healthy and
@@ -6252,9 +6270,17 @@ _wallos_db_repair_resume_interrupted() {
     # Restart the container the resume stopped, on success only (a
     # failed resume leaves it stopped with the journal kept, per
     # FU3-Q1b-1, and the caller's abort handles that path).
+    # Audit 20261203 G9b-WL-01 (re-review): the restart must run
+    # INSIDE the lock -- it used to run after the release, so a
+    # second repair could acquire the lock in the gap (docker start
+    # takes ~1-2s), see Wallos stopped, and proceed with a fresh
+    # repair (swap sidecars) while the first restart starts the
+    # container. Release on both paths (restart failure releases
+    # before returning 1, so the lock is never held).
     if (( _rrc == 0 )) && (( _resume_stopped == 1 )); then
-        _wallos_start_id "$_cid" || { msg "${RED}$(tprintf wl_repair_abort 'interrupted repair resumed, but the container could not be restarted; start it manually')${NC}"; return 1; }
+        _wallos_start_id "$_cid" || { _wallos_db_repair_maintenance_lock_release; msg "${RED}$(tprintf wl_repair_abort 'interrupted repair resumed, but the container could not be restarted; start it manually')${NC}"; return 1; }
     fi
+    _wallos_db_repair_maintenance_lock_release
     return "$_rrc"
 }
 
@@ -7487,7 +7513,20 @@ wallos_fw_import_legacy_registry() {
     # and the probe gap is skipped.
     local _cports='' _cprc=0 _cport='' _cproto='' _cspec='' _container_ports_found=0
     local -a _ccandidates=()
-    _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
+    # Audit 20261203 G9b-WL-16 (re-review): the uninstall menu sets
+    # WALLOS_RECLAIM_NO_CONTAINER_PROBE on the gone path (the
+    # container was verified absent before removal, so any container
+    # now answering under the name is a NEW one whose ports must not
+    # be reclaimed). Suppress the live-container probe here: the
+    # menu's captured ports (passed as explicit entries) and the
+    # recorded state are the only candidates. Without this, gating
+    # the menu's capture alone would not fix the race -- this probe
+    # would re-discover the new container's ports during the reclaim.
+    if (( ${WALLOS_RECLAIM_NO_CONTAINER_PROBE:-0} == 1 )); then
+        _cports=''; _cprc=0
+    else
+        _cports=$(_wallos_fw_container_ports 2>/dev/null); _cprc=$?
+    fi
     case "$_cprc" in
         0)
             for _cport in $_cports; do
@@ -7806,7 +7845,17 @@ _wallos_abort_started_install() {
         # state) above. The .A-Box-managed marker is deliberately
         # kept: the directory is still A-Box-managed, only the
         # service record is gone.
-        rm -f -- "$WALLOS_DIR/.abox-state" 2>/dev/null || msg "${RED}The Wallos state file could not be removed after the failed install; it may still claim a service that no longer exists.${NC}" >&2
+        # Audit 20261203 G9b-WL-18 (re-review): only remove the state
+        # when THIS run wrote it (WALLOS_STATE_WRITTEN_BY_THIS_RUN,
+        # set by wallos_write_state on success). A health failure or
+        # a state-write failure leaves the container created + ID
+        # recorded with the state never written; deleting the
+        # PRE-EXISTING state then would destroy the record of a
+        # still-running Wallos. When the flag is unset the state is
+        # left alone.
+        if (( ${WALLOS_STATE_WRITTEN_BY_THIS_RUN:-0} == 1 )); then
+            rm -f -- "$WALLOS_DIR/.abox-state" 2>/dev/null || msg "${RED}The Wallos state file could not be removed after the failed install; it may still claim a service that no longer exists.${NC}" >&2
+        fi
         return 0
     else
         msg "${YELLOW}No verified container ID for this attempt; not deleting 'wallos' by name.${NC}" >&2
@@ -7815,6 +7864,10 @@ _wallos_abort_started_install() {
 
 wallos_install_or_update() {
     local arch image port tz bind_address="${WALLOS_BIND_ADDRESS:-127.0.0.1}" old_bind='0.0.0.0' old_bind6='' old_image='' old_image_id='' old_container_id='' old_port='' old_tz='UTC' backup='' stamp code running=0 was_running=0 marker security_note restore_ok=0 backup_listing='' _wl_label='' _ab_front_https_started=0 _ab_front_cf_started=0
+    # Audit 20261203 G9b-WL-18 (re-review): reset the state-written
+    # flag for this run (set by wallos_write_state on success); the
+    # abort only removes .abox-state when this run wrote it.
+    WALLOS_STATE_WRITTEN_BY_THIS_RUN=0
     (( EUID == 0 )) || { msg "${RED}$(tr_msg wl_iu_need_root)${NC}"; return 1; }
     command -v jq >/dev/null 2>&1 || { msg "${RED}$(tr_msg wl_iu_need_jq)${NC}"; return 1; }
     wallos_print_host_info
@@ -9579,20 +9632,32 @@ wallos_menu() {
                 # registry for a later reclaim to delete.
                 local -a _wl_live_ports=()
                 local _wl_cports='' _wl_cprc=0 _wl_cport='' _wl_cproto='' _wl_cspec=''
-                _wl_cports=$(_wallos_fw_container_ports 2>/dev/null); _wl_cprc=$?
-                if (( _wl_cprc == 0 )); then
-                    # Same "hostip:hostport/proto" -> "hostport/proto"
-                    # conversion as the import's own container-candidate
-                    # loop (G9b-08(B)).
-                    for _wl_cport in $_wl_cports; do
-                        _wl_cproto="${_wl_cport##*/}"
-                        _wl_cspec="${_wl_cport%/*}"; _wl_cspec="${_wl_cspec##*:}"
-                        case "$_wl_cproto" in tcp|udp) ;; *) continue ;; esac
-                        valid_canonical_port "$_wl_cspec" 2>/dev/null || continue
-                        _wl_live_ports+=("${_wl_cspec}/${_wl_cproto}")
-                    done
-                elif (( _wl_present == 1 )); then
-                    msg "${YELLOW}[!] Could not determine the live Wallos container's published ports; the firewall reclaim below will rely on the recorded state only.${NC}"
+                # Audit 20261203 G9b-WL-16 (re-review): probe only when
+                # a container was verified present. The probe used to
+                # run unconditionally, and on the gone path (where
+                # _wl_removed is set deliberately to clean up residue)
+                # a NEW container taking the 'wallos' name between the
+                # inspect and the probe would have its ports captured
+                # and handed to the reclaim import, which registers and
+                # then deletes the new container's live firewall rules.
+                # On the gone/unknown path _wl_live_ports stays empty
+                # and the reclaim relies on the recorded state only.
+                if (( _wl_present == 1 )); then
+                    _wl_cports=$(_wallos_fw_container_ports 2>/dev/null); _wl_cprc=$?
+                    if (( _wl_cprc == 0 )); then
+                        # Same "hostip:hostport/proto" -> "hostport/proto"
+                        # conversion as the import's own container-candidate
+                        # loop (G9b-08(B)).
+                        for _wl_cport in $_wl_cports; do
+                            _wl_cproto="${_wl_cport##*/}"
+                            _wl_cspec="${_wl_cport%/*}"; _wl_cspec="${_wl_cspec##*:}"
+                            case "$_wl_cproto" in tcp|udp) ;; *) continue ;; esac
+                            valid_canonical_port "$_wl_cspec" 2>/dev/null || continue
+                            _wl_live_ports+=("${_wl_cspec}/${_wl_cproto}")
+                        done
+                    else
+                        msg "${YELLOW}[!] Could not determine the live Wallos container's published ports; the firewall reclaim below will rely on the recorded state only.${NC}"
+                    fi
                 fi
                 if (( _wl_gone == 1 )); then
                     # W6-OBS-2: an absent container is not a removal
@@ -9607,6 +9672,15 @@ wallos_menu() {
                     # cleanup now instead of leaking it forever.
                     _wl_removed=1
                     _wl_was_absent=1
+                    # Audit 20261203 G9b-WL-16 (re-review): the
+                    # container was verified absent before removal,
+                    # so any container now answering under the name
+                    # is a NEW one whose ports must not be reclaimed.
+                    # Suppress the reclaim import's live-container
+                    # probe for this uninstall (cleared after the
+                    # reclaim below); the recorded state is the only
+                    # candidate source on this path.
+                    WALLOS_RECLAIM_NO_CONTAINER_PROBE=1
                 elif (( _wl_present == 0 )); then
                     msg "${RED}$(tr_msg wl_remove_unknown)${NC}"
                 elif ! _wl_label=$(docker inspect -f '{{index .Config.Labels "com.alariclin.abox.managed"}}' wallos 2>/dev/null) || [[ "$_wl_label" != 'true' ]] || ! _wl_id=$(_wallos_container_id); then
@@ -9667,6 +9741,11 @@ wallos_menu() {
                     fi
                     wallos_fw_register_state_ports || msg "${YELLOW}[!] Failed to record a Wallos firewall opening; a later uninstall may leave the port open.${NC}"
                     wallos_fw_reclaim_registered || msg "${YELLOW}[!] Failed to reclaim a Wallos firewall opening during uninstall; check the firewall rules manually.${NC}"
+                    # Audit 20261203 G9b-WL-16 (re-review): clear the
+                    # gone-path probe suppression set above, so a
+                    # later operation in this shell probes the live
+                    # container normally again.
+                    WALLOS_RECLAIM_NO_CONTAINER_PROBE=0
                     wallos_cleanup_fail2ban_leftovers || msg "${YELLOW}$(tr_msg wl_f2b_cleanup_warn)${NC}"
                     # P2-4: say the leftover cleanup was retried (it
                     # ran above even when the container was already

@@ -3816,8 +3816,6 @@ _core_upgrade_commit_install() {
 
 upgrade_xray_core_only() {
     local was_active=0 active_state='' backup='' tmp xray_zip xray_ext old_ver new_ver
-    # C2 (Q8): handle any retired xray-latest instance before upgrading.
-    xray_latest_legacy_retire || return 1
     abox_owns_service xray || die "$(tr_msg upgrade_xray_core_only_not_abox_managed)"
     msg "${YELLOW}[*] Upgrading Xray-core binary only; node parameters will be preserved...${NC}"
     get_architecture
@@ -3826,7 +3824,12 @@ upgrade_xray_core_only() {
     [[ -x /usr/local/bin/xray ]] && old_ver=$(/usr/local/bin/xray version 2>/dev/null | head -n 1 || true)
     core_version_probe_safe /usr/local/bin/xray "${old_ver:-}" "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" || die "$(tr_msg upgrade_xray_core_only_read_version_failed)"
     local target_ref current_tag='' decision=0
-    clear_core_release_resolution XTLS/Xray-core
+    # G10a CL-20: a try-latest pin (set by try_latest_upgrade_one via
+    # core_set_resolved_target) must survive: clearing it here would
+    # make resolve_core_release_target re-query upstream and possibly
+    # install a different release than the one displayed. The normal
+    # path (no pin) still clears stale state.
+    [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || clear_core_release_resolution XTLS/Xray-core
     resolve_core_release_target XTLS/Xray-core || die "$(tr_msg upgrade_xray_core_only_resolve_target_failed)"
     target_ref="$ABOX_RESOLVED_XRAY_VERSION"
     if [[ -n "${old_ver:-}" ]]; then
@@ -3850,6 +3853,13 @@ upgrade_xray_core_only() {
         fi
         [[ "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" == 1 ]] && msg "${YELLOW}[!] ABOX_ALLOW_CORE_DOWNGRADE=1: Xray version-direction guard explicitly bypassed.${NC}"
     fi
+    # G10a CL-10 (C2 Q8): handle any retired xray-latest instance only
+    # once every precheck has passed. Retire is a mutation (adopt or
+    # retire a legacy instance); running it before the prechecks meant
+    # a later precheck failure left the attempt at not-modified (never
+    # armed), so the parent loop read "no rollback needed" and the
+    # legacy change was never rolled back.
+    xray_latest_legacy_retire || return 1
     tmp=$(abox_mktemp_exec_dir A-Box-core-xray) || die 'Xray core upgrade temp directory failed.'
     ABOX_CORE_UPGRADE_TMP="$tmp"
     xray_zip="$tmp/xray_core.zip"; xray_ext="$tmp/xray_ext"; mkdir -p "$xray_ext"
@@ -3895,7 +3905,7 @@ upgrade_singbox_core_only() {
     [[ -x /usr/local/bin/sing-box ]] && old_ver=$(/usr/local/bin/sing-box version 2>/dev/null | head -n 1 || true)
     core_version_probe_safe /usr/local/bin/sing-box "${old_ver:-}" "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" || die "$(tr_msg upgrade_singbox_core_only_version_unreadable)"
     local target_ref='' current_tag='' decision=0
-    clear_core_release_resolution SagerNet/sing-box
+    [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || clear_core_release_resolution SagerNet/sing-box
     resolve_core_release_target SagerNet/sing-box || die "$(tr_msg upgrade_singbox_core_only_target_unresolvable)"
     target_ref="$ABOX_RESOLVED_SINGBOX_VERSION"
     if [[ -n "${old_ver:-}" ]]; then
@@ -3965,7 +3975,7 @@ upgrade_hysteria_core_only() {
     [[ -x /usr/local/bin/hysteria ]] && old_ver=$(/usr/local/bin/hysteria version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
     core_version_probe_safe /usr/local/bin/hysteria "${old_ver:-}" "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" || die "$(tr_msg upgrade_hysteria_core_only_version_unreadable)"
     local target_ref='' current_tag='' decision=0
-    clear_core_release_resolution HyNetworks/hysteria
+    [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || clear_core_release_resolution HyNetworks/hysteria
     resolve_core_release_target HyNetworks/hysteria || die "$(tr_msg upgrade_hysteria_core_only_target_unresolvable)"
     target_ref="$ABOX_RESOLVED_HYSTERIA_VERSION"
     if [[ -n "${old_ver:-}" ]]; then
@@ -4852,18 +4862,43 @@ core_upgrade_transaction_attempt() {
 # subshell, so a candidate-resolution die exits with status
 # not-modified (nothing installed, no rollback).
 try_latest_upgrade_one() {
-    local t="$1" latest=''
+    local t="$1" latest='' _tl_src=''
     case "$t" in
         xray)
-            latest=$(core_latest_stable_release_ref XTLS/Xray-core 2>/dev/null || core_release_mirror_version XTLS/Xray-core) || die "$(tr_msg tl_cand_xray)"
+            # G10a CL-20: pin the displayed ref as the resolved target
+            # before calling the upgrade: the upgrade re-resolves from
+            # upstream, and an upstream change between the two queries
+            # would install a different release than the one displayed.
+            # core_set_resolved_target validates the ref; the upgrade
+            # keeps the pin (it skips its clear when
+            # ABOX_TRY_LATEST_CORE_STABLE=1, see upgrade_*_core_only).
+            if latest=$(core_latest_stable_release_ref XTLS/Xray-core 2>/dev/null); then
+                _tl_src='upstream'
+            else
+                latest=$(core_release_mirror_version XTLS/Xray-core) || die "$(tr_msg tl_cand_xray)"
+                _tl_src='mirror'
+            fi
+            core_set_resolved_target XTLS/Xray-core "$latest" "$_tl_src" || die "$(tr_msg tl_cand_xray)"
             msg "${YELLOW}$(tprintf tl_try_xray "$latest")${NC}"
             ABOX_TRY_LATEST_CORE_STABLE=1 upgrade_xray_core_only ;;
         singbox)
-            latest=$(core_latest_stable_release_ref SagerNet/sing-box 2>/dev/null || core_release_mirror_version SagerNet/sing-box) || die "$(tr_msg tl_cand_sb)"
+            if latest=$(core_latest_stable_release_ref SagerNet/sing-box 2>/dev/null); then
+                _tl_src='upstream'
+            else
+                latest=$(core_release_mirror_version SagerNet/sing-box) || die "$(tr_msg tl_cand_sb)"
+                _tl_src='mirror'
+            fi
+            core_set_resolved_target SagerNet/sing-box "$latest" "$_tl_src" || die "$(tr_msg tl_cand_sb)"
             msg "${YELLOW}$(tprintf tl_try_sb "$latest")${NC}"
             ABOX_TRY_LATEST_CORE_STABLE=1 upgrade_singbox_core_only ;;
         hysteria)
-            latest=$(core_latest_stable_release_ref HyNetworks/hysteria 2>/dev/null || core_release_mirror_version HyNetworks/hysteria) || die "$(tr_msg tl_cand_hy)"
+            if latest=$(core_latest_stable_release_ref HyNetworks/hysteria 2>/dev/null); then
+                _tl_src='upstream'
+            else
+                latest=$(core_release_mirror_version HyNetworks/hysteria) || die "$(tr_msg tl_cand_hy)"
+                _tl_src='mirror'
+            fi
+            core_set_resolved_target HyNetworks/hysteria "$latest" "$_tl_src" || die "$(tr_msg tl_cand_hy)"
             msg "${YELLOW}$(tprintf tl_try_hy "$latest")${NC}"
             ABOX_TRY_LATEST_CORE_STABLE=1 upgrade_hysteria_core_only ;;
     esac

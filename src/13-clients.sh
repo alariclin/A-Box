@@ -508,13 +508,16 @@ def socks_xray(inbound, inbounds):
     require(inbound.get("protocol") == "socks", "unexpected inbound protocol")
     settings = obj(inbound.get("settings"))
     require(settings.get("auth") == "password", "unsupported SOCKS5 authentication")
-    require(settings.get("udp") is True, "unsupported SOCKS5 UDP setting")
+    # G10a CL-21: settings.udp absent/false is a legal TCP-only SOCKS
+    # inbound (the listener enumerator emits ["tcp"] for it) -- emit
+    # it with udp False instead of dropping the node.
+    udp = settings.get("udp") is True
     user = account(settings, "accounts")
     node = common("SOCKS5-Xray", "socks5", inbound, "port")
     node.update({
         "username": text(user.get("user"), "missing SOCKS5 username"),
         "password": text(user.get("pass"), "missing SOCKS5 password"),
-        "udp": True,
+        "udp": udp,
         "tls": False,
     })
     return {"node": node}
@@ -764,6 +767,13 @@ _clash_hy2_user_password() {
     local login="$1" reg_secret="$2" encount="${3:-1}" core="${4:-${CORE:-}}" _eff=''
     _clash_hy2_upass=''
     [[ -n "$login" ]] || return 1
+    # G10a CL-17(a): the caller reads the registry secret through
+    # $(jq -r ...) which strips trailing newlines, so it appends one
+    # __ABOX_TRAILING_NL_KEEP__ sentinel (same contract as
+    # hy2_effective_password); strip exactly one here, in every
+    # branch that uses the registry secret, so a real trailing
+    # newline survives and a genuine sentinel suffix is untouched.
+    reg_secret=${reg_secret%__ABOX_TRAILING_NL_KEEP__}
     if [[ "$core" == 'singbox' || "$core" == 'sing-box' ]]; then
         [[ -n "$reg_secret" ]] || return 1
         _clash_hy2_upass="$reg_secret"
@@ -1059,8 +1069,15 @@ PY_CLASH_REALPATH
     # H-24: the YAML password is the effective Hy2 credential
     # (login:secret for multi-user userpass), not the stale .env value.
     local _hy2_eff_pass=''
-    _hy2_eff_pass=$(hy2_effective_password 2>/dev/null || printf '%s' "${HY2_PASS:-}")
-    _hy2_eff_pass=${_hy2_eff_pass%__ABOX_TRAILING_NL_KEEP__}
+    # G10a CL-17(b): strip the sentinel ONLY when the value came from
+    # hy2_effective_password (which appends exactly one); the
+    # HY2_PASS fallback carries none, and a genuine HY2_PASS ending
+    # in the sentinel text must survive unstripped.
+    if _hy2_eff_pass=$(hy2_effective_password 2>/dev/null); then
+        _hy2_eff_pass=${_hy2_eff_pass%__ABOX_TRAILING_NL_KEEP__}
+    else
+        _hy2_eff_pass=${HY2_PASS:-}
+    fi
     hy2_pass_yaml=$(json_escape "$_hy2_eff_pass") || { rm -f -- "$tmp_out" "$_clash_uuid_list_tmp"; return 1; }
     hy2_obfs_yaml=$(json_escape "${HY2_OBFS:-}") || { rm -f -- "$tmp_out" "$_clash_uuid_list_tmp"; return 1; }
     # H-24(3): keep the raw SS password too: the single-user node
@@ -1242,7 +1259,10 @@ PY_CLASH_REALPATH
     if [[ "${CORE:-}" == 'singbox' ]]; then _hy2_core='sing-box'; _hy2_tag='hy2'; _ss_core='sing-box'; fi
     _hy2_reg=$(users_reg_file "$_hy2_core" "$_hy2_tag")
     _ss_reg=$(users_reg_file "$_ss_core" 'ss')
-    if [[ -e "$_hy2_reg" || -L "$_hy2_reg" ]]; then
+    # G10a CL-18: only open the Hy2 registry when this export can
+    # emit Hy2 at all -- a Vision-only export must not fail on a
+    # leftover unreadable Hy2 registry.
+    if [[ "${MODE:-}" == *'HY2'* || "${MODE:-}" == *'ALL'* ]] && [[ -e "$_hy2_reg" || -L "$_hy2_reg" ]]; then
         if ! _hy2_users_json=$(_clash_registry_users_json "$_hy2_reg" 2>/dev/null); then
             rm -f -- "$tmp_out" "$_clash_uuid_list_tmp" \
                 "$_clash_standalone_nodes_tmp" "$_clash_standalone_groups_tmp"
@@ -1256,7 +1276,7 @@ PY_CLASH_REALPATH
             while IFS= read -r _u; do
                 [[ -n "$_u" ]] || continue
                 _uname=$(printf '%s' "$_u" | jq -r '.name // ""' 2>/dev/null || true)
-                _usecret=$(printf '%s' "$_u" | jq -r '.secret // ""' 2>/dev/null || true)
+                _usecret=$(printf '%s' "$_u" | jq -r '((.secret // "") + "__ABOX_TRAILING_NL_KEEP__")' 2>/dev/null || true)
                 _ulogin=$(printf '%s' "$_u" | jq -r '.login // ""' 2>/dev/null || true)
                 [[ -n "$_uname" ]] || continue
                 [[ -n "$_ulogin" ]] || _ulogin="$_uname"
@@ -1264,18 +1284,21 @@ PY_CLASH_REALPATH
                     msg "${YELLOW}[!] Skipping Hy2 user '$_uname': no usable credential.${NC}" >&2
                     continue
                 fi
-                # a17-N4: the password arrives in _clash_hy2_upass (the
-                # function is called directly, never in $(...)); the
-                # sentinel was already stripped inside it, in the only
-                # branch that carries one. No strip here: a genuine
-                # password ending in the sentinel text must survive.
+                # a17-N4 (G10a CL-17a): the password arrives in
+                # _clash_hy2_upass (the function is called directly,
+                # never in $(...)); the sentinel was already stripped
+                # inside it, in every branch that carries one. No
+                # strip here: a genuine password ending in the
+                # sentinel text must survive.
                 _upass="$_clash_hy2_upass"
                 _hy2_names+=("$_uname")
                 _hy2_passes+=("$_upass")
             done <<< "$_hy2_users_json"
         fi
     fi
-    if [[ -e "$_ss_reg" || -L "$_ss_reg" ]]; then
+    # G10a CL-18: same as Hy2 above -- only open the SS registry when
+    # this export can emit SS at all.
+    if [[ "${MODE:-}" == *'SS'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]] && [[ -e "$_ss_reg" || -L "$_ss_reg" ]]; then
         if ! _ss_users_json=$(_clash_registry_users_json "$_ss_reg" 2>/dev/null); then
             rm -f -- "$tmp_out" "$_clash_uuid_list_tmp" \
                 "$_clash_standalone_nodes_tmp" "$_clash_standalone_groups_tmp"
@@ -1744,17 +1767,19 @@ PY_CLASH_REALPATH
     [[ "$_uuid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
     # G10a CL-04: the Vision leg follows the same live-inbound
     # authority as the XHTTP leg below (and view_config): only an
-    # authoritative absence (rc 1) withdraws the node; an
-    # unverifiable state (rc 2) skips it but keeps the stale file.
+    # authoritative absence (rc 1) withdraws the node. An
+    # unverifiable state (rc 2: no live inbound, unreadable config,
+    # not deployed yet) keeps the old .env-driven behaviour -- the
+    # predecessor's rc-2 skip broke the self-test isolation block
+    # (live unreadable by design) and contradicted view_config,
+    # which hides only on rc 1.
     if (( _has_vision == 1 )); then
         _vless_live_uuid_member vision "$_uuid"; _dv_rc=$?
         if (( _dv_rc == 1 )); then
             msg "${YELLOW}[!] Vision client is not in the live Vision inbound; skipping Vision node in Mihomo single-user YAML.${NC}" >&2
             _has_vision=0
         elif (( _dv_rc != 0 )); then
-            msg "${YELLOW}[!] Vision client list unverifiable; skipping Vision node in Mihomo single-user YAML.${NC}" >&2
-            _has_vision=0
-            _vision_veto_unverifiable=1
+            msg "${YELLOW}[!] Vision client list unverifiable; keeping the .env-driven Vision node in Mihomo single-user YAML.${NC}" >&2
         fi
     fi
     # R60-M2: the XHTTP leg follows the full export's live-list
@@ -2006,8 +2031,15 @@ view_config() {
     # H-24: the URL userinfo carries the effective Hy2 credential
     # (login:secret for multi-user userpass); urlencode turns the ':'
     # into %3A in one pass over the composite string.
-    _hy2_eff_pass=$(hy2_effective_password 2>/dev/null || printf '%s' "${HY2_PASS:-}")
-    _hy2_eff_pass=${_hy2_eff_pass%__ABOX_TRAILING_NL_KEEP__}
+    # G10a CL-17(b): strip the sentinel ONLY when the value came from
+    # hy2_effective_password (which appends exactly one); the HY2_PASS
+    # fallback carries none, and a genuine HY2_PASS ending in the
+    # sentinel text must survive unstripped.
+    if _hy2_eff_pass=$(hy2_effective_password 2>/dev/null); then
+        _hy2_eff_pass=${_hy2_eff_pass%__ABOX_TRAILING_NL_KEEP__}
+    else
+        _hy2_eff_pass=${HY2_PASS:-}
+    fi
     HY2_PASS_E=$(urlencode "$_hy2_eff_pass")
     HY2_OBFS_E=$(urlencode "${HY2_OBFS:-}")
     HY2_DOMAIN_E=$(urlencode "${HY2_DOMAIN:-}")
@@ -3384,10 +3416,10 @@ core_expected_listen_targets() {
             # from data-plane health checks; it is infrastructure, not a service port.
             # U228: xray socks listens on UDP only when settings.udp
             # is true (absent/false means TCP-only).
-            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "0.0.0.0" end); def protos: (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif .protocol == "socks" then (if .settings.udp == true then ["tcp","udp"] else ["tcp"] end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then ["udp"] else ["tcp"] end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | protos[] as $pr | "\($pr)/\(addr)/\(.port | norm)") , (.inbounds[]? | select((.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def normlist: (if type == "number" then [tostring] elif type == "string" then (if test("^[0-9]+$") then [(tonumber | tostring)] elif test("^[0-9]+-[0-9]+$") then [.] elif test("^[0-9]+(,[0-9]+)+$") then (split(",") | map(tonumber | tostring)) else [.] end) else [tostring] end); def effnet: (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "0.0.0.0" end); def protos: (if .protocol == "shadowsocks" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif .protocol == "socks" then (if .settings.udp == true then ["tcp","udp"] else ["tcp"] end) elif .protocol == "dokodemo-door" then (if (.settings.network // "tcp") == "tcp" then ["tcp"] elif (.settings.network // "tcp") == "udp" then ["udp"] else ["tcp","udp"] end) elif effnet == "kcp" or effnet == "mkcp" or effnet == "quic" then ["udp"] else ["tcp"] end); (.api.tag // "__no_api__") as $apit | ((.inbounds[]? | select(.port != null and .tag != $apit and ((.listen | type) != "string" or ((.listen | contains("/")) | not) and ((.listen | startswith("@")) | not))) | protos[] as $pr | (.port | normlist)[] as $pt | "\($pr)/\(addr)/\($pt)") , (.inbounds[]? | select((.listen | type == "string") and ((.listen | contains("/")) or (.listen | startswith("@"))) and .tag != $apit) | "unix/\(.listen)"))' 2>/dev/null
             ;;
         singbox)
-            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def norm: (if type == "number" then tostring elif type == "string" then (if test("^[0-9]+$") then (tonumber | tostring) elif test("^[0-9]+-[0-9]+$") then ((split("-") | map(tonumber)) as $r | "\($r[0])-\($r[1])") else . end) else tostring end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "127.0.0.1" end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then ["udp"] elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) elif .type == "socks" or .type == "mixed" then ["tcp"] elif .type == "direct" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) else ["tcp"] end) as $prs | $prs[] as $pr | "\($pr)/\(addr)/\(.listen_port | norm)"' 2>/dev/null
+            jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'def normlist: (if type == "number" then [tostring] elif type == "string" then (if test("^[0-9]+$") then [(tonumber | tostring)] elif test("^[0-9]+-[0-9]+$") then [.] elif test("^[0-9]+(,[0-9]+)+$") then (split(",") | map(tonumber | tostring)) else [.] end) else [tostring] end); def addr: (if (.listen | type) == "string" and .listen != "" then (.listen | gsub("\\[|\\]"; "")) else "127.0.0.1" end); .inbounds[]? | select(.listen_port != null) | (if .type == "hysteria2" or .type == "tuic" then ["udp"] elif .type == "shadowsocks" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) elif .type == "socks" or .type == "mixed" then ["tcp"] elif .type == "direct" then (if .network == "tcp" then ["tcp"] elif .network == "udp" then ["udp"] else ["tcp","udp"] end) else ["tcp"] end) as $prs | $prs[] as $pr | (.listen_port | normlist)[] as $pt | "\($pr)/\(addr)/\($pt)"' 2>/dev/null
             ;;
         hysteria)
             # Hysteria 2 config uses listen: :PORT (or [::]:PORT, or host:PORT).
@@ -3475,6 +3507,13 @@ core_ports_listening() {
             # 08d-03: normalize a leading-zero spec (udp/0443) to
             # decimal here too, so the ss match below sees :443.
             checks+=("${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/$((10#${BASH_REMATCH[3]}))")
+        else
+            # G10a CL-11: an unrecognised spec is a fail-closed
+            # diagnostic, never a silent drop -- a comma list or
+            # garbage port that reaches this loop must fail the gate,
+            # not vanish while the other inbounds pass.
+            msg "${RED}[!] Unrecognised listen target '${spec}' for ${core}; refusing to pass the health gate.${NC}"
+            return 1
         fi
     done < <(printf '%s\n' "$enum_out" | awk '!seen[$0]++')
     for spec in "${checks[@]}"; do
@@ -3558,7 +3597,7 @@ core_ports_listening() {
             {
                 local = $4; pp = local; sub(/^.*:/, "", pp); if (pp != port) next
                 aa = local; sub(/:[^:]*$/, "", aa); gsub(/^\[|\]$/, "", aa)
-                if (canon6(aa) != canon6(addr) && !(addr == "::" && aa == "*")) next
+                if (canon6(aa) != canon6(addr) && !(canon6(addr) == "0:0:0:0:0:0:0:0" && aa == "*")) next
                 u = index($0, "users:((\""); if (u == 0) next
                 if (match(substr($0, u), "\"(" names ")\",pid=" mpid "[,)]")) found=1
             }
@@ -3631,10 +3670,10 @@ core_expected_tls_tcp_targets() {
             # its first port (the probe target is a single port; the
             # range's other ports are not probed). Anything else is
             # still a diagnostic, never silently skipped.
-            _targets=$(printf '%s' "$_doc" | jq -c '(.api.tag // "__no_api__") as $apit | .inbounds[]? | select(.tag != $apit) | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","websocket","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port} end elif $net == "kcp" or $net == "mkcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
+            _targets=$(printf '%s' "$_doc" | jq -c '(.api.tag // "__no_api__") as $apit | .inbounds[]? | select(.tag != $apit) | select(.streamSettings.security == "tls" or .streamSettings.security == "reality") | (.listen // "0.0.0.0") as $listen | (if (.streamSettings.method // "") != "" then .streamSettings.method else (.streamSettings.network // "tcp") end) as $net | if ($listen | type) != "string" then {"diag": "non-string listen on a TLS inbound"} elif ($listen | contains("/") or startswith("@")) then empty elif (["tcp","raw","ws","websocket","grpc","http","h2","httpupgrade","xhttp","splithttp"] | index($net)) then (if $listen == "0.0.0.0" then "127.0.0.1" elif $listen == "::" then "::1" elif ($listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then ($listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.port) as $raw_port | (if ($raw_port | type) == "number" then $raw_port elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+$")) then ($raw_port | tonumber) elif ($raw_port | type) == "string" and ($raw_port | test("^[0-9]+-[0-9]+$")) then (($raw_port | split("-") | map(tonumber)) as $r | if $r[0] >= 1 and $r[0] <= 65535 and $r[1] >= 1 and $r[1] <= 65535 and $r[0] <= $r[1] then $r[0] else null end) else null end) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($raw_port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + $listen + " is not a dialable address")} else {"host": $host, "port": $port, "reality": (.streamSettings.security == "reality")} end elif $net == "kcp" or $net == "mkcp" or $net == "quic" then empty else {"diag": ("unclassified TLS transport " + ($net | tostring))} end' 2>/dev/null); _enum_rc=$?
             ;;
         singbox)
-            _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tls.enabled == true) | select(.type != "tuic" and .type != "hysteria2" and .type != "hysteria") | select((.network // "tcp") != "udp") | if (.listen | type != "string") and .listen != null then {"diag": "non-string listen on a TLS inbound"} elif ((.listen // "") | contains("/") or startswith("@")) then empty else (if (.listen == null or .listen == "") then "127.0.0.1" elif .listen == "0.0.0.0" then "127.0.0.1" elif .listen == "::" then "::1" elif (.listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then (.listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.listen_port) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + .listen + " is not a dialable address")} else {"host": $host, "port": $port} end end' 2>/dev/null); _enum_rc=$?
+            _targets=$(printf '%s' "$_doc" | jq -c '.inbounds[]? | select(.tls.enabled == true) | select(.type != "tuic" and .type != "hysteria2" and .type != "hysteria") | select((.network // "tcp") != "udp") | if (.listen | type != "string") and .listen != null then {"diag": "non-string listen on a TLS inbound"} elif ((.listen // "") | contains("/") or startswith("@")) then empty else (if (.listen == null or .listen == "") then "127.0.0.1" elif .listen == "0.0.0.0" then "127.0.0.1" elif .listen == "::" then "::1" elif (.listen | test("^(\\d{1,3}\\.){3}\\d{1,3}$") or contains(":")) then (.listen | gsub("^\\[|\\]$"; "")) else null end) as $host | (.listen_port) as $port | if ($port | type != "number") or $port < 1 or $port > 65535 then {"diag": ("non-scalar TLS port " + (($port // "?") | tostring))} elif $host == null then {"diag": ("hostname listen " + .listen + " is not a dialable address")} else {"host": $host, "port": $port, "reality": false} end end' 2>/dev/null); _enum_rc=$?
             ;;
         # hysteria (and any other core): no TLS TCP inbounds to enumerate;
         # a parsed config with no targets probes nothing. The health gate
@@ -3649,13 +3688,13 @@ core_expected_tls_tcp_targets() {
             msg "${RED}[!] $(tprintf core_expected_tls_tcp_targets_diag "${_diag}" "${cfg}")${NC}" >&2
             return 1
         fi
-        printf '%s' "$_line" | jq -r '"\(.host)\t\(.port)"' 2>/dev/null || { msg "${RED}[!] $(tprintf core_expected_tls_tcp_targets_bad_target "${cfg}")${NC}" >&2; return 1; }
+        printf '%s' "$_line" | jq -r '"\(.host)\t\(.port)\t\(if .reality then 1 else 0 end)"' 2>/dev/null || { msg "${RED}[!] $(tprintf core_expected_tls_tcp_targets_bad_target "${cfg}")${NC}" >&2; return 1; }
     done <<< "$_targets"
     return 0
 }
 
 core_tls_smoke_probe() {
-    local core="$1" cfg="$2" host port _targets _enum_rc
+    local core="$1" cfg="$2" host port reality _targets _enum_rc _dedup _dedup_rc
     # R1-16-F3 (revised R15-07): probe each inbound at ITS OWN listen
     # address -- a :: listener via ::1, a 0.0.0.0 listener via 127.0.0.1,
     # an explicit IP via itself; never the host wildcard preference.
@@ -3664,16 +3703,24 @@ core_tls_smoke_probe() {
     # legitimately probes nothing.
     _targets=$(core_expected_tls_tcp_targets "$core" "$cfg"); _enum_rc=$?
     (( _enum_rc == 0 )) || return 1
+    # G10a CL-14: the dedup stage runs in a command substitution whose
+    # status IS checked -- it used to run in a process substitution
+    # whose failure yielded an empty target list and a vacuous pass.
+    _dedup=$(printf '%s\n' "$_targets" | awk '!seen[$0]++'); _dedup_rc=$?
+    (( _dedup_rc == 0 )) || { msg "${RED}[!] ${core} TLS target dedup failed.${NC}" >&2; return 1; }
     # C-01 NUL: Do NOT store ClientHello in Bash var (Bash strips \x00). Send via printf in subshell.
     # Valid 50-byte TLS 1.2 ClientHello: Record len 0x002d (45), HandshakeType 0x01 (ClientHello), Handshake len 0x000029 (41).
-    while IFS=$'\t' read -r host port || [[ -n "$host" ]]; do
+    while IFS=$'\t' read -r host port reality || [[ -n "$host" ]]; do
         [[ -z "$host" && -z "$port" ]] && continue
-        [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || { msg "${RED}[!] $(tprintf core_tls_smoke_probe_bad_target "${core}" "${host}" "${port}")${NC}" >&2; return 1; }
+        [[ -n "$host" && "$port" =~ ^[0-9]+$ && "$reality" =~ ^[01]$ ]] || { msg "${RED}[!] $(tprintf core_tls_smoke_probe_bad_target "${core}" "${host}" "${port}")${NC}" >&2; return 1; }
         # Open TCP, send ClientHello, read the full 5-byte TLS record
         # header plus its declared payload. Only a TLS record proves
         # the data plane is alive: first byte 0x16 (ServerHello, incl.
-        # REALITY fallback to a TLS site) or 0x15 (Alert). A non-TLS
-        # target is a misconfiguration and fails.
+        # REALITY fallback to a TLS site) or 0x15 (Alert, accepted
+        # ONLY for a REALITY inbound, whose fallback site answers a
+        # fatal alert -- a plain-TLS endpoint answering an alert
+        # cannot complete handshakes and must fail, G10a CL-15).
+        # A non-TLS target is a misconfiguration and fails.
         # Timeout 5s. The destination is passed as DATA ($1/$2), never
         # interpolated into the child shell source: the host comes from
         # config text (R15-07).
@@ -3690,10 +3737,12 @@ core_tls_smoke_probe() {
             [[ "${#hdr}" == 10 ]] || exit 1
             rtype="${hdr:0:2}"; rlen=$((16#${hdr:6:2} * 256 + 16#${hdr:8:2}))
             # S165: only a TLS record proves the data plane: first
-            # byte 0x16 (Handshake/ServerHello) or 0x15 (Alert),
-            # major version 0x03, length 1..16384. Plaintext (or any
-            # other record type) must fail.
-            [[ "$rtype" == 16 || "$rtype" == 15 ]] || exit 1
+            # byte 0x16 (Handshake/ServerHello) or 0x15 (Alert, $3==1
+            # only: a REALITY fallback site -- a plain-TLS endpoint
+            # answering an alert cannot complete handshakes, G10a
+            # CL-15), major version 0x03, length 1..16384. Plaintext
+            # (or any other record type) must fail.
+            [[ "$rtype" == 16 || ( "$rtype" == 15 && "$3" == 1 ) ]] || exit 1
             [[ "${hdr:2:2}" == 03 ]] || exit 1
             (( rlen >= 1 && rlen <= 16384 )) || exit 1
             # Read the full declared payload: a truncated record
@@ -3701,11 +3750,11 @@ core_tls_smoke_probe() {
             n=$(head -c "$rlen" <&3 | wc -c) || exit 1
             n="${n//[[:space:]]/}"
             [[ "$n" == "$rlen" ]] || exit 1
-        ' _ "$host" "$port" 2>/dev/null; then
+        ' _ "$host" "$port" "$reality" 2>/dev/null; then
             msg "${RED}[!] $(tprintf core_tls_smoke_probe_no_response "${core}" "${host}" "${port}")${NC}" >&2
             return 1
         fi
-    done < <(printf '%s\n' "$_targets" | awk '!seen[$0]++')
+    done <<< "$_dedup"
     return 0
 }
 
@@ -4238,11 +4287,33 @@ def main():
     if listen_idx < 0:
         reject("missing top-level listen")
     val = listen_val.split("#", 1)[0].strip()
-    if val.startswith("\"") or val.startswith("'"):
-        reject("quoted listen value unsupported")
-    if not val.startswith(":"):
-        reject("listen value must be :port or :start-end")
-    portpart = val[1:]
+    # G10a CL-13: a quoted listen value is valid YAML (":443"), and
+    # an explicit bind address is valid Hysteria syntax ([::]:443,
+    # 0.0.0.0:443, 127.0.0.1:443, hostname:443) -- the recogniser
+    # only validates the shape (it rewrites listen to an ephemeral
+    # loopback port below), so accept every spelling the binary does.
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        val = val[1:-1].strip()
+    if val.startswith("["):
+        close = val.find("]")
+        if close < 0 or len(val) <= close + 1 or val[close + 1] != ":":
+            reject("listen value must be :port or host:port")
+        host = val[1:close]
+        if not host:
+            reject("listen value must be :port or host:port")
+        portpart = val[close + 2:]
+    elif ":" in val:
+        host, portpart = val.rsplit(":", 1)
+        if ":" in host:
+            # Unbracketed IPv6 is not valid here; the bracketed form
+            # above is the only IPv6 spelling the binary accepts.
+            reject("IPv6 listen must be bracketed ([::]:port)")
+        if host != "" and not all(c.isalnum() or c in ".-" for c in host):
+            reject("listen host has invalid characters")
+    else:
+        reject("listen value must be :port or host:port")
+    if not portpart:
+        reject("listen port missing")
     if "-" in portpart:
         pair = portpart.split("-", 1)
         if len(pair) != 2 or not pair[0].isdigit() or not pair[1].isdigit():

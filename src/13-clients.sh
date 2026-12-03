@@ -908,7 +908,7 @@ _hy2_node_publishable() {
     # the all-skipped path then replaced a valid stale subscription
     # with an empty render); only a config that parses and yields no
     # usable credential refuses.
-    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0 _read_rc=0 _jq_rc=0
+    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0 _read_rc=0 _jq_rc=0 _hy2_port=''
     case "${CORE:-}" in
         sing-box|singbox)
             _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
@@ -917,12 +917,21 @@ _hy2_node_publishable() {
                 (( _other_rc == 1 )) && return 1
                 return 0
             fi
+            # G10a CL-19: scope the user count to the exported port
+            # (HY2_BASE_PORT, the port build_singbox_config writes
+            # into the deployed inbound): users on another port's
+            # inbound must not endorse the node this function
+            # publishes. Mirrors the port-scoped check in
+            # _hy2_other_impl_users (q14-N3). An unverifiable port
+            # fails open.
+            _hy2_port="${HY2_BASE_PORT:-443}"
+            valid_canonical_port "$_hy2_port" || return 0
             # Strip failure is unverifiable: fail open. jq -e: 0
             # users found, 1 parsed but no users, >=2 the input
             # could not be parsed (also unverifiable: fail open).
             _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 0
             if [[ -n "${_stripped//[[:space:]]/}" ]]; then
-                printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; _jq_rc=$?
+                printf '%s' "$_stripped" | jq -e --arg p "$_hy2_port" '[.inbounds[]? | select(.type == "hysteria2" and ((.listen_port | tostring) == $p)) | (.users // []) | length] | add > 0' >/dev/null 2>&1; _jq_rc=$?
                 case "$_jq_rc" in
                     0) return 0 ;;
                     1) ;;
@@ -1030,6 +1039,21 @@ PY_CLASH_REALPATH
         fi
     else
         _xhttp_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
+    fi
+    # G10a CL-04: Vision mirrors the XHTTP rule above (E62-NEW-01).
+    # The merged registry list is the fallback when the live state
+    # cannot be read or has no vision inbound; a readable live
+    # vision inbound is authoritative even when its client list is
+    # empty. Without this, a UUID the live inbound rejected was
+    # still published in the YAML while view_config suppressed its
+    # URI/QR.
+    local _vision_uuid_list=''
+    if [[ "${MODE:-}" == *'VISION'* || "${MODE:-}" == *'ALL'* || "${MODE:-}" == 'VLESS_SS' ]]; then
+        if ! _vision_uuid_list=$(list_vision_live_uuids 2>/dev/null); then
+            _vision_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
+        fi
+    else
+        _vision_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
     fi
     # F-11 fix: clean up tmp_out and _clash_uuid_list_tmp on every early return below.
     # H-24: the YAML password is the effective Hy2 credential
@@ -1324,7 +1348,7 @@ EOF_CLASH
                 _vision_emit=1
                 if [[ "$client_uuid" == "${UUID:-}" ]]; then proxy_name='Vision'; _vision_base_emit=1; else proxy_name="Vision-$client_uuid"; fi
                 emit_mihomo_vless_proxy_block vision "$proxy_name" "$client_uuid" "$clash_mlkem"
-            done < "$_clash_uuid_list_tmp"
+            done <<< "$_vision_uuid_list"
         fi
         if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
             while IFS= read -r client_uuid; do
@@ -1474,14 +1498,14 @@ EOF_CLASH
         # base name must not appear.
         (( _vision_base_emit == 1 )) && echo '      - Vision'
         (( _xhttp_base_emit == 1 )) && echo '      - XHTTP'
-        # E62-NEW-01 (candidate B): Vision entries come from the merged
-        # registry list, XHTTP entries from the live XHTTP inbound list,
-        # matching the node loops above; a shared loop would re-advertise
-        # live-absent XHTTP UUIDs in the group.
+        # E62-NEW-01 (candidate B) + G10a CL-04: Vision entries come
+        # from the live Vision inbound list, XHTTP entries from the
+        # live XHTTP inbound list, matching the node loops above; a
+        # shared loop would re-advertise live-absent UUIDs in the group.
         while IFS= read -r client_uuid; do
             [[ -n "$client_uuid" && "$client_uuid" != "${UUID:-}" ]] || continue
             (( _vision_emit == 1 )) && echo "      - Vision-$client_uuid"
-        done < "$_clash_uuid_list_tmp"
+        done <<< "$_vision_uuid_list"
         while IFS= read -r client_uuid; do
             [[ -n "$client_uuid" && "$client_uuid" != "${UUID:-}" ]] || continue
             (( _xhttp_emit == 1 )) && echo "      - XHTTP-$client_uuid"
@@ -1620,11 +1644,17 @@ _vless_live_uuid_member() {
 # Callers must not treat 2 as "absent": a read failure must not
 # withdraw the stale file (G10a-08).
 _mihomo_xhttp_uuid_deliverable() {
-    local _uuid="$1" _live='' _reg_tmp=''
+    local _uuid="$1" _live='' _reg_tmp='' _l=''
     if _live=$(list_xhttp_live_uuids 2>/dev/null); then
         # Live inbound readable: authoritative even when empty.
         [[ -n "$_live" ]] || return 1
-        if grep -qxF -- "$_uuid" <<< "$_live"; then return 0; else return 1; fi
+        # a17-N1 (G10a CL-05): compare with shell builtins, like
+        # _vless_live_uuid_member: the old grep -qxF put the full
+        # VLESS UUID into an external process's argv (ps-visible).
+        while IFS= read -r _l; do
+            [[ "$_l" == "$_uuid" ]] && return 0
+        done <<< "$_live"
+        return 1
     fi
     # Live unreadable / no inbound: merged-registry fallback.
     _reg_tmp=$(umask 077; mktemp /tmp/A-Box-mihomo-single-uuid.XXXXXX) || return 2
@@ -1632,10 +1662,17 @@ _mihomo_xhttp_uuid_deliverable() {
         rm -f -- "$_reg_tmp"
         return 2
     fi
-    if grep -qxF -- "$_uuid" "$_reg_tmp"; then
-        rm -f -- "$_reg_tmp"
-        return 0
-    fi
+    # G10a CL-16: a read failure of the registry list is unverifiable
+    # (rc 2), never authoritative absence (rc 1): the old grep folded
+    # its rc 2 into the else branch, and the caller then deleted the
+    # last good single-user YAML on a read error.
+    [[ -r "$_reg_tmp" ]] || { rm -f -- "$_reg_tmp"; return 2; }
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+        if [[ "$_l" == "$_uuid" ]]; then
+            rm -f -- "$_reg_tmp"
+            return 0
+        fi
+    done < "$_reg_tmp"
     rm -f -- "$_reg_tmp"
     return 1
 }
@@ -1644,7 +1681,7 @@ write_mihomo_user_yaml() {
     local _uuid="${1:-${UUID:-}}" out="${2:-${MIHOMO_USER_YAML_PATH:-$ABOX_DIR/A-Box-mihomo-single.yaml}}"
     local clash_mlkem=false clash_mlkem_rc tmp_out out_real base_real
     local _has_vision=0 _has_xhttp=0 _emit_rc=0
-    local _xhttp_veto_unverifiable=0 _dx_rc=0
+    local _xhttp_veto_unverifiable=0 _vision_veto_unverifiable=0 _dx_rc=0 _dv_rc=0
     # S1-NEW-06: the UUID gate lives below the stale-file removal, not
     # here: a UUID-less node (Hy2-only .env has UUID="") must still reach
     # the removal branch, or its dead single-user file is never cleaned.
@@ -1705,6 +1742,21 @@ PY_CLASH_REALPATH
     # either absent or a regular file under $ABOX_DIR.
     [[ -n "$_uuid" ]] || return 1
     [[ "$_uuid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+    # G10a CL-04: the Vision leg follows the same live-inbound
+    # authority as the XHTTP leg below (and view_config): only an
+    # authoritative absence (rc 1) withdraws the node; an
+    # unverifiable state (rc 2) skips it but keeps the stale file.
+    if (( _has_vision == 1 )); then
+        _vless_live_uuid_member vision "$_uuid"; _dv_rc=$?
+        if (( _dv_rc == 1 )); then
+            msg "${YELLOW}[!] Vision client is not in the live Vision inbound; skipping Vision node in Mihomo single-user YAML.${NC}" >&2
+            _has_vision=0
+        elif (( _dv_rc != 0 )); then
+            msg "${YELLOW}[!] Vision client list unverifiable; skipping Vision node in Mihomo single-user YAML.${NC}" >&2
+            _has_vision=0
+            _vision_veto_unverifiable=1
+        fi
+    fi
     # R60-M2: the XHTTP leg follows the full export's live-list
     # authority (E62-NEW-01 in write_clash_yaml). The check is
     # tri-state: 0 deliverable, 1 authoritatively absent, 2
@@ -1729,7 +1781,7 @@ PY_CLASH_REALPATH
         # header promise ("no file is left behind") holds. An
         # unverifiable veto is the exception: keep the stale file,
         # it may still be the last good copy.
-        if (( _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
+        if (( _xhttp_veto_unverifiable == 0 && _vision_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
             rm -f -- "$out" 2>/dev/null || true
         fi
         return 2

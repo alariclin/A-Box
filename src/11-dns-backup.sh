@@ -2252,14 +2252,39 @@ sni_render_ranked_report() {
 # slot count by exactly that number. Relies on bash dynamic scoping:
 # _sni_radar_pids and _sni_radar_finished are the caller's locals.
 _sni_radar_wait_one() {
+    # Audit 20261203 SNI-01 (re-review): the old helper blocked in
+    # `wait -n` BEFORE pruning. A bare `wait -n` returns on ANY job,
+    # so (a) a caller-owned job satisfying the wait left `running`
+    # unchanged and the next loop iteration launched another probe
+    # with no slot freed (over the probe limit), and (b) when every
+    # tracked probe had already finished, the helper blocked on the
+    # caller job -- potentially forever if that job is a latch
+    # released only after the radar returns. Prune FIRST: a tracked
+    # probe that already finished frees its slot with no wait at
+    # all. Otherwise loop wait+prune until a TRACKED probe actually
+    # finished (a caller job finishing frees nothing, so wait again).
+    # `wait -n` with no jobs returns 127: break then (a probe
+    # finished between the prune and the wait and was reaped
+    # elsewhere). The loop is bounded by the probes' own timeouts
+    # (curl --max-time), so it cannot spin forever.
     local -a _alive=()
-    local _rp=''
-    wait -n 2>/dev/null || true
+    local _rp='' _wrc=0 _before=0
     for _rp in "${_sni_radar_pids[@]}"; do
         command kill -0 "$_rp" 2>/dev/null && _alive+=("$_rp")
     done
     _sni_radar_finished=$(( ${#_sni_radar_pids[@]} - ${#_alive[@]} ))
     _sni_radar_pids=("${_alive[@]}")
+    while (( _sni_radar_finished == 0 && ${#_sni_radar_pids[@]} > 0 )); do
+        _wrc=0; wait -n 2>/dev/null || _wrc=$?
+        _alive=()
+        for _rp in "${_sni_radar_pids[@]}"; do
+            command kill -0 "$_rp" 2>/dev/null && _alive+=("$_rp")
+        done
+        _before=${#_sni_radar_pids[@]}
+        _sni_radar_pids=("${_alive[@]}")
+        _sni_radar_finished=$(( _sni_radar_finished + _before - ${#_alive[@]} ))
+        (( _wrc == 127 )) && break
+    done
 }
 
 run_builtin_sni_radar() {
@@ -3225,7 +3250,13 @@ setup_zram_swap() {
         _zram_state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
         _zram_state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
         _zram_cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
-        if [[ "$_zram_state_dev" == "$_active_dev" && -n "$_zram_state_boot" && -n "$_zram_cur_boot" && "$_zram_state_boot" == "$_zram_cur_boot" ]]; then
+        # Audit 20261203 ZRAM-01 (re-review): _active_dev is only the
+        # FIRST zram device, so a foreign device sorting first made
+        # the repair branch refuse even when OUR device was also
+        # active. Check MEMBERSHIP instead: our recorded device
+        # present anywhere in the swapon listing, for this boot.
+        # _active_dev is kept for the refusal message below.
+        if [[ -n "$_zram_state_dev" && -n "$_zram_state_boot" && -n "$_zram_cur_boot" && "$_zram_state_boot" == "$_zram_cur_boot" ]] && printf '%s\n' "$_swapon_out" | grep -qFx -- "$_zram_state_dev"; then
             _zram_already=1
             msg "${YELLOW}$(tr_msg setup_zram_swap_already_running)${NC}"
         else
@@ -3320,9 +3351,19 @@ EOF_ZRAM_CONF
             # config is never deleted here either (same R10C13-02
             # rule as the start-failure path below: a retry
             # overwrites; a first-time failure leaves inert files).
-            if cp -a "$_zram_conf_bak" /etc/ddr/zram.conf 2>/dev/null; then
+            # Audit 20261203 ZRAM-03 (re-review): `cp -a` truncates
+            # the destination BEFORE copying, so a mid-copy failure
+            # left the live config partial -- only the backup
+            # survived, not "both" as the comment above claimed.
+            # Copy to a temp file in /etc/ddr first, then atomic
+            # `mv` over the live config; on any failure remove only
+            # the temp and keep the backup + the untouched live config.
+            local _zram_conf_tmp=''
+            _zram_conf_tmp=$(mktemp /etc/ddr/.zram.conf.XXXXXX 2>/dev/null) || _zram_conf_tmp=''
+            if [[ -n "$_zram_conf_tmp" ]] && cp -a "$_zram_conf_bak" "$_zram_conf_tmp" 2>/dev/null && mv -f -- "$_zram_conf_tmp" /etc/ddr/zram.conf 2>/dev/null; then
                 rm -f "$_zram_conf_bak"
             else
+                [[ -n "$_zram_conf_tmp" ]] && rm -f -- "$_zram_conf_tmp"
                 msg "${RED}[!] Could not restore the previous zram config; the backup is kept at ${_zram_conf_bak} for manual recovery.${NC}"
             fi
         fi
@@ -7233,8 +7274,16 @@ fail2ban_expected_jails() {
     # Mirror the sibling: record each jail's own value and the
     # DEFAULT value, decide own-beats-DEFAULT at END, so the
     # verdict is independent of [DEFAULT]'s position in the file.
+    # Audit 20261203 F2B-02 (re-review): a section header with
+    # TRAILING whitespace (`[sshd] `) is a valid ConfigParser
+    # section, but the old section test (/^\[.*\]$/) did not match
+    # it, so the section stayed on the previous jail and the next
+    # jail's `enabled` line was recorded as the previous jail's
+    # own value. Strip trailing whitespace before the section
+    # test (and store the stripped line, so `[DEFAULT] ` and
+    # `[A-Box-tcp] ` match correctly too).
     awk '
-      /^\[.*\]$/ { section=$0; next }
+      { sub(/[ \t]+$/, "", $0); if ($0 ~ /^\[.*\]$/) { section=$0; next } }
       {
         line=tolower($0); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
         if (line ~ /^enabled[ \t]*=/) {
@@ -7992,9 +8041,14 @@ backup_current_config() {
     # for deployment or restore. Try the GNU form first, then
     # fall back to plain -czf (the old converter's form): a
     # failure for any other reason fails the retry the same way
-    # and still dies below. The partial archive from the first
-    # attempt is removed before the retry.
-    (umask 077; tar -C "$work" --hard-dereference -czf "$archive_tmp" root meta) || { rm -f "$archive_tmp"; (umask 077; tar -C "$work" -czf "$archive_tmp" root meta); } || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball creation failed.'; }
+    # and still dies below. The retry truncates the partial
+    # archive IN PLACE (tar -czf overwrites an existing file);
+    # it must NOT unlink it first -- the path is mktemp-reserved
+    # (O_EXCL), and an `rm -f` here would reopen it to squatting
+    # by any process that can write the backup directory.
+    # Audit 20261203 BKR-06 (re-review): the `rm -f` before the
+    # retry unlinked the mktemp-reserved pathname. Dropped.
+    (umask 077; tar -C "$work" --hard-dereference -czf "$archive_tmp" root meta) || { (umask 077; tar -C "$work" -czf "$archive_tmp" root meta); } || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball creation failed.'; }
     chmod 600 "$archive_tmp" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball permission setting failed.'; }
     # Virgin-deploy fix (C1): digest the private temp archive BEFORE
     # it is published (the publish is already tmp+rename, so no
@@ -8805,6 +8859,12 @@ PY_RB_ENUM
     stop_managed_services_for_restore "$root" || die "$(tr_msg restore_from_backup_stop_services_fail)"
     clean_nat_rules || die "$(tr_msg restore_from_backup_clean_nat_fail)"
     clean_input_rules || die "$(tr_msg restore_from_backup_clean_input_fail)"
+    # Audit 20261203 BKR-08 (re-review): the early mount check above
+    # cannot see a mount created DURING the stop/cleanup window
+    # (seconds long, external actor). Recheck immediately before
+    # the first destructive filesystem op below; the early check
+    # is kept (it fails fast before any mutation at all).
+    path_tree_has_nested_mountpoint "$ABOX_DIR" && die 'Restore refused: nested mount under A-Box directory.'
     remove_owned_core_families_for_restore "$root" || die "$(tr_msg restore_from_backup_remove_cores_fail)"
     clear_abox_runtime_for_restore "$root" || die "$(tr_msg restore_from_backup_clear_runtime_fail)"
     restore_abox_directory "$root" || die 'Restore A-Box directory failed.'

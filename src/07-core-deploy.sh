@@ -4697,6 +4697,16 @@ _tx_resume_cleanup_only() {
     # half-restored system as complete.
     # G4-03: pass 1 -- _tx_resume_run re-verified this pin
     # (_tx_reverify_pinned_archive) before dispatching here.
+    # Q4-1: a resume that lands here already restored the backup
+    # (stage: restored) -- but the first attempt may have been
+    # interrupted before the legacy-restore hook ran. Re-run it
+    # (idempotent) before the restart, or the legacy unit is still
+    # missing and the restart below refuses.
+    if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
+        msg "${RED}[!] Rollback resume refused: retired xray-latest instance could not be restored. Recovery bundle retained: $_pinned_archive${NC}" >&2
+        _rollback_record_abort 'xl-retire-restore' 1
+        return 1
+    fi
     if ! rollback_restart_services_from_backup "$_pinned_archive" 1; then
         msg "${RED}[!] Rollback resume refused: services could not be restarted from the pinned backup. Recovery bundle retained: $_pinned_archive${NC}" >&2
         _rollback_record_abort 'resume-restart' 1
@@ -4729,6 +4739,7 @@ _tx_resume_cleanup_only() {
     ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
     ABOX_DEPLOY_TX_OWNER=''
     ABOX_DEPLOY_TX_RESUMING=0
+    _tx_clear_xl_retire_registration
     standalone_preserve_cleanup
     _tx_clear_services_state_snapshot
     printf '%s\n' 'rollback: complete' >> "$_state" 2>/dev/null || true
@@ -4913,6 +4924,7 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_EPHEMERAL_DIR=''
         ABOX_DEPLOY_TX_OWNER=''
         ABOX_DEPLOY_TX_RESUMING=0
+        _tx_clear_xl_retire_registration
         standalone_preserve_cleanup
         _tx_clear_services_state_snapshot
         printf '%s\n' 'rollback: complete' >> "$state" 2>/dev/null || true
@@ -5241,6 +5253,183 @@ _tx_restore_preclean_fw_rules() {
     return 0
 }
 
+# Q4-1: clear the legacy-retire transaction registration: the
+# in-memory globals and the durable per-tx record (+ adopt content
+# file). Called on commit and at the end of every rollback path.
+# Never fails.
+_tx_clear_xl_retire_registration() {
+    local _f='' _adopt='' _dir=''
+    _adopt="${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
+    if [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]]; then
+        for _dir in "${ABOX_DEPLOY_TX_BACKUP_DIR:-}" "$(dirname -- "${ABOX_DEPLOY_TX_BACKUP:-}" 2>/dev/null || true)" "${ABOX_DIR:-/etc/ddr}/backups"; do
+            [[ -n "$_dir" ]] || continue
+            _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}"
+            [[ -e "$_f" || -L "$_f" ]] && rm -f -- "$_f" 2>/dev/null || true
+        done
+    fi
+    [[ -n "$_adopt" ]] && rm -f -- "$_adopt" 2>/dev/null || true
+    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=''
+    ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT=''
+    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE=''
+    ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE=''
+    return 0
+}
+
+# Q4-1: restore a legacy xray-latest instance retired inside this
+# transaction, from its retire snapshot -- NOT from the
+# pre-deployment backup (the rollback restore strips legacy content
+# from the staged backup by design, and the pre-begin retire the old
+# code did left the backup without the legacy files at all). $1 =
+# pinned backup archive (source of the manifest rows + service
+# state). No registration: no-op rc 0. Any other failure fails
+# closed (rc 1): the rollback must not certify a pre-deploy state
+# it did not restore. Idempotent: re-extract overwrites, manifest
+# rows dedup, a service restart restarts. The registration resolves
+# from the in-memory globals first, else the durable per-tx record
+# (a cross-process serial retry has no globals). ABOX_XL_RESTORE_ROOT
+# (default /) redirects the snapshot extraction for fixtures.
+_tx_restore_retired_xray_latest() {
+    local _pinned="${1:-}" _snap='' _active=0 _adopt='' _registered=0
+    local _dir='' _cand='' _k='' _v='' _m='' _members='' _row='' _mrows=''
+    local _mf='' _mfdir='' _mftmp='' _mfwork='' _pin_mf='' _state='' _enabled=''
+    if [[ "${ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED:-0}" == 1 ]]; then
+        _registered=1
+        _snap="${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
+        _active="${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
+        _adopt="${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
+    fi
+    if (( _registered == 0 )) && [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]]; then
+        for _dir in "${ABOX_DEPLOY_TX_BACKUP_DIR:-}" "$(dirname -- "${ABOX_DEPLOY_TX_BACKUP:-}" 2>/dev/null || true)" "${ABOX_DIR:-/etc/ddr}/backups"; do
+            [[ -n "$_dir" ]] || continue
+            _cand="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}"
+            [[ -f "$_cand" && ! -L "$_cand" ]] || continue
+            while IFS='=' read -r _k _v || [[ -n "$_k" ]]; do
+                case "$_k" in
+                    snapshot) _snap="$_v" ;;
+                    active) _active="$_v" ;;
+                    adopt_state) _adopt="$_v" ;;
+                esac
+            done < "$_cand"
+            _registered=1
+            break
+        done
+    fi
+    (( _registered == 1 )) || return 0
+    [[ "$_active" == 0 || "$_active" == 1 ]] || _active=0
+    [[ -z "$_snap" || "$_snap" == /* ]] || return 1
+    [[ -z "$_adopt" || "$_adopt" == /* ]] || return 1
+    printf 'stage: xl-retire-restore\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    local _root="${ABOX_XL_RESTORE_ROOT:-/}"
+    if [[ -n "$_snap" ]]; then
+        [[ -f "$_snap" && ! -L "$_snap" ]] || return 1
+        # Allowlist the snapshot members before extracting to /: the
+        # tarball was written by our own retire, but a swapped file
+        # must never plant arbitrary paths (absolute, .., or outside
+        # the legacy family). Directory members carry a trailing
+        # slash; a leading ./ is stripped before matching.
+        _members=$(tar -tzf "$_snap" 2>/dev/null) || return 1
+        while IFS= read -r _m || [[ -n "$_m" ]]; do
+            [[ -n "$_m" ]] || continue
+            _m="${_m#./}"
+            case "$_m" in
+                /*|*..*) return 1 ;;
+                usr/local/bin/xray-latest|etc/ddr/xray-latest|etc/ddr/xray-latest/*|etc/ddr/.xray-latest-state|etc/systemd/system/xray-latest.service|etc/systemd/system/xray-latest.service.d|etc/systemd/system/xray-latest.service.d/*|etc/systemd/system/*.wants/xray-latest.service|etc/init.d/xray-latest|etc/conf.d/xray-latest|etc/ddr/users.d/xray-latest__*.json|etc/ddr/standalone-links.d/latest-*.link) : ;;
+                *) return 1 ;;
+            esac
+        done <<< "$_members"
+        # --no-same-owner: the snapshot content is root-owned and is
+        # restored as root; refusing the rollback because a uid/gid
+        # from the archive cannot be re-applied (e.g. a deleted
+        # group) would strand a content-complete restore. The
+        # existence check below is the real gate.
+        tar --no-same-owner -xzf "$_snap" -C "$_root" 2>/dev/null || return 1
+        while IFS= read -r _m || [[ -n "$_m" ]]; do
+            [[ -n "$_m" ]] || continue
+            _m="${_m#./}"
+            [[ -e "$_root/$_m" || -L "$_root/$_m" ]] || return 1
+        done <<< "$_members"
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            systemctl daemon-reload >/dev/null 2>&1 || return 1
+        fi
+    fi
+    if [[ -n "$_adopt" ]]; then
+        # Adopt deleted only the state file: re-create it from the
+        # staged copy. A symlink at the target fails closed (never
+        # write through it).
+        [[ -f "$_adopt" && ! -L "$_adopt" ]] || return 1
+        _state="${ABOX_DIR:-/etc/ddr}/.xray-latest-state"
+        if [[ -e "$_state" || -L "$_state" ]]; then
+            [[ -f "$_state" && ! -L "$_state" ]] || return 1
+        fi
+        cp -a -- "$_adopt" "$_state" 2>/dev/null || return 1
+        chmod 600 -- "$_state" 2>/dev/null || return 1
+        chown root:root -- "$_state" 2>/dev/null || true
+    fi
+    # Manifest rows: the staged-backup filter dropped the
+    # xray-latest rows, so re-add them from the PINNED archive's
+    # own manifest (the archive itself is unfiltered). Without
+    # them the restored instance is unowned and a later retire
+    # refuses it as foreign. A pinned manifest with no such rows
+    # (the backup predates the rows) restores nothing here.
+    [[ -n "$_pinned" && -f "$_pinned" && ! -L "$_pinned" ]] || return 1
+    _mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
+    _mfwork=$(mktemp -d /tmp/A-Box-xl-manifest.XXXXXX) || return 1
+    chmod 700 -- "$_mfwork" 2>/dev/null || { rm -rf -- "$_mfwork"; return 1; }
+    if ! tar --no-same-owner -xzf "$_pinned" -C "$_mfwork" root/etc/ddr/.managed-core-files.tsv 2>/dev/null; then
+        if ! tar --no-same-owner -xzf "$_pinned" -C "$_mfwork" ./root/etc/ddr/.managed-core-files.tsv 2>/dev/null; then
+            rm -rf -- "$_mfwork"; return 1
+        fi
+    fi
+    _pin_mf="$_mfwork/root/etc/ddr/.managed-core-files.tsv"
+    if [[ ! -f "$_pin_mf" || -L "$_pin_mf" ]] || [[ "$(stat -c %s "$_pin_mf" 2>/dev/null || echo 99999999)" -gt 4194304 ]]; then
+        rm -rf -- "$_mfwork"; return 1
+    fi
+    _mrows=$(awk -F'\t' '$2 == "xray-latest"' "$_pin_mf" 2>/dev/null || true)
+    if [[ -n "$_mrows" ]]; then
+        _mfdir=$(dirname -- "$_mf")
+        [[ -d "$_mfdir" && ! -L "$_mfdir" ]] || { rm -rf -- "$_mfwork"; return 1; }
+        _mftmp=$(mktemp "$_mfdir/.managed-core-files.xl-restore.XXXXXX" 2>/dev/null) || { rm -rf -- "$_mfwork"; return 1; }
+        if [[ -f "$_mf" && ! -L "$_mf" ]]; then
+            cp -a -- "$_mf" "$_mftmp" 2>/dev/null || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+        else
+            [[ ! -e "$_mf" && ! -L "$_mf" ]] || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+            : > "$_mftmp" || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+        fi
+        while IFS= read -r _row || [[ -n "$_row" ]]; do
+            [[ -n "$_row" ]] || continue
+            grep -Fxq -- "$_row" "$_mftmp" 2>/dev/null || printf '%s\n' "$_row" >> "$_mftmp" || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+        done <<< "$_mrows"
+        chmod 600 -- "$_mftmp" 2>/dev/null || true
+        chown root:root -- "$_mftmp" 2>/dev/null || true
+        mv -f -- "$_mftmp" "$_mf" 2>/dev/null || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+    fi
+    rm -rf -- "$_mfwork"
+    if [[ "$_active" == 1 ]]; then
+        # Restart only when the service ran before retire. The
+        # enablement comes from the pinned service state (the
+        # retire snapshot carries no .wants link); a disabled
+        # service is started but not re-enabled.
+        _enabled=$(tar -xzOf "$_pinned" meta/services.state 2>/dev/null | awk -F'|' '$1 == "xray-latest" {print $3; exit}' || true)
+        if [[ "$_enabled" == enabled || "$_enabled" == enabled-runtime || "$_enabled" == indirect ]]; then
+            if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+                systemctl enable xray-latest >/dev/null 2>&1 || return 1
+            elif command -v rc-update >/dev/null 2>&1; then
+                rc-update add xray-latest default >/dev/null 2>&1 || return 1
+            fi
+        fi
+        if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+            systemctl start xray-latest >/dev/null 2>&1 || return 1
+        elif command -v rc-service >/dev/null 2>&1; then
+            rc-service xray-latest start >/dev/null 2>&1 9>&- 10>&- || return 1
+        else
+            return 1
+        fi
+        [[ "$(service_active_state_value xray-latest 2>/dev/null || printf 'unknown')" == '1' ]] || return 1
+    fi
+    printf 'stage: xl-retire-restored\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    return 0
+}
+
 deployment_transaction_rollback_inner() {
     # F3 A2: a serial retry runs with ACTIVE already cleared by the
     # first attempt; RESUMING (established by
@@ -5371,6 +5560,7 @@ deployment_transaction_rollback_inner() {
         ABOX_DEPLOY_TX_BEGUN=0
         ABOX_DEPLOY_TX_FW_PRECLEANED=0
         ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
+        _tx_clear_xl_retire_registration
         standalone_preserve_cleanup
         return 0
     fi
@@ -5511,6 +5701,17 @@ deployment_transaction_rollback_inner() {
         fi
     fi
     printf 'stage: restored\n' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
+    # Q4-1: the backup restore above strips legacy content from the
+    # staged backup, so a legacy instance retired inside this
+    # transaction comes back here, from its registered retire
+    # snapshot. A failure refuses the rollback with the bundle
+    # retained (the pre-deploy state is not fully restored).
+    if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
+        msg "${RED}[!] Rollback restored the backup, but the retired xray-latest instance could not be restored from its retire snapshot. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
+        _rollback_record_abort 'xl-retire-restore' 1
+        rollback_restart_services_from_backup "$_pinned_archive" 1 || true
+        return 1
+    fi
     if [[ -n "$tx_tmp" ]]; then
         rm -rf -- "$tx_tmp" || { msg "${RED}[!] Prior state restored, but transaction staging cleanup failed: $tx_tmp${NC}" >&2; _rollback_record_abort 'tx-tmp-cleanup' 1; return 1; }
     fi
@@ -5551,6 +5752,7 @@ deployment_transaction_rollback_inner() {
     # Carbon H-11(4): a deploy that reached rollback may have left a
     # preserve snapshot behind; reap it now that the pre-operation
     # state is restored (diagnostics copy first, then remove).
+    _tx_clear_xl_retire_registration
     standalone_preserve_cleanup
     printf '%s\n' 'rollback: complete' >> "${ABOX_DEPLOY_ROLLBACK_STATE_FILE:-/run/A-Box-deploy-rollback-state}" 2>/dev/null || true
     return 0
@@ -5700,6 +5902,10 @@ begin_deployment_transaction() {
     ABOX_DEPLOY_TX_RESUMING=0
     ABOX_DEPLOY_TX_MUTATED=0
     ABOX_DEPLOY_TX_BEGUN=0
+    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=''
+    ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT=''
+    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE=''
+    ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE=''
     ABOX_DEPLOY_TX_FW_PRECLEANED=0
     ABOX_DEPLOY_TX_FW_PRECLEANED_RULES=-1
     ABOX_TX_TERMINATE_PENDING_SIG=''
@@ -5801,6 +6007,7 @@ preserve_uninstall_transaction_backup() {
 commit_deployment_transaction() {
     local tx_ephemeral_dir="${ABOX_DEPLOY_TX_EPHEMERAL_DIR:-}"
     _tx_clear_services_state_snapshot
+    _tx_clear_xl_retire_registration
     ABOX_DEPLOY_TX_ACTIVE=0
     ABOX_DEPLOY_TX_TARGETS=''
     ABOX_DEPLOY_TX_REASON=''

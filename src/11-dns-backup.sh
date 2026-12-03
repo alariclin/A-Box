@@ -5301,14 +5301,92 @@ capture_abox_iptables_snapshot() {
         return 1
     fi
     extract_abox_iptables_rules "$all" all > "$out" || { rm -f "$all"; return 1; }
+    # Q3-1: anchor each owned rule to its live neighbours at capture
+    # time, so a later restore can put a DROP back before a wide
+    # foreign ACCEPT added after the snapshot (which the old
+    # append-at-end restore left shadowed). The anchors ride as `#`
+    # comment lines, so extract_abox_iptables_rules and every other
+    # snapshot consumer keep ignoring them; a snapshot without
+    # anchors restores exactly as before. Anchor computation must
+    # never fail the capture: any failure keeps the anchor-less
+    # snapshot. The python step reads the FULL save ($all) for
+    # neighbour order and the extracted file ($out) for the owned
+    # set; predecessor = the immediately preceding live rule (or
+    # HEAD when the owned rule led its chain), successor = the next
+    # FOREIGN live rule after it (owned neighbours are the same
+    # block, not bounds). Rule texts are base64 (no spaces) so the
+    # anchor line stays field-parseable.
+    local _anchored=''
+    if _anchored=$(mktemp 2>/dev/null) && python3 -I - "$all" "$out" > "$_anchored" 2>/dev/null <<'PY_ABOX_ANCHOR' && [[ -s "$_anchored" ]]; then
+import base64, re, sys
+full_path, ext_path = sys.argv[1], sys.argv[2]
+tmp_re = re.compile(r':A-Box-tmp-[0-9]+-[0-9]+')
+def strip(line):
+    return tmp_re.sub('', line)
+def b64(s):
+    return base64.b64encode(s.encode()).decode()
+live = {}
+table = ''
+for raw in open(full_path, errors='replace'):
+    line = raw.rstrip('\n').rstrip('\r')
+    if line.startswith('*'):
+        table = line[1:]
+    elif line == 'COMMIT':
+        table = ''
+    elif line.startswith('-A '):
+        chain = line[3:].split(' ', 1)[0]
+        live.setdefault((table, chain), []).append(strip(line))
+ext_lines = open(ext_path, errors='replace').read().splitlines()
+owned = set([ln for ln in ext_lines if ln.startswith('-A ')])
+used = {}
+table = ''
+out = []
+for line in ext_lines:
+    if line.startswith('*'):
+        table = line[1:]
+        out.append(line)
+    elif line == 'COMMIT':
+        table = ''
+        out.append(line)
+    elif line.startswith('-A '):
+        chain = line[3:].split(' ', 1)[0]
+        key = (table, chain)
+        rules = live.get(key, [])
+        start = used.get(key, 0)
+        idx = -1
+        for j in range(start, len(rules)):
+            if rules[j] == line:
+                idx = j
+                break
+        if idx >= 0:
+            used[key] = idx + 1
+            pred = b64(rules[idx - 1]) if idx > 0 else 'HEAD'
+            succ = '-'
+            for j in range(idx + 1, len(rules)):
+                if rules[j] not in owned:
+                    succ = b64(rules[j])
+                    break
+            out.append('# ABOX-ANCHOR %s %s %s %s %s' % (table, chain, b64(line), pred, succ))
+        out.append(line)
+    else:
+        out.append(line)
+sys.stdout.write('\n'.join(out) + ('\n' if out else ''))
+PY_ABOX_ANCHOR
+        mv -f -- "$_anchored" "$out" 2>/dev/null || rm -f -- "$_anchored"
+    else
+        rm -f -- "${_anchored:-}" 2>/dev/null || true
+    fi
     rm -f "$all"
+    return 0
 }
 
 restore_abox_iptables_snapshot() {
     local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
     local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
+    local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -5345,6 +5423,27 @@ restore_abox_iptables_snapshot() {
                     ;;
             esac
         done < "$tmp"
+        # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
+        # (extract drops `#` lines, so they are not in $tmp). Key is
+        # table|chain|base64(rule); value is "<pred> <succ>".
+        # A pending anchor attaches to the next -A line; a table
+        # header or COMMIT clears it. A snapshot without anchors
+        # leaves the map empty and restores exactly as before.
+        _a_pend_pred=''; _a_pend_succ=''; _a_b64=''
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            case "$_line" in
+                \#\ ABOX-ANCHOR\ *)
+                    read -r _ _a_dummy _a_table _a_chain _a_b64 _a_pend_pred _a_pend_succ <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; }
+                    ;;
+                -A\ *)
+                    if [[ -n "$_a_pend_pred" && -n "$_a_pend_succ" && -n "$_a_b64" ]]; then
+                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ"
+                    fi
+                    _a_pend_pred=''; _a_pend_succ=''; _a_b64=''
+                    ;;
+                *) _a_pend_pred=''; _a_pend_succ=''; _a_b64='' ;;
+            esac
+        done < "$snapshot"
         for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
             _pair="${_snap_tables[$_i]}|${_snap_chains[$_i]}"
             _seen=0
@@ -5369,6 +5468,52 @@ restore_abox_iptables_snapshot() {
                     if [[ "${_live[$_j]}" == "$_line" ]]; then _pos="$_j"; _found=1; break; fi
                 done
                 (( _found == 1 )) && continue
+                # Q3-1: anchor-first positioning. The capture-time
+                # neighbours bound the snapshot position: insert
+                # right after a live predecessor anchor, or right
+                # before a live foreign-successor anchor. That
+                # reproduces the captured order against foreign
+                # rules added later -- a DROP lands before a wide
+                # ACCEPT that arrived after the snapshot instead of
+                # being appended behind it and shadowed. Two guards:
+                # a HEAD predecessor only ever places a DROP at
+                # chain position 1 (a DROP first is fail-closed; an
+                # ACCEPT there would be the FW-01 bypass, so an
+                # ACCEPT with a HEAD predecessor falls through to
+                # the successor/owned logic below); and an anchor
+                # whose rule is no longer live, or undecodable, or
+                # missing (old snapshot, no base64) falls through
+                # to the existing owned-anchor logic, then append.
+                # A predecessor anchor only moves _pos, so the
+                # existing _pos branch below does the insert; a
+                # HEAD/successor placement sets _ins/_at directly.
+                _anch_placed=0; _anch_pred_hit=0
+                if command -v base64 >/dev/null 2>&1; then
+                    _anch_b64=$(printf '%s' "$_line" | base64 2>/dev/null | tr -d '\n' || true)
+                    _anch_val="${_anch["$_table|$_chain|$_anch_b64"]:-}"
+                    if [[ -n "$_anch_val" ]]; then
+                        _anch_pred="${_anch_val%% *}"; _anch_succ="${_anch_val##* }"
+                        if [[ "$_anch_pred" != '-' && "$_anch_pred" != 'HEAD' ]]; then
+                            _anch_dec=$(printf '%s' "$_anch_pred" | base64 -d 2>/dev/null || true)
+                            if [[ -n "$_anch_dec" ]]; then
+                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then _pos="$_j"; _anch_pred_hit=1; break; fi
+                                done
+                            fi
+                        elif [[ "$_anch_pred" == 'HEAD' && ( "$_line" == *' -j DROP' || "$_line" == *' -j DROP '* ) ]]; then
+                            _ins=1; _at=0; _anch_placed=1
+                        fi
+                        if (( _anch_placed == 0 && _anch_pred_hit == 0 )) && [[ "$_anch_succ" != '-' ]]; then
+                            _anch_dec=$(printf '%s' "$_anch_succ" | base64 -d 2>/dev/null || true)
+                            if [[ -n "$_anch_dec" ]]; then
+                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then _ins=$(( _j + 1 )); _at="$_j"; _anch_placed=1; break; fi
+                                done
+                            fi
+                        fi
+                    fi
+                fi
+                if (( _anch_placed == 0 )); then
                 # Audit 20261203 FW-01: the snapshot holds only OWNED
                 # rules, so it cannot anchor a foreign rule. The old
                 # code inserted a rule with no live owned predecessor
@@ -5396,6 +5541,7 @@ restore_abox_iptables_snapshot() {
                     _ins=$(( _follow + 1 )); _at="$_follow"
                 else
                     _ins=$(( ${#_live[@]} + 1 )); _at=${#_live[@]}
+                fi
                 fi
                 _rest="${_line#-A }"
                 _args="${_rest#* }"

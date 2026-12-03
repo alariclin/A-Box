@@ -4897,6 +4897,21 @@ _xl_legacy_adopt() {
     # then delete only the legacy state file, last. The adopted
     # instance's rows are field-2 == xray and stay untouched.
     _xl_legacy_drop_manifest_rows || { msg "${RED}[!] Takeover adoption failed: could not drop stale xray-latest manifest rows.${NC}" >&2; return 1; }
+    # Q4-1: when a deployment transaction is active, capture the
+    # state file's exact bytes BEFORE deleting it, and register
+    # them: a later rollback re-creates the file (the manifest rows
+    # come back from the pinned backup in the same step). Without
+    # the file the re-detect after a rollback reports 'unknown' and
+    # every later deploy refuses the instance as unclassifiable.
+    # A capture failure fails the adoption closed: deleting the
+    # file with no rollback copy would strand the instance.
+    local _xl_adopt_tmp=''
+    if [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 && -n "${ABOX_DEPLOY_TX_ID:-}" ]]; then
+        _xl_adopt_tmp=$(mktemp "${ABOX_DIR:-/etc/ddr}/.abox-tx-xl-adopt.XXXXXX" 2>/dev/null) || { msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
+        cp -a -- "$_state" "$_xl_adopt_tmp" 2>/dev/null || { rm -f -- "$_xl_adopt_tmp"; msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
+        chmod 600 -- "$_xl_adopt_tmp" 2>/dev/null || true
+        _xl_legacy_tx_register_retire '' 0 "$_xl_adopt_tmp"
+    fi
     rm -f -- "$_state" || { msg "${RED}[!] Takeover adoption failed: could not remove the legacy state file.${NC}" >&2; return 1; }
     # Re-detect: must now report none.
     _m2=$(xray_latest_legacy_detect 2>/dev/null); _r2=$?
@@ -4905,6 +4920,46 @@ _xl_legacy_adopt() {
         return 1
     fi
     msg "${GREEN}$(tprintf legacy_xl_adopted "$_ver")${NC}" >&2
+    return 0
+}
+
+_xl_legacy_tx_register_retire() {
+    # Q4-1: register a legacy retire in the deployment transaction
+    # so a later rollback can restore the instance from its retire
+    # snapshot (the pre-deployment backup cannot: the rollback
+    # restore strips legacy content from the staged backup). $1 =
+    # retire snapshot path (empty for adopt-only), $2 = 1 when the
+    # legacy service was active before retire, $3 = adopt
+    # state-content file (empty unless adopt). No active
+    # transaction: no-op -- standalone retires (traffic monitor,
+    # landing deploys) keep the snapshot tarball + printed path as
+    # their recovery. Registration marks the transaction MUTATED:
+    # the retire is a destructive change, so a failure after this
+    # point must take the full rollback path, never the unmutated
+    # no-op branch. The durable record (same dir as the tx backup,
+    # keyed by tx id) lets a cross-process serial retry recover the
+    # registration; the in-memory globals are the same-process
+    # path. Best-effort: a failed durable write never fails the
+    # retire -- the in-memory registration still covers the
+    # same-process rollback.
+    [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
+    [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
+    ABOX_DEPLOY_TX_MUTATED=1
+    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
+    if [[ -n "${1:-}" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$1"; fi
+    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="${2:-0}"
+    if [[ -n "${3:-}" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$3"; fi
+    local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
+    local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
+    _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 0
+    {
+        printf 'snapshot=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
+        printf 'active=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
+        printf 'adopt_state=%s\n' "${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
+    } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 0; }
+    chmod 600 -- "$_tmp" 2>/dev/null || true
+    chown root:root -- "$_tmp" 2>/dev/null || true
+    mv -f -- "$_tmp" "$_f" 2>/dev/null || rm -f -- "$_tmp"
     return 0
 }
 
@@ -5045,6 +5100,16 @@ _xl_legacy_retire_coexist() {
         tar -czf "$_snapfile" -- "${_snap_paths[@]}" 2>/dev/null || { msg "${RED}[!] Could not snapshot the xray-latest instance; refusing to retire.${NC}" >&2; return 1; }
         chmod 600 "$_snapfile" 2>/dev/null || true
     fi
+    # Q4-1: register the snapshot in the deployment transaction
+    # BEFORE stopping or deleting anything, with the service's
+    # pre-retire active state (read here, while it still runs): a
+    # later rollback restores the instance from this snapshot.
+    # Registration also marks the transaction mutated, so a retire
+    # that fails after this point takes the full rollback path.
+    local _xl_active_before=0 _xl_state_before=''
+    _xl_state_before=$(service_active_state_value xray-latest 2>/dev/null || printf 'unknown')
+    [[ "$_xl_state_before" == '1' ]] && _xl_active_before=1
+    _xl_legacy_tx_register_retire "${_snapfile:-}" "$_xl_active_before" ''
     # 4. Stop the service and verify it stopped; on failure delete nothing.
     # R15-02: the stop return code AND an explicit state query are BOTH
     # required. A failed stop is a refusal (the old `|| true` discarded
@@ -5340,9 +5405,6 @@ restore_filter_legacy_xray_latest() {
 
 deploy_xray() {
     local MODE_IN=$1 KEYPAIR
-    # C2 (Q8): handle any retired xray-latest instance before any
-    # backup or modification. Aborts the deploy until it is handled.
-    xray_latest_legacy_retire || return 1
     clear; msg "${BOLD}${GREEN}$(tprintf deploy_xray_title "$MODE_IN")${NC}"
     init_system_environment
     load_optional_abox_env_or_die
@@ -5363,6 +5425,17 @@ deploy_xray() {
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
     if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    # Q4-1: the legacy retire runs INSIDE the transaction, right
+    # after begin took the pre-deployment backup. The retire
+    # registers its snapshot in the transaction, so a later commit
+    # failure rolls the legacy instance back; retiring before begin
+    # left the backup without the legacy files, and the rollback
+    # restore strips legacy content from the staged backup, so the
+    # instance was unrecoverable. The retire stays here, not later:
+    # a coexist retire stops the legacy service to free its ports,
+    # and a later stop would break the commit-time restart and
+    # health gate on a port clash.
+    xray_latest_legacy_retire || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     # N-2 follow-up (2026-12-02): the clean block below deletes live
     # owned firewall rules before the wizard prompts; set the flag
     # first so a prompt abort can restore them. The count is the

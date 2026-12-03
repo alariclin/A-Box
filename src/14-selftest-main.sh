@@ -4788,6 +4788,10 @@ PY_F05_TPUB
     # Hy2: begin_deployment_transaction takes the pre-deployment backup
     # (auto_backup_silent inside it) before build_hysteria_config writes.
     g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Q4-1: the legacy retire must run INSIDE the xray deployment
+    # transaction (after begin), so a commit failure can roll the
+    # legacy instance back from its registered retire snapshot.
+    g2_ordered_in_func deploy_xray 'begin_deployment_transaction' 'xray_latest_legacy_retire' || { echo 'FAIL: Q4-1 deploy_xray must retire xray-latest after begin_deployment_transaction'; failures=$((failures + 1)); }
     # D-leg (VLESS native encryption, opt-in): the ENC config writer
     # must restore the abox-xray read permission after installing a
     # root:root 600 config, or the service cannot start (permission

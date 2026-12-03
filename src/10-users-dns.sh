@@ -2148,8 +2148,17 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
                 # forever only blocks src/06 from using the desired
                 # file / backups as recovery sources. Drop it as moot.
                 1)
+                    # Audit 20261203 UD-11 (re-review): the snapshot
+                    # test below cannot distinguish "registry parses
+                    # and has no snapshot" from "registry does not
+                    # parse at all" -- a malformed registry made jq
+                    # fail, and the `! jq` test then deleted the todo
+                    # as moot while a rebuild might still be pending.
+                    # Prove the registry parses first; a malformed
+                    # registry keeps the todo (return 1).
+                    if ! jq -e . "$_reg" >/dev/null 2>&1; then return 1; fi
                     if ! jq -e '.inbound_snapshot | type == "object"' "$_reg" >/dev/null 2>&1; then
-                        rm -f -- "$_todo"; return 0
+                        rm -f -- "$_todo" || return 1; return 0
                     fi
                     return 1 ;;
                 *) return 1 ;;

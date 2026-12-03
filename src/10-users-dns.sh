@@ -438,9 +438,27 @@ users_valid_name() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$ ]]; }
 #   If the home is occupied, or the file carries no readable identity,
 #   the write fails closed — the existing file is never overwritten.
 users_reg_write() {
+    # Audit 20261203 UD-05: the O2-04 registry lock was taken only by
+    # users_reg_merge_fresh. This primitive -- used by users_apply_reg,
+    # users_guard_eval and users_sync -- wrote with no lock at all, so
+    # a guard write landing between a merge's read and publish silently
+    # overwrote the merge result. Every write now takes the same
+    # per-registry lock, fail-fast (wait 0): waiting out a merge and
+    # then writing would still land the stale read over the fresh
+    # merge result. Re-entrant: when the caller already holds this
+    # registry's lock (the merge path), acquire is a no-op and this
+    # function releases nothing on return.
     local core="$1" tag="$2" content="$3" dest='' ec='' et='' home=''
+    local _reg_write_locked=0 _reg_write_caller_trap=''
     case "$core" in xray|sing-box|hy2) ;; *) return 1 ;; esac
     dest=$(users_reg_file "$core" "$tag") || return 1
+    mkdir_private "$(dirname -- "$dest")" 2>/dev/null || return 1
+    if [[ "${ABOX_USERS_REG_LOCK_ID:-}" != "$core/$tag" ]]; then
+        users_reg_lock_acquire "$core" "$tag" "$dest" 0 || return 1
+        _reg_write_locked=1
+        _reg_write_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+        trap 'if (( _reg_write_locked == 1 )); then users_reg_lock_release; fi; if [[ -n "${_reg_write_caller_trap:-}" ]]; then eval "$_reg_write_caller_trap"; else trap - RETURN; fi; true' RETURN
+    fi
     if [[ -L "$dest" ]]; then
         msg "${RED}[!] $(tprintf users_reg_write_symlink_refused "$dest")${NC}" >&2
         return 1
@@ -1036,19 +1054,28 @@ users_hy2_read_users() {
     if [[ "$type" == 'userpass' ]]; then
         # Indent-relative: userpass at any indent, entries at +2.
         out=$(printf '%s\n' "$block" | awk '
-            u == "" && /^[[:space:]]*userpass:/{match($0, /^ */); u=RLENGTH; next}
+            u == "" && /^[[:space:]]*userpass:/{match($0, /^ */); u=RLENGTH; eind=0; next}
             u != "" && /^[[:space:]]*$/ { if (bs) print "B"; next }
             u != "" && /^[[:space:]]*#/ && !bs { next }
             u != "" {
                 match($0, /^ */); ind=RLENGTH
                 if (ind <= u) exit
-                if (bs && ind != u + 2) {
+                # Audit 20261203 UD-14: entries were accepted ONLY at
+                # exactly (userpass indent + 2), so a legal 4-space
+                # config (userpass at 4, entries at 8) yielded zero
+                # users. YAML permits any consistent deeper indent:
+                # the FIRST entry fixes the entry indent (eind), and
+                # entries -- and block-scalar bodies relative to them
+                # -- are judged against it. 2-space configs keep
+                # eind == u + 2, so their behaviour is unchanged.
+                if (bs && ind != eind) {
                     if (!bind) bind=ind
                     line=substr($0, bind+1); sub(/\r$/, "", line)
                     printf "B%s\n", line
                     next
                 }
-                if (ind != u + 2) next
+                if (eind == 0) eind=ind
+                if (ind != eind) next
                 bs=0; bind=0
                 line=$0; sub(/^ */, "", line)
                 sq=sprintf("%c", 39)
@@ -1238,7 +1265,12 @@ users_reg_lock_file() {
     printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
 }
 users_reg_lock_acquire() {
-    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
+    # $4 (optional): flock wait in seconds, default 30. Callers that
+    # cannot re-read after waiting -- users_reg_write, which would
+    # otherwise land a stale read over a merge that finished while it
+    # waited -- pass 0 (fail fast, Audit 20261203 UD-05).
+    local core="$1" tag="$2" regfile="$3" _wait="${4:-30}" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=30
     [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
     # Re-entrant: already holding this registry's lock.
     [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
@@ -1330,7 +1362,7 @@ users_reg_lock_acquire() {
     else
         exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
     fi
-    flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    flock -w "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
     ABOX_USERS_REG_LOCK_ID="$core/$tag"
     return 0
 }
@@ -1390,6 +1422,32 @@ users_reg_merge_fresh() {
         def claim($fresh; $u):
             ([$fresh[] | select(.name == $u.name)] | .[0])
             // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
+        # Audit 20261203 UD-03: claim() was evaluated independently
+        # per registry user, so two registry users could claim the
+        # SAME fresh row -- A by name, B by login -- and both ended
+        # up with one credential. Claims are now computed in two
+        # passes over the registry users with a shared used-set: the
+        # name pass first (name wins regardless of registry order),
+        # then the login pass over the still-unclaimed fresh rows.
+        # A fresh row claimed by one registry user is never claimed
+        # by another; the loser keeps its own stored secret.
+        def claim_name($fresh; $u):
+            ([$fresh[] | select(.name == $u.name)] | .[0]);
+        def claim_login($fresh; $u):
+            ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
+        def claims_unique($fresh; $users):
+            (reduce $users[] as $u ({claims: [], used: []};
+                (claim_name($fresh - .used; $u)) as $c
+                | .claims += [{u: $u, c: $c}]
+                | if $c != null then .used += [$c] else . end
+            )) as $nc
+            | (reduce $nc.claims[] as $e ({claims: [], used: $nc.used};
+                if $e.c != null then .claims += [$e]
+                else (claim_login($fresh - .used; $e.u)) as $c
+                     | .claims += [{u: $e.u, c: $c}]
+                     | if $c != null then .used += [$c] else . end
+                end
+            ) | .claims);
         . as $r | ($s[0].users // []) as $fresh
         # G-N11 (audit-20261201): claim() scans $fresh once per
         # registry user, and the append branch below re-ran it for
@@ -1400,7 +1458,7 @@ users_reg_merge_fresh() {
         # O(R x F). Claim results are compared by value (.c == $f):
         # claim returns the fresh object itself, so equality holds
         # exactly when the fresh user was claimed.
-        | ([$r.users[] | {u: ., c: (claim($fresh; .))}]) as $claims
+        | (claims_unique($fresh; $r.users)) as $claims
         | .users = (
             [$claims[] | .u as $u | .c as $nm
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
@@ -1409,6 +1467,25 @@ users_reg_merge_fresh() {
              # stale mode (the header comment already promises this
              # field updates in place).
              | if $m != null then ((if ($m.password_only // false) then $u elif (.login // "") != "" then $u elif ($m.login // "") == "" then $u else $u + {login: $m.login} end) + (if ($m.password_only // false) then {} else {flow: ($m.flow // ""), alterId: ($m.alterId // 0)} end) + {password_only: ($m.password_only // false)})
+               # Audit 20261203 UD-04: a password_only fresh row is
+               # the single shared password of the live inbound
+               # (synthesized {name:"main"} in Hy2 password mode).
+               # It must never overwrite the stored secret of a
+               # DISABLED registry user: in the confirmed case the
+               # disabled main credential was replaced with another
+               # enabled users password, and re-enabling main then
+               # shared one password across two accounts. A disabled
+               # user keeps its own credential untouched.
+               elif $nm != null and (($nm.password_only // false) and ($u.disabled // false)) then $u
+               # Audit 20261203 UD-03 (continued): the claim must not
+               # hand one live credential to two registry accounts.
+               # When another registry user already holds the exact
+               # (login, secret) pair the claim would assign, the
+               # credential update is skipped and this user keeps its
+               # own stored credential; the fresh row stays claimed
+               # (so it is not appended as a duplicate account) but
+               # no second account is pointed at the same credential.
+               elif $nm != null and ([$r.users[] | select(.name != $u.name and ((.login // .name) == ($nm.login // $nm.name)) and (.secret == $nm.secret))] | length > 0) then $u
                elif $nm != null then $u + {secret: $nm.secret, uuid: ($nm.uuid // ""), flow: ($nm.flow // ""), alterId: ($nm.alterId // 0), login: ($nm.login // $nm.name), password_only: ($nm.password_only // false)}
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
@@ -1421,7 +1498,22 @@ users_reg_merge_fresh() {
                 | {used: ($used + [$c]), out: (.out + [$f + (if ($f.email // "") == ($r.tag + "/" + $f.name) then {name: $c, email: ($r.tag + "/" + $c)} else {name: $c} end)])}
               ) | .out)
           )
-        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret else .server_secret end)
+        # Audit 20261203 UD-02: "fresh wins when non-empty" kept a
+        # stale multi-user server_secret when the inbound was rebuilt
+        # in single-password mode: fresh then carries no server
+        # secret at all (adopt reads it only for clients-form), so
+        # the old key survived and users_sync rewrote the inbound
+        # back to multi-user with it. When fresh is a single-password
+        # form (at least one user, all password_only) and carries no
+        # server secret, the registry key is cleared, not kept.
+        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret
+            elif (($fresh | length) > 0 and ([$fresh[] | select((.password_only // false) | not)] | length) == 0) then ""
+            else .server_secret end)
+        # Audit 20261203 UD-06: the merge never updated .protocol,
+        # so a tag reused for a different protocol kept the stale
+        # one and users_sync rewrote the inbound under the wrong
+        # protocol branch. Fresh wins when it names a protocol.
+        | .protocol = (if ($s[0].protocol // "") != "" then $s[0].protocol else .protocol end)
     ' "$regfile" 2>/dev/null) || return 1
     [[ -n "$merged" ]] || return 1
     users_reg_write "$core" "$tag" "$merged"
@@ -1662,7 +1754,9 @@ users_reg_ensure() {
 # it on success. While it exists, src/06 refuses the stale desired
 # file and any backup as a recovery source, so a crash between commit
 # and cleanup cannot resurrect the deleted inbound.
-# Kinds: inbound-removed, inbound-rebuilt, hy2-deny.
+# Kinds: inbound-removed, inbound-rebuilt, hy2-deny, user-removed
+# (Audit 20261203 UD-08: a single-user revocation that leaves the
+# inbound standing).
 # Return codes: users_sync returns 0 when the commit landed and the
 # cleanup is done or durably recorded (degraded success); 3 when the
 # commit landed but the cleanup could neither be recorded nor
@@ -1679,8 +1773,15 @@ _users_cleanup_todo_write() { # $1=core $2=tag $3=proto $4=kind $5=config-sha $6
     local _todo='' _tmp=''
     _todo=$(_users_cleanup_todo_path "$1" "$2") || return 1
     [[ "$5" =~ ^[0-9a-f]{64}$ ]] || return 1
-    case "$4" in inbound-removed|hy2-deny|inbound-rebuilt) ;; *) return 1 ;; esac
+    case "$4" in inbound-removed|hy2-deny|inbound-rebuilt|user-removed) ;; *) return 1 ;; esac
     [[ -n "$6" ]] || return 1
+    # Audit 20261203 UD-10: when a directory squats at the todo path,
+    # plain `mv` moves the temp file INTO the directory and reports
+    # success, so the caller believes the cleanup is durably recorded
+    # while no todo file exists and no step ever runs. Refuse a
+    # non-regular destination (same R10-06 lesson as
+    # users_reg_write_path).
+    if [[ -d "$_todo" || -L "$_todo" ]]; then return 1; fi
     _tmp=$(mktemp "${_todo}.tmp.XXXXXX" 2>/dev/null) || return 1
     # G7a-05 (audit-20261201): a single todo slot must never silently
     # discard unfinished work. A sync that writes a new todo before
@@ -1749,6 +1850,33 @@ _users_sync_removal_cleanup_needed() {
     _stem=$(users_link_stem "$_core" "$_tag" 2>/dev/null || printf '%s' "$_tag")
     _link="${ABOX_DIR:-/etc/ddr}/standalone-links.d/${_stem}.link"
     [[ -e "$_link" ]] && return 0
+    return 1
+}
+
+# Audit 20261203 UD-12: after a rebuild lands and its snapshot is
+# deleted (post-commit), a retry sync replanned NO cleanup:
+# sb_will_rebuild needs the snapshot, and the already-gone path needs
+# it too, so the retry returned 0 and the guard cleared .sync-pending
+# with the rebuild cleanup still owed. The rebuild cleanup is still
+# owed when the tag is live but the desired file still lacks the tag
+# (publish-desired never ran) or the protocol port var is empty
+# (restore-env-port never ran). rc 0 = owed, 1 = not owed / unverifiable.
+# Note the deliberate narrowness vs _users_sync_rebuild_cleanup_needed:
+# a plain user change leaves the tag present in desired (only the user
+# list differs), so it does NOT replan a rebuild cleanup here.
+_users_sync_rebuild_cleanup_still_owed() {
+    local _core="$1" _tag="$2" _proto="$3" _var='' _val='' _des=''
+    _users_live_inbound_exists "$_core" "$_tag" >/dev/null 2>&1 || return 1
+    if [[ "$_core" == 'xray' ]]; then
+        _des=$(_xrc_desired_config_path 2>/dev/null || true)
+        if [[ -z "$_des" || ! -f "$_des" ]]; then return 0; fi
+        if _removed_tags_absent_from_config "$_des" "$_tag" 2>/dev/null; then return 0; fi
+    fi
+    _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
+    if [[ -n "$_var" ]]; then
+        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        [[ -z "$_val" ]] && return 0
+    fi
     return 1
 }
 
@@ -1889,7 +2017,12 @@ _users_sync_hy2_still_denied() {
         [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
         _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
         [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
-        if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 1; fi
+        # Audit 20261203 UD-09: the old query summed users over ALL
+        # hysteria2 inbounds, ignoring $_tag, so a denied target
+        # looked usable whenever a sibling inbound had users, and
+        # its hy2-deny todo was dropped as moot. Scope the count to
+        # this tag's inbound only.
+        if printf '%s' "$_stripped" | jq -e --arg t "$_tag" '[.inbounds[]? | select(.type == "hysteria2" and .tag == $t) | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 1; fi
         return 0
     fi
     return 1
@@ -1957,7 +2090,7 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
     _kind=$(printf '%s' "$_tj" | jq -r '.kind // ""' 2>/dev/null)
     _proto=$(printf '%s' "$_tj" | jq -r '.proto // ""' 2>/dev/null)
     _steps=$(printf '%s' "$_tj" | jq -r '.steps // [] | join(",")' 2>/dev/null)
-    case "$_kind" in inbound-removed|hy2-deny|inbound-rebuilt) ;; *) return 2 ;; esac
+    case "$_kind" in inbound-removed|hy2-deny|inbound-rebuilt|user-removed) ;; *) return 2 ;; esac
     [[ -n "$_steps" ]] || return 2
     # Registry gone (the formal delete path took over) -> moot; the
     # formal path owns the tail now.
@@ -1968,7 +2101,13 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
     # Re-derive the premise from the CURRENT committed config; a tag
     # that is live again (re-enable raced ahead) makes a removal todo
     # moot, and usable Hy2 credentials again make a deny todo moot.
+    # Audit 20261203 UD-08: user-removed has no premise to re-derive
+    # -- its steps (publish-desired, refresh-subscription) are
+    # derived from the CURRENT config, so they are correct whether
+    # the revoked user stayed revoked or was re-added since; run
+    # them unconditionally below.
     case "$_kind" in
+        user-removed) : ;;
         inbound-removed)
             _users_live_inbound_exists "$_core" "$_tag" || _rc=$?
             case "$_rc" in
@@ -1999,7 +2138,20 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
                 # of deleting it as moot. (The mirror case,
                 # inbound-removed with the inbound live again, IS moot:
                 # the removal was undone, so nothing is owed.)
-                1) return 1 ;;
+                # Audit 20261203 UD-11: "still pending" is only true
+                # while the rebuild can still be retried, i.e. the
+                # registry still holds the inbound_snapshot the
+                # rebuild would come from. When the snapshot is gone
+                # (a later sync consumed it, or the registry was
+                # restored without it after a rejected commit), no
+                # retry can ever rebuild the tag: keeping the todo
+                # forever only blocks src/06 from using the desired
+                # file / backups as recovery sources. Drop it as moot.
+                1)
+                    if ! jq -e '.inbound_snapshot | type == "object"' "$_reg" >/dev/null 2>&1; then
+                        rm -f -- "$_todo"; return 0
+                    fi
+                    return 1 ;;
                 *) return 1 ;;
             esac
             ;;
@@ -2111,6 +2263,15 @@ users_sync() {
     case "$core" in
         xray)
             xray_ensure_stats "$cfg" "$(users_api_port_of "$core")" >/dev/null 2>&1 || true
+            # Audit 20261203 UD-07: ensure_stats mutates the LIVE
+            # config ($cfg gains stats/api sections), but the rewrite
+            # below read the SYNC-09 snapshot ($_jq_cfg) taken before
+            # it, so the commit silently dropped stats/api and xray
+            # lost StatsService. Re-strip the live config now, so the
+            # rewrite starts from the post-ensure state.
+            if (( _jq_tmp == 1 )); then
+                jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC re-strip after xray_ensure_stats failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; return 1; }
+            fi
             if ! jq --arg t "$tag" --arg proto "$proto" --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --slurpfile snap <(printf '%s' "$sb_snap") '
                 (if $proto == "shadowsocks" and ($users[0] | length) > 0 and $snap[0] != null
                     and ((.inbounds | map(.tag == $t) | any) | not)
@@ -2204,7 +2365,7 @@ users_sync() {
         if [[ "$core" == 'xray' ]]; then _cleanup_steps='publish-desired,sync-env-ports,refresh-subscription,prune-link';
         else _cleanup_steps='sync-env-ports,refresh-subscription,prune-link'; fi
         _cleanup_needed=1
-    elif (( sb_will_rebuild == 1 )); then
+    elif (( sb_will_rebuild == 1 )) || _users_sync_rebuild_cleanup_still_owed "$core" "$tag" "$proto"; then
         if _users_sync_rebuild_cleanup_needed "$core" "$tag" "$proto" "$tmp"; then
             _cleanup_kind='inbound-rebuilt'
             if [[ "$core" == 'xray' ]]; then _cleanup_steps='restore-env-port,publish-desired,refresh-subscription';
@@ -2806,18 +2967,36 @@ users_link_combo() {
             # Mirror the users_link core==hy2 path (H-24(1)): ask the
             # live server config for THIS user's effective credential --
             # "login:secret" as ONE urlencoded string in userpass mode,
-            # the bare server password in password mode. A lookup
-            # failure (no standalone server: a pure sing-box deploy
-            # prunes /etc/hysteria, and its own hysteria2 inbound is
-            # password-only with a display-only name, R1-11-F05) keeps
-            # the historical bare registry secret, so the sing-box link
-            # is byte-identical. The helper honors ABOX_HY2_CONFIG as
-            # its config-path override (fixture hook, same convention
-            # as _wallos_hy2_http01_keeps_80).
+            # the bare server password in password mode.
+            # Audit 20261203 UD-13: that live config must be THIS
+            # core's config. The old code always asked the STANDALONE
+            # server (/etc/hysteria/config.yaml) even for a sing-box
+            # hysteria2 inbound, so in a mixed deployment the sing-box
+            # link carried the standalone server's credential for a
+            # same-named user. For sing-box, read the password from
+            # this tag's own inbound in the live sing-box config
+            # (userpass entry, else the inbound's single password);
+            # only the standalone core still asks the standalone
+            # server. A lookup failure (no standalone server: a pure
+            # sing-box deploy prunes /etc/hysteria, and its own
+            # hysteria2 inbound is password-only with a display-only
+            # name, R1-11-F05) keeps the historical bare registry
+            # secret, so the sing-box link is byte-identical.
             local _hy2_eff='' _hy2_userinfo=''
-            _hy2_eff=$(hy2_effective_password_for_user "$name" 2>/dev/null || true)
-            if [[ -n "$_hy2_eff" ]]; then
+            if [[ "$core" == 'sing-box' ]]; then
+                local _sb_user_pw='' _sb_single_pw=''
+                _sb_user_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" --arg n "$name" '.inbounds[]? | select(.tag == $t) | .users[]? | select(.name == $n) | (.password // "")' 2>/dev/null | head -1)
+                if [[ -n "$_sb_user_pw" ]]; then
+                    _hy2_eff="${name}:${_sb_user_pw}"
+                else
+                    _sb_single_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.password // "")' 2>/dev/null | head -1)
+                    [[ -n "$_sb_single_pw" ]] && _hy2_eff="$_sb_single_pw"
+                fi
+            else
+                _hy2_eff=$(hy2_effective_password_for_user "$name" 2>/dev/null || true)
                 _hy2_eff=${_hy2_eff%__ABOX_TRAILING_NL_KEEP__}
+            fi
+            if [[ -n "$_hy2_eff" ]]; then
                 _hy2_userinfo="$(urlencode "$_hy2_eff")"
             else
                 _hy2_userinfo="$(urlencode "$secret")"
@@ -3695,19 +3874,39 @@ users_hot_remove() {
     # gone, so its before/after diff sees nothing. Record the same
     # post-commit todo here, with the sha of the config just installed;
     # users_sync (or the guard) completes it idempotently.
-    # vless/trojan only lose one client here, never the inbound.
+    # Audit 20261203 UD-08: vless/trojan only lose one client here,
+    # never the inbound -- but the same staleness applies: the xray
+    # desired config still carries the revoked credential, and
+    # xray_config_autorecover can resurrect it. Record a
+    # user-removed todo (publish-desired + refresh-subscription) for
+    # a single-user revocation that leaves the inbound standing;
+    # the same applies to an SS client removal that keeps the inbound.
+    local _hot_sha='' _hot_steps=''
+    _hot_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _hot_sha=''
+    if [[ "$core" == 'xray' ]]; then _hot_steps='publish-desired,refresh-subscription';
+    else _hot_steps='refresh-subscription'; fi
+    if [[ "$proto" == 'vless' || "$proto" == 'trojan' ]]; then
+        if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            _users_cleanup_todo_write "$core" "$tag" "$proto" 'user-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
+        fi
+    fi
     if [[ "$proto" == 'shadowsocks' ]]; then
-        local _hot_jq_rc=0 _hot_sha='' _hot_steps=''
+        local _hot_jq_rc=0
         jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$cfg" >/dev/null 2>&1 || _hot_jq_rc=$?
         # jq -e rc 1 (jq <= 1.6) or 4 (jq >= 1.7) means "no output",
         # i.e. the tag is absent; any other non-zero rc is a read
         # error, not a deletion.
         if [[ "$_hot_jq_rc" == 1 || "$_hot_jq_rc" == 4 ]]; then
-            _hot_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _hot_sha=''
             if [[ "$core" == 'xray' ]]; then _hot_steps='publish-desired,sync-env-ports,refresh-subscription,prune-link';
             else _hot_steps='sync-env-ports,refresh-subscription,prune-link'; fi
             if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
                 _users_cleanup_todo_write "$core" "$tag" "$proto" 'inbound-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
+            fi
+        elif [[ "$_hot_jq_rc" == 0 ]]; then
+            # UD-08: the inbound survives with one fewer client --
+            # same stale-desired hole as vless/trojan above.
+            if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                _users_cleanup_todo_write "$core" "$tag" "$proto" 'user-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
             fi
         fi
     fi

@@ -210,6 +210,7 @@ wallos_install_runtime() {
             # curl when no curl binary exists (mirrors the
             # init_system_environment avoidance).
             local -a _wallos_dnf_pkgs=(dnf-plugins-core ca-certificates jq)
+            local _wallos_dnf_want_swap=0
             if ! command -v curl >/dev/null 2>&1; then
                 # Audit 20261203 G9a-WL-01: the old code installed the
                 # prerequisites with --allowerasing before any prompt,
@@ -220,13 +221,22 @@ wallos_install_runtime() {
                 # the prerequisite install below runs WITHOUT
                 # --allowerasing, so it cannot erase anything at all
                 # (a conflict fails loudly instead of erasing).
+                # Audit 20261203 G9a-WL-01 (re-review): the swap ran
+                # FIRST, so a later prereq failure (e.g. jq
+                # unavailable) left the host already swapped. Install
+                # the non-curl prerequisites first and swap only
+                # after they succeed; a prereq failure now leaves
+                # curl-minimal untouched.
                 if rpm -q curl-minimal >/dev/null 2>&1; then
-                    dnf -y swap curl-minimal curl || return 1
+                    _wallos_dnf_want_swap=1
                 else
                     _wallos_dnf_pkgs+=(curl)
                 fi
             fi
             dnf -y install "${_wallos_dnf_pkgs[@]}" || return 1
+            if (( _wallos_dnf_want_swap == 1 )); then
+                dnf -y swap curl-minimal curl || return 1
+            fi
             case "$os_id" in
                 fedora)
                     if [[ "$(dnf --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)" == '5' ]]; then
@@ -1054,17 +1064,24 @@ wallos_rollback_to_version() {
     mapfile -t _rb_list < <(ls -t "$WALLOS_DIR"/backups/wallos-*.tar.gz 2>/dev/null || true)
     for _rb_cand in "${_rb_list[@]}"; do
         [[ -f "$_rb_cand" && ! -L "$_rb_cand" ]] || continue
+        # Audit 20261203 G9a-WL-04 (re-review): the duplicate-state
+        # count used to run BEFORE the bounded read below, so a
+        # malformed backup with a huge .abox-state forced tar to
+        # decompress past it to finish counting (a gzip stream
+        # cannot seek), stalling rollback. The bounded read rejects
+        # it fast via SIGPIPE, so it runs first; the count runs
+        # only after the size check passes.
+        _rb_state=$(tar -xzOf "$_rb_cand" .abox-state 2>/dev/null | head -c 65537 || true)
+        if (( ${#_rb_state} > 65536 )); then
+            _rb_skipped+="$_rb_cand(oversized-state) "
+            continue
+        fi
         # Audit 20261203 G9a-WL-04: reject duplicate .abox-state
         # members here, not only in wallos_validate_backup: the
         # version read below would otherwise take the FIRST record
         # while the restore extracts the LAST.
         if [[ "$(_wallos_tar_state_member_count "$_rb_cand" 2>/dev/null || true)" != 1 ]]; then
             _rb_skipped+="$_rb_cand(duplicate-state) "
-            continue
-        fi
-        _rb_state=$(tar -xzOf "$_rb_cand" .abox-state 2>/dev/null | head -c 65537 || true)
-        if (( ${#_rb_state} > 65536 )); then
-            _rb_skipped+="$_rb_cand(oversized-state) "
             continue
         fi
         # U115: prefer the recorded VERSION (new backups carry a digest IMAGE
@@ -1132,14 +1149,18 @@ wallos_rollback_to_version() {
     # U112/U115 screening logic above): the pinned archive must carry
     # the same recorded-version decision as the screened candidate.
     local _rb_pinned_state='' _rb_pinned_image='' _rb_pinned_ver=''
+    # Audit 20261203 G9a-WL-04 (re-review): same reorder as the
+    # screening loop above -- the bounded read + oversized check
+    # run first, and the duplicate-state count only after the size
+    # check passes.
+    _rb_pinned_state=$(tar -xzOf "$_rb_pinned" .abox-state 2>/dev/null | head -c 65537 || true)
+    if (( ${#_rb_pinned_state} > 65536 )); then
+        rm -rf -- "$_rb_stage_dir"; msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1
+    fi
     # Audit 20261203 G9a-WL-04: same duplicate-state rejection as the
     # screening loop above; the version re-read below must come from
     # the single .abox-state record the restore will extract.
     if [[ "$(_wallos_tar_state_member_count "$_rb_pinned" 2>/dev/null || true)" != 1 ]]; then
-        rm -rf -- "$_rb_stage_dir"; msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1
-    fi
-    _rb_pinned_state=$(tar -xzOf "$_rb_pinned" .abox-state 2>/dev/null | head -c 65537 || true)
-    if (( ${#_rb_pinned_state} > 65536 )); then
         rm -rf -- "$_rb_stage_dir"; msg "${RED}$(tr_msg wl_rb_bad_backup)${NC}"; return 1
     fi
     _rb_pinned_ver=$(printf '%s\n' "$_rb_pinned_state" | awk -F= '$1=="VERSION" {print $2; exit}' 2>/dev/null || true)
@@ -1792,8 +1813,18 @@ wallos_wait_healthy() {
             # for older daemons (or a daemon that leaves Networks
             # unpopulated). The range template prints every network's
             # address; the first is taken below.
-            _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' wallos 2>/dev/null || true)
-            _cip=${_cip%% *}
+            # Audit 20261203 G9a-WL-08 (re-review): Go template
+            # `range` over a map iterates in RANDOM order, so a
+            # multi-network container's picked IP was nondeterministic
+            # and could flap to an unreachable macvlan IP (the old
+            # flat field always returned the default bridge IP).
+            # Prefer the bridge network explicitly, then the first
+            # range entry, then the legacy flat field.
+            _cip=$(docker inspect -f '{{with index .NetworkSettings.Networks "bridge"}}{{.IPAddress}}{{end}}' wallos 2>/dev/null || true)
+            if [[ -z "$_cip" ]]; then
+                _cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' wallos 2>/dev/null || true)
+                _cip=${_cip%% *}
+            fi
             if [[ -z "$_cip" ]]; then
                 _cip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' wallos 2>/dev/null || true)
             fi
@@ -4317,7 +4348,18 @@ wallos_https_setup() { # $1 = public port, $2 = internal container port
         # the rollback deleted the pre-existing v4 leg too.
         wallos_https_80_family_owned v4; _http80_pre4=$?
         wallos_https_80_family_owned v6; _http80_pre6=$?
-        ( allowPort 80 tcp ) >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg wl_fw_80_fail)${NC}"
+        if [[ "$_http80_pre4" == 2 || "$_http80_pre6" == 2 ]]; then
+            # Audit 20261203 G9a-WL-12 (re-review): same R56-M2 rule
+            # as the whole-port check above -- a transient family
+            # query failure (rc 2, e.g. xtables lock contention) must
+            # not lead to an untracked rule: allowPort could add a
+            # rule the rollback would never see (pre=2 is not 1, so
+            # _http80_new stays 0). Skip the firewall change; the
+            # post-checks below still run and the newness bits stay 0.
+            msg "${YELLOW}[!] Wallos HTTPS setup: the 80/tcp firewall state could not be determined; skipping the firewall change so no untracked rule is added.${NC}"
+        else
+            ( allowPort 80 tcp ) >/dev/null 2>&1 || msg "${YELLOW}[!] $(tr_msg wl_fw_80_fail)${NC}"
+        fi
     fi
     wallos_https_80_family_owned v4; _http80_post4=$?
     wallos_https_80_family_owned v6; _http80_post6=$?
@@ -4381,8 +4423,16 @@ wallos_https_setup() { # $1 = public port, $2 = internal container port
     # fail the setup with the firewall rollback.
     while (( _probe_tries < 3 )); do
         _probe_tries=$(( _probe_tries + 1 ))
-        _code=$(curl -ks --max-time 6 --resolve "${pub_ip}:${pubport}:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${pub_ip}:${pubport}/" 2>/dev/null || true)
-        case "$_code" in 200|301|302|303|307|308) _probe_ok=1; break ;; esac
+        # Audit 20261203 G9a-WL-13 (re-review): --noproxy '*' --
+        # an inherited HTTPS_PROXY/ALL_PROXY would otherwise route
+        # this loopback probe through the proxy, and the CONNECT
+        # fails even though Wallos is healthy. And curl's exit code
+        # must be checked: curl can print 200 (headers received)
+        # then exit nonzero (body stalled/truncated); the old
+        # `|| true` discarded that and accepted the code.
+        if _code=$(curl -ks --max-time 6 --noproxy '*' --resolve "${pub_ip}:${pubport}:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${pub_ip}:${pubport}/" 2>/dev/null); then
+            case "$_code" in 200|301|302|303|307|308) _probe_ok=1; break ;; esac
+        fi
         sleep 2
     done
     if (( _probe_ok == 0 )); then
@@ -4936,6 +4986,13 @@ wallos_cftunnel_setup() { # $1 = public hostname (wallos.example.com)
             200|301|302|303|307|308)
                 _final_host="${_final_url#https://}"
                 _final_host="${_final_host%%/*}"
+                # Audit 20261203 G9a-WL-16 (re-review): strip
+                # userinfo before the port strip -- for
+                # https://wallos.example.com:pass@evil.com/ the first
+                # ':' is inside the userinfo, so without this the host
+                # parses as wallos.example.com while the real host is
+                # evil.com.
+                _final_host="${_final_host##*@}"
                 _final_host="${_final_host%%:*}"
                 if [[ "${_final_host,,}" != "${host,,}" ]]; then
                     msg "${RED}$(tprintf wl_cf_not_wallos "https://${host}/" "$_code")${NC}"

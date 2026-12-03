@@ -46,14 +46,24 @@ _iptables_save_complete() {
             if (nonempty && !committed) exit 1
             print tables
         }' "$_f") || return 1
-    # An empty dump (zero tables) is "no rules", not a truncation.
-    [[ -n "${_tables//[[:space:]]/}" ]] || return 0
     if [[ -n "$_old" && -f "$_old" ]]; then
         _old_tables=$(awk '/^\*/ { sub(/^\*/, ""); sub(/[[:space:]]+$/, ""); print }' "$_old" | sort -u)
-        for _t in $_old_tables; do
-            [[ " $_tables " == *" $_t "* ]] || return 1
-        done
     fi
+    # An empty dump (zero tables) is "no rules" -- but only when the old
+    # snapshot is also empty. A populated old snapshot plus an empty new
+    # dump means the new dump lost tables (truncation before the first
+    # table), not "no rules": accepting it would publish the empty
+    # extraction and delete the last good snapshot.
+    # GPT-REV-05 (20261203): the zero-table shortcut used to run before
+    # this comparison, so a truncated IPv4 dump was accepted even when
+    # the old snapshot was populated. (The legitimate empty-IPv6 case
+    # has an empty/absent old snapshot, so it still returns 0.)
+    if [[ -z "${_tables//[[:space:]]/}" ]]; then
+        [[ -z "${_old_tables//[[:space:]]/}" ]] && return 0 || return 1
+    fi
+    for _t in $_old_tables; do
+        [[ " $_tables " == *" $_t "* ]] || return 1
+    done
     return 0
 }
 
@@ -1143,6 +1153,67 @@ firewalld_uncovered_port_specs() {
         if (( 10#$cursor == 10#$hi )); then printf '%s\n' "$cursor"; else printf '%s:%s\n' "$cursor" "$hi"; fi
     fi
 }
+# GPT-REV-08 (20261203): the complement of firewalld_uncovered_port_specs --
+# the subranges of $1 that are ALREADY allowed (same scope/zone/proto).
+# allowPort snapshots these before the ADD so a rollback can restore the
+# pre-existing coverage after removing the coalesced token (which would
+# otherwise close a foreign allowance such as an admin's SSH port that
+# happens to sit inside the requested range). Output format matches the
+# uncovered helper (single port or "lo:hi"); rc 2 on query/parse failure.
+firewalld_covered_port_specs() {
+    local spec proto="$2" scope="$3" zone="${4:-}" lo hi out item pfx a b line _sorted=''
+    local -a covered=() merged=()
+    local cur_lo cur_hi m_lo m_hi c_lo c_hi _i_lo _i_hi
+    spec=$(normalize_port_spec "$1") || return 2
+    [[ "$proto" == tcp || "$proto" == udp ]] || return 2
+    if [[ "$spec" == *:* ]]; then lo="${spec%%:*}"; hi="${spec##*:}"; else lo="$spec"; hi="$spec"; fi
+    if [[ -n "$zone" ]]; then
+        if [[ "$scope" == permanent ]]; then
+            out=$(firewalld_cmd_zone "$zone" --permanent --list-ports 2>/dev/null) || return 2
+        elif [[ "$scope" == runtime ]]; then
+            out=$(firewalld_cmd_zone "$zone" --list-ports 2>/dev/null) || return 2
+        else
+            return 2
+        fi
+    elif [[ "$scope" == permanent ]]; then
+        out=$(firewalld_cmd --permanent --list-ports 2>/dev/null) || return 2
+    elif [[ "$scope" == runtime ]]; then
+        out=$(firewalld_cmd --list-ports 2>/dev/null) || return 2
+    else
+        return 2
+    fi
+    for item in $out; do
+        [[ "$item" == */"$proto" ]] || continue
+        pfx="${item%/*}"
+        if [[ "$pfx" == *-* ]]; then a="${pfx%%-*}"; b="${pfx##*-}"; else a="$pfx"; b="$pfx"; fi
+        [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 2
+        (( 10#$a <= 10#$b )) || return 2
+        covered+=("$a $b")
+    done
+    # Same merge as the uncovered helper (M3-B2 P0-3): capture the sort
+    # output and its rc instead of consuming it through a process
+    # substitution, so a failed sort fails the query.
+    _sorted=$(printf '%s\n' "${covered[@]}" | LC_ALL=C sort -t' ' -k1,1n -k2,2n) || return 2
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        read -r m_lo m_hi <<< "$line"
+        if [[ -z "${cur_lo:-}" ]]; then cur_lo="$m_lo"; cur_hi="$m_hi"; continue; fi
+        if (( 10#$m_lo <= 10#$cur_hi + 1 )); then
+            (( 10#$m_hi > 10#$cur_hi )) && cur_hi="$m_hi"
+        else
+            merged+=("$cur_lo $cur_hi"); cur_lo="$m_lo"; cur_hi="$m_hi"
+        fi
+    done <<< "$_sorted"
+    [[ -n "${cur_lo:-}" ]] && merged+=("$cur_lo $cur_hi")
+    # Emit each merged interval's intersection with [lo, hi].
+    for line in "${merged[@]}"; do
+        read -r c_lo c_hi <<< "$line"
+        (( 10#$c_hi < 10#$lo || 10#$c_lo > 10#$hi )) && continue
+        _i_lo=$(( 10#$c_lo > 10#$lo ? 10#$c_lo : 10#$lo ))
+        _i_hi=$(( 10#$c_hi < 10#$hi ? 10#$c_hi : 10#$hi ))
+        if (( 10#$_i_lo == 10#$_i_hi )); then printf '%s\n' "$_i_lo"; else printf '%s:%s\n' "$_i_lo" "$_i_hi"; fi
+    done
+}
 # M3-B2 (P0-4): remove a live firewalld port token only when it is
 # EXACTLY the recorded range (scope $3, zone $4, exact-token removal).
 # firewalld coalesces ranges, so a live subrange of the record may be
@@ -1199,12 +1270,25 @@ _firewalld_remove_overlapping_ports() {
 # Remove the merged token by the full spec with the exact-token helper
 # (a token extending beyond the spec is refused, not deleted), then
 # verify each recorded subrange is uncovered before forgetting it.
+# GPT-REV-08 (20261203): $4 is the pre-existing coverage inside the spec
+# (newline-separated, from firewalld_covered_port_specs, snapshotted
+# before the ADD). The merged token carried it too, so restore it after
+# the removal -- otherwise a foreign allowance (e.g. an admin's SSH port
+# inside the range) is left closed. $5+ are the recorded subranges.
 _allowport_firewalld_rollback_runtime() {
-    local type="$1" zone="$2" _full_spec="$3" _sub _sirc _rb_failed=0
-    shift 3
+    local type="$1" zone="$2" _full_spec="$3" _covered_str="$4" _sub _sirc _rb_failed=0 _fw_spec=''
+    local -a _covered=()
+    shift 4
     if ! _firewalld_remove_overlapping_ports "$_full_spec" "$type" runtime "$zone"; then
         return 1
     fi
+    while IFS= read -r _sub; do [[ -n "$_sub" ]] && _covered+=("$_sub"); done <<< "$_covered_str"
+    for _sub in "${_covered[@]}"; do
+        _fw_spec=$(port_spec_for_firewalld "$_sub" 2>/dev/null) || { _rb_failed=1; continue; }
+        firewalld_cmd_zone "$zone" --add-port="${_fw_spec}/${type}" >/dev/null 2>&1 || { _rb_failed=1; continue; }
+        firewalld_port_state "$_sub" "$type" runtime "$zone"; _sirc=$?
+        (( _sirc == 0 )) || _rb_failed=1
+    done
     for _sub in "$@"; do
         firewalld_port_state "$_sub" "$type" runtime "$zone"; _sirc=$?
         if (( _sirc == 1 )); then
@@ -1221,11 +1305,19 @@ _allowport_firewalld_rollback_runtime() {
 # helper -- a --remove-port=<subrange> cannot match the coalesced
 # permanent token either.
 _allowport_firewalld_rollback_permanent() {
-    local type="$1" zone="$2" _full_spec="$3" _sub _sirc _rb_failed=0
-    shift 3
+    local type="$1" zone="$2" _full_spec="$3" _covered_str="$4" _sub _sirc _rb_failed=0 _fw_spec=''
+    local -a _covered=()
+    shift 4
     if ! _firewalld_remove_overlapping_ports "$_full_spec" "$type" permanent "$zone"; then
         return 1
     fi
+    while IFS= read -r _sub; do [[ -n "$_sub" ]] && _covered+=("$_sub"); done <<< "$_covered_str"
+    for _sub in "${_covered[@]}"; do
+        _fw_spec=$(port_spec_for_firewalld "$_sub" 2>/dev/null) || { _rb_failed=1; continue; }
+        firewalld_cmd_zone "$zone" --permanent --add-port="${_fw_spec}/${type}" >/dev/null 2>&1 || { _rb_failed=1; continue; }
+        firewalld_port_state "$_sub" "$type" permanent "$zone"; _sirc=$?
+        (( _sirc == 0 )) || _rb_failed=1
+    done
     for _sub in "$@"; do
         firewalld_port_state "$_sub" "$type" permanent "$zone"; _sirc=$?
         if (( _sirc == 1 )); then
@@ -1935,6 +2027,10 @@ allowPort() {
     local raw_port="$1" type="${2:-tcp}" backend spec fw_spec runtime=0 permanent=0 added_runtime=0 added_permanent=0 _orc=0 _rrc=0 _zone='' _uncovered_out='' _sub='' _rec_failed=0 _rb_failed=0 _sirc=0 _allow_rc=0
     local _before_counts='' _before_c4=0 _before_c6=0
     local -a _uncovered_runtime=() _uncovered_permanent=()
+    # GPT-REV-08: the already-allowed subranges inside the spec,
+    # snapshotted before each ADD (newline-joined) so a rollback can
+    # restore the pre-existing coverage after removing the merged token.
+    local _covered_out='' _covered_runtime_str='' _covered_permanent_str=''
     spec=$(normalize_port_spec "$raw_port") || die "$(tprintf fw2_bad_port "$raw_port")"
     [[ "$type" == tcp || "$type" == udp ]] || die "$(tprintf fw2_bad_proto "$type")"
     backend=$(firewall_backend)
@@ -2101,6 +2197,13 @@ allowPort() {
                 _uncovered_runtime=()
                 while IFS= read -r _sub; do [[ -n "$_sub" ]] && _uncovered_runtime+=("$_sub"); done <<< "$_uncovered_out"
                 if (( ${#_uncovered_runtime[@]} == 0 )); then die "$(tr_msg fw2_fwd_runtime_q)"; fi
+                # GPT-REV-08: snapshot the already-allowed subranges
+                # inside the spec before the ADD -- the merged token
+                # carries them too, so a rollback must restore them
+                # (a foreign allowance inside the range, e.g. an admin's
+                # SSH port, must not be left closed).
+                _covered_out=$(firewalld_covered_port_specs "$spec" "$type" runtime "$_zone") || die "$(tr_msg fw2_fwd_runtime_q)"
+                _covered_runtime_str="$_covered_out"
                 firewalld_cmd_zone "$_zone" --add-port="${fw_spec}/${type}" >/dev/null 2>&1 || die "$(tprintf fw2_fwd_runtime_add "${fw_spec}/${type}")"
                 added_runtime=1
                 _rec_failed=0
@@ -2116,7 +2219,7 @@ allowPort() {
                     # removal) instead of the subrange --remove-port
                     # loop, which cannot match the coalesced token.
                     _rb_failed=0
-                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}" || _rb_failed=1
                     if (( _rb_failed == 1 )); then
                         msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                     fi
@@ -2129,7 +2232,7 @@ allowPort() {
                 # before dying -- the old `|| die` left both behind.
                 if ! _uncovered_out=$(firewalld_uncovered_port_specs "$spec" "$type" permanent "$_zone"); then
                     if [[ "$added_runtime" == 1 ]]; then
-                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}"; then
+                        if ! _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}"; then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
                     fi
@@ -2138,6 +2241,10 @@ allowPort() {
                 _uncovered_permanent=()
                 while IFS= read -r _sub; do [[ -n "$_sub" ]] && _uncovered_permanent+=("$_sub"); done <<< "$_uncovered_out"
                 if (( ${#_uncovered_permanent[@]} == 0 )); then die "$(tr_msg fw2_fwd_perm_q)"; fi
+                # GPT-REV-08: snapshot the already-allowed permanent
+                # subranges before the ADD (same reason as runtime).
+                _covered_out=$(firewalld_covered_port_specs "$spec" "$type" permanent "$_zone") || die "$(tr_msg fw2_fwd_perm_q)"
+                _covered_permanent_str="$_covered_out"
                 if ! firewalld_cmd_zone "$_zone" --permanent --add-port="${fw_spec}/${type}" >/dev/null 2>&1; then
                     if [[ "$added_runtime" == 1 ]]; then
                         # R15C6-02: forget a runtime record only after its
@@ -2148,7 +2255,7 @@ allowPort() {
                         # removal) instead of the subrange --remove-port
                         # loop, which cannot match the coalesced token.
                         _rb_failed=0
-                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
+                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}" || _rb_failed=1
                         if (( _rb_failed == 1 )); then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
@@ -2171,7 +2278,7 @@ allowPort() {
                     # removal) instead of the subrange --remove-port
                     # loops, which cannot match the coalesced token.
                     _rb_failed=0
-                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "$_covered_permanent_str" "${_uncovered_permanent[@]}" || _rb_failed=1
                     if (( _rb_failed == 1 )); then
                         msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                     fi
@@ -2181,7 +2288,7 @@ allowPort() {
                         # (state query == 1). A failed removal keeps its
                         # record, or the still-open port becomes untracked.
                         _rb_failed=0
-                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
+                        _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}" || _rb_failed=1
                         if (( _rb_failed == 1 )); then
                             msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
                         fi
@@ -2196,10 +2303,10 @@ allowPort() {
             if ! firewalld_port_state "$spec" "$type" runtime "$_zone"; then
                 _rb_failed=0
                 if [[ "$added_runtime" == 1 ]]; then
-                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}" || _rb_failed=1
                 fi
                 if [[ "$added_permanent" == 1 ]]; then
-                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "$_covered_permanent_str" "${_uncovered_permanent[@]}" || _rb_failed=1
                 fi
                 if (( _rb_failed == 1 )); then
                     msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"
@@ -2209,10 +2316,10 @@ allowPort() {
             if ! firewalld_port_state "$spec" "$type" permanent "$_zone"; then
                 _rb_failed=0
                 if [[ "$added_runtime" == 1 ]]; then
-                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "${_uncovered_runtime[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_runtime "$type" "$_zone" "$spec" "$_covered_runtime_str" "${_uncovered_runtime[@]}" || _rb_failed=1
                 fi
                 if [[ "$added_permanent" == 1 ]]; then
-                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "${_uncovered_permanent[@]}" || _rb_failed=1
+                    _allowport_firewalld_rollback_permanent "$type" "$_zone" "$spec" "$_covered_permanent_str" "${_uncovered_permanent[@]}" || _rb_failed=1
                 fi
                 if (( _rb_failed == 1 )); then
                     msg "${YELLOW}$(tprintf fw2_fwd_rb_fail "${fw_spec}/${type}")${NC}"

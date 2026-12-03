@@ -101,30 +101,74 @@ jobs:
           duplicates=$(awk 'NF && $0 !~ /^[[:space:]]*#/ {print tolower($0)}' data/sni-candidates.txt | sort | uniq -d | wc -l)
           test "$duplicates" -eq 0
 
-      - name: Verify README pinned SHA matches latest install.sh commit
+      - name: Verify README pinned install.sh content matches HEAD
         run: |
           python3 - <<'PY'
           import pathlib, re, subprocess, sys
-          expected_sha = subprocess.check_output(
-              ["git", "log", "-n", "1", "--format=%H", "--", "install.sh"],
-              text=True
-          ).strip()
+          # The README pins are download URLs. What matters is that the
+          # install.sh served by a pinned URL is byte-identical to HEAD's
+          # install.sh, not that the pin names the latest commit touching
+          # install.sh: a squash merge creates a new commit without changing
+          # the file, so comparing commit SHAs fails on every such merge.
+          # Compare blobs instead; a pin whose blob differs still fails.
           pattern = re.compile(r"raw\.githubusercontent\.com/alariclin/A-Box/([0-9a-f]{40})/install\.sh")
           readme_files = sorted(pathlib.Path(".").glob("README*.md"))
           if not readme_files:
               print("ERROR: No README*.md files found", file=sys.stderr)
               sys.exit(1)
+          pins = {}
           for path in readme_files:
               content = path.read_text(encoding="utf-8")
               matches = pattern.findall(content)
               if not matches:
                   print(f"ERROR: No pinned install.sh URL found in {path}", file=sys.stderr)
                   sys.exit(1)
+              pins[path] = matches
+
+          def git_out(args, what):
+              try:
+                  return subprocess.check_output(["git", *args], text=True).strip()
+              except subprocess.CalledProcessError:
+                  print(f"ERROR: Cannot verify {what}: git {' '.join(args)} failed", file=sys.stderr)
+                  sys.exit(1)
+
+          def blob_of(spec, what):
+              blob = git_out(["rev-parse", spec], what)
+              objtype = git_out(["cat-file", "-t", blob], what)
+              if objtype != "blob":
+                  print(f"ERROR: {what}: install.sh is not a regular file blob (type {objtype})", file=sys.stderr)
+                  sys.exit(1)
+              return blob
+
+          head_blob = blob_of("HEAD:install.sh", "HEAD")
+
+          # A squash merge leaves the pinned branch-tip commit outside
+          # main's history, so a fresh main checkout cannot resolve it
+          # (verified 2026-12-03: rev-parse fails in a fresh clone).
+          # GitHub serves unadvertised commit SHAs on explicit fetch, so
+          # fetch every distinct pin first. If a fetch ever stops working,
+          # this fails loudly as "Cannot verify" (remedy: a re-pin PR)
+          # instead of silently passing. Also confirm each pin is a commit:
+          # rev-parse <sha>:install.sh accepts tree SHAs, which GitHub Raw
+          # cannot serve as a pin.
+          for sha in sorted({s for ms in pins.values() for s in ms}):
+              r = subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", sha],
+                                 capture_output=True, text=True)
+              if r.returncode != 0:
+                  print(f"ERROR: Cannot verify pin {sha}: git fetch origin {sha} failed", file=sys.stderr)
+                  sys.exit(1)
+              objtype = git_out(["cat-file", "-t", sha], f"pin {sha}")
+              if objtype != "commit":
+                  print(f"ERROR: Pin {sha} is not a commit (type {objtype})", file=sys.stderr)
+                  sys.exit(1)
+
+          for path, matches in pins.items():
               for sha in matches:
-                  if sha != expected_sha:
-                      print(f"ERROR: {path} pins {sha}, expected {expected_sha} (last install.sh commit)", file=sys.stderr)
+                  pin_blob = blob_of(f"{sha}:install.sh", f"pin {sha} in {path}")
+                  if pin_blob != head_blob:
+                      print(f"ERROR: {path} pins {sha} (install.sh blob {pin_blob}), HEAD install.sh blob is {head_blob}", file=sys.stderr)
                       sys.exit(1)
-          print(f"OK: All {len(readme_files)} README files correctly pin install.sh commit {expected_sha}")
+          print(f"OK: All {len(readme_files)} README files pin install.sh content identical to HEAD (blob {head_blob})")
           PY
       - name: Verify normalize_managed_rule_line definitions (BUG-28 + B-02)
         run: |

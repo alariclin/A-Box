@@ -365,7 +365,7 @@ wallos_version_is_older() {
 }
 
 wallos_candidate_version_allowed() {
-    local candidate="${1#v}" installed_image installed_version rc inspect_err _persisted=''
+    local candidate="${1#v}" installed_image installed_version rc inspect_err _persisted='' _floor=''
     [[ "$candidate" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     [[ "${ABOX_WALLOS_ALLOW_DOWNGRADE:-0}" == 1 ]] && return 0
     inspect_err=$(docker container inspect wallos 2>&1 >/dev/null) || {
@@ -386,6 +386,24 @@ wallos_candidate_version_allowed() {
                     return 1
                 fi
                 (( rc == 1 )) && return 0
+            fi
+            # Q4-2 (GPT assembly review, 20261203): when the state
+            # itself is gone (e.g. removed by a failed install's
+            # abort), the version floor recorded by the last
+            # successful state commit still guards the retained
+            # database. Same comparison as the persisted VERSION.
+            if [[ -f "$WALLOS_DIR/.abox-version-floor" && ! -L "$WALLOS_DIR/.abox-version-floor" ]]; then
+                _floor=$(awk -F= '$1=="VERSION" {print $2; exit}' "$WALLOS_DIR/.abox-version-floor" 2>/dev/null || true)
+                if [[ "$_floor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    [[ "$_floor" == "$candidate" ]] && return 0
+                    wallos_version_is_older "$candidate" "$_floor"
+                    rc=$?
+                    if (( rc == 0 )); then
+                        msg "${RED}$(tprintf wl_cv_downgrade "$candidate" "$_floor")${NC}"
+                        return 1
+                    fi
+                    (( rc == 1 )) && return 0
+                fi
             fi
             return 0
         fi
@@ -615,6 +633,36 @@ _wallos_pub_spec() {
     fi
 }
 
+# Q4-5 (GPT assembly review, 20261203): derive the IPv6 bind for
+# 80/tcp from a container's published ports, for the rollback paths.
+# Same a16-N2 rule as the install path: the :: wildcard wins, else
+# the single specific v6 address; several distinct specific v6
+# addresses on the same host port cannot be represented in one slot
+# (rc 1). $1 = container id, $2 = host port. Prints the bind
+# (possibly empty) on stdout. Only bindings on $2 are considered:
+# the rollback publishes the state's port only, so a v6 binding on
+# another host port is out of scope for it.
+wallos_container_bind6_for_80() {
+    local _cid="${1:-}" _port="${2:-}" _bindings='' _binds='' _bip='' _bport='' _v6seen='' _v6n=0
+    [[ -n "$_cid" && -n "$_port" ]] || return 1
+    _bindings=$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$_cid" 2>/dev/null || true)
+    [[ -n "$_bindings" ]] || return 1
+    _binds=$(jq -r '.["80/tcp"][]? | "\(.HostIp // "")\u001f\(.HostPort // "")"' <<< "$_bindings" 2>/dev/null) || return 1
+    while IFS=$'\x1f' read -r _bip _bport; do
+        [[ -n "$_bip" || -n "$_bport" ]] || continue
+        [[ "$_bport" == "$_port" ]] || continue
+        [[ -z "$_bip" ]] && _bip='0.0.0.0'
+        valid_ip_address "$_bip" || return 1
+        [[ "$_bip" == *:* ]] || continue
+        case " ${_v6seen} " in *" ${_bip} "*) ;; *) _v6seen+="${_bip} "; _v6n=$((_v6n + 1)) ;; esac
+    done <<< "$_binds"
+    case " ${_v6seen} " in *" :: "*) printf '%s' '::'; return 0 ;; esac
+    if (( _v6n == 1 )); then printf '%s' "${_v6seen% }"; return 0; fi
+    if (( _v6n > 1 )); then return 1; fi
+    printf '%s' ''
+    return 0
+}
+
 # N-11: Roll back Wallos to a specific version.
 # Args: $1 = version tag (e.g. v2.5.1). Fetches the versioned image from the
 # mirror if not present locally, restores the latest backup, recreates the container.
@@ -622,11 +670,13 @@ _wallos_pub_spec() {
 # Tries to bring Wallos back up with the previous image so the service is not
 # left completely down. Data on disk is already the restored backup.
 _wallos_rollback_recover_impl() {
-    local prev_image="$1" port="$2" tz="$3" bind_address="$4" _pre_version="${5:-}" _pre_mode="${6:-}" _pre_pubport="${7:-}" _pre_cfhost="${8:-}"
+    local prev_image="$1" port="$2" tz="$3" bind_address="$4" _pre_version="${5:-}" _pre_mode="${6:-}" _pre_pubport="${7:-}" _pre_cfhost="${8:-}" _bind6="${11:-}"
     local -a _pub_args=()
     # X-03: use explicit bind:port form like the install path (L15630).
     # The old 0.0.0.0 -> "-p port:80" special case also published IPv6 [::]:port.
     [[ -n "$bind_address" ]] && _pub_args=(-p "$(_wallos_pub_spec "$bind_address" "$port")")
+    # Q4-5: republish the preserved IPv6 bind alongside the v4 bind.
+    [[ -n "$_bind6" ]] && _pub_args+=(-p "$(_wallos_pub_spec "$_bind6" "$port")")
     [[ -n "$prev_image" ]] || return 1
     # R13-09: the previous version must be known before the
     # container is touched; an unknown version must fail, never
@@ -1134,6 +1184,22 @@ wallos_rollback_to_version() {
     tz=$(wallos_state_value TZ 2>/dev/null || printf 'UTC')
     bind_address=$(wallos_state_value BIND 2>/dev/null || printf '127.0.0.1')
     valid_canonical_port "$port" || { msg "${RED}$(tr_msg wl_rb_bad_port)${NC}"; return 1; }
+    # Q4-5 (GPT assembly review, 20261203): preserve the live
+    # container's IPv6 publication for 80/tcp (same a16-N2 rule as
+    # the install path). The state records only the v4 BIND, so a
+    # rollback that emits a single -p silently cut off IPv6 clients.
+    # Derived from the pinned container before it is stopped or
+    # removed; an unrepresentable publication warns and proceeds
+    # with the v4 bind only (the rollback's job is to restore a
+    # working container).
+    local _rb_bind6='' _rb_bind6_rc=0
+    if [[ -n "$_rb_cid" ]]; then
+        _rb_bind6=$(wallos_container_bind6_for_80 "$_rb_cid" "$port" 2>/dev/null); _rb_bind6_rc=$?
+        if (( _rb_bind6_rc != 0 )); then
+            _rb_bind6=''
+            msg "${YELLOW}[!] Wallos rollback: the live container's IPv6 publication for 80/tcp cannot be preserved; continuing with the IPv4 bind only.${NC}" >&2
+        fi
+    fi
     # R7-F14-2: pin the backup to a private copy before any validation or
     # restore reads it. The shared backups/ path is writable by root
     # processes outside this function; a swap between the version screen,
@@ -1216,7 +1282,7 @@ wallos_rollback_to_version() {
         }
     fi
     wallos_restore_backup "$_rb_pinned" || { msg "${RED}$(tr_msg wl_rb_restore_fail)${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         rm -rf -- "$_rb_stage_dir"
         return 1; }
@@ -1235,6 +1301,8 @@ wallos_rollback_to_version() {
     # X-03: explicit bind:port form (matches install path); bare "-p port:80"
     # would also publish IPv6 [::]:port when bind is 0.0.0.0.
     [[ -n "$bind_address" ]] && _pub_args=(-p "$(_wallos_pub_spec "$bind_address" "$port")")
+    # Q4-5: republish the preserved IPv6 bind alongside the v4 bind.
+    [[ -n "$_rb_bind6" ]] && _pub_args+=(-p "$(_wallos_pub_spec "$_rb_bind6" "$port")")
     # Empty bind_address: omit -p entirely (no port publication, fail-closed).
     # Audit 20261203 G9a-WL-14: record the replacement container's ID
     # via --cidfile (same pattern as wallos_restore_direct_container /
@@ -1244,29 +1312,37 @@ wallos_rollback_to_version() {
     # which would also delete a concurrently created same-name managed
     # container. A failed run may still leave a cidfile (G9b-02(A));
     # read it first, in both branches.
-    local _rb_new_cid_dir='' _rb_new_cid=''
+    local _rb_new_cid_dir='' _rb_new_cid='' _rb_run_out=''
     local -a _rb_cid_args=()
     _rb_new_cid_dir=$(mktemp -d "${TMPDIR:-/tmp}/abox-wallos-cid.XXXXXXXXXX" 2>/dev/null || true)
     if [[ -n "$_rb_new_cid_dir" ]]; then _rb_cid_args=(--cidfile "$_rb_new_cid_dir/id"); fi
-    docker run -d "${_rb_cid_args[@]}" --name wallos --label com.alariclin.abox.managed=true \
+    # Q4-4 (GPT assembly review, 20261203): capture the ID `docker run
+    # -d` prints on stdout as the primary new-container ID. The
+    # --cidfile is only a fallback: if mktemp failed there is no
+    # cidfile, and the old fallback (${_rb_new_cid:-$_rb_cid}) handed
+    # recovery the already-gone pre-rollback ID, so recovery refused
+    # to remove the (different) live holder and the broken new
+    # container kept running with the target data.
+    _rb_run_out=$(docker run -d "${_rb_cid_args[@]}" --name wallos --label com.alariclin.abox.managed=true \
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
-        -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image" >/dev/null || {
+        -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image") || {
         if [[ -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
         rm -rf -- "$_rb_new_cid_dir" 2>/dev/null || true
         msg "${RED}$(tprintf wl_rb_start_fail "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
-    if [[ -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
+    _rb_new_cid=$(_wallos_normalize_container_id "$_rb_run_out" 2>/dev/null || true)
+    if [[ -z "$_rb_new_cid" && -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
     rm -rf -- "$_rb_new_cid_dir" 2>/dev/null || true
     # U217: an omitted -p means the rolled-back container is
     # unpublished; do not demand a publication it will never have.
     local _health_mode=published
     (( ${#_pub_args[@]} == 0 )) && _health_mode=unpublished
     wallos_wait_healthy "$port" "$_health_mode" || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # Audit 20261203 G9a-WL-06: HTTP health alone cannot see a
@@ -1276,7 +1352,7 @@ wallos_rollback_to_version() {
     # state and deleting the only pre-rollback rescue copy; on
     # failure recover exactly like the HTTP-health failure above.
     wallos_db_health || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     wallos_write_state "$run_image" "$port" "$tz" "$bind_address" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${target_tag#v}" 1 || {
@@ -1285,7 +1361,7 @@ wallos_rollback_to_version() {
         # successful one: recover to the pre-rollback container and
         # data instead of leaving the new image running with the
         # target data and stale state.
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # G9a-1: the container is healthy and the state is committed: only
@@ -4134,8 +4210,20 @@ wallos_https_80_family_owned() {
     case "$_backend" in
         iptables)
             if [[ "$_fam" == v6 ]]; then
-                if ! command -v ip6tables >/dev/null 2>&1 || ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+                # Q4-3 (GPT assembly review, 20261203): a missing
+                # ip6tables binary means no v6 rule can exist (rc 1,
+                # "not owned"), but a failed `ip6tables -S INPUT`
+                # query is unknowable (rc 2): the caller skips the
+                # firewall change on rc 2, so a transient query
+                # failure (e.g. xtables lock contention) must not be
+                # reported as "not owned" -- the postcheck could then
+                # see the pre-existing rule and mark it newly added,
+                # and a later setup failure would delete it.
+                if ! command -v ip6tables >/dev/null 2>&1; then
                     return 1
+                fi
+                if ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+                    return 2
                 fi
                 iptables_rule_check "$IPT6" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
                 _rc=$?
@@ -5062,6 +5150,27 @@ wallos_write_state() {
     # state it never touched (must be kept). Reset by
     # wallos_install_or_update at the start of each run.
     WALLOS_STATE_WRITTEN_BY_THIS_RUN=1
+    # Q4-2 (GPT assembly review, 20261203): record the version floor
+    # in a file the install abort never deletes. The abort (G9b-WL-18)
+    # removes .abox-state when this run wrote it, which erased the
+    # only VERSION record of a retained database; the next run then
+    # admitted an older image against it. The floor is written on
+    # every successful state commit (install/update/rollback/recovery)
+    # and survives the abort, so the candidate check can still refuse
+    # a downgrade. Best-effort: a floor-write failure warns but does
+    # not fail the already-committed state write. (If the operator
+    # deletes the database by hand, the floor stays and may refuse an
+    # older image until the file is removed or ABOX_WALLOS_ALLOW_DOWNGRADE=1.)
+    if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        local _floor_tmp=''
+        _floor_tmp=$(umask 077; mktemp "$WALLOS_DIR/.abox-version-floor.new.XXXXXX" 2>/dev/null || true)
+        if [[ -n "$_floor_tmp" ]] && printf 'VERSION=%s\n' "$version" > "$_floor_tmp" 2>/dev/null && chmod 600 "$_floor_tmp" 2>/dev/null && mv -f -- "$_floor_tmp" "$WALLOS_DIR/.abox-version-floor" 2>/dev/null; then
+            :
+        else
+            rm -f -- "$_floor_tmp" 2>/dev/null || true
+            msg "${YELLOW}[!] Could not record the Wallos version floor; a later install may not refuse a downgrade against the retained database.${NC}" >&2
+        fi
+    fi
     return 0
 }
 

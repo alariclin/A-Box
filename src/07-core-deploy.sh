@@ -2231,15 +2231,22 @@ vless_enc_disable() {
     # no ENC inbounds is a genuine empty list.
     if [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
         if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
-            if _jq_out=$(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null); then
+            if _jq_out=$(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" then . else empty end' <<< "$_stripped" 2>/dev/null); then
                 _cfg_read=1
                 while IFS= read -r _lp; do
                     [[ -n "$_lp" ]] || continue
-                    _seen=0
-                    if (( ${#_live_ports[@]} > 0 )); then
-                        for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
-                    fi
-                    (( _seen == 0 )) && _live_ports+=("$_lp")
+                    # Q2-4 (GPT assembly review, 20261203): a live port
+                    # entry may be a range or comma list (see NEW-02);
+                    # expand it into numeric members so every opened
+                    # port is revoked, not just single-number entries.
+                    while IFS= read -r _mp; do
+                        [[ -n "$_mp" ]] || continue
+                        _seen=0
+                        if (( ${#_live_ports[@]} > 0 )); then
+                            for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_mp" ]] && _seen=1; done
+                        fi
+                        (( _seen == 0 )) && _live_ports+=("$_mp")
+                    done < <(_xrc_port_entry_members "$_lp")
                 done <<< "$_jq_out"
             fi
         fi
@@ -4989,7 +4996,16 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
-    if (( _any_restored == 1 && _fw_ok == 1 )); then
+    # Q2-5 (GPT assembly review, 20261203): the xtables snapshots are
+    # authoritative only on an iptables backend. On firewalld/ufw/
+    # nftables hosts they can be empty and pass vacuously while native
+    # openings removed by the pre-cleanup are never replayed by
+    # cleanup-only -- fall through to the full re-run there, which
+    # replays them (restore_latest_backup_silent). The first dispatch
+    # above needs no gate: 'stage: restored' is only written after
+    # restore_latest_backup_silent succeeds, and that replays native
+    # rules (failure aborts the restore with no 'restored' record).
+    if (( _any_restored == 1 && _fw_ok == 1 )) && [[ "$(firewall_backend 2>/dev/null || true)" == iptables ]]; then
         _tx_resume_cleanup_only "${ABOX_VERIFY_PINNED_WORK:-}" "$pinned_archive"
         _rrc=$?
         ABOX_DEPLOY_TX_RESUMING=0

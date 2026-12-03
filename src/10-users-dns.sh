@@ -1844,7 +1844,7 @@ _users_sync_removal_cleanup_needed() {
     fi
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -n "$_val" ]] && return 0
     fi
     _stem=$(users_link_stem "$_core" "$_tag" 2>/dev/null || printf '%s' "$_tag")
@@ -1874,7 +1874,13 @@ _users_sync_rebuild_cleanup_still_owed() {
     fi
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        # Q3-2 (GPT assembly review, 20261203): read the EFFECTIVE
+        # value (last assignment) via _xrc_env_port_value, not the
+        # first assignment: an earlier port line with a later empty
+        # line means restore-env-port never ran, and this predicate
+        # must report the cleanup as still owed. Same reader in the
+        # three sibling predicates below.
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -z "$_val" ]] && return 0
     fi
     return 1
@@ -1886,7 +1892,7 @@ _users_sync_rebuild_cleanup_needed() {
     local _core="$1" _tag="$2" _proto="$3" _new="$4" _var='' _val='' _des='' _new_sha='' _des_sha=''
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -z "$_val" ]] && return 0
     fi
     if [[ "$_core" == 'xray' ]]; then
@@ -1933,7 +1939,7 @@ _users_sync_restore_env_port() { # $1=core $2=tag $3=proto
     _port=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r --arg t "$2" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // empty)' 2>/dev/null | head -1) || return 1
     [[ "$_port" =~ ^[0-9]+$ ]] || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
-    _cur=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    _cur=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
     [[ "$_cur" == "$_port" ]] && return 0
     if [[ -n "$_cur" ]]; then
         case "$3" in
@@ -2975,8 +2981,10 @@ users_link_combo() {
             # a bare password then has no matching user (live 404).
             # Mirror the users_link core==hy2 path (H-24(1)): ask the
             # live server config for THIS user's effective credential --
-            # "login:secret" as ONE urlencoded string in userpass mode,
-            # the bare server password in password mode.
+            # "login:secret" as ONE urlencoded string in standalone
+            # userpass mode, the bare server password in password mode
+            # AND for sing-box (Q3-3: sing-box matches the literal
+            # password; only the standalone server splits "login:secret").
             # Audit 20261203 UD-13: that live config must be THIS
             # core's config. The old code always asked the STANDALONE
             # server (/etc/hysteria/config.yaml) even for a sing-box
@@ -2996,7 +3004,14 @@ users_link_combo() {
                 local _sb_user_pw='' _sb_single_pw=''
                 _sb_user_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" --arg n "$name" '.inbounds[]? | select(.tag == $t) | .users[]? | select(.name == $n) | (.password // "")' 2>/dev/null | head -1)
                 if [[ -n "$_sb_user_pw" ]]; then
-                    _hy2_eff="${name}:${_sb_user_pw}"
+                    # Q3-3 (GPT assembly review, 20261203): sing-box
+                    # authenticates the LITERAL password (sing-quic
+                    # userMap[request.Auth], no ":" split; the name is
+                    # only a label). Do NOT prefix "${name}:" here --
+                    # that is correct only for the standalone Hysteria2
+                    # server, whose userpass authenticator splits
+                    # "login:secret" (extras/auth/userpass.go).
+                    _hy2_eff="$_sb_user_pw"
                 else
                     _sb_single_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.password // "")' 2>/dev/null | head -1)
                     [[ -n "$_sb_single_pw" ]] && _hy2_eff="$_sb_single_pw"
@@ -6312,10 +6327,18 @@ snapshot_dns_state() {
         _act=$(_dns_probe_active dnscrypt-proxy) || return 1
         printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
     else printf inactive > "$dir/dnscrypt-service-state"; fi
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         # q10-N1: a missing optional unit (rc 2) is not a query
         # failure: record disabled and continue the snapshot; only a
         # genuine query failure (rc 1) aborts it.
+        # S1-01 (assemble review, 20261203): the no-bus gate was
+        # missing here -- the active probe above has it, but this
+        # enabled probe ran on a bus-less host too, and with the unit
+        # installed list-unit-files finds it, so the probe returns rc
+        # 1 (query failure) and the snapshot aborts. Same DNS-04
+        # class: without a bus, record the disabled default instead
+        # of probing (the restore treats disabled as "do not touch
+        # the enablement", like the systemctl-absent else branch).
         _ens=''; _ens_rc=0
         _ens=$(_dns_probe_enabled dnscrypt-proxy) || _ens_rc=$?
         if (( _ens_rc == 2 )); then _ens='disabled'
@@ -6355,9 +6378,12 @@ snapshot_dns_state() {
     # never read it at all. Record enabled and active separately
     # (inplay is kept: dns_disable_doh still reads it as the
     # ownership proof); restore applies both below.
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         # q10-N1: see the service block above -- a missing optional
         # socket unit records disabled instead of aborting the snapshot.
+        # S1-01 (assemble review, 20261203): same no-bus gate as the
+        # service enabled probe -- without it, a bus-less host with
+        # the socket unit installed aborts the snapshot here.
         _ens=''; _ens_rc=0
         _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || _ens_rc=$?
         if (( _ens_rc == 2 )); then _ens='disabled'
@@ -6388,7 +6414,16 @@ snapshot_dns_state() {
     # abox-listen.conf behind. Old snapshots without these records
     # are skipped by the restore below.
     local _sock_listen=''
-    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
+    # S1-01 (assemble review, 20261203): same no-bus gate as the
+    # enabled probes above -- `systemctl show` is a bus query, not
+    # an offline one: on a bus-less host it returns empty AND fails,
+    # so the `|| return 1` aborted the snapshot whenever the socket
+    # unit was installed. Without a bus the Listen list cannot be
+    # determined, so record .absent (the restore gates its Listen
+    # comparison on _dns_no_systemd == 0 anyway, and a missing
+    # listen record only makes dns_snapshot_is_clean_doh_state
+    # refresh the baseline -- both safe).
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || return 1
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     else

@@ -5119,17 +5119,32 @@ EOF_W2F1
             _xrc_publish_desired_config >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 desired-config publish'; failures=$((failures + 1)); }
             [[ "$(stat -c %a "$_w2d/ddr/.xray-desired-config.json" 2>/dev/null || echo '')" == '600' ]] || { echo 'FAIL: W2-FAIL-1 desired config must be 0600'; failures=$((failures + 1)); }
             _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 exact-match desired config must be usable'; failures=$((failures + 1)); }
-            # NEW-03 negative case: same port sets, but the live config
-            # carries different inbound identities -- the gate must
-            # reject the staged file (this is the production behaviour
-            # that keeps a stale desired file from resurrecting a
-            # deleted credential).
+            # NEW-03 negative case: the live config carries different
+            # inbound identities -- the gate must reject the staged file
+            # (this is the production behaviour that keeps a stale
+            # desired file from resurrecting a deleted credential).
+            # NOTE: this case also changes topology (api-only desired
+            # vs a vision live inbound), so on its own it cannot prove
+            # the gate compares identities rather than tags/ports; the
+            # same-topology identity test below is the discriminating
+            # one (GPT assembly review Q1, 20261203).
             printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]}}]}' > "$_w2d/live-other.json"
             XRAY_CFG="$_w2d/live-other.json"
             if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 desired config must be rejected when live identities differ'; failures=$((failures + 1)); fi
             XRAY_CFG="$_w2d/xray.json"
             printf 'VLESS_PORT="443"\nXHTTP_PORT="8443"\nSS_PORT="2053"\n' > "$_w2d/.env"
             if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 stale desired config must be rejected'; failures=$((failures + 1)); fi
+            # NEW-03 same-topology identity test (GPT assembly review
+            # Q1, 20261203): one unchanged vision listener, two clients.
+            # Identical desired+live must pass; deleting one client from
+            # live (same tag/port/protocol) must reject -- this is the
+            # case a tags/ports-only gate would wrongly accept.
+            printf '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085},{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"22222222-2222-2222-2222-222222222222"},{"id":"33333333-3333-3333-3333-333333333333"}]}}]}' > "$_w2d/xray.json"
+            printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT="443"\nXHTTP_PORT=""\nSS_PORT=""\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+            _xrc_publish_desired_config >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 desired-config publish (two-client)'; failures=$((failures + 1)); }
+            _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 identical desired config must be usable'; failures=$((failures + 1)); }
+            printf '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085},{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"22222222-2222-2222-2222-222222222222"}]}}]}' > "$_w2d/xray.json"
+            if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 desired config must be rejected when a live client is deleted'; failures=$((failures + 1)); fi
         else
             echo 'SKIP: W2-FAIL-1 desired-config publish/gate (needs root)'
         fi

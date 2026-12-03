@@ -25655,7 +25655,12 @@ remove_abox_native_firewall_rule() {
                     break
                 done < "$ABOX_FW_STATE"
                 if (( _did_delete == 1 )); then
-                    forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1
+                    local _forgot=0
+                    if forget_native_firewall_rule "$spec" "$proto" ufw "" "rule"; then
+                        _forgot=1
+                    else
+                        return 1
+                    fi
                     # FW-07 (20261203): the delete above ran outside the
                     # state lock (the lock is only taken inside forget),
                     # so a replay between the delete and the forget could
@@ -25664,7 +25669,17 @@ remove_abox_native_firewall_rule() {
                     # Re-delete after the forget: no record remains, so
                     # no replay can re-add after this point. A failure
                     # here reports failure instead of silent success.
-                    ufw_delete_owned_rules "$spec" "$proto" || return 1
+                    # Q2-2 (GPT assembly review, 20261203): the record
+                    # is already forgotten; if this re-delete fails, the
+                    # rule may still be live with no ledger entry for a
+                    # retry -- re-register it (best-effort; a stale
+                    # record self-cleans on the next remove).
+                    if ! ufw_delete_owned_rules "$spec" "$proto"; then
+                        if (( _forgot == 1 )); then
+                            record_native_firewall_rule ufw "$spec" "$proto" rule >/dev/null 2>&1 || true
+                        fi
+                        return 1
+                    fi
                 fi
             fi
             return 0
@@ -25733,7 +25748,12 @@ remove_abox_native_firewall_rule() {
                 _unc2=''
                 if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
                     if [[ "$_unc2" == "$_spec" ]]; then
-                        forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                        local _forgot=0
+                        if forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope"; then
+                            _forgot=1
+                        else
+                            failed=1
+                        fi
                         # FW-07 (20261203): same race as the ufw branch
                         # -- the live delete above ran outside the state
                         # lock, so a replay between it and the forget
@@ -25755,6 +25775,18 @@ remove_abox_native_firewall_rule() {
                             else
                                 failed=1
                             fi
+                        fi
+                        # Q2-2 (GPT assembly review, 20261203): the
+                        # record is already forgotten here; if the
+                        # post-forget re-delete/re-verify failed, the
+                        # port may still be live with no ledger entry
+                        # for a retry. Re-register it (best-effort):
+                        # a stale record self-cleans on the next
+                        # remove, while a live port keeps its retry
+                        # path. (record dedupes, so re-registering an
+                        # already-present record is a no-op.)
+                        if (( _forgot == 1 && failed == 1 )); then
+                            record_native_firewall_rule firewalld "$_spec" "$proto" "$_scope" "$_zone" >/dev/null 2>&1 || true
                         fi
                     else
                         failed=1
@@ -26850,15 +26882,26 @@ reorder_ss_whitelist_rules_one() {
         _inner_rc=$?
         if (( _clamped )); then
             if (( _inner_rc != 0 )); then
-                # FW-01 (20261203): the inner rollback failed, but the
-                # clamp already set INPUT DROP -- restore the saved
-                # policy before returning, or the host is left
-                # default-deny. The restore is best-effort: if it
-                # fails, the hint below names the snapshot and the
-                # manual restore command, and the snapshot is kept
-                # (R5-07) either way.
-                if ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
-                    printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
+                # Q2-1 (GPT assembly review, 20261203): the inner
+                # failure leaves the live rules unverified -- restoring
+                # ACCEPT could expose the whitelisted port if its
+                # terminal DROP was not restored. Restore ACCEPT only
+                # when the live rules (policy excluded) match the
+                # pre-rollback state; otherwise keep the DROP clamp
+                # (fail closed), keep the snapshot (R5-07), and print
+                # the manual restore hint below. The FW-01 concern
+                # (host left default-deny) is bounded: the snapshot is
+                # kept and the next probe/rollback retry restores it.
+                local _now_np='' _orig_np='' _rules_ok=0
+                if capture_firewall_views; then
+                    _now_np=$(printf '%s\n' "$current_rules_output" | awk '!/^-P[[:space:]]/')
+                    _orig_np=$(printf '%s\n' "$original_rules_output" | awk '!/^-P[[:space:]]/')
+                    [[ "$_now_np" == "$_orig_np" ]] && _rules_ok=1
+                fi
+                if (( _rules_ok == 1 )); then
+                    if ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
+                        printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
+                    fi
                 fi
                 printf '%s\n' "$(tprintf rb_inner_fail "$recovery_snapshot" "${cmd}-restore < $recovery_snapshot")" >&2
             elif ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
@@ -32409,6 +32452,47 @@ _xrc_port_entry_covers() {
     return 1
 }
 
+# Q2-4 (GPT assembly review, 20261203): enumerate the numeric members
+# of a live port entry (single number, "lo-hi" range, or comma list --
+# the same shapes _xrc_port_entry_covers handles). One port per line.
+# Ranges wider than 1024 ports are skipped: a >1024 span is not a
+# plausible ENC port and expanding it would flood the caller with
+# thousands of firewall calls. A segment that is neither a number nor
+# a range contributes nothing.
+_xrc_port_entry_members() {
+    local _entry="$1" _lo _hi _seg _rest _p
+    if [[ "$_entry" == *,* ]]; then
+        _rest="$_entry"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            _xrc_port_entry_members "$_seg"
+        done
+        return 0
+    fi
+    if [[ "$_entry" =~ ^[0-9]+$ ]]; then
+        [[ "${#_entry}" -le 5 ]] || return 0
+        (( 10#$_entry >= 1 && 10#$_entry <= 65535 )) || return 0
+        printf '%s\n' "$((10#$_entry))"
+        return 0
+    fi
+    if [[ "$_entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+        (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 0
+        (( 10#$_hi - 10#$_lo <= 1024 )) || return 0
+        for ((_p = 10#$_lo; _p <= 10#$_hi; _p++)); do
+            printf '%s\n' "$_p"
+        done
+        return 0
+    fi
+    return 0
+}
+
 # NEW-03 (20261203): inbound identity (tag + protocol + client ids) of a
 # config file, one TSV line per inbound per client, sorted. Prints
 # nothing and returns 1 when the file does not parse.
@@ -37026,15 +37110,22 @@ vless_enc_disable() {
     # no ENC inbounds is a genuine empty list.
     if [[ -f "$XRAY_SLOT_CFG" && ! -L "$XRAY_SLOT_CFG" ]]; then
         if _stripped=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null); then
-            if _jq_out=$(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" and test("^[0-9]+$") then . else empty end' <<< "$_stripped" 2>/dev/null); then
+            if _jq_out=$(jq -r '.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc") | .port | if type == "number" then tostring elif type == "string" then . else empty end' <<< "$_stripped" 2>/dev/null); then
                 _cfg_read=1
                 while IFS= read -r _lp; do
                     [[ -n "$_lp" ]] || continue
-                    _seen=0
-                    if (( ${#_live_ports[@]} > 0 )); then
-                        for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_lp" ]] && _seen=1; done
-                    fi
-                    (( _seen == 0 )) && _live_ports+=("$_lp")
+                    # Q2-4 (GPT assembly review, 20261203): a live port
+                    # entry may be a range or comma list (see NEW-02);
+                    # expand it into numeric members so every opened
+                    # port is revoked, not just single-number entries.
+                    while IFS= read -r _mp; do
+                        [[ -n "$_mp" ]] || continue
+                        _seen=0
+                        if (( ${#_live_ports[@]} > 0 )); then
+                            for _dp in "${_live_ports[@]}"; do [[ "$_dp" == "$_mp" ]] && _seen=1; done
+                        fi
+                        (( _seen == 0 )) && _live_ports+=("$_mp")
+                    done < <(_xrc_port_entry_members "$_lp")
                 done <<< "$_jq_out"
             fi
         fi
@@ -39784,7 +39875,16 @@ _tx_resume_run() {
         ABOX_DEPLOY_TX_RESUMING=0
         return 1
     fi
-    if (( _any_restored == 1 && _fw_ok == 1 )); then
+    # Q2-5 (GPT assembly review, 20261203): the xtables snapshots are
+    # authoritative only on an iptables backend. On firewalld/ufw/
+    # nftables hosts they can be empty and pass vacuously while native
+    # openings removed by the pre-cleanup are never replayed by
+    # cleanup-only -- fall through to the full re-run there, which
+    # replays them (restore_latest_backup_silent). The first dispatch
+    # above needs no gate: 'stage: restored' is only written after
+    # restore_latest_backup_silent succeeds, and that replays native
+    # rules (failure aborts the restore with no 'restored' record).
+    if (( _any_restored == 1 && _fw_ok == 1 )) && [[ "$(firewall_backend 2>/dev/null || true)" == iptables ]]; then
         _tx_resume_cleanup_only "${ABOX_VERIFY_PINNED_WORK:-}" "$pinned_archive"
         _rrc=$?
         ABOX_DEPLOY_TX_RESUMING=0
@@ -44979,8 +45079,9 @@ _argo_unit_start_epoch() { # $1 = unit -> process start epoch on stdout, rc 1 on
     # time but was observed 1s late, while the stat field matches
     # ps exactly; the mtime stays only as a fallback when the stat
     # parse fails. cloudflared's log timestamps share the host
-    # clock, so a 5s grace (applied by the caller) covers
-    # second-resolution skew only.
+    # clock. (Q3-4: the caller no longer applies a grace margin on
+    # this epoch; the stat path truncates down, so a current-process
+    # log line is never before it.)
     _stat=$(awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$_pid/stat" 2>/dev/null || true)
     _btime=$(awk '/^btime/{print $2}' /proc/stat 2>/dev/null || true)
     _tck=$(getconf CLK_TCK 2>/dev/null || true)
@@ -45496,9 +45597,11 @@ argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
     # a previous process (started before this deploy) must not
     # satisfy this wait, and an auth failure from the current
     # process must beat any older fresh registration, so the auth
-    # check runs first in every poll iteration. The -5 s margin
-    # absorbs skew between the unit start and its first log line;
-    # when the start epoch is unknown, fall back to now-300.
+    # check runs first in every poll iteration. (Q3-4: the former
+    # -5 s registration margin is removed for the same reason -- a
+    # retained log lets a previous attempt's registration inside
+    # [_start-5, _start) satisfy the wait on a quick retry.)
+    # When the start epoch is unknown, fall back to now-300.
     # GPT-REV-G5a-01 (20261203): the -5 s margin must NOT apply to
     # the auth check. A previous process that failed auth and exited
     # less than 5 s before this unit started leaves an auth-failure
@@ -45509,9 +45612,21 @@ argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
     # still produces fresh lines after _start. Registration keeps
     # the -5 s margin (it is a one-time line; skew must not lose
     # it).
+    # Q3-4 (GPT assembly review, 20261203): the registration margin
+    # is removed too. The rollback keeps the diagnostic log (A08-12
+    # keep-log), so a previous attempt's registration inside
+    # [_start-5, _start) satisfies this wait on a quick retry, and
+    # the deploy commits mode=fixed before the new unit connects or
+    # logs an auth error. No current-process line is lost by the
+    # exact cutoff: the stat-path start epoch truncates DOWN (a line
+    # written after start is always >= _start); only the rare mtime
+    # fallback can read up to 1 s late, and a registration within
+    # 1 s of process start is implausible (cloudflared needs seconds
+    # to connect). The unknown-start 300 s fallback below is
+    # unchanged (pre-existing A08-01 design).
     _start=$(_argo_unit_start_epoch argo 2>/dev/null || true)
     if [[ "$_start" =~ ^[0-9]+$ ]]; then
-        _fresh_since=$((_start - 5))
+        _fresh_since="$_start"
         _auth_since="$_start"
     else
         _fresh_since=$(($(date +%s) - 300))
@@ -60915,7 +61030,7 @@ _users_sync_removal_cleanup_needed() {
     fi
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -n "$_val" ]] && return 0
     fi
     _stem=$(users_link_stem "$_core" "$_tag" 2>/dev/null || printf '%s' "$_tag")
@@ -60945,7 +61060,13 @@ _users_sync_rebuild_cleanup_still_owed() {
     fi
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        # Q3-2 (GPT assembly review, 20261203): read the EFFECTIVE
+        # value (last assignment) via _xrc_env_port_value, not the
+        # first assignment: an earlier port line with a later empty
+        # line means restore-env-port never ran, and this predicate
+        # must report the cleanup as still owed. Same reader in the
+        # three sibling predicates below.
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -z "$_val" ]] && return 0
     fi
     return 1
@@ -60957,7 +61078,7 @@ _users_sync_rebuild_cleanup_needed() {
     local _core="$1" _tag="$2" _proto="$3" _new="$4" _var='' _val='' _des='' _new_sha='' _des_sha=''
     _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
     if [[ -n "$_var" ]]; then
-        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _val=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
         [[ -z "$_val" ]] && return 0
     fi
     if [[ "$_core" == 'xray' ]]; then
@@ -61004,7 +61125,7 @@ _users_sync_restore_env_port() { # $1=core $2=tag $3=proto
     _port=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r --arg t "$2" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // empty)' 2>/dev/null | head -1) || return 1
     [[ "$_port" =~ ^[0-9]+$ ]] || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
-    _cur=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    _cur=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
     [[ "$_cur" == "$_port" ]] && return 0
     if [[ -n "$_cur" ]]; then
         case "$3" in
@@ -62046,8 +62167,10 @@ users_link_combo() {
             # a bare password then has no matching user (live 404).
             # Mirror the users_link core==hy2 path (H-24(1)): ask the
             # live server config for THIS user's effective credential --
-            # "login:secret" as ONE urlencoded string in userpass mode,
-            # the bare server password in password mode.
+            # "login:secret" as ONE urlencoded string in standalone
+            # userpass mode, the bare server password in password mode
+            # AND for sing-box (Q3-3: sing-box matches the literal
+            # password; only the standalone server splits "login:secret").
             # Audit 20261203 UD-13: that live config must be THIS
             # core's config. The old code always asked the STANDALONE
             # server (/etc/hysteria/config.yaml) even for a sing-box
@@ -62067,7 +62190,14 @@ users_link_combo() {
                 local _sb_user_pw='' _sb_single_pw=''
                 _sb_user_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" --arg n "$name" '.inbounds[]? | select(.tag == $t) | .users[]? | select(.name == $n) | (.password // "")' 2>/dev/null | head -1)
                 if [[ -n "$_sb_user_pw" ]]; then
-                    _hy2_eff="${name}:${_sb_user_pw}"
+                    # Q3-3 (GPT assembly review, 20261203): sing-box
+                    # authenticates the LITERAL password (sing-quic
+                    # userMap[request.Auth], no ":" split; the name is
+                    # only a label). Do NOT prefix "${name}:" here --
+                    # that is correct only for the standalone Hysteria2
+                    # server, whose userpass authenticator splits
+                    # "login:secret" (extras/auth/userpass.go).
+                    _hy2_eff="$_sb_user_pw"
                 else
                     _sb_single_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.password // "")' 2>/dev/null | head -1)
                     [[ -n "$_sb_single_pw" ]] && _hy2_eff="$_sb_single_pw"
@@ -65383,10 +65513,18 @@ snapshot_dns_state() {
         _act=$(_dns_probe_active dnscrypt-proxy) || return 1
         printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
     else printf inactive > "$dir/dnscrypt-service-state"; fi
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         # q10-N1: a missing optional unit (rc 2) is not a query
         # failure: record disabled and continue the snapshot; only a
         # genuine query failure (rc 1) aborts it.
+        # S1-01 (assemble review, 20261203): the no-bus gate was
+        # missing here -- the active probe above has it, but this
+        # enabled probe ran on a bus-less host too, and with the unit
+        # installed list-unit-files finds it, so the probe returns rc
+        # 1 (query failure) and the snapshot aborts. Same DNS-04
+        # class: without a bus, record the disabled default instead
+        # of probing (the restore treats disabled as "do not touch
+        # the enablement", like the systemctl-absent else branch).
         _ens=''; _ens_rc=0
         _ens=$(_dns_probe_enabled dnscrypt-proxy) || _ens_rc=$?
         if (( _ens_rc == 2 )); then _ens='disabled'
@@ -65426,9 +65564,12 @@ snapshot_dns_state() {
     # never read it at all. Record enabled and active separately
     # (inplay is kept: dns_disable_doh still reads it as the
     # ownership proof); restore applies both below.
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         # q10-N1: see the service block above -- a missing optional
         # socket unit records disabled instead of aborting the snapshot.
+        # S1-01 (assemble review, 20261203): same no-bus gate as the
+        # service enabled probe -- without it, a bus-less host with
+        # the socket unit installed aborts the snapshot here.
         _ens=''; _ens_rc=0
         _ens=$(_dns_probe_enabled dnscrypt-proxy.socket) || _ens_rc=$?
         if (( _ens_rc == 2 )); then _ens='disabled'
@@ -65459,7 +65600,16 @@ snapshot_dns_state() {
     # abox-listen.conf behind. Old snapshots without these records
     # are skipped by the restore below.
     local _sock_listen=''
-    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
+    # S1-01 (assemble review, 20261203): same no-bus gate as the
+    # enabled probes above -- `systemctl show` is a bus query, not
+    # an offline one: on a bus-less host it returns empty AND fails,
+    # so the `|| return 1` aborted the snapshot whenever the socket
+    # unit was installed. Without a bus the Listen list cannot be
+    # determined, so record .absent (the restore gates its Listen
+    # comparison on _dns_no_systemd == 0 anyway, and a missing
+    # listen record only makes dns_snapshot_is_clean_doh_state
+    # refresh the baseline -- both safe).
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || return 1
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     else
@@ -78622,7 +78772,7 @@ wallos_version_is_older() {
 }
 
 wallos_candidate_version_allowed() {
-    local candidate="${1#v}" installed_image installed_version rc inspect_err _persisted=''
+    local candidate="${1#v}" installed_image installed_version rc inspect_err _persisted='' _floor=''
     [[ "$candidate" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     [[ "${ABOX_WALLOS_ALLOW_DOWNGRADE:-0}" == 1 ]] && return 0
     inspect_err=$(docker container inspect wallos 2>&1 >/dev/null) || {
@@ -78643,6 +78793,24 @@ wallos_candidate_version_allowed() {
                     return 1
                 fi
                 (( rc == 1 )) && return 0
+            fi
+            # Q4-2 (GPT assembly review, 20261203): when the state
+            # itself is gone (e.g. removed by a failed install's
+            # abort), the version floor recorded by the last
+            # successful state commit still guards the retained
+            # database. Same comparison as the persisted VERSION.
+            if [[ -f "$WALLOS_DIR/.abox-version-floor" && ! -L "$WALLOS_DIR/.abox-version-floor" ]]; then
+                _floor=$(awk -F= '$1=="VERSION" {print $2; exit}' "$WALLOS_DIR/.abox-version-floor" 2>/dev/null || true)
+                if [[ "$_floor" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    [[ "$_floor" == "$candidate" ]] && return 0
+                    wallos_version_is_older "$candidate" "$_floor"
+                    rc=$?
+                    if (( rc == 0 )); then
+                        msg "${RED}$(tprintf wl_cv_downgrade "$candidate" "$_floor")${NC}"
+                        return 1
+                    fi
+                    (( rc == 1 )) && return 0
+                fi
             fi
             return 0
         fi
@@ -78872,6 +79040,36 @@ _wallos_pub_spec() {
     fi
 }
 
+# Q4-5 (GPT assembly review, 20261203): derive the IPv6 bind for
+# 80/tcp from a container's published ports, for the rollback paths.
+# Same a16-N2 rule as the install path: the :: wildcard wins, else
+# the single specific v6 address; several distinct specific v6
+# addresses on the same host port cannot be represented in one slot
+# (rc 1). $1 = container id, $2 = host port. Prints the bind
+# (possibly empty) on stdout. Only bindings on $2 are considered:
+# the rollback publishes the state's port only, so a v6 binding on
+# another host port is out of scope for it.
+wallos_container_bind6_for_80() {
+    local _cid="${1:-}" _port="${2:-}" _bindings='' _binds='' _bip='' _bport='' _v6seen='' _v6n=0
+    [[ -n "$_cid" && -n "$_port" ]] || return 1
+    _bindings=$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$_cid" 2>/dev/null || true)
+    [[ -n "$_bindings" ]] || return 1
+    _binds=$(jq -r '.["80/tcp"][]? | "\(.HostIp // "")\u001f\(.HostPort // "")"' <<< "$_bindings" 2>/dev/null) || return 1
+    while IFS=$'\x1f' read -r _bip _bport; do
+        [[ -n "$_bip" || -n "$_bport" ]] || continue
+        [[ "$_bport" == "$_port" ]] || continue
+        [[ -z "$_bip" ]] && _bip='0.0.0.0'
+        valid_ip_address "$_bip" || return 1
+        [[ "$_bip" == *:* ]] || continue
+        case " ${_v6seen} " in *" ${_bip} "*) ;; *) _v6seen+="${_bip} "; _v6n=$((_v6n + 1)) ;; esac
+    done <<< "$_binds"
+    case " ${_v6seen} " in *" :: "*) printf '%s' '::'; return 0 ;; esac
+    if (( _v6n == 1 )); then printf '%s' "${_v6seen% }"; return 0; fi
+    if (( _v6n > 1 )); then return 1; fi
+    printf '%s' ''
+    return 0
+}
+
 # N-11: Roll back Wallos to a specific version.
 # Args: $1 = version tag (e.g. v2.5.1). Fetches the versioned image from the
 # mirror if not present locally, restores the latest backup, recreates the container.
@@ -78879,11 +79077,13 @@ _wallos_pub_spec() {
 # Tries to bring Wallos back up with the previous image so the service is not
 # left completely down. Data on disk is already the restored backup.
 _wallos_rollback_recover_impl() {
-    local prev_image="$1" port="$2" tz="$3" bind_address="$4" _pre_version="${5:-}" _pre_mode="${6:-}" _pre_pubport="${7:-}" _pre_cfhost="${8:-}"
+    local prev_image="$1" port="$2" tz="$3" bind_address="$4" _pre_version="${5:-}" _pre_mode="${6:-}" _pre_pubport="${7:-}" _pre_cfhost="${8:-}" _bind6="${11:-}"
     local -a _pub_args=()
     # X-03: use explicit bind:port form like the install path (L15630).
     # The old 0.0.0.0 -> "-p port:80" special case also published IPv6 [::]:port.
     [[ -n "$bind_address" ]] && _pub_args=(-p "$(_wallos_pub_spec "$bind_address" "$port")")
+    # Q4-5: republish the preserved IPv6 bind alongside the v4 bind.
+    [[ -n "$_bind6" ]] && _pub_args+=(-p "$(_wallos_pub_spec "$_bind6" "$port")")
     [[ -n "$prev_image" ]] || return 1
     # R13-09: the previous version must be known before the
     # container is touched; an unknown version must fail, never
@@ -79391,6 +79591,22 @@ wallos_rollback_to_version() {
     tz=$(wallos_state_value TZ 2>/dev/null || printf 'UTC')
     bind_address=$(wallos_state_value BIND 2>/dev/null || printf '127.0.0.1')
     valid_canonical_port "$port" || { msg "${RED}$(tr_msg wl_rb_bad_port)${NC}"; return 1; }
+    # Q4-5 (GPT assembly review, 20261203): preserve the live
+    # container's IPv6 publication for 80/tcp (same a16-N2 rule as
+    # the install path). The state records only the v4 BIND, so a
+    # rollback that emits a single -p silently cut off IPv6 clients.
+    # Derived from the pinned container before it is stopped or
+    # removed; an unrepresentable publication warns and proceeds
+    # with the v4 bind only (the rollback's job is to restore a
+    # working container).
+    local _rb_bind6='' _rb_bind6_rc=0
+    if [[ -n "$_rb_cid" ]]; then
+        _rb_bind6=$(wallos_container_bind6_for_80 "$_rb_cid" "$port" 2>/dev/null); _rb_bind6_rc=$?
+        if (( _rb_bind6_rc != 0 )); then
+            _rb_bind6=''
+            msg "${YELLOW}[!] Wallos rollback: the live container's IPv6 publication for 80/tcp cannot be preserved; continuing with the IPv4 bind only.${NC}" >&2
+        fi
+    fi
     # R7-F14-2: pin the backup to a private copy before any validation or
     # restore reads it. The shared backups/ path is writable by root
     # processes outside this function; a swap between the version screen,
@@ -79473,7 +79689,7 @@ wallos_rollback_to_version() {
         }
     fi
     wallos_restore_backup "$_rb_pinned" || { msg "${RED}$(tr_msg wl_rb_restore_fail)${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "$_rb_cid" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         rm -rf -- "$_rb_stage_dir"
         return 1; }
@@ -79492,6 +79708,8 @@ wallos_rollback_to_version() {
     # X-03: explicit bind:port form (matches install path); bare "-p port:80"
     # would also publish IPv6 [::]:port when bind is 0.0.0.0.
     [[ -n "$bind_address" ]] && _pub_args=(-p "$(_wallos_pub_spec "$bind_address" "$port")")
+    # Q4-5: republish the preserved IPv6 bind alongside the v4 bind.
+    [[ -n "$_rb_bind6" ]] && _pub_args+=(-p "$(_wallos_pub_spec "$_rb_bind6" "$port")")
     # Empty bind_address: omit -p entirely (no port publication, fail-closed).
     # Audit 20261203 G9a-WL-14: record the replacement container's ID
     # via --cidfile (same pattern as wallos_restore_direct_container /
@@ -79501,29 +79719,37 @@ wallos_rollback_to_version() {
     # which would also delete a concurrently created same-name managed
     # container. A failed run may still leave a cidfile (G9b-02(A));
     # read it first, in both branches.
-    local _rb_new_cid_dir='' _rb_new_cid=''
+    local _rb_new_cid_dir='' _rb_new_cid='' _rb_run_out=''
     local -a _rb_cid_args=()
     _rb_new_cid_dir=$(mktemp -d "${TMPDIR:-/tmp}/abox-wallos-cid.XXXXXXXXXX" 2>/dev/null || true)
     if [[ -n "$_rb_new_cid_dir" ]]; then _rb_cid_args=(--cidfile "$_rb_new_cid_dir/id"); fi
-    docker run -d "${_rb_cid_args[@]}" --name wallos --label com.alariclin.abox.managed=true \
+    # Q4-4 (GPT assembly review, 20261203): capture the ID `docker run
+    # -d` prints on stdout as the primary new-container ID. The
+    # --cidfile is only a fallback: if mktemp failed there is no
+    # cidfile, and the old fallback (${_rb_new_cid:-$_rb_cid}) handed
+    # recovery the already-gone pre-rollback ID, so recovery refused
+    # to remove the (different) live holder and the broken new
+    # container kept running with the target data.
+    _rb_run_out=$(docker run -d "${_rb_cid_args[@]}" --name wallos --label com.alariclin.abox.managed=true \
         "${WALLOS_DOCKER_HARDENING[@]}" \
         -v "$WALLOS_DIR/db:/var/www/html/db" \
         -v "$WALLOS_DIR/logos:/var/www/html/images/uploads/logos" \
-        -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image" >/dev/null || {
+        -e TZ="$tz" "${_pub_args[@]}" --restart unless-stopped "$run_image") || {
         if [[ -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
         rm -rf -- "$_rb_new_cid_dir" 2>/dev/null || true
         msg "${RED}$(tprintf wl_rb_start_fail "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
-    if [[ -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
+    _rb_new_cid=$(_wallos_normalize_container_id "$_rb_run_out" 2>/dev/null || true)
+    if [[ -z "$_rb_new_cid" && -n "$_rb_new_cid_dir" && -f "$_rb_new_cid_dir/id" ]]; then IFS= read -r _rb_new_cid < "$_rb_new_cid_dir/id" || true; fi
     rm -rf -- "$_rb_new_cid_dir" 2>/dev/null || true
     # U217: an omitted -p means the rolled-back container is
     # unpublished; do not demand a publication it will never have.
     local _health_mode=published
     (( ${#_pub_args[@]} == 0 )) && _health_mode=unpublished
     wallos_wait_healthy "$port" "$_health_mode" || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # Audit 20261203 G9a-WL-06: HTTP health alone cannot see a
@@ -79533,7 +79759,7 @@ wallos_rollback_to_version() {
     # state and deleting the only pre-rollback rescue copy; on
     # failure recover exactly like the HTTP-health failure above.
     wallos_db_health || { msg "${RED}$(tprintf wl_rb_unhealthy "$target_tag")${NC}"
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     wallos_write_state "$run_image" "$port" "$tz" "$bind_address" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${target_tag#v}" 1 || {
@@ -79542,7 +79768,7 @@ wallos_rollback_to_version() {
         # successful one: recover to the pre-rollback container and
         # data instead of leaving the new image running with the
         # target data and stale state.
-        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" && \
+        _wallos_rollback_recover "$prev_image" "$port" "$tz" "$bind_address" "$_pre_rb_version" "$_pre_rb_mode" "$_pre_rb_pubport" "$_pre_rb_cfhost" "${_rb_new_cid:-$_rb_cid}" "$_rb_rescue" "$_rb_bind6" && \
             msg "${YELLOW}$(tr_msg wl_rb_recovered)${NC}"
         return 1; }
     # G9a-1: the container is healthy and the state is committed: only
@@ -82391,8 +82617,20 @@ wallos_https_80_family_owned() {
     case "$_backend" in
         iptables)
             if [[ "$_fam" == v6 ]]; then
-                if ! command -v ip6tables >/dev/null 2>&1 || ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+                # Q4-3 (GPT assembly review, 20261203): a missing
+                # ip6tables binary means no v6 rule can exist (rc 1,
+                # "not owned"), but a failed `ip6tables -S INPUT`
+                # query is unknowable (rc 2): the caller skips the
+                # firewall change on rc 2, so a transient query
+                # failure (e.g. xtables lock contention) must not be
+                # reported as "not owned" -- the postcheck could then
+                # see the pre-existing rule and mark it newly added,
+                # and a later setup failure would delete it.
+                if ! command -v ip6tables >/dev/null 2>&1; then
                     return 1
+                fi
+                if ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+                    return 2
                 fi
                 iptables_rule_check "$IPT6" INPUT -p tcp --dport 80 -m comment --comment "A-Box-80-tcp" -j ACCEPT
                 _rc=$?
@@ -83319,6 +83557,27 @@ wallos_write_state() {
     # state it never touched (must be kept). Reset by
     # wallos_install_or_update at the start of each run.
     WALLOS_STATE_WRITTEN_BY_THIS_RUN=1
+    # Q4-2 (GPT assembly review, 20261203): record the version floor
+    # in a file the install abort never deletes. The abort (G9b-WL-18)
+    # removes .abox-state when this run wrote it, which erased the
+    # only VERSION record of a retained database; the next run then
+    # admitted an older image against it. The floor is written on
+    # every successful state commit (install/update/rollback/recovery)
+    # and survives the abort, so the candidate check can still refuse
+    # a downgrade. Best-effort: a floor-write failure warns but does
+    # not fail the already-committed state write. (If the operator
+    # deletes the database by hand, the floor stays and may refuse an
+    # older image until the file is removed or ABOX_WALLOS_ALLOW_DOWNGRADE=1.)
+    if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        local _floor_tmp=''
+        _floor_tmp=$(umask 077; mktemp "$WALLOS_DIR/.abox-version-floor.new.XXXXXX" 2>/dev/null || true)
+        if [[ -n "$_floor_tmp" ]] && printf 'VERSION=%s\n' "$version" > "$_floor_tmp" 2>/dev/null && chmod 600 "$_floor_tmp" 2>/dev/null && mv -f -- "$_floor_tmp" "$WALLOS_DIR/.abox-version-floor" 2>/dev/null; then
+            :
+        else
+            rm -f -- "$_floor_tmp" 2>/dev/null || true
+            msg "${YELLOW}[!] Could not record the Wallos version floor; a later install may not refuse a downgrade against the retained database.${NC}" >&2
+        fi
+    fi
     return 0
 }
 
@@ -100119,17 +100378,32 @@ EOF_W2F1
             _xrc_publish_desired_config >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 desired-config publish'; failures=$((failures + 1)); }
             [[ "$(stat -c %a "$_w2d/ddr/.xray-desired-config.json" 2>/dev/null || echo '')" == '600' ]] || { echo 'FAIL: W2-FAIL-1 desired config must be 0600'; failures=$((failures + 1)); }
             _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 exact-match desired config must be usable'; failures=$((failures + 1)); }
-            # NEW-03 negative case: same port sets, but the live config
-            # carries different inbound identities -- the gate must
-            # reject the staged file (this is the production behaviour
-            # that keeps a stale desired file from resurrecting a
-            # deleted credential).
+            # NEW-03 negative case: the live config carries different
+            # inbound identities -- the gate must reject the staged file
+            # (this is the production behaviour that keeps a stale
+            # desired file from resurrecting a deleted credential).
+            # NOTE: this case also changes topology (api-only desired
+            # vs a vision live inbound), so on its own it cannot prove
+            # the gate compares identities rather than tags/ports; the
+            # same-topology identity test below is the discriminating
+            # one (GPT assembly review Q1, 20261203).
             printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-1111-1111-111111111111"}]}}]}' > "$_w2d/live-other.json"
             XRAY_CFG="$_w2d/live-other.json"
             if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 desired config must be rejected when live identities differ'; failures=$((failures + 1)); fi
             XRAY_CFG="$_w2d/xray.json"
             printf 'VLESS_PORT="443"\nXHTTP_PORT="8443"\nSS_PORT="2053"\n' > "$_w2d/.env"
             if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 stale desired config must be rejected'; failures=$((failures + 1)); fi
+            # NEW-03 same-topology identity test (GPT assembly review
+            # Q1, 20261203): one unchanged vision listener, two clients.
+            # Identical desired+live must pass; deleting one client from
+            # live (same tag/port/protocol) must reject -- this is the
+            # case a tags/ports-only gate would wrongly accept.
+            printf '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085},{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"22222222-2222-2222-2222-222222222222"},{"id":"33333333-3333-3333-3333-333333333333"}]}}]}' > "$_w2d/xray.json"
+            printf 'CORE="xray"\nMODE="ALL"\nVLESS_PORT="443"\nXHTTP_PORT=""\nSS_PORT=""\nSOCKS_PORT=""\nTROJAN_PORT=""\n' > "$_w2d/.env"
+            _xrc_publish_desired_config >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 desired-config publish (two-client)'; failures=$((failures + 1)); }
+            _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1 || { echo 'FAIL: W2-FAIL-1 identical desired config must be usable'; failures=$((failures + 1)); }
+            printf '{"inbounds":[{"tag":"api","protocol":"dokodemo-door","port":10085},{"tag":"vision","protocol":"vless","port":443,"settings":{"clients":[{"id":"22222222-2222-2222-2222-222222222222"}]}}]}' > "$_w2d/xray.json"
+            if _xrc_desired_config_usable "$_w2d/work.json" >/dev/null 2>&1; then echo 'FAIL: W2-FAIL-1 desired config must be rejected when a live client is deleted'; failures=$((failures + 1)); fi
         else
             echo 'SKIP: W2-FAIL-1 desired-config publish/gate (needs root)'
         fi

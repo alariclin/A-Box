@@ -510,8 +510,9 @@ _argo_unit_start_epoch() { # $1 = unit -> process start epoch on stdout, rc 1 on
     # time but was observed 1s late, while the stat field matches
     # ps exactly; the mtime stays only as a fallback when the stat
     # parse fails. cloudflared's log timestamps share the host
-    # clock, so a 5s grace (applied by the caller) covers
-    # second-resolution skew only.
+    # clock. (Q3-4: the caller no longer applies a grace margin on
+    # this epoch; the stat path truncates down, so a current-process
+    # log line is never before it.)
     _stat=$(awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$_pid/stat" 2>/dev/null || true)
     _btime=$(awk '/^btime/{print $2}' /proc/stat 2>/dev/null || true)
     _tck=$(getconf CLK_TCK 2>/dev/null || true)
@@ -1027,9 +1028,11 @@ argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
     # a previous process (started before this deploy) must not
     # satisfy this wait, and an auth failure from the current
     # process must beat any older fresh registration, so the auth
-    # check runs first in every poll iteration. The -5 s margin
-    # absorbs skew between the unit start and its first log line;
-    # when the start epoch is unknown, fall back to now-300.
+    # check runs first in every poll iteration. (Q3-4: the former
+    # -5 s registration margin is removed for the same reason -- a
+    # retained log lets a previous attempt's registration inside
+    # [_start-5, _start) satisfy the wait on a quick retry.)
+    # When the start epoch is unknown, fall back to now-300.
     # GPT-REV-G5a-01 (20261203): the -5 s margin must NOT apply to
     # the auth check. A previous process that failed auth and exited
     # less than 5 s before this unit started leaves an auth-failure
@@ -1040,9 +1043,21 @@ argo_wait_fixed_ready() { # $1=log $2=timeout(sec, default 60)
     # still produces fresh lines after _start. Registration keeps
     # the -5 s margin (it is a one-time line; skew must not lose
     # it).
+    # Q3-4 (GPT assembly review, 20261203): the registration margin
+    # is removed too. The rollback keeps the diagnostic log (A08-12
+    # keep-log), so a previous attempt's registration inside
+    # [_start-5, _start) satisfies this wait on a quick retry, and
+    # the deploy commits mode=fixed before the new unit connects or
+    # logs an auth error. No current-process line is lost by the
+    # exact cutoff: the stat-path start epoch truncates DOWN (a line
+    # written after start is always >= _start); only the rare mtime
+    # fallback can read up to 1 s late, and a registration within
+    # 1 s of process start is implausible (cloudflared needs seconds
+    # to connect). The unknown-start 300 s fallback below is
+    # unchanged (pre-existing A08-01 design).
     _start=$(_argo_unit_start_epoch argo 2>/dev/null || true)
     if [[ "$_start" =~ ^[0-9]+$ ]]; then
-        _fresh_since=$((_start - 5))
+        _fresh_since="$_start"
         _auth_since="$_start"
     else
         _fresh_since=$(($(date +%s) - 300))

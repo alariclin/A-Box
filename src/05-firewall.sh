@@ -1552,7 +1552,12 @@ remove_abox_native_firewall_rule() {
                     break
                 done < "$ABOX_FW_STATE"
                 if (( _did_delete == 1 )); then
-                    forget_native_firewall_rule "$spec" "$proto" ufw "" "rule" || return 1
+                    local _forgot=0
+                    if forget_native_firewall_rule "$spec" "$proto" ufw "" "rule"; then
+                        _forgot=1
+                    else
+                        return 1
+                    fi
                     # FW-07 (20261203): the delete above ran outside the
                     # state lock (the lock is only taken inside forget),
                     # so a replay between the delete and the forget could
@@ -1561,7 +1566,17 @@ remove_abox_native_firewall_rule() {
                     # Re-delete after the forget: no record remains, so
                     # no replay can re-add after this point. A failure
                     # here reports failure instead of silent success.
-                    ufw_delete_owned_rules "$spec" "$proto" || return 1
+                    # Q2-2 (GPT assembly review, 20261203): the record
+                    # is already forgotten; if this re-delete fails, the
+                    # rule may still be live with no ledger entry for a
+                    # retry -- re-register it (best-effort; a stale
+                    # record self-cleans on the next remove).
+                    if ! ufw_delete_owned_rules "$spec" "$proto"; then
+                        if (( _forgot == 1 )); then
+                            record_native_firewall_rule ufw "$spec" "$proto" rule >/dev/null 2>&1 || true
+                        fi
+                        return 1
+                    fi
                 fi
             fi
             return 0
@@ -1630,7 +1645,12 @@ remove_abox_native_firewall_rule() {
                 _unc2=''
                 if _unc2=$(firewalld_uncovered_port_specs "$_spec" "$proto" "$_scope" "$_rzone2" 2>/dev/null); then
                     if [[ "$_unc2" == "$_spec" ]]; then
-                        forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope" || failed=1
+                        local _forgot=0
+                        if forget_native_firewall_rule "$_spec" "$proto" firewalld "$_zone" "$_scope"; then
+                            _forgot=1
+                        else
+                            failed=1
+                        fi
                         # FW-07 (20261203): same race as the ufw branch
                         # -- the live delete above ran outside the state
                         # lock, so a replay between it and the forget
@@ -1652,6 +1672,18 @@ remove_abox_native_firewall_rule() {
                             else
                                 failed=1
                             fi
+                        fi
+                        # Q2-2 (GPT assembly review, 20261203): the
+                        # record is already forgotten here; if the
+                        # post-forget re-delete/re-verify failed, the
+                        # port may still be live with no ledger entry
+                        # for a retry. Re-register it (best-effort):
+                        # a stale record self-cleans on the next
+                        # remove, while a live port keeps its retry
+                        # path. (record dedupes, so re-registering an
+                        # already-present record is a no-op.)
+                        if (( _forgot == 1 && failed == 1 )); then
+                            record_native_firewall_rule firewalld "$_spec" "$proto" "$_scope" "$_zone" >/dev/null 2>&1 || true
                         fi
                     else
                         failed=1
@@ -2747,15 +2779,26 @@ reorder_ss_whitelist_rules_one() {
         _inner_rc=$?
         if (( _clamped )); then
             if (( _inner_rc != 0 )); then
-                # FW-01 (20261203): the inner rollback failed, but the
-                # clamp already set INPUT DROP -- restore the saved
-                # policy before returning, or the host is left
-                # default-deny. The restore is best-effort: if it
-                # fails, the hint below names the snapshot and the
-                # manual restore command, and the snapshot is kept
-                # (R5-07) either way.
-                if ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
-                    printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
+                # Q2-1 (GPT assembly review, 20261203): the inner
+                # failure leaves the live rules unverified -- restoring
+                # ACCEPT could expose the whitelisted port if its
+                # terminal DROP was not restored. Restore ACCEPT only
+                # when the live rules (policy excluded) match the
+                # pre-rollback state; otherwise keep the DROP clamp
+                # (fail closed), keep the snapshot (R5-07), and print
+                # the manual restore hint below. The FW-01 concern
+                # (host left default-deny) is bounded: the snapshot is
+                # kept and the next probe/rollback retry restores it.
+                local _now_np='' _orig_np='' _rules_ok=0
+                if capture_firewall_views; then
+                    _now_np=$(printf '%s\n' "$current_rules_output" | awk '!/^-P[[:space:]]/')
+                    _orig_np=$(printf '%s\n' "$original_rules_output" | awk '!/^-P[[:space:]]/')
+                    [[ "$_now_np" == "$_orig_np" ]] && _rules_ok=1
+                fi
+                if (( _rules_ok == 1 )); then
+                    if ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then
+                        printf '%s\n' "$(tr_msg rb_policy_restore_fail)" >&2
+                    fi
                 fi
                 printf '%s\n' "$(tprintf rb_inner_fail "$recovery_snapshot" "${cmd}-restore < $recovery_snapshot")" >&2
             elif ! _iptables_do "$cmd" -P INPUT "$_saved_policy" >/dev/null 2>&1; then

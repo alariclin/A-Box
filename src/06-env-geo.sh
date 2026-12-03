@@ -1475,6 +1475,47 @@ _xrc_port_entry_covers() {
     return 1
 }
 
+# Q2-4 (GPT assembly review, 20261203): enumerate the numeric members
+# of a live port entry (single number, "lo-hi" range, or comma list --
+# the same shapes _xrc_port_entry_covers handles). One port per line.
+# Ranges wider than 1024 ports are skipped: a >1024 span is not a
+# plausible ENC port and expanding it would flood the caller with
+# thousands of firewall calls. A segment that is neither a number nor
+# a range contributes nothing.
+_xrc_port_entry_members() {
+    local _entry="$1" _lo _hi _seg _rest _p
+    if [[ "$_entry" == *,* ]]; then
+        _rest="$_entry"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            _xrc_port_entry_members "$_seg"
+        done
+        return 0
+    fi
+    if [[ "$_entry" =~ ^[0-9]+$ ]]; then
+        [[ "${#_entry}" -le 5 ]] || return 0
+        (( 10#$_entry >= 1 && 10#$_entry <= 65535 )) || return 0
+        printf '%s\n' "$((10#$_entry))"
+        return 0
+    fi
+    if [[ "$_entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+        (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 0
+        (( 10#$_hi - 10#$_lo <= 1024 )) || return 0
+        for ((_p = 10#$_lo; _p <= 10#$_hi; _p++)); do
+            printf '%s\n' "$_p"
+        done
+        return 0
+    fi
+    return 0
+}
+
 # NEW-03 (20261203): inbound identity (tag + protocol + client ids) of a
 # config file, one TSV line per inbound per client, sorted. Prints
 # nothing and returns 1 when the file does not parse.

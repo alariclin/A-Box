@@ -1165,6 +1165,21 @@ vless_enc_load_pair() {
     return 0
 }
 
+# Pick the 2nd (ML-KEM-768, post-quantum) pair from `xray vlessenc`
+# output; prints "decryption\nencryption" on stdout, rc 1 when the
+# pair is missing or malformed. ST-04: this used to be inline in
+# vless_enc_ensure_pair, so the self-test could only re-implement the
+# pipeline on a fixture string instead of calling production code.
+_vless_enc_pick_pair() {
+    local _out="$1" _dec='' _enc=''
+    _dec=$(printf '%s' "$_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')
+    _enc=$(printf '%s' "$_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')
+    _vless_enc_desc_valid "$_dec" 600s || return 1
+    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    printf '%s\n%s\n' "$_dec" "$_enc"
+    return 0
+}
+
 # Ensure the shared descriptor pair exists. An existing valid pair is
 # kept (never rotated); otherwise generate it with the INSTALLED Xray
 # binary -- `xray vlessenc` succeeding IS the installed-core gate
@@ -1174,12 +1189,11 @@ vless_enc_load_pair() {
 vless_enc_ensure_pair() {
     if vless_enc_load_pair 2>/dev/null; then return 0; fi
     [[ -x /usr/local/bin/xray ]] || return 1
-    local _out _dec _enc _tmp _f
+    local _out _dec _enc _tmp _f _pair
     _out=$(/usr/local/bin/xray vlessenc 2>/dev/null) || return 1
-    _dec=$(printf '%s' "$_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')
-    _enc=$(printf '%s' "$_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')
-    _vless_enc_desc_valid "$_dec" 600s || return 1
-    _vless_enc_desc_valid "$_enc" 0rtt || return 1
+    _pair=$(_vless_enc_pick_pair "$_out") || return 1
+    _dec=${_pair%%$'\n'*}
+    _enc=${_pair#*$'\n'}
     _f="${VLESS_ENC_PAIR_FILE:-/etc/ddr/.vless-enc-pair}"
     _tmp=$(mktemp /tmp/A-Box-vless-enc-pair.XXXXXX) || return 1
     printf 'decryption=%s\nencryption=%s\n' "$_dec" "$_enc" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }

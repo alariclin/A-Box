@@ -167,6 +167,28 @@ PY_ABOX_SIG
         if [[ -e /etc/ddr || -L /etc/ddr ]]; then real_abox_exists=1; fi
         real_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr baseline signature unavailable'; failures=$((failures + 1)); }
     fi
+    # ST-10: live /etc/ddr side-effect comparison, shared by the
+    # mid-test failure checkpoint and the final verdict: a test that
+    # fails AND mutates live state must report the mutation, not just
+    # the failure count. (The two call sites are mutually exclusive:
+    # the checkpoint returns, so the final call never double-reports.)
+    _selftest_check_live_abox_sig() {
+        if (( EUID != 0 )); then return 0; fi
+        local post_abox_sig='' post_abox_exists=0
+        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
+        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); return 0; }
+        # The signature is two lines: the whole-tree hash (users.d
+        # content/mtime excluded, see selftest_abox_signature) plus
+        # the users.d relative-path-set hash. Known residual race: a
+        # USERGUARD tick firing a real quota/expiry transition mid-run
+        # can still rewrite .env/desired/subscription via users_sync;
+        # the steady-state tick (registry rewrite only) is excluded.
+        if (( post_abox_exists != real_abox_exists )); then
+            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
+        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
+            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
+        fi
+    }
     assert_ok() { "$@" >/dev/null 2>&1 || { echo "FAIL: $*"; failures=$((failures + 1)); }; }
     assert_bad() { "$@" >/dev/null 2>&1 && { echo "FAIL expected bad: $*"; failures=$((failures + 1)); } || true; }
     selftest_has() { command -v "$1" >/dev/null 2>&1; }
@@ -2813,11 +2835,33 @@ PY_TAMPER_ACME
         unset old_hy_user old_hy_group
     fi
 
+    # ST-02: archive-bad carries the same .env + manifest metadata as
+    # archive-good, so the escape symlink is the ONLY defect: a
+    # rejection can no longer be blamed on missing metadata. The
+    # manifest is generated BEFORE planting the symlink
+    # (create_backup_manifest refuses non-regular files), and the
+    # same tree without the link must validate (positive control).
     mkdir -p "$tmp/archive-bad/root/etc/ddr" "$tmp/archive-bad/meta"
-    ln -s ../../../../etc/shadow "$tmp/archive-bad/root/etc/ddr/escape"
+    printf 'CORE=xray\n' > "$tmp/archive-bad/root/etc/ddr/.env"
+    printf '%s\n' 'A-Box backup manifest v3' > "$tmp/archive-bad/meta/manifest.version"
+    : > "$tmp/archive-bad/meta/managed-paths.txt"
+    : > "$tmp/archive-bad/meta/services.state"
+    printf '%s\n' iptables > "$tmp/archive-bad/meta/firewall.backend"
+    : > "$tmp/archive-bad/meta/iptables.snapshot"
+    : > "$tmp/archive-bad/meta/ip6tables.snapshot"
+    : > "$tmp/archive-bad/meta/cron.abox.txt"
     if selftest_has python3 || tar --help 2>&1 | grep -Fq -- '--owner='; then
+        if selftest_has python3; then
+            assert_ok create_backup_manifest "$tmp/archive-bad" "$tmp/archive-bad/meta/manifest.sha256"
+        fi
+        ln -s ../../../../etc/shadow "$tmp/archive-bad/root/etc/ddr/escape"
         selftest_pack_tar_gz "$tmp/archive-bad" "$tmp/bad.tar.gz" 1 || { echo 'FAIL: bad backup fixture tar creation'; failures=$((failures + 1)); }
         assert_bad validate_backup_archive "$tmp/bad.tar.gz"
+        if selftest_has python3; then
+            rm -f -- "$tmp/archive-bad/root/etc/ddr/escape"
+            selftest_pack_tar_gz "$tmp/archive-bad" "$tmp/bad-clean.tar.gz" 1 || { echo 'FAIL: bad-clean backup fixture tar creation'; failures=$((failures + 1)); }
+            assert_ok validate_backup_archive "$tmp/bad-clean.tar.gz"
+        fi
     else
         selftest_note 'malicious backup archive rejection skipped (no python3/GNU tar)'
     fi
@@ -2909,7 +2953,10 @@ EOF_SELFTEST_IPT
     UUID=00000000-0000-4000-8000-000000000000
     VLESS_SNI=www.example.com
     VISION_SNI=www.microsoft.com
-    XHTTP_SNI=www.microsoft.com
+    # ST-03: XHTTP_SNI must differ from VISION_SNI, or a builder that
+    # misreads VISION_SNI for the XHTTP leg still produces the same
+    # output and the split test cannot tell the two sources apart.
+    XHTTP_SNI=www.cloudflare.com
     VLESS_PORT=8443
     XHTTP_PORT=9443
     SS_PORT=2053
@@ -2951,7 +2998,7 @@ EOF_SELFTEST_IPT
     # XHTTP build below (menu 18 entry).
     jq -e '[.inbounds[] | select(.tag=="xhttp")] | length == 0' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray ALL must not include an xhttp inbound'; failures=$((failures + 1)); }
     ( build_xray_config XHTTP "$tmp/xray/config-xhttp.json" ) || { echo 'FAIL: build_xray_config XHTTP'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.microsoft.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.protocol=="vless" and .port==9443 and .streamSettings.realitySettings.serverNames[0]=="www.cloudflare.com")' "$tmp/xray/config-xhttp.json" >/dev/null 2>&1 || { echo 'FAIL: Xray XHTTP SNI split'; failures=$((failures + 1)); }
     jq -e 'all(.inbounds[] | select(.protocol=="vless"); .streamSettings.realitySettings.minClientVer == "1.8.2")' "$tmp/xray/config.json" >/dev/null 2>&1 || { echo 'FAIL: Xray REALITY minClientVer compatibility guard'; failures=$((failures + 1)); }
     # XHTTP+CDN generator (verification branch): render + cert validation +
     # client round-trip with throwaway CA-signed end-entity certs for the
@@ -3092,8 +3139,18 @@ Authentication: X25519, not Post-Quantum
 Authentication: ML-KEM-768, Post-Quantum
 "decryption": "mlkem768x25519plus.native.600s.CCCCMKEM768"
 "encryption": "mlkem768x25519plus.native.0rtt.DDDDMKEM768"'
-    [[ "$(printf '%s' "$_vl_out" | grep -o '"decryption": "[^"]*"' | sed -n '2p' | sed 's/^"decryption": "//; s/"$//')" == 'mlkem768x25519plus.native.600s.CCCCMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) decryption descriptor'; failures=$((failures + 1)); }
-    [[ "$(printf '%s' "$_vl_out" | grep -o '"encryption": "[^"]*"' | sed -n '2p' | sed 's/^"encryption": "//; s/"$//')" == 'mlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) encryption descriptor'; failures=$((failures + 1)); }
+    # ST-04: call the production picker, not a re-implementation of
+    # its grep/sed pipeline -- the old assertions verified the fixture
+    # pipeline itself, so production picking the 1st pair instead of
+    # the 2nd still passed. The expected values are the 2nd pair's.
+    local _vl_pair=''
+    _vl_pair=$(_vless_enc_pick_pair "$_vl_out") || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) pair'; failures=$((failures + 1)); }
+    [[ "$_vl_pair" == $'mlkem768x25519plus.native.600s.CCCCMKEM768\nmlkem768x25519plus.native.0rtt.DDDDMKEM768' ]] || { echo 'FAIL: vlessenc parsing must take the 2nd (ML-KEM-768) decryption/encryption descriptors'; failures=$((failures + 1)); }
+    # Negative control: a single-pair output has no 2nd pair to take.
+    local _vl_one='Authentication: X25519, not Post-Quantum
+"decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
+"encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"'
+    _vless_enc_pick_pair "$_vl_one" >/dev/null 2>&1 && { echo 'FAIL: vlessenc parsing must reject a single-pair output'; failures=$((failures + 1)); }
     # Opt-in build: both ENC inbounds appear with the pair descriptor
     # on their own ports; the compatible inbounds stay "none".
     ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
@@ -3264,11 +3321,29 @@ Authentication: ML-KEM-768, Post-Quantum
         _enc_new_nobak=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_no_backup /tmp/A-Box-xray-enc-bak.TEST 2>/dev/null)
         _enc_new_partial=$(ABOX_LANG="$_enc_new_lang" tprintf vless_enc_rollback_partial 'port 41200 remains' 2>/dev/null)
         [[ -n "$_enc_new_xonly" && "$_enc_new_xonly" == *'XHTTP-ENC'* ]] || { echo "FAIL: vless_enc_enabled_xhttp_only must render in $_enc_new_lang"; failures=$((failures + 1)); }
-        [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *'configured state only'* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
+        # ST-05: assert each language's OWN wording, not the English
+        # phrase -- the English parenthetical is embedded in every
+        # translation, so the old check also passed on an English
+        # fallback (missing translation) and would fail a correct
+        # translation that dropped the parenthesis.
+        local _enc_unver_kw=''
+        case "$_enc_new_lang" in
+            zh) _enc_unver_kw='配置状态' ;;
+            en) _enc_unver_kw='configured state only' ;;
+            ru) _enc_unver_kw='настроенное состояние' ;;
+            fa) _enc_unver_kw='وضعیت پیکربندی‌شده' ;;
+            zh-tw) _enc_unver_kw='設定狀態' ;;
+            ja) _enc_unver_kw='設定上の状態' ;;
+        esac
+        [[ -n "$_enc_new_unver" && "$_enc_new_unver" == *"$_enc_unver_kw"* ]] || { echo "FAIL: vless_enc_status_unverified must render in $_enc_new_lang"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_rb" && "$_enc_new_rb" == *'/tmp/A-Box-xray-enc-bak.TEST'* ]] || { echo "FAIL: vless_enc_rollback_failed must render in $_enc_new_lang"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_nobak" && "$_enc_new_nobak" == *'/tmp/A-Box-xray-enc-bak.TEST'* && "$_enc_new_nobak" != *'kept at'* ]] || { echo "FAIL: vless_enc_rollback_no_backup must render in $_enc_new_lang without claiming a copy was kept"; failures=$((failures + 1)); }
         [[ -n "$_enc_new_partial" && "$_enc_new_partial" == *'port 41200 remains'* ]] || { echo "FAIL: vless_enc_rollback_partial must render in $_enc_new_lang"; failures=$((failures + 1)); }
     done
+    # ST-05 negative control: the zh rendering must differ from the en
+    # one -- an English fallback (missing translation) would make them
+    # identical, which the old English-phrase check could not catch.
+    [[ "$(ABOX_LANG=zh tr_msg vless_enc_status_unverified 2>/dev/null)" != "$(ABOX_LANG=en tr_msg vless_enc_status_unverified 2>/dev/null)" ]] || { echo 'FAIL: vless_enc_status_unverified zh must differ from en (English fallback?)'; failures=$((failures + 1)); }
     # F-S1-02: the registry-failure diagnostics render in all six
     # languages; the enable path registers only the legs actually built
     # and restores only the tags it attempted; and the registry
@@ -3310,10 +3385,15 @@ Authentication: ML-KEM-768, Post-Quantum
     mkdir -p "$_enc_contra_dir" || { echo 'FAIL: F-S1-02 contra fixture must be creatable'; failures=$((failures + 1)); }
     cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$_enc_contra_dir/vision-enc.json" || { echo 'FAIL: F-S1-02 contra fixture must copy the registry'; failures=$((failures + 1)); }
     : > "$_enc_contra_dir/vision-enc.absent" || { echo 'FAIL: F-S1-02 contra fixture must write the marker'; failures=$((failures + 1)); }
-    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
     printf '%s' '{"core": "xray", "tag": "vision-enc", "protocol": "vless", "server_secret": "", "users": [{"name": "main", "secret": "33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    # ST-06: the `before` copy must be taken AFTER overwriting live
+    # with the contradictory content, and the assertion polarity is
+    # "equal means untouched" -- the old copy was taken before the
+    # overwrite with an inverted `&& FAIL`, so a restore that deleted
+    # or rewrote live still passed.
+    cp -a -- "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json"
     ( _vless_enc_reg_restore "$_enc_contra_dir" vision-enc ) && { echo 'FAIL: _vless_enc_reg_restore must refuse contradictory snapshot records'; failures=$((failures + 1)); }
-    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" && { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
+    _vless_enc_reg_files_equal "$ABOX_USERS_DIR/xray__vision-enc.json" "$tmp/enc-reg-contra-before.json" || { echo 'FAIL: contradictory-record restore must leave the live registry untouched'; failures=$((failures + 1)); }
     # F-S1-02 v5: absence proof trusts stat exit status + ENOENT only.
     ( _vless_enc_reg_absent "$ABOX_USERS_DIR/xray__vision-enc.json" ) && { echo 'FAIL: _vless_enc_reg_absent must report an existing registry as present'; failures=$((failures + 1)); }
     ( _vless_enc_reg_absent "$tmp/enc-reg-no-such.json" ) || { echo 'FAIL: _vless_enc_reg_absent must report a missing registry as absent'; failures=$((failures + 1)); }
@@ -3362,8 +3442,13 @@ Authentication: ML-KEM-768, Post-Quantum
     # Partial success: a registry whose inbound is gone from the live
     # config (xhttp is not in VLESS_SS) is skipped, the good link stays.
     printf '%s' '{"core":"xray","tag":"xhttp","protocol":"vless","users":[{"name":"main","secret":"33333333-3333-4333-8333-333333333333","uuid":"33333333-3333-4333-8333-333333333333"}]}' > "$ABOX_USERS_DIR/xray__xhttp.json"
+    # ST-07: plant a sentinel in the previous export's output first --
+    # without it, a second export that returns 0 without rewriting
+    # uri-list.txt still passes every content check on the stale file.
+    printf '%s\n' 'STALE-EXPORT-SENTINEL' > "$SUBSCRIBE_DIR/uri-list.txt"
     _o6_n=$(users_export_all 2>/dev/null) || { echo 'FAIL: O6-03 users_export_all must still succeed when one user link fails'; failures=$((failures + 1)); }
     [[ "$_o6_n" == '1' ]] || { echo 'FAIL: O6-03 users_export_all must still export exactly 1 link with a dead xhttp registry present'; failures=$((failures + 1)); }
+    grep -Fq 'STALE-EXPORT-SENTINEL' "$SUBSCRIBE_DIR/uri-list.txt" && { echo 'FAIL: O6-03 second export must rewrite uri-list.txt, not leave the previous content'; failures=$((failures + 1)); }
     # a20-N2 (audit-20261201): assert the file is readable BEFORE the
     # `! grep` absence check -- a missing/unreadable file makes grep
     # exit 2, which `!` turns into a pass, conflating "dead link
@@ -3771,12 +3856,23 @@ PY_SELFTEST_YAML
             # subshell exit 127, which the `... && { echo FAIL; }`
             # assertions below never see (vacuous pass). Assert the
             # functions exist as functions after sourcing.
-            ( source "$_o42_tmp/tmpl-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_tm_state_rollback 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test traffic template extraction missed a function'; failures=$((failures + 1)); }
-            ( source "$_o42_tmp/main-fns.sh"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == 'function' ]] && [[ "$(type -t __abox_traffic_state_rollback 2>/dev/null)" == 'function' ]] && [[ "$(type -t desired_state_valid 2>/dev/null)" == 'function' ]] && [[ "$(type -t traffic_period_valid 2>/dev/null)" == 'function' ]] ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test main extraction missed a function'; failures=$((failures + 1)); }
+            # ST-08(a): the type -t check must run in a CLEAN bash -c,
+            # not a subshell that inherits this shell's already-loaded
+            # functions -- the inherited copy made the check true even
+            # when the extraction file lacked the function.
+            bash -c 'source "$1"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == "function" ]] && [[ "$(type -t __abox_tm_state_rollback 2>/dev/null)" == "function" ]]' _ "$_o42_tmp/tmpl-fns.sh" >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test traffic template extraction missed a function'; failures=$((failures + 1)); }
+            bash -c 'source "$1"; [[ "$(type -t read_traffic_pair_fields 2>/dev/null)" == "function" ]] && [[ "$(type -t __abox_traffic_state_rollback 2>/dev/null)" == "function" ]] && [[ "$(type -t desired_state_valid 2>/dev/null)" == "function" ]] && [[ "$(type -t traffic_period_valid 2>/dev/null)" == "function" ]]' _ "$_o42_tmp/main-fns.sh" >/dev/null 2>&1 || { echo 'FAIL: O4-2 self-test main extraction missed a function'; failures=$((failures + 1)); }
             mkdir -p "$_o42_tmp/tmpl" "$_o42_tmp/main"
+            printf 'RUNNING|2026-11\n' > "$_o42_tmp/tmpl/pair-good"
+            printf 'RUNNING|2026-11\n' > "$_o42_tmp/main/pair-good"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/tmpl/pair"
             printf 'RUNNING|\nTRAFFIC_BLOCKED|2026-11\n' > "$_o42_tmp/main/pair"
-            if chgrp 0 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" && chmod 600 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair"; then
+            if chgrp 0 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" "$_o42_tmp/tmpl/pair-good" "$_o42_tmp/main/pair-good" && chmod 600 "$_o42_tmp/tmpl/pair" "$_o42_tmp/main/pair" "$_o42_tmp/tmpl/pair-good" "$_o42_tmp/main/pair-good"; then
+                # ST-08(b): positive control first -- a legal pair must
+                # be accepted, so a rejection below proves the reader
+                # rejects malformed input rather than being absent.
+                ( PAIR_STATE="$_o42_tmp/tmpl/pair-good" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/tmpl-fns.sh" ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 template must accept a legal pair file'; failures=$((failures + 1)); }
+                ( ABOX_TRAFFIC_PAIR_STATE="$_o42_tmp/main/pair-good" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/main-fns.sh" ) >/dev/null 2>&1 || { echo 'FAIL: O4-2 main must accept a legal pair file'; failures=$((failures + 1)); }
                 ( PAIR_STATE="$_o42_tmp/tmpl/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/tmpl-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 template must reject a two-line pair file'; failures=$((failures + 1)); }
                 ( ABOX_TRAFFIC_PAIR_STATE="$_o42_tmp/main/pair" bash -c 'source "$1"; read_traffic_pair_fields' _ "$_o42_tmp/main-fns.sh" ) >/dev/null 2>&1 && { echo 'FAIL: O4-2 main must reject a two-line pair file'; failures=$((failures + 1)); }
             else
@@ -4074,6 +4170,10 @@ PY_MOUNTINFO_DECODE_CONSISTENCY
     mkdir -m 700 "$_svc_test_bin" || { echo 'FAIL: service-state test directory'; failures=$((failures + 1)); }
     cat > "$_svc_test_bin/systemctl" <<'EOF_SVC_TEST_SYSTEMCTL' || { echo 'FAIL: service-state systemctl fixture'; failures=$((failures + 1)); }
 #!/usr/bin/env bash
+# ST-09: log every invocation so the rollback-guard test can prove
+# the rejection happened before any service change, not just that
+# the return code was non-zero.
+if [[ -n "${ABOX_SELFTEST_SVC_LOG:-}" ]]; then printf '%s\n' "$*" >> "$ABOX_SELFTEST_SVC_LOG"; fi
 case "$1 $2 $3 $4" in
   'show -p ActiveState --value')
     [[ "${ABOX_SELFTEST_SERVICE_QUERY_FAIL:-0}" == 1 ]] && exit 42
@@ -4105,10 +4205,16 @@ EOF_SVC_TEST_SYSTEMCTL
         managed_service_state_value() { printf '%s\n' 'xray|1|disabled'; }
         abox_owns_service() { return 0; }
         : > "$_svc_guard_log"
+        export ABOX_SELFTEST_SVC_LOG="$_svc_guard_log"
         if restore_managed_service_state "$_svc_guard_pre" "$_svc_guard_expected" >/dev/null 2>&1; then
             echo 'FAIL: service rollback must reject externally changed state'
             failures=$((failures + 1))
         fi
+        unset ABOX_SELFTEST_SVC_LOG
+        # ST-09: the rejection must happen before any service change --
+        # a rollback that stopped a service and then failed would still
+        # return non-zero, so the return code alone proves nothing.
+        [[ ! -s "$_svc_guard_log" ]] || { echo 'FAIL: service rollback issued service changes before rejecting externally changed state'; failures=$((failures + 1)); }
         eval "$_svc_guard_saved_state_fn"
         eval "$_svc_guard_saved_owns_fn"
     else
@@ -4211,6 +4317,7 @@ EOF_SVC_TEST_RCUPDATE
     # remove_recorded_core_family uses 2/3/4; core_version_upgrade_decision uses 2/3/4.
     grep -Fq 'remove_recorded_core_family() {' "$source_body_file" || { echo 'FAIL: remove_recorded_core_family missing'; failures=$((failures + 1)); }
     if (( failures > 0 )); then
+        _selftest_check_live_abox_sig
         echo "SELF_TEST_FAILED=$failures"
         selftest_cleanup
         return 1
@@ -4251,7 +4358,19 @@ EOF_SVC_TEST_RCUPDATE
     read__orig=$(declare -f read 2>/dev/null || true)
     die__orig=$(declare -f die)
     managed_services_active() { return 2; }
-    read() { answer='N'; return 0; }
+    # ST-11: the mock read records every call and its prompt -- the old
+    # test only asserted the overall non-zero return, which also holds
+    # when the function aborts on the query failure WITHOUT consulting
+    # the user (never prompting) or when the prompt itself errors.
+    _confirm_read_calls=0
+    _confirm_read_prompt=''
+    _confirm_expect_prompt=$(tr_msg dp_choice_prompt 2>/dev/null)
+    read() {
+        _confirm_read_calls=$((_confirm_read_calls + 1))
+        local _ra=''
+        for _ra in "$@"; do _confirm_read_prompt="$_confirm_read_prompt|$_ra"; done
+        answer='N'; return 0
+    }
     die() { return 99; }
     clear_abox_env_vars
     CORE=''; MODE=''
@@ -4274,6 +4393,10 @@ EOF_SVC_TEST_RCUPDATE
         echo 'FAIL: managed-service state query failure was silently auto-approved'
         failures=$((failures + 1))
     fi
+    # ST-11: the query failure must reach the confirmation prompt (the
+    # user is actually asked), not merely produce a non-zero return.
+    (( _confirm_read_calls >= 1 )) || { echo 'FAIL: query failure must reach the confirmation prompt (read never called)'; failures=$((failures + 1)); }
+    [[ -n "$_confirm_expect_prompt" && "$_confirm_read_prompt" == *"$_confirm_expect_prompt"* ]] || { echo 'FAIL: query failure must present the deployment choice prompt'; failures=$((failures + 1)); }
     if [[ -n "$_confirm_old_env" ]]; then ABOX_ENV="$_confirm_old_env"; else unset ABOX_ENV; fi
     eval "$managed_services_active__orig"
     eval "$die__orig"
@@ -4384,6 +4507,16 @@ PY_F05_TPUB
                         fi
                         if ! ABOX_SIGNING_ENFORCE=1 abox_verify_sig_gate "$_f05_tdir/data.txt" "$_f05_tdir/data.txt.sig" "f05-test" 2>/dev/null; then
                             echo 'FAIL: F-05 gate rejected valid signature'; failures=$((failures + 1))
+                        fi
+                        # ST-12: the ctypes fallback must also be
+                        # exercised with the REAL generated key, not
+                        # only the baked vector -- on OpenSSL 3.0+
+                        # hosts the else branch never runs, so a
+                        # ctypes regression in real-key handling had
+                        # no coverage. ABOX_SIGNING_PUBKEYS already
+                        # holds the throwaway real pubkey here.
+                        if ! verify_ed25519_detached_ctypes "$_f05_tdir/data.txt" "$_f05_tdir/data.txt.sig"; then
+                            echo 'FAIL: F-05 ctypes fallback rejected a real-key signature'; failures=$((failures + 1))
                         fi
                     else
                         # V-C: CLI path unavailable; exercise the ctypes verifier with the
@@ -4570,6 +4703,7 @@ PY_F05_TPUB
         awk -v fn="$1" -v before="$2" -v after="$3" '
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
             in_fn && bl == 0 && index($0, before) { bl = NR }
             in_fn && al == 0 && index($0, after) { al = NR }
             END { exit (bl > 0 && al > 0 && bl < al) ? 0 : 1 }
@@ -4579,6 +4713,7 @@ PY_F05_TPUB
         awk -v fn="$1" -v pat="$2" '
             $0 == fn "() {" { in_fn = 1; next }
             in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
             in_fn && index($0, pat) { found = 1; exit 0 }
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
@@ -4617,8 +4752,15 @@ PY_F05_TPUB
     # and the check silently passes or dies). The jq guards are scoped to
     # their functions: the same stripped-view prefix occurs in other
     # functions, so a whole-file grep would pass on pre-fix code.
-    g2_func_contains deploy_singbox 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_singbox must snapshot before mutating config'; failures=$((failures + 1)); }
-    g2_func_contains deploy_official_hy2 'auto_backup_silent' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before mutating config'; failures=$((failures + 1)); }
+    # ST-13: presence is not order -- deploy_singbox's only
+    # auto_backup_silent is a POST-deployment snapshot, so a presence
+    # check passes even with the pre-mutation snapshot deleted. Assert
+    # the snapshot call precedes the first config write instead.
+    # sing-box: standalone_preserve_snapshot ... before build_singbox_config.
+    g2_ordered_in_func deploy_singbox 'standalone_preserve_snapshot sing-box /etc/sing-box/config.json' 'build_singbox_config' || { echo 'FAIL: M-6 deploy_singbox must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Hy2: begin_deployment_transaction takes the pre-deployment backup
+    # (auto_backup_silent inside it) before build_hysteria_config writes.
+    g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
     # D-leg (VLESS native encryption, opt-in): the ENC config writer
     # must restore the abox-xray read permission after installing a
     # root:root 600 config, or the service cannot start (permission
@@ -5067,22 +5209,7 @@ EOF_L2
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the
     # success and the failure path (this block sits before the verdict).
-    if (( EUID == 0 )); then
-        local post_abox_sig='' post_abox_exists=0
-        if [[ -e /etc/ddr || -L /etc/ddr ]]; then post_abox_exists=1; fi
-        post_abox_sig=$(selftest_abox_signature) || { echo 'FAIL: live /etc/ddr post-test signature unavailable'; failures=$((failures + 1)); }
-        # The signature is two lines: the whole-tree hash (users.d
-        # content/mtime excluded, see selftest_abox_signature) plus
-        # the users.d relative-path-set hash. Known residual race: a
-        # USERGUARD tick firing a real quota/expiry transition mid-run
-        # can still rewrite .env/desired/subscription via users_sync;
-        # the steady-state tick (registry rewrite only) is excluded.
-        if (( post_abox_exists != real_abox_exists )); then
-            echo 'FAIL: --self-test changed /etc/ddr existence state'; failures=$((failures + 1))
-        elif [[ "$post_abox_sig" != "$real_abox_sig" ]]; then
-            echo 'FAIL: --self-test changed live /etc/ddr directory state'; failures=$((failures + 1))
-        fi
-    fi
+    _selftest_check_live_abox_sig
     if (( failures > 0 )); then
         echo "SELF_TEST_FAILED=$failures"
         selftest_cleanup

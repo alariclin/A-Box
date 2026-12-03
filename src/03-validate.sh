@@ -624,9 +624,16 @@ sni_dns_resolvable() {
             _sni_rc=$?
             (( _sni_rc == 0 )) && return 0
             (( _sni_rc == 124 )) && return 2
-            return 1
+            # NEW-13 (20261203): any other getent failure is not proof
+            # the domain does not resolve (e.g. rc 3: this libc does
+            # not support the ahosts database). Fall through to the
+            # python3 branch below instead of refusing the SNI; a
+            # genuinely unresolvable domain fails there as well.
+        elif getent ahosts "$domain" >/dev/null 2>&1; then
+            return 0
+            # NEW-13 (20261203): same fall-through as above when no
+            # timeout binary is present.
         fi
-        if getent ahosts "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
     fi
     if command -v python3 >/dev/null 2>&1; then
         if python3 -I -c 'import socket,sys; socket.getaddrinfo(sys.argv[1], 443, 0, socket.SOCK_STREAM)' "$domain" >/dev/null 2>&1; then return 0; else return 1; fi
@@ -1276,13 +1283,36 @@ __abox_try_v4() {
         # PIPESTATUS would be lost. Capture the body, then strip it.
         # q01b-N4 (audit-20261201): `-m` bounds time only, not bytes,
         # so an unbounded body was collected into a shell variable.
-        # `--max-filesize 4096` bounds the body (an IP answer is tens
-        # of bytes); oversize aborts with curl rc 63, which the rc
-        # gate below already treats as a failed transfer.
-        _raw_out=$(curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
+        # NEW-14 (20261203): `--max-filesize 4096` alone does NOT bound
+        # the body on curl < 8.4.0 when the size is unknown before the
+        # transfer (Debian 12 ships 7.88.1, RHEL 9 ships 7.76.1). The
+        # real bound is `head` on the capture itself (an IP answer is
+        # tens of bytes); oversize aborts with curl rc 63 on new curl,
+        # or a SIGPIPE failure on old curl, and the rc gate below treats
+        # either as a failed transfer. pipefail (inside the substitution
+        # only) is what preserves curl's status through the pipe; a bare
+        # pipe would report head's status.
+        # GPT-REV-14 (20261203): read one byte PAST the bound (4097) and
+        # reject when it is present. `head -c 4096` alone turns full-body
+        # validation into prefix-only validation: a body of "IP + >4089
+        # bytes of whitespace + garbage" fits in the 64 KiB pipe buffer,
+        # so curl exits 0 and the retained prefix validates as an IP
+        # while the old full-body check would have rejected it.
+        _raw_out=$(set -o pipefail; curl -fsS4 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4097)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
+        # A response that reaches byte 4097 is not a clean IP answer.
+        # (Command substitution strips trailing newlines, so a body of
+        # IP + thousands of trailing newlines + garbage is not caught
+        # by this length check; that shape is a valid IP answer under
+        # the old code too when the tail is whitespace-only, and a
+        # crafted newline-padded body is out of scope here.)
+        (( ${#_raw_out} <= 4096 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
+        # NEW-15 (20261203): this helper is the IPv4 leg (curl -4), but
+        # valid_public_ip accepts either family. An endpoint (or proxy)
+        # answering an IPv6 address must not satisfy it.
+        [[ "$ip" != *:* ]] || continue
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -1304,11 +1334,18 @@ __abox_try_v6() {
             (( _mt >= 1 )) || _mt=1
         fi
         # q01b-N4 (audit-20261201): same byte bound as __abox_try_v4
-        # (see above) -- `-m` alone bounds time, not bytes.
-        _raw_out=$(curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null)
+        # (see above) -- `-m` alone bounds time, not bytes, and
+        # `--max-filesize` alone is a no-op on curl < 8.4.0, so the
+        # capture is capped with `head -c 4097` under pipefail, and a
+        # response that reaches byte 4097 is rejected (GPT-REV-14).
+        _raw_out=$(set -o pipefail; curl -fsS6 --noproxy '*' --connect-timeout "$PUBLIC_IP_CONNECT_TIMEOUT" -m "$_mt" --max-filesize 4096 "$api" 2>/dev/null | head -c 4097)
         _curl_rc=$?
         (( _curl_rc == 0 )) || continue
+        (( ${#_raw_out} <= 4096 )) || continue
         ip=$(printf '%s' "$_raw_out" | tr -d '[:space:]')
+        # NEW-15 (20261203): this helper is the IPv6 leg (curl -6); an
+        # IPv4 answer must not satisfy it (mirror of __abox_try_v4).
+        [[ "$ip" == *:* ]] || continue
         if valid_public_ip "$ip"; then
             printf '%s\n' "$ip"
             return 0
@@ -1318,7 +1355,10 @@ __abox_try_v6() {
 }
 get_public_ip_fresh() {
     local ip api pref _ip_deadline='' _ip_budget=12
-    [[ "${PUBLIC_IP_TOTAL_BUDGET:-12}" =~ ^[0-9]+$ ]] && _ip_budget="$PUBLIC_IP_TOTAL_BUDGET"
+    # NEW-16 (20261203): force base 10. A bare $(( ... + 010 )) reads
+    # octal (8 seconds), and 08/09 abort the arithmetic outright
+    # ("value too great for base") before any endpoint is tried.
+    [[ "${PUBLIC_IP_TOTAL_BUDGET:-12}" =~ ^[0-9]+$ ]] && _ip_budget=$((10#${PUBLIC_IP_TOTAL_BUDGET:-12}))
     _ip_deadline=$(( $(date +%s 2>/dev/null || printf '0') + _ip_budget ))
     pref=$(read_ip_pref 2>/dev/null || printf 'dual')
     case "$pref" in
@@ -2510,8 +2550,22 @@ if _tfd is not None:
             if stat.S_ISREG(st.st_mode):
                 if st.st_nlink != 1: raise SystemExit(1)
                 if path in recorded:
-                    # G1-03: never re-hash a recorded file.
-                    entries.append(recorded[path])
+                    # NEW-05 (20261203): a recorded file the ACME
+                    # client rewrote in place (Hysteria renewal) must
+                    # be re-hashed; the old row would fail the strict
+                    # match and deadlock prepare (the only fallback,
+                    # re-adoption, refuses non-marker-only trees).
+                    # Only a file still owned by the runtime uid is
+                    # re-certified; any other owner keeps the old row,
+                    # so drift still fails the match closed.
+                    if st.st_uid == runtime_uid:
+                        h=hashlib.sha256()
+                        with os.fdopen(fd,'rb') as f:
+                            for chunk in iter(lambda:f.read(1024*1024), b''): h.update(chunk)
+                        fd=None
+                        entries.append(['F',srv,path,h.hexdigest()])
+                    else:
+                        entries.append(recorded[path])
                     return
                 if st.st_uid != runtime_uid:
                     # G1-03: an unrecorded file the ACME client did
@@ -2944,6 +2998,15 @@ try:
                 raise SystemExit(1)
             rows.append(p)
 except OSError:
+    raise SystemExit(1)
+# NEW-06 (20261203): re-adoption is only for a manifest with no subtree
+# records yet (interrupted first setup). If the manifest already records
+# files under the target, wiping those rows would silently erase the
+# evidence that the certificate files vanished; refuse instead. (The D
+# row for the target itself and the F row for the marker are exactly
+# what re-adoption writes, so only strictly-under-target rows other
+# than the marker count.)
+if any(r[1] == 'hysteria' and r[2].startswith(target + '/') and r[2] != marker for r in rows):
     raise SystemExit(1)
 # Marker-only tree: every entry under the target must be the marker.
 try:

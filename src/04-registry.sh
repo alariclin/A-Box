@@ -6,7 +6,16 @@ managed_auxiliary_paths() {
     # Shortcut entries come from the resolver (the active name set in
     # /etc/ddr/.shortcut, default "ab abox"); the old /usr/local/bin/sb
     # is out of scope and is never listed here.
-    shortcut_primary_paths
+    # REG-12 (20261203): propagate the resolver's status -- the old
+    # code printed the static list and returned the printf's rc 0, so
+    # a corrupt shortcut state looked like a healthy inventory to
+    # callers that only check the exit code.
+    # GPT-REV-12 (20261203): returning only the resolver's rc masks a
+    # printf failure the other way (a truncated inventory reported as
+    # complete). Return the resolver's rc if it failed, else the
+    # printf's rc.
+    local _pp_rc=0 _pf_rc=0
+    shortcut_primary_paths || _pp_rc=$?
     printf '%s\n' \
         /etc/logrotate.d/A-Box \
         /etc/fail2ban/filter.d/A-Box.conf \
@@ -19,7 +28,9 @@ managed_auxiliary_paths() {
         /etc/systemd/system/A-Box-firewall.service \
         /etc/init.d/A-Box-firewall \
         /usr/local/bin/abox-hy2-xtables-lock-grant \
-        /etc/tmpfiles.d/abox-xtables-lock.conf
+        /etc/tmpfiles.d/abox-xtables-lock.conf || _pf_rc=$?
+    (( _pp_rc != 0 )) && return "$_pp_rc"
+    return "$_pf_rc"
 }
 
 auxiliary_content_is_abox_managed() {
@@ -442,8 +453,54 @@ _prune_standalone_links() {
 # ledger still has entries (the stranded hop-revocation analogy).
 # Without this, the ownership gate skips the family on retry and the
 # debt is never re-attempted. M3-F13 (20261130).
+# REG-11(b) (20261203): does a standalone link whose stem belongs to
+# this family still exist on disk? Stem -> service mapping mirrors
+# _prune_standalone_link_file (shared landing stems count for both
+# xray and sing-box; a link that survives because another KEPT family
+# still serves its tag only costs one extra idempotent retry pass).
+# latest-* and argo are out of scope for family pruning. Returns 0
+# (debt) / 1 (no debt).
+_prune_family_has_link_debt() {
+    local _srv="$1" _dir _link _stem
+    _dir="${ABOX_DIR:-/etc/ddr}/standalone-links.d"
+    [[ -e "$_dir" || -L "$_dir" ]] || return 1
+    # A linked inventory dir cannot be walked by the pruner, so its
+    # links are unresolvable debt (fail closed: reopen the family).
+    [[ -L "$_dir" ]] && return 0
+    [[ -d "$_dir" ]] || return 1
+    for _link in "$_dir"/*.link; do
+        [[ -e "$_link" || -L "$_link" ]] || continue
+        _stem="${_link##*/}"; _stem="${_stem%.link}"
+        case "$_stem" in
+            latest-*) continue ;;
+            argo) continue ;;
+        esac
+        case "$_srv" in
+            xray)
+                case "$_stem" in
+                    trojan-xray|socks5-xray|trojan-xray-[0-9]*|socks5-xray-[0-9]*|trojan-landing|socks5-landing|trojan-landing-[0-9]*|socks5-landing-[0-9]*|trojan-landing-[0-9]*-xray|socks5-landing-[0-9]*-xray) return 0 ;;
+                esac ;;
+            sing-box)
+                case "$_stem" in
+                    trojan-sb|socks5-sb|tuic|anytls|shadowtls|tuic-in*|anytls-in*|shadowtls-in*|snell*|mixed-in*|socks-in*|trojan-sb-[0-9]*|socks5-sb-[0-9]*|trojan-landing|socks5-landing|trojan-landing-[0-9]*|socks5-landing-[0-9]*|trojan-landing-[0-9]*-sb|socks5-landing-[0-9]*-sb) return 0 ;;
+                esac ;;
+            hysteria)
+                case "$_stem" in hy2|hysteria) return 0 ;; esac ;;
+        esac
+    done
+    return 1
+}
+
 _prune_family_cleanup_debt() {
     local _srv="$1" _dir _prefix _f
+    # REG-11(b) (20261203): a residual standalone link whose stem
+    # belongs to this family is cleanup debt too -- the ownership
+    # gate alone would skip the family on retry and strand the link
+    # forever (a _prune_standalone_links failure inside the prune
+    # loop used to be swallowed, so the link was never retried).
+    if _prune_family_has_link_debt "$_srv"; then
+        return 0
+    fi
     _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}"
     if [[ -d "$_dir" && ! -L "$_dir" ]]; then
         # hysteria registers under both hy2 and hysteria prefixes
@@ -562,7 +619,10 @@ prune_owned_core_families_except() {
         # SYD-B E3: a pruned stack must not leave ghost panel entries.
         users_registries_remove_core "$srv" || die "$(tprintf pr_remove "$srv")"
         # SYD-B2 E18: a pruned stack must not leave orphaned panel links.
-        _prune_standalone_links "$srv"
+        # REG-11(a) (20261203): check the status -- a failed unlink
+        # used to be swallowed and the deploy reported success with
+        # the orphaned link still on disk.
+        _prune_standalone_links "$srv" || die "$(tprintf pr_remove "$srv")"
     done
     # F1 (2026-11-28): a rolled-back hysteria deploy leaves no family
     # behind, so the loop above never visits it -- but its hop rules can
@@ -917,7 +977,11 @@ core_binary_managed_registered() {
     # an empty line, and $() strips trailing newlines, so a good row
     # plus a trailing empty-digest row collapsed into one digest and
     # passed. Emit a sentinel for any non-64-hex digest instead.
-    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p { if ($4 ~ /^[0-9a-fA-F]{64}$/) print $4; else print "INVALID-DIGEST" }' "$_mf" 2>/dev/null || true)
+    # REG-06 (20261203): Debian 10 mawk 1.3.3 has no interval
+    # expressions, so the old interval-form digest pattern never
+    # matched there and every registered binary looked unregistered.
+    # length()+character-class is portable across awk implementations.
+    _want=$(awk -F'\t' -v s="$srv" -v p="$path" '$1=="F" && $2==s && $3==p { if (length($4)==64 && $4 ~ /^[0-9a-fA-F]+$/) print $4; else print "INVALID-DIGEST" }' "$_mf" 2>/dev/null || true)
     [[ -n "$_want" ]] || return 1
     _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]' | sort -u)
     [[ "$(printf '%s\n' "$_want" | wc -l)" == 1 ]] || return 1
@@ -1734,10 +1798,19 @@ shortcut_parse_migrate_file() {
     # validate_name), so a '*' in the record would inject filenames
     # from the current directory as cleanup debt. An empty pending
     # set is allowed.
-    local _pv
+    # REG-07 (20261203): the loop below expands $_old/$_new/$_pending
+    # unquoted, so a '*' in the record glob-expands to filenames from
+    # the current directory before validate_name ever sees the literal
+    # value. Disable globbing (set -f) around the loop and restore the
+    # caller's flag on both the success path and the failure return
+    # inside the loop.
+    local _pv _f_flag=''
+    case "$-" in *f*) _f_flag=f ;; esac
+    set -f
     for _pv in $_old $_new $_pending; do
-        shortcut_validate_name "$_pv" 2>/dev/null || { SHORTCUT_ERR="bad_name:$_pv"; return 1; }
+        shortcut_validate_name "$_pv" 2>/dev/null || { [[ -z "$_f_flag" ]] && set +f; SHORTCUT_ERR="bad_name:$_pv"; return 1; }
     done
+    [[ -z "$_f_flag" ]] && set +f
     SHORTCUT_MIGRATE_OLD="$_old"; SHORTCUT_MIGRATE_NEW="$_new"; SHORTCUT_MIGRATE_STAGE="$_stage"; SHORTCUT_MIGRATE_PENDING="$_pending"
     return 0
 }
@@ -2170,12 +2243,31 @@ EOS
 # wrapper must not publish 'rolled-back' -- F22 then stops tracking
 # it via new= and the surviving wrapper is orphaned. Callers publish
 # 'cleanup-blocked' instead, keeping the names as debt.
+# REG-05 (20261203): file equality without assuming cmp exists (a
+# busybox / minimal host may not ship it). cmp first, sha256sum
+# second, else fail closed (not equal) -- every caller treats "not
+# equal" as "install / do not delete", which is the safe direction.
+_shortcut_files_equal() {
+    local _a="$1" _b="$2" _ha='' _hb=''
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s -- "$_a" "$_b"
+        return $?
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        _ha=$(sha256sum -- "$_a" 2>/dev/null | awk '{print $1}') || return 1
+        _hb=$(sha256sum -- "$_b" 2>/dev/null | awk '{print $1}') || return 1
+        [[ -n "$_ha" && "$_ha" == "$_hb" ]]
+        return $?
+    fi
+    return 1
+}
+
 _shortcut_rollback_created() {
     local _tmp="$1"; shift
     local _c _cp _failed=0
     for _c in "$@"; do
         _cp="/usr/local/bin/$_c"
-        if [[ -f "$_cp" ]] && cmp -s "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
+        if [[ -f "$_cp" ]] && _shortcut_files_equal "$_tmp" "$_cp"; then rm -f -- "$_cp" 2>/dev/null || true; fi
         if [[ -e "$_cp" || -L "$_cp" ]]; then _failed=1; fi
     done
     return "$_failed"
@@ -2326,7 +2418,7 @@ shortcut_change_transaction() {
     for _n in $_new_names; do
         _p="/usr/local/bin/$_n"
         if [[ ! -e "$_p" && ! -L "$_p" ]]; then _created="$_created$_n "; fi
-        if [[ -f "$_p" && -x "$_p" ]] && cmp -s "$_tmp" "$_p"; then continue; fi
+        if [[ -f "$_p" && -x "$_p" ]] && _shortcut_files_equal "$_tmp" "$_p"; then continue; fi
         if ! install_binary_atomically "$_tmp" "$_p"; then
             # Roll back ONLY files this transaction created and can still
             # confirm belong to it (content matches what we just built).
@@ -2366,7 +2458,7 @@ shortcut_change_transaction() {
     fi
     for _n in $_new_names; do
         _p="/usr/local/bin/$_n"
-        if [[ ! -f "$_p" || ! -x "$_p" ]] || ! shortcut_is_abox_managed "$_p" || ! cmp -s "$_vtmp" "$_p"; then
+        if [[ ! -f "$_p" || ! -x "$_p" ]] || ! shortcut_is_abox_managed "$_p" || ! _shortcut_files_equal "$_vtmp" "$_p"; then
             # M-13(2): pre-commit failure must roll back like the
             # install-failure exit above: remove only files this
             # transaction created and can still confirm belong to it,
@@ -3861,7 +3953,12 @@ standalone_preserve_cleanup() {
                 [[ -n "$_diag_tmp" ]] && rm -f -- "$_diag_tmp" "${_diag_tmp}.json" 2>/dev/null
                 _diag_tmp=''
             fi
-            if [[ -n "$_diag_tmp" ]] && cp -a -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_tmp" 2>/dev/null && chmod 600 -- "$_diag_tmp" 2>/dev/null; then
+            # REG-09 (20261203): plain cp, not cp -a. The destination
+            # was created by mktemp at 0600; cp -a copies the source
+            # mode (0644) onto it and the chmod 600 that follows
+            # leaves a transient window where the diagnostic copy --
+            # which may hold inbound credentials -- is world-readable.
+            if [[ -n "$_diag_tmp" ]] && cp -- "${ABOX_PRESERVE_DIR}/preserve.json" "$_diag_tmp" 2>/dev/null && chmod 600 -- "$_diag_tmp" 2>/dev/null; then
                 ABOX_PRESERVE_DIAG_SAVED="$_diag_tmp"
             else
                 [[ -n "$_diag_tmp" ]] && rm -f -- "$_diag_tmp" 2>/dev/null
@@ -3916,6 +4013,18 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
     fi
     if [[ ! -f "${ABOX_PRESERVE_FILE:-}" ]]; then
         msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'snapshot')${NC}"
+        standalone_preserve_cleanup
+        return 1
+    fi
+    # REG-08 (20261203): verify the preserve dir is THIS run's dir
+    # (real /tmp/A-Box-preserve.XXXXXX, mode 700, owned by this run's
+    # token) before merging anything into the live config. Without
+    # this, a foreign preserve.json -- a leftover from another run,
+    # or a directory the caller only planted the file into -- is
+    # merged as if it were this deploy's own snapshot, and the live
+    # config gains inbounds that do not belong to it.
+    if ! _preserve_dir_is_owned "${ABOX_PRESERVE_DIR:-}"; then
+        msg "${YELLOW}[!] $(tprintf dp_preserve_fail 'owner')${NC}"
         standalone_preserve_cleanup
         return 1
     fi
@@ -4486,7 +4595,12 @@ remove_abox_firewall_persistence() {
         # unlinking the script, or a dangling entry is left behind.
         local _rl _rls _rc_show
         _rc_show=$(rc-update show 2>/dev/null) || return 1
-        _rls=$(printf '%s\n' "$_rc_show" | awk -F'|' 'NF>1 {gsub(/[[:space:]]/,"",$2); if ($2 != "") print $2}' | sort -u)
+        # REG-10 (20261203): split $2 on whitespace and print each
+        # runlevel separately. The old gsub stripped ALL whitespace,
+        # gluing "boot default" into the bogus runlevel "bootdefault"
+        # (rc-update del then failed, and the service was never
+        # removed from either real runlevel).
+        _rls=$(printf '%s\n' "$_rc_show" | awk -F'|' 'NF>1 { n=split($2, parts, /[[:space:]]+/); for (i=1; i<=n; i++) if (parts[i] != "") print parts[i] }' | sort -u)
         for _rl in $_rls; do
             if rc-update show "$_rl" 2>/dev/null | grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)'; then
                 rc-update del A-Box-firewall "$_rl" >/dev/null 2>&1 || return 1
@@ -5825,7 +5939,7 @@ _fw_restore_leg() {
     local cmd="$1" save_cmd="$2" restore_cmd="$3"
     local snapshot="$4" wl_tag="$5" drop_tag="$6"
     local backup tmp='' src='' final_policy=''
-    local _rb_ok=0 _rb_clamped='' _rb_src=''
+    local _live_policy='' _rb_ok=0 _rb_clamped='' _rb_src=''
     local _live_now='' _rb_foreign_ok=0
     local _clamp_i=0 _clamp_left='' _clamp_first=''
     local _leg_input='' _leg_nat='' _leg_nat_err=''
@@ -5851,9 +5965,17 @@ _fw_restore_leg() {
 
     case "$final_policy" in
         ACCEPT|DROP) ;;
+
         *) echo "A-Box firewall restore: $cmd INPUT policy unknown; refusing to delete." >&2
            return 1 ;;
     esac
+
+    # REG-01 (20261203): keep the live policy in its own variable. The
+    # valid-snapshot branch below overwrites $final_policy with the
+    # snapshot policy, so the clamp-install failure path must not read
+    # $final_policy there (it would restore the snapshot policy, e.g.
+    # DROP, and lock the box out); it restores $_live_policy instead.
+    _live_policy="$final_policy"
 
     if snapshot_valid "$snapshot"; then
         src=$(cat -- "$snapshot") || return 1
@@ -5991,8 +6113,12 @@ _fw_restore_leg() {
         # including remote management, stays blocked) and never reaches
         # the R16-F06-01 rollback below (that runs only when the later
         # clean/restore chain fails). No rules were deleted yet, so the
-        # policy restore is the whole recovery here.
-        _iptables_do "$cmd" -P INPUT "$final_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $final_policy; manual recovery required." >&2
+        # policy restore is the whole recovery here. REG-01 (20261203):
+        # restore $_live_policy, NOT $final_policy -- the snapshot
+        # branch overwrote $final_policy with the snapshot policy, so
+        # restoring it here would install the snapshot policy (e.g.
+        # DROP) instead of the live one (e.g. ACCEPT).
+        _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required." >&2
         return 1
     fi
 
@@ -6242,6 +6368,21 @@ if command -v ip6tables >/dev/null 2>&1 && _iptables_q ip6tables -S INPUT >/dev/
         echo 'A-Box firewall restore: IPv6 snapshot failed full validation (--test); refusing to delete live rules.' >&2
         exit 1
     fi
+    # REG-02 (20261203): a missing or EMPTY v6 snapshot is covered by
+    # neither check above (both require a non-empty file), and the v6
+    # block's own live-rules check runs only AFTER the v4 leg has
+    # committed -- too late when the host has live v6 A-Box rules that
+    # the missing snapshot cannot restore. Refuse here, before the v4
+    # leg, when live v6 INPUT has A-Box rules; also run the IPv6 NAT
+    # guard so a NAT problem fails before the v4 leg commits.
+    if [[ ! -e "$SNAP_V6" || -L "$SNAP_V6" || ! -s "$SNAP_V6" ]]; then
+        _fw_input_v6=$(_iptables_q ip6tables -S INPUT 2>/dev/null) || { echo 'A-Box firewall restore: IPv6 INPUT query failed; refusing to delete.' >&2; exit 1; }
+        if [[ "$_fw_input_v6" == *'A-Box-'* ]]; then
+            echo 'A-Box firewall restore: IPv6 snapshot missing or empty but live A-Box rules exist; refusing to delete.' >&2
+            exit 1
+        fi
+        _fw_nat_guard ip6tables IPv6
+    fi
 fi
 # R5-10: v4 leg via _fw_restore_leg (pre-checks above are unchanged).
 _fw_restore_leg iptables iptables-save iptables-restore "$SNAP_V4" WL DROP || exit 1
@@ -6369,14 +6510,41 @@ __abox_fw_dropins_write() {
     local unit_dir="${1:-/etc/systemd/system}" tx_dir="${2:-}" _core _unit _dropdir _dropin _urc=0 _drc=0 _src=0
     for _core in $(__abox_fw_dropin_cores); do
         _unit="$unit_dir/${_core}.service"
-        [[ -f "$_unit" && ! -L "$_unit" ]] || continue
-        _dropdir="$unit_dir/${_core}.service.d"
-        _dropin="$_dropdir/10-abox-firewall.conf"
+        # GPT-REV-04 (20261203): the skip check runs before EITHER branch
+        # can mutate the drop-in. It used to sit after the symlinked-unit
+        # branch, so a core listed in dropins-skipped (never backed up)
+        # could still have its marked drop-in deleted by that branch,
+        # leaving rollback with no copy to restore. (q03-N5: skipped
+        # cores are left completely alone.)
         if [[ -n "$tx_dir" && -f "$tx_dir/dropins-skipped" ]]; then
             grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; _src=$?
             if (( _src == 0 )); then continue; fi
             if (( _src == 2 )); then return 1; fi
         fi
+        # REG-04 (20261203): a symlinked unit is not A-Box-managed, so
+        # its stale A-Box drop-in must be removed like the foreign
+        # branch below -- the old code bare-continued here and systemd
+        # kept loading Requires=A-Box-firewall.service for a core
+        # whose unit is no longer ours. Only an A-Box-marked file is
+        # removed; a symlinked .service.d still refuses (q03-N2) and a
+        # grep read error (rc 2) aborts instead of deleting.
+        if [[ -L "$_unit" ]]; then
+            _dropdir="$unit_dir/${_core}.service.d"
+            _dropin="$_dropdir/10-abox-firewall.conf"
+            [[ -L "$_dropdir" ]] && return 1
+            if [[ -f "$_dropin" && ! -L "$_dropin" ]]; then
+                grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null; _drc=$?
+                if (( _drc == 0 )); then
+                    rm -f -- "$_dropin" || return 1
+                elif (( _drc == 2 )); then
+                    return 1
+                fi
+            fi
+            continue
+        fi
+        [[ -f "$_unit" ]] || continue
+        _dropdir="$unit_dir/${_core}.service.d"
+        _dropin="$_dropdir/10-abox-firewall.conf"
         # q03-N2 (20261201): the symlinked-dir guard runs BEFORE any
         # mutation in either branch. It used to sit after the foreign
         # branch's rm -f, so rm followed a symlinked .service.d and
@@ -6493,11 +6661,16 @@ __abox_fw_dropins_remove() {
     for _core in $(__abox_fw_dropin_cores); do
         _dropin="$unit_dir/${_core}.service.d/10-abox-firewall.conf"
         [[ -e "$_dropin" || -L "$_dropin" ]] || continue
+        # REG-03 (20261203): refuse a symlinked .service.d before any
+        # mutation (mirror of the q03-N2 guard in the write helper):
+        # without it, rm -f below follows the link and deletes a
+        # marked file inside the link target directory.
+        _dropdir="$unit_dir/${_core}.service.d"
+        [[ -L "$_dropdir" ]] && return 1
         [[ -f "$_dropin" && ! -L "$_dropin" ]] || return 1
         grep -Fxq '# Managed by A-Box' "$_dropin" 2>/dev/null || return 1
         rm -f -- "$_dropin" || return 1
         [[ ! -e "$_dropin" && ! -L "$_dropin" ]] || return 1
-        _dropdir="$unit_dir/${_core}.service.d"
         rmdir -- "$_dropdir" 2>/dev/null || true
     done
     return 0
@@ -6508,15 +6681,24 @@ __abox_fw_dropins_remove() {
 __abox_firewall_persistence_rollback() {
     local old_restore="$1" tx_dir="$2" old_unit="$3" old_unit_path="$4" old_unit_enabled="$5"
     local fail=0 _rb_en='' _rb_links='' _rb_rc=0 _rb_show=''
+    # REG-13 (20261203): refuse directory destinations before each
+    # cp -a. `cp -a file dir` succeeds by copying the file INTO the
+    # directory and returns 0, so a directory planted at a restore
+    # target used to look like a successful rollback while the live
+    # file was never restored. -d follows symlinks, so a
+    # symlink-to-directory is refused too. The post-verify below
+    # catches any destination that is still not a regular file.
     if [[ "$old_restore" == 1 ]]; then
-        cp -a -- "$tx_dir/firewall_restore.sh" "$ABOX_DIR/firewall_restore.sh" || fail=1
+        if [[ -d "$ABOX_DIR/firewall_restore.sh" ]]; then fail=1; else cp -a -- "$tx_dir/firewall_restore.sh" "$ABOX_DIR/firewall_restore.sh" || fail=1; fi
+        [[ -f "$ABOX_DIR/firewall_restore.sh" && ! -L "$ABOX_DIR/firewall_restore.sh" ]] || fail=1
     else
         rm -f -- "$ABOX_DIR/firewall_restore.sh" || fail=1
     fi
     case "${INIT_SYS:-}" in
         systemd)
             if [[ "$old_unit" == 1 ]]; then
-                cp -a -- "$tx_dir/A-Box-firewall.service" "$old_unit_path" || fail=1
+                if [[ -d "$old_unit_path" ]]; then fail=1; else cp -a -- "$tx_dir/A-Box-firewall.service" "$old_unit_path" || fail=1; fi
+                [[ -f "$old_unit_path" && ! -L "$old_unit_path" ]] || fail=1
             else
                 systemctl disable A-Box-firewall.service >/dev/null 2>&1 || true
                 rm -f -- "$old_unit_path" || fail=1
@@ -6552,7 +6734,8 @@ __abox_firewall_persistence_rollback() {
             ;;
         openrc)
             if [[ "$old_unit" == 1 ]]; then
-                cp -a -- "$tx_dir/A-Box-firewall" "$old_unit_path" || fail=1
+                if [[ -d "$old_unit_path" ]]; then fail=1; else cp -a -- "$tx_dir/A-Box-firewall" "$old_unit_path" || fail=1; fi
+                [[ -f "$old_unit_path" && ! -L "$old_unit_path" ]] || fail=1
             else
                 if command -v rc-update >/dev/null 2>&1 && rc-update show default 2>/dev/null | grep -Eq '(^|[[:space:]])A-Box-firewall([[:space:]]|$)'; then
                     rc-update del A-Box-firewall default >/dev/null 2>&1 || true

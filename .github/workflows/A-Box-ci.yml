@@ -101,19 +101,43 @@ jobs:
           duplicates=$(awk 'NF && $0 !~ /^[[:space:]]*#/ {print tolower($0)}' data/sni-candidates.txt | sort | uniq -d | wc -l)
           test "$duplicates" -eq 0
 
-      - name: Verify README pinned SHA matches latest install.sh commit
+      - name: Verify README pinned install.sh content matches HEAD
         run: |
           python3 - <<'PY'
           import pathlib, re, subprocess, sys
-          expected_sha = subprocess.check_output(
-              ["git", "log", "-n", "1", "--format=%H", "--", "install.sh"],
-              text=True
-          ).strip()
+          # The README pins are download URLs. What matters is that the
+          # install.sh served by a pinned URL is byte-identical to HEAD's
+          # install.sh, not that the pin names the latest commit touching
+          # install.sh: a squash merge creates a new commit without changing
+          # the file, so comparing commit SHAs fails on every such merge.
+          # Compare blobs instead; a pin whose blob differs still fails.
           pattern = re.compile(r"raw\.githubusercontent\.com/alariclin/A-Box/([0-9a-f]{40})/install\.sh")
           readme_files = sorted(pathlib.Path(".").glob("README*.md"))
           if not readme_files:
               print("ERROR: No README*.md files found", file=sys.stderr)
               sys.exit(1)
+
+          def blob_of(spec, what):
+              try:
+                  blob = subprocess.check_output(
+                      ["git", "rev-parse", spec], text=True
+                  ).strip()
+              except subprocess.CalledProcessError:
+                  print(f"ERROR: Cannot verify {what}: no install.sh at that ref", file=sys.stderr)
+                  sys.exit(1)
+              try:
+                  objtype = subprocess.check_output(
+                      ["git", "cat-file", "-t", blob], text=True
+                  ).strip()
+              except subprocess.CalledProcessError:
+                  print(f"ERROR: Cannot verify {what}: object {blob} is unreadable", file=sys.stderr)
+                  sys.exit(1)
+              if objtype != "blob":
+                  print(f"ERROR: {what}: install.sh is not a regular file blob (type {objtype})", file=sys.stderr)
+                  sys.exit(1)
+              return blob
+
+          head_blob = blob_of("HEAD:install.sh", "HEAD")
           for path in readme_files:
               content = path.read_text(encoding="utf-8")
               matches = pattern.findall(content)
@@ -121,10 +145,11 @@ jobs:
                   print(f"ERROR: No pinned install.sh URL found in {path}", file=sys.stderr)
                   sys.exit(1)
               for sha in matches:
-                  if sha != expected_sha:
-                      print(f"ERROR: {path} pins {sha}, expected {expected_sha} (last install.sh commit)", file=sys.stderr)
+                  pin_blob = blob_of(f"{sha}:install.sh", f"pin {sha} in {path}")
+                  if pin_blob != head_blob:
+                      print(f"ERROR: {path} pins {sha} (install.sh blob {pin_blob}), HEAD install.sh blob is {head_blob}", file=sys.stderr)
                       sys.exit(1)
-          print(f"OK: All {len(readme_files)} README files correctly pin install.sh commit {expected_sha}")
+          print(f"OK: All {len(readme_files)} README files pin install.sh content identical to HEAD (blob {head_blob})")
           PY
       - name: Verify normalize_managed_rule_line definitions (BUG-28 + B-02)
         run: |

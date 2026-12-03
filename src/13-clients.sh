@@ -2888,11 +2888,32 @@ ota_resume_pending_update() {
     fi
     old_sha=$(grep '^old_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
     new_sha=$(grep '^new_script_sha=' "$marker" 2>/dev/null | head -n 1 | cut -d= -f2)
-    if [[ ! "$old_sha" =~ ^[0-9a-f]{64}$ || ! "$new_sha" =~ ^[0-9a-f]{64}$ || ! -f "$pending" || -L "$pending" ]]; then
+    if [[ ! "$old_sha" =~ ^[0-9a-f]{64}$ || ! "$new_sha" =~ ^[0-9a-f]{64}$ ]]; then
         msg "${RED}[!] $(tprintf ota_resume_unreadable_record "$marker")${NC}" >&2
         return 1
     fi
     cur_sha=$(sha256sum -- "$ABOX_DIR/A-Box.sh" 2>/dev/null | awk '{print $1}')
+    if [[ ! -f "$pending" || -L "$pending" ]]; then
+        # G10a CL-08: a marker with no pending file is the first-OTA
+        # kill window (marker committed, pending never installed) or
+        # a lost pending. It must not wedge the record forever: when
+        # the installed script is the OLD generation the swap never
+        # committed, so discard the record; when it is the NEW
+        # generation the update itself is in place and there is
+        # nothing left to publish, so discard it too (the new
+        # generation's SNI cache is lost: warn). Any other generation
+        # keeps the record for manual handling.
+        if [[ "$cur_sha" == "$old_sha" ]]; then
+            ota_clear_transaction_record
+            return 0
+        elif [[ "$cur_sha" == "$new_sha" ]]; then
+            msg "${YELLOW}[!] Interrupted OTA update: the pending SNI cache is missing, but the new script generation is already installed; nothing left to publish.${NC}" >&2
+            ota_clear_transaction_record
+            return 0
+        fi
+        msg "${RED}[!] $(tprintf ota_resume_unreadable_record "$marker")${NC}" >&2
+        return 1
+    fi
     if [[ "$cur_sha" == "$new_sha" ]]; then
         # a18-N5: a record can be retained after a failed persistence
         # validation (update_script keeps it when the rollback also
@@ -2920,10 +2941,17 @@ ota_resume_pending_update() {
 
 update_script() {
     clear
-    # G10a-05: resolve any OTA interrupted by a signal before
-    # downloading anything new; a stale record is superseded by the
-    # fresh update below in any case.
-    ota_resume_pending_update || true
+    # G10a CL-07 (with G10a-05): resolve any OTA interrupted by a
+    # signal before downloading anything new. A failed resume means
+    # the old record is unresolvable and kept for manual handling:
+    # proceeding would overwrite it (and its pending SNI) with the
+    # new record, so a later failure of the new update would lose
+    # the old generation's pending SNI cache entirely. Abort instead.
+    if ! ota_resume_pending_update; then
+        msg "${RED}[!] Interrupted OTA update could not be resolved; the transaction record was kept for manual handling. Aborting this update so the pending SNI cache is not lost.${NC}" >&2
+        pause_return
+        return 1
+    fi
     local OTA_URL OTA_SNI_URL tmp_update tmp_sni_download tmp_sni_normalized tmp_old_script='' tmp_old_sni_cache=''
     local sni_cache old_cache_exists=0 sha script_restore_ok=1
     OTA_URL=$(resolve_abox_main_commit_url) || die "$(tr_msg update_script_resolve_main_commit_failed)"

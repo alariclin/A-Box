@@ -10,7 +10,11 @@ managed_auxiliary_paths() {
     # code printed the static list and returned the printf's rc 0, so
     # a corrupt shortcut state looked like a healthy inventory to
     # callers that only check the exit code.
-    local _pp_rc=0
+    # GPT-REV-12 (20261203): returning only the resolver's rc masks a
+    # printf failure the other way (a truncated inventory reported as
+    # complete). Return the resolver's rc if it failed, else the
+    # printf's rc.
+    local _pp_rc=0 _pf_rc=0
     shortcut_primary_paths || _pp_rc=$?
     printf '%s\n' \
         /etc/logrotate.d/A-Box \
@@ -24,8 +28,9 @@ managed_auxiliary_paths() {
         /etc/systemd/system/A-Box-firewall.service \
         /etc/init.d/A-Box-firewall \
         /usr/local/bin/abox-hy2-xtables-lock-grant \
-        /etc/tmpfiles.d/abox-xtables-lock.conf
-    return "$_pp_rc"
+        /etc/tmpfiles.d/abox-xtables-lock.conf || _pf_rc=$?
+    (( _pp_rc != 0 )) && return "$_pp_rc"
+    return "$_pf_rc"
 }
 
 auxiliary_content_is_abox_managed() {
@@ -6505,6 +6510,17 @@ __abox_fw_dropins_write() {
     local unit_dir="${1:-/etc/systemd/system}" tx_dir="${2:-}" _core _unit _dropdir _dropin _urc=0 _drc=0 _src=0
     for _core in $(__abox_fw_dropin_cores); do
         _unit="$unit_dir/${_core}.service"
+        # GPT-REV-04 (20261203): the skip check runs before EITHER branch
+        # can mutate the drop-in. It used to sit after the symlinked-unit
+        # branch, so a core listed in dropins-skipped (never backed up)
+        # could still have its marked drop-in deleted by that branch,
+        # leaving rollback with no copy to restore. (q03-N5: skipped
+        # cores are left completely alone.)
+        if [[ -n "$tx_dir" && -f "$tx_dir/dropins-skipped" ]]; then
+            grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; _src=$?
+            if (( _src == 0 )); then continue; fi
+            if (( _src == 2 )); then return 1; fi
+        fi
         # REG-04 (20261203): a symlinked unit is not A-Box-managed, so
         # its stale A-Box drop-in must be removed like the foreign
         # branch below -- the old code bare-continued here and systemd
@@ -6529,11 +6545,6 @@ __abox_fw_dropins_write() {
         [[ -f "$_unit" ]] || continue
         _dropdir="$unit_dir/${_core}.service.d"
         _dropin="$_dropdir/10-abox-firewall.conf"
-        if [[ -n "$tx_dir" && -f "$tx_dir/dropins-skipped" ]]; then
-            grep -Fxq "$_core" "$tx_dir/dropins-skipped" 2>/dev/null; _src=$?
-            if (( _src == 0 )); then continue; fi
-            if (( _src == 2 )); then return 1; fi
-        fi
         # q03-N2 (20261201): the symlinked-dir guard runs BEFORE any
         # mutation in either branch. It used to sit after the foreign
         # branch's rm -f, so rm followed a symlinked .service.d and

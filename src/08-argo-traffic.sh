@@ -6783,6 +6783,18 @@ core_family_unit_registered() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         if [[ "$t" == F && "$f" == "$srv" && "$p" == "$u" ]]; then
+            # Audit 20261203 U09-02: the recorded 4th column IS the
+            # sha256 of the unit file at registration time
+            # (_manifest_rows_valid requires ^[0-9a-f]{64}$), but no
+            # consumer ever compared it: a foreign unit that replaced
+            # the marked A-Box unit at the same path still counted as
+            # "registered", and stop_owned then stopped+disabled it.
+            # Compare the live file hash; a mismatch, an unreadable
+            # file or a missing sha256sum all refuse (fail-closed).
+            # (A08-16 marker check kept as well: the header comment
+            # requires both the marker AND the hash match. The inner
+            # 'local _live_h' from the B side is dropped: _live_h is
+            # already declared in the function header.)
             [[ -f "$u" && ! -L "$u" ]] || return 1
             grep -Fxq '# Managed by A-Box' "$u" 2>/dev/null || return 1
             command -v sha256sum >/dev/null 2>&1 || return 1

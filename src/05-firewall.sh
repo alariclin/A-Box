@@ -1474,6 +1474,26 @@ forget_native_firewall_rule() {
 hy2_http01_port_still_needed() {
     local cert=''
     hy2_http01_enabled || return 1
+    # Audit 20261203 G9b-WL-14: the reclaim loop keeps 80/tcp whenever
+    # the Hy2 config carries `altPort: 80`
+    # (_wallos_hy2_http01_keeps_80, src/12), regardless of certificate
+    # age; the delete helpers must agree, or a refused Wallos HTTPS
+    # install deletes the rule Hy2 still needs for its HTTP-01
+    # renewal. A cert valid for 30+ days only means renewal is not due
+    # NOW, not that the port is free. (The same regex as
+    # _wallos_hy2_http01_keeps_80; src/05 cannot call that src/12
+    # helper -- module order -- so the check is inlined here. Keep the
+    # two in sync.)
+    local _hy2cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
+    if [[ -f "$_hy2cfg" && ! -L "$_hy2cfg" && -r "$_hy2cfg" ]]; then
+        grep -qE '^[[:space:]]*altPort:[[:space:]]*"?0*80"?[[:space:]]*(#.*)?$' "$_hy2cfg" 2>/dev/null && return 0
+    else
+        # Cannot determine whether Hysteria needs 80/tcp (its config
+        # is missing, unreadable, or a symlink): keep, as the reclaim
+        # loop does for the same unknown (_wallos_hy2_http01_keeps_80
+        # rc 2). Fail closed, like the missing-cert case below.
+        return 0
+    fi
     for cert in /etc/hysteria/server.crt /etc/sing-box/hy2.crt; do
         [[ -f "$cert" && ! -L "$cert" ]] || continue
         command -v openssl >/dev/null 2>&1 || return 0

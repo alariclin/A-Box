@@ -438,9 +438,27 @@ users_valid_name() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$ ]]; }
 #   If the home is occupied, or the file carries no readable identity,
 #   the write fails closed — the existing file is never overwritten.
 users_reg_write() {
+    # Audit 20261203 UD-05: the O2-04 registry lock was taken only by
+    # users_reg_merge_fresh. This primitive -- used by users_apply_reg,
+    # users_guard_eval and users_sync -- wrote with no lock at all, so
+    # a guard write landing between a merge's read and publish silently
+    # overwrote the merge result. Every write now takes the same
+    # per-registry lock, fail-fast (wait 0): waiting out a merge and
+    # then writing would still land the stale read over the fresh
+    # merge result. Re-entrant: when the caller already holds this
+    # registry's lock (the merge path), acquire is a no-op and this
+    # function releases nothing on return.
     local core="$1" tag="$2" content="$3" dest='' ec='' et='' home=''
+    local _reg_write_locked=0 _reg_write_caller_trap=''
     case "$core" in xray|sing-box|hy2) ;; *) return 1 ;; esac
     dest=$(users_reg_file "$core" "$tag") || return 1
+    mkdir_private "$(dirname -- "$dest")" 2>/dev/null || return 1
+    if [[ "${ABOX_USERS_REG_LOCK_ID:-}" != "$core/$tag" ]]; then
+        users_reg_lock_acquire "$core" "$tag" "$dest" 0 || return 1
+        _reg_write_locked=1
+        _reg_write_caller_trap=$(trap -p RETURN 2>/dev/null || true)
+        trap 'if (( _reg_write_locked == 1 )); then users_reg_lock_release; fi; if [[ -n "${_reg_write_caller_trap:-}" ]]; then eval "$_reg_write_caller_trap"; else trap - RETURN; fi; true' RETURN
+    fi
     if [[ -L "$dest" ]]; then
         msg "${RED}[!] $(tprintf users_reg_write_symlink_refused "$dest")${NC}" >&2
         return 1
@@ -1036,19 +1054,28 @@ users_hy2_read_users() {
     if [[ "$type" == 'userpass' ]]; then
         # Indent-relative: userpass at any indent, entries at +2.
         out=$(printf '%s\n' "$block" | awk '
-            u == "" && /^[[:space:]]*userpass:/{match($0, /^ */); u=RLENGTH; next}
+            u == "" && /^[[:space:]]*userpass:/{match($0, /^ */); u=RLENGTH; eind=0; next}
             u != "" && /^[[:space:]]*$/ { if (bs) print "B"; next }
             u != "" && /^[[:space:]]*#/ && !bs { next }
             u != "" {
                 match($0, /^ */); ind=RLENGTH
                 if (ind <= u) exit
-                if (bs && ind != u + 2) {
+                # Audit 20261203 UD-14: entries were accepted ONLY at
+                # exactly (userpass indent + 2), so a legal 4-space
+                # config (userpass at 4, entries at 8) yielded zero
+                # users. YAML permits any consistent deeper indent:
+                # the FIRST entry fixes the entry indent (eind), and
+                # entries -- and block-scalar bodies relative to them
+                # -- are judged against it. 2-space configs keep
+                # eind == u + 2, so their behaviour is unchanged.
+                if (bs && ind != eind) {
                     if (!bind) bind=ind
                     line=substr($0, bind+1); sub(/\r$/, "", line)
                     printf "B%s\n", line
                     next
                 }
-                if (ind != u + 2) next
+                if (eind == 0) eind=ind
+                if (ind != eind) next
                 bs=0; bind=0
                 line=$0; sub(/^ */, "", line)
                 sq=sprintf("%c", 39)
@@ -1238,7 +1265,12 @@ users_reg_lock_file() {
     printf '%s/.%s__%s.lock' "$_dir" "$(users_reg_encode_component "$_core")" "$(users_reg_encode_component "$_tag")"
 }
 users_reg_lock_acquire() {
-    local core="$1" tag="$2" regfile="$3" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
+    # $4 (optional): flock wait in seconds, default 30. Callers that
+    # cannot re-read after waiting -- users_reg_write, which would
+    # otherwise land a stale read over a merge that finished while it
+    # waited -- pass 0 (fail fast, Audit 20261203 UD-05).
+    local core="$1" tag="$2" regfile="$3" _wait="${4:-30}" dir='' lock_file='' lock_mode='' _tries=0 _create_fd='' _create_rc=0 _noclobber_was_set=0 _old_umask=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=30
     [[ -n "${core:-}" && -n "${tag:-}" && -n "${regfile:-}" ]] || return 1
     # Re-entrant: already holding this registry's lock.
     [[ "${ABOX_USERS_REG_LOCK_ID:-}" == "$core/$tag" ]] && return 0
@@ -1330,7 +1362,7 @@ users_reg_lock_acquire() {
     else
         exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
     fi
-    flock -w 30 "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    flock -w "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
     ABOX_USERS_REG_LOCK_ID="$core/$tag"
     return 0
 }
@@ -1390,6 +1422,32 @@ users_reg_merge_fresh() {
         def claim($fresh; $u):
             ([$fresh[] | select(.name == $u.name)] | .[0])
             // ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
+        # Audit 20261203 UD-03: claim() was evaluated independently
+        # per registry user, so two registry users could claim the
+        # SAME fresh row -- A by name, B by login -- and both ended
+        # up with one credential. Claims are now computed in two
+        # passes over the registry users with a shared used-set: the
+        # name pass first (name wins regardless of registry order),
+        # then the login pass over the still-unclaimed fresh rows.
+        # A fresh row claimed by one registry user is never claimed
+        # by another; the loser keeps its own stored secret.
+        def claim_name($fresh; $u):
+            ([$fresh[] | select(.name == $u.name)] | .[0]);
+        def claim_login($fresh; $u):
+            ([$fresh[] | select(name_matches(.; $u))] | if length == 1 then .[0] else null end);
+        def claims_unique($fresh; $users):
+            (reduce $users[] as $u ({claims: [], used: []};
+                (claim_name($fresh - .used; $u)) as $c
+                | .claims += [{u: $u, c: $c}]
+                | if $c != null then .used += [$c] else . end
+            )) as $nc
+            | (reduce $nc.claims[] as $e ({claims: [], used: $nc.used};
+                if $e.c != null then .claims += [$e]
+                else (claim_login($fresh - .used; $e.u)) as $c
+                     | .claims += [{u: $e.u, c: $c}]
+                     | if $c != null then .used += [$c] else . end
+                end
+            ) | .claims);
         . as $r | ($s[0].users // []) as $fresh
         # G-N11 (audit-20261201): claim() scans $fresh once per
         # registry user, and the append branch below re-ran it for
@@ -1400,7 +1458,7 @@ users_reg_merge_fresh() {
         # O(R x F). Claim results are compared by value (.c == $f):
         # claim returns the fresh object itself, so equality holds
         # exactly when the fresh user was claimed.
-        | ([$r.users[] | {u: ., c: (claim($fresh; .))}]) as $claims
+        | (claims_unique($fresh; $r.users)) as $claims
         | .users = (
             [$claims[] | .u as $u | .c as $nm
              | ([$fresh[] | select(.secret == $u.secret and (if (.password_only // false) then true else (.name == $u.name) end) and (.uuid // "") == ($u.uuid // ""))] | .[0]) as $m
@@ -1409,6 +1467,25 @@ users_reg_merge_fresh() {
              # stale mode (the header comment already promises this
              # field updates in place).
              | if $m != null then ((if ($m.password_only // false) then $u elif (.login // "") != "" then $u elif ($m.login // "") == "" then $u else $u + {login: $m.login} end) + (if ($m.password_only // false) then {} else {flow: ($m.flow // ""), alterId: ($m.alterId // 0)} end) + {password_only: ($m.password_only // false)})
+               # Audit 20261203 UD-04: a password_only fresh row is
+               # the single shared password of the live inbound
+               # (synthesized {name:"main"} in Hy2 password mode).
+               # It must never overwrite the stored secret of a
+               # DISABLED registry user: in the confirmed case the
+               # disabled main credential was replaced with another
+               # enabled users password, and re-enabling main then
+               # shared one password across two accounts. A disabled
+               # user keeps its own credential untouched.
+               elif $nm != null and (($nm.password_only // false) and ($u.disabled // false)) then $u
+               # Audit 20261203 UD-03 (continued): the claim must not
+               # hand one live credential to two registry accounts.
+               # When another registry user already holds the exact
+               # (login, secret) pair the claim would assign, the
+               # credential update is skipped and this user keeps its
+               # own stored credential; the fresh row stays claimed
+               # (so it is not appended as a duplicate account) but
+               # no second account is pointed at the same credential.
+               elif $nm != null and ([$r.users[] | select(.name != $u.name and ((.login // .name) == ($nm.login // $nm.name)) and (.secret == $nm.secret))] | length > 0) then $u
                elif $nm != null then $u + {secret: $nm.secret, uuid: ($nm.uuid // ""), flow: ($nm.flow // ""), alterId: ($nm.alterId // 0), login: ($nm.login // $nm.name), password_only: ($nm.password_only // false)}
                else $u end]
             + (reduce ([$fresh[] | . as $f | select(
@@ -1421,7 +1498,22 @@ users_reg_merge_fresh() {
                 | {used: ($used + [$c]), out: (.out + [$f + (if ($f.email // "") == ($r.tag + "/" + $f.name) then {name: $c, email: ($r.tag + "/" + $c)} else {name: $c} end)])}
               ) | .out)
           )
-        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret else .server_secret end)
+        # Audit 20261203 UD-02: "fresh wins when non-empty" kept a
+        # stale multi-user server_secret when the inbound was rebuilt
+        # in single-password mode: fresh then carries no server
+        # secret at all (adopt reads it only for clients-form), so
+        # the old key survived and users_sync rewrote the inbound
+        # back to multi-user with it. When fresh is a single-password
+        # form (at least one user, all password_only) and carries no
+        # server secret, the registry key is cleared, not kept.
+        | .server_secret = (if ($s[0].server_secret // "") != "" then $s[0].server_secret
+            elif (($fresh | length) > 0 and ([$fresh[] | select((.password_only // false) | not)] | length) == 0) then ""
+            else .server_secret end)
+        # Audit 20261203 UD-06: the merge never updated .protocol,
+        # so a tag reused for a different protocol kept the stale
+        # one and users_sync rewrote the inbound under the wrong
+        # protocol branch. Fresh wins when it names a protocol.
+        | .protocol = (if ($s[0].protocol // "") != "" then $s[0].protocol else .protocol end)
     ' "$regfile" 2>/dev/null) || return 1
     [[ -n "$merged" ]] || return 1
     users_reg_write "$core" "$tag" "$merged"
@@ -1662,7 +1754,9 @@ users_reg_ensure() {
 # it on success. While it exists, src/06 refuses the stale desired
 # file and any backup as a recovery source, so a crash between commit
 # and cleanup cannot resurrect the deleted inbound.
-# Kinds: inbound-removed, inbound-rebuilt, hy2-deny.
+# Kinds: inbound-removed, inbound-rebuilt, hy2-deny, user-removed
+# (Audit 20261203 UD-08: a single-user revocation that leaves the
+# inbound standing).
 # Return codes: users_sync returns 0 when the commit landed and the
 # cleanup is done or durably recorded (degraded success); 3 when the
 # commit landed but the cleanup could neither be recorded nor
@@ -1679,8 +1773,15 @@ _users_cleanup_todo_write() { # $1=core $2=tag $3=proto $4=kind $5=config-sha $6
     local _todo='' _tmp=''
     _todo=$(_users_cleanup_todo_path "$1" "$2") || return 1
     [[ "$5" =~ ^[0-9a-f]{64}$ ]] || return 1
-    case "$4" in inbound-removed|hy2-deny|inbound-rebuilt) ;; *) return 1 ;; esac
+    case "$4" in inbound-removed|hy2-deny|inbound-rebuilt|user-removed) ;; *) return 1 ;; esac
     [[ -n "$6" ]] || return 1
+    # Audit 20261203 UD-10: when a directory squats at the todo path,
+    # plain `mv` moves the temp file INTO the directory and reports
+    # success, so the caller believes the cleanup is durably recorded
+    # while no todo file exists and no step ever runs. Refuse a
+    # non-regular destination (same R10-06 lesson as
+    # users_reg_write_path).
+    if [[ -d "$_todo" || -L "$_todo" ]]; then return 1; fi
     _tmp=$(mktemp "${_todo}.tmp.XXXXXX" 2>/dev/null) || return 1
     # G7a-05 (audit-20261201): a single todo slot must never silently
     # discard unfinished work. A sync that writes a new todo before
@@ -1749,6 +1850,33 @@ _users_sync_removal_cleanup_needed() {
     _stem=$(users_link_stem "$_core" "$_tag" 2>/dev/null || printf '%s' "$_tag")
     _link="${ABOX_DIR:-/etc/ddr}/standalone-links.d/${_stem}.link"
     [[ -e "$_link" ]] && return 0
+    return 1
+}
+
+# Audit 20261203 UD-12: after a rebuild lands and its snapshot is
+# deleted (post-commit), a retry sync replanned NO cleanup:
+# sb_will_rebuild needs the snapshot, and the already-gone path needs
+# it too, so the retry returned 0 and the guard cleared .sync-pending
+# with the rebuild cleanup still owed. The rebuild cleanup is still
+# owed when the tag is live but the desired file still lacks the tag
+# (publish-desired never ran) or the protocol port var is empty
+# (restore-env-port never ran). rc 0 = owed, 1 = not owed / unverifiable.
+# Note the deliberate narrowness vs _users_sync_rebuild_cleanup_needed:
+# a plain user change leaves the tag present in desired (only the user
+# list differs), so it does NOT replan a rebuild cleanup here.
+_users_sync_rebuild_cleanup_still_owed() {
+    local _core="$1" _tag="$2" _proto="$3" _var='' _val='' _des=''
+    _users_live_inbound_exists "$_core" "$_tag" >/dev/null 2>&1 || return 1
+    if [[ "$_core" == 'xray' ]]; then
+        _des=$(_xrc_desired_config_path 2>/dev/null || true)
+        if [[ -z "$_des" || ! -f "$_des" ]]; then return 0; fi
+        if _removed_tags_absent_from_config "$_des" "$_tag" 2>/dev/null; then return 0; fi
+    fi
+    _var=$(_users_sync_proto_port_var "$_proto" 2>/dev/null || true)
+    if [[ -n "$_var" ]]; then
+        _val=$(sed -n "s/^${_var}=//p" "${ABOX_ENV:-/etc/ddr/.env}" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        [[ -z "$_val" ]] && return 0
+    fi
     return 1
 }
 
@@ -1889,7 +2017,12 @@ _users_sync_hy2_still_denied() {
         [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
         _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
         [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
-        if printf '%s' "$_stripped" | jq -e '[.inbounds[]? | select(.type == "hysteria2") | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 1; fi
+        # Audit 20261203 UD-09: the old query summed users over ALL
+        # hysteria2 inbounds, ignoring $_tag, so a denied target
+        # looked usable whenever a sibling inbound had users, and
+        # its hy2-deny todo was dropped as moot. Scope the count to
+        # this tag's inbound only.
+        if printf '%s' "$_stripped" | jq -e --arg t "$_tag" '[.inbounds[]? | select(.type == "hysteria2" and .tag == $t) | (.users // []) | length] | add > 0' >/dev/null 2>&1; then return 1; fi
         return 0
     fi
     return 1
@@ -1957,7 +2090,7 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
     _kind=$(printf '%s' "$_tj" | jq -r '.kind // ""' 2>/dev/null)
     _proto=$(printf '%s' "$_tj" | jq -r '.proto // ""' 2>/dev/null)
     _steps=$(printf '%s' "$_tj" | jq -r '.steps // [] | join(",")' 2>/dev/null)
-    case "$_kind" in inbound-removed|hy2-deny|inbound-rebuilt) ;; *) return 2 ;; esac
+    case "$_kind" in inbound-removed|hy2-deny|inbound-rebuilt|user-removed) ;; *) return 2 ;; esac
     [[ -n "$_steps" ]] || return 2
     # Registry gone (the formal delete path took over) -> moot; the
     # formal path owns the tail now.
@@ -1968,7 +2101,13 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
     # Re-derive the premise from the CURRENT committed config; a tag
     # that is live again (re-enable raced ahead) makes a removal todo
     # moot, and usable Hy2 credentials again make a deny todo moot.
+    # Audit 20261203 UD-08: user-removed has no premise to re-derive
+    # -- its steps (publish-desired, refresh-subscription) are
+    # derived from the CURRENT config, so they are correct whether
+    # the revoked user stayed revoked or was re-added since; run
+    # them unconditionally below.
     case "$_kind" in
+        user-removed) : ;;
         inbound-removed)
             _users_live_inbound_exists "$_core" "$_tag" || _rc=$?
             case "$_rc" in
@@ -1999,7 +2138,29 @@ _users_sync_complete_cleanup() { # $1=core $2=tag
                 # of deleting it as moot. (The mirror case,
                 # inbound-removed with the inbound live again, IS moot:
                 # the removal was undone, so nothing is owed.)
-                1) return 1 ;;
+                # Audit 20261203 UD-11: "still pending" is only true
+                # while the rebuild can still be retried, i.e. the
+                # registry still holds the inbound_snapshot the
+                # rebuild would come from. When the snapshot is gone
+                # (a later sync consumed it, or the registry was
+                # restored without it after a rejected commit), no
+                # retry can ever rebuild the tag: keeping the todo
+                # forever only blocks src/06 from using the desired
+                # file / backups as recovery sources. Drop it as moot.
+                1)
+                    # Audit 20261203 UD-11 (re-review): the snapshot
+                    # test below cannot distinguish "registry parses
+                    # and has no snapshot" from "registry does not
+                    # parse at all" -- a malformed registry made jq
+                    # fail, and the `! jq` test then deleted the todo
+                    # as moot while a rebuild might still be pending.
+                    # Prove the registry parses first; a malformed
+                    # registry keeps the todo (return 1).
+                    if ! jq -e . "$_reg" >/dev/null 2>&1; then return 1; fi
+                    if ! jq -e '.inbound_snapshot | type == "object"' "$_reg" >/dev/null 2>&1; then
+                        rm -f -- "$_todo" || return 1; return 0
+                    fi
+                    return 1 ;;
                 *) return 1 ;;
             esac
             ;;
@@ -2111,6 +2272,15 @@ users_sync() {
     case "$core" in
         xray)
             xray_ensure_stats "$cfg" "$(users_api_port_of "$core")" >/dev/null 2>&1 || true
+            # Audit 20261203 UD-07: ensure_stats mutates the LIVE
+            # config ($cfg gains stats/api sections), but the rewrite
+            # below read the SYNC-09 snapshot ($_jq_cfg) taken before
+            # it, so the commit silently dropped stats/api and xray
+            # lost StatsService. Re-strip the live config now, so the
+            # rewrite starts from the post-ensure state.
+            if (( _jq_tmp == 1 )); then
+                jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC re-strip after xray_ensure_stats failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; return 1; }
+            fi
             if ! jq --arg t "$tag" --arg proto "$proto" --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --slurpfile snap <(printf '%s' "$sb_snap") '
                 (if $proto == "shadowsocks" and ($users[0] | length) > 0 and $snap[0] != null
                     and ((.inbounds | map(.tag == $t) | any) | not)
@@ -2204,7 +2374,7 @@ users_sync() {
         if [[ "$core" == 'xray' ]]; then _cleanup_steps='publish-desired,sync-env-ports,refresh-subscription,prune-link';
         else _cleanup_steps='sync-env-ports,refresh-subscription,prune-link'; fi
         _cleanup_needed=1
-    elif (( sb_will_rebuild == 1 )); then
+    elif (( sb_will_rebuild == 1 )) || _users_sync_rebuild_cleanup_still_owed "$core" "$tag" "$proto"; then
         if _users_sync_rebuild_cleanup_needed "$core" "$tag" "$proto" "$tmp"; then
             _cleanup_kind='inbound-rebuilt'
             if [[ "$core" == 'xray' ]]; then _cleanup_steps='restore-env-port,publish-desired,refresh-subscription';
@@ -2806,18 +2976,36 @@ users_link_combo() {
             # Mirror the users_link core==hy2 path (H-24(1)): ask the
             # live server config for THIS user's effective credential --
             # "login:secret" as ONE urlencoded string in userpass mode,
-            # the bare server password in password mode. A lookup
-            # failure (no standalone server: a pure sing-box deploy
-            # prunes /etc/hysteria, and its own hysteria2 inbound is
-            # password-only with a display-only name, R1-11-F05) keeps
-            # the historical bare registry secret, so the sing-box link
-            # is byte-identical. The helper honors ABOX_HY2_CONFIG as
-            # its config-path override (fixture hook, same convention
-            # as _wallos_hy2_http01_keeps_80).
+            # the bare server password in password mode.
+            # Audit 20261203 UD-13: that live config must be THIS
+            # core's config. The old code always asked the STANDALONE
+            # server (/etc/hysteria/config.yaml) even for a sing-box
+            # hysteria2 inbound, so in a mixed deployment the sing-box
+            # link carried the standalone server's credential for a
+            # same-named user. For sing-box, read the password from
+            # this tag's own inbound in the live sing-box config
+            # (userpass entry, else the inbound's single password);
+            # only the standalone core still asks the standalone
+            # server. A lookup failure (no standalone server: a pure
+            # sing-box deploy prunes /etc/hysteria, and its own
+            # hysteria2 inbound is password-only with a display-only
+            # name, R1-11-F05) keeps the historical bare registry
+            # secret, so the sing-box link is byte-identical.
             local _hy2_eff='' _hy2_userinfo=''
-            _hy2_eff=$(hy2_effective_password_for_user "$name" 2>/dev/null || true)
-            if [[ -n "$_hy2_eff" ]]; then
+            if [[ "$core" == 'sing-box' ]]; then
+                local _sb_user_pw='' _sb_single_pw=''
+                _sb_user_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" --arg n "$name" '.inbounds[]? | select(.tag == $t) | .users[]? | select(.name == $n) | (.password // "")' 2>/dev/null | head -1)
+                if [[ -n "$_sb_user_pw" ]]; then
+                    _hy2_eff="${name}:${_sb_user_pw}"
+                else
+                    _sb_single_pw=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.password // "")' 2>/dev/null | head -1)
+                    [[ -n "$_sb_single_pw" ]] && _hy2_eff="$_sb_single_pw"
+                fi
+            else
+                _hy2_eff=$(hy2_effective_password_for_user "$name" 2>/dev/null || true)
                 _hy2_eff=${_hy2_eff%__ABOX_TRAILING_NL_KEEP__}
+            fi
+            if [[ -n "$_hy2_eff" ]]; then
                 _hy2_userinfo="$(urlencode "$_hy2_eff")"
             else
                 _hy2_userinfo="$(urlencode "$secret")"
@@ -3695,19 +3883,39 @@ users_hot_remove() {
     # gone, so its before/after diff sees nothing. Record the same
     # post-commit todo here, with the sha of the config just installed;
     # users_sync (or the guard) completes it idempotently.
-    # vless/trojan only lose one client here, never the inbound.
+    # Audit 20261203 UD-08: vless/trojan only lose one client here,
+    # never the inbound -- but the same staleness applies: the xray
+    # desired config still carries the revoked credential, and
+    # xray_config_autorecover can resurrect it. Record a
+    # user-removed todo (publish-desired + refresh-subscription) for
+    # a single-user revocation that leaves the inbound standing;
+    # the same applies to an SS client removal that keeps the inbound.
+    local _hot_sha='' _hot_steps=''
+    _hot_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _hot_sha=''
+    if [[ "$core" == 'xray' ]]; then _hot_steps='publish-desired,refresh-subscription';
+    else _hot_steps='refresh-subscription'; fi
+    if [[ "$proto" == 'vless' || "$proto" == 'trojan' ]]; then
+        if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            _users_cleanup_todo_write "$core" "$tag" "$proto" 'user-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
+        fi
+    fi
     if [[ "$proto" == 'shadowsocks' ]]; then
-        local _hot_jq_rc=0 _hot_sha='' _hot_steps=''
+        local _hot_jq_rc=0
         jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$cfg" >/dev/null 2>&1 || _hot_jq_rc=$?
         # jq -e rc 1 (jq <= 1.6) or 4 (jq >= 1.7) means "no output",
         # i.e. the tag is absent; any other non-zero rc is a read
         # error, not a deletion.
         if [[ "$_hot_jq_rc" == 1 || "$_hot_jq_rc" == 4 ]]; then
-            _hot_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _hot_sha=''
             if [[ "$core" == 'xray' ]]; then _hot_steps='publish-desired,sync-env-ports,refresh-subscription,prune-link';
             else _hot_steps='sync-env-ports,refresh-subscription,prune-link'; fi
             if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
                 _users_cleanup_todo_write "$core" "$tag" "$proto" 'inbound-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
+            fi
+        elif [[ "$_hot_jq_rc" == 0 ]]; then
+            # UD-08: the inbound survives with one fewer client --
+            # same stale-desired hole as vless/trojan above.
+            if [[ "$_hot_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                _users_cleanup_todo_write "$core" "$tag" "$proto" 'user-removed' "$_hot_sha" "$_hot_steps" || msg "users_hot_remove: post-commit cleanup todo could not be recorded for ${core}/${tag}" >&2
             fi
         fi
     fi
@@ -4897,11 +5105,27 @@ user_guard_tick() {
     # mechanism is unchanged (the marker is planted before the
     # commit, so the next tick retries). Diagnostic is core/tag
     # only -- no credentials.
-    local _eval_failed=0
+    local _eval_failed=0 _read_failed=0
     for reg in "${ABOX_USERS_DIR:-$USERS_DIR}"/*.json; do
         [[ -f "$reg" ]] || continue
-        rcore=$(jq -r '.core // ""' "$reg" 2>/dev/null); rtag=$(jq -r '.tag // ""' "$reg" 2>/dev/null)
-        [[ -n "$rcore" && -n "$rtag" ]] || continue
+        # Audit 20261203 GUARD-01: the two jq reads used to swallow
+        # their diagnostics (2>/dev/null) and ignore their exit
+        # status, so a malformed registry was silently `continue`d
+        # past -- the guard never enforced expiry/window/quota for
+        # that user while the tick reported success. R43-02 fixed
+        # the same silent-success for eval failures, not for the
+        # reads. An unreadable registry, a failed parse, or a
+        # missing core/tag is an evaluation failure: keep
+        # processing the other registries, but fail the tick.
+        # Diagnostic is the file name only -- no file content.
+        _read_failed=0
+        rcore=$(jq -r '.core // ""' "$reg" 2>/dev/null) || _read_failed=1
+        rtag=$(jq -r '.tag // ""' "$reg" 2>/dev/null) || _read_failed=1
+        if (( _read_failed == 1 )) || [[ -z "$rcore" || -z "$rtag" ]]; then
+            _eval_failed=1
+            msg "${RED}[!] A-Box user guard: registry ${reg##*/} is unreadable or malformed; enforcement skipped for it and the tick fails.${NC}" >&2
+            continue
+        fi
         case "$rcore" in
             xray) stats="$stats_xray"; have=$have_xray; gen="$gen_xray" ;;
             hy2) stats=''; have=0; gen='' ;;  # M-38: this script does not currently consume any Hy2 stats source; only expiry/window are enforced, quota never triggers
@@ -5883,10 +6107,22 @@ _nm_conn_decode() { # $1=encoded -> prints original name
     printf '%s' "$_s"
 }
 _nm_conn_read_snapshot() { # $1=snapshot dir -> prints connection name
+    # Audit 20261203 DNS-09: a trailing newline in the name was lost
+    # TWICE -- command substitution strips trailing newlines, so a
+    # decoded "Foo\n" came back as "Foo" at every call site. For an
+    # ENCODED snapshot the helper now prints the decoded name plus
+    # one terminator newline and a \x01 sentinel: callers must strip
+    # the sentinel and then exactly one newline
+    #   connection=$(_nm_conn_read_snapshot "$dir")
+    #   connection=${connection%$'\x01'}; connection=${connection%$'\n'}
+    # (the legacy branch below prints the raw file with no sentinel:
+    # a trailing newline there was already lost by the caller's
+    # substitution, and the two strips are no-ops on it).
     local _dir="$1" _enc=''
     if [[ -f "$_dir/nm-connection-encoded" ]]; then
         _enc=$(cat "$_dir/nm-connection" 2>/dev/null || true)
         _nm_conn_decode "$_enc"
+        printf '\n\x01'
     else
         # Legacy snapshot (raw name, no marker): plain cat preserves
         # an embedded newline -- the old `tr -d '\r\n'` read here
@@ -5950,14 +6186,43 @@ snapshot_dns_state() {
     local dir="$1" backend iface connection key value _ens _act='' _link_target='' _dnscrypt_dir_mode='' _ens_rc=0
     mkdir -p "$dir" || return 1
     chmod 700 "$dir" || return 1
+    # Audit 20261203 DNS-04: the is-active probes below were gated
+    # only on `command -v systemctl`, not on systemd availability.
+    # On a host with systemctl installed but no working bus,
+    # is-active fails rc 1, _dns_probe_active returns 1, and the
+    # mandatory snapshot aborted -- so even a plain DNS change could
+    # not be applied. Same _dns_no_systemd idiom as
+    # restore_dns_snapshot_body: without a bus, record the
+    # no-systemd defaults instead of probing. The PID 1 check alone
+    # is not enough: a namespace with /run masked leaves PID 1 as
+    # systemd while the bus is unreachable, so the manager's
+    # runtime directory must exist in THIS namespace too.
+    local _dns_no_systemd=0
+    systemd_available 2>/dev/null || _dns_no_systemd=1
+    [[ -d /run/systemd/system ]] || _dns_no_systemd=1
     backend=$(dns_backend_detect) || return 1
     printf '%s\n' "$backend" > "$dir/backend" || return 1
     if command -v lsattr >/dev/null 2>&1 && lsattr /etc/resolv.conf 2>/dev/null | grep -q 'i'; then printf '1\n' > "$dir/resolv-immutable"; else printf '0\n' > "$dir/resolv-immutable"; fi
     if [[ -f /etc/resolv.conf || -L /etc/resolv.conf ]]; then cp -a /etc/resolv.conf "$dir/resolv.conf" || return 1; else printf absent > "$dir/resolv.conf.absent"; fi
-    if [[ -f /etc/systemd/resolved.conf ]]; then cp -a /etc/systemd/resolved.conf "$dir/resolved.conf" || return 1; else printf absent > "$dir/resolved.conf.absent"; fi
+    if [[ -f /etc/systemd/resolved.conf ]]; then
+        cp -a /etc/systemd/resolved.conf "$dir/resolved.conf" || return 1
+        # Audit 20261203 DNS-07 (R44-M2 idiom, same as the dnscrypt
+        # toml): a symlinked live file stores the link itself above,
+        # but its relative target is not in the snapshot dir, so the
+        # snapshot link dangles and the restore either skipped the
+        # record (resolved.conf, -f re-test) or deleted the live
+        # file (99-abox-dns.conf, else branch). Save the target
+        # content too.
+        if [[ -L /etc/systemd/resolved.conf ]]; then
+            cp -aL /etc/systemd/resolved.conf "$dir/resolved.conf-target" || return 1
+        fi
+    else printf absent > "$dir/resolved.conf.absent"; fi
     if [[ -f /etc/systemd/resolved.conf.d/99-abox-dns.conf ]]; then
         mkdir -p "$dir/resolved.conf.d" || return 1
         cp -a /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf" || return 1
+        if [[ -L /etc/systemd/resolved.conf.d/99-abox-dns.conf ]]; then
+            cp -aL /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf-target" || return 1
+        fi
     fi
     # R11-06: capture the OTHER DNS-bearing drop-ins into this
     # snapshot's resolved-cleanup/ (the layout
@@ -6021,10 +6286,19 @@ snapshot_dns_state() {
         return 1
     fi
     if command -v systemctl >/dev/null 2>&1; then
+        # Audit 20261203 DNS-02: an absent socket unit makes the
+        # query return empty, and the old code still wrote that
+        # empty result as the Listen record. A later restore then
+        # compared live endpoints against the empty record and
+        # aborted before any socket/service state was restored.
+        # Only record a non-empty Listen list; an absent unit is
+        # recorded by the .absent marker in the M-09 block below.
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null || true)
-        printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
+        if [[ -n "$_sock_listen" ]]; then
+            printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
+        fi
     fi
-    if command -v systemctl >/dev/null 2>&1; then
+    if (( _dns_no_systemd == 0 )) && command -v systemctl >/dev/null 2>&1; then
         _act=$(_dns_probe_active dnscrypt-proxy) || return 1
         printf '%s' "$_act" > "$dir/dnscrypt-service-state" || return 1
     else printf inactive > "$dir/dnscrypt-service-state"; fi
@@ -6079,7 +6353,14 @@ snapshot_dns_state() {
         if (( _ens_rc == 2 )); then _ens='disabled'
         elif (( _ens_rc != 0 )); then return 1; fi
         printf '%s\n' "$_ens" > "$dir/dnscrypt-socket-enabled" || return 1
-        _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        # Audit 20261203 DNS-04: same no-bus gate as the service
+        # block above -- is-active is a bus query, not an offline
+        # one, and must not abort the snapshot on a bus-less host.
+        if (( _dns_no_systemd == 0 )); then
+            _act=$(_dns_probe_active dnscrypt-proxy.socket) || return 1
+        else
+            _act='inactive'
+        fi
         printf '%s' "$_act" > "$dir/dnscrypt-socket-active" || return 1
     else
         printf disabled > "$dir/dnscrypt-socket-enabled" || return 1
@@ -6101,6 +6382,11 @@ snapshot_dns_state() {
         _sock_listen=$(systemctl show --property=Listen --value dnscrypt-proxy.socket 2>/dev/null) || return 1
         printf '%s\n' "$_sock_listen" > "$dir/dnscrypt-socket-listen" || return 1
     else
+        # Audit 20261203 DNS-02: never leave an empty listen record
+        # next to the .absent marker (older snapshots did): the
+        # restore would compare live endpoints against the empty
+        # record and abort. The .absent marker alone says "no unit".
+        rm -f "$dir/dnscrypt-socket-listen" 2>/dev/null || true
         printf absent > "$dir/dnscrypt-socket-listen.absent" || return 1
     fi
     # S4 (R44-M2 follow-up): refuse a symlinked live drop-in here too.
@@ -6121,7 +6407,15 @@ snapshot_dns_state() {
     if [[ "$backend" == networkmanager ]] && command -v nmcli >/dev/null 2>&1; then
         iface=$(nm_effective_device 2>/dev/null || true)
         [[ -n "$iface" ]] || return 1
-        connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null) || return 1
+        # Audit 20261203 DNS-09(a): command substitution strips ALL
+        # trailing newlines, so a profile named "Foo\n" (nmcli prints
+        # "Foo\n\n") was captured as "Foo" and the snapshot could
+        # never contain a trailing %0A. Append a \x01 sentinel so
+        # the substitution strips nothing, then remove the sentinel
+        # and exactly one terminator newline.
+        connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null; _rc=$?; printf '\x01'; exit "$_rc") || return 1
+        connection=${connection%$'\x01'}
+        connection=${connection%$'\n'}
         [[ -n "$connection" && "$connection" != '--' ]] || return 1
         # R-N27 (audit-20261201): store the name percent-encoded (see
         # _nm_conn_encode): a raw newline in the name would be stored
@@ -6180,8 +6474,19 @@ _dns_restore_socket_state() {
     # socket state restored while it was never touched. Check the
     # enumeration's own exit status first; only a successful
     # enumeration that finds no such unit may skip the restore.
-    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null) || return 1
-    if ! printf '%s' "$_list" | grep -q '^dnscrypt-proxy\.socket'; then
+    # Audit 20261203 DNS-03: the FILTERED listing above exited 1
+    # when the unit does not exist (W5-FAIL-1, same as the service
+    # block below), so an absent socket never reached the
+    # disabled+inactive acceptance branch. List UNFILTERED (same
+    # idiom as the service block): a listing error still fails
+    # closed, while an absent unit in a successful listing flows
+    # into the acceptance branch below.
+    _list=$(systemctl list-unit-files --type=socket --no-legend --no-pager 2>/dev/null) || return 1
+    # Audit 20261203 DNS-03 (re-review): the prefix grep
+    # '^dnscrypt-proxy\.socket' also matched a similarly-named
+    # unit (e.g. dnscrypt-proxy.socket-backup.socket). Match the
+    # first field exactly instead.
+    if ! printf '%s' "$_list" | awk '$1 == "dnscrypt-proxy.socket" { f=1; exit } END { exit !f }'; then
         # q10-N3: a successful enumeration that finds no such unit
         # may only skip the restore when the snapshot asks for
         # nothing the missing unit could provide. A snapshot that had
@@ -6275,15 +6580,50 @@ restore_dns_snapshot_body() {
                 return 1
             fi
         else
-            cp -a "$dir/resolv.conf" /etc/resolv.conf || return 1
+            # Audit 20261203 DNS-01: cp -a can fail AFTER rm -f
+            # removed the live file, leaving the host with NO
+            # resolver config. Recreate it in place from the
+            # snapshot (cat follows a symlink target, the lesser
+            # evil vs no resolv.conf at all); only if that too
+            # fails is the restore allowed to fail.
+            if ! cp -a "$dir/resolv.conf" /etc/resolv.conf; then
+                cat "$dir/resolv.conf" > /etc/resolv.conf || return 1
+            fi
         fi
     elif [[ -f "$dir/resolv.conf.absent" ]]; then rm -f /etc/resolv.conf || return 1; fi
-    if [[ -f "$dir/resolved.conf" ]]; then rm -f /etc/systemd/resolved.conf || return 1; cp -a "$dir/resolved.conf" /etc/systemd/resolved.conf || return 1
+    # Audit 20261203 DNS-07: the -f re-test below used to skip a
+    # dangling snapshot link, silently losing the record; accept a
+    # link too, and write the saved target content back through the
+    # restored link (R44-M2 idiom, same as the dnscrypt toml).
+    if [[ -f "$dir/resolved.conf" || -L "$dir/resolved.conf" ]]; then
+        rm -f /etc/systemd/resolved.conf || return 1
+        cp -a "$dir/resolved.conf" /etc/systemd/resolved.conf || return 1
+        if [[ -f "$dir/resolved.conf-target" ]]; then
+            # Audit 20261203 DNS-07 (re-review): GNU cp refuses to
+            # write through a DANGLING symlink (rc 1), so a live
+            # target removed before rollback aborted the whole
+            # restore here. `cat >` follows the link and creates
+            # the target (the DNS-01 idiom); chmod --reference
+            # restores the saved target's mode best-effort (a plain
+            # `>` would create it 644).
+            cat "$dir/resolved.conf-target" > /etc/systemd/resolved.conf || return 1
+            chmod --reference="$dir/resolved.conf-target" /etc/systemd/resolved.conf 2>/dev/null || true
+        fi
     elif [[ -f "$dir/resolved.conf.absent" ]]; then rm -f /etc/systemd/resolved.conf || return 1; fi
-    if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
+    if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" || -L "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
         install -d -m 755 /etc/systemd/resolved.conf.d || return 1
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
         cp -a "$dir/resolved.conf.d/99-abox-dns.conf" /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+        # Audit 20261203 DNS-07: same write-through as resolved.conf
+        # above; without it a dangling snapshot link fell into the
+        # else branch, which unconditionally deleted the live
+        # drop-in and never restored it.
+        if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf-target" ]]; then
+            # Audit 20261203 DNS-07 (re-review): same write-through
+            # as resolved.conf above -- cp refuses a dangling link.
+            cat "$dir/resolved.conf.d/99-abox-dns.conf-target" > /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
+            chmod --reference="$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
+        fi
     else
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
     fi
@@ -6400,7 +6740,13 @@ restore_dns_snapshot_body() {
     # hosts too. The systemctl gate stays only on steps that truly need
     # the bus (resolved restart / socket reload below).
     if [[ "$backend" == networkmanager && -f "$dir/nm-connection" ]] && command -v nmcli >/dev/null 2>&1; then
+        # Audit 20261203 DNS-09(b): strip the \x01 sentinel and one
+        # terminator newline the read helper appends (see its
+        # comment); without this a trailing-newline name lost its
+        # newline here and the rollback looked up the wrong profile.
         connection=$(_nm_conn_read_snapshot "$dir")
+        connection=${connection%$'\x01'}
+        connection=${connection%$'\n'}
         for key in ipv4.ignore-auto-dns ipv4.dns ipv6.ignore-auto-dns ipv6.dns; do
             value=$(cat "$dir/nm-${key//./-}" 2>/dev/null || true)
             [[ "$value" == '--' ]] && value=''
@@ -6460,7 +6806,12 @@ restore_dns_snapshot_body() {
     # 06c2-01: same _dns_no_systemd gate as above: list-unit-files
     # succeeds offline on a bus-less host, and the daemon-reload
     # inside would then fail and truncate the rest of the restore.
-    if (( _dns_no_systemd == 0 )) && [[ -f "$dir/dnscrypt-socket-listen" ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
+    # Audit 20261203 DNS-02: a legacy snapshot may hold BOTH an
+    # empty dnscrypt-socket-listen and the .absent marker (the unit
+    # did not exist at snapshot time). The marker wins: there is no
+    # recorded Listen list to compare against, so skip the
+    # comparison instead of aborting the restore.
+    if (( _dns_no_systemd == 0 )) && [[ -f "$dir/dnscrypt-socket-listen" ]] && [[ ! -f "$dir/dnscrypt-socket-listen.absent" ]] && command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files --type=socket --no-legend --no-pager dnscrypt-proxy.socket 2>/dev/null | grep -q '^dnscrypt-proxy\.socket'; then
         local _sock_listen_now='' _sock_listen_want=''
         systemctl daemon-reload >/dev/null 2>&1 || return 1
         if systemctl is-enabled dnscrypt-proxy.socket >/dev/null 2>&1 || systemctl is-active --quiet dnscrypt-proxy.socket 2>/dev/null; then
@@ -6766,6 +7117,12 @@ dns_rollback_drop_staging() {
         # baselines. Keep it for manual rollback and say so; the
         # caller already reports the failure.
         msg "${RED}[!] $(tr_msg dns_rollback_failed_staging_kept): $_dir${NC}"
+        # Audit 20261203 DNS-11: the old `return 0` here made every
+        # caller report success -- in particular the teardown error
+        # in apply_host_dns unconditionally said "the DNS change was
+        # rolled back" when the rollback itself had failed. Propagate
+        # the failure so callers can say so honestly.
+        return 1
     fi
     return 0
 }
@@ -6989,7 +7346,24 @@ nm_dns_verify_applied() {
         # servers and a valid config was rejected. Normalize first,
         # then exempt on the canonical form.
         _ns_norm=$(normalize_ip_literal "$_ns_line")
-        case "$_ns_norm" in 127.0.0.1|127.0.0.53|::1) continue ;; esac
+        case "$_ns_norm" in
+            127.0.0.1|127.0.0.53)
+                # Audit 20261203 DNS-08: the loopback exemption used
+                # to cover EVERY loopback entry, but the provenance
+                # check (_nm_dns_loopback_trusted) only ever ran on
+                # the FIRST nameserver. A second, unmanaged loopback
+                # resolver stayed usable as a fallback while
+                # verification passed. Every loopback entry must
+                # prove it is NM-fed.
+                _nm_dns_loopback_trusted "$_ns_norm" || return 1
+                continue ;;
+            ::1)
+                # No provenance check exists for ::1 (the first-entry
+                # logic already treats it as an ordinary entry): it
+                # must be one of the requested servers, checked
+                # below like any non-loopback entry.
+                ;;
+        esac
         _ns_ok=0
         for _req_tok in "${_req_toks_all[@]}"; do
             _tok_norm=$(normalize_ip_literal "$_req_tok")
@@ -7327,9 +7701,28 @@ dns_disable_doh() {
     if (( _abox_owned == 1 )); then
         command -v systemctl >/dev/null 2>&1 || return 1
         systemctl stop dnscrypt-proxy >/dev/null 2>&1 || return 1
-        systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+        # Audit 20261203 DNS-06: the enable side
+        # (dns_normalize_dnscrypt_socket) treats a socket that is
+        # neither enabled nor active -- including a MISSING unit --
+        # as a no-op, but this disable side unconditionally
+        # stopped/disabled it. The real binary fails both for a
+        # missing unit (stop rc 5, disable rc 1), so a service-only
+        # deployment could enable DoH but never switch back. Skip
+        # the socket steps when it is neither enabled nor active;
+        # a socket in play is still stopped/disabled fail-closed.
+        # Audit 20261203 DNS-06 (re-review): `is-active` returns
+        # rc 3 while a unit is `activating`, so a disabled-but-
+        # starting socket was missed by the gate above and kept
+        # starting (it then listens and can reactivate DoH). Gate
+        # on unit EXISTENCE instead (LoadState == loaded): a
+        # loaded socket is stopped/disabled whatever its state
+        # (inactive, active, activating); a missing unit is
+        # skipped, preserving the DNS-06 fix.
+        if [[ "$(systemctl show -p LoadState --value dnscrypt-proxy.socket 2>/dev/null || true)" == loaded ]]; then
+            systemctl stop dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+            systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
+        fi
         systemctl disable dnscrypt-proxy >/dev/null 2>&1 || return 1
-        systemctl disable dnscrypt-proxy.socket >/dev/null 2>&1 || return 1
     fi
     # Socket drop-in: only A-Box's own marker-carrying file is ever
     # removed; a foreign override stays.
@@ -7422,6 +7815,25 @@ apply_host_dns() {
         rm -rf -- "$dns_snap_tmp"
         die "Failed to snapshot DNS state; previous rollback snapshot preserved."
     fi
+    # Audit 20261203 DNS-05: the backend was detected once before
+    # confirmation ($backend) and again inside the snapshot, but the
+    # two were never compared. If it flipped in between (e.g.
+    # networkmanager -> resolved), the snapshot recorded the NEW
+    # backend (and no NM profile) while the apply below would still
+    # run the OLD backend's branch -- modifying an NM profile the
+    # rollback snapshot can never restore. Abort before any
+    # mutation: nothing has been applied yet, so no rollback is
+    # needed; the user can retry.
+    local _snap_backend=''
+    _snap_backend=$(tr -d '[:space:]' < "$dns_snap_tmp/backend" 2>/dev/null || true)
+    if [[ -n "$_snap_backend" && "$_snap_backend" != "$backend" ]]; then
+        rm -rf -- "$dns_snap_tmp"
+        case "${ABOX_LANG:-zh}" in
+            en) msg "${YELLOW}DNS backend changed during confirmation (${backend} -> ${_snap_backend}); DNS was not changed. Please retry.${NC}" ;;
+            *) msg "${YELLOW}确认期间 DNS 后端已变化（${backend} -> ${_snap_backend}）；未修改 DNS，请重试。${NC}" ;;
+        esac
+        return 1
+    fi
     printf '%s\n' "$immutable_before" > "$dns_snap_tmp/resolv-immutable" || { rm -rf -- "$dns_snap_tmp"; die "Failed to save DNS immutable-flag state."; }
     # R4C12-03: the per-attempt snapshot must survive for failure
     # rollback. install_new consumes its argument (moves it as the
@@ -7444,7 +7856,18 @@ apply_host_dns() {
     # loses the drop-in). Runs before the new plain/DoT config is written
     # so a failure here still rolls back to the pre-change snapshot.
     if [[ "$mode" != doh ]]; then
-        dns_disable_doh || { dns_rollback_drop_staging "$dns_snap_tmp"; die "Failed to tear down the DoH proxy; the DNS change was rolled back."; }
+        # Audit 20261203 DNS-11: dns_rollback_drop_staging now
+        # returns 1 when the restore itself fails, so say honestly
+        # whether the rollback happened (and where the kept snapshot
+        # is for manual rollback) instead of unconditionally
+        # claiming "the DNS change was rolled back".
+        dns_disable_doh || {
+            if dns_rollback_drop_staging "$dns_snap_tmp"; then
+                die "Failed to tear down the DoH proxy; the DNS change was rolled back."
+            else
+                die "Failed to tear down the DoH proxy; automatic rollback FAILED -- the pre-change snapshot is kept at $dns_snap_tmp for manual rollback."
+            fi
+        }
     fi
     case "$backend" in
         resolved)
@@ -7498,14 +7921,22 @@ EOF_DNS
             # restore the wrong one). Only when the snapshot has no
             # connection record (old snapshot layout) fall back to a
             # fresh selection.
+            # Audit 20261203 DNS-09(b): same sentinel strip as the
+            # restore call site (see _nm_conn_read_snapshot).
             connection=$(_nm_conn_read_snapshot "$dns_snap_tmp")
+            connection=${connection%$'\x01'}
+            connection=${connection%$'\n'}
             if [[ -n "$connection" && "$connection" != '--' ]]; then
                 iface=$(nmcli -g GENERAL.DEVICES connection show "$connection" 2>/dev/null | head -1 || true)
                 [[ -n "$iface" && "$iface" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
             else
                 iface=$(nm_effective_device 2>/dev/null || true)
                 [[ -n "$iface" ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_iface)"; }
-                connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true)
+                # Audit 20261203 DNS-09(a): same sentinel capture as
+                # the snapshot (nmcli output keeps its terminator).
+                connection=$(nmcli --escape no -g GENERAL.CONNECTION device show "$iface" 2>/dev/null || true; printf '\x01')
+                connection=${connection%$'\x01'}
+                connection=${connection%$'\n'}
             fi
             [[ -n "$connection" && "$connection" != '--' ]] || { dns_rollback_drop_staging "$dns_snap_tmp"; die "$(tr_msg hd_no_conn)"; }
             # M-26(1): NetworkManager verify() refuses dns/dns-search
@@ -7673,9 +8104,16 @@ try:
     conn = ctx.wrap_socket(raw, server_hostname=host)
     conn.settimeout(4)
     conn.sendall(struct.pack('!H', len(query)) + query)
+    # Audit 20261203 DNS-10: the 4s socket timeout is PER recv, so
+    # a server trickling 1 byte just under 4s kept the probe alive
+    # indefinitely (a <=64KB response at that rate is days). Bound
+    # the whole read phase: 8s from here covers any legitimate
+    # response many times over, and a trickle dies at the deadline.
+    deadline = time.monotonic() + 8
     def readn(n):
         buf = b''
         while len(buf) < n:
+            if time.monotonic() > deadline: raise RuntimeError('total deadline exceeded')
             chunk = conn.recv(n - len(buf))
             if not chunk: raise RuntimeError('eof')
             buf += chunk
@@ -7826,6 +8264,15 @@ try:
     conn.settimeout(4)
     req = (f"POST /dns-query HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {len(query)}\r\nConnection: close\r\n\r\n").encode('ascii') + query
     conn.sendall(req)
+    # Audit 20261203 DNS-10: same missing total deadline as the DoT
+    # probe (the 4s socket timeout is per recv), and no bound on
+    # accumulated headers/body -- a trickling server kept the probe
+    # alive indefinitely. Bound the whole read phase to 8s, cap
+    # headers at 64KB, and cap the body at 64KB (a DNS message over
+    # TCP cannot exceed 65535 bytes, so anything larger is invalid).
+    deadline = time.monotonic() + 8
+    def check_deadline():
+        if time.monotonic() > deadline: raise RuntimeError('total deadline exceeded')
     # O5-02 (audit-20261201): read by framing, not to EOF. A server
     # that keeps the connection open (or ignores Connection: close)
     # used to stall the probe until the 4s timeout even after a
@@ -7834,9 +8281,23 @@ try:
     # at all) to EOF as a last resort.
     buf = b''
     while b'\r\n\r\n' not in buf:
+        check_deadline()
         data = conn.recv(65536)
         if not data: raise RuntimeError('eof before headers')
         buf += data
+        # Audit 20261203 DNS-10 (re-review): recv returns what is
+        # AVAILABLE, not a full 64KB, and the buffer already holds
+        # body bytes once the delimiter arrives in the same record.
+        # Counting the whole buffer rejected small headers whenever
+        # a record carried the headers' remainder plus a large body
+        # (reproduced with 60KB headers: buffer 66384 > 65536).
+        # Only the header portion counts: once the delimiter is
+        # present, check it alone; only raise on the full buffer
+        # while the delimiter is still absent.
+        if b'\r\n\r\n' in buf:
+            if buf.index(b'\r\n\r\n') + 4 > 65536: raise RuntimeError('headers too large')
+        elif len(buf) > 65536:
+            raise RuntimeError('headers too large')
     head, _, body = buf.partition(b'\r\n\r\n')
     parts = head.split(b' ')
     if len(parts) < 2: raise RuntimeError('bad response')
@@ -7845,6 +8306,7 @@ try:
         out = b''
         while True:
             while b'\r\n' not in body:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in chunked body')
                 body += data
@@ -7854,10 +8316,12 @@ try:
             n = int(line.split(b';', 1)[0].strip(), 16)
             if n == 0: break
             while len(body) < n + 2:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in chunk')
                 body += data
             out += body[:n]; body = body[n + 2:]
+            if len(out) > 65535: raise RuntimeError('body too large')
         body = out
     else:
         clen = None
@@ -7866,16 +8330,20 @@ try:
                 clen = int(hline.split(b':', 1)[1].strip())
                 break
         if clen is not None:
+            if clen > 65535: raise RuntimeError('body too large')
             while len(body) < clen:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: raise RuntimeError('eof in body')
                 body += data
             body = body[:clen]
         else:
             while True:
+                check_deadline()
                 data = conn.recv(65536)
                 if not data: break
                 body += data
+                if len(body) > 65535: raise RuntimeError('body too large')
     elapsed = (time.monotonic() - start) * 1000
     conn.close()
     if len(body) < 12: raise RuntimeError('short response')

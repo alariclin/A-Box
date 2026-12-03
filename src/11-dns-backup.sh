@@ -1738,6 +1738,27 @@ _sni_radar_restore_exit_trap() {
         _sni_auto_install_fwd_exit "$_SNI_AUTO_EXIT_STACK_N"
     fi
 }
+# Audit 20261203 SNI-02 (cleanup half): TERM alone cannot stop a
+# worker subshell promptly -- bash defers TERM (and TERM traps) while
+# waiting for a foreground child, and the probe's curl child never
+# receives the signal at all (verified: a worker subshell with TERM
+# reset to default, waiting on a sleep child, is still alive 0.5 s
+# after a plain kill; a TERM trap is deferred the same way). So the
+# cleanup traps send TERM first (a worker between children, or one
+# that exec'd its child, exits cleanly on it), then SIGKILL any
+# worker still alive after a short grace -- SIGKILL cannot be
+# deferred. The orphaned curl child of a killed worker is bounded by
+# its own --max-time and exits on its own; it launches no new probe.
+_sni_kill_probe_pids() {
+    local _pid=''
+    (( $# )) || return 0
+    kill "$@" 2>/dev/null || true
+    sleep 0.2 2>/dev/null || true
+    for _pid in "$@"; do
+        kill -0 "$_pid" 2>/dev/null && kill -9 "$_pid" 2>/dev/null || true
+    done
+}
+
 sni_auto_select_default() {
     local workdir seed pool candidates raw raw_sorted verified rotated
     local total selected='' tier explicit='' saved_sni='' saved_port='' saved_date='' saved_line=''
@@ -1876,7 +1897,7 @@ sni_auto_select_default() {
     # the R3-14 comment above pushes it past the gate's 15-line window;
     # no RETURN trap changes in between, so this re-captures the same value.
     _sni_auto_caller_trap=$(trap -p RETURN 2>/dev/null || true)
-    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; _sni_auto_restore_exit_trap; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && _sni_kill_probe_pids "${_sni_auto_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_trap:-}" ]]; then eval "$_sni_auto_caller_trap"; fi; _sni_auto_restore_exit_trap; if [[ -n "${_sni_auto_caller_int_trap:-}" ]]; then eval "$_sni_auto_caller_int_trap"; fi; if [[ -n "${_sni_auto_caller_term_trap:-}" ]]; then eval "$_sni_auto_caller_term_trap"; fi; true' RETURN
     # R3-15 (confirmed part): the EXIT trap must EXECUTE the saved caller
     # EXIT action, not merely reinstall it. A trap reinstalled during
     # exit never re-fires, so on die()/exit inside a callee (e.g. the
@@ -1897,9 +1918,9 @@ sni_auto_select_default() {
     # action belongs to an ancestor that is still alive and must not
     # run here. The selector's own workdir/pid cleanup above always
     # runs; only the caller's action is gated.
-    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]] && [[ "${BASHPID:-}" == "$$" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
-    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 130' INT
-    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && kill "${_sni_auto_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 143' TERM
+    trap '_sni_auto_rc=$?; trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && _sni_kill_probe_pids "${_sni_auto_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_auto_caller_exit_trap:-}" ]] && [[ "${BASHPID:-}" == "$$" ]]; then _sni_auto_old_cmd="${_sni_auto_caller_exit_trap#trap -- }"; _sni_auto_old_cmd="${_sni_auto_old_cmd% *}"; (exit "$_sni_auto_rc"); eval "eval $_sni_auto_old_cmd" || true; fi' EXIT
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && _sni_kill_probe_pids "${_sni_auto_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 130' INT
+    trap 'trap - RETURN EXIT INT TERM; (( ${#_sni_auto_pids[@]} )) && _sni_kill_probe_pids "${_sni_auto_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_auto_restore_exit_trap; exit 143' TERM
     # R3-14 (3): save the TERM/INT trap text now (our own handlers,
     # installed above) so the probe loop can block TERM/INT across
     # fork+register and restore them right after the append.
@@ -1995,7 +2016,11 @@ sni_auto_select_default() {
                     # append; a signal arriving in the window is
                     # ignored, not deferred.
                     trap '' TERM INT
-                    sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
+                    # Audit 20261203 SNI-02: same worker trap reset as
+                    # run_builtin_sni_radar -- the worker subshell
+                    # resets TERM/INT to default first, so the cleanup
+                    # traps' plain `kill` (TERM) can stop it.
+                    ( trap - TERM INT; sni_probe_domain "$domain" "$raw" "$timeout_s" ) </dev/null &
                     _sni_auto_pids+=("$!")
                     [[ -n "$_sni_auto_term_trap" ]] && eval "$_sni_auto_term_trap"
                     [[ -n "$_sni_auto_int_trap" ]] && eval "$_sni_auto_int_trap"
@@ -2216,6 +2241,52 @@ sni_render_ranked_report() {
     return 0
 }
 
+# Audit 20261203 SNI-01: wait for one of OUR probe jobs to finish, in a
+# way that works on bash 4.4/5.0 as well as 5.1+. PID-scoped `wait -n`
+# needs bash 5.1; on older bash the arguments are silently ignored and
+# the wait returns on ANY job, so a caller-owned job could satisfy it
+# and the old unconditional `running - 1` freed a slot nobody vacated
+# (concurrency bound exceeded, progress math wrong). This helper waits
+# with a bare `wait -n` (any job) and reports how many of OUR pids
+# actually finished, via a kill -0 prune; the caller decrements its
+# slot count by exactly that number. Relies on bash dynamic scoping:
+# _sni_radar_pids and _sni_radar_finished are the caller's locals.
+_sni_radar_wait_one() {
+    # Audit 20261203 SNI-01 (re-review): the old helper blocked in
+    # `wait -n` BEFORE pruning. A bare `wait -n` returns on ANY job,
+    # so (a) a caller-owned job satisfying the wait left `running`
+    # unchanged and the next loop iteration launched another probe
+    # with no slot freed (over the probe limit), and (b) when every
+    # tracked probe had already finished, the helper blocked on the
+    # caller job -- potentially forever if that job is a latch
+    # released only after the radar returns. Prune FIRST: a tracked
+    # probe that already finished frees its slot with no wait at
+    # all. Otherwise loop wait+prune until a TRACKED probe actually
+    # finished (a caller job finishing frees nothing, so wait again).
+    # `wait -n` with no jobs returns 127: break then (a probe
+    # finished between the prune and the wait and was reaped
+    # elsewhere). The loop is bounded by the probes' own timeouts
+    # (curl --max-time), so it cannot spin forever.
+    local -a _alive=()
+    local _rp='' _wrc=0 _before=0
+    for _rp in "${_sni_radar_pids[@]}"; do
+        command kill -0 "$_rp" 2>/dev/null && _alive+=("$_rp")
+    done
+    _sni_radar_finished=$(( ${#_sni_radar_pids[@]} - ${#_alive[@]} ))
+    _sni_radar_pids=("${_alive[@]}")
+    while (( _sni_radar_finished == 0 && ${#_sni_radar_pids[@]} > 0 )); do
+        _wrc=0; wait -n 2>/dev/null || _wrc=$?
+        _alive=()
+        for _rp in "${_sni_radar_pids[@]}"; do
+            command kill -0 "$_rp" 2>/dev/null && _alive+=("$_rp")
+        done
+        _before=${#_sni_radar_pids[@]}
+        _sni_radar_pids=("${_alive[@]}")
+        _sni_radar_finished=$(( _sni_radar_finished + _before - ${#_alive[@]} ))
+        (( _wrc == 127 )) && break
+    done
+}
+
 run_builtin_sni_radar() {
     local profile="${1:-full}" title="${2:-Local SNI selection}" workdir candidates raw raw_sorted report total concurrency timeout_s running=0 domain topn verify_limit processed=0 valid_count=0 progress_every
     workdir=$(mktemp -d /tmp/A-Box-sni-radar.XXXXXX) || die "$(tr_msg sn_tmp_fail)"
@@ -2236,14 +2307,14 @@ run_builtin_sni_radar() {
     # through _sni_auto_fwd_exit (R3-15 double-eval), like
     # sni_auto_select_default. INT/TERM are unaffected: they reinstall
     # before calling exit, so the reinstalled trap fires at exit.
-    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_term_trap='' _sni_radar_int_trap='' _sni_radar_exit_rc=0
+    local _sni_radar_caller_exit_trap='' _sni_radar_caller_int_trap='' _sni_radar_caller_term_trap='' _sni_radar_term_trap='' _sni_radar_int_trap='' _sni_radar_exit_rc=0 _sni_radar_finished=0
     local -a _sni_radar_pids=()
     _sni_radar_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
     _sni_radar_caller_int_trap=$(trap -p INT 2>/dev/null || true)
     _sni_radar_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
-    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc" "$@"; fi' EXIT
-    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 130' INT
-    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && kill "${_sni_radar_pids[@]}" 2>/dev/null || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 143' TERM
+    trap '_sni_radar_exit_rc=$?; trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && _sni_kill_probe_pids "${_sni_radar_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; if [[ -n "${_sni_radar_caller_exit_trap:-}" ]]; then _SNI_AUTO_EXIT_STACK_N=${_SNI_AUTO_EXIT_STACK_N:-0}; _SNI_AUTO_EXIT_STACK_N=$((_SNI_AUTO_EXIT_STACK_N + 1)); _SNI_AUTO_EXIT_STACK[_SNI_AUTO_EXIT_STACK_N]="$_sni_radar_caller_exit_trap"; _sni_auto_fwd_exit "$_SNI_AUTO_EXIT_STACK_N" "$_sni_radar_exit_rc" "$@"; fi' EXIT
+    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && _sni_kill_probe_pids "${_sni_radar_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 130' INT
+    trap 'trap - EXIT INT TERM; (( ${#_sni_radar_pids[@]} )) && _sni_kill_probe_pids "${_sni_radar_pids[@]}" || true; rm -rf -- "${workdir:-}" 2>/dev/null || true; _sni_radar_restore_exit_trap; exit 143' TERM
     # R3-14 (3): save the TERM/INT trap text now (our own handlers,
     # installed above) so the probe loop can block TERM/INT across
     # fork+register and restore them right after the append.
@@ -2308,11 +2379,17 @@ run_builtin_sni_radar() {
     : > "$raw"
     while IFS= read -r domain; do
         # R3-14 (3): block TERM/INT across fork+register (see the
-        # selector loop). `wait -n` below is scoped to our own array:
-        # with no PID arguments it would wait for ANY background job,
-        # including a caller-owned latch.
+        # selector loop), so a signal in that window cannot kill the
+        # parent before the worker PID is registered.
         trap '' TERM INT
-        sni_probe_domain "$domain" "$raw" "$timeout_s" </dev/null &
+        # Audit 20261203 SNI-02: the worker subshell resets TERM/INT
+        # to default FIRST thing. Without this it inherited the
+        # ignored dispositions above, so the cleanup traps' plain
+        # `kill` (TERM) could not stop it and it kept probing until
+        # its own curl timeout. The parent's ignore still protects
+        # the fork+register window; only the worker's own
+        # dispositions are reset.
+        ( trap - TERM INT; sni_probe_domain "$domain" "$raw" "$timeout_s" ) </dev/null &
         _sni_radar_pids+=("$!")
         [[ -n "$_sni_radar_term_trap" ]] && eval "$_sni_radar_term_trap"
         [[ -n "$_sni_radar_int_trap" ]] && eval "$_sni_radar_int_trap"
@@ -2326,19 +2403,17 @@ run_builtin_sni_radar() {
             # next domain at once, keeping all slots busy. Bounded
             # concurrency is unchanged (mini 32 / full 36 defaults);
             # `wait -n` needs bash 4.3+ and the script requires 4.4+.
-            # Prune the reaped PID afterwards: a reaped PID can be
-            # reused by an unrelated process, and the RETURN/EXIT trap
-            # must not signal it (R3-14 (2)).
+            # The wait is scoped by _sni_radar_wait_one (SNI-01): a bare
+            # `wait -n` returns on ANY job, so the slot count is
+            # decremented only by the number of OUR pids that actually
+            # finished -- a caller-owned job satisfying the wait frees
+            # no slot. Prune the reaped PIDs afterwards: a reaped PID
+            # can be reused by an unrelated process, and the RETURN/EXIT
+            # trap must not signal it (R3-14 (2)).
             if (( ${#_sni_radar_pids[@]} )); then
-                wait -n "${_sni_radar_pids[@]}" || true
-                local -a _sni_radar_alive=()
-                local _rp=''
-                for _rp in "${_sni_radar_pids[@]}"; do
-                    command kill -0 "$_rp" 2>/dev/null && _sni_radar_alive+=("$_rp")
-                done
-                _sni_radar_pids=("${_sni_radar_alive[@]}")
+                _sni_radar_wait_one
+                running=$((running - _sni_radar_finished))
             fi
-            running=$((running - 1))
             valid_count=$(wc -l < "$raw" 2>/dev/null | tr -d ' ')
             printf '\r[*] Stage 1 progress: %d/%d tested | valid=%s' "$(( processed - running ))" "$total" "${valid_count:-0}" >&2
         elif (( processed % progress_every == 0 )); then
@@ -2637,7 +2712,16 @@ setup_swap_2g() {
                 die "$(tr_msg setup_swap_2g_swapon_failed_no_fstab)"
             fi
         fi ;;
-        *) die "$(tr_msg setup_swap_2g_swap_active_unknown)" ;;
+        *) # Audit 20261203 SWAP-01: the active-state query failed
+            # before any activation attempt, so a file this call just
+            # created is definitely not active. Remove it before
+            # dying: otherwise the retry takes the existing-file
+            # branch with created_by_abox=0 and skips persistence +
+            # ownership, leaving a 2 GiB orphan with no fstab entry
+            # and no marker. (A pre-existing file is not ours to
+            # remove, so it is left alone.)
+            if (( created_by_abox == 1 )); then rm -f -- /swapfile; fi
+            die "$(tr_msg setup_swap_2g_swap_active_unknown)" ;;
     esac
     if (( created_by_abox == 1 )); then
         if ! fstab_backup=$(mktemp /etc/.fstab.A-Box-setup-backup.XXXXXX); then
@@ -2848,13 +2932,20 @@ case "${1:-}" in
         if [[ -n "$active_devs" ]]; then
             # Claim success only if OUR recorded device from THIS boot
             # is active. A stale record (previous boot) or a foreign
-            # device must not be claimed: fall through and create our
-            # own device instead of succeeding over someone else's swap.
+            # device must not be claimed.
             sdev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             sboot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
             if [[ "$sdev" =~ ^/dev/zram[0-9]+$ && -n "$sboot" && "$sboot" == "$(_abox_boot_id)" ]] && printf '%s\n' "$active_devs" | grep -qxF "$sdev"; then
                 exit 0
             fi
+            # Audit 20261203 ZRAM-01: a zram swap is active but it is
+            # not our recorded device for this boot (foreign /
+            # distro-managed, or a stale record). The old code fell
+            # through and allocated a SECOND device alongside it,
+            # installing a second manager for the next boot. Refuse
+            # instead: never allocate next to a swap we do not own.
+            echo "abox-zram: a zram swap is already active but is not A-Box's recorded device for this boot; refusing to allocate a second device" >&2
+            exit 1
         fi
         modprobe zram 2>/dev/null || true
         [[ -e /sys/class/zram-control ]] || exit 1
@@ -3131,7 +3222,7 @@ setup_zram_swap() {
     msg "${CYAN}======================================================================${NC}"
     msg "${BOLD}${GREEN}$(tr_msg setup_zram_swap_title)${NC}"
     msg "${CYAN}======================================================================${NC}"
-    local _swapon_out _zram_already=0 _active_dev='' algo='' size_mb=512
+    local _swapon_out _zram_already=0 _active_dev='' algo='' size_mb=512 _zram_state_dev='' _zram_state_boot='' _zram_cur_boot=''
     if ! _swapon_out=$(swapon --show=NAME --noheadings 2>/dev/null); then
         # BusyBox/Alpine swapon lacks --show: fall back to /proc/swaps.
         if [[ -r /proc/swaps ]]; then
@@ -3148,9 +3239,31 @@ setup_zram_swap() {
     # through to the shared persistence phase below (device creation
     # is skipped, the running device is never disturbed).
     if printf '%s\n' "$_swapon_out" | grep -qE '^/dev/zram[0-9]+$'; then
-        _zram_already=1
         _active_dev=$(printf '%s\n' "$_swapon_out" | grep -m1 -E '^/dev/zram[0-9]+$' || true)
-        msg "${YELLOW}$(tr_msg setup_zram_swap_already_running)${NC}"
+        # Audit 20261203 ZRAM-01: only OUR recorded device from this
+        # boot enters the persistence-repair branch. A foreign
+        # (distro-managed) device, or a stale record from a previous
+        # boot, must not be adopted: installing the unit+helper+config
+        # for it would make the helper allocate a second device at
+        # the next boot. Refuse instead, with the device named, and
+        # install nothing.
+        _zram_state_dev=$(sed -n 's/^DEV=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+        _zram_state_boot=$(sed -n 's/^BOOT=//p' /etc/ddr/zram.state 2>/dev/null | head -1)
+        _zram_cur_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+        # Audit 20261203 ZRAM-01 (re-review): _active_dev is only the
+        # FIRST zram device, so a foreign device sorting first made
+        # the repair branch refuse even when OUR device was also
+        # active. Check MEMBERSHIP instead: our recorded device
+        # present anywhere in the swapon listing, for this boot.
+        # _active_dev is kept for the refusal message below.
+        if [[ -n "$_zram_state_dev" && -n "$_zram_state_boot" && -n "$_zram_cur_boot" && "$_zram_state_boot" == "$_zram_cur_boot" ]] && printf '%s\n' "$_swapon_out" | grep -qFx -- "$_zram_state_dev"; then
+            _zram_already=1
+            msg "${YELLOW}$(tr_msg setup_zram_swap_already_running)${NC}"
+        else
+            msg "${RED}[!] A zram swap is already active ($_active_dev) but it is not A-Box's recorded device for this boot (distro-managed or stale record). A-Box will not install a second zram manager alongside it; stop the foreign device first, then retry.${NC}"
+            pause_return
+            return 0
+        fi
     fi
     if (( _zram_already == 0 )); then
     modprobe zram 2>/dev/null || true
@@ -3208,6 +3321,16 @@ setup_zram_swap() {
     if [[ -f /etc/ddr/zram.conf && ! -L /etc/ddr/zram.conf ]]; then
         _zram_conf_bak=$(mktemp /tmp/A-Box-zram-conf.XXXXXX) || _zram_conf_bak=''
         [[ -n "$_zram_conf_bak" ]] && cp -a /etc/ddr/zram.conf "$_zram_conf_bak" 2>/dev/null || _zram_conf_bak=''
+        # Audit 20261203 ZRAM-03 (a): a live config with no backup
+        # must not be overwritten. Abort BEFORE the write instead of
+        # destroying the only copy and hoping the helper write
+        # succeeds (the old code overwrote, then deleted the new
+        # config too on helper-write failure).
+        if [[ -z "$_zram_conf_bak" ]]; then
+            msg "${RED}[!] Could not back up the existing zram config; not overwriting it. Check /tmp is writable and retry.${NC}"
+            pause_return
+            return 0
+        fi
     fi
     if ! write_file_atomically_from_stdin /etc/ddr/zram.conf 600 <<EOF_ZRAM_CONF
 SIZE_MB=${size_mb}
@@ -3221,10 +3344,28 @@ EOF_ZRAM_CONF
     fi
     if ! abox_zram_write_helper; then
         if [[ -n "$_zram_conf_bak" ]]; then
-            cp -a "$_zram_conf_bak" /etc/ddr/zram.conf 2>/dev/null || rm -f /etc/ddr/zram.conf
-            rm -f "$_zram_conf_bak"
-        else
-            rm -f /etc/ddr/zram.conf
+            # Audit 20261203 ZRAM-03 (b): a failed restore must not
+            # destroy both sides. Restore the previous config when
+            # possible; if the restore itself fails, keep BOTH the
+            # (new) config and the backup for manual recovery. The
+            # config is never deleted here either (same R10C13-02
+            # rule as the start-failure path below: a retry
+            # overwrites; a first-time failure leaves inert files).
+            # Audit 20261203 ZRAM-03 (re-review): `cp -a` truncates
+            # the destination BEFORE copying, so a mid-copy failure
+            # left the live config partial -- only the backup
+            # survived, not "both" as the comment above claimed.
+            # Copy to a temp file in /etc/ddr first, then atomic
+            # `mv` over the live config; on any failure remove only
+            # the temp and keep the backup + the untouched live config.
+            local _zram_conf_tmp=''
+            _zram_conf_tmp=$(mktemp /etc/ddr/.zram.conf.XXXXXX 2>/dev/null) || _zram_conf_tmp=''
+            if [[ -n "$_zram_conf_tmp" ]] && cp -a "$_zram_conf_bak" "$_zram_conf_tmp" 2>/dev/null && mv -f -- "$_zram_conf_tmp" /etc/ddr/zram.conf 2>/dev/null; then
+                rm -f "$_zram_conf_bak"
+            else
+                [[ -n "$_zram_conf_tmp" ]] && rm -f -- "$_zram_conf_tmp"
+                msg "${RED}[!] Could not restore the previous zram config; the backup is kept at ${_zram_conf_bak} for manual recovery.${NC}"
+            fi
         fi
         msg "${RED}$(tr_msg setup_zram_swap_helper_write_fail)${NC}"
         pause_return
@@ -4430,9 +4571,29 @@ read_crontab_to_file() {
 strip_abox_cron_blocks_from_file() {
     local input="$1" output="$2" name="${3:-}"
     [[ -f "$input" && ! -L "$input" && -n "$output" ]] || return 1
-    awk -v wanted="$name" '
+    # Audit 20261203 CRON-02 (a): the awk bare_line_owner used to
+    # match only literal /etc/ddr paths, while the bash
+    # _abox_cron_bare_line_owner normalizes $ABOX_DIR -> /etc/ddr
+    # first -- so a bare entry under a relocated ABOX_DIR survived
+    # the merge strip and the merge appended the expected marked
+    # entry alongside it. The awk now folds $ABOX_DIR to /etc/ddr
+    # (same rule as _abox_cron_normalize_line) before comparing.
+    awk -v wanted="$name" -v abox_dir="${ABOX_DIR:-}" '
       function norm_line(s,   t, old) { t=s; do { old=t; sub(/[ \t]+$/, "", t); if (length(t) >= 1 && substr(t, length(t), 1) == "\r") t=substr(t, 1, length(t)-1); if (length(t) >= 2 && substr(t, length(t)-1, 2) == "\\r") t=substr(t, 1, length(t)-2); } while (t != old); gsub(/[ \t]+/, " ", t); sub(/^ /, "", t); sub(/ $/, "", t); return t }
+      function norm_abox_dir(s,   out, pos, pre, rest) {
+        if (abox_dir == "" || abox_dir == "/etc/ddr" || abox_dir == "/") return s
+        out = ""
+        while ((pos = index(s, abox_dir)) > 0) {
+          pre = substr(s, 1, pos - 1)
+          rest = substr(s, pos + length(abox_dir))
+          out = out pre
+          if (rest == "" || substr(rest, 1, 1) == "/") { out = out "/etc/ddr"; s = rest }
+          else { out = out abox_dir; s = rest }
+        }
+        return out s
+      }
       function bare_line_owner(n) {
+        n = norm_abox_dir(n)
         if (n == "* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1" || n == "* * * * * /usr/bin/flock -n /run/A-Box-probe-cron.lock /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1") return "PROBE"
         if (n == "0 3 * * 1 /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1" || n == "0 3 * * 1 /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1") return "GEO"
         if (n == "* * * * * /bin/bash /etc/ddr/traffic_monitor.sh >/dev/null 2>&1") return "TRAFFIC"
@@ -4746,10 +4907,19 @@ managed_service_state_value() {
 }
 
 capture_managed_service_state() {
-    local out="$1" srv
+    local out="$1" srv _owns_rc=0
     : > "$out" || return 1
     for srv in xray sing-box hysteria xray-latest; do
-        abox_owns_service "$srv" || continue
+        # Audit 20261203 BKR-01: abox_owns_service is three-state
+        # (0 owned / 1 not owned / >=2 query error, e.g. grep rc 2
+        # on an unreadable unit file). The old `|| continue`
+        # treated a query error as "not owned", so the service was
+        # silently omitted and the empty state was later admitted
+        # as a VERIFIED empty pre-state. Fail closed on >=2, like
+        # R52-01 and the merge loop already do.
+        abox_owns_service "$srv"; _owns_rc=$?
+        if (( _owns_rc >= 2 )); then return 1; fi
+        (( _owns_rc == 0 )) || continue
         managed_service_state_value "$srv" >> "$out" || return 1
     done
     # SYD-B2 E13/E14: the strict restore gate requires (mode & 077) == 0.
@@ -5138,7 +5308,7 @@ restore_abox_iptables_snapshot() {
     local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
     local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
-    local _i=0 _j=0 _k=0 _pos=-1 _ins=0 _found=0 _seen=0
+    local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -5199,7 +5369,34 @@ restore_abox_iptables_snapshot() {
                     if [[ "${_live[$_j]}" == "$_line" ]]; then _pos="$_j"; _found=1; break; fi
                 done
                 (( _found == 1 )) && continue
-                _ins=$(( _pos + 2 ))
+                # Audit 20261203 FW-01: the snapshot holds only OWNED
+                # rules, so it cannot anchor a foreign rule. The old
+                # code inserted a rule with no live owned predecessor
+                # at chain position 1 (_pos=-1 -> _ins=1), ahead of
+                # EVERY live rule -- an owned ACCEPT then bypassed a
+                # foreign DENY (fail2ban jump, admin DROP) that used
+                # to precede it, silently changing policy. Anchor
+                # instead: after the nearest preceding live owned
+                # rule; else immediately before the nearest FOLLOWING
+                # live owned rule (keeps snapshot order among owned
+                # rules, the GPT-B1 fix); else append at the end
+                # (a foreign DENY before it still applies -- the
+                # fail-closed direction for an owned ACCEPT).
+                _follow=-1
+                for (( _m=_i+1; _m<${#_snap_rules[@]}; _m++ )); do
+                    [[ "${_snap_tables[$_m]}" == "$_table" && "${_snap_chains[$_m]}" == "$_chain" ]] || continue
+                    for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                        if [[ "${_live[$_j]}" == "${_snap_rules[$_m]}" ]]; then _follow="$_j"; break; fi
+                    done
+                    (( _follow >= 0 )) && break
+                done
+                if (( _pos >= 0 )); then
+                    _ins=$(( _pos + 2 )); _at=$(( _pos + 1 ))
+                elif (( _follow >= 0 )); then
+                    _ins=$(( _follow + 1 )); _at="$_follow"
+                else
+                    _ins=$(( ${#_live[@]} + 1 )); _at=${#_live[@]}
+                fi
                 _rest="${_line#-A }"
                 _args="${_rest#* }"
                 _args=${_args//\"/}
@@ -5211,12 +5408,12 @@ restore_abox_iptables_snapshot() {
                 fi
                 _new_live=()
                 for (( _k=0; _k<${#_live[@]}; _k++ )); do
-                    (( _k == _pos + 1 )) && _new_live+=("$_line")
+                    (( _k == _at )) && _new_live+=("$_line")
                     _new_live+=("${_live[$_k]}")
                 done
-                (( _pos + 1 >= ${#_live[@]} )) && _new_live+=("$_line")
+                (( _at >= ${#_live[@]} )) && _new_live+=("$_line")
                 _live=( "${_new_live[@]}" )
-                _pos=$(( _pos + 1 ))
+                _pos="$_at"
             done
         done
     fi
@@ -6225,6 +6422,27 @@ validate_extracted_backup_content() {
             fi
         fi
     done
+    # Audit 20261203 BKR-02: the rows must correspond 1:1 with the
+    # managed (non-config-only) services in the tree. The loop
+    # above checks unit/binary/config but never requires a row for
+    # each service, and never rejects a row for a service the tree
+    # does not hold: an archive with two managed services and one
+    # row passed preflight, and restore then stopped both but
+    # applied state to only the listed one. (A row for a
+    # config-only service is already rejected by the A-04 check
+    # in the loop; the G8-4 empty-file case has no rows at all,
+    # so both directions are vacuous there.)
+    local _bkr_row_srv=''
+    for srv in xray sing-box hysteria xray-latest; do
+        if backup_root_contains_service "$root" "$srv" && ! backup_root_service_is_config_only "$root" "$srv"; then
+            grep -Eq "^${srv}\|" "$work/meta/services.state" 2>/dev/null || return 1
+        fi
+    done
+    while IFS='|' read -r _bkr_row_srv _ || [[ -n "$_bkr_row_srv" ]]; do
+        [[ -n "$_bkr_row_srv" ]] || continue
+        backup_root_contains_service "$root" "$_bkr_row_srv" || return 1
+        backup_root_service_is_config_only "$root" "$_bkr_row_srv" && return 1
+    done < "$work/meta/services.state"
     local aux_paths=''
     aux_paths=$(managed_auxiliary_paths) || return 1
     while IFS= read -r path; do
@@ -6826,6 +7044,25 @@ _refresh_restore_cron_actuals() {
             continue
         fi
         _actual_line=$(awk -F'\t' -v n="$_name" '$1 == n { print $2; exit }' <<< "$_live")
+        # Audit 20261203 CRON-02 (b): the old code looked at only
+        # the FIRST matching record per block, so with a duplicate
+        # present (a bare entry that survived an old buggy strip
+        # plus the appended marked entry) it compared the first
+        # line -- which normalizes equal -- and reported
+        # installed/complete. Two records for one block mean the
+        # live crontab does not hold exactly the expected single
+        # entry: report mismatched, never installed.
+        _actual_count=$(awk -F'\t' -v n="$_name" '$1 == n { c++ } END { print c+0 }' <<< "$_live")
+        if (( _actual_count > 1 )); then
+            case "$_name" in
+                PROBE) ABOX_RESTORE_CRON_ACTUAL_PROBE='mismatched' ;;
+                GEO) ABOX_RESTORE_CRON_ACTUAL_GEO='mismatched' ;;
+                TRAFFIC) ABOX_RESTORE_CRON_ACTUAL_TRAFFIC='mismatched' ;;
+                USERGUARD) ABOX_RESTORE_CRON_ACTUAL_USERGUARD='mismatched' ;;
+            esac
+            _complete=0
+            continue
+        fi
         # G8-8: the merge rewrites the backup's /etc/ddr prefix to this
         # host's $ABOX_DIR, so the live line and the backup line differ
         # by directory spelling only. Compare with both sides folded
@@ -7026,11 +7263,44 @@ report_restore_cron_status() {
 fail2ban_expected_jails() {
     local _jail_file='/etc/fail2ban/jail.d/A-Box.local'
     [[ -f "$_jail_file" && ! -L "$_jail_file" ]] || return 0
+    # Audit 20261203 F2B-02: the old parser only recognised a
+    # literal `enabled = true` in the jail's own section. Fail2ban
+    # reads this file with ConfigParser.getboolean, for which
+    # true/yes/1/on (any case) are all true, and a jail inherits
+    # `enabled` from [DEFAULT] when it sets none itself -- the
+    # same inheritance _fail2ban_expected_param already honours
+    # (G8-10). A jail fail2ban considers enabled but this parser
+    # omitted was classified stale after reload and stopped.
+    # Mirror the sibling: record each jail's own value and the
+    # DEFAULT value, decide own-beats-DEFAULT at END, so the
+    # verdict is independent of [DEFAULT]'s position in the file.
+    # Audit 20261203 F2B-02 (re-review): a section header with
+    # TRAILING whitespace (`[sshd] `) is a valid ConfigParser
+    # section, but the old section test (/^\[.*\]$/) did not match
+    # it, so the section stayed on the previous jail and the next
+    # jail's `enabled` line was recorded as the previous jail's
+    # own value. Strip trailing whitespace before the section
+    # test (and store the stripped line, so `[DEFAULT] ` and
+    # `[A-Box-tcp] ` match correctly too).
     awk '
-      /^\[A-Box-(tcp|udp)(-[0-9]+)?\]$/ { if (name != "" && enabled == 1) print name; name=substr($0, 2, length($0)-2); enabled=0; next }
-      /^\[/ { if (name != "" && enabled == 1) print name; name=""; enabled=0; next }
-      { gsub(/^[ \t]+|[ \t]+$/, "", $0); if (tolower($0) ~ /^enabled[ \t]*=[ \t]*true$/) enabled=1 }
-      END { if (name != "" && enabled == 1) print name }
+      { sub(/[ \t]+$/, "", $0); if ($0 ~ /^\[.*\]$/) { section=$0; next } }
+      {
+        line=tolower($0); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+        if (line ~ /^enabled[ \t]*=/) {
+          value=line; sub(/^enabled[ \t]*=[ \t]*/, "", value)
+          sub(/[ \t]*[#;].*$/, "", value); sub(/[ \t]+$/, "", value)
+          if (section == "[DEFAULT]") def=value
+          else if (section ~ /^\[A-Box-(tcp|udp)(-[0-9]+)?\]$/) own[section]=value
+        }
+        if (section ~ /^\[A-Box-(tcp|udp)(-[0-9]+)?\]$/ && !(section in seen)) { seen[section]=1; order[++n]=section }
+      }
+      END {
+        for (i=1; i<=n; i++) {
+          s=order[i]
+          v = (s in own) ? own[s] : def
+          if (v == "true" || v == "yes" || v == "1" || v == "on") { gsub(/^\[|\]$/, "", s); print s }
+        }
+      }
     ' "$_jail_file"
 }
 
@@ -7304,9 +7574,19 @@ _fail2ban_loaded_params_match() {
 # -- a filter-only change must force a reload just like a parameter
 # change does.)
 _fail2ban_loaded_matches_expected() {
-    local _exp _ld _jail
+    local _exp _ld _jail _loaded_raw=''
     _exp=$(fail2ban_expected_jails | sort | paste -sd, - || true)
-    _ld=$(fail2ban_loaded_jails 2>/dev/null | grep '^A-Box-' | sort | paste -sd, - || true)
+    # Audit 20261203 F2B-01: the old pipeline swallowed a failed
+    # loaded-jail query -- its rc was paste's, not the query's, and
+    # `|| true` discarded even that -- turning the failure into an
+    # empty string, so with an empty expected set "" == "" passed
+    # and the caller reported convergence without establishing that
+    # stale jails are gone. Run the query alone and fail closed on
+    # its rc; the grep/sort/paste on the captured output cannot
+    # hide a query failure anymore (grep finding no A-Box- jail is
+    # a legitimate empty loaded set, so its rc 1 there is fine).
+    _loaded_raw=$(fail2ban_loaded_jails 2>/dev/null) || return 1
+    _ld=$(printf '%s' "$_loaded_raw" | grep '^A-Box-' | sort | paste -sd, - || true)
     [[ "$_exp" == "$_ld" ]] || return 1
     [[ -n "$_exp" ]] || return 0
     while IFS= read -r _jail; do
@@ -7450,20 +7730,36 @@ validate_restored_zram_state() {
     if [[ -n "$_sboot" && -n "$_boot" && "$_sboot" == "$_boot" ]]; then
         return 0
     fi
+    # Audit 20261203 ZRAM-02: delete only on a PROVEN mismatch (both
+    # ids non-empty and unequal). An unreadable boot id (empty _boot)
+    # or a malformed record (empty _sboot) proves nothing: the record
+    # may be valid for this boot, and deleting it strands the live
+    # device `abox-zram stop` needs the record for. Keep it and warn
+    # instead (same G8-11 fail-closed rule as the helper).
+    if [[ -z "$_boot" || -z "$_sboot" ]]; then
+        msg "${YELLOW}[!] Could not prove zram.state is stale (boot id unreadable or record malformed); keeping it for inspection. If a zram swap is still active, stop it by hand: swapoff ${_sdev:-/dev/zramN} && zramctl --reset ${_sdev:-/dev/zramN}${NC}" >&2
+        return 0
+    fi
     rm -f -- "$_state" || true
     msg "${YELLOW}[!] Restored zram.state was stale (BOOT mismatch); removed it. If a zram swap is still active, stop it by hand: swapoff ${_sdev:-/dev/zramN} && zramctl --reset ${_sdev:-/dev/zramN}${NC}" >&2
     return 0
 }
 
 regenerate_runtime_assets_after_restore() {
-    local _restore_root="${1:-}" _brc=0
+    local _restore_root="${1:-}" _brc=0 _owns_rc=0
     [[ -n "$_restore_root" ]] || return 1
     clear_abox_env_vars
     if [[ -e "$ABOX_ENV" || -L "$ABOX_ENV" ]]; then
         load_abox_env "$ABOX_ENV" || return 1
     fi
     for srv in xray sing-box hysteria; do
-        abox_owns_service "$srv" || continue
+        # Audit 20261203 BKR-01: same three-state fail-closed rule
+        # as capture_managed_service_state above -- a query error
+        # (>=2) must fail the restore, not silently skip the
+        # service's runtime-permission repair.
+        abox_owns_service "$srv"; _owns_rc=$?
+        if (( _owns_rc >= 2 )); then return 1; fi
+        (( _owns_rc == 0 )) || continue
         backup_root_contains_service "$_restore_root" "$srv"; _brc=$?
         if [[ "$_brc" == 0 ]]; then
             prepare_abox_runtime_permissions "$srv" || return 1
@@ -7610,7 +7906,13 @@ __abox_backup_copy_path() {
 backup_current_config() {
     local ts unique backup_dir work root tarball archive_tmp backup_failed=0 backup_fw_unsupported=0 backend srv path _abox_links
     valid_backup_retention_count "$BACKUP_RETENTION_COUNT" || die "$(tr_msg backup_current_config_retention_invalid)"
-    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s' "$$")
+    # Audit 20261203 BKR-05: the old fallback was just $$, so two
+    # backups in the same shell in the same second computed the
+    # SAME name (openssl rand failing: openssl absent / RNG
+    # error). The fallback now mixes in $RANDOM and nanoseconds,
+    # and publication below refuses a pre-existing destination
+    # instead of overwriting it with mv -f.
+    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$(date +%N)")
     backup_dir="${1:-$ABOX_DIR/backups}"
     [[ "$backup_dir" == /* ]] || die 'Backup directory must be an absolute path.'
     path_parent_chain_safe "$backup_dir/.A-Box-backup-destination" || die 'Backup directory parent chain is unsafe.'
@@ -7733,7 +8035,20 @@ backup_current_config() {
     # same-dir rename. A failure before publication only removes
     # the temp file, never a pre-existing tarball at the final name.
     archive_tmp=$(umask 077; mktemp "$backup_dir/.A-Box-backup.XXXXXXXXXX") || { rm -rf "$work"; die 'Backup temporary file creation failed.'; }
-    (umask 077; tar -C "$work" --hard-dereference -czf "$archive_tmp" root meta) || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball creation failed.'; }
+    # Audit 20261203 BKR-06: --hard-dereference is a GNU tar
+    # option; BusyBox tar (Alpine's default) rejects it and the
+    # whole backup aborted, including when it was a prerequisite
+    # for deployment or restore. Try the GNU form first, then
+    # fall back to plain -czf (the old converter's form): a
+    # failure for any other reason fails the retry the same way
+    # and still dies below. The retry truncates the partial
+    # archive IN PLACE (tar -czf overwrites an existing file);
+    # it must NOT unlink it first -- the path is mktemp-reserved
+    # (O_EXCL), and an `rm -f` here would reopen it to squatting
+    # by any process that can write the backup directory.
+    # Audit 20261203 BKR-06 (re-review): the `rm -f` before the
+    # retry unlinked the mktemp-reserved pathname. Dropped.
+    (umask 077; tar -C "$work" --hard-dereference -czf "$archive_tmp" root meta) || { (umask 077; tar -C "$work" -czf "$archive_tmp" root meta); } || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball creation failed.'; }
     chmod 600 "$archive_tmp" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball permission setting failed.'; }
     # Virgin-deploy fix (C1): digest the private temp archive BEFORE
     # it is published (the publish is already tmp+rename, so no
@@ -7748,8 +8063,17 @@ backup_current_config() {
         printf '%s\n' "$_tx_sum" > "$ABOX_TX_HANDOFF_DIR/archive.sha256" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: could not record the backup archive digest.'; }
         chmod 600 "$ABOX_TX_HANDOFF_DIR/archive.sha256" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup transaction handoff failed: could not secure the backup archive digest.'; }
     fi
-    [[ ! -d "$tarball" ]] || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup destination is a directory.'; }
-    mv -f -- "$archive_tmp" "$tarball" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball publication failed.'; }
+    # Audit 20261203 BKR-05: the old check refused only a
+    # DIRECTORY and published with mv -f, so a collided name
+    # overwrote a previous backup -- and the post-publish
+    # validation/sidecar steps below then `rm -f`'d the tarball
+    # on failure, deleting the previous backup too and leaving
+    # NEITHER archive at that path (against the R13-03 comment
+    # above). Refuse ANY pre-existing destination: the
+    # post-publish rm below can then only ever remove the archive
+    # this call just published, never a previous backup.
+    [[ ! -e "$tarball" && ! -L "$tarball" ]] || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup destination already exists.'; }
+    mv -- "$archive_tmp" "$tarball" || { rm -rf "$work"; rm -f "$archive_tmp"; die 'Backup tarball publication failed.'; }
     validate_backup_archive "$tarball" || { rm -rf "$work"; rm -f "$tarball"; die 'Backup archive validation failed.'; }
     backup_checksum_write "$tarball" || { rm -rf "$work"; rm -f "$tarball" "${tarball}.sha256"; die 'Backup SHA256 creation failed.'; }
     backup_auth_write "$tarball" || { rm -rf "$work"; rm -f "$tarball" "${tarball}.sha256" "${tarball}.hmac"; die 'Backup HMAC authentication creation failed.'; }
@@ -8266,8 +8590,19 @@ PY_LATEST_BACKUP
     # rollback; the silent path returns 1 bare (no transaction hook).
     path_tree_has_nested_mountpoint "$ABOX_DIR" && { msg "restore gate failed: abox-dir-nested-mount" >&2; return 1; }
     stop_managed_services_for_restore "$root" >/dev/null 2>&1 || { msg "restore gate failed: stop-services" >&2; rm -rf "$work"; return 1; }
-    clean_nat_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-nat" >&2; rm -rf "$work"; return 1; }
-    clean_input_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-input" >&2; rm -rf "$work"; return 1; }
+    # Audit 20261203 BKR-09: the stop above already succeeded, so
+    # a clean failure here used to delete $work and return 1 with
+    # the services left stopped (the normal service-state restore
+    # is not reached until later). The archive is verified by this
+    # point (checksum+HMAC+structure all passed before the stop),
+    # so restart best-effort from the verified private copy --
+    # the same G4-03 fallback the deployment-transaction callers
+    # run after a failed silent restore, moved inside so the
+    # core-upgrade rollback caller (which has no such fallback)
+    # benefits too. The restart runs before $work is removed
+    # because the private copy lives inside it.
+    clean_nat_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-nat" >&2; rollback_restart_services_from_backup "$_rbc" 1 || true; rm -rf "$work"; return 1; }
+    clean_input_rules >/dev/null 2>&1 || { msg "restore gate failed: clean-input" >&2; rollback_restart_services_from_backup "$_rbc" 1 || true; rm -rf "$work"; return 1; }
     remove_owned_core_families_for_restore "$root" || { msg "restore gate failed: remove-families (work preserved at $work)" >&2; return 1; }
     clear_abox_runtime_for_restore "$root" || { msg "restore gate failed: clear-runtime (work preserved at $work)" >&2; return 1; }
     restore_abox_directory "$root" || { msg "restore gate failed: restore-dir (work preserved at $work)" >&2; return 1; }
@@ -8322,7 +8657,19 @@ PY_LATEST_BACKUP
 # a corrupt/unreadable archive returns 1 so later checks fail as before.
 backup_archive_is_legacy() {
     local archive="$1" _members
-    _members=$(tar -tzf "$archive" 2>/dev/null) || return 1
+    [[ -s "$archive" ]] || return 1
+    # Audit 20261203 BKR-07: the old form captured the COMPLETE
+    # `tar -tzf` listing in a shell variable, so a crafted
+    # 200k-member archive exhausted memory before the capped
+    # validator ever ran. Stream a validity probe first (a corrupt
+    # archive still returns 1, i.e. "not legacy", so the caller
+    # falls through to validate_backup_archive and reports a
+    # structure failure, exactly as before), then capture at most
+    # the first 10001 listing lines: the validator caps members
+    # at 10000, so a marker past that point belongs to an archive
+    # the validator rejects anyway, and memory stays bounded.
+    tar -tzf "$archive" >/dev/null 2>&1 || return 1
+    _members=$(tar -tzf "$archive" 2>/dev/null | head -n 10001) || return 1
     grep -Fxq 'meta/manifest.version' <<< "$_members" && return 1
     grep -Fxq './meta/manifest.version' <<< "$_members" && return 1
     return 0
@@ -8338,6 +8685,18 @@ backup_archive_is_legacy() {
 validate_safety_backup_restorable() {
     local tarball="$1" work="$2" checkdir=''
     [[ -n "$tarball" && -f "$tarball" && -n "$work" && -d "$work" ]] || return 1
+    # Audit 20261203 BKR-04: the safety backup is the transaction
+    # rollback point, so it must pass the SAME integrity gates the
+    # silent path applies (checksum at 8237, HMAC at 8239-8241)
+    # BEFORE any destructive step. The old code only extracted
+    # and validated content, so a backup whose sidecars were lost
+    # after creation passed here and the rollback later failed at
+    # the integrity gates. A fresh safety backup always carries
+    # both sidecars (backup_current_config dies otherwise), and
+    # the key is installed before it is created, so a legitimate
+    # safety backup always passes both gates.
+    backup_checksum_verify "$tarball" "${tarball}.sha256" || return 1
+    backup_auth_verify "$tarball" "${tarball}.hmac" || return 1
     checkdir="$work/safety-backup-check"
     mkdir -p "$checkdir" || return 1
     tar -xzf "$tarball" -C "$checkdir" 2>/dev/null || { rm -rf "$checkdir"; return 1; }
@@ -8405,6 +8764,14 @@ PY_RB_ENUM
     # first; every later step uses the copy.
     work=$(mktemp -d /tmp/A-Box-restore.XXXXXX) || die "$(tr_msg rb_tmp_fail)"
     chmod 700 "$work"
+    # Audit 20261203 BKR-07: bound the private copy. The old code
+    # copied the selected file with no size cap, so a crafted
+    # multi-gigabyte archive exhausted temp storage before any
+    # authentication or cap ran. 2 GiB matches the established
+    # ABOX_LEGACY_COPY_MAX_BYTES bound; the validator caps
+    # extracted content at 1 GiB, so a legitimate backup's
+    # compressed archive is well under this.
+    [[ "$(stat -c %s -- "$selected" 2>/dev/null || echo 99999999999)" -le 2147483648 ]] || { rm -rf "$work"; die 'Selected backup exceeds the 2 GiB size limit; refusing to copy it.'; }
     local _rbc="$work/$(basename "$selected")" _rbs=''
     cp -- "$selected" "$_rbc" || { rm -rf "$work"; die "$(tr_msg rb_tmp_fail)"; }
     chmod 600 "$_rbc" || { rm -rf "$work"; die "$(tr_msg rb_tmp_fail)"; }
@@ -8481,10 +8848,22 @@ PY_RB_ENUM
     if (( _c2_xl_detect_rc == 2 )); then rm -rf "$work"; die "$(tr_msg restore_from_backup_legacy_layout_unclassified)"; fi
     restore_filter_legacy_xray_latest "$root" "$work" || { rm -rf "$work"; die "$(tr_msg restore_from_backup_legacy_filter_fail)"; }
     preserved_latest_firewall_preflight "$work/preserved-latest-firewall.plan" || { rm -rf "$work"; die "$(tr_msg restore_from_backup_legacy_firewall_preflight_fail)"; }
+    # Audit 20261203 BKR-08: the mount check must run BEFORE any
+    # destructive step, like the silent path's G8-2/R4C14-01 order.
+    # It used to sit after stop + clean-nat + clean-input, so a
+    # nested mount left the host stopped and firewall-cleared with
+    # only the transaction rollback to save it. The check now runs
+    # here, before the first mutation (the stop).
+    # R4C14-01: mount-compatibility check BEFORE any deletion.
+    path_tree_has_nested_mountpoint "$ABOX_DIR" && die 'Restore refused: nested mount under A-Box directory.'
     stop_managed_services_for_restore "$root" || die "$(tr_msg restore_from_backup_stop_services_fail)"
     clean_nat_rules || die "$(tr_msg restore_from_backup_clean_nat_fail)"
     clean_input_rules || die "$(tr_msg restore_from_backup_clean_input_fail)"
-    # R4C14-01: mount-compatibility check BEFORE any deletion.
+    # Audit 20261203 BKR-08 (re-review): the early mount check above
+    # cannot see a mount created DURING the stop/cleanup window
+    # (seconds long, external actor). Recheck immediately before
+    # the first destructive filesystem op below; the early check
+    # is kept (it fails fast before any mutation at all).
     path_tree_has_nested_mountpoint "$ABOX_DIR" && die 'Restore refused: nested mount under A-Box directory.'
     remove_owned_core_families_for_restore "$root" || die "$(tr_msg restore_from_backup_remove_cores_fail)"
     clear_abox_runtime_for_restore "$root" || die "$(tr_msg restore_from_backup_clear_runtime_fail)"

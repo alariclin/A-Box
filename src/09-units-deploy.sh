@@ -2113,16 +2113,29 @@ _xrc_publish_desired_config() {
     return 0
 }
 
-# _remove_inbounds_from_config CORE TAG...   |   CORE --delete-all-inbounds
-# Audit 20261203 U09-01: the old bulk sentinel '--all' collided with a
-# real inbound tag of the same name: deleting only the tag '--all'
-# bulk-deleted every non-api inbound. The bulk sentinel is now
-# '--delete-all-inbounds', a string that can never be an inbound tag
-# (tags are matched literally, so '--all' is deleted as an ordinary
-# tag). Bulk mode additionally requires the sentinel to be the sole
-# argument; any other argument list is a tag list.
+# _remove_inbounds_from_config CORE TAG...
+# Every argument after CORE is a literal inbound tag: there is no bulk
+# sentinel in this function. Audit 20261203 U09-01 renamed the old
+# '--all' sentinel to '--delete-all-inbounds', but a real inbound can
+# be tagged '--delete-all-inbounds' too, so deleting that tag by name
+# still bulk-deleted every non-api inbound. The bulk operation now
+# lives in _remove_all_inbounds_from_config (below), which calls the
+# shared implementation with bulk mode instead of a tag string.
 _remove_inbounds_from_config() {
-    local core="$1"; shift
+    _remove_inbounds_from_config_impl "$1" 0 "${@:2}"
+}
+
+# _remove_all_inbounds_from_config CORE
+# Clear-all: keep the internal "api" inbound, drop every other
+# inbound. The only bulk caller (the wipe path). Bulk mode is selected
+# by the function name, never by a tag string, so no tag can collide
+# with it.
+_remove_all_inbounds_from_config() {
+    _remove_inbounds_from_config_impl "$1" 1
+}
+
+_remove_inbounds_from_config_impl() {
+    local core="$1" _bulk="$2"; shift 2
     local info='' cfg='' bin='' svc='' bak='' tmp_cfg='' tags_json='' filter='' route_filter='' routes_before=0 routes_after=0 src_cfg=''
     info=$(_protocol_cfg_of "$core") || return 1
     IFS='|' read -r cfg bin svc <<< "$info"
@@ -2139,7 +2152,8 @@ _remove_inbounds_from_config() {
     # uses. Prepare backup + stripped input BEFORE reading tags,
     # so all three jq reads share one input snapshot; the live
     # file is never rewritten before the new config validates.
-    [[ $# -ge 1 ]] || return 1
+    # In tag mode at least one tag is required; bulk mode takes none.
+    if (( _bulk == 0 )); then [[ $# -ge 1 ]] || return 1; fi
     bak=$(mktemp /tmp/A-Box-rm-bak.XXXXXX) || return 1
     cp -f -- "$cfg" "$bak" || { rm -f "$bak"; return 1; }
     src_cfg=$(mktemp /tmp/A-Box-rm-cfg.XXXXXX) || { rm -f "$bak"; return 1; }
@@ -2153,7 +2167,7 @@ _remove_inbounds_from_config() {
         rm -f "$src_cfg" "$tmp_cfg" "$bak"; rm -rf -- "$_rm_cfg_d"
         return 1
     fi
-    if [[ "${1:-}" == '--delete-all-inbounds' && $# -eq 1 ]]; then
+    if (( _bulk == 1 )); then
         # Clear-all keeps the internal "api" inbound (traffic-stats
         # infrastructure, not a node protocol) and drops everything else.
         filter='.inbounds |= map(select(.tag == "api"))'
@@ -3595,7 +3609,7 @@ _hy2hop_ipt_restore_flush_delete() {
 # failed on the still-referenced chain). rc 0 = chain + jumps gone
 # (verified by re-listing), 1 = failed (a jump or the chain remains).
 _hy2hop_ipt_delete_chain() {
-    local _bin="$1" _chain="$2" _listing='' _line='' _n=0 _skip_line='' _del_failed=0
+    local _bin="$1" _chain="$2" _listing='' _line='' _n=0 _skip_lines='' _del_failed=0
     local -a _argv=()
     while (( _n < 128 )); do
         _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
@@ -3613,7 +3627,12 @@ _hy2hop_ipt_delete_chain() {
         # the whitespace split below cannot tell it from a real jump.
         # A genuine -j jump is always a bare token in `iptables -S`
         # output, never quoted, so no true jump is hidden by this.
-        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" -v skip="$_skip_line" '{ if ($1 != "-A") next; if (skip != "" && $0 == skip) next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
+        # Audit 20261203 G6-2 (re-review): _skip_line held only the most
+        # recent failed -D, so two failing jumps alternated until the
+        # 128 cap and a third, deletable jump was never attempted.
+        # Accumulate EVERY failed line (newline-separated) and skip
+        # any of them via an awk map built in BEGIN.
+        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" -v skip="$_skip_lines" 'BEGIN { if (skip != "") { _n=split(skip, _s, "\n"); for (_i=1; _i<=_n; _i++) if (_s[_i] != "") _skipped[_s[_i]]=1 } } { if ($1 != "-A") next; if (($0) in _skipped) next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
         read -r -a _argv <<< "$_line" || return 1
@@ -3627,7 +3646,8 @@ _hy2hop_ipt_delete_chain() {
         # reported -- but a transient failure no longer wedges the
         # chain, and a retry can finish the job.
         if ! _iptables_do "$_bin" -t nat -D "${_argv[@]}" >/dev/null 2>&1; then
-            _skip_line="-A $_line"
+            if [[ -n "$_skip_lines" ]]; then _skip_lines+=$'\n'; fi
+            _skip_lines+="-A $_line"
             _del_failed=1
         fi
         _n=$(( _n + 1 ))
@@ -6023,7 +6043,7 @@ clear_all_protocols() {
         # the stripped config is deleted; recycled later (wipe_ok only).
         removed_inbound_ports "$_tags_stripped" "${all_tags[@]}" 2>/dev/null >> "$_freed_tmp" || true
         rm -f "$_tags_tmp" "$_tags_stripped"
-        if ! _remove_inbounds_from_config "$core" --delete-all-inbounds; then
+        if ! _remove_all_inbounds_from_config "$core"; then
             msg "${YELLOW}[!] ${core}: $(tr_msg cl_fail)${NC}"
             wipe_ok=0
             continue
@@ -6178,7 +6198,7 @@ clear_all_protocols() {
         # must not lose its WARP routing).
         if (( wipe_ok == 1 )); then
             # L6-NEW-01: WARP routing state + live residue survive a
-            # clear-all: _remove_inbounds_from_config only strips
+            # clear-all: _remove_all_inbounds_from_config only strips
             # rules referencing removed inbounds, and nothing else
             # in this function touches the routing state or the
             # warp-out endpoint, so a cleared stack kept a live

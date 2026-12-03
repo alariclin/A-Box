@@ -5182,6 +5182,58 @@ _hy2_binary_residue_is_ours() {
     awk -F'\t' '$2=="hysteria" && $3=="/usr/local/bin/hysteria" {found=1; exit} END {exit !found+0}' "$_mf" 2>/dev/null
 }
 
+# leg4 (follow-up 20261203): heal manifest rows a pre-F4 uninstall
+# leaked. F4 fixed the FRESH single-delete path (doomed rows are
+# collected before the files are deleted and dropped after), but a
+# leak from before F4 has no product path that re-enters
+# _remove_hy2_official: menu 16 lists Hy2 only when
+# /etc/hysteria/config.yaml exists (protocol_inventory), clear-all
+# gates its call on the same file, and the prune path returns 0
+# without dropping rows. This helper is the single heal
+# implementation shared by _remove_hy2_official (repeat delete),
+# clear_all_protocols, and prune_owned_core_families_except. It ONLY
+# drops manifest rows for files that are already gone (plus stale
+# standalone links); it never stops, deletes, or touches a live
+# service, binary, or registry entry. rc 0 = healed or nothing to
+# heal; rc 1 = refused, fail-closed (unit or dir still present,
+# unexpected rows, foreign binary, or unreadable manifest).
+_hy2_heal_stale_manifest_rows() {
+    local _hy2_gone=0
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        [[ ! -e /etc/systemd/system/hysteria.service && ! -L /etc/systemd/system/hysteria.service ]] && _hy2_gone=1
+    elif [[ "${INIT_SYS:-}" == 'openrc' ]]; then
+        [[ ! -e /etc/init.d/hysteria && ! -L /etc/init.d/hysteria && ! -e /etc/conf.d/hysteria && ! -L /etc/conf.d/hysteria ]] && _hy2_gone=1
+    fi
+    (( _hy2_gone == 1 )) || return 1
+    [[ ! -e /etc/hysteria && ! -L /etc/hysteria ]] || return 1
+    _hy2_manifest_only_binary_or_doomed || return 1
+    _hy2_binary_residue_is_ours || return 1
+    # Both helpers are best-effort here: nothing destructive remains
+    # in this state, so a drop failure must not turn a completed
+    # uninstall into a reported failure.
+    # GPT assembly review M1 (follow-up 20261203): re-verify the
+    # preconditions immediately before the drop -- a restore that
+    # recreates /etc/hysteria between the entry check and the drop
+    # must not lose its manifest rows. Best-effort: return 0
+    # (nothing to heal) rather than fail the caller. Residual gap:
+    # no lock is shared with restore/deploy, so a recreation landing
+    # between this recheck and the mv below is still possible;
+    # concurrent interactive sessions are excluded by the exclusive
+    # runtime lock (acquire_runtime_lock dies on contention), and no
+    # cron/tick actor recreates /etc/hysteria.
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        [[ ! -e /etc/systemd/system/hysteria.service && ! -L /etc/systemd/system/hysteria.service ]] || return 0
+    elif [[ "${INIT_SYS:-}" == 'openrc' ]]; then
+        [[ ! -e /etc/init.d/hysteria && ! -L /etc/init.d/hysteria && ! -e /etc/conf.d/hysteria && ! -L /etc/conf.d/hysteria ]] || return 0
+    fi
+    [[ ! -e /etc/hysteria && ! -L /etc/hysteria ]] || return 0
+    local -a _hy2_stale=()
+    mapfile -t _hy2_stale < <(_hy2_manifest_doomed_paths) || true
+    (( ${#_hy2_stale[@]} > 0 )) && _manifest_drop_paths "${_hy2_stale[@]}" || true
+    rm -f -- /etc/ddr/standalone-links.d/hy2.link /etc/ddr/standalone-links.d/hysteria.link 2>/dev/null || true
+    return 0
+}
+
 _remove_hy2_official() {
     # Destructive: only ever remove a hysteria install whose service
     # unit is A-Box-managed. A foreign official install shares the
@@ -5195,21 +5247,10 @@ _remove_hy2_official() {
     # (row present, regular file) or absent; a binary with no manifest
     # row is foreign residue and falls through to the refusal below,
     # as does a missing/unreadable manifest (fail closed).
-    local _hy2_gone=0
-    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
-        [[ ! -e /etc/systemd/system/hysteria.service && ! -L /etc/systemd/system/hysteria.service ]] && _hy2_gone=1
-    elif [[ "${INIT_SYS:-}" == 'openrc' ]]; then
-        [[ ! -e /etc/init.d/hysteria && ! -L /etc/init.d/hysteria && ! -e /etc/conf.d/hysteria && ! -L /etc/conf.d/hysteria ]] && _hy2_gone=1
-    fi
-    if (( _hy2_gone == 1 )) && [[ ! -e /etc/hysteria && ! -L /etc/hysteria ]] \
-        && _hy2_manifest_only_binary_or_doomed && _hy2_binary_residue_is_ours; then
-        # Both helpers are best-effort here: nothing destructive
-        # remains in this state, so a drop failure must not turn a
-        # completed uninstall into a reported failure.
-        local -a _hy2_stale=()
-        mapfile -t _hy2_stale < <(_hy2_manifest_doomed_paths) || true
-        (( ${#_hy2_stale[@]} > 0 )) && _manifest_drop_paths "${_hy2_stale[@]}" || true
-        rm -f -- /etc/ddr/standalone-links.d/hy2.link /etc/ddr/standalone-links.d/hysteria.link 2>/dev/null || true
+    # leg4: the branch body now lives in
+    # _hy2_heal_stale_manifest_rows (same preconditions, same
+    # best-effort drop); a refusal falls through exactly as before.
+    if _hy2_heal_stale_manifest_rows; then
         return 0
     fi
     if ! abox_owns_service hysteria; then
@@ -5917,6 +5958,14 @@ clear_all_protocols() {
         fi
     else
         # No Hy2 config: nothing to serve, counts as wiped (see above).
+        # leg4: a pre-F4 uninstall may still have leaked manifest rows
+        # for the deleted files (unit + /etc/hysteria already gone, so
+        # neither menu 16 nor this branch ever re-entered
+        # _remove_hy2_official). Heal those rows best-effort: the
+        # helper only acts when nothing is left to uninstall, so it
+        # cannot touch a live service; a refusal leaves Low-severity
+        # drift and never turns the clear into a reported failure.
+        _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
         _wiped_hy2=1
     fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an

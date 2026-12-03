@@ -4583,6 +4583,21 @@ PY_F05_TPUB
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
     }
+    # GPT assembly review M2 (follow-up 20261203): g2_func_contains
+    # is function-wide, so it cannot tell one call site from two.
+    # Count lines matching pat inside fn and require exactly want.
+    # GPT re-review: a commented-out call still matches index(), so
+    # full-line comments are skipped -- otherwise commenting out one
+    # call leaves the count at 2 and the assertion false-passes.
+    g2_func_count() {
+        awk -v fn="$1" -v pat="$2" -v want="$3" '
+            $0 == fn "() {" { in_fn = 1; next }
+            in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
+            in_fn && index($0, pat) { n++ }
+            END { exit(n == want ? 0 : 1) }
+        ' "$source_body_file"
+    }
     # 1. H7-F1 (33b): recovery must accept the container this transaction
     # created. The journal's new_container_id is the expected live pin
     # after B is built; comparing live only against the old container A
@@ -4889,10 +4904,25 @@ EOF_W2F1
         # the end states are proven by fixture-hy2manifest-f4.sh.
         g2_func_contains _remove_hy2_official '_manifest_drop_paths' || { echo 'FAIL: F4 _remove_hy2_official must drop the manifest rows for the files it deletes'; failures=$((failures + 1)); }
         g2_func_contains _remove_hy2_official '_hy2_manifest_doomed_paths' || { echo 'FAIL: F4 _remove_hy2_official must collect the doomed manifest rows before deleting'; failures=$((failures + 1)); }
-        g2_func_contains _remove_hy2_official '_hy2_manifest_only_binary_or_doomed' || { echo 'FAIL: F4 _remove_hy2_official must gate the idempotent repeat on the manifest state'; failures=$((failures + 1)); }
-        g2_func_contains _remove_hy2_official '_hy2_binary_residue_is_ours' || { echo 'FAIL: F4 _remove_hy2_official must prove the surviving binary is ours before a no-op repeat'; failures=$((failures + 1)); }
+        # leg4 (follow-up 20261203): the F4 no-op branch now lives in
+        # _hy2_heal_stale_manifest_rows, so these two gates are
+        # asserted on the helper, not on the caller.
+        g2_func_contains _hy2_heal_stale_manifest_rows '_hy2_manifest_only_binary_or_doomed' || { echo 'FAIL: F4 heal must gate the idempotent repeat on the manifest state'; failures=$((failures + 1)); }
+        g2_func_contains _hy2_heal_stale_manifest_rows '_hy2_binary_residue_is_ours' || { echo 'FAIL: F4 heal must prove the surviving binary is ours before a no-op repeat'; failures=$((failures + 1)); }
         g2_func_contains _remove_hy2_official 'mapfile -t _hy2_manifest_doomed' || { echo 'FAIL: F4 _remove_hy2_official must collect the doomed rows before deleting files'; failures=$((failures + 1)); }
         g2_func_contains _remove_hy2_official '_manifest_drop_paths "${_hy2_manifest_doomed[@]}"' || { echo 'FAIL: F4 _remove_hy2_official must drop exactly the collected rows after the deletion'; failures=$((failures + 1)); }
+        # leg4 (follow-up 20261203): the heal is shared by the repeat
+        # delete, clear-all, and prune, so a pre-F4 leak heals from
+        # every clean entry point. Wiring only -- the end states are
+        # proven by leg4/fixture-manifest-hy2.sh.
+        g2_func_contains _remove_hy2_official '_hy2_heal_stale_manifest_rows' || { echo 'FAIL: leg4 _remove_hy2_official must delegate the idempotent repeat to _hy2_heal_stale_manifest_rows'; failures=$((failures + 1)); }
+        g2_func_contains _hy2_heal_stale_manifest_rows '_manifest_drop_paths "${_hy2_stale[@]}"' || { echo 'FAIL: leg4 _hy2_heal_stale_manifest_rows must drop exactly the collected stale rows'; failures=$((failures + 1)); }
+        g2_func_contains clear_all_protocols '_hy2_heal_stale_manifest_rows' || { echo 'FAIL: leg4 clear_all_protocols must heal pre-F4 leaked hysteria manifest rows'; failures=$((failures + 1)); }
+        # GPT assembly review M2 (follow-up 20261203): the prune
+        # heal has TWO call sites (gate-fail and post-removal); a
+        # function-wide contains check passes with either one
+        # missing. Require exactly two occurrences.
+        g2_func_count prune_owned_core_families_except '_hy2_heal_stale_manifest_rows' 2 || { echo 'FAIL: leg4 prune_owned_core_families_except must heal pre-F4 leaked hysteria manifest rows in both branches (gate-fail and post-removal)'; failures=$((failures + 1)); }
         # Post-delete verification helper.
         printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$_w2d/xray.json"
         if _removed_tags_absent_from_config "$_w2d/xray.json" vision; then echo 'FAIL: W2-FAIL-1 present tag must fail verification'; failures=$((failures + 1)); fi

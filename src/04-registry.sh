@@ -471,7 +471,15 @@ prune_owned_core_families_except() {
         # M3-F13 (20261130): a family whose removal succeeded but
         # whose later cleanup step died must be re-opened on retry --
         # the ownership gate alone would skip it and strand the debt.
-        { abox_owns_service "$srv" || abox_owns_config_only_core_dir "$srv" || _prune_family_cleanup_debt "$srv"; } || continue
+        # leg4: when the gate fails for hysteria, the family may still
+        # hold manifest rows a pre-F4 uninstall leaked (unit + dir
+        # gone, rows + binary left). Heal best-effort: the helper only
+        # drops rows for files that are already gone, so it cannot
+        # touch a live service; a refusal leaves Low-severity drift.
+        { abox_owns_service "$srv" || abox_owns_config_only_core_dir "$srv" || _prune_family_cleanup_debt "$srv"; } || {
+            [[ "$srv" == 'hysteria' ]] && _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
+            continue
+        }
         stop_abox_service "$srv" || die "$(tprintf pr_stop "$srv")"
         # L3 (2026-11-27): a pruned hysteria family must not leave
         # its official-hop NAT rules behind. The prune path never
@@ -511,6 +519,12 @@ prune_owned_core_families_except() {
             fi
         fi
         remove_owned_core_family "$srv" 0 1 || die "$(tprintf pr_remove "$srv")"
+        # leg4: a hysteria removal that took the "Skip non-A-Box path"
+        # fall-through (unit + dir already gone, only the binary and
+        # leaked manifest rows left) returns 0 without dropping rows.
+        # Heal best-effort; a normal removal already dropped the rows
+        # via remove_recorded_core_family, so this is a no-op there.
+        [[ "$srv" == 'hysteria' ]] && _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
         # M-18 (supplement): pruning hysteria leaves no consumer of
         # the xtables-lock grant; revoke it (service already stopped,
         # unit already deleted above).

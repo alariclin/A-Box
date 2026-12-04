@@ -5457,8 +5457,13 @@ restore_abox_iptables_snapshot() {
         # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
         # (extract drops `#` lines, so they are not in $tmp). Key is
         # table|chain|base64(rule); value is "<pred> <succ> <pocc>
-        # <socc> <succ2> <socc2>". A pending anchor attaches to the
-        # next -A line; a table header or COMMIT clears it. A
+        # <socc> <succ2> <socc2>". The key cannot collide: extract
+        # dedups owned rules by (table, rule text), so within one
+        # (table, chain) snapshot rule texts are unique (re-review
+        # round 2 claim 3 falsified on this ground -- identical
+        # owned rules collapse to one snapshot rule, so no
+        # occurrence-keyed map is needed). A pending anchor attaches
+        # to the next -A line; a table header or COMMIT clears it. A
         # snapshot without anchors leaves the map empty and restores
         # exactly as before. Old 7-field anchors (no occurrence
         # fields) read as occurrence 0, i.e. first match, exactly as
@@ -5554,14 +5559,32 @@ restore_abox_iptables_snapshot() {
                 #     backup foreign successor, not the chain end.
                 #  4. "-j DROP"/"-j ACCEPT" inside a quoted comment
                 #     is not a jump target; classify dequoted text.
+                # GPT focused re-review round 2 (sol, 20261204):
+                #  1. A backup bound at or before the predecessor
+                #     must fall back to the chain end.
+                #  2. The sole-survivor fallback applies only when
+                #     no successor is usable (a live successor
+                #     preserves the foreign rules between the
+                #     duplicates).
+                #  3. FALSIFIED (not fixed): text-keyed anchor lookup
+                #     cannot collapse -- extract dedups owned rules
+                #     by (table, rule text), so snapshot rule texts
+                #     are unique per (table, chain). Identical owned
+                #     rules collapse to one snapshot rule; see R7.
+                #  4. Dequoting is escape-aware: a \" inside a
+                #     comment must not manufacture a deny target.
                 _anch_placed=0; _anch_pred_hit=0; _anch_unsafe=0
                 _pred_idx=-1; _succ_idx=-1; _succ2_idx=-1; _deny_floor=-1
+                _occ_total=0; _occ_first=-1
                 _is_acc=0
                 # Re-review claim 4: a "-j DROP" / "-j ACCEPT" inside
                 # a quoted --comment is not a jump target. Strip
                 # double-quoted segments before classifying the jump,
-                # both here and in the deny-floor scan below.
-                _line_deq=$(printf '%s' "$_line" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "$_line")
+                # both here and in the deny-floor scan below. The
+                # pattern is escape-aware (re-review round 2 claim
+                # 4): a \" inside a comment must not end the quoted
+                # segment early and manufacture a deny target.
+                _line_deq=$(printf '%s' "$_line" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "$_line")
                 [[ "$_line_deq" == *' -j ACCEPT' || "$_line_deq" == *' -j ACCEPT '* ]] && _is_acc=1
                 # Nearest following live owned rule (same table|
                 # chain): the existing _follow fallback below (the
@@ -5599,15 +5622,6 @@ restore_abox_iptables_snapshot() {
                                     fi
                                 done
                                 _pred_idx="$_idx_found"
-                                # Re-review claim 1: the recorded
-                                # occurrence is gone (a duplicate was
-                                # deleted) but exactly one identical
-                                # live rule survives -- it is the
-                                # predecessor, whichever duplicate it
-                                # was. Fall back to it; with two or
-                                # more survivors the recorded one is
-                                # ambiguous, so stay unresolved.
-                                if (( _pred_idx < 0 && _occ_total == 1 )); then _pred_idx="$_occ_first"; fi
                             fi
                         fi
                         if [[ "$_anch_succ" != '-' ]]; then
@@ -5639,6 +5653,16 @@ restore_abox_iptables_snapshot() {
                                 _succ2_idx="$_idx_found"
                             fi
                         fi
+                        # Re-review round 2 claim 2: the sole-survivor
+                        # predecessor fallback (re-review claim 1)
+                        # applies only when no successor is usable.
+                        # A surviving copy may be the EARLIER
+                        # duplicate, and the fallback would jump the
+                        # rule ahead of a foreign allow that sat
+                        # between the duplicates. A live successor
+                        # places the rule before it instead, which
+                        # preserves every foreign rule in between.
+                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then _pred_idx="$_occ_first"; fi
                         # Deny floor for an ACCEPT (claim 1): the
                         # highest live index of a foreign DROP/REJECT
                         # strictly inside (pred, succ-bound]. Foreign
@@ -5653,10 +5677,15 @@ restore_abox_iptables_snapshot() {
                         # bound survives does the interval widen to
                         # the chain end (fail-closed).
                         if (( _is_acc == 1 )); then
-                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
+                            # Re-review round 2 claim 1: a backup bound
+                            # at or before a resolved predecessor means
+                            # the successor was moved ahead of the
+                            # interval -- the bound no longer bounds
+                            # anything, so use the chain end instead.
+                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
                             for (( _j=0; _j<_succ_bound; _j++ )); do
                                 (( _j > _pred_idx )) || continue
-                                _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
+                                _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
                                 [[ "$_deq" == *' -j DROP' || "$_deq" == *' -j DROP '* || "$_deq" == *' -j REJECT' || "$_deq" == *' -j REJECT '* ]] || continue
                                 _is_foreign=1
                                 for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do

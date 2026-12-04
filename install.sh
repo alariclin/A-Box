@@ -40211,7 +40211,16 @@ _tx_restore_retired_xray_latest() {
             [[ -n "$_m" ]] || continue
             _m="${_m#./}"
             case "$_m" in
-                /*|*..*) return 1 ;;
+                /*) return 1 ;;
+            esac
+            # A path component equal to '..' escapes the legacy
+            # tree; a basename merely CONTAINING '..' (e.g. the
+            # drop-in 10-local..override.conf) is legitimate and
+            # must not fail the rollback (GPT claim 3, round 2).
+            case "$_m" in
+                ..|../*|*/../*|*/..) return 1 ;;
+            esac
+            case "$_m" in
                 usr/local/bin/xray-latest|etc/ddr/xray-latest|etc/ddr/xray-latest/*|etc/ddr/.xray-latest-state|etc/systemd/system/xray-latest.service|etc/systemd/system/xray-latest.service.d|etc/systemd/system/xray-latest.service.d/*|etc/systemd/system/*.wants/xray-latest.service|etc/init.d/xray-latest|etc/conf.d/xray-latest|etc/ddr/users.d/xray-latest__*.json|etc/ddr/standalone-links.d/latest-*.link) : ;;
                 *) return 1 ;;
             esac
@@ -40263,7 +40272,10 @@ _tx_restore_retired_xray_latest() {
     if [[ ! -f "$_pin_mf" || -L "$_pin_mf" ]] || [[ "$(stat -c %s "$_pin_mf" 2>/dev/null || echo 99999999)" -gt 4194304 ]]; then
         rm -rf -- "$_mfwork"; return 1
     fi
-    _mrows=$(awk -F'\t' '$2 == "xray-latest"' "$_pin_mf" 2>/dev/null || true)
+    # GPT claim 4 (round 2): propagate a manifest-read error
+    # instead of publishing a partial row set (the old `|| true`
+    # swallowed an awk failure after it had already emitted rows).
+    _mrows=$(awk -F'\t' '$2 == "xray-latest"' "$_pin_mf" 2>/dev/null) || { rm -rf -- "$_mfwork"; return 1; }
     if [[ -n "$_mrows" ]]; then
         _mfdir=$(dirname -- "$_mf")
         [[ -d "$_mfdir" && ! -L "$_mfdir" ]] || { rm -rf -- "$_mfwork"; return 1; }
@@ -40281,21 +40293,40 @@ _tx_restore_retired_xray_latest() {
         chmod 600 -- "$_mftmp" 2>/dev/null || true
         chown root:root -- "$_mftmp" 2>/dev/null || true
         mv -f -- "$_mftmp" "$_mf" 2>/dev/null || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+        # GPT claim 4 (round 2): verify the publish. mv can succeed
+        # by moving the temp file INTO a directory that replaced the
+        # destination, and the live-file check above is separate
+        # from the cp -- either would report success with the rows
+        # unpublished. Re-read the published file and confirm every
+        # row landed.
+        [[ -f "$_mf" && ! -L "$_mf" ]] || { rm -rf -- "$_mfwork"; return 1; }
+        while IFS= read -r _row || [[ -n "$_row" ]]; do
+            [[ -n "$_row" ]] || continue
+            grep -Fxq -- "$_row" "$_mf" 2>/dev/null || { rm -rf -- "$_mfwork"; return 1; }
+        done <<< "$_mrows"
     fi
     rm -rf -- "$_mfwork"
-    if [[ "$_active" == 1 ]]; then
-        # Restart only when the service ran before retire. The
-        # enablement comes from the pinned service state (the
-        # retire snapshot carries no .wants link); a disabled
-        # service is started but not re-enabled.
+    # GPT claim 5 (round 2): enablement is independent of whether
+    # the service ran. An enabled-but-stopped service must come
+    # back enabled, and a disabled service must stay disabled -- the
+    # old code gated enablement on _active, so an enabled+stopped
+    # service lost its boot start. Only a persistent `enabled`
+    # state re-enables: `enabled-runtime` is transient (enable
+    # would make it persistent) and `indirect` arrives via the
+    # snapshot's .wants links. No snapshot (adopt-only) means no
+    # legacy instance to enable.
+    if [[ -n "$_snap" ]]; then
         _enabled=$(tar -xzOf "$_pinned" meta/services.state 2>/dev/null | awk -F'|' '$1 == "xray-latest" {print $3; exit}' || true)
-        if [[ "$_enabled" == enabled || "$_enabled" == enabled-runtime || "$_enabled" == indirect ]]; then
+        if [[ "$_enabled" == enabled ]]; then
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
                 systemctl enable xray-latest >/dev/null 2>&1 || return 1
             elif command -v rc-update >/dev/null 2>&1; then
                 rc-update add xray-latest default >/dev/null 2>&1 || return 1
             fi
         fi
+    fi
+    if [[ "$_active" == 1 ]]; then
+        # Restart only when the service ran before retire.
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
             systemctl start xray-latest >/dev/null 2>&1 || return 1
         elif command -v rc-service >/dev/null 2>&1; then
@@ -40588,7 +40619,12 @@ deployment_transaction_rollback_inner() {
     if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
         msg "${RED}[!] Rollback restored the backup, but the retired xray-latest instance could not be restored from its retire snapshot. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
         _rollback_record_abort 'xl-retire-restore' 1
-        rollback_restart_services_from_backup "$_pinned_archive" 1 || true
+        # GPT claim 6 (round 2): no restart here. The hook refused
+        # the restore (e.g. the manifest merge failed after the
+        # files were extracted); the pinned-backup restart below
+        # would start that same half-restored instance. The resume
+        # path returns immediately after the abort; this path must
+        # do the same.
         return 1
     fi
     if [[ -n "$tx_tmp" ]]; then
@@ -49669,10 +49705,6 @@ _xl_legacy_adopt() {
     # Version for the adoption notice.
     _ver=$(core_version_from_output "$("$_slot_bin" version 2>/dev/null | head -n 1 || true)" 2>/dev/null || true)
     [[ -n "$_ver" ]] || _ver='unknown'
-    # Adopt: drop stale xray-latest manifest rows FIRST (checked),
-    # then delete only the legacy state file, last. The adopted
-    # instance's rows are field-2 == xray and stay untouched.
-    _xl_legacy_drop_manifest_rows || { msg "${RED}[!] Takeover adoption failed: could not drop stale xray-latest manifest rows.${NC}" >&2; return 1; }
     # Q4-1: when a deployment transaction is active, capture the
     # state file's exact bytes BEFORE deleting it, and register
     # them: a later rollback re-creates the file (the manifest rows
@@ -49681,13 +49713,22 @@ _xl_legacy_adopt() {
     # every later deploy refuses the instance as unclassifiable.
     # A capture failure fails the adoption closed: deleting the
     # file with no rollback copy would strand the instance.
+    # Q4-1 round 2 (GPT claim 7): stage and register BEFORE
+    # dropping manifest rows. A staging failure after the drop
+    # would strand the rows: the unmutated rollback is a no-op and
+    # never restores them, so a later retire refuses the instance
+    # as foreign.
     local _xl_adopt_tmp=''
     if [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 && -n "${ABOX_DEPLOY_TX_ID:-}" ]]; then
         _xl_adopt_tmp=$(mktemp "${ABOX_DIR:-/etc/ddr}/.abox-tx-xl-adopt.XXXXXX" 2>/dev/null) || { msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
         cp -a -- "$_state" "$_xl_adopt_tmp" 2>/dev/null || { rm -f -- "$_xl_adopt_tmp"; msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
         chmod 600 -- "$_xl_adopt_tmp" 2>/dev/null || true
-        _xl_legacy_tx_register_retire '' 0 "$_xl_adopt_tmp"
+        _xl_legacy_tx_register_retire '' 0 "$_xl_adopt_tmp" || { rm -f -- "$_xl_adopt_tmp"; msg "${RED}[!] Takeover adoption failed: could not register the legacy state file for rollback.${NC}" >&2; return 1; }
     fi
+    # Adopt: drop stale xray-latest manifest rows (checked), then
+    # delete only the legacy state file, last. The adopted
+    # instance's rows are field-2 == xray and stay untouched.
+    _xl_legacy_drop_manifest_rows || { msg "${RED}[!] Takeover adoption failed: could not drop stale xray-latest manifest rows.${NC}" >&2; return 1; }
     rm -f -- "$_state" || { msg "${RED}[!] Takeover adoption failed: could not remove the legacy state file.${NC}" >&2; return 1; }
     # Re-detect: must now report none.
     _m2=$(xray_latest_legacy_detect 2>/dev/null); _r2=$?
@@ -49717,7 +49758,12 @@ _xl_legacy_tx_register_retire() {
     # registration; the in-memory globals are the same-process
     # path. Best-effort: a failed durable write never fails the
     # retire -- the in-memory registration still covers the
-    # same-process rollback.
+    # same-process rollback. Checked (GPT claim 1, round 2): a
+    # failed durable write FAILS the retire -- a missing record is
+    # indistinguishable from "nothing was retired" in a fresh
+    # process, and the resume hook would return success without
+    # restoring the instance. Callers must check the return code
+    # and abort the retire/adopt before mutating anything.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
     ABOX_DEPLOY_TX_MUTATED=1
@@ -49727,15 +49773,15 @@ _xl_legacy_tx_register_retire() {
     if [[ -n "${3:-}" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$3"; fi
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
-    _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 0
+    _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
     {
         printf 'snapshot=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
         printf 'active=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
         printf 'adopt_state=%s\n' "${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
-    } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 0; }
+    } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || true
     chown root:root -- "$_tmp" 2>/dev/null || true
-    mv -f -- "$_tmp" "$_f" 2>/dev/null || rm -f -- "$_tmp"
+    mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     return 0
 }
 
@@ -49882,10 +49928,14 @@ _xl_legacy_retire_coexist() {
     # later rollback restores the instance from this snapshot.
     # Registration also marks the transaction mutated, so a retire
     # that fails after this point takes the full rollback path.
+    # A failed registration refuses the retire outright (GPT claim
+    # 1, round 2): the instance is untouched at this point, so
+    # refusing is free -- proceeding with no durable record would
+    # strand it on a cross-process resume.
     local _xl_active_before=0 _xl_state_before=''
     _xl_state_before=$(service_active_state_value xray-latest 2>/dev/null || printf 'unknown')
     [[ "$_xl_state_before" == '1' ]] && _xl_active_before=1
-    _xl_legacy_tx_register_retire "${_snapfile:-}" "$_xl_active_before" ''
+    _xl_legacy_tx_register_retire "${_snapfile:-}" "$_xl_active_before" '' || { msg "${RED}[!] Could not register the retire in the deployment transaction; refusing to retire.${NC}" >&2; return 1; }
     # 4. Stop the service and verify it stopped; on failure delete nothing.
     # R15-02: the stop return code AND an explicit state query are BOTH
     # required. A failed stop is a refusal (the old `|| true` discarded
@@ -74755,8 +74805,13 @@ restore_abox_iptables_snapshot() {
         # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
         # (extract drops `#` lines, so they are not in $tmp). Key is
         # table|chain|base64(rule); value is "<pred> <succ> <pocc>
-        # <socc> <succ2> <socc2>". A pending anchor attaches to the
-        # next -A line; a table header or COMMIT clears it. A
+        # <socc> <succ2> <socc2>". The key cannot collide: extract
+        # dedups owned rules by (table, rule text), so within one
+        # (table, chain) snapshot rule texts are unique (re-review
+        # round 2 claim 3 falsified on this ground -- identical
+        # owned rules collapse to one snapshot rule, so no
+        # occurrence-keyed map is needed). A pending anchor attaches
+        # to the next -A line; a table header or COMMIT clears it. A
         # snapshot without anchors leaves the map empty and restores
         # exactly as before. Old 7-field anchors (no occurrence
         # fields) read as occurrence 0, i.e. first match, exactly as
@@ -74852,14 +74907,32 @@ restore_abox_iptables_snapshot() {
                 #     backup foreign successor, not the chain end.
                 #  4. "-j DROP"/"-j ACCEPT" inside a quoted comment
                 #     is not a jump target; classify dequoted text.
+                # GPT focused re-review round 2 (sol, 20261204):
+                #  1. A backup bound at or before the predecessor
+                #     must fall back to the chain end.
+                #  2. The sole-survivor fallback applies only when
+                #     no successor is usable (a live successor
+                #     preserves the foreign rules between the
+                #     duplicates).
+                #  3. FALSIFIED (not fixed): text-keyed anchor lookup
+                #     cannot collapse -- extract dedups owned rules
+                #     by (table, rule text), so snapshot rule texts
+                #     are unique per (table, chain). Identical owned
+                #     rules collapse to one snapshot rule; see R7.
+                #  4. Dequoting is escape-aware: a \" inside a
+                #     comment must not manufacture a deny target.
                 _anch_placed=0; _anch_pred_hit=0; _anch_unsafe=0
                 _pred_idx=-1; _succ_idx=-1; _succ2_idx=-1; _deny_floor=-1
+                _occ_total=0; _occ_first=-1
                 _is_acc=0
                 # Re-review claim 4: a "-j DROP" / "-j ACCEPT" inside
                 # a quoted --comment is not a jump target. Strip
                 # double-quoted segments before classifying the jump,
-                # both here and in the deny-floor scan below.
-                _line_deq=$(printf '%s' "$_line" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "$_line")
+                # both here and in the deny-floor scan below. The
+                # pattern is escape-aware (re-review round 2 claim
+                # 4): a \" inside a comment must not end the quoted
+                # segment early and manufacture a deny target.
+                _line_deq=$(printf '%s' "$_line" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "$_line")
                 [[ "$_line_deq" == *' -j ACCEPT' || "$_line_deq" == *' -j ACCEPT '* ]] && _is_acc=1
                 # Nearest following live owned rule (same table|
                 # chain): the existing _follow fallback below (the
@@ -74897,15 +74970,6 @@ restore_abox_iptables_snapshot() {
                                     fi
                                 done
                                 _pred_idx="$_idx_found"
-                                # Re-review claim 1: the recorded
-                                # occurrence is gone (a duplicate was
-                                # deleted) but exactly one identical
-                                # live rule survives -- it is the
-                                # predecessor, whichever duplicate it
-                                # was. Fall back to it; with two or
-                                # more survivors the recorded one is
-                                # ambiguous, so stay unresolved.
-                                if (( _pred_idx < 0 && _occ_total == 1 )); then _pred_idx="$_occ_first"; fi
                             fi
                         fi
                         if [[ "$_anch_succ" != '-' ]]; then
@@ -74937,6 +75001,16 @@ restore_abox_iptables_snapshot() {
                                 _succ2_idx="$_idx_found"
                             fi
                         fi
+                        # Re-review round 2 claim 2: the sole-survivor
+                        # predecessor fallback (re-review claim 1)
+                        # applies only when no successor is usable.
+                        # A surviving copy may be the EARLIER
+                        # duplicate, and the fallback would jump the
+                        # rule ahead of a foreign allow that sat
+                        # between the duplicates. A live successor
+                        # places the rule before it instead, which
+                        # preserves every foreign rule in between.
+                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then _pred_idx="$_occ_first"; fi
                         # Deny floor for an ACCEPT (claim 1): the
                         # highest live index of a foreign DROP/REJECT
                         # strictly inside (pred, succ-bound]. Foreign
@@ -74951,10 +75025,15 @@ restore_abox_iptables_snapshot() {
                         # bound survives does the interval widen to
                         # the chain end (fail-closed).
                         if (( _is_acc == 1 )); then
-                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
+                            # Re-review round 2 claim 1: a backup bound
+                            # at or before a resolved predecessor means
+                            # the successor was moved ahead of the
+                            # interval -- the bound no longer bounds
+                            # anything, so use the chain end instead.
+                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
                             for (( _j=0; _j<_succ_bound; _j++ )); do
                                 (( _j > _pred_idx )) || continue
-                                _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
+                                _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
                                 [[ "$_deq" == *' -j DROP' || "$_deq" == *' -j DROP '* || "$_deq" == *' -j REJECT' || "$_deq" == *' -j REJECT '* ]] || continue
                                 _is_foreign=1
                                 for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do

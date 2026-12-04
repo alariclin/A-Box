@@ -38165,7 +38165,7 @@ EOF_XTABLES_GRANT
 # with a stale Hysteria must fail loudly, never report success.
 # Why a restart can be missing at all: users_commit_cfg restarts
 # only when service_restart_permitted, which requires desired ==
-# RUNNING -- and a SILENT sub-deploy (four-in-one, deploy_xray ALL)
+# RUNNING -- and a SILENT sub-deploy (three-in-one, deploy_xray ALL)
 # has not set RUNNING yet when its reconcile runs (the caller sets
 # it only after this function returns), so with a pre-redeploy
 # desired state of MANUAL_STOPPED the rewrite lands on disk while
@@ -38508,7 +38508,7 @@ EOF_SVC
     # rebuild branch in rebuild_standalone_links regenerates it
     # on the next menu 12 visit).
     # R31-AX5: moved out of the IS_SILENT gate (was below, inside the
-    # NORMAL-only tail). The SILENT sub-deploy in the four-in-one
+    # NORMAL-only tail). The SILENT sub-deploy in the three-in-one
     # recasts HY2_PASS/HY2_OBFS but skipped registration, so the
     # reprinted link kept the previous round's password while live
     # config used the new one; rebuild_standalone_links only fills a

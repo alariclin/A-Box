@@ -1002,58 +1002,134 @@ core_binary_managed_registered() {
 # (fail-closed). Classification only: the caller excludes the dir
 # from the conflicts; nothing is deleted here and the redeploy
 # reuses the directory as-is.
-core_dir_managed_registered() {
-    local srv="$1" dir="$2"
-    local _mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
-    local _drows='' _want='' _have='' _tmp='' _n='' _stale='' _type='' _mpath=''
-    [[ -f "$_mf" && ! -L "$_mf" ]] || return 1
-    [[ "$(stat -c %u:%g "$_mf" 2>/dev/null || true)" == 0:0 ]] || return 1
-    [[ "$(stat -c %a "$_mf" 2>/dev/null || true)" =~ ^0?600$ ]] || return 1
-    [[ -d "$dir" && ! -L "$dir" ]] || return 1
-    # The dir itself must have a D registration: at least one D row
-    # for this service/path, and every such row must carry the '-'
-    # marker (any other 4th field is malformed and proves nothing).
-    _drows=$(awk -F'\t' -v s="$srv" -v p="$dir" '$1=="D" && $2==s && $3==p { print $4 }' "$_mf" 2>/dev/null || true)
-    [[ -n "$_drows" ]] || return 1
-    [[ "$(printf '%s\n' "$_drows" | sort -u)" == '-' ]] || return 1
-    # Every live entry below the dir must be a plain dir with its own
-    # D row, or a regular file with one unambiguous F digest matching
-    # the live SHA256; links and abnormal entries refuse. Same digest
-    # idiom as core_binary_managed_registered (REG-06 portable: no
-    # awk interval expressions).
+#
+# ARB (20261204, GPT M1-M8 arbitration): the proof was hardened --
+# the manifest is read once from a snapshot (M1 mixed-version reads),
+# no symlink may hide in any ancestor of the manifest or the dir (M2),
+# mounted trees are refused with the same guard the orphan delete
+# path uses (M3), malformed rows print a sentinel instead of
+# vanishing or being skipped (M5), awk values travel via ENVIRON so
+# backslash escapes cannot collide two names (M7), a leading `\`
+# sha256sum escape marker is stripped (M7), and the tree is
+# enumerated + hashed twice so a file added or replaced mid-check is
+# caught (M4/M6). The window between this return and the later deploy
+# write cannot be closed from shell; it needs root-level write access
+# to a root-owned tree, so that residual is LOW.
+_core_dir_walk_verify() {
+    local srv="$1" dir="$2" _mf="$3"
+    local _drows='' _want='' _have='' _tmp='' _n=''
     _tmp=$(mktemp) || return 1
     if ! find "$dir" -mindepth 1 -print0 >"$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     while IFS= read -r -d '' _n; do
         if [[ -L "$_n" ]]; then rm -f -- "$_tmp"; return 1; fi
         if [[ -d "$_n" ]]; then
-            _drows=$(awk -F'\t' -v s="$srv" -v p="$_n" '$1=="D" && $2==s && $3==p { print $4 }' "$_mf" 2>/dev/null || true)
+            _drows=$(ABOX_AWK_SRV="$srv" ABOX_AWK_PATH="$_n" awk -F'\t' '$1=="D" && $2==ENVIRON["ABOX_AWK_SRV"] && $3==ENVIRON["ABOX_AWK_PATH"] { if (NF!=4 || $4!="-") print "BAD"; else print $4 }' "$_mf" 2>/dev/null)
             if [[ -z "$_drows" ]] || [[ "$(printf '%s\n' "$_drows" | sort -u)" != '-' ]]; then rm -f -- "$_tmp"; return 1; fi
         elif [[ -f "$_n" ]]; then
-            _want=$(awk -F'\t' -v s="$srv" -v p="$_n" '$1=="F" && $2==s && $3==p { if (length($4)==64 && $4 ~ /^[0-9a-fA-F]+$/) print $4; else print "INVALID-DIGEST" }' "$_mf" 2>/dev/null || true)
+            _want=$(ABOX_AWK_SRV="$srv" ABOX_AWK_PATH="$_n" awk -F'\t' '$1=="F" && $2==ENVIRON["ABOX_AWK_SRV"] && $3==ENVIRON["ABOX_AWK_PATH"] { if (NF!=4 || length($4)!=64 || $4 !~ /^[0-9a-fA-F]+$/) print "INVALID-DIGEST"; else print $4 }' "$_mf" 2>/dev/null)
             if [[ -z "$_want" ]]; then rm -f -- "$_tmp"; return 1; fi
             _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]' | sort -u)
             if [[ "$(printf '%s\n' "$_want" | wc -l)" != 1 ]]; then rm -f -- "$_tmp"; return 1; fi
             _have=$(sha256sum -- "$_n" 2>/dev/null | awk '{print $1}') || { rm -f -- "$_tmp"; return 1; }
+            _have="${_have#\\}"
             if [[ -z "$_have" || "${_have,,}" != "${_want,,}" ]]; then rm -f -- "$_tmp"; return 1; fi
         else
             rm -f -- "$_tmp"; return 1
         fi
-    done < "$_tmp"
+    done < "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     rm -f -- "$_tmp"
+    return 0
+}
+
+_core_dir_managed_registered_check() {
+    local srv="$1" dir="$2" _mf="$3"
+    local _drows='' _stale='' _type='' _mpath=''
+    # The dir itself must have a D registration: at least one D row
+    # for this service/path, and every such row must carry the '-'
+    # marker. A malformed row prints BAD instead of vanishing: $()
+    # strips a trailing empty line, which used to hide a trailing
+    # malformed D row (ARB M5).
+    _drows=$(ABOX_AWK_SRV="$srv" ABOX_AWK_PATH="$dir" awk -F'\t' '$1=="D" && $2==ENVIRON["ABOX_AWK_SRV"] && $3==ENVIRON["ABOX_AWK_PATH"] { if (NF!=4 || $4!="-") print "BAD"; else print $4 }' "$_mf" 2>/dev/null)
+    [[ -n "$_drows" ]] || return 1
+    [[ "$(printf '%s\n' "$_drows" | sort -u)" == '-' ]] || return 1
+    # First enumeration: every live entry must be proven.
+    _core_dir_walk_verify "$srv" "$dir" "$_mf" || return 1
     # No stale rows: every F/D row this service registers at or below
     # the dir must still be a live entry of the right kind. (A row
     # for a file that no longer exists proves the manifest no longer
-    # describes this tree.)
-    _stale=$(awk -F'\t' -v s="$srv" -v p="$dir" '$2==s && ($3==p || index($3, p "/")==1) { print $1 "\t" $3 }' "$_mf" 2>/dev/null || true)
+    # describes this tree.) A malformed or mistyped row prints BAD
+    # and refuses instead of being skipped (ARB M5); a failing awk
+    # refuses instead of yielding an empty (clean) list (ARB M5).
+    if ! _stale=$(ABOX_AWK_SRV="$srv" ABOX_AWK_PATH="$dir" awk -F'\t' '$2==ENVIRON["ABOX_AWK_SRV"] && ($3==ENVIRON["ABOX_AWK_PATH"] || index($3, ENVIRON["ABOX_AWK_PATH"] "/")==1) { if (NF!=4 || ($1!="F" && $1!="D")) print "BAD"; else print $1 "\t" $3 }' "$_mf" 2>/dev/null); then return 1; fi
     while IFS=$'\t' read -r _type _mpath; do
-        [[ -n "$_mpath" ]] || continue
+        [[ -z "$_type" && -z "$_mpath" ]] && continue
         case "$_type" in
-            F) [[ -f "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
-            D) [[ -d "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
+            BAD) return 1 ;;
+            F) [[ -n "$_mpath" && -f "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
+            D) [[ -n "$_mpath" && -d "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
             *) return 1 ;;
         esac
     done <<< "$_stale"
+    # Second enumeration (ARB M4/M6): a file added after the first
+    # enumeration, or one replaced after its digest was read, is
+    # caught here because the tree is re-listed and re-hashed.
+    _core_dir_walk_verify "$srv" "$dir" "$_mf" || return 1
     return 0
+}
+
+core_dir_managed_registered() {
+    local srv="$1" dir="$2"
+    local _mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
+    local _snap='' _real='' _rc=0
+    [[ -f "$_mf" && ! -L "$_mf" ]] || return 1
+    [[ "$(stat -c %u:%g "$_mf" 2>/dev/null || true)" == 0:0 ]] || return 1
+    [[ "$(stat -c %a "$_mf" 2>/dev/null || true)" =~ ^0?600$ ]] || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    # ARB M2: no symlink may hide in any ancestor of the manifest or
+    # of the dir: canonicalisation must reproduce the given path.
+    _real=$(realpath "$_mf" 2>/dev/null || readlink -f "$_mf" 2>/dev/null || true)
+    [[ -n "$_real" && "$_real" == "$_mf" ]] || return 1
+    _real=$(realpath "$dir" 2>/dev/null || readlink -f "$dir" 2>/dev/null || true)
+    [[ -n "$_real" && "$_real" == "$dir" ]] || return 1
+    # ARB M3: a mounted dir (or any mount at/below it, or on an
+    # ancestor) is shared storage until proven otherwise; the orphan
+    # delete path already refuses it (R16-F05-02), and the same rule
+    # applies here because the redeploy writes into the dir.
+    path_tree_or_ancestors_mounted "$dir" && return 1
+    # ARB M1: read the manifest ONCE into a snapshot and run every
+    # later check against it, so one verification can never mix two
+    # versions of a concurrently rewritten manifest. (Writers replace
+    # it by atomic rename, so each open sees one whole version, but
+    # different opens could see different versions.)
+    _snap=$(mktemp) || return 1
+    if ! cp -- "$_mf" "$_snap" 2>/dev/null; then rm -f -- "$_snap"; return 1; fi
+    if ! chmod 600 "$_snap" 2>/dev/null; then rm -f -- "$_snap"; return 1; fi
+    _core_dir_managed_registered_check "$srv" "$dir" "$_snap"
+    _rc=$?
+    rm -f -- "$_snap"
+    return "$_rc"
+}
+
+# ARB M8 (20261204): true (rc 0) when any live process executes PATH
+# (its /proc/<pid>/exe resolves to it). A binary a running process
+# still executes must never be auto-deleted without confirmation:
+# the redeploy may fail before reinstalling it, and the next start
+# would lose its executable. Zombies and unreadable exe links are
+# skipped; an unresolvable path or an unreadable /proc fails closed
+# (treated as in use).
+_core_binary_has_live_process() {
+    local _path="$1" _real='' _p='' _exe=''
+    [[ -d /proc ]] || return 0
+    _real=$(realpath "$_path" 2>/dev/null || readlink -f "$_path" 2>/dev/null || true)
+    [[ -n "$_real" ]] || return 0
+    for _p in /proc/[0-9]*; do
+        [[ -e "$_p/exe" ]] || continue
+        _exe=$(readlink "$_p/exe" 2>/dev/null || true)
+        [[ -n "$_exe" ]] || continue
+        _exe="${_exe% (deleted)}"
+        [[ "$_exe" == "$_real" ]] && return 0
+    done
+    return 1
 }
 
 assert_no_foreign_core_conflicts() {
@@ -1133,6 +1209,14 @@ assert_no_foreign_core_conflicts() {
                 # between classification and delete.
                 if path_tree_or_ancestors_mounted "$_path"; then
                     msg "${RED}[!] Refusing to delete mounted core binary: ${_path}${NC}"
+                    die "$(tr_msg af_migrate)"
+                fi
+                # ARB M8: never auto-delete a binary a live process is
+                # still executing: the redeploy may fail before
+                # reinstalling it, and the next start would lose its
+                # executable. Stop the process and retry instead.
+                if _core_binary_has_live_process "$_path"; then
+                    msg "${RED}[!] Refusing to delete running core binary: ${_path}${NC}"
                     die "$(tr_msg af_migrate)"
                 fi
                 rm -f -- "$_path" || die "$(tr_msg af_migrate)"

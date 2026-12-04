@@ -74674,12 +74674,28 @@ for line in ext_lines:
                 pred_occ = 0
             succ = '-'
             succ_occ = 0
+            succ2 = '-'
+            succ2_occ = 0
             for j in range(idx + 1, len(rules)):
                 if rules[j] not in owned:
                     succ = b64(rules[j])
                     succ_occ = rules[:j].count(rules[j])
+                    # Re-review claim 3: if the recorded successor
+                    # disappears, the deny-floor bound widens to the
+                    # chain end and a pre-existing deny after it is
+                    # misread as new. Record a backup foreign
+                    # successor (the next foreign rule after succ)
+                    # with its occurrence; it bounds the interval
+                    # when succ is gone. '-' means no foreign rule
+                    # followed succ at capture (or succ itself was
+                    # '-', i.e. a captured tail).
+                    for k in range(j + 1, len(rules)):
+                        if rules[k] not in owned:
+                            succ2 = b64(rules[k])
+                            succ2_occ = rules[:k].count(rules[k])
+                            break
                     break
-            out.append('# ABOX-ANCHOR %s %s %s %s %s %d %d' % (table, chain, b64(line), pred, succ, pred_occ, succ_occ))
+            out.append('# ABOX-ANCHOR %s %s %s %s %s %d %d %s %d' % (table, chain, b64(line), pred, succ, pred_occ, succ_occ, succ2, succ2_occ))
         out.append(line)
     else:
         out.append(line)
@@ -74699,7 +74715,7 @@ restore_abox_iptables_snapshot() {
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=() _a_f=()
     local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
-    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _idx_found=-1 _succ_bound=0 _p_ins=-1
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq=''
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -74739,28 +74755,31 @@ restore_abox_iptables_snapshot() {
         # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
         # (extract drops `#` lines, so they are not in $tmp). Key is
         # table|chain|base64(rule); value is "<pred> <succ> <pocc>
-        # <socc>". A pending anchor attaches to the next -A line; a
-        # table header or COMMIT clears it. A snapshot without
-        # anchors leaves the map empty and restores exactly as
-        # before. Old 7-field anchors (no occurrence fields) read
-        # as occurrence 0, i.e. first match, exactly as before.
-        _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64=''
+        # <socc> <succ2> <socc2>". A pending anchor attaches to the
+        # next -A line; a table header or COMMIT clears it. A
+        # snapshot without anchors leaves the map empty and restores
+        # exactly as before. Old 7-field anchors (no occurrence
+        # fields) read as occurrence 0, i.e. first match, exactly as
+        # before; old 9-field anchors read succ2 as '-', i.e. no
+        # backup bound, exactly as before.
+        _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64=''
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             case "$_line" in
                 \#\ ABOX-ANCHOR\ *)
                     _a_f=()
-                    read -ra _a_f <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; }
+                    read -ra _a_f <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; }
                     _a_table="${_a_f[2]:-}"; _a_chain="${_a_f[3]:-}"; _a_b64="${_a_f[4]:-}"
                     _a_pend_pred="${_a_f[5]:-}"; _a_pend_succ="${_a_f[6]:-}"
                     _a_pend_pocc="${_a_f[7]:-0}"; _a_pend_socc="${_a_f[8]:-0}"
+                    _a_pend_succ2="${_a_f[9]:--}"; _a_pend_socc2="${_a_f[10]:-0}"
                     ;;
                 -A\ *)
                     if [[ -n "$_a_pend_pred" && -n "$_a_pend_succ" && -n "$_a_b64" ]]; then
-                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ ${_a_pend_pocc:-0} ${_a_pend_socc:-0}"
+                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ ${_a_pend_pocc:-0} ${_a_pend_socc:-0} ${_a_pend_succ2:--} ${_a_pend_socc2:-0}"
                     fi
-                    _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64=''
+                    _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64=''
                     ;;
-                *) _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64='' ;;
+                *) _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64='' ;;
             esac
         done < "$snapshot"
         for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
@@ -74823,13 +74842,29 @@ restore_abox_iptables_snapshot() {
                 #  3. Anchor lookup resolves the recorded
                 #     occurrence among identical-text live rules,
                 #     not the first match.
+                # GPT focused re-review (sol, 20261204) claims 1-4:
+                #  1. A deleted duplicate predecessor falls back to
+                #     the sole surviving identical live rule.
+                #  2. The succ clamp only follows an owned rule from
+                #     the same captured block (shared succ anchor),
+                #     not any following owned rule.
+                #  3. A lost recorded successor is bounded by a
+                #     backup foreign successor, not the chain end.
+                #  4. "-j DROP"/"-j ACCEPT" inside a quoted comment
+                #     is not a jump target; classify dequoted text.
                 _anch_placed=0; _anch_pred_hit=0; _anch_unsafe=0
-                _pred_idx=-1; _succ_idx=-1; _deny_floor=-1
+                _pred_idx=-1; _succ_idx=-1; _succ2_idx=-1; _deny_floor=-1
                 _is_acc=0
-                [[ "$_line" == *' -j ACCEPT' || "$_line" == *' -j ACCEPT '* ]] && _is_acc=1
+                # Re-review claim 4: a "-j DROP" / "-j ACCEPT" inside
+                # a quoted --comment is not a jump target. Strip
+                # double-quoted segments before classifying the jump,
+                # both here and in the deny-floor scan below.
+                _line_deq=$(printf '%s' "$_line" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "$_line")
+                [[ "$_line_deq" == *' -j ACCEPT' || "$_line_deq" == *' -j ACCEPT '* ]] && _is_acc=1
                 # Nearest following live owned rule (same table|
-                # chain): the claim-2 bound for succ placement, and
-                # the existing _follow fallback below.
+                # chain): the existing _follow fallback below (the
+                # succ clamp now uses the same-block _block_follow
+                # instead, re-review claim 2).
                 _follow=-1
                 for (( _m=_i+1; _m<${#_snap_rules[@]}; _m++ )); do
                     [[ "${_snap_tables[$_m]}" == "$_table" && "${_snap_chains[$_m]}" == "$_chain" ]] || continue
@@ -74842,22 +74877,35 @@ restore_abox_iptables_snapshot() {
                     _anch_b64=$(printf '%s' "$_line" | base64 2>/dev/null | tr -d '\n' || true)
                     _anch_val="${_anch["$_table|$_chain|$_anch_b64"]:-}"
                     if [[ -n "$_anch_val" ]]; then
-                        read -r _anch_pred _anch_succ _anch_pocc _anch_socc <<< "$_anch_val" || true
+                        read -r _anch_pred _anch_succ _anch_pocc _anch_socc _anch_succ2 _anch_socc2 <<< "$_anch_val" || true
                         _anch_pocc="${_anch_pocc:-0}"; _anch_socc="${_anch_socc:-0}"
+                        _anch_succ2="${_anch_succ2:--}"; _anch_socc2="${_anch_socc2:-0}"
                         [[ "$_anch_pocc" =~ ^[0-9]+$ ]] || _anch_pocc=0
                         [[ "$_anch_socc" =~ ^[0-9]+$ ]] || _anch_socc=0
+                        [[ "$_anch_socc2" =~ ^[0-9]+$ ]] || _anch_socc2=0
                         # Resolve the recorded occurrences (claim 3).
                         if [[ "$_anch_pred" != '-' && "$_anch_pred" != 'HEAD' ]]; then
                             _anch_dec=$(printf '%s' "$_anch_pred" | base64 -d 2>/dev/null || true)
                             if [[ -n "$_anch_dec" ]]; then
-                                _occ_n=0; _occ_want="$_anch_pocc"; _idx_found=-1
+                                _occ_n=0; _occ_want="$_anch_pocc"; _idx_found=-1; _occ_first=-1; _occ_total=0
                                 for (( _j=0; _j<${#_live[@]}; _j++ )); do
                                     if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
+                                        (( _occ_total == 0 )) && _occ_first="$_j"
+                                        _occ_total=$(( _occ_total + 1 ))
                                         if (( _occ_n == _occ_want )); then _idx_found="$_j"; break; fi
                                         _occ_n=$(( _occ_n + 1 ))
                                     fi
                                 done
                                 _pred_idx="$_idx_found"
+                                # Re-review claim 1: the recorded
+                                # occurrence is gone (a duplicate was
+                                # deleted) but exactly one identical
+                                # live rule survives -- it is the
+                                # predecessor, whichever duplicate it
+                                # was. Fall back to it; with two or
+                                # more survivors the recorded one is
+                                # ambiguous, so stay unresolved.
+                                if (( _pred_idx < 0 && _occ_total == 1 )); then _pred_idx="$_occ_first"; fi
                             fi
                         fi
                         if [[ "$_anch_succ" != '-' ]]; then
@@ -74873,18 +74921,41 @@ restore_abox_iptables_snapshot() {
                                 _succ_idx="$_idx_found"
                             fi
                         fi
+                        # Re-review claim 3: resolve the backup
+                        # successor; it bounds the deny floor when
+                        # the recorded successor disappeared.
+                        if [[ "$_anch_succ2" != '-' ]]; then
+                            _anch_dec=$(printf '%s' "$_anch_succ2" | base64 -d 2>/dev/null || true)
+                            if [[ -n "$_anch_dec" ]]; then
+                                _occ_n=0; _occ_want="$_anch_socc2"; _idx_found=-1
+                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
+                                        if (( _occ_n == _occ_want )); then _idx_found="$_j"; break; fi
+                                        _occ_n=$(( _occ_n + 1 ))
+                                    fi
+                                done
+                                _succ2_idx="$_idx_found"
+                            fi
+                        fi
                         # Deny floor for an ACCEPT (claim 1): the
                         # highest live index of a foreign DROP/REJECT
                         # strictly inside (pred, succ-bound]. Foreign
                         # = not in this chain's snapshot rules. At
                         # capture no foreign rule sat between pred and
                         # succ, so any such deny is new and the
-                        # ACCEPT must land after it.
+                        # ACCEPT must land after it. The bound is the
+                        # live successor; when it disappeared, the
+                        # backup successor (re-review claim 3) -- a
+                        # pre-existing deny at or after it was never
+                        # inside the interval; only when no reliable
+                        # bound survives does the interval widen to
+                        # the chain end (fail-closed).
                         if (( _is_acc == 1 )); then
-                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; else _succ_bound=${#_live[@]}; fi
+                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
                             for (( _j=0; _j<_succ_bound; _j++ )); do
                                 (( _j > _pred_idx )) || continue
-                                [[ "${_live[$_j]}" == *' -j DROP' || "${_live[$_j]}" == *' -j DROP '* || "${_live[$_j]}" == *' -j REJECT' || "${_live[$_j]}" == *' -j REJECT '* ]] || continue
+                                _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"[^"]*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
+                                [[ "$_deq" == *' -j DROP' || "$_deq" == *' -j DROP '* || "$_deq" == *' -j REJECT' || "$_deq" == *' -j REJECT '* ]] || continue
                                 _is_foreign=1
                                 for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do
                                     if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then _is_foreign=0; break; fi
@@ -74901,8 +74972,32 @@ restore_abox_iptables_snapshot() {
                             _ins=1; _at=0; _anch_placed=1
                         fi
                         if (( _anch_placed == 0 && _anch_pred_hit == 0 )) && (( _succ_idx >= 0 )); then
+                            # Re-review claim 2: the succ clamp must
+                            # only follow an owned rule from the SAME
+                            # captured block -- a following owned rule
+                            # sharing this rule's (succ, socc) anchor.
+                            # A later owned rule that moved to the
+                            # head belongs to another block; clamping
+                            # to it would pull a DROP ahead of an
+                            # earlier foreign allow. The _follow
+                            # fallback below is left unchanged.
+                            _block_follow=-1
+                            for (( _m=_i+1; _m<${#_snap_rules[@]}; _m++ )); do
+                                [[ "${_snap_tables[$_m]}" == "$_table" && "${_snap_chains[$_m]}" == "$_chain" ]] || continue
+                                _b_b64=$(printf '%s' "${_snap_rules[$_m]}" | base64 2>/dev/null | tr -d '\n' || true)
+                                _b_val="${_anch["$_table|$_chain|$_b_b64"]:-}"
+                                [[ -n "$_b_val" ]] || break
+                                read -r _b_p _b_s _b_po _b_so _b_s2 _b_s2o <<< "$_b_val" || true
+                                _b_so="${_b_so:-0}"
+                                [[ "$_b_so" =~ ^[0-9]+$ ]] || _b_so=0
+                                [[ "$_b_s" == "$_anch_succ" && "$_b_so" == "$_anch_socc" ]] || break
+                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                                    if [[ "${_live[$_j]}" == "${_snap_rules[$_m]}" ]]; then _block_follow="$_j"; break; fi
+                                done
+                                (( _block_follow >= 0 )) && break
+                            done
                             _p_ins="$_succ_idx"
-                            if (( _follow >= 0 && _follow < _p_ins )); then _p_ins="$_follow"; fi
+                            if (( _block_follow >= 0 && _block_follow < _p_ins )); then _p_ins="$_block_follow"; fi
                             if (( _is_acc == 0 || _p_ins > _deny_floor )); then
                                 _ins=$(( _p_ins + 1 )); _at="$_p_ins"; _anch_placed=1
                             fi

@@ -3,7 +3,11 @@
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
 tr_msg() {
-    local key="$1" _lang="${ABOX_LANG:-zh}"
+    local key="${1:-}" _lang="${ABOX_LANG:-zh}"
+    # G11n I18N-01: a no-arg call used to hit `local key="$1"` under
+    # set -u and abort the whole script (unbound variable). Fail
+    # soft: warn and return 1, never kill the caller.
+    [[ -n "$key" ]] || { printf '%s\n' "WARNING: tr_msg: missing key (lang ${ABOX_LANG:-zh})" >&2; return 1; }
     # G11n-1: only the six canonical codes have table arms; anything else
     # (misspelling, case variant, region code) used to fall through to
     # the catch-all and echo the raw key for every message. Fall back to

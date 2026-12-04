@@ -2,7 +2,12 @@
 #   Source: install.sh lines 1-51 @ baseline 800a419bab03e7448533eb99072b3f07c8abba18
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
-#!/usr/bin/env bash
+#!/bin/bash
+# NEW-17 (20261203): absolute interpreter path. The old
+# `#!/usr/bin/env bash` resolved bash through the caller's PATH, so a
+# polluted PATH could select a malicious bash before the PATH pin
+# below ever ran. /bin/bash is the interpreter on every supported
+# distro (Debian/Ubuntu/RHEL/Alma/Rocky/Alpine/Fedora).
 # Best-effort UTF-8 locale (v2ray-agent pattern): harmless if locale missing,
 # makes [[ =~ ]], wc -m and case patterns UTF-8 correct; byte fallback remains.
 export LANG=en_US.UTF-8 2>/dev/null || true

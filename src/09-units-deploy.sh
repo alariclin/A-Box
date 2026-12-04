@@ -2113,9 +2113,29 @@ _xrc_publish_desired_config() {
     return 0
 }
 
-# _remove_inbounds_from_config CORE TAG...   |   CORE --all
+# _remove_inbounds_from_config CORE TAG...
+# Every argument after CORE is a literal inbound tag: there is no bulk
+# sentinel in this function. Audit 20261203 U09-01 renamed the old
+# '--all' sentinel to '--delete-all-inbounds', but a real inbound can
+# be tagged '--delete-all-inbounds' too, so deleting that tag by name
+# still bulk-deleted every non-api inbound. The bulk operation now
+# lives in _remove_all_inbounds_from_config (below), which calls the
+# shared implementation with bulk mode instead of a tag string.
 _remove_inbounds_from_config() {
-    local core="$1"; shift
+    _remove_inbounds_from_config_impl "$1" 0 "${@:2}"
+}
+
+# _remove_all_inbounds_from_config CORE
+# Clear-all: keep the internal "api" inbound, drop every other
+# inbound. The only bulk caller (the wipe path). Bulk mode is selected
+# by the function name, never by a tag string, so no tag can collide
+# with it.
+_remove_all_inbounds_from_config() {
+    _remove_inbounds_from_config_impl "$1" 1
+}
+
+_remove_inbounds_from_config_impl() {
+    local core="$1" _bulk="$2"; shift 2
     local info='' cfg='' bin='' svc='' bak='' tmp_cfg='' tags_json='' filter='' route_filter='' routes_before=0 routes_after=0 src_cfg=''
     info=$(_protocol_cfg_of "$core") || return 1
     IFS='|' read -r cfg bin svc <<< "$info"
@@ -2132,7 +2152,8 @@ _remove_inbounds_from_config() {
     # uses. Prepare backup + stripped input BEFORE reading tags,
     # so all three jq reads share one input snapshot; the live
     # file is never rewritten before the new config validates.
-    [[ "${1:-}" == '--all' || $# -ge 1 ]] || return 1
+    # In tag mode at least one tag is required; bulk mode takes none.
+    if (( _bulk == 0 )); then [[ $# -ge 1 ]] || return 1; fi
     bak=$(mktemp /tmp/A-Box-rm-bak.XXXXXX) || return 1
     cp -f -- "$cfg" "$bak" || { rm -f "$bak"; return 1; }
     src_cfg=$(mktemp /tmp/A-Box-rm-cfg.XXXXXX) || { rm -f "$bak"; return 1; }
@@ -2146,7 +2167,7 @@ _remove_inbounds_from_config() {
         rm -f "$src_cfg" "$tmp_cfg" "$bak"; rm -rf -- "$_rm_cfg_d"
         return 1
     fi
-    if [[ "${1:-}" == '--all' ]]; then
+    if (( _bulk == 1 )); then
         # Clear-all keeps the internal "api" inbound (traffic-stats
         # infrastructure, not a node protocol) and drops everything else.
         filter='.inbounds |= map(select(.tag == "api"))'
@@ -3478,14 +3499,24 @@ _hy2hop_ipt_chain_status() {
         [[ -z "$_line" ]] && continue
         [[ "$_line" == "$_expected_target" ]] || { printf 'mismatch\n'; return 0; }
     done <<< "$_chain_rules"
+    # Audit 20261203 U09-04: a chain whose present jumps are a strict
+    # subset of the expected jumps (and whose rules are all expected)
+    # is the residue of an interrupted delete, not foreign content.
+    # It used to classify as `mismatch`, which made cleanup refuse
+    # it forever -- the residue could never be removed by retrying
+    # the same operation. Report it as `partial` (cleanable); only
+    # a jump outside the expected set is `mismatch`.
+    local _jumps_full=1 _jumps_foreign=0
     while IFS= read -r _exp || [[ -n "$_exp" ]]; do
         [[ -z "$_exp" ]] && continue
-        grep -Fxq -- "$_exp" <<< "$_jumps" || { printf 'mismatch\n'; return 0; }
+        grep -Fxq -- "$_exp" <<< "$_jumps" || _jumps_full=0
     done <<< "$_expected_jumps"
     while IFS= read -r _line || [[ -n "$_line" ]]; do
         [[ -z "$_line" ]] && continue
-        grep -Fxq -- "$_line" <<< "$_expected_jumps" || { printf 'mismatch\n'; return 0; }
+        grep -Fxq -- "$_line" <<< "$_expected_jumps" || _jumps_foreign=1
     done <<< "$_jumps"
+    if (( _jumps_foreign == 1 )); then printf 'mismatch\n'; return 0; fi
+    if (( _jumps_full == 0 )); then printf 'partial\n'; return 0; fi
     printf 'match\n'; return 0
 }
 
@@ -3578,7 +3609,7 @@ _hy2hop_ipt_restore_flush_delete() {
 # failed on the still-referenced chain). rc 0 = chain + jumps gone
 # (verified by re-listing), 1 = failed (a jump or the chain remains).
 _hy2hop_ipt_delete_chain() {
-    local _bin="$1" _chain="$2" _listing='' _line='' _n=0
+    local _bin="$1" _chain="$2" _listing='' _line='' _n=0 _skip_lines='' _del_failed=0
     local -a _argv=()
     while (( _n < 128 )); do
         _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
@@ -3596,13 +3627,34 @@ _hy2hop_ipt_delete_chain() {
         # the whitespace split below cannot tell it from a real jump.
         # A genuine -j jump is always a bare token in `iptables -S`
         # output, never quoted, so no true jump is hidden by this.
-        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" '{ if ($1 != "-A") next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
+        # Audit 20261203 G6-2 (re-review): _skip_line held only the most
+        # recent failed -D, so two failing jumps alternated until the
+        # 128 cap and a third, deletable jump was never attempted.
+        # Accumulate EVERY failed line (newline-separated) and skip
+        # any of them via an awk map built in BEGIN.
+        _line=$(printf '%s\n' "$_listing" | awk -v ch="$_chain" -v skip="$_skip_lines" 'BEGIN { if (skip != "") { _n=split(skip, _s, "\n"); for (_i=1; _i<=_n; _i++) if (_s[_i] != "") _skipped[_s[_i]]=1 } } { if ($1 != "-A") next; if (($0) in _skipped) next; line=$0; gsub(/"([^"\\]|\\.)*"/, "", line); n=split(line, _f); for (i=2; i<=n; i++) if (_f[i] == "-j" && _f[i+1] == ch) { print; exit } }')
         [[ -n "$_line" ]] || break
         _line="${_line#-A }"
         read -r -a _argv <<< "$_line" || return 1
-        _iptables_do "$_bin" -t nat -D "${_argv[@]}" >/dev/null 2>&1 || return 1
+        # Audit 20261203 U09-04: one failed -D used to abort the whole
+        # delete, leaving a half-deleted chain the classifier then
+        # called `mismatch` (see _hy2hop_ipt_chain_status `partial`).
+        # Skip the failed jump and keep deleting the rest; the
+        # reference guard below still refuses the flush while any
+        # jump remains, and the caller re-verifies absence, so a
+        # persistent failure still ends in rc 1 with the residue
+        # reported -- but a transient failure no longer wedges the
+        # chain, and a retry can finish the job.
+        if ! _iptables_do "$_bin" -t nat -D "${_argv[@]}" >/dev/null 2>&1; then
+            if [[ -n "$_skip_lines" ]]; then _skip_lines+=$'\n'; fi
+            _skip_lines+="-A $_line"
+            _del_failed=1
+        fi
         _n=$(( _n + 1 ))
     done
+    # A jump whose -D failed is still present: the reference guard
+    # below refuses the flush, so the residue is reported, not lost.
+    (( _del_failed == 0 )) || msg "${YELLOW}[!] A hop jump deletion failed for ${_bin} chain ${_chain}; the remaining jumps are left for the reference guard to judge.${NC}" >&2
     _listing=$(_iptables_q "$_bin" -t nat -S 2>/dev/null) || return 1
     # Audit 20261201 G6-8: the reference guard must recognise -g and
     # --goto as well as -j. Any remaining jump of any form means the
@@ -4396,7 +4448,7 @@ _hy2hop_cleanup_identity() {
         fi
         case "$_status" in
             absent) : ;;
-            match|empty|dangling)
+            match|empty|dangling|partial)
                 _hy2hop_ipt_delete_chain "$_bin" "$_chain" || { msg "${YELLOW}[!] Failed to delete ${_bin} hop chain ${_chain} (jumps or chain remain).${NC}"; _failed=1; }
                 ;;
             mismatch)
@@ -4478,8 +4530,9 @@ _remove_hy2_official_hop_rules_locked() {
     local _st='' _mp='' _orc=0 _suspects='' _s='' _own_tbl='' _own_chain=''
     local _live_state='' _hist_out='' _hist_rc=0 _pend_out='' _pend_rc=0
     local _listen='' _v1=0 _txid='' _pre='' _abs_rc=0 _i=0
+    local _pend_pre='' _pend_listen='' _pend_txid=''
     local -a _hist_listens=() _ident_listens=() _ident_v1=()
-    local -A _ident_seen=() _ident_ok=() _hist_seen=()
+    local -A _ident_seen=() _ident_ok=() _hist_seen=() _pend_pre_by_listen=()
     # 0. Preconditions: stopped + no residual process. (The caller
     # _remove_hy2_official already verified; the prune path only
     # stop()s, so this guard is load-bearing there. A missing unit
@@ -4536,6 +4589,24 @@ _remove_hy2_official_hop_rules_locked() {
         msg "${YELLOW}[!] Hysteria service is stopped, but official hop NAT rule cleanup did not complete.${NC}"
         return 1
     fi
+    # Audit 20261203 U09-03: a pending row's premask is the only
+    # record that some of the listen's objects pre-existed the pending
+    # deployment. The old code ran the live/history cleanup in step 2
+    # and dropped the pending row in step 3 without ever consulting
+    # the premask, so pre-existing objects were deleted and the
+    # evidence dropped. Index every pending premask BEFORE any
+    # deletion; an identity with a non-0000 premask is never cleaned
+    # here and its row is kept (fail-closed for manual review).
+    if [[ -n "$_pend_out" ]]; then
+        while IFS=$'\t' read -r _pend_listen _pend_txid _pend_pre || [[ -n "$_pend_listen" ]]; do
+            [[ -n "$_pend_listen" && -n "$_pend_pre" ]] || continue
+            if [[ "$_pend_pre" != '0000' ]]; then
+                _pend_pre_by_listen["$_pend_listen"]="$_pend_pre"
+            elif [[ -z "${_pend_pre_by_listen[$_pend_listen]:-}" ]]; then
+                _pend_pre_by_listen["$_pend_listen"]='0000'
+            fi
+        done <<< "$_pend_out"
+    fi
     if [[ "$_live_state" == 'hop' ]]; then
         _ident_listens+=("$_HY2HOP_LIVE_LISTEN"); _ident_v1+=(0)
         _ident_seen["$_HY2HOP_LIVE_LISTEN"]=1
@@ -4562,6 +4633,16 @@ _remove_hy2_official_hop_rules_locked() {
     # identity keeps its row, so the next run can retry it).
     for ((_i = 0; _i < ${#_ident_listens[@]}; _i++)); do
         _listen="${_ident_listens[$_i]}"; _v1="${_ident_v1[$_i]}"
+        # U09-03 (continued): a pending row with premask != 0000
+        # proves some objects of this listen pre-existed the pending
+        # deployment, so they are not this deployment's to delete.
+        # Skip the cleanup, keep the row, fail closed.
+        if [[ -n "${_pend_pre_by_listen[$_listen]:-}" && "${_pend_pre_by_listen[$_listen]}" != '0000' ]]; then
+            msg "${YELLOW}[!] Refusing to clean hop identity ${_listen}: a pending row records pre-existing objects (premask ${_pend_pre_by_listen[$_listen]}); left in place for manual review.${NC}"
+            _ident_ok["$_listen"]=0
+            _failed=1
+            continue
+        fi
         if (( _v1 == 1 )); then
             msg "$(tprintf hy2hop_history_cleaning "$_listen")"
         fi
@@ -4585,6 +4666,16 @@ _remove_hy2_official_hop_rules_locked() {
         while IFS=$'\t' read -r _listen _txid _pre || [[ -n "$_listen" ]]; do
             [[ -n "$_listen" ]] || continue
             if [[ -n "${_ident_seen[$_listen]:-}" ]]; then
+                # U09-03 (continued): even for an identity verified
+                # clean above, a non-0000 premask means the deleted
+                # objects may have pre-existed -- the pending row is
+                # the only record, so keep it and fail closed rather
+                # than dropping the evidence.
+                if [[ -n "${_pend_pre_by_listen[$_listen]:-}" && "${_pend_pre_by_listen[$_listen]}" != '0000' ]]; then
+                    msg "${YELLOW}[!] Keeping pending row for ${_listen}: its premask (${_pend_pre_by_listen[$_listen]}) records pre-existing objects; manual review needed.${NC}"
+                    _failed=1
+                    continue
+                fi
                 if [[ "${_ident_ok[$_listen]:-0}" == '1' ]]; then
                     _hy2hop_pending_drop_unlocked "$_listen" || _failed=1
                 fi
@@ -5567,7 +5658,7 @@ force_stop_owned_openrc() {
 }
 
 core_family_unit_registered() {
-    local srv="$1" u mf line t f p h rest _notabs TAB=$'\t'
+    local srv="$1" u mf line t f p h rest _notabs TAB=$'\t' _live_h=''
     u=$(managed_unit_path "$srv") || return 1
     mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
     [[ -f "$mf" && ! -L "$mf" ]] || return 1
@@ -5580,7 +5671,26 @@ core_family_unit_registered() {
         [[ "$(( ${#line} - ${#_notabs} ))" -eq 3 ]] || return 1
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
-        if [[ "$t" == F && "$f" == "$srv" && "$p" == "$u" ]]; then return 0; fi
+        if [[ "$t" == F && "$f" == "$srv" && "$p" == "$u" ]]; then
+            # Audit 20261203 U09-02: the recorded 4th column IS the
+            # sha256 of the unit file at registration time
+            # (_manifest_rows_valid requires ^[0-9a-f]{64}$), but no
+            # consumer ever compared it: a foreign unit that replaced
+            # the marked A-Box unit at the same path still counted as
+            # "registered", and stop_owned then stopped+disabled it.
+            # Compare the live file hash; a mismatch, an unreadable
+            # file or a missing sha256sum all refuse (fail-closed).
+            # (A08-16 marker check kept as well: the header comment
+            # requires both the marker AND the hash match. The inner
+            # 'local _live_h' from the B side is dropped: _live_h is
+            # already declared in the function header.)
+            [[ -f "$u" && ! -L "$u" ]] || return 1
+            grep -Fxq '# Managed by A-Box' "$u" 2>/dev/null || return 1
+            command -v sha256sum >/dev/null 2>&1 || return 1
+            _live_h=$(sha256sum -- "$u" 2>/dev/null | awk '{print $1}') || return 1
+            [[ -n "$_live_h" && "$_live_h" == "$h" ]] || return 1
+            return 0
+        fi
     done < "$mf"
     return 1
 }
@@ -5937,7 +6047,7 @@ clear_all_protocols() {
         # the stripped config is deleted; recycled later (wipe_ok only).
         removed_inbound_ports "$_tags_stripped" "${all_tags[@]}" 2>/dev/null >> "$_freed_tmp" || true
         rm -f "$_tags_tmp" "$_tags_stripped"
-        if ! _remove_inbounds_from_config "$core" --all; then
+        if ! _remove_all_inbounds_from_config "$core"; then
             msg "${YELLOW}[!] ${core}: $(tr_msg cl_fail)${NC}"
             wipe_ok=0
             continue
@@ -6092,7 +6202,7 @@ clear_all_protocols() {
         # must not lose its WARP routing).
         if (( wipe_ok == 1 )); then
             # L6-NEW-01: WARP routing state + live residue survive a
-            # clear-all: _remove_inbounds_from_config only strips
+            # clear-all: _remove_all_inbounds_from_config only strips
             # rules referencing removed inbounds, and nothing else
             # in this function touches the routing state or the
             # warp-out endpoint, so a cleared stack kept a live

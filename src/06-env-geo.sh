@@ -387,6 +387,14 @@ EOF_F2B_SAMPLE
         # back to totals.
         matched_lines=$(awk '/Matched line[(]s[)]:/ { m = 1; next } m && /^[|]  / { sub(/^[|]  /, ""); print; next } m { m = 0 }' <<< "$out")
         grep -Fq -e '203.0.113.7' -e '2001:db8::7' -e '198.51.100.9' -e '198.51.100.8' <<< "$matched_lines" || { printf '%s\n' "$out" >&2; printf '%s\n' "${RED}[!] Fail2Ban must match a representative failure log and leave a benign log unmatched.${NC}" >&2; return 1; }
+        # NEW-09 (20261203): the disjunction above passes on the +0000
+        # line alone. Require the -0800 sing-box line (203.0.113.12) --
+        # matching it proves its date was detected, which the whole-
+        # sample date-hit count never showed -- and the Xray failure
+        # line (203.0.113.8), so the second log format is matched too.
+        for _f2b_req in '203.0.113.12' '203.0.113.8'; do
+            grep -Fq -- "$_f2b_req" <<< "$matched_lines" || { printf '%s\n' "$out" >&2; printf '%s\n' "${RED}[!] Fail2Ban must match the -0800 sing-box line and the Xray failure line, not only the +0000 line.${NC}" >&2; return 1; }
+        done
         # NOTE: if-form, not "grep && { ...; return 1; }": as the block's last
         # statement the && form would leak grep's failing status (1)
         # as the function's return code exactly when the check PASSES.
@@ -1345,7 +1353,7 @@ _xrc_stop_xray() {
 # as covering. .env is parsed, never sourced.
 _xrc_config_has_expected_data_inbound() {
     local cfg="$1" envf="${ABOX_ENV:-/etc/ddr/.env}"
-    local _var _val _ports _p _e _found _enc_flag=''
+    local _var _val _ports _p _e _found _enc_flag='' _unparseable=0
     local -a _expected=() _live_ports=()
     # 04a-M2: a dangling symlink must reach the symlink ban below (rc 2,
     # unverifiable), never the missing-file early return (rc 0, covered):
@@ -1353,11 +1361,18 @@ _xrc_config_has_expected_data_inbound() {
     [[ -e "$envf" || -L "$envf" ]] || return 0
     [[ -f "$envf" && ! -L "$envf" && -r "$envf" ]] || return 2
     for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-        _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-        [[ "$_val" =~ ^[0-9]+$ ]] || continue
-        [[ "${#_val}" -le 5 ]] || continue
-        (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-        _expected+=("$((10#$_val))")
+        # NEW-01: parse like the shell does (export prefix, trailing
+        # comment); a present-but-unparseable line is recorded, not
+        # silently dropped. An EMPTY value is the syncer's "cleared"
+        # state (same as absent): only a non-empty unparseable value
+        # makes the expected set unknown.
+        if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+            [[ -n "$_val" ]] || continue
+            [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
+            [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
+            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
+            _expected+=("$((10#$_val))")
+        fi
     done
     # G1-06 (20261201): the two VLESS native-encryption ports are real
     # listeners when ENC is enabled (07-core-deploy allowPort/jq/ready
@@ -1366,31 +1381,154 @@ _xrc_config_has_expected_data_inbound() {
     # re-enable), so gate on the flag, not on presence alone: include
     # them unless ENC is explicitly '0'. An absent flag (old/minimal
     # .env) keeps the old presence-based behaviour.
-    _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    _enc_flag=$(_xrc_env_port_value "$envf" VLESS_ENC 2>/dev/null || true)
     if [[ "$_enc_flag" != '0' ]]; then
         for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-            _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-            [[ "$_val" =~ ^[0-9]+$ ]] || continue
-            [[ "${#_val}" -le 5 ]] || continue
-            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-            _expected+=("$((10#$_val))")
+            if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                [[ -n "$_val" ]] || continue
+                [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
+                [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
+                _expected+=("$((10#$_val))")
+            fi
         done
     fi
-    (( ${#_expected[@]} )) || return 0
+    # NEW-01: an empty expected set is a vacuous pass ONLY when .env
+    # defines no port vars at all (fresh host). When a port var is
+    # present but none parsed, the expectation is unknown, not covered.
+    if (( ${#_expected[@]} == 0 )); then
+        (( _unparseable == 1 )) && return 2
+        return 0
+    fi
     command -v jq >/dev/null 2>&1 || return 2
     _ports=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
-        [[ "$_p" =~ ^[0-9]+$ ]] || continue
-        [[ "${#_p}" -le 5 ]] || continue
-        _live_ports+=("$((10#$_p))")
+        # NEW-02 / GPT-REV-02: keep number, range, and comma-list entries
+        # verbatim; the coverage test below matches them with
+        # _xrc_port_entry_covers (which rejects anything else, e.g.
+        # "env:..." ports, by returning 1).
+        [[ "$_p" =~ ^[0-9,\-]+$ ]] || continue
+        _live_ports+=("$_p")
     done <<< "$_ports"
     for _e in "${_expected[@]}"; do
         _found=0
         for _p in "${_live_ports[@]}"; do
-            (( 10#$_p == _e )) && { _found=1; break; }
+            _xrc_port_entry_covers "$_p" "$_e" && { _found=1; break; }
         done
         (( _found == 1 )) || return 1
     done
+    return 0
+}
+
+# NEW-01 (20261203): extract one .env port value the way the shell would
+# read it: an optional leading `export `, optional quotes, and a trailing
+# ` # comment` are all stripped. Prints the raw value; rc 0 = the var
+# line is present (the value may still be non-numeric), rc 1 = no line.
+# GPT-REV-01 (20261203): take the LAST matching assignment, not the
+# first: bash sources the file, so the last assignment wins. A file with
+# `export VLESS_PORT=443` followed by `VLESS_PORT=8443` serves 8443;
+# grep -m1 returned 443. (env_set_value only rewrites bare `KEY=` lines,
+# so an `export` line can survive alongside a later bare line.)
+_xrc_env_port_value() {
+    local _file="$1" _var="$2" _line
+    _line=$(grep -E "^(export[[:space:]]+)?${_var}=" "$_file" 2>/dev/null | tail -n 1 || true)
+    [[ -n "$_line" ]] || return 1
+    _line=${_line#*=}
+    _line=$(printf '%s' "$_line" | sed -e 's/[[:space:]]#.*$//' -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    printf '%s\n' "$_line"
+    return 0
+}
+
+# NEW-02 (20261203): a live port entry may be a single number or a
+# "lo-hi" range string (same shape the monitor's config_has_inbound_port
+# already handles). rc 0 = the entry covers port $2.
+# GPT-REV-02 (20261203): Xray also accepts comma-segmented port lists
+# ("11,13,15-17", per the official inbound docs). Split on commas and
+# test each segment; a segment that is neither a number nor a range
+# covers nothing.
+_xrc_port_entry_covers() {
+    local _entry="$1" _want="$2" _lo _hi _seg _rest
+    [[ "$_want" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$_entry" == *,* ]]; then
+        _rest="$_entry"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            _xrc_port_entry_covers "$_seg" "$_want" && return 0
+        done
+        return 1
+    fi
+    if [[ "$_entry" =~ ^[0-9]+$ ]]; then
+        [[ "${#_entry}" -le 5 ]] || return 1
+        (( 10#$_entry >= 1 && 10#$_entry <= 65535 && 10#$_entry == 10#$_want )) && return 0 || return 1
+    fi
+    if [[ "$_entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+        (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 1
+        (( 10#$_lo <= 10#$_want && 10#$_want <= 10#$_hi )) && return 0 || return 1
+    fi
+    return 1
+}
+
+# Q2-4 (GPT assembly review, 20261203): enumerate the numeric members
+# of a live port entry (single number, "lo-hi" range, or comma list --
+# the same shapes _xrc_port_entry_covers handles). One port per line.
+# Ranges wider than 1024 ports are skipped: a >1024 span is not a
+# plausible ENC port and expanding it would flood the caller with
+# thousands of firewall calls. A segment that is neither a number nor
+# a range contributes nothing.
+_xrc_port_entry_members() {
+    local _entry="$1" _lo _hi _seg _rest _p
+    if [[ "$_entry" == *,* ]]; then
+        _rest="$_entry"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            _xrc_port_entry_members "$_seg"
+        done
+        return 0
+    fi
+    if [[ "$_entry" =~ ^[0-9]+$ ]]; then
+        [[ "${#_entry}" -le 5 ]] || return 0
+        (( 10#$_entry >= 1 && 10#$_entry <= 65535 )) || return 0
+        printf '%s\n' "$((10#$_entry))"
+        return 0
+    fi
+    if [[ "$_entry" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+        (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 0
+        (( 10#$_hi - 10#$_lo <= 1024 )) || return 0
+        for ((_p = 10#$_lo; _p <= 10#$_hi; _p++)); do
+            printf '%s\n' "$_p"
+        done
+        return 0
+    fi
+    return 0
+}
+
+# NEW-03 (20261203): inbound identity (tag + protocol + client ids) of a
+# config file, one TSV line per inbound per client, sorted. Prints
+# nothing and returns 1 when the file does not parse.
+# GPT-REV-03 (20261203): propagate a parse failure instead of masking it
+# behind `sort -u` (which succeeds on empty input). A malformed config
+# must report failure so the caller keeps the port-only verdict instead
+# of comparing against an empty identity set and rejecting a usable
+# staged config.
+_xrc_inbound_identities() {
+    local _cfg="$1" _out=''
+    command -v jq >/dev/null 2>&1 || return 1
+    _out=$(set -o pipefail; jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | [.tag, (.protocol // ""), ((.settings.clients[]? | (.id // .password // "")) | tostring)] | @tsv' 2>/dev/null | sort -u) || return 1
+    [[ -n "$_out" ]] && printf '%s\n' "$_out"
     return 0
 }
 
@@ -1413,37 +1551,43 @@ _xrc_restore_divergence_check() {
     command -v jq >/dev/null 2>&1 || return 2
     if [[ -f "$_envf" && ! -L "$_envf" && -r "$_envf" ]]; then
         for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-            _val=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-            [[ "$_val" =~ ^[0-9]+$ ]] || continue
-            [[ "${#_val}" -le 5 ]] || continue
-            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-            _expected+=("$((10#$_val))")
-        done
-        # G1-06 (20261201): ENC ports are expected listeners when ENC
-        # is enabled; see _xrc_config_has_expected_data_inbound for
-        # why the gate is "flag != '0'" and not presence alone.
-        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-        if [[ "$_enc_flag" != '0' ]]; then
-            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-                _val=$(sed -n "s/^${_var}=//p" "$_envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+            # NEW-01/02: same shell-faithful parse and range handling as
+            # _xrc_config_has_expected_data_inbound.
+            if _val=$(_xrc_env_port_value "$_envf" "$_var"); then
                 [[ "$_val" =~ ^[0-9]+$ ]] || continue
                 [[ "${#_val}" -le 5 ]] || continue
                 (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
                 _expected+=("$((10#$_val))")
+            fi
+        done
+        # G1-06 (20261201): ENC ports are expected listeners when ENC
+        # is enabled; see _xrc_config_has_expected_data_inbound for
+        # why the gate is "flag != '0'" and not presence alone.
+        _enc_flag=$(_xrc_env_port_value "$_envf" VLESS_ENC 2>/dev/null || true)
+        if [[ "$_enc_flag" != '0' ]]; then
+            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+                if _val=$(_xrc_env_port_value "$_envf" "$_var"); then
+                    [[ "$_val" =~ ^[0-9]+$ ]] || continue
+                    [[ "${#_val}" -le 5 ]] || continue
+                    (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
+                    _expected+=("$((10#$_val))")
+                fi
             done
         fi
     fi
     _ports=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
-        [[ "$_p" =~ ^[0-9]+$ ]] || continue
-        [[ "${#_p}" -le 5 ]] || continue
-        _live_ports+=("$((10#$_p))")
+        # NEW-02 / GPT-REV-02: keep number, range, and comma-list entries
+        # verbatim; _xrc_port_entry_covers decides coverage (and rejects
+        # anything else, e.g. "env:..." ports, by returning 1).
+        [[ "$_p" =~ ^[0-9,\-]+$ ]] || continue
+        _live_ports+=("$_p")
     done <<< "$_ports"
     if (( ${#_expected[@]} )); then
         for _e in "${_expected[@]}"; do
             _found=0
             for _p in "${_live_ports[@]}"; do
-                (( 10#$_p == _e )) && { _found=1; break; }
+                _xrc_port_entry_covers "$_p" "$_e" && { _found=1; break; }
             done
             (( _found == 1 )) || _missing+="expected-port:${_e} "
         done
@@ -1494,7 +1638,8 @@ _xrc_cleanup_todo_pending() {
 # rc 0 = staged and usable, 1 = not usable (any reason).
 _xrc_desired_config_usable() {
     local dest="$1" src='' _sz='' _mode='' _test_rc=0
-    local _expected='' _have='' _var='' _val='' _enc_flag=''
+    local _expected='' _have='' _have_raw='' _var='' _val='' _enc_flag='' _unparseable=0
+    local _live_cfg='' _want_ident='' _live_ident='' _hp='' _lo='' _hi='' _pp='' _rest='' _seg=''
     local bin="${XRAY_BIN:-/usr/local/bin/xray}"
     local envf="${ABOX_ENV:-/etc/ddr/.env}"
     [[ -n "$dest" ]] || return 1
@@ -1518,35 +1663,98 @@ _xrc_desired_config_usable() {
     fi
     (( _test_rc == 0 )) || return 1
     # Expected set: same var list and parsing as
-    # _xrc_config_has_expected_data_inbound.
+    # _xrc_config_has_expected_data_inbound (NEW-01 shell-faithful parse).
     if [[ -f "$envf" && ! -L "$envf" && -r "$envf" ]]; then
         for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-            _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-            [[ "$_val" =~ ^[0-9]+$ ]] || continue
-            [[ "${#_val}" -le 5 ]] || continue
-            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-            _expected+="$((10#$_val))"$'\n'
+            if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                # An empty value is the syncer's "cleared" state (same
+                # as absent); only a non-empty unparseable value makes
+                # the expected set unknown.
+                [[ -n "$_val" ]] || continue
+                [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
+                [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
+                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
+                _expected+="$((10#$_val))"$'\n'
+            fi
         done
         # G1-06 (20261201): ENC ports are expected listeners when ENC
         # is enabled; see _xrc_config_has_expected_data_inbound for
         # why the gate is "flag != '0'" and not presence alone.
-        _enc_flag=$(sed -n "s/^VLESS_ENC=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _enc_flag=$(_xrc_env_port_value "$envf" VLESS_ENC 2>/dev/null || true)
         if [[ "$_enc_flag" != '0' ]]; then
             for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-                _val=$(sed -n "s/^${_var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-                [[ "$_val" =~ ^[0-9]+$ ]] || continue
-                [[ "${#_val}" -le 5 ]] || continue
-                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-                _expected+="$((10#$_val))"$'\n'
+                if _val=$(_xrc_env_port_value "$envf" "$_var"); then
+                    [[ -n "$_val" ]] || continue
+                    [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
+                    [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
+                    (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
+                    _expected+="$((10#$_val))"$'\n'
+                fi
             done
         fi
     fi
-    # Only numeric ports count (a string port is invalid xray input
-    # and the offline test above already rejected such a file).
-    _have=$(jsonc_strip_comments "$dest" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty | select(type == "number")' 2>/dev/null) || return 1
+    # NEW-01: a port var that is present but unparseable makes the
+    # expected set unknown; a stale file must not be adopted on a guess.
+    (( _unparseable == 0 )) || return 1
+    # NEW-02 / GPT-REV-02: a string port may be a "lo-hi" range or a
+    # comma-segmented list ("11,13,15-17", per the official inbound
+    # docs). Extract the raw port value and expand every segment below;
+    # a segment that is neither a number nor a range (e.g. "env:...") is
+    # unrepresentable, so the file is not usable. (Dropping such a
+    # segment with `else empty` would undercount the staged port set and
+    # let a file with extra listeners pass the equality check.)
+    _have_raw=$(jsonc_strip_comments "$dest" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty | if type == "number" then tostring elif type == "string" then . else empty end' 2>/dev/null) || return 1
+    _have=''
+    while IFS= read -r _hp; do
+        [[ -n "$_hp" ]] || continue
+        _rest="$_hp"
+        while [[ -n "$_rest" ]]; do
+            if [[ "$_rest" == *,* ]]; then
+                _seg=${_rest%%,*}
+                _rest=${_rest#*,}
+            else
+                _seg="$_rest"
+                _rest=''
+            fi
+            if [[ "$_seg" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                _lo=${BASH_REMATCH[1]}; _hi=${BASH_REMATCH[2]}
+                (( 10#$_lo >= 1 && 10#$_hi <= 65535 && 10#$_lo <= 10#$_hi )) || return 1
+                (( 10#$_hi - 10#$_lo <= 4096 )) || return 1
+                for (( _pp=10#$_lo; _pp<=10#$_hi; _pp++ )); do _have+="${_pp}"$'\n'; done
+            elif [[ "$_seg" =~ ^[0-9]+$ ]]; then
+                [[ "${#_seg}" -le 5 ]] || return 1
+                (( 10#$_seg >= 1 && 10#$_seg <= 65535 )) || return 1
+                _have+="$_seg"$'\n'
+            else
+                # Unrepresentable port form (e.g. "env:..."): cannot prove
+                # the port set equals the expected set.
+                return 1
+            fi
+        done
+    done <<< "$_have_raw"
     _expected=$(printf '%s' "$_expected" | sort -n -u | tr '\n' ' ' || true)
     _have=$(printf '%s' "$_have" | sort -n -u | tr '\n' ' ' || true)
     [[ "$_expected" == "$_have" ]] || return 1
+    # NEW-03: ports alone do not prove the file belongs to this
+    # deployment: deleting one user from a shared inbound leaves the
+    # port set unchanged, so a stale desired file would still pass the
+    # equality above and resurrect the deleted credential (desired is
+    # tried before historical backups). Compare inbound identity
+    # (tag + protocol + client ids) against the live config when it
+    # parses; an unparsable live config keeps the port-only verdict.
+    _live_cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}"
+    if [[ -f "$_live_cfg" && ! -L "$_live_cfg" && -r "$_live_cfg" ]]; then
+        # GPT-REV-03: compare identities only when BOTH extractions
+        # succeed. A malformed live config (extraction failure) keeps
+        # the port-only verdict; comparing a valid staged identity set
+        # against an empty (unparseable) live set would reject a usable
+        # staged config.
+        if _want_ident=$(_xrc_inbound_identities "$dest" 2>/dev/null) && _live_ident=$(_xrc_inbound_identities "$_live_cfg" 2>/dev/null); then
+            if [[ -n "$_want_ident" || -n "$_live_ident" ]]; then
+                [[ "$_want_ident" == "$_live_ident" ]] || return 1
+            fi
+        fi
+    fi
     return 0
 }
 
@@ -1614,8 +1822,16 @@ xray_config_autorecover() {
         # failure and never latches. This path never appends a marker
         # record, so it cannot refresh the latch.
         now=$(date +%s)
-        if [[ -f "$marker" && ! -L "$marker" ]] && _latched=$(awk -v n="$now" '$1 == "failed" && ($4 == "restart-failed" || $4 == "restore-perm-failed") && ($3 <= n) && (n - $3) < 3600 { print "latched"; exit }' "$marker" 2>/dev/null || true) && [[ "$_latched" == latched ]]; then
-            _cur_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _cur_sha=''
+        # NEW-04 (20261203): the latch must key on the CURRENT config's
+        # sha, and a later `restored` record for that sha supersedes an
+        # earlier failure. The old awk latched on ANY recent failed
+        # record, so an operator-installed new valid config was still
+        # stopped for up to 3600s after an unrelated earlier failure.
+        _cur_sha=$(sha256sum -- "$cfg" 2>/dev/null | awk '{print $1}') || _cur_sha=''
+        if [[ -f "$marker" && ! -L "$marker" ]] && _latched=$(awk -v n="$now" -v sha="$_cur_sha" '
+            $1 == "failed" && ($4 == "restart-failed" || $4 == "restore-perm-failed") && $2 == sha && ($3 <= n) && (n - $3) < 3600 { latched = 1; latched_ep = $3 }
+            $1 == "restored" && $2 == sha && ($3 <= n) && $3 >= latched_ep { latched = 0 }
+            END { if (latched) print "latched" }' "$marker" 2>/dev/null || true) && [[ "$_latched" == latched ]]; then
             [[ -n "$_cur_sha" ]] || return 2
             _xrc_stop_xray "$statusf" "$_cur_sha" "auto-recovery latch still active (earlier restart failed); manual restore required"
             _xrc_rc=$?
@@ -2340,7 +2556,15 @@ stop_ghost_owned() {
         if rc-service "$srv" status >/dev/null 2>&1; then return 1; else return 0; fi
     fi
 }
-load_state || exit 0
+# NEW-08 (20261203): a missing .env must not end the probe here: the
+# managed-unit fallback (M-20(3)) and the MANUAL_STOPPED ghost-service
+# stop below still need to run. Only an .env that exists but cannot be
+# loaded keeps the old exit-0.
+if [[ ! -e "$ENV" && ! -L "$ENV" ]]; then
+    : # no .env: continue with empty state; the fallback below resolves CORE.
+else
+    load_state || exit 0
+fi
 # M-20(3): a clear-all leaves CORE empty while an independently
 # deployed Argo (sing-box) stack keeps running; the probe used to
 # exit here before the desired-state gate, so the Argo stack was
@@ -2802,6 +3026,24 @@ fi
 # of clearing the count on a live process.
 if [[ "${failed_kind:-}" == socket ]]; then
     if service_active_owned "$failed_srv"; then
+        # NEW-07 (20261203): failed_port/failed_proto were captured
+        # before the runtime guard; a deploy that replaced the listener
+        # since (port change) leaves the old socket retired, and
+        # re-testing it would restart a healthy service. Re-read the
+        # desired state and re-derive the current port set for this
+        # service/proto; a retired port is a stale failure, not a live
+        # fault, so the count is cleared instead of restarting.
+        load_state 2>/dev/null || true
+        _recheck_ports=''
+        case "${failed_proto:-}" in
+            tcp) _recheck_ports="${VLESS_PORT:-} ${XHTTP_PORT:-} ${SS_PORT:-} ${SOCKS_PORT:-}" ;;
+            udp) _recheck_ports="${SS_PORT:-} ${HY2_MONITOR_PORT:-}" ;;
+        esac
+        _recheck_stale=1
+        for _rp in $_recheck_ports; do
+            [[ -n "$_rp" && "$_rp" == "${failed_port:-}" ]] && _recheck_stale=0
+        done
+        if (( _recheck_stale == 1 )); then printf '0 %s\n' "$now" > "$STATE"; exit 0; fi
         socket_owned_by_pid "${failed_proto:-}" "${failed_port:-}" "${SERVICE_PID:-}"
         _rsock_rc=$?
         case "$_rsock_rc" in
@@ -2989,7 +3231,14 @@ update_geo_ownership() {
     python3 -I - "$ABOX_CORE_OWNERSHIP" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
 import hashlib, os, stat, sys, tempfile
 manifest, *targets = sys.argv[1:]
-st = os.lstat(manifest)
+try:
+    st = os.lstat(manifest)
+except FileNotFoundError:
+    # NEW-11 (20261203): a missing manifest means there are no geo rows
+    # to refresh (staging records had_manifest=0 and the restore path
+    # invalidates the rows). The file replacement already succeeded;
+    # failing here rolled the good update back and restarted xray twice.
+    raise SystemExit(0)
 if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or st.st_gid != 0 or st.st_mode & 0o077 or st.st_size > 4*1024*1024:
     raise SystemExit(1)
 rows = []
@@ -3276,10 +3525,18 @@ restore_geo_transaction() {
                 [[ -f "$txn/$name.old" && ! -L "$txn/$name.old" ]] || _pre_ok=0
                 [[ ( ! -e "$base/$name.dat" || -f "$base/$name.dat" ) && ! -L "$base/$name.dat" ]] || _pre_ok=0
                 ;;
-            0) : ;;
+            0)
+                # NEW-12 (20261203): the restore branch does `rm -f` on
+                # the live target, which fails on a real directory --
+                # after the first database already landed. Refuse up
+                # front so the preflight, not the mid-restore failure,
+                # decides. (A symlink is fine: rm -f removes the link.)
+                [[ ! -d "$base/$name.dat" || -L "$base/$name.dat" ]] || _pre_ok=0
+                ;;
             2)
                 link_target=$(cat "$txn/$name.link" 2>/dev/null) || { _pre_ok=0; continue; }
                 [[ -n "$link_target" ]] || _pre_ok=0
+                [[ ! -d "$base/$name.dat" || -L "$base/$name.dat" ]] || _pre_ok=0
                 ;;
             *) _pre_ok=0 ;;
         esac
@@ -3601,13 +3858,18 @@ stage_ip=$(mktemp "$GEO_DIR/.geoip.A-Box-new.XXXXXX") || { restore_geo_transacti
 stage_site=$(mktemp "$GEO_DIR/.geosite.A-Box-new.XXXXXX") || { rm -f "$stage_ip"; restore_geo_transaction || true; exit 1; }
 install -m 644 "$tmpdir/geoip.dat" "$stage_ip" || { rm -f "$stage_ip" "$stage_site"; restore_geo_transaction || true; exit 1; }
 install -m 644 "$tmpdir/geosite.dat" "$stage_site" || { rm -f "$stage_ip" "$stage_site"; restore_geo_transaction || true; exit 1; }
-# 04b-01: refuse a directory (or symlink) target before moving, mirroring
+# 04b-01: refuse a directory target before moving, mirroring
 # the R16-F07-04 guard in restore_geo_transaction: without -T, mv drops
 # the staged file inside the directory and reports success, while the
 # target path itself stays a directory.
-[[ ( ! -e "$GEO_DIR/geoip.dat" || -f "$GEO_DIR/geoip.dat" ) && ! -L "$GEO_DIR/geoip.dat" ]] || { rm -f "$stage_ip" "$stage_site"; restore_geo_transaction || true; exit 1; }
+# NEW-10 (20261203): a live symlink is NOT refused here. Staging records
+# it as had=2 and the transaction restores the link, so refusing it made
+# every update fail whenever a database was linked. `-f` follows the
+# link, so a symlink to a regular file passes while a symlink to a
+# directory (and a real directory) is still refused.
+[[ ! -e "$GEO_DIR/geoip.dat" || -f "$GEO_DIR/geoip.dat" ]] || { rm -f "$stage_ip" "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; restore_geo_transaction || true; exit 1; }
-[[ ( ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ) && ! -L "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
+[[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
 if is_systemd; then

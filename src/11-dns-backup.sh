@@ -6563,6 +6563,9 @@ HY_ACME=HY_DIR + '/acme'
 XRAY_DIR='root/usr/local/etc/xray'
 XRAY_CFG='root/usr/local/etc/xray/config.json'
 XL_DIR='root/etc/ddr/xray-latest'
+# FIX2 (20261204): auto-recovery desired-state copy of the live xray
+# config, under $ABOX_DIR (REQ_ROOT), not under the xray config dir.
+DDR_XRAY_DESIRED=REQ_ROOT + '/.xray-desired-config.json'
 sb_gid=None
 hy_uid=None
 hy_gid=None
@@ -6597,6 +6600,7 @@ for m in tf:
     in_xray = n == XRAY_DIR or n.startswith(XRAY_DIR + '/')
     in_xray_cfg = (n == XRAY_CFG)
     in_xl = n == XL_DIR or n.startswith(XL_DIR + '/')
+    in_ddr_xray_desired = (n == DDR_XRAY_DESIRED)
     if in_xray_cfg:
         # Boundary 1: Xray config.json is root:abox-xray 0640 (gid != 0).
         # Allow non-root group with consistent gid, mode must not be group/other-writable.
@@ -6686,6 +6690,24 @@ for m in tf:
             if xl_gid is None: xl_gid=m.gid
             elif m.gid != xl_gid: raise SystemExit(1)
         if n == XL_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
+    elif in_ddr_xray_desired:
+        # FIX2 (20261204): same class as SYD-B2 E11 (in_xl above). The
+        # desired-state copy lives in $ABOX_DIR, so it fell into the
+        # catch-all else branch (gid must be 0) and every backup on a
+        # host carrying it was rejected, blocking any deploy. It is a
+        # byte copy of the live xray config, so it takes the in_xray_cfg
+        # shape (uid 0, no group/other write: 0600 passes, mode &
+        # 0o027 == 0) and shares the xray_gid tracker: a non-root gid
+        # must agree with the live config's gid. A stale copy from
+        # before an abox-xray gid change fails closed until the next
+        # publish (removal rewrite) refreshes it.
+        if m.uid != 0 or not m.isfile(): raise SystemExit(1)
+        if m.gid == 0:
+            if mode & 0o077: raise SystemExit(1)
+        else:
+            if mode & 0o027: raise SystemExit(1)
+            if xray_gid is None: xray_gid=m.gid
+            elif m.gid != xray_gid: raise SystemExit(1)
     else:
         if m.uid != 0 or m.gid != 0: raise SystemExit(1)
         if mode & 0o020: raise SystemExit(1)

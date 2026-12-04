@@ -77376,7 +77376,15 @@ _restore_abox_cron_prepare_present_scripts() {
 #     a missing helper; a block whose script cannot be prepared fails
 #     the restore instead of installing a dangling schedule. A TRAFFIC
 #     block the backup carries but the restored environment cannot run
-#     (no valid TRAFFIC_LIMIT_GB) likewise fails closed.
+#     (no valid TRAFFIC_LIMIT_GB) likewise fails closed. One deliberate
+#     exception: a GEO block whose xray is definitively not A-Box-owned
+#     after the restore (abox_owns_service rc 1, e.g. the backup tree
+#     carries no xray.service) is downgraded to 'absent' with a warning
+#     instead of failing the restore -- setup_geo_cron's own invariant
+#     is "no owned xray, no GEO block", so converging to absent is the
+#     product state, not a dangling schedule. An owns query error
+#     (rc >= 2) still fails closed, as does an owned xray whose geo
+#     helper cannot be prepared.
 #   * unknown backup (missing/invalid meta/cron.abox.txt): preserve the
 #     live blocks verbatim -- absence of evidence is not evidence of
 #     absence -- and report expected=unknown. The restore still succeeds.
@@ -77386,7 +77394,7 @@ _restore_abox_cron_prepare_present_scripts() {
 # verified (fail closed, like the old unconditional install); the
 # unknown-fidelity path returns 0 with COMPLETE=0.
 restore_abox_cron_from_backup() {
-    local _root="${1:-}" _name _expect_var _expect _line_var _line _script
+    local _root="${1:-}" _name _expect_var _expect _line_var _line _script _owns_rc=0
     [[ -n "$_root" ]] || return 1
     parse_backup_cron_expectations "$_root" || return 1
     restore_user_guard_cron_block "$_root" || return 1
@@ -77410,7 +77418,29 @@ restore_abox_cron_from_backup() {
             'installed (backup)'|'installed (default)')
                 case "$_name" in
                     PROBE) setup_health_monitor scripts-only || return 1 ;;
-                    GEO) setup_geo_cron scripts-only || return 1 ;;
+                    GEO)
+                        # FIX4 (20261204): a backup can carry a GEO
+                        # block while the restored tree has no
+                        # xray.service (xray ran without an A-Box
+                        # unit at backup time). setup_geo_cron's
+                        # not-owned branch then deletes geo_update.sh
+                        # and returns 0, and the existence check below
+                        # failed every such restore. Downgrade GEO to
+                        # absent when xray is definitively not owned
+                        # (rc 1); the merge strips any live GEO block
+                        # and the helper is left as-is, like every
+                        # absent block. A query error (rc >= 2, the
+                        # BKR-01 third state) still fails closed.
+                        abox_owns_service xray; _owns_rc=$?
+                        if (( _owns_rc >= 2 )); then return 1; fi
+                        if (( _owns_rc == 1 )); then
+                            ABOX_RESTORE_CRON_GEO='absent'
+                            ABOX_RESTORE_CRON_GEO_LINE=''
+                            msg "${YELLOW}[!] Backup schedules a GEO block but xray is not an A-Box-owned service after restore; GEO block dropped (geo_update.sh left as-is). Deploy xray to re-enable Geo updates.${NC}" >&2
+                            continue
+                        fi
+                        setup_geo_cron scripts-only || return 1
+                        ;;
                     TRAFFIC)
                         if ! valid_traffic_limit_gb "${TRAFFIC_LIMIT_GB:-}"; then
                             msg "${RED}[!] Backup schedules a TRAFFIC block but the restored environment has no valid TRAFFIC_LIMIT_GB; refusing to install a monitor that would fail closed. Set a traffic limit or remove the block by hand.${NC}" >&2
@@ -77421,8 +77451,9 @@ restore_abox_cron_from_backup() {
                     USERGUARD) setup_user_guard scripts-only || return 1 ;;
                 esac
                 # The script must exist and be executable, or the block
-                # would point at a dead helper (e.g. setup_geo_cron's
-                # not-owned branch removes the script and returns 0).
+                # would point at a dead helper. This stays fail-closed
+                # for every block that remains expected-installed,
+                # including GEO with an owned xray.
                 [[ -f "$_script" && ! -L "$_script" && -x "$_script" ]] || return 1
                 ;;
             'absent')

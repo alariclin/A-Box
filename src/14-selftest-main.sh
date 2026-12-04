@@ -2326,6 +2326,43 @@ EOF_FAKE_CURL
         [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'good2.example.com' ]] || exit 18
         [[ "$(jq -r '.inbounds[1].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'keep.example.com' ]] || exit 19
         ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good3.example.com nosuchtag && exit 20
+        # arbitration: restart failure rolls disk config back to the
+        # old SNI (no disk/.env fork); explicit sibling sharing the
+        # failed name is never rewritten.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        XRAY_SLOT_CFG="$_rv_dir/pair.json"; ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent
+        VISION_SNI='old.example.com'; XHTTP_SNI='old.example.com'; VLESS_SNI='old.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        restart_service_soft() { return 1; }
+        _reality_rewrite_main_xray new.example.com old.example.com vision && exit 21
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 22
+        restart_service_soft() { return 0; }
+        ABOX_VISION_SNI_EXPLICIT=1
+        _reality_rewrite_main_xray new.example.com old.example.com xhttp || exit 23
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' ]] || exit 24
+        [[ "$(jq -r '.inbounds[2].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'new.example.com' && "$VISION_SNI" == 'old.example.com' && "$XHTTP_SNI" == 'new.example.com' ]] || exit 25
+        # arbitration: pair verification re-probes a sibling whose
+        # name moved after it verified; final-name failure is never
+        # counted as verified.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        VISION_SNI='a.example.com'; XHTTP_SNI='a.example.com'; VLESS_SNI='a.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        reality_e2e_probe() {
+            case "$8:$4" in
+                tcp:a.example.com|xhttp:b.example.com|tcp:c.example.com) return 0 ;;
+                *) return 2 ;;
+            esac
+        }
+        FX_RV_CANDIDATES='b.example.com c.example.com d.example.com'
+        reality_verify_xray_pair 443 2053 pbk sid uuid 1 1 >/dev/null 2>&1 && exit 26
+        [[ "$ABOX_RV_XHTTP_STATE" != 'verified' || "$XHTTP_SNI" == 'b.example.com' ]] || exit 27
+        [[ "$ABOX_RV_VISION_STATE" != 'verified' || "$VISION_SNI" == 'c.example.com' ]] || exit 28
+        # arbitration: shared deadline caps selector budget.
+        reality_e2e_probe() { return 2; }
+        sni_auto_select_default() { printf '%s' "${ABOX_SNI_PROBE_BUDGET_S:-unset}" > "$_rv_dir/budget"; printf 'cand.example.com\n'; }
+        ABOX_REALITY_VERIFY_BUDGET_S=90 reality_verify_deploy xray vless 443 a.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 29
+        _rv_budget=$(cat "$_rv_dir/budget")
+        [[ "$_rv_budget" =~ ^[0-9]+$ ]] && (( _rv_budget >= 10 && _rv_budget <= 60 )) || exit 30
         rm -rf -- "$_rv_dir"
     ) || { echo 'FAIL: FAIL-1 Reality end-to-end verification gate (classify/swap/explicit/network/rewrite)'; failures=$((failures + 1)); }
     local sni_diverse_in="$tmp/sni-diverse.in" sni_diverse_out="$tmp/sni-diverse.out"
@@ -2684,7 +2721,8 @@ EOF_FAKE_CURL
         _geo_write_mirror() {
             {
                 printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
-                printf 'upstream_tag=202612010000\n'
+                printf 'upstream_tag=%s\n' "${3:-202612010000}"
+                printf 'upstream_published_at_utc=%s\n' "${2:-$1}"
                 printf 'retrieved_at_utc=%s\n' "$1"
                 printf 'geoip.dat.sha256=%s\n' "$geo_payload_sha"
                 printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
@@ -2695,6 +2733,7 @@ EOF_FAKE_CURL
         _geo_mirror_fetch() {
             (
                 ABOX_SIGNING_PUBKEYS=("selftest-geo:$_geo_test_pub")
+                ABOX_GEO_MIRROR_STATE_FILE="$tmp/geo-mirror-state"
                 ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
                 github_api_get() { return 1; }
                 curl() {
@@ -2731,6 +2770,21 @@ EOF_FAKE_CURL
             echo 'FAIL: geo-mirror with invalid signature must be refused'; failures=$((failures + 1))
         fi
         [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: bad-signature geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        # arbitration: fresh retrieved_at cannot launder stale upstream
+        # data (published-age gate), and a generation below the
+        # accepted one is refused (rollback gate).
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_stale_ts" 202612020000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale-published geo-mirror must be refused despite fresh retrieval'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale-published geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_fresh_ts" 202611010000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: rolled-back geo-mirror generation must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
         unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
         unset -f _geo_write_mirror _geo_mirror_fetch
     else

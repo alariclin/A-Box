@@ -4952,24 +4952,33 @@ _xl_legacy_tx_register_retire() {
     # process, and the resume hook would return success without
     # restoring the instance. Callers must check the return code
     # and abort the retire/adopt before mutating anything.
+    # Checked (GPT claim 1, round 3): publish FIRST, mark
+    # SECOND. The old order set the rollback globals before the
+    # durable write, so a failed write left the globals pointing
+    # at an unpublished record -- and an adopt failure handler
+    # that deletes the staged copy left the same-process rollback
+    # reading a deleted file. The record is built from local
+    # values and published before any global is touched, so a
+    # failed write leaves prior transaction state untouched.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
-    ABOX_DEPLOY_TX_MUTATED=1
-    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
-    if [[ -n "${1:-}" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$1"; fi
-    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="${2:-0}"
-    if [[ -n "${3:-}" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$3"; fi
+    local _snap="${1:-}" _act="${2:-0}" _adopt="${3:-}"
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
     _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
     {
-        printf 'snapshot=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
-        printf 'active=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
-        printf 'adopt_state=%s\n' "${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
+        printf 'snapshot=%s\n' "$_snap"
+        printf 'active=%s\n' "$_act"
+        printf 'adopt_state=%s\n' "$_adopt"
     } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || true
     chown root:root -- "$_tmp" 2>/dev/null || true
     mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+    ABOX_DEPLOY_TX_MUTATED=1
+    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
+    if [[ -n "$_snap" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"; fi
+    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="$_act"
+    if [[ -n "$_adopt" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"; fi
     return 0
 }
 

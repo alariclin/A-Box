@@ -5662,7 +5662,17 @@ restore_abox_iptables_snapshot() {
                         # between the duplicates. A live successor
                         # places the rule before it instead, which
                         # preserves every foreign rule in between.
-                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then _pred_idx="$_occ_first"; fi
+                        # Re-review round 3 claim 1: a successor that
+                        # moved to or before the survivor no longer
+                        # brackets the captured position -- it must
+                        # not suppress the fallback or bound the
+                        # floor. Treat it as unusable and recover
+                        # the predecessor instead.
+                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx >= 0 && _succ_idx <= _occ_first )); then
+                            _succ_idx=-1; _pred_idx="$_occ_first"
+                        elif (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then
+                            _pred_idx="$_occ_first"
+                        fi
                         # Deny floor for an ACCEPT (claim 1): the
                         # highest live index of a foreign DROP/REJECT
                         # strictly inside (pred, succ-bound]. Foreign
@@ -5682,7 +5692,12 @@ restore_abox_iptables_snapshot() {
                             # the successor was moved ahead of the
                             # interval -- the bound no longer bounds
                             # anything, so use the chain end instead.
-                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
+                            # Same root cause for the primary successor
+                            # (round 3 claim 1): a successor reordered
+                            # to or before the predecessor cannot bound
+                            # the interval either -- fall through to the
+                            # backup successor or the chain end.
+                            if (( _succ_idx >= 0 && _succ_idx > _pred_idx )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
                             for (( _j=0; _j<_succ_bound; _j++ )); do
                                 (( _j > _pred_idx )) || continue
                                 _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")

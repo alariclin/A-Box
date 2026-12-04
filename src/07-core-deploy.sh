@@ -5461,6 +5461,39 @@ _tx_restore_retired_xray_latest() {
     return 0
 }
 
+# Q4-1, GPT claim 2 (round 3): restart previously active services
+# after a FAILED legacy restore, EXCEPT xray-latest (its restore is
+# what failed -- starting it would start the half-restored instance
+# that claim 6 (round 2) removed the bulk restart for). The other
+# services' files were restored by the pinned backup, so leaving
+# them stopped only extends the outage. $1 = pinned archive
+# (pre-verified). Falls back to the pre-deployment state snapshot
+# when the archive state is unusable. Best-effort: returns 0 when a
+# filtered restart was attempted (even if an individual start
+# failed), 1 when no usable state existed. The caller still fails
+# the rollback with the bundle retained.
+_tx_restart_services_except_xray_latest() {
+    local _arc="${1:-}" _work='' _src='' _flt=''
+    _work=$(mktemp -d /tmp/A-Box-rollback-noxl.XXXXXX 2>/dev/null) || return 1
+    chmod 700 -- "$_work" 2>/dev/null || true
+    if [[ -n "$_arc" && -f "$_arc" && ! -L "$_arc" ]]; then
+        tar -xzf "$_arc" -C "$_work" meta/services.state 2>/dev/null || true
+        [[ -f "$_work/meta/services.state" ]] && _src="$_work/meta/services.state"
+    fi
+    if [[ -z "$_src" && -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" && ! -L "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" ]]; then
+        _src="${ABOX_DEPLOY_TX_STATE_SNAPSHOT}"
+    fi
+    if [[ -n "$_src" ]] && validate_services_state_file "$_src" 2>/dev/null; then
+        _flt="$_work/services.filtered"
+        awk -F'|' '$1 != "xray-latest"' "$_src" > "$_flt" 2>/dev/null || { rm -rf -- "$_work"; return 1; }
+        _rollback_start_snapshot_services "$_flt" || true
+        rm -rf -- "$_work"
+        return 0
+    fi
+    rm -rf -- "$_work"
+    return 1
+}
+
 deployment_transaction_rollback_inner() {
     # F3 A2: a serial retry runs with ACTIVE already cleared by the
     # first attempt; RESUMING (established by
@@ -5740,12 +5773,18 @@ deployment_transaction_rollback_inner() {
     if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
         msg "${RED}[!] Rollback restored the backup, but the retired xray-latest instance could not be restored from its retire snapshot. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
         _rollback_record_abort 'xl-retire-restore' 1
-        # GPT claim 6 (round 2): no restart here. The hook refused
-        # the restore (e.g. the manifest merge failed after the
-        # files were extracted); the pinned-backup restart below
+        # GPT claim 6 (round 2): no BULK restart here. The hook
+        # refused the restore (e.g. the manifest merge failed after
+        # the files were extracted); the pinned-backup restart below
         # would start that same half-restored instance. The resume
         # path returns immediately after the abort; this path must
-        # do the same.
+        # do the same -- except the other services, whose files the
+        # backup restore already brought back. GPT claim 2 (round
+        # 3): restart those (xray-latest excluded) so a failed
+        # legacy restore does not leave independently restored
+        # services stopped. The rollback still fails with the
+        # bundle retained.
+        _tx_restart_services_except_xray_latest "$_pinned_archive" || true
         return 1
     fi
     if [[ -n "$tx_tmp" ]]; then

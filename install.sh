@@ -40340,6 +40340,39 @@ _tx_restore_retired_xray_latest() {
     return 0
 }
 
+# Q4-1, GPT claim 2 (round 3): restart previously active services
+# after a FAILED legacy restore, EXCEPT xray-latest (its restore is
+# what failed -- starting it would start the half-restored instance
+# that claim 6 (round 2) removed the bulk restart for). The other
+# services' files were restored by the pinned backup, so leaving
+# them stopped only extends the outage. $1 = pinned archive
+# (pre-verified). Falls back to the pre-deployment state snapshot
+# when the archive state is unusable. Best-effort: returns 0 when a
+# filtered restart was attempted (even if an individual start
+# failed), 1 when no usable state existed. The caller still fails
+# the rollback with the bundle retained.
+_tx_restart_services_except_xray_latest() {
+    local _arc="${1:-}" _work='' _src='' _flt=''
+    _work=$(mktemp -d /tmp/A-Box-rollback-noxl.XXXXXX 2>/dev/null) || return 1
+    chmod 700 -- "$_work" 2>/dev/null || true
+    if [[ -n "$_arc" && -f "$_arc" && ! -L "$_arc" ]]; then
+        tar -xzf "$_arc" -C "$_work" meta/services.state 2>/dev/null || true
+        [[ -f "$_work/meta/services.state" ]] && _src="$_work/meta/services.state"
+    fi
+    if [[ -z "$_src" && -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" && ! -L "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" ]]; then
+        _src="${ABOX_DEPLOY_TX_STATE_SNAPSHOT}"
+    fi
+    if [[ -n "$_src" ]] && validate_services_state_file "$_src" 2>/dev/null; then
+        _flt="$_work/services.filtered"
+        awk -F'|' '$1 != "xray-latest"' "$_src" > "$_flt" 2>/dev/null || { rm -rf -- "$_work"; return 1; }
+        _rollback_start_snapshot_services "$_flt" || true
+        rm -rf -- "$_work"
+        return 0
+    fi
+    rm -rf -- "$_work"
+    return 1
+}
+
 deployment_transaction_rollback_inner() {
     # F3 A2: a serial retry runs with ACTIVE already cleared by the
     # first attempt; RESUMING (established by
@@ -40619,12 +40652,18 @@ deployment_transaction_rollback_inner() {
     if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
         msg "${RED}[!] Rollback restored the backup, but the retired xray-latest instance could not be restored from its retire snapshot. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
         _rollback_record_abort 'xl-retire-restore' 1
-        # GPT claim 6 (round 2): no restart here. The hook refused
-        # the restore (e.g. the manifest merge failed after the
-        # files were extracted); the pinned-backup restart below
+        # GPT claim 6 (round 2): no BULK restart here. The hook
+        # refused the restore (e.g. the manifest merge failed after
+        # the files were extracted); the pinned-backup restart below
         # would start that same half-restored instance. The resume
         # path returns immediately after the abort; this path must
-        # do the same.
+        # do the same -- except the other services, whose files the
+        # backup restore already brought back. GPT claim 2 (round
+        # 3): restart those (xray-latest excluded) so a failed
+        # legacy restore does not leave independently restored
+        # services stopped. The rollback still fails with the
+        # bundle retained.
+        _tx_restart_services_except_xray_latest "$_pinned_archive" || true
         return 1
     fi
     if [[ -n "$tx_tmp" ]]; then
@@ -49764,24 +49803,33 @@ _xl_legacy_tx_register_retire() {
     # process, and the resume hook would return success without
     # restoring the instance. Callers must check the return code
     # and abort the retire/adopt before mutating anything.
+    # Checked (GPT claim 1, round 3): publish FIRST, mark
+    # SECOND. The old order set the rollback globals before the
+    # durable write, so a failed write left the globals pointing
+    # at an unpublished record -- and an adopt failure handler
+    # that deletes the staged copy left the same-process rollback
+    # reading a deleted file. The record is built from local
+    # values and published before any global is touched, so a
+    # failed write leaves prior transaction state untouched.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
-    ABOX_DEPLOY_TX_MUTATED=1
-    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
-    if [[ -n "${1:-}" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$1"; fi
-    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="${2:-0}"
-    if [[ -n "${3:-}" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$3"; fi
+    local _snap="${1:-}" _act="${2:-0}" _adopt="${3:-}"
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
     _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
     {
-        printf 'snapshot=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
-        printf 'active=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
-        printf 'adopt_state=%s\n' "${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
+        printf 'snapshot=%s\n' "$_snap"
+        printf 'active=%s\n' "$_act"
+        printf 'adopt_state=%s\n' "$_adopt"
     } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || true
     chown root:root -- "$_tmp" 2>/dev/null || true
     mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+    ABOX_DEPLOY_TX_MUTATED=1
+    ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
+    if [[ -n "$_snap" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"; fi
+    ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="$_act"
+    if [[ -n "$_adopt" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"; fi
     return 0
 }
 
@@ -75010,7 +75058,17 @@ restore_abox_iptables_snapshot() {
                         # between the duplicates. A live successor
                         # places the rule before it instead, which
                         # preserves every foreign rule in between.
-                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then _pred_idx="$_occ_first"; fi
+                        # Re-review round 3 claim 1: a successor that
+                        # moved to or before the survivor no longer
+                        # brackets the captured position -- it must
+                        # not suppress the fallback or bound the
+                        # floor. Treat it as unusable and recover
+                        # the predecessor instead.
+                        if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx >= 0 && _succ_idx <= _occ_first )); then
+                            _succ_idx=-1; _pred_idx="$_occ_first"
+                        elif (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then
+                            _pred_idx="$_occ_first"
+                        fi
                         # Deny floor for an ACCEPT (claim 1): the
                         # highest live index of a foreign DROP/REJECT
                         # strictly inside (pred, succ-bound]. Foreign
@@ -75030,7 +75088,12 @@ restore_abox_iptables_snapshot() {
                             # the successor was moved ahead of the
                             # interval -- the bound no longer bounds
                             # anything, so use the chain end instead.
-                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
+                            # Same root cause for the primary successor
+                            # (round 3 claim 1): a successor reordered
+                            # to or before the predecessor cannot bound
+                            # the interval either -- fall through to the
+                            # backup successor or the chain end.
+                            if (( _succ_idx >= 0 && _succ_idx > _pred_idx )); then _succ_bound="$_succ_idx"; elif (( _succ2_idx >= 0 && _succ2_idx > _pred_idx )); then _succ_bound="$_succ2_idx"; else _succ_bound=${#_live[@]}; fi
                             for (( _j=0; _j<_succ_bound; _j++ )); do
                                 (( _j > _pred_idx )) || continue
                                 _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")

@@ -5612,23 +5612,22 @@ EOF_SVC
     # explicit SNI only reports. Failure keeps the deployed stack
     # (SS/HY2 still work) but skips the last-successful SNI record and
     # makes the deploy return nonzero after the links are shown.
-    local _rv_failed=0 _rv_vision_state='none' _rv_xhttp_state='none' _rv_explicit=0 _rv_vision_sni_before=''
-    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
-        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
-        reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
-        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
-    fi
-    if [[ "$MODE_IN" == *'XHTTP'* ]]; then
-        _rv_vision_sni_before="${VISION_SNI:-}"
-        _rv_explicit=0; reality_sni_is_explicit "${XHTTP_SNI:-}" && _rv_explicit=1
-        reality_verify_deploy xray vless "${XHTTP_PORT:-2053}" "${XHTTP_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" xhttp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
-        _rv_xhttp_state="$ABOX_REALITY_VERIFY_STATE"
-        # A swap on a name shared with Vision changed Vision too:
-        # re-verify Vision on the new name before claiming success.
-        if [[ "$_rv_vision_state" == 'verified' && "${VISION_SNI:-}" != "$_rv_vision_sni_before" ]]; then
-            reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp 0 _reality_rewrite_main_xray || _rv_failed=1
-            _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
-        fi
+    local _rv_failed=0 _rv_vision_state='none' _rv_xhttp_state='none' _rv_has_v=0 _rv_has_x=0
+    # Per-inbound explicit intent: prompt-time record OR env/manual/
+    # differs-from-auto detection. Either source marks the inbound
+    # explicit; neither is ever cleared by name equality.
+    if reality_sni_is_explicit "${VISION_SNI:-}"; then ABOX_VISION_SNI_EXPLICIT=1; fi
+    if reality_sni_is_explicit "${XHTTP_SNI:-}"; then ABOX_XHTTP_SNI_EXPLICIT=1; fi
+    [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && _rv_has_v=1
+    [[ "$MODE_IN" == *'XHTTP'* ]] && _rv_has_x=1
+    if (( _rv_has_v == 1 || _rv_has_x == 1 )); then
+        # Pair verification under one shared deadline: a swap on a
+        # shared auto name invalidates the sibling's earlier verified
+        # result, which is then re-probed on the final name before
+        # success or last-successful may be claimed.
+        reality_verify_xray_pair "${VLESS_PORT:-443}" "${XHTTP_PORT:-2053}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" "$_rv_has_v" "$_rv_has_x" || _rv_failed=1
+        _rv_vision_state="$ABOX_RV_VISION_STATE"
+        _rv_xhttp_state="$ABOX_RV_XHTTP_STATE"
     fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
@@ -6198,10 +6197,10 @@ EOF_SVC
     setup_active_defense
     setup_health_monitor
     # FAIL-1: end-to-end Reality verification (see deploy_xray).
-    local _rv_failed=0 _rv_vision_state='none' _rv_explicit=0
+    local _rv_failed=0 _rv_vision_state='none'
+    if reality_sni_is_explicit "${VISION_SNI:-}"; then ABOX_VISION_SNI_EXPLICIT=1; fi
     if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
-        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
-        reality_verify_deploy sing-box vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_singbox || _rv_failed=1
+        reality_verify_deploy sing-box vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "${ABOX_VISION_SNI_EXPLICIT:-0}" _reality_rewrite_main_singbox vision || _rv_failed=1
         _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
     fi
     write_env singbox "$MODE_IN"

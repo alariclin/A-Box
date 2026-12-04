@@ -5432,7 +5432,7 @@ restore_abox_iptables_snapshot() {
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=() _a_f=()
     local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
-    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _a_pend_postdup='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_postdup=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq='' _succ_text='' _succ2_text='' _succ_total=0 _succ2_total=0 _retain=0 _own_deny_idx=-1
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _a_pend_postdup='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_postdup=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq='' _succ_text='' _succ2_text='' _succ_total=0 _succ2_total=0 _retain=0 _own_deny_idx=-1 _clamp_ok=1
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -5936,7 +5936,30 @@ restore_abox_iptables_snapshot() {
                         fi
                     done
                 done
-                if (( _own_deny_idx >= 0 && _at <= _own_deny_idx )); then _at=$(( _own_deny_idx + 1 )); _ins=$(( _at + 1 )); fi
+                if (( _own_deny_idx >= 0 && _at <= _own_deny_idx )); then
+                    # Round 9: for a DROP/REJECT, the clamp must
+                    # not move the rule past a foreign ACCEPT --
+                    # that would let the ACCEPT shadow the DROP
+                    # (the Q3-1 failure). The owned deny text may
+                    # occur twice live (an extra copy appended
+                    # after the snapshot), and the highest copy
+                    # can sit behind a new ACCEPT. Keep the
+                    # original fallback index in that case; the
+                    # clamp is unchanged for ACCEPTs.
+                    _clamp_ok=1
+                    if (( _is_acc == 0 )); then
+                        for (( _j=_at; _j<=_own_deny_idx; _j++ )); do
+                            _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
+                            [[ "$_deq" == *' -j ACCEPT' || "$_deq" == *' -j ACCEPT '* ]] || continue
+                            _is_foreign=1
+                            for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do
+                                if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then _is_foreign=0; break; fi
+                            done
+                            if (( _is_foreign == 1 )); then _clamp_ok=0; break; fi
+                        done
+                    fi
+                    if (( _clamp_ok == 1 )); then _at=$(( _own_deny_idx + 1 )); _ins=$(( _at + 1 )); fi
+                fi
                 if (( _is_acc == 0 && _succ2_idx >= 0 && _succ2_total == 1 && _at > _succ2_idx )); then _at="$_succ2_idx"; _ins=$(( _at + 1 )); fi
                 fi
                 _rest="${_line#-A }"

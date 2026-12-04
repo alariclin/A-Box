@@ -6241,12 +6241,23 @@ fetch_geo_upstream_data() {
 # F-1 freshness/provenance gate for the signed geo-manifest.txt.
 # $1=manifest file, $2=verified SHA256SUMS file. Returns 0 iff the
 # manifest is well-formed, its per-asset hashes agree with the signed
-# sums, and retrieved_at_utc is fresh; 2 iff well-formed but stale;
-# 1 on any malformation. Sets the provenance globals on 0 and 2.
+# sums, and the data is fresh; 2 iff well-formed but stale; 3 iff the
+# upstream generation rolls back below the highest generation this
+# host has already accepted; 1 on any malformation. Sets the
+# provenance globals on 0, 2 and 3.
+# Freshness is judged on the DATA, not the download: when the signed
+# manifest carries upstream_published_at_utc (the upstream release
+# instant), that age must also pass the gate, so daily CI re-signing
+# of stopped/rolled-back upstream data cannot keep retrieved_at_utc
+# forever fresh. Legacy manifests without the field fall back to the
+# retrieved gate alone. Generation monotonicity: upstream tags are
+# YYYYMMDDHHMM; a lower tag than the recorded accepted generation is
+# refused, an equal tag (legitimate re-publish of unchanged data) and
+# a higher tag are accepted and recorded.
 geo_mirror_manifest_check() {
     local manifest="${1:-}" sums="${2:-}"
-    local _line _key _val _repo='' _tag='' _retrieved='' _ip_sha='' _site_sha=''
-    local _sums_ip='' _sums_site='' _max_days='' _age_rc=0
+    local _line _key _val _repo='' _tag='' _retrieved='' _published='' _ip_sha='' _site_sha=''
+    local _sums_ip='' _sums_site='' _max_days='' _age_rc=0 _state_file='' _state_tag=''
     [[ -n "$manifest" && -n "$sums" && -f "$manifest" && ! -L "$manifest" && -f "$sums" ]] || return 1
     # Manifest is a handful of key=value lines; anything large is wrong.
     local _msize
@@ -6260,6 +6271,7 @@ geo_mirror_manifest_check() {
             upstream_repo) [[ -z "$_repo" ]] || return 1; _repo="$_val" ;;
             upstream_tag) [[ -z "$_tag" ]] || return 1; _tag="$_val" ;;
             retrieved_at_utc) [[ -z "$_retrieved" ]] || return 1; _retrieved="$_val" ;;
+            upstream_published_at_utc) [[ -z "$_published" ]] || return 1; _published="$_val" ;;
             geoip.dat.sha256) [[ -z "$_ip_sha" ]] || return 1; _ip_sha="$_val" ;;
             geosite.dat.sha256) [[ -z "$_site_sha" ]] || return 1; _site_sha="$_val" ;;
             *) ;; # forward-compatible: unknown keys are ignored, never trusted
@@ -6268,6 +6280,10 @@ geo_mirror_manifest_check() {
     [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || return 1
     [[ "$_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
     [[ "$_retrieved" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    if [[ -n "$_published" ]]; then
+        [[ "$_published" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+        abox_signing_timestamp_ok "$_published" || return 1
+    fi
     [[ "$_ip_sha" =~ ^[A-Fa-f0-9]{64}$ && "$_site_sha" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
     # Anti-replay floor shared with all F-05 signed metadata.
     abox_signing_timestamp_ok "$_retrieved" || return 1
@@ -6279,20 +6295,50 @@ geo_mirror_manifest_check() {
     ABOX_GEO_MIRROR_UPSTREAM_TAG="$_tag"
     ABOX_GEO_MIRROR_RETRIEVED_AT="$_retrieved"
     ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE="$_max_days"
+    # Generation monotonicity against the highest accepted tag.
+    _state_file="${ABOX_GEO_MIRROR_STATE_FILE:-${ABOX_DIR:-}/A-Box-geo-mirror-state}"
+    if [[ "$_tag" =~ ^[0-9]{12}$ && -f "$_state_file" && ! -L "$_state_file" ]]; then
+        _state_tag=$(head -c 64 -- "$_state_file" 2>/dev/null | tr -d '[:space:]') || _state_tag=''
+        if [[ "$_state_tag" =~ ^[0-9]{12}$ && "$_tag" < "$_state_tag" ]]; then
+            return 3
+        fi
+    fi
     # Age arithmetic in python3 (contract dependency; GNU date -d is
     # absent on BusyBox/Alpine). rc 0 fresh, 2 stale, 1 malformed/future.
-    python3 -I - "$_retrieved" "$_max_days" <<'PY_GEO_AGE' || _age_rc=$?
+    # Both instants are gated: retrieved (mirror liveness) and, when
+    # present, upstream published (data age).
+    python3 -I - "$_retrieved" "$_published" "$_max_days" <<'PY_GEO_AGE' || _age_rc=$?
 import datetime, sys
 try:
-    ts = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    max_age = int(sys.argv[2]) * 86400
+    max_age = int(sys.argv[3]) * 86400
+    stamps = [sys.argv[1]] + ([sys.argv[2]] if sys.argv[2] else [])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for raw in stamps:
+        ts = datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        age = (now - ts).total_seconds()
+        if age < -86400:
+            sys.exit(1)
+        if age > max_age:
+            sys.exit(2)
+except SystemExit:
+    raise
 except Exception:
     sys.exit(1)
-age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
-if age < -86400:
-    sys.exit(1)
-sys.exit(2 if age > max_age else 0)
+sys.exit(0)
 PY_GEO_AGE
+    if (( _age_rc == 0 )) && [[ "$_tag" =~ ^[0-9]{12}$ ]]; then
+        # Record the accepted generation (best-effort: an unwritable
+        # state dir degrades rollback protection, never blocks a
+        # verified fresh mirror).
+        local _state_dir='' _state_tmp=''
+        _state_dir=$(dirname -- "$_state_file")
+        if [[ -d "$_state_dir" && ! -L "$_state_file" ]]; then
+            _state_tmp=$(umask 077; mktemp "$_state_dir/.geo-mirror-state.XXXXXX" 2>/dev/null) || _state_tmp=''
+            if [[ -n "$_state_tmp" ]]; then
+                printf '%s\n' "$_tag" > "$_state_tmp" 2>/dev/null && chmod 600 "$_state_tmp" 2>/dev/null && mv -f -- "$_state_tmp" "$_state_file" 2>/dev/null || rm -f -- "$_state_tmp"
+            fi
+        fi
+    fi
     return "$_age_rc"
 }
 fetch_geo_mirror_data() {
@@ -6367,6 +6413,10 @@ fetch_geo_mirror_data() {
     geo_mirror_manifest_check "$manifest" "$sums" || _manifest_rc=$?
     if (( _manifest_rc == 2 )); then
         printf '%s\n' "[fetch] $(tprintf gd_mirror_stale "${ABOX_GEO_MIRROR_RETRIEVED_AT:-unknown}" "${ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE:-30}")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if (( _manifest_rc == 3 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_rollback "${ABOX_GEO_MIRROR_UPSTREAM_TAG:-unknown}")" >&2
         rm -rf -- "$sum_dir"; return 1
     fi
     if (( _manifest_rc != 0 )); then

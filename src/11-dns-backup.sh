@@ -5959,15 +5959,25 @@ restore_abox_iptables_snapshot() {
                             (( _is_foreign == 1 )) || continue
                             # A foreign ACCEPT is a barrier (round 9).
                             if [[ "$_deq" == *' -j ACCEPT' || "$_deq" == *' -j ACCEPT '* ]]; then _clamp_ok=0; break; fi
-                            # A foreign jump/goto to a user-defined
-                            # chain is a barrier too (round 10): the
-                            # destination chain may accept the
-                            # traffic, so the DROP must not be moved
-                            # past it. A target not in the builtin
-                            # list is treated as a chain (fail-closed).
-                            if [[ "$_deq" =~ -[jg][[:space:]]+([^[:space:]]+) ]]; then
-                                case "${BASH_REMATCH[1]}" in
-                                    ACCEPT|DROP|REJECT|RETURN|LOG|ULOG|NFLOG|NFQUEUE|QUEUE|MARK|CONNMARK|DSCP|TOS|TTL|TCPMSS|SET|MASQUERADE|SNAT|DNAT|REDIRECT|TPROXY|NOTRACK|CT|AUDIT|CHECKSUM|ECN|TCPOPTSTRIP|LED|TRIGGER|CLUSTERIP|HMARK|CONNSECMARK|SECMARK) ;;
+                            # A foreign jump/goto is a barrier unless
+                            # it is a core builtin target (round
+                            # 10/11). -g (goto) can only target a
+                            # user-defined chain, so every -g is a
+                            # barrier (round 11 claim 1). -j to
+                            # NFQUEUE/QUEUE hands the verdict to
+                            # userspace (round 11 claim 2), and
+                            # extension targets such as TRIGGER may
+                            # be a user chain on a system without the
+                            # extension (round 11 claim 1), so they
+                            # are not exempted. The option token must
+                            # be matched as a standalone token (round
+                            # 11 claim 3): an unquoted comment operand
+                            # such as "note-g" must not be mistaken
+                            # for -g.
+                            if [[ "$_deq" =~ (^|[[:space:]])-([jg])[[:space:]]+([^[:space:]]+) ]]; then
+                                if [[ "${BASH_REMATCH[2]}" == 'g' ]]; then _clamp_ok=0; break; fi
+                                case "${BASH_REMATCH[3]}" in
+                                    ACCEPT|DROP|REJECT|RETURN|LOG|ULOG|NFLOG|MARK|CONNMARK|DSCP|TOS|TTL|TCPMSS|SET|MASQUERADE|SNAT|DNAT|REDIRECT|TPROXY|NOTRACK|CT|AUDIT|CHECKSUM|ECN|TCPOPTSTRIP|SECMARK|CONNSECMARK) ;;
                                     *) _clamp_ok=0; break ;;
                                 esac
                             fi

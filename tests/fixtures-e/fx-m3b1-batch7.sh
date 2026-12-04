@@ -225,10 +225,30 @@ command rm -f -- "$CF7"
 # The live side must be a SPECIFIC address: against "::" the old code
 # already overlaps via the live side's own wildcard normalisation.
 # Against 2001:db8::1 only a normalised "0::" overlaps.
+# REG-08 (20261203): restore only merges a snapshot from this run's
+# own preserve dir (genuine /tmp/A-Box-preserve.XXXXXX, mode 700,
+# ownership marker matching ABOX_PRESERVE_TOKEN -- exactly what
+# standalone_preserve_snapshot publishes). A hand-made dir under $T
+# is refused with dp_preserve_fail owner (rc 1) before any merge, so
+# the skip assertions below would pass vacuously. Plant the genuine
+# shape per case, like fx-ci-ap05-mktemp.sh make_genuine.
+_p17_genuine() { # $1 = preserved listen address
+    P17D=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+    chmod 700 "$P17D"
+    printf '[{"tag":"trojan-landing","protocol":"trojan","listen":"%s","port":8443}]' "$1" > "$P17D/preserve.json"
+    P17TOK="p17-token-$$-$RANDOM"
+    printf '%s' "$P17TOK" > "$P17D/.abox-preserve-owner"; chmod 600 "$P17D/.abox-preserve-owner"
+    ABOX_PRESERVE_TOKEN="$P17TOK"
+    ABOX_PRESERVE_DIR="$P17D"; ABOX_PRESERVE_FILE="$P17D/preserve.json"
+}
+_p17_reap() { # restore removes the genuine dir on success; reap on failure
+    if [[ "${P17D:-}" =~ ^/tmp/A-Box-preserve\.[A-Za-z0-9]{6}$ && -d "$P17D" ]]; then
+        command rm -rf -- "$P17D"
+    fi
+    P17D=''
+}
 ABOX_PRESERVE_STANDALONE=1
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"0::","port":8443}]' > "$T/preserve7x.json"
-ABOX_PRESERVE_FILE="$T/preserve7x.json"
-mkdir -p "$T/preserve7xdir"; ABOX_PRESERVE_DIR="$T/preserve7xdir"
+_p17_genuine '0::'
 printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"2001:db8::1","port":8443}]}' > "$T/cfg7x.json"
 : > "$SPY"; : > "$MSGLOG"
 ALLOWPORT_FAIL=''
@@ -240,12 +260,15 @@ else
     FAIL=$((FAIL+1)); echo 'FAIL: P1-7 trojan-landing was added ("0::" not recognised as the wildcard)'
 fi
 ok_not_str 'P1-7 no firewall opening for the skipped inbound' "$SPY" 'ALLOWPORT:tcp/8443'
+# The skip must be a reported conflict, not a refused restore
+# (dp_preserve_fail owner would also leave the inbound unadded).
+ok_str 'P1-7 skip is reported as a conflict' "$MSGLOG" 'tprintf:dp_preserve_conflict trojan-landing'
+_p17_reap
 # Control: the true "::" wildcard against the same specific address is
 # skipped on both builds (the wildcard clause itself works).
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"::","port":8443}]' > "$T/preserve7y.json"
-ABOX_PRESERVE_FILE="$T/preserve7y.json"
+_p17_genuine '::'
 printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"2001:db8::1","port":8443}]}' > "$T/cfg7y.json"
-: > "$SPY"
+: > "$SPY"; : > "$MSGLOG"
 standalone_preserve_restore xray "$T/cfg7y.json" > "$T/p17y.out" 2>&1; _rc=$?
 ok_rc 'P1-7 control: restore rc' 0 "$_rc"
 if jq -e '.inbounds | map(.tag) | index("trojan-landing") == null' "$T/cfg7y.json" >/dev/null 2>&1; then
@@ -253,7 +276,9 @@ if jq -e '.inbounds | map(.tag) | index("trojan-landing") == null' "$T/cfg7y.jso
 else
     FAIL=$((FAIL+1)); echo 'FAIL: P1-7 control: "::" wildcard was added'
 fi
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+ok_str 'P1-7 control: skip is reported as a conflict' "$MSGLOG" 'tprintf:dp_preserve_conflict trojan-landing'
+_p17_reap
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
 
 # ================= 7b: GPT arbitration, second half =================
 # B3-style stubs for the transaction / restore tests (defined after

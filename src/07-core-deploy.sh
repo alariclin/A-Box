@@ -5476,9 +5476,18 @@ _tx_restart_services_except_xray_latest() {
     local _arc="${1:-}" _work='' _src='' _flt=''
     _work=$(mktemp -d /tmp/A-Box-rollback-noxl.XXXXXX 2>/dev/null) || return 1
     chmod 700 -- "$_work" 2>/dev/null || true
+    # GPT claim 1 (round 4): select the archive state ONLY when
+    # the extraction yields a VALID file. A damaged stream can
+    # leave a partial meta/services.state behind (tar's rc is
+    # ignored by design); taking it as _src would skip the valid
+    # pre-deployment snapshot below and fail validation with
+    # nothing restarted. An unusable archive state falls through
+    # to the snapshot, exactly like a missing one.
     if [[ -n "$_arc" && -f "$_arc" && ! -L "$_arc" ]]; then
         tar -xzf "$_arc" -C "$_work" meta/services.state 2>/dev/null || true
-        [[ -f "$_work/meta/services.state" ]] && _src="$_work/meta/services.state"
+        if [[ -f "$_work/meta/services.state" ]] && validate_services_state_file "$_work/meta/services.state" 2>/dev/null; then
+            _src="$_work/meta/services.state"
+        fi
     fi
     if [[ -z "$_src" && -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" && ! -L "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" ]]; then
         _src="${ABOX_DEPLOY_TX_STATE_SNAPSHOT}"

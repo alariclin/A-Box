@@ -40355,9 +40355,18 @@ _tx_restart_services_except_xray_latest() {
     local _arc="${1:-}" _work='' _src='' _flt=''
     _work=$(mktemp -d /tmp/A-Box-rollback-noxl.XXXXXX 2>/dev/null) || return 1
     chmod 700 -- "$_work" 2>/dev/null || true
+    # GPT claim 1 (round 4): select the archive state ONLY when
+    # the extraction yields a VALID file. A damaged stream can
+    # leave a partial meta/services.state behind (tar's rc is
+    # ignored by design); taking it as _src would skip the valid
+    # pre-deployment snapshot below and fail validation with
+    # nothing restarted. An unusable archive state falls through
+    # to the snapshot, exactly like a missing one.
     if [[ -n "$_arc" && -f "$_arc" && ! -L "$_arc" ]]; then
         tar -xzf "$_arc" -C "$_work" meta/services.state 2>/dev/null || true
-        [[ -f "$_work/meta/services.state" ]] && _src="$_work/meta/services.state"
+        if [[ -f "$_work/meta/services.state" ]] && validate_services_state_file "$_work/meta/services.state" 2>/dev/null; then
+            _src="$_work/meta/services.state"
+        fi
     fi
     if [[ -z "$_src" && -n "${ABOX_DEPLOY_TX_STATE_SNAPSHOT:-}" && -f "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" && ! -L "${ABOX_DEPLOY_TX_STATE_SNAPSHOT}" ]]; then
         _src="${ABOX_DEPLOY_TX_STATE_SNAPSHOT}"
@@ -49811,9 +49820,16 @@ _xl_legacy_tx_register_retire() {
     # reading a deleted file. The record is built from local
     # values and published before any global is touched, so a
     # failed write leaves prior transaction state untouched.
+    # Checked (GPT claim 2, round 4): an omitted snapshot or adopt
+    # argument defaults to the already-registered global value.
+    # The adopt call passes an empty snapshot (it only adds the
+    # state file); without the default the record would publish an
+    # empty snapshot= and a cross-process recovery would lose the
+    # retire snapshot path. The locals are the merged values, so
+    # the globals are set from them unconditionally below.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
-    local _snap="${1:-}" _act="${2:-0}" _adopt="${3:-}"
+    local _snap="${1:-${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}}" _act="${2:-0}" _adopt="${3:-${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}}"
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
     _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
@@ -49827,9 +49843,9 @@ _xl_legacy_tx_register_retire() {
     mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     ABOX_DEPLOY_TX_MUTATED=1
     ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
-    if [[ -n "$_snap" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"; fi
+    ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"
     ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="$_act"
-    if [[ -n "$_adopt" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"; fi
+    ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"
     return 0
 }
 
@@ -74793,7 +74809,22 @@ for line in ext_lines:
                             succ2_occ = rules[:k].count(rules[k])
                             break
                     break
-            out.append('# ABOX-ANCHOR %s %s %s %s %s %d %d %s %d' % (table, chain, b64(line), pred, succ, pred_occ, succ_occ, succ2, succ2_occ))
+            # Re-review round 4 claim 1: a sole surviving
+            # predecessor-text rule may be a LATER duplicate that
+            # sat after the successor at capture, not the
+            # predecessor itself. Record whether the predecessor
+            # text occurs again after the primary successor, so
+            # restore does not mistake that later copy for the
+            # predecessor and clear a valid successor. HEAD has
+            # no predecessor text; no successor means no
+            # after-successor position to check.
+            postdup = 0
+            if idx > 0 and succ != '-':
+                for j2 in range(j + 1, len(rules)):
+                    if rules[j2] == rules[idx - 1]:
+                        postdup = 1
+                        break
+            out.append('# ABOX-ANCHOR %s %s %s %s %s %d %d %s %d %d' % (table, chain, b64(line), pred, succ, pred_occ, succ_occ, succ2, succ2_occ, postdup))
         out.append(line)
     else:
         out.append(line)
@@ -74813,7 +74844,7 @@ restore_abox_iptables_snapshot() {
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=() _a_f=()
     local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
-    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq=''
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _a_pend_postdup='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_postdup=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq=''
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -74853,7 +74884,10 @@ restore_abox_iptables_snapshot() {
         # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
         # (extract drops `#` lines, so they are not in $tmp). Key is
         # table|chain|base64(rule); value is "<pred> <succ> <pocc>
-        # <socc> <succ2> <socc2>". The key cannot collide: extract
+        # <socc> <succ2> <socc2> <postdup>". postdup is 1 when the
+        # predecessor text also occurred after the primary successor
+        # at capture (re-review round 4 claim 1); old anchors
+        # without it read as 0. The key cannot collide: extract
         # dedups owned rules by (table, rule text), so within one
         # (table, chain) snapshot rule texts are unique (re-review
         # round 2 claim 3 falsified on this ground -- identical
@@ -74865,24 +74899,25 @@ restore_abox_iptables_snapshot() {
         # fields) read as occurrence 0, i.e. first match, exactly as
         # before; old 9-field anchors read succ2 as '-', i.e. no
         # backup bound, exactly as before.
-        _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64=''
+        _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_pend_postdup=''; _a_b64=''
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             case "$_line" in
                 \#\ ABOX-ANCHOR\ *)
                     _a_f=()
-                    read -ra _a_f <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; }
+                    read -ra _a_f <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_pend_postdup=''; }
                     _a_table="${_a_f[2]:-}"; _a_chain="${_a_f[3]:-}"; _a_b64="${_a_f[4]:-}"
                     _a_pend_pred="${_a_f[5]:-}"; _a_pend_succ="${_a_f[6]:-}"
                     _a_pend_pocc="${_a_f[7]:-0}"; _a_pend_socc="${_a_f[8]:-0}"
                     _a_pend_succ2="${_a_f[9]:--}"; _a_pend_socc2="${_a_f[10]:-0}"
+                    _a_pend_postdup="${_a_f[11]:-0}"
                     ;;
                 -A\ *)
                     if [[ -n "$_a_pend_pred" && -n "$_a_pend_succ" && -n "$_a_b64" ]]; then
-                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ ${_a_pend_pocc:-0} ${_a_pend_socc:-0} ${_a_pend_succ2:--} ${_a_pend_socc2:-0}"
+                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ ${_a_pend_pocc:-0} ${_a_pend_socc:-0} ${_a_pend_succ2:--} ${_a_pend_socc2:-0} ${_a_pend_postdup:-0}"
                     fi
-                    _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64=''
+                    _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_pend_postdup=''; _a_b64=''
                     ;;
-                *) _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_b64='' ;;
+                *) _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_pend_succ2=''; _a_pend_socc2=''; _a_pend_postdup=''; _a_b64='' ;;
             esac
         done < "$snapshot"
         for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
@@ -74998,12 +75033,14 @@ restore_abox_iptables_snapshot() {
                     _anch_b64=$(printf '%s' "$_line" | base64 2>/dev/null | tr -d '\n' || true)
                     _anch_val="${_anch["$_table|$_chain|$_anch_b64"]:-}"
                     if [[ -n "$_anch_val" ]]; then
-                        read -r _anch_pred _anch_succ _anch_pocc _anch_socc _anch_succ2 _anch_socc2 <<< "$_anch_val" || true
+                        read -r _anch_pred _anch_succ _anch_pocc _anch_socc _anch_succ2 _anch_socc2 _anch_postdup <<< "$_anch_val" || true
                         _anch_pocc="${_anch_pocc:-0}"; _anch_socc="${_anch_socc:-0}"
                         _anch_succ2="${_anch_succ2:--}"; _anch_socc2="${_anch_socc2:-0}"
+                        _anch_postdup="${_anch_postdup:-0}"
                         [[ "$_anch_pocc" =~ ^[0-9]+$ ]] || _anch_pocc=0
                         [[ "$_anch_socc" =~ ^[0-9]+$ ]] || _anch_socc=0
                         [[ "$_anch_socc2" =~ ^[0-9]+$ ]] || _anch_socc2=0
+                        [[ "$_anch_postdup" == 1 ]] || _anch_postdup=0
                         # Resolve the recorded occurrences (claim 3).
                         if [[ "$_anch_pred" != '-' && "$_anch_pred" != 'HEAD' ]]; then
                             _anch_dec=$(printf '%s' "$_anch_pred" | base64 -d 2>/dev/null || true)
@@ -75064,8 +75101,21 @@ restore_abox_iptables_snapshot() {
                         # not suppress the fallback or bound the
                         # floor. Treat it as unusable and recover
                         # the predecessor instead.
+                        # Re-review round 4 claim 1: EXCEPT when the
+                        # capture recorded a later duplicate of the
+                        # predecessor text after the successor
+                        # (postdup) and both successors still resolve
+                        # in capture order before the sole survivor.
+                        # Then the survivor is that later copy, the
+                        # successor never moved, and it must be
+                        # retained -- clearing it would drop the
+                        # restored ACCEPT behind the successor DROP.
                         if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx >= 0 && _succ_idx <= _occ_first )); then
-                            _succ_idx=-1; _pred_idx="$_occ_first"
+                            if (( _anch_postdup == 1 && _succ2_idx >= 0 && _succ_idx < _succ2_idx && _succ2_idx < _occ_first )); then
+                                : # retain the unmoved successor
+                            else
+                                _succ_idx=-1; _pred_idx="$_occ_first"
+                            fi
                         elif (( _pred_idx < 0 && _occ_total == 1 && _succ_idx < 0 )); then
                             _pred_idx="$_occ_first"
                         fi

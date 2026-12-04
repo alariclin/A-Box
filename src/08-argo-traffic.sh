@@ -4960,9 +4960,16 @@ _xl_legacy_tx_register_retire() {
     # reading a deleted file. The record is built from local
     # values and published before any global is touched, so a
     # failed write leaves prior transaction state untouched.
+    # Checked (GPT claim 2, round 4): an omitted snapshot or adopt
+    # argument defaults to the already-registered global value.
+    # The adopt call passes an empty snapshot (it only adds the
+    # state file); without the default the record would publish an
+    # empty snapshot= and a cross-process recovery would lose the
+    # retire snapshot path. The locals are the merged values, so
+    # the globals are set from them unconditionally below.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
-    local _snap="${1:-}" _act="${2:-0}" _adopt="${3:-}"
+    local _snap="${1:-${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}}" _act="${2:-0}" _adopt="${3:-${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}}"
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
     _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
@@ -4976,9 +4983,9 @@ _xl_legacy_tx_register_retire() {
     mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     ABOX_DEPLOY_TX_MUTATED=1
     ABOX_DEPLOY_TX_XL_RETIRE_REGISTERED=1
-    if [[ -n "$_snap" ]]; then ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"; fi
+    ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT="$_snap"
     ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE="$_act"
-    if [[ -n "$_adopt" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"; fi
+    ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$_adopt"
     return 0
 }
 

@@ -72347,40 +72347,82 @@ reality_e2e_probe() {
     esac
 }
 
+# _reality_apply_config_permissions <core> <cfg> <orig-uid> <orig-gid> <orig-mode>
+# D1 (verify leg, S2 Run D): a rewritten live config must stay readable
+# by the service user. The normal deploy path ends in
+# prepare_abox_runtime_permissions (0640 root:runtime-group); the SNI
+# swap path installed 0600 root:root instead, so sing-box FATALed on
+# "permission denied" and crash-looped with the whole stack down.
+# Canonical live paths therefore go through that same prepare step;
+# any other path (self-test/fixture copies) keeps the exact
+# owner/group/mode the file had before the rewrite.
+_reality_apply_config_permissions() {
+    local _core="$1" _cfg="$2" _uid="${3:-}" _gid="${4:-}" _mode="${5:-}"
+    case "$_core:$_cfg" in
+        xray:/usr/local/etc/xray/config.json|sing-box:/etc/sing-box/config.json)
+            if declare -F prepare_abox_runtime_permissions >/dev/null 2>&1; then
+                prepare_abox_runtime_permissions "$_core"
+                return $?
+            fi
+            ;;
+    esac
+    [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || _mode=600
+    if (( EUID == 0 )) && [[ "$_uid" =~ ^[0-9]+$ && "$_gid" =~ ^[0-9]+$ ]]; then
+        chown "$_uid:$_gid" -- "$_cfg" 2>/dev/null || return 1
+    fi
+    chmod "$_mode" -- "$_cfg" 2>/dev/null || return 1
+    return 0
+}
+
 # reality_rewrite_config_sni <core> <cfg> <new-sni> <tag...>
 # Rewrite the Reality dest/SNI of the named inbounds in the live config,
-# validate with the core's own checker, install atomically (600).
+# validate with the core's own checker, install atomically, then
+# re-apply the runtime permissions the service user needs (D1).
 # Returns 1 (config untouched) when no named Reality inbound exists or
 # validation fails. Restart is the caller's job.
 reality_rewrite_config_sni() {
     local _core="$1" _cfg="$2" _sni="$3"; shift 3
-    local _dir='' _tmp='' _count=''
+    local _dir='' _tmp='' _count='' _tags_json='' _tag=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
     valid_sni "$_sni" || return 1
     (( $# >= 1 )) || return 1
     command -v jq >/dev/null 2>&1 || return 1
+    # D3: tags travel as a JSON array via --argjson, not jq --args /
+    # $ARGS.positional (jq 1.6+ only; Debian 10 ships jq 1.5, where
+    # --args is an unknown option and every swap silently failed).
+    # Tags are internal constants; anything outside a conservative
+    # charset is refused instead of being escaped by hand.
+    for _tag in "$@"; do
+        [[ "$_tag" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+        _tags_json="${_tags_json:+$_tags_json,}\"$_tag\""
+    done
+    _tags_json="[$_tags_json]"
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-reality-sni.XXXXXX") || return 1
     chmod 600 "$_tmp" 2>/dev/null || true
     if [[ "$_core" == 'xray' ]]; then
-        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .streamSettings.realitySettings)] | length' < "$_cfg" 2>/dev/null || printf '0')
         if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
-        jq --arg s "$_sni" --args '
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
             .inbounds |= map(
-              if (.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings
+              if (.tag as $t | $tags | index($t)) and .streamSettings.realitySettings
               then .streamSettings.realitySettings |= (.serverNames = [$s] | .target = ($s + ":443") | del(.dest))
-              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
         if [[ -x "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ]]; then
             XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" run -test -config "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
         fi
     elif [[ "$_core" == 'sing-box' ]]; then
-        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .tls.reality)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .tls.reality)] | length' < "$_cfg" 2>/dev/null || printf '0')
         if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
-        jq --arg s "$_sni" --args '
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
             .inbounds |= map(
-              if (.tag as $t | $ARGS.positional | index($t)) and .tls.reality
+              if (.tag as $t | $tags | index($t)) and .tls.reality
               then .tls.server_name = $s | .tls.reality.handshake.server = $s | .tls.reality.handshake.server_port = 443
-              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
         if [[ -x "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ]]; then
             "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" check -c "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
         fi
@@ -72393,6 +72435,21 @@ reality_rewrite_config_sni() {
     else
         mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
         chmod 600 "$_cfg" 2>/dev/null || true
+    fi
+    # D1: the atomic install pins root:root 0600; without this step the
+    # service user cannot read its own config and crash-loops. A
+    # permission failure fails the rewrite so the caller's rollback
+    # restores the old config instead of committing an unreadable one.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode" || return 1
+    else
+        # Extraction-fixture fallback (helper not sourced): preserve
+        # the pre-rewrite owner/group/mode exactly.
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || return 1
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || return 1
     fi
     return 0
 }
@@ -72522,7 +72579,11 @@ reality_verify_deploy() {
 _reality_rewrite_with_rollback() {
     local _core="$1" _cfg="$2" _new="$3" _svc="$4"; shift 4
     local _dir='' _bak=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
     _dir=$(dirname -- "$_cfg")
     _bak=$(mktemp "$_dir/.A-Box-reality-bak.XXXXXX") || return 1
     chmod 600 "$_bak" 2>/dev/null || true
@@ -72531,13 +72592,20 @@ _reality_rewrite_with_rollback() {
     if ! reality_rewrite_config_sni "$_core" "$_cfg" "$_new" "$@"; then
         rm -f -- "$_bak"; return 1
     fi
-    if restart_service_soft "$_svc"; then
+    # D1: a swap only counts when the service is really up afterwards.
+    # restart_service_soft samples is-active once, 2s after restart; a
+    # core that FATALs on startup (unreadable config, bad dest) can
+    # pass that sample and then crash-loop. routing_service_stable
+    # requires repeated active samples with a flat restart counter.
+    if restart_service_soft "$_svc" \
+        && { ! declare -F routing_service_stable >/dev/null 2>&1 || routing_service_stable "$_svc"; }; then
         rm -f -- "$_bak"; return 0
     fi
-    # Restart failed on the new SNI: roll the disk config back to the
-    # old SNI (the one .env/links still carry) and try to bring the
-    # service back on it. A failed restore is reported loudly: disk
-    # and .env may then disagree and need operator attention.
+    # Restart failed (or did not stay up) on the new SNI: roll the disk
+    # config back to the old SNI (the one .env/links still carry) and
+    # try to bring the service back on it. A failed restore is
+    # reported loudly: disk and .env may then disagree and need
+    # operator attention.
     if declare -F install_file_atomically >/dev/null 2>&1; then
         install_file_atomically "$_bak" "$_cfg" 600 || {
             msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
@@ -72552,7 +72620,31 @@ _reality_rewrite_with_rollback() {
         _bak=''
     fi
     [[ -n "$_bak" ]] && rm -f -- "$_bak"
-    restart_service_soft "$_svc" || true
+    # D1: the restored config needs the same runtime permissions as
+    # the rewritten one, or the rollback itself leaves the service
+    # unable to read its config.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        if ! _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode"; then
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        fi
+    else
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || {
+                msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+                return 1
+            }
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || {
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        }
+    fi
+    if ! restart_service_soft "$_svc" \
+        || { declare -F routing_service_stable >/dev/null 2>&1 && ! routing_service_stable "$_svc"; }; then
+        msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+    fi
     return 1
 }
 
@@ -99755,6 +99847,7 @@ EOF_FAKE_CURL
         VISION_SNI='old.example.com'; XHTTP_SNI='old.example.com'; VLESS_SNI='old.example.com'
         ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
         restart_service_soft() { return 1; }
+        routing_service_stable() { return 0; }
         _reality_rewrite_main_xray new.example.com old.example.com vision && exit 21
         [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 22
         restart_service_soft() { return 0; }
@@ -99762,6 +99855,23 @@ EOF_FAKE_CURL
         _reality_rewrite_main_xray new.example.com old.example.com xhttp || exit 23
         [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' ]] || exit 24
         [[ "$(jq -r '.inbounds[2].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'new.example.com' && "$VISION_SNI" == 'old.example.com' && "$XHTTP_SNI" == 'new.example.com' ]] || exit 25
+        # D1: rewrite/rollback must preserve service-readable config
+        # permissions (0640 root:runtime-group live; exact preserve
+        # here), and a restart that does not stay up rolls back so
+        # disk SNI still equals the globals write_env persists.
+        chmod 640 "$XRAY_SLOT_CFG"
+        _rv_grp=$(stat -c %g "$XRAY_SLOT_CFG")
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=1
+        VISION_SNI='old.example.com'; XHTTP_SNI='new.example.com'; VLESS_SNI='old.example.com'
+        restart_service_soft() { return 0; }
+        routing_service_stable() { return 1; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision && exit 31
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 32
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 33
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision || exit 34
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'swap.example.com' && "$VISION_SNI" == 'swap.example.com' ]] || exit 35
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 36
         # arbitration: pair verification re-probes a sibling whose
         # name moved after it verified; final-name failure is never
         # counted as verified.
@@ -100139,6 +100249,89 @@ EOF_FAKE_CURL
         _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
         _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
         _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        # D2: openssl pkeyutl -rawin needs OpenSSL 3.0+; on 1.1.1
+        # (Debian 10/11, Ubuntu 20.04, Rocky/Alma 8) the fixture could
+        # not sign at all and the fresh-mirror case failed even though
+        # production verification (ctypes libcrypto) works there. Sign
+        # through the same libcrypto EVP one-shot API as fallback; if
+        # neither path produces a signature the .sig stays empty and
+        # the case fails honestly (never a fake pass).
+        _geo_sign_mirror() {
+            if openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" -out "$tmp/geo-test-sig.bin" 2>/dev/null \
+                && [[ $(wc -c < "$tmp/geo-test-sig.bin" 2>/dev/null | tr -d ' ') == 64 ]]; then
+                base64 < "$tmp/geo-test-sig.bin" > "$_geo_mirror_dir/SHA256SUMS.sig"
+                return 0
+            fi
+            python3 -I - "$tmp/geo-test-priv.pem" "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.sig" <<'PY_GEO_SIGN'
+import base64, ctypes, ctypes.util, sys
+try:
+    pem = open(sys.argv[1]).read()
+    der = base64.b64decode(''.join(
+        line.strip() for line in pem.splitlines()
+        if line.strip() and not line.startswith('-----')))
+    msg = open(sys.argv[2], 'rb').read()
+except Exception:
+    sys.exit(1)
+# PKCS#8 Ed25519: fixed 16-byte prefix + 32-byte seed.
+if len(der) != 48 or not der.startswith(bytes.fromhex('302e020100300506032b657004220420')):
+    sys.exit(1)
+seed = der[16:]
+lib = None
+for name in ('libcrypto.so.1.1', 'libcrypto.so.3', 'libcrypto.so'):
+    try:
+        lib = ctypes.CDLL(name)
+        break
+    except Exception:
+        continue
+if lib is None:
+    found = ctypes.util.find_library('crypto')
+    if found:
+        try:
+            lib = ctypes.CDLL(found)
+        except Exception:
+            lib = None
+if lib is None:
+    sys.exit(1)
+try:
+    lib.OBJ_sn2nid.restype = ctypes.c_int
+    lib.OBJ_sn2nid.argtypes = [ctypes.c_char_p]
+    nid = lib.OBJ_sn2nid(b'ED25519')
+    if nid == 0:
+        sys.exit(1)
+    lib.EVP_PKEY_new_raw_private_key.restype = ctypes.c_void_p
+    lib.EVP_PKEY_new_raw_private_key.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_MD_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_MD_CTX_new.argtypes = []
+    lib.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_DigestSignInit.restype = ctypes.c_int
+    lib.EVP_DigestSignInit.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.EVP_DigestSign.restype = ctypes.c_int
+    lib.EVP_DigestSign.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p, ctypes.c_size_t]
+    pkey = lib.EVP_PKEY_new_raw_private_key(nid, None, seed, len(seed))
+    if not pkey:
+        sys.exit(1)
+    ctx = lib.EVP_MD_CTX_new()
+    if not ctx:
+        lib.EVP_PKEY_free(pkey)
+        sys.exit(1)
+    try:
+        if lib.EVP_DigestSignInit(ctx, None, None, None, pkey) != 1:
+            sys.exit(1)
+        sig = ctypes.create_string_buffer(64)
+        siglen = ctypes.c_size_t(64)
+        if lib.EVP_DigestSign(ctx, sig, ctypes.byref(siglen), msg, len(msg)) != 1 or siglen.value != 64:
+            sys.exit(1)
+    finally:
+        lib.EVP_MD_CTX_free(ctx)
+        lib.EVP_PKEY_free(pkey)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+open(sys.argv[3], 'w').write(base64.b64encode(sig.raw).decode() + '\n')
+PY_GEO_SIGN
+        }
         _geo_write_mirror() {
             {
                 printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
@@ -100149,7 +100342,7 @@ EOF_FAKE_CURL
                 printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
             } > "$_geo_mirror_dir/geo-manifest.txt"
             ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
-            openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" 2>/dev/null | base64 > "$_geo_mirror_dir/SHA256SUMS.sig"
+            _geo_sign_mirror || : > "$_geo_mirror_dir/SHA256SUMS.sig"
         }
         _geo_mirror_fetch() {
             (
@@ -100207,7 +100400,7 @@ EOF_FAKE_CURL
         fi
         [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
         unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
-        unset -f _geo_write_mirror _geo_mirror_fetch
+        unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
     else
         selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
     fi

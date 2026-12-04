@@ -2430,40 +2430,82 @@ reality_e2e_probe() {
     esac
 }
 
+# _reality_apply_config_permissions <core> <cfg> <orig-uid> <orig-gid> <orig-mode>
+# D1 (verify leg, S2 Run D): a rewritten live config must stay readable
+# by the service user. The normal deploy path ends in
+# prepare_abox_runtime_permissions (0640 root:runtime-group); the SNI
+# swap path installed 0600 root:root instead, so sing-box FATALed on
+# "permission denied" and crash-looped with the whole stack down.
+# Canonical live paths therefore go through that same prepare step;
+# any other path (self-test/fixture copies) keeps the exact
+# owner/group/mode the file had before the rewrite.
+_reality_apply_config_permissions() {
+    local _core="$1" _cfg="$2" _uid="${3:-}" _gid="${4:-}" _mode="${5:-}"
+    case "$_core:$_cfg" in
+        xray:/usr/local/etc/xray/config.json|sing-box:/etc/sing-box/config.json)
+            if declare -F prepare_abox_runtime_permissions >/dev/null 2>&1; then
+                prepare_abox_runtime_permissions "$_core"
+                return $?
+            fi
+            ;;
+    esac
+    [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || _mode=600
+    if (( EUID == 0 )) && [[ "$_uid" =~ ^[0-9]+$ && "$_gid" =~ ^[0-9]+$ ]]; then
+        chown "$_uid:$_gid" -- "$_cfg" 2>/dev/null || return 1
+    fi
+    chmod "$_mode" -- "$_cfg" 2>/dev/null || return 1
+    return 0
+}
+
 # reality_rewrite_config_sni <core> <cfg> <new-sni> <tag...>
 # Rewrite the Reality dest/SNI of the named inbounds in the live config,
-# validate with the core's own checker, install atomically (600).
+# validate with the core's own checker, install atomically, then
+# re-apply the runtime permissions the service user needs (D1).
 # Returns 1 (config untouched) when no named Reality inbound exists or
 # validation fails. Restart is the caller's job.
 reality_rewrite_config_sni() {
     local _core="$1" _cfg="$2" _sni="$3"; shift 3
-    local _dir='' _tmp='' _count=''
+    local _dir='' _tmp='' _count='' _tags_json='' _tag=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
     valid_sni "$_sni" || return 1
     (( $# >= 1 )) || return 1
     command -v jq >/dev/null 2>&1 || return 1
+    # D3: tags travel as a JSON array via --argjson, not jq --args /
+    # $ARGS.positional (jq 1.6+ only; Debian 10 ships jq 1.5, where
+    # --args is an unknown option and every swap silently failed).
+    # Tags are internal constants; anything outside a conservative
+    # charset is refused instead of being escaped by hand.
+    for _tag in "$@"; do
+        [[ "$_tag" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+        _tags_json="${_tags_json:+$_tags_json,}\"$_tag\""
+    done
+    _tags_json="[$_tags_json]"
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-reality-sni.XXXXXX") || return 1
     chmod 600 "$_tmp" 2>/dev/null || true
     if [[ "$_core" == 'xray' ]]; then
-        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .streamSettings.realitySettings)] | length' < "$_cfg" 2>/dev/null || printf '0')
         if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
-        jq --arg s "$_sni" --args '
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
             .inbounds |= map(
-              if (.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings
+              if (.tag as $t | $tags | index($t)) and .streamSettings.realitySettings
               then .streamSettings.realitySettings |= (.serverNames = [$s] | .target = ($s + ":443") | del(.dest))
-              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
         if [[ -x "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ]]; then
             XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" run -test -config "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
         fi
     elif [[ "$_core" == 'sing-box' ]]; then
-        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .tls.reality)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .tls.reality)] | length' < "$_cfg" 2>/dev/null || printf '0')
         if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
-        jq --arg s "$_sni" --args '
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
             .inbounds |= map(
-              if (.tag as $t | $ARGS.positional | index($t)) and .tls.reality
+              if (.tag as $t | $tags | index($t)) and .tls.reality
               then .tls.server_name = $s | .tls.reality.handshake.server = $s | .tls.reality.handshake.server_port = 443
-              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
         if [[ -x "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ]]; then
             "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" check -c "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
         fi
@@ -2476,6 +2518,21 @@ reality_rewrite_config_sni() {
     else
         mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
         chmod 600 "$_cfg" 2>/dev/null || true
+    fi
+    # D1: the atomic install pins root:root 0600; without this step the
+    # service user cannot read its own config and crash-loops. A
+    # permission failure fails the rewrite so the caller's rollback
+    # restores the old config instead of committing an unreadable one.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode" || return 1
+    else
+        # Extraction-fixture fallback (helper not sourced): preserve
+        # the pre-rewrite owner/group/mode exactly.
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || return 1
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || return 1
     fi
     return 0
 }
@@ -2605,7 +2662,11 @@ reality_verify_deploy() {
 _reality_rewrite_with_rollback() {
     local _core="$1" _cfg="$2" _new="$3" _svc="$4"; shift 4
     local _dir='' _bak=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
     _dir=$(dirname -- "$_cfg")
     _bak=$(mktemp "$_dir/.A-Box-reality-bak.XXXXXX") || return 1
     chmod 600 "$_bak" 2>/dev/null || true
@@ -2614,13 +2675,20 @@ _reality_rewrite_with_rollback() {
     if ! reality_rewrite_config_sni "$_core" "$_cfg" "$_new" "$@"; then
         rm -f -- "$_bak"; return 1
     fi
-    if restart_service_soft "$_svc"; then
+    # D1: a swap only counts when the service is really up afterwards.
+    # restart_service_soft samples is-active once, 2s after restart; a
+    # core that FATALs on startup (unreadable config, bad dest) can
+    # pass that sample and then crash-loop. routing_service_stable
+    # requires repeated active samples with a flat restart counter.
+    if restart_service_soft "$_svc" \
+        && { ! declare -F routing_service_stable >/dev/null 2>&1 || routing_service_stable "$_svc"; }; then
         rm -f -- "$_bak"; return 0
     fi
-    # Restart failed on the new SNI: roll the disk config back to the
-    # old SNI (the one .env/links still carry) and try to bring the
-    # service back on it. A failed restore is reported loudly: disk
-    # and .env may then disagree and need operator attention.
+    # Restart failed (or did not stay up) on the new SNI: roll the disk
+    # config back to the old SNI (the one .env/links still carry) and
+    # try to bring the service back on it. A failed restore is
+    # reported loudly: disk and .env may then disagree and need
+    # operator attention.
     if declare -F install_file_atomically >/dev/null 2>&1; then
         install_file_atomically "$_bak" "$_cfg" 600 || {
             msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
@@ -2635,7 +2703,31 @@ _reality_rewrite_with_rollback() {
         _bak=''
     fi
     [[ -n "$_bak" ]] && rm -f -- "$_bak"
-    restart_service_soft "$_svc" || true
+    # D1: the restored config needs the same runtime permissions as
+    # the rewritten one, or the rollback itself leaves the service
+    # unable to read its config.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        if ! _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode"; then
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        fi
+    else
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || {
+                msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+                return 1
+            }
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || {
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        }
+    fi
+    if ! restart_service_soft "$_svc" \
+        || { declare -F routing_service_stable >/dev/null 2>&1 && ! routing_service_stable "$_svc"; }; then
+        msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+    fi
     return 1
 }
 

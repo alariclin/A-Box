@@ -2334,6 +2334,7 @@ EOF_FAKE_CURL
         VISION_SNI='old.example.com'; XHTTP_SNI='old.example.com'; VLESS_SNI='old.example.com'
         ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
         restart_service_soft() { return 1; }
+        routing_service_stable() { return 0; }
         _reality_rewrite_main_xray new.example.com old.example.com vision && exit 21
         [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 22
         restart_service_soft() { return 0; }
@@ -2341,6 +2342,23 @@ EOF_FAKE_CURL
         _reality_rewrite_main_xray new.example.com old.example.com xhttp || exit 23
         [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' ]] || exit 24
         [[ "$(jq -r '.inbounds[2].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'new.example.com' && "$VISION_SNI" == 'old.example.com' && "$XHTTP_SNI" == 'new.example.com' ]] || exit 25
+        # D1: rewrite/rollback must preserve service-readable config
+        # permissions (0640 root:runtime-group live; exact preserve
+        # here), and a restart that does not stay up rolls back so
+        # disk SNI still equals the globals write_env persists.
+        chmod 640 "$XRAY_SLOT_CFG"
+        _rv_grp=$(stat -c %g "$XRAY_SLOT_CFG")
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=1
+        VISION_SNI='old.example.com'; XHTTP_SNI='new.example.com'; VLESS_SNI='old.example.com'
+        restart_service_soft() { return 0; }
+        routing_service_stable() { return 1; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision && exit 31
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 32
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 33
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision || exit 34
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'swap.example.com' && "$VISION_SNI" == 'swap.example.com' ]] || exit 35
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 36
         # arbitration: pair verification re-probes a sibling whose
         # name moved after it verified; final-name failure is never
         # counted as verified.
@@ -2718,6 +2736,89 @@ EOF_FAKE_CURL
         _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
         _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
         _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        # D2: openssl pkeyutl -rawin needs OpenSSL 3.0+; on 1.1.1
+        # (Debian 10/11, Ubuntu 20.04, Rocky/Alma 8) the fixture could
+        # not sign at all and the fresh-mirror case failed even though
+        # production verification (ctypes libcrypto) works there. Sign
+        # through the same libcrypto EVP one-shot API as fallback; if
+        # neither path produces a signature the .sig stays empty and
+        # the case fails honestly (never a fake pass).
+        _geo_sign_mirror() {
+            if openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" -out "$tmp/geo-test-sig.bin" 2>/dev/null \
+                && [[ $(wc -c < "$tmp/geo-test-sig.bin" 2>/dev/null | tr -d ' ') == 64 ]]; then
+                base64 < "$tmp/geo-test-sig.bin" > "$_geo_mirror_dir/SHA256SUMS.sig"
+                return 0
+            fi
+            python3 -I - "$tmp/geo-test-priv.pem" "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.sig" <<'PY_GEO_SIGN'
+import base64, ctypes, ctypes.util, sys
+try:
+    pem = open(sys.argv[1]).read()
+    der = base64.b64decode(''.join(
+        line.strip() for line in pem.splitlines()
+        if line.strip() and not line.startswith('-----')))
+    msg = open(sys.argv[2], 'rb').read()
+except Exception:
+    sys.exit(1)
+# PKCS#8 Ed25519: fixed 16-byte prefix + 32-byte seed.
+if len(der) != 48 or not der.startswith(bytes.fromhex('302e020100300506032b657004220420')):
+    sys.exit(1)
+seed = der[16:]
+lib = None
+for name in ('libcrypto.so.1.1', 'libcrypto.so.3', 'libcrypto.so'):
+    try:
+        lib = ctypes.CDLL(name)
+        break
+    except Exception:
+        continue
+if lib is None:
+    found = ctypes.util.find_library('crypto')
+    if found:
+        try:
+            lib = ctypes.CDLL(found)
+        except Exception:
+            lib = None
+if lib is None:
+    sys.exit(1)
+try:
+    lib.OBJ_sn2nid.restype = ctypes.c_int
+    lib.OBJ_sn2nid.argtypes = [ctypes.c_char_p]
+    nid = lib.OBJ_sn2nid(b'ED25519')
+    if nid == 0:
+        sys.exit(1)
+    lib.EVP_PKEY_new_raw_private_key.restype = ctypes.c_void_p
+    lib.EVP_PKEY_new_raw_private_key.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_MD_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_MD_CTX_new.argtypes = []
+    lib.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_DigestSignInit.restype = ctypes.c_int
+    lib.EVP_DigestSignInit.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.EVP_DigestSign.restype = ctypes.c_int
+    lib.EVP_DigestSign.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p, ctypes.c_size_t]
+    pkey = lib.EVP_PKEY_new_raw_private_key(nid, None, seed, len(seed))
+    if not pkey:
+        sys.exit(1)
+    ctx = lib.EVP_MD_CTX_new()
+    if not ctx:
+        lib.EVP_PKEY_free(pkey)
+        sys.exit(1)
+    try:
+        if lib.EVP_DigestSignInit(ctx, None, None, None, pkey) != 1:
+            sys.exit(1)
+        sig = ctypes.create_string_buffer(64)
+        siglen = ctypes.c_size_t(64)
+        if lib.EVP_DigestSign(ctx, sig, ctypes.byref(siglen), msg, len(msg)) != 1 or siglen.value != 64:
+            sys.exit(1)
+    finally:
+        lib.EVP_MD_CTX_free(ctx)
+        lib.EVP_PKEY_free(pkey)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+open(sys.argv[3], 'w').write(base64.b64encode(sig.raw).decode() + '\n')
+PY_GEO_SIGN
+        }
         _geo_write_mirror() {
             {
                 printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
@@ -2728,7 +2829,7 @@ EOF_FAKE_CURL
                 printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
             } > "$_geo_mirror_dir/geo-manifest.txt"
             ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
-            openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" 2>/dev/null | base64 > "$_geo_mirror_dir/SHA256SUMS.sig"
+            _geo_sign_mirror || : > "$_geo_mirror_dir/SHA256SUMS.sig"
         }
         _geo_mirror_fetch() {
             (
@@ -2786,7 +2887,7 @@ EOF_FAKE_CURL
         fi
         [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
         unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
-        unset -f _geo_write_mirror _geo_mirror_fetch
+        unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
     else
         selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
     fi

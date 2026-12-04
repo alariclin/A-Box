@@ -1,0 +1,224 @@
+name: Update Geo data mirror
+
+# F-1: populate the signed geo-mirror Release that fetch_geo_data falls
+# back to when the unauthenticated GitHub API is rate-limited (403).
+# Same trust model as wallos-mirror / test-tools-mirror / core-binaries:
+# assets verified against the upstream API digest, SHA256SUMS detached-
+# signed with the F-05 Ed25519 key (ABOX_SIGNING_PRIVKEY_B64 secret),
+# payload uploaded before SHA256SUMS so a partial publish fails closed
+# against the previous manifest. geo-manifest.txt (inside SHA256SUMS)
+# records the upstream tag + retrieval time; the client refuses a
+# mirror older than its freshness gate (default 30 days), so this
+# workflow must keep succeeding -- daily schedule, plus manual dispatch.
+#
+# Run manually: Actions -> Update Geo data mirror -> Run workflow
+# (dry_run=false to publish; the default dry run only builds + signs).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and sign without publishing (set false to publish)"
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    - cron: '23 4 * * *'
+  pull_request:
+    paths:
+      - '.github/workflows/update-geo-mirror.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/update-geo-mirror.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geo-mirror
+  cancel-in-progress: false
+
+jobs:
+  geo-mirror:
+    name: Build, verify, sign, and publish Geo mirror assets
+    if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
+      # Must match the release-2026 entry in install.sh ABOX_SIGNING_PUBKEYS.
+      ABOX_SIGNING_PUBKEY_B64: 7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=
+      GEO_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+
+      - name: Fetch upstream Geo assets and verify API digests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          out="$GITHUB_WORKSPACE/dist/geo"
+          mkdir -p "$out"
+          cd "$out"
+
+          release_json="$(gh api repos/Loyalsoldier/v2ray-rules-dat/releases/latest)"
+          tag="$(jq -er '.tag_name | select(test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))' <<<"$release_json")"
+          echo "Upstream Geo release: $tag"
+
+          for name in geoip.dat geosite.dat; do
+            digest="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$release_json")"
+            url="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$release_json")"
+            expected_url="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${tag}/${name}"
+            [[ "$url" == "$expected_url" ]] || {
+              echo "::error::Unexpected download URL for $name: $url"
+              exit 1
+            }
+            curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 \
+              "$url" -o "$name"
+            actual="sha256:$(sha256sum "$name" | awk '{print $1}')"
+            [[ "$actual" == "$digest" ]] || {
+              echo "::error::Digest mismatch for $name (api $digest, file $actual)"
+              exit 1
+            }
+            size="$(wc -c < "$name" | tr -d '[:space:]')"
+            (( size > 500000 )) || {
+              echo "::error::$name unexpectedly small: $size bytes"
+              exit 1
+            }
+            if head -c 256 "$name" | grep -Eiq '<(html|!doctype)'; then
+              echo "::error::$name looks like an HTML error page"
+              exit 1
+            fi
+            printf -v "sha_${name%%.*}" '%s' "${digest#sha256:}"
+            echo "$name: $size bytes, digest verified"
+          done
+
+          retrieved_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          {
+            printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
+            printf 'upstream_tag=%s\n' "$tag"
+            printf 'retrieved_at_utc=%s\n' "$retrieved_at"
+            printf 'geoip.dat.url=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/%s/geoip.dat\n' "$tag"
+            printf 'geoip.dat.sha256=%s\n' "$sha_geoip"
+            printf 'geosite.dat.url=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/%s/geosite.dat\n' "$tag"
+            printf 'geosite.dat.sha256=%s\n' "$sha_geosite"
+            printf 'validation=upstream-api-digest;size>500000;non-html\n'
+          } > geo-manifest.txt
+          sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(grep -cE '^[A-Fa-f0-9]{64}  ' SHA256SUMS)" -eq 3
+          cat geo-manifest.txt
+
+      - name: Sign SHA256SUMS (Ed25519, fail-closed)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$GITHUB_WORKSPACE/dist/geo"
+          if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64 not set; refusing to publish an unsigned Geo mirror."
+            exit 1
+          fi
+          umask 077
+          python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' "$ABOX_SIGNING_PRIVKEY_B64" > /tmp/abox-sign-priv.pem
+          openssl pkeyutl -sign -inkey /tmp/abox-sign-priv.pem -rawin \
+            -in SHA256SUMS | base64 > SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin \
+            -inkey <(openssl pkey -in /tmp/abox-sign-priv.pem -pubout) \
+            -rawin -in SHA256SUMS \
+            -sigfile <(base64 -d SHA256SUMS.sig) \
+            || { echo "::error::F-05 self-check failed for SHA256SUMS"; exit 1; }
+          derived_pub=$(openssl pkey -in /tmp/abox-sign-priv.pem -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)
+          if [[ "$derived_pub" != "$ABOX_SIGNING_PUBKEY_B64" ]]; then
+            echo "::error::Derived public key does not match install.sh trust anchor"
+            exit 1
+          fi
+          shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
+          echo "Signed: SHA256SUMS.sig (pubkey verified)"
+
+      - name: Publish Geo mirror Release
+        if: ${{ env.GEO_DRY_RUN != 'true' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag='geo-mirror'
+          title='Geo Data Mirror'
+          asset_dir="$GITHUB_WORKSPACE/dist/geo"
+          notes="$RUNNER_TEMP/geo-notes.md"
+          {
+            printf 'Stable, fixed-name signed mirror of the Loyalsoldier geoip.dat/geosite.dat assets.\n'
+            printf 'The installer uses this Release only when the upstream Geo Release API or download fails (e.g. unauthenticated API rate limit).\n'
+            printf 'Assets are verified against the upstream API digest before mirroring; SHA256SUMS is Ed25519-signed (F-05) and geo-manifest.txt records the upstream tag and retrieval time for the client freshness gate.\n'
+            printf 'Refreshed daily by .github/workflows/update-geo-mirror.yml.\n'
+          } > "$notes"
+          [[ -f "$asset_dir/SHA256SUMS.sig" ]] || {
+            echo "::error::SHA256SUMS.sig missing; refusing to publish unsigned manifest"
+            exit 1
+          }
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" \
+              --title "$title" --notes-file "$notes"
+          fi
+          gh release edit "$tag" --title "$title" --notes-file "$notes"
+          # Payload first, SHA256SUMS last: a partial update then fails
+          # closed against the previous signed manifest.
+          gh release upload "$tag" \
+            "$asset_dir/geoip.dat" "$asset_dir/geosite.dat" \
+            "$asset_dir/geo-manifest.txt" "$asset_dir/SHA256SUMS.sig" --clobber
+          gh release upload "$tag" "$asset_dir/SHA256SUMS" --clobber
+          gh release edit "$tag" --draft=false --latest=false
+          echo "Published ${title}: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+
+      - name: Verify published mirror round-trip
+        if: ${{ env.GEO_DRY_RUN != 'true' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/geo-mirror"
+          verify_dir="$RUNNER_TEMP/geo-verify"
+          mkdir -p "$verify_dir"
+          cd "$verify_dir"
+          # Release asset CDN propagation can lag the upload; retry.
+          for attempt in 1 2 3 4 5; do
+            if curl -fLsS --connect-timeout 10 --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS \
+               && curl -fLsS --connect-timeout 10 --max-time 60 "$base/SHA256SUMS.sig" -o SHA256SUMS.sig \
+               && curl -fLsS --connect-timeout 10 --max-time 60 "$base/geo-manifest.txt" -o geo-manifest.txt \
+               && cmp -s SHA256SUMS "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS"; then
+              break
+            fi
+            echo "Published assets not yet visible (attempt $attempt); waiting"
+            sleep 10
+            [[ "$attempt" != 5 ]] || { echo "::error::Published SHA256SUMS never matched the built one"; exit 1; }
+          done
+          python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' \
+            "$ABOX_SIGNING_PUBKEY_B64" > /tmp/abox-verify-pub.pem
+          openssl pkeyutl -verify -pubin -inkey /tmp/abox-verify-pub.pem \
+            -rawin -in SHA256SUMS \
+            -sigfile <(base64 -d SHA256SUMS.sig) \
+            || { echo "::error::Published SHA256SUMS signature does not verify"; exit 1; }
+          grep -E '  geo-manifest.txt$' SHA256SUMS | sha256sum -c -
+          echo "Published geo-mirror round-trip verified (signature + manifest hash)."
+
+  dry-run-validate:
+    if: ${{ github.event_name == 'pull_request' }}
+    name: Validate update-geo-mirror workflow (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+      - name: Validate workflow YAML parses
+        shell: bash
+        run: python3 -c "import yaml; yaml.safe_load(open('.github/workflows/update-geo-mirror.yml'))"
+      - name: Lint workflow with actionlint
+        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12, pinned to commit SHA

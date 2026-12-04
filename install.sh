@@ -76209,14 +76209,22 @@ for m in tf:
         # sing-box config data may be group-readable by its dedicated runtime
         # service account. Preserve root:root compatibility, but when a non-root
         # group is present it must be internally consistent within this archive.
+        # FIX3 (20261204): same class as in_xray / in_xl -- a gid==0
+        # DIRECTORY only needs no write bits (mode & 0o022), matching
+        # the live root:root 0755 default; the 0o077 bar applies to
+        # FILES only. The old dir=file rule rejected every backup on
+        # a host whose /etc/sing-box was never normalized to 0750.
         if m.uid != 0: raise SystemExit(1)
         if m.gid == 0:
-            if mode & 0o077: raise SystemExit(1)
+            if m.isdir():
+                if mode & 0o022: raise SystemExit(1)
+            else:
+                if mode & 0o077: raise SystemExit(1)
         else:
             if mode & 0o020: raise SystemExit(1)
             if sb_gid is None: sb_gid=m.gid
             elif m.gid != sb_gid: raise SystemExit(1)
-        if n == SB_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o077) == 0)): raise SystemExit(1)
+        if n == SB_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
     elif in_hy_acme:
         # Hysteria ACME state is runtime-owned to allow non-root renewal. The
         # source UID/GID are portable metadata, but must remain internally
@@ -76245,14 +76253,20 @@ for m in tf:
     elif in_hy:
         # Hysteria's top-level config tree is group-readable by its dedicated
         # runtime account; source group numbers are portable but must be consistent.
+        # FIX3 (20261204): same class as in_sb above -- a gid==0 DIRECTORY
+        # only needs no write bits (mode & 0o022); the 0o077 bar applies
+        # to FILES only.
         if m.uid != 0: raise SystemExit(1)
         if m.gid == 0:
-            if mode & 0o077: raise SystemExit(1)
+            if m.isdir():
+                if mode & 0o022: raise SystemExit(1)
+            else:
+                if mode & 0o077: raise SystemExit(1)
         else:
             if mode & 0o020: raise SystemExit(1)
             if hy_gid is None: hy_gid=m.gid
             elif m.gid != hy_gid: raise SystemExit(1)
-        if n == HY_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o077) == 0)): raise SystemExit(1)
+        if n == HY_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
     elif in_xl:
         # SYD-B2 E11: coexist xray-latest config mirrors the stable
         # Xray shape (dir root:abox-xray 0750, files root:abox-xray

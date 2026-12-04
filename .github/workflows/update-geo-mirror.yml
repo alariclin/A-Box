@@ -30,6 +30,7 @@ on:
   push:
     branches:
       - main
+      - fix/fullcov-f1-20261204
     paths:
       - '.github/workflows/update-geo-mirror.yml'
 

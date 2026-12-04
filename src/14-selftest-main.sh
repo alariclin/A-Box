@@ -2272,6 +2272,62 @@ EOF_FAKE_CURL
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
+    # FAIL-1: end-to-end Reality verification gate. Classifier separates
+    # handshake failure from network; the deploy loop swaps auto SNI
+    # candidates (<=3), never swaps explicit SNI, and never reports
+    # success unverified. Probe/selector are stubbed in a subshell; the
+    # loop, classifier, rewrite and explicit-detection code is real.
+    (
+        _rv_dir=$(mktemp -d "$tmp/fail1-rv.XXXXXX") || exit 1
+        printf 'ERROR reality verification failed\n' > "$_rv_dir/hs.log"
+        printf 'dial tcp: i/o timeout\n' > "$_rv_dir/net.log"
+        [[ "$(reality_probe_classify "$_rv_dir/hs.log" 000)" == 'handshake-failed' ]] || exit 2
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 000)" == 'network' ]] || exit 3
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 204)" == 'verified' ]] || exit 4
+        reality_e2e_probe() { case "$4" in bad*) return 2 ;; net*) return 3 ;; *) return 0 ;; esac; }
+        sni_auto_select_default() {
+            local _c
+            for _c in $FX_RV_CANDIDATES; do
+                case ",${ABOX_SNI_EXCLUDE:-}," in *",$_c,"*) continue ;; esac
+                printf '%s\n' "$_c"; return 0
+            done
+            return 1
+        }
+        _rv_rewrites=0
+        _rv_rewrite() { _rv_rewrites=$((_rv_rewrites + 1)); return 0; }
+        # auto bad -> swap -> verified
+        FX_RV_CANDIDATES='bad1.example.com good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 || exit 5
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'verified' && "$ABOX_REALITY_FINAL_SNI" == 'good2.example.com' && "$_rv_rewrites" == 1 ]] || exit 6
+        # all candidates fail -> nonzero, 2 rewrites (3 candidates)
+        FX_RV_CANDIDATES='bad2.example.com bad3.example.com bad4.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 7
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'handshake-failed' && "$_rv_rewrites" == 2 ]] || exit 8
+        # explicit fail -> nonzero, never swapped
+        FX_RV_CANDIDATES='good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad9.example.com pbk sid uuid tcp 1 _rv_rewrite >/dev/null 2>&1 && exit 9
+        [[ "$_rv_rewrites" == 0 ]] || exit 10
+        # network -> unverified, no swap
+        _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 net1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 11
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'unverified' && "$_rv_rewrites" == 0 ]] || exit 12
+        # explicit detection: auto vs typed vs env vs manual
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=0 ABOX_AUTO_SNI_SELECTED='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' && exit 13
+        reality_sni_is_explicit 'typed.example.com' || exit 14
+        ABOX_SNI_EXPLICIT='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' || exit 15
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=1
+        reality_sni_is_explicit 'auto.example.com' || exit 16
+        ABOX_SNI_MANUAL=0
+        # config rewrite: named tag swapped, sibling untouched, missing tag fails clean
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"bad1.example.com:443","serverNames":["bad1.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"keep.example.com:443","serverNames":["keep.example.com"]}}}]}' > "$_rv_dir/xray.json"
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good2.example.com vision || exit 17
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'good2.example.com' ]] || exit 18
+        [[ "$(jq -r '.inbounds[1].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'keep.example.com' ]] || exit 19
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good3.example.com nosuchtag && exit 20
+        rm -rf -- "$_rv_dir"
+    ) || { echo 'FAIL: FAIL-1 Reality end-to-end verification gate (classify/swap/explicit/network/rewrite)'; failures=$((failures + 1)); }
     local sni_diverse_in="$tmp/sni-diverse.in" sni_diverse_out="$tmp/sni-diverse.out"
     printf '%s\n' \
         'www.example.co.uk' 'example.co.uk' 'another.co.uk' \

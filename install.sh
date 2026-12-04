@@ -12900,6 +12900,48 @@ tr_msg() {
         fa:sni_auto_select_default_chosen) echo '%s بر اساس آزمون‌های محلی TLS/SAN/ALPN و امتیازهای ASN/منطقهٔ VPS انتخاب شد.' ;;
         zh-tw:sni_auto_select_default_chosen) echo '已依本機 TLS/SAN/ALPN 實測結果及 VPS ASN/地區評分選擇 %s。' ;;
         ja:sni_auto_select_default_chosen) echo 'このホストでの TLS/SAN/ALPN 実測と VPS の ASN/地域評価に基づき、%s を選択しました。' ;;
+        zh:reality_e2e_verified) echo 'Reality 端到端验流通过（SNI %s，真实握手成功）。' ;;
+        en:reality_e2e_verified) echo 'Reality end-to-end verification passed (SNI %s, real handshake succeeded).' ;;
+        ru:reality_e2e_verified) echo 'Сквозная проверка Reality пройдена (SNI %s, настоящее рукопожатие успешно).' ;;
+        fa:reality_e2e_verified) echo 'بررسی سرتاسری Reality موفق بود (SNI %s، دست‌دهی واقعی موفق شد).' ;;
+        zh-tw:reality_e2e_verified) echo 'Reality 端到端驗流通過（SNI %s，真實握手成功）。' ;;
+        ja:reality_e2e_verified) echo 'Reality のエンドツーエンド検証に合格しました（SNI %s、実際のハンドシェイク成功）。' ;;
+        zh:reality_e2e_swap) echo 'Reality 验流失败：SNI %s 的目标无法完成 Reality 握手验证，自动换候选 %s 重试。' ;;
+        en:reality_e2e_swap) echo 'Reality verification failed: the target for SNI %s cannot complete Reality handshake verification; automatically retrying with candidate %s.' ;;
+        ru:reality_e2e_swap) echo 'Проверка Reality не пройдена: цель для SNI %s не может завершить проверку рукопожатия Reality; автоматический повтор с кандидатом %s.' ;;
+        fa:reality_e2e_swap) echo 'بررسی Reality ناموفق بود: هدف SNI %s نمی‌تواند بررسی دست‌دهی Reality را کامل کند؛ تلاش خودکار با نامزد %s.' ;;
+        zh-tw:reality_e2e_swap) echo 'Reality 驗流失敗：SNI %s 的目標無法完成 Reality 握手驗證，自動換候選 %s 重試。' ;;
+        ja:reality_e2e_swap) echo 'Reality 検証に失敗しました。SNI %s のターゲットは Reality ハンドシェイク検証を完了できません。候補 %s で自動的に再試行します。' ;;
+        zh:reality_e2e_not_ready) echo 'Reality 未就绪：已试候选均无法完成 Reality 握手验证（最后 SNI %s），本次部署不算全成功；其他协议不受影响，请换 SNI 后重新部署。' ;;
+        en:reality_e2e_not_ready) echo 'Reality is NOT ready: every tried candidate failed Reality handshake verification (last SNI %s); this deployment is not a full success. Other protocols are unaffected; redeploy with a different SNI.' ;;
+        ru:reality_e2e_not_ready) echo 'Reality НЕ готов: все испробованные кандидаты не прошли проверку рукопожатия Reality (последний SNI %s); это развёртывание не является полным успехом. Другие протоколы не затронуты; разверните заново с другим SNI.' ;;
+        fa:reality_e2e_not_ready) echo 'Reality آماده نیست: همه نامزدهای آزموده‌شده در بررسی دست‌دهی Reality ناموفق بودند (آخرین SNI %s)؛ این استقرار موفقیت کامل نیست. پروتکل‌های دیگر تحت تأثیر نیستند؛ با SNI دیگری دوباره مستقر کنید.' ;;
+        zh-tw:reality_e2e_not_ready) echo 'Reality 未就緒：已試候選均無法完成 Reality 握手驗證（最後 SNI %s），本次部署不算全成功；其他協議不受影響，請換 SNI 後重新部署。' ;;
+        ja:reality_e2e_not_ready) echo 'Reality は未準備です。試した候補はすべて Reality ハンドシェイク検証に失敗しました（最後の SNI %s）。今回のデプロイは完全な成功ではありません。他のプロトコルには影響しません。別の SNI で再デプロイしてください。' ;;
+        zh:reality_e2e_explicit_not_ready) echo 'Reality 未就绪：你指定的 SNI %s 无法完成 Reality 握手验证；按指定不自动更换，本次部署不算全成功。' ;;
+        en:reality_e2e_explicit_not_ready) echo 'Reality is NOT ready: your specified SNI %s cannot complete Reality handshake verification; it was not auto-replaced, and this deployment is not a full success.' ;;
+        ru:reality_e2e_explicit_not_ready) echo 'Reality НЕ готов: указанный вами SNI %s не может завершить проверку рукопожатия Reality; автоматической замены не было, и это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_explicit_not_ready) echo 'Reality آماده نیست: SNI مشخص‌شده %s نمی‌تواند بررسی دست‌دهی Reality را کامل کند؛ به‌صورت خودکار جایگزین نشد و این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_explicit_not_ready) echo 'Reality 未就緒：你指定的 SNI %s 無法完成 Reality 握手驗證；按指定不自動更換，本次部署不算全成功。' ;;
+        ja:reality_e2e_explicit_not_ready) echo 'Reality は未準備です。指定された SNI %s は Reality ハンドシェイク検証を完了できません。自動置換は行われず、今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_unverified_network) echo 'Reality 未验证：验流目标网络不通，无法判定 SNI %s 的握手是否可用（未自动更换）；本次部署不算全成功，请检查出站网络后复测。' ;;
+        en:reality_e2e_unverified_network) echo 'Reality UNVERIFIED: the verification targets were unreachable, so the handshake for SNI %s could not be judged (not auto-replaced); this deployment is not a full success. Check outbound network and retest.' ;;
+        ru:reality_e2e_unverified_network) echo 'Reality НЕ ПРОВЕРЕН: цели проверки были недоступны, поэтому рукопожатие для SNI %s оценить не удалось (автоматической замены не было); это развёртывание не является полным успехом. Проверьте исходящую сеть и повторите проверку.' ;;
+        fa:reality_e2e_unverified_network) echo 'Reality بررسی‌نشده است: هدف‌های بررسی در دسترس نبودند، پس دست‌دهی SNI %s قابل قضاوت نبود (جایگزینی خودکار انجام نشد)؛ این استقرار موفقیت کامل نیست. شبکه خروجی را بررسی و دوباره آزمایش کنید.' ;;
+        zh-tw:reality_e2e_unverified_network) echo 'Reality 未驗證：驗流目標網路不通，無法判定 SNI %s 的握手是否可用（未自動更換）；本次部署不算全成功，請檢查出站網路後複測。' ;;
+        ja:reality_e2e_unverified_network) echo 'Reality は未検証です。検証先に到達できず、SNI %s のハンドシェイクを判定できませんでした（自動置換なし）。今回のデプロイは完全な成功ではありません。送信ネットワークを確認して再テストしてください。' ;;
+        zh:reality_e2e_unverified_probe) echo 'Reality 未验证：本机缺少验流探针所需组件，无法判定 SNI %s（未自动更换）；本次部署不算全成功。' ;;
+        en:reality_e2e_unverified_probe) echo 'Reality UNVERIFIED: this host lacks a component the verification probe needs, so SNI %s could not be judged (not auto-replaced); this deployment is not a full success.' ;;
+        ru:reality_e2e_unverified_probe) echo 'Reality НЕ ПРОВЕРЕН: на этом хосте отсутствует компонент, нужный зонду проверки, поэтому SNI %s оценить не удалось (автоматической замены не было); это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_unverified_probe) echo 'Reality بررسی‌نشده است: این میزبان مؤلفه موردنیاز کاوشگر بررسی را ندارد، پس SNI %s قابل قضاوت نبود (جایگزینی خودکار انجام نشد)؛ این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_unverified_probe) echo 'Reality 未驗證：本機缺少驗流探針所需元件，無法判定 SNI %s（未自動更換）；本次部署不算全成功。' ;;
+        ja:reality_e2e_unverified_probe) echo 'Reality は未検証です。このホストには検証プローブに必要なコンポーネントがなく、SNI %s を判定できませんでした（自動置換なし）。今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_no_candidate) echo 'Reality 未就绪：SNI %s 握手验证失败且没有更多合格候选可换，本次部署不算全成功。' ;;
+        en:reality_e2e_no_candidate) echo 'Reality is NOT ready: SNI %s failed handshake verification and no further qualified candidate is available; this deployment is not a full success.' ;;
+        ru:reality_e2e_no_candidate) echo 'Reality НЕ готов: SNI %s не прошёл проверку рукопожатия, и других квалифицированных кандидатов нет; это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_no_candidate) echo 'Reality آماده نیست: SNI %s در بررسی دست‌دهی ناموفق بود و نامزد واجد شرایط دیگری در دسترس نیست؛ این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_no_candidate) echo 'Reality 未就緒：SNI %s 握手驗證失敗且沒有更多合格候選可換，本次部署不算全成功。' ;;
+        ja:reality_e2e_no_candidate) echo 'Reality は未準備です。SNI %s はハンドシェイク検証に失敗し、他に適格な候補がありません。今回のデプロイは完全な成功ではありません。' ;;
         zh:sni_load_candidate_seed_cache_update_failed) echo 'SNI 数据已下载并通过格式校验，但无法安全更新本地缓存；本次测试将使用临时校验副本。' ;;
         en:sni_load_candidate_seed_cache_update_failed) echo 'SNI data was downloaded and passed format validation, but the local cache could not be updated safely; this test will use a temporary validated copy.' ;;
         ru:sni_load_candidate_seed_cache_update_failed) echo 'Данные SNI загружены и прошли проверку формата, но безопасно обновить локальный кеш не удалось; для этого теста будет использована проверенная временная копия.' ;;
@@ -35428,6 +35470,7 @@ pre_install_setup() {
     # SNI (ABOX_SNI_EXPLICIT) that fails verification stops the deploy
     # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
+    ABOX_SNI_MANUAL=0
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
         # Explicit choice failed inside the selector (the selector already
@@ -35465,6 +35508,9 @@ pre_install_setup() {
             # die() -- nonzero exit, never prompts.
             if [[ -t 0 ]]; then
                 ABOX_AUTO_SNI_SELECTED=$(prompt_reality_sni "$L_VISION" "$DEF_V_PORT") || return 1
+                # FAIL-1: manually entered SNI is explicit -- a failed
+                # Reality verification must report, never auto-swap it.
+                ABOX_SNI_MANUAL=1
             else
                 die "$(tr_msg pi_oneclick_sni_fail)"
             fi
@@ -42385,7 +42431,12 @@ deploy_xray_trojan_landing() {
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_xray_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_xray_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-6 rescan: the live config may legally carry // or /* */
@@ -42506,16 +42557,23 @@ deploy_xray_trojan_landing() {
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='xray' _RV_SVC='xray'
+    reality_verify_deploy xray trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-xray}" "$(tprintf sl_node_port 'Trojan-Reality (Xray)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # N1: trojan-path REALITY notice (trojan-variant mihomo line; no YAML here).
     show_reality_mlkem_notice 0 1
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
@@ -42528,6 +42586,8 @@ deploy_xray_trojan_landing() {
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 # Standalone Trojan-Reality via sing-box (toolbox entry).
@@ -42674,7 +42734,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # Build the trojan+reality inbound object.
@@ -42756,16 +42821,23 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-sb}" "$(tprintf sl_node_port 'Trojan-Reality (sing-box)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
@@ -42776,6 +42848,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -43482,7 +43556,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto 'AnyTLS')
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto 'AnyTLS' > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
@@ -43566,17 +43645,24 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box anytls "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
     local link="anytls://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}#AnyTLS-Reality"
-    msg "${GREEN}$(tr_msg anytls_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg anytls_done)${NC}"
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-anytls}" "$(tprintf sl_node_port 'AnyTLS-Reality' "$port")" "$link"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -43584,6 +43670,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -50635,6 +50723,30 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    # FAIL-1: end-to-end Reality verification before this deploy may
+    # report success. Auto-selected SNI that fails the real handshake
+    # swaps candidates (config rewrite + restart + re-verify, <=3);
+    # explicit SNI only reports. Failure keeps the deployed stack
+    # (SS/HY2 still work) but skips the last-successful SNI record and
+    # makes the deploy return nonzero after the links are shown.
+    local _rv_failed=0 _rv_vision_state='none' _rv_xhttp_state='none' _rv_explicit=0 _rv_vision_sni_before=''
+    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
+        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
+        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+    fi
+    if [[ "$MODE_IN" == *'XHTTP'* ]]; then
+        _rv_vision_sni_before="${VISION_SNI:-}"
+        _rv_explicit=0; reality_sni_is_explicit "${XHTTP_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy xray vless "${XHTTP_PORT:-2053}" "${XHTTP_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" xhttp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
+        _rv_xhttp_state="$ABOX_REALITY_VERIFY_STATE"
+        # A swap on a name shared with Vision changed Vision too:
+        # re-verify Vision on the new name before claiming success.
+        if [[ "$_rv_vision_state" == 'verified' && "${VISION_SNI:-}" != "$_rv_vision_sni_before" ]]; then
+            reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp 0 _reality_rewrite_main_xray || _rv_failed=1
+            _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+        fi
+    fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
     if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
@@ -50651,8 +50763,9 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if [[ "$_rv_xhttp_state" == 'verified' ]] && valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -50722,6 +50835,8 @@ EOF_SVC
             msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
         fi
     fi
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -51199,6 +51314,13 @@ EOF_SVC
     service_manager start sing-box
     setup_active_defense
     setup_health_monitor
+    # FAIL-1: end-to-end Reality verification (see deploy_xray).
+    local _rv_failed=0 _rv_vision_state='none' _rv_explicit=0
+    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
+        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy sing-box vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_singbox || _rv_failed=1
+        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+    fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
     prune_owned_core_families_except sing-box
@@ -51241,8 +51363,8 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -51284,6 +51406,8 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -71186,6 +71310,10 @@ sni_build_diverse_candidate_pool() {
 #   ABOX_SNI_MAX_BATCHES=<n>      disjoint batches to try (default 3)
 #   ABOX_SNI_BATCH_SIZE=<n>       candidates per batch (default 16)
 #   ABOX_SNI_PROBE_BUDGET_S=<n>   wall-clock budget for batch probing (default 300)
+#   ABOX_SNI_EXCLUDE=<a,b,...>    names never selected (FAIL-1 swap retries
+#                                 exclude every dest that failed Reality
+#                                 handshake verification; explicit SNI is
+#                                 unaffected, it is never swapped)
 # Prints the selected SNI on stdout; diagnostics go to stderr. Returns 0 on
 # selection, 1 otherwise. Never writes config, restarts a service, or emits a link.
 # R3-14/L11 forwarding EXIT trap (see the L11 comment inside
@@ -71630,6 +71758,7 @@ sni_auto_select_default() {
                     fi
                     while IFS=$'\t' read -r score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty; do
                         [[ -n "$domain" ]] || continue
+                        case ",${ABOX_SNI_EXCLUDE:-}," in *",$domain,"*) continue ;; esac
                         tier=$(sni_report_fit_tier "$tls13" "$alpn" "$san" "$asnmatch" "$samecountry" "$cdnpenalty")
                         case "$tier" in
                             A|B|C)
@@ -71666,6 +71795,7 @@ sni_auto_select_default() {
     # A previously saved Amazon target gets exactly the same treatment.
     if _saved=$(sni_load_last_successful 2>/dev/null); then
         IFS=$'\t' read -r saved_sni saved_port saved_date <<< "$_saved"
+        case ",${ABOX_SNI_EXCLUDE:-}," in *",$saved_sni,"*) saved_sni='' ;; esac
         if valid_sni "$saved_sni"; then
             _tier=$(sni_probe_candidate_tier "$saved_sni" 2>/dev/null || printf 'N')
             case "$_tier" in
@@ -71707,6 +71837,11 @@ sni_auto_select_default() {
 # stderr so the result can be captured with $(...).
 sni_prompt_or_auto() {
     local _in='' _tier='' _answer='' _dns_rc=0 _label="${1:-Trojan-Reality}"
+    # FAIL-1: record whether the operator typed the SNI (explicit, never
+    # auto-swapped after a failed Reality verification) or accepted the
+    # auto selection. Callers that need the flag must not capture this
+    # function in $(...) -- the subshell would lose it.
+    ABOX_SNI_PROMPT_EXPLICIT=0
     while true; do
         printf '%s' "$(tr_msg sni_custom_prompt)" >&2
         read -r _in || _in=''
@@ -71715,6 +71850,7 @@ sni_prompt_or_auto() {
         # behaviour: fall back to the verified auto-select.
         if [[ -z "$_in" ]] || ! valid_sni "$_in"; then
             [[ -n "$_in" ]] && printf '%s\n' "$(tr_msg sni_custom_invalid)" >&2
+            [[ -n "${ABOX_SNI_EXPLICIT:-}" ]] && ABOX_SNI_PROMPT_EXPLICIT=1
             sni_auto_select_default 2>/dev/null || { printf '%s\n' '[SNI auto] No verified SNI candidate is available; refusing to substitute an unverified fallback.' >&2; return 1; }
             return 0
         fi
@@ -71730,6 +71866,7 @@ sni_prompt_or_auto() {
         case "$_tier" in
             A|B|C)
                 printf '%s\n' "${GREEN}[SNI custom] $(tprintf sni_ok_tier "$_tier")$NC" >&2
+                ABOX_SNI_PROMPT_EXPLICIT=1
                 printf '%s' "$_in"
                 return 0
                 ;;
@@ -71745,10 +71882,339 @@ sni_prompt_or_auto() {
         esac
         # R/D/N: loud warning above; explicit second confirmation, default refuse.
         read -r -p "$(tprintf continue_or_reset "$_label")" _answer || continue
-        is_yes "$_answer" && { printf '%s' "$_in"; return 0; }
+        is_yes "$_answer" && { ABOX_SNI_PROMPT_EXPLICIT=1; printf '%s' "$_in"; return 0; }
     done
 }
 
+
+# FAIL-1 (full-coverage 2026-12-04): end-to-end Reality verification.
+# The auto-SNI selector grades TLS/SAN/ALPN only; a dest can pass every
+# tier check yet fail the Reality handshake verification on the client
+# (S2: blog.visualstudio.com, "reality verification failed" twice, deploy
+# reported success, node unusable). Every Reality deploy therefore runs
+# a real handshake through the just-deployed inbound before it may
+# report success: a temporary client of the same core connects to the
+# local inbound with the deployed credentials and fetches a deterministic
+# external target through it. Handshake failure on an auto-selected SNI
+# swaps in the next qualified candidate (ABOX_SNI_EXCLUDE), rewrites the
+# config, restarts the core and re-verifies, at most 3 candidates total.
+# An explicitly specified SNI is never swapped. Network/probe failures
+# are reported as unverified, never as success and never as an SNI fault.
+#
+# reality_probe_classify <client-log> <http-code>: pure classifier.
+# Prints verified | handshake-failed | network. An HTTP response through
+# the proxy proves the handshake; the cores' own verification-failure
+# log lines prove the dest is unverifiable; anything else is network /
+# inconclusive (target unreachable, DNS, egress), which must not be
+# blamed on the SNI.
+reality_probe_classify() {
+    local _log="${1:-}" _code="${2:-000}"
+    if [[ "$_code" =~ ^[0-9]{3}$ && "$_code" != '000' ]]; then
+        printf 'verified\n'; return 0
+    fi
+    if [[ -n "$_log" && -f "$_log" ]] && grep -qiE 'reality verification failed|received real certificate|REALITY[^ ]* (handshake )?(verification )?(failed|invalid)|invalid SNI' "$_log" 2>/dev/null; then
+        printf 'handshake-failed\n'; return 0
+    fi
+    printf 'network\n'; return 0
+}
+
+# reality_e2e_probe <core> <proto> <port> <sni> <pbk> <sid> <credential> <transport>
+#   core: xray|sing-box   proto: vless|trojan|anytls   transport: tcp|xhttp
+# Returns 0 verified, 2 handshake-failed (confirmed on a second fresh
+# client), 3 network/inconclusive, 4 probe unavailable on this host.
+# Bounded: client start wait <=5s, each target curl --max-time 8s, at
+# most 3 targets; the success path stops at the first target.
+reality_e2e_probe() {
+    local _core="$1" _proto="$2" _port="$3" _sni="$4" _pbk="$5" _sid="$6" _cred="$7" _transport="${8:-tcp}"
+    local _bin='' _dir='' _cfg='' _log='' _sport='' _pid='' _tries=0 _target='' _code='' _class=''
+    local -a _targets=()
+    case "$_core" in
+        xray) _bin="${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ;;
+        sing-box) _bin="${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ;;
+        *) return 4 ;;
+    esac
+    [[ -x "$_bin" ]] || return 4
+    command -v curl >/dev/null 2>&1 || return 4
+    command -v jq >/dev/null 2>&1 || return 4
+    valid_sni "$_sni" || return 4
+    [[ "$_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$_port >= 1 && 10#$_port <= 65535 )) || return 4
+    [[ -n "$_pbk" && -n "$_sid" && -n "$_cred" ]] || return 4
+    if [[ -n "${ABOX_REALITY_PROBE_TARGETS:-}" ]]; then
+        read -r -a _targets <<< "$ABOX_REALITY_PROBE_TARGETS"
+    else
+        _targets=('https://www.gstatic.com/generate_204' 'http://cp.cloudflare.com/generate_204' 'http://www.msftconnecttest.com/connecttest.txt')
+    fi
+    _dir=$(mktemp -d /tmp/A-Box-reality-probe.XXXXXX) || return 4
+    chmod 700 "$_dir" 2>/dev/null || { rm -rf -- "$_dir"; return 4; }
+    _cfg="$_dir/client.json"; _log="$_dir/client.log"
+    # Free loopback port for the temporary client's SOCKS inbound.
+    if command -v python3 >/dev/null 2>&1; then
+        _sport=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true)
+    fi
+    [[ "$_sport" =~ ^[0-9]+$ ]] || _sport=$(( 20000 + (RANDOM % 20000) ))
+    if [[ "$_core" == 'xray' ]]; then
+        jq -n --argjson sport "$_sport" --argjson port "$_port" --arg proto "$_proto" \
+            --arg transport "$_transport" --arg sni "$_sni" \
+            --rawfile pbk <(printf '%s' "$_pbk") --rawfile sid <(printf '%s' "$_sid") \
+            --rawfile cred <(printf '%s' "$_cred") '
+            {log:{loglevel:"warning"},
+             inbounds:[{tag:"probe-in",listen:"127.0.0.1",port:$sport,protocol:"socks",settings:{udp:false}}],
+             outbounds:[(
+               (if $proto == "trojan"
+                then {tag:"probe-out",protocol:"trojan",settings:{servers:[{address:"127.0.0.1",port:$port,password:$cred}]}}
+                else {tag:"probe-out",protocol:"vless",settings:{vnext:[{address:"127.0.0.1",port:$port,users:[({id:$cred,encryption:"none"} + (if $transport == "tcp" then {flow:"xtls-rprx-vision"} else {} end))]}]}}
+                end)
+               + {streamSettings:({network:$transport,security:"reality",
+                    realitySettings:{serverName:$sni,fingerprint:"chrome",publicKey:$pbk,shortId:$sid,spiderX:"/"}}
+                   + (if $transport == "xhttp" then {xhttpSettings:{mode:"auto",path:"/xhttp"}} else {} end))}
+             )]}' > "$_cfg" 2>/dev/null || { rm -rf -- "$_dir"; return 4; }
+    else
+        jq -n --argjson sport "$_sport" --argjson port "$_port" --arg proto "$_proto" \
+            --arg sni "$_sni" \
+            --rawfile pbk <(printf '%s' "$_pbk") --rawfile sid <(printf '%s' "$_sid") \
+            --rawfile cred <(printf '%s' "$_cred") '
+            {log:{level:"warn",timestamp:true},
+             inbounds:[{tag:"probe-in",type:"mixed",listen:"127.0.0.1",listen_port:$sport}],
+             outbounds:[(
+               (if $proto == "trojan"
+                then {tag:"probe-out",type:"trojan",server:"127.0.0.1",server_port:$port,password:$cred}
+                elif $proto == "anytls"
+                then {tag:"probe-out",type:"anytls",server:"127.0.0.1",server_port:$port,password:$cred}
+                else {tag:"probe-out",type:"vless",server:"127.0.0.1",server_port:$port,uuid:$cred,flow:"xtls-rprx-vision"}
+                end)
+               + {tls:{enabled:true,server_name:$sni,
+                    utls:{enabled:true,fingerprint:"chrome"},
+                    reality:{enabled:true,public_key:$pbk,short_id:$sid}}}
+             )]}' > "$_cfg" 2>/dev/null || { rm -rf -- "$_dir"; return 4; }
+    fi
+    chmod 600 "$_cfg" 2>/dev/null || true
+    # One probe round: fresh client, try targets in order. Sets _class.
+    # Runs in the current shell (no subshell) so _pid cleanup is exact;
+    # the client is killed by PID, never by pattern.
+    _reality_probe_round() {
+        : > "$_log" 2>/dev/null || return 4
+        # Clear proxy env: the probe client must dial the loopback
+        # inbound directly, never through an operator-shell proxy.
+        if [[ "$_core" == 'xray' ]]; then
+            XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY "$_bin" run -config "$_cfg" >"$_log" 2>&1 9>&- 10>&- &
+        else
+            env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY "$_bin" run -c "$_cfg" >"$_log" 2>&1 9>&- 10>&- &
+        fi
+        _pid=$!
+        _tries=0
+        while (( _tries < 20 )); do
+            kill -0 "$_pid" 2>/dev/null || break
+            # Wait until the SOCKS listener accepts TCP (<=5s).
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$_sport" 2>/dev/null && break
+            elif (( _tries >= 4 )); then
+                break
+            fi
+            sleep 0.25; _tries=$((_tries + 1))
+        done
+        if ! kill -0 "$_pid" 2>/dev/null; then
+            _class='network'; _pid=''; return 0
+        fi
+        _class='network'
+        for _target in "${_targets[@]}"; do
+            _code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 \
+                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000')
+            _class=$(reality_probe_classify "$_log" "$_code")
+            [[ "$_class" == 'network' ]] || break
+        done
+        kill "$_pid" 2>/dev/null || true
+        _tries=0
+        while (( _tries < 20 )) && kill -0 "$_pid" 2>/dev/null; do sleep 0.1; _tries=$((_tries + 1)); done
+        kill -9 "$_pid" 2>/dev/null || true
+        wait "$_pid" 2>/dev/null || true
+        _pid=''
+        return 0
+    }
+    _reality_probe_round
+    if [[ "$_class" == 'handshake-failed' ]]; then
+        # Confirm on a second fresh client before blaming the dest:
+        # a transient dest flap must not burn a candidate.
+        _reality_probe_round
+    fi
+    rm -rf -- "$_dir"
+    case "$_class" in
+        verified) return 0 ;;
+        handshake-failed) return 2 ;;
+        *) return 3 ;;
+    esac
+}
+
+# reality_rewrite_config_sni <core> <cfg> <new-sni> <tag...>
+# Rewrite the Reality dest/SNI of the named inbounds in the live config,
+# validate with the core's own checker, install atomically (600).
+# Returns 1 (config untouched) when no named Reality inbound exists or
+# validation fails. Restart is the caller's job.
+reality_rewrite_config_sni() {
+    local _core="$1" _cfg="$2" _sni="$3"; shift 3
+    local _dir='' _tmp='' _count=''
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    valid_sni "$_sni" || return 1
+    (( $# >= 1 )) || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _dir=$(dirname -- "$_cfg")
+    _tmp=$(mktemp "$_dir/.A-Box-reality-sni.XXXXXX") || return 1
+    chmod 600 "$_tmp" 2>/dev/null || true
+    if [[ "$_core" == 'xray' ]]; then
+        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
+        jq --arg s "$_sni" --args '
+            .inbounds |= map(
+              if (.tag as $t | $ARGS.positional | index($t)) and .streamSettings.realitySettings
+              then .streamSettings.realitySettings |= (.serverNames = [$s] | .target = ($s + ":443") | del(.dest))
+              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+        if [[ -x "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ]]; then
+            XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" run -test -config "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+        fi
+    elif [[ "$_core" == 'sing-box' ]]; then
+        _count=$(jq -r --args '[.inbounds[]? | select((.tag as $t | $ARGS.positional | index($t)) and .tls.reality)] | length' -- "$@" < "$_cfg" 2>/dev/null || printf '0')
+        if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
+        jq --arg s "$_sni" --args '
+            .inbounds |= map(
+              if (.tag as $t | $ARGS.positional | index($t)) and .tls.reality
+              then .tls.server_name = $s | .tls.reality.handshake.server = $s | .tls.reality.handshake.server_port = 443
+              else . end)' -- "$@" < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+        if [[ -x "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ]]; then
+            "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" check -c "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+        fi
+    else
+        rm -f -- "$_tmp"; return 1
+    fi
+    if declare -F install_file_atomically >/dev/null 2>&1; then
+        install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; return 1; }
+        rm -f -- "$_tmp"
+    else
+        mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+        chmod 600 "$_cfg" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# reality_verify_deploy <core> <proto> <port> <sni> <pbk> <sid> <credential>
+#                       <transport> <explicit:0|1> <rewrite-fn>
+# Verify the deployed Reality inbound end to end. On handshake failure
+# with an auto-selected SNI, swap candidates (<=3 total): pick the next
+# qualified SNI excluding every tried name, call <rewrite-fn> <new> <old>
+# (rewrites config, restarts the core, updates caller state), re-verify.
+# Explicit SNI is never swapped. Sets ABOX_REALITY_FINAL_SNI and
+# ABOX_REALITY_VERIFY_STATE (verified|handshake-failed|unverified).
+# Returns 0 only when verified; the caller must not report full success
+# or persist the SNI as last-successful on a nonzero return.
+reality_verify_deploy() {
+    local _core="$1" _proto="$2" _port="$3" _sni="$4" _pbk="$5" _sid="$6" _cred="$7" _transport="$8" _explicit="$9" _rewrite_fn="${10}"
+    local _attempt=1 _rc=0 _tried='' _new=''
+    ABOX_REALITY_FINAL_SNI="$_sni"
+    ABOX_REALITY_VERIFY_STATE='unverified'
+    while (( _attempt <= 3 )); do
+        reality_e2e_probe "$_core" "$_proto" "$_port" "$_sni" "$_pbk" "$_sid" "$_cred" "$_transport"
+        _rc=$?
+        ABOX_REALITY_FINAL_SNI="$_sni"
+        case "$_rc" in
+            0)
+                ABOX_REALITY_VERIFY_STATE='verified'
+                msg "${GREEN}$(tprintf reality_e2e_verified "$_sni")${NC}"
+                return 0
+                ;;
+            4)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_probe "$_sni")${NC}" >&2
+                return 1
+                ;;
+            3)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_network "$_sni")${NC}" >&2
+                return 1
+                ;;
+            2)
+                ABOX_REALITY_VERIFY_STATE='handshake-failed'
+                if [[ "$_explicit" == '1' ]]; then
+                    msg "${RED}$(tprintf reality_e2e_explicit_not_ready "$_sni")${NC}" >&2
+                    return 1
+                fi
+                if (( _attempt >= 3 )); then
+                    msg "${RED}$(tprintf reality_e2e_not_ready "$_sni")${NC}" >&2
+                    return 1
+                fi
+                _tried="${_tried:+$_tried,}$_sni"
+                _new=$(ABOX_SNI_EXCLUDE="$_tried" sni_auto_select_default 2>/dev/null) || _new=''
+                if ! valid_sni "$_new" || [[ "$_new" == "$_sni" ]]; then
+                    msg "${RED}$(tprintf reality_e2e_no_candidate "$_sni")${NC}" >&2
+                    return 1
+                fi
+                msg "${YELLOW}$(tprintf reality_e2e_swap "$_sni" "$_new")${NC}"
+                if ! "$_rewrite_fn" "$_new" "$_sni"; then
+                    msg "${RED}$(tprintf reality_e2e_not_ready "$_new")${NC}" >&2
+                    ABOX_REALITY_FINAL_SNI="$_new"
+                    return 1
+                fi
+                _sni="$_new"
+                _attempt=$((_attempt + 1))
+                ;;
+            *)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_network "$_sni")${NC}" >&2
+                return 1
+                ;;
+        esac
+    done
+    return 1
+}
+
+# FAIL-1 rewrite callbacks for reality_verify_deploy. Each rewrites only
+# the inbounds that carried the failed SNI (an explicit sibling SNI is
+# never clobbered), restarts the core, and updates caller state. The
+# standalone callback reads $cfg/$tag/$sni from the deploy function's
+# locals (bash dynamic scoping) plus _RV_CORE/_RV_SVC set by the caller.
+_reality_rewrite_main_xray() {
+    local _new="$1" _old="$2"
+    local -a _tags=()
+    [[ "${VISION_SNI:-}" == "$_old" ]] && _tags+=(vision vision-enc)
+    [[ "${XHTTP_SNI:-}" == "$_old" ]] && _tags+=(xhttp xhttp-enc)
+    (( ${#_tags[@]} >= 1 )) || return 1
+    reality_rewrite_config_sni xray "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" "$_new" "${_tags[@]}" || return 1
+    restart_service_soft xray || return 1
+    [[ "${VISION_SNI:-}" == "$_old" ]] && VISION_SNI="$_new"
+    [[ "${XHTTP_SNI:-}" == "$_old" ]] && XHTTP_SNI="$_new"
+    [[ "${VLESS_SNI:-}" == "$_old" ]] && VLESS_SNI="$_new"
+    ABOX_AUTO_SNI_SELECTED="$_new"
+    return 0
+}
+
+_reality_rewrite_main_singbox() {
+    local _new="$1" _old="$2"
+    [[ "${VISION_SNI:-}" == "$_old" ]] || return 1
+    reality_rewrite_config_sni sing-box /etc/sing-box/config.json "$_new" vision || return 1
+    restart_service_soft sing-box || return 1
+    VISION_SNI="$_new"
+    [[ "${VLESS_SNI:-}" == "$_old" ]] && VLESS_SNI="$_new"
+    ABOX_AUTO_SNI_SELECTED="$_new"
+    return 0
+}
+
+_reality_rewrite_standalone() {
+    local _new="$1" _old="$2"
+    [[ "${sni:-}" == "$_old" ]] || return 1
+    reality_rewrite_config_sni "${_RV_CORE:?}" "${cfg:?}" "$_new" "${tag:?}" || return 1
+    restart_service_soft "${_RV_SVC:?}" || return 1
+    sni="$_new"
+    return 0
+}
+
+# FAIL-1: is this deployed SNI operator-specified (never auto-swapped)?
+# $1 = deployed SNI. Explicit when ABOX_SNI_EXPLICIT names it, when the
+# quick path took it from the manual prompt (ABOX_SNI_MANUAL), or when it
+# differs from the auto selection (wizard-typed / rebuild default).
+reality_sni_is_explicit() {
+    local _sni="${1:-}"
+    [[ -n "${ABOX_SNI_EXPLICIT:-}" && "$_sni" == "$ABOX_SNI_EXPLICIT" ]] && return 0
+    [[ "${ABOX_SNI_MANUAL:-0}" == '1' ]] && return 0
+    [[ "$_sni" != "${ABOX_AUTO_SNI_SELECTED:-}" ]] && return 0
+    return 1
+}
 
 sni_render_ranked_report() {
     local report_file="${1:-}" requested_limit="${2:-100}" display_dir selected_file
@@ -98751,6 +99217,62 @@ EOF_FAKE_CURL
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
+    # FAIL-1: end-to-end Reality verification gate. Classifier separates
+    # handshake failure from network; the deploy loop swaps auto SNI
+    # candidates (<=3), never swaps explicit SNI, and never reports
+    # success unverified. Probe/selector are stubbed in a subshell; the
+    # loop, classifier, rewrite and explicit-detection code is real.
+    (
+        _rv_dir=$(mktemp -d "$tmp/fail1-rv.XXXXXX") || exit 1
+        printf 'ERROR reality verification failed\n' > "$_rv_dir/hs.log"
+        printf 'dial tcp: i/o timeout\n' > "$_rv_dir/net.log"
+        [[ "$(reality_probe_classify "$_rv_dir/hs.log" 000)" == 'handshake-failed' ]] || exit 2
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 000)" == 'network' ]] || exit 3
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 204)" == 'verified' ]] || exit 4
+        reality_e2e_probe() { case "$4" in bad*) return 2 ;; net*) return 3 ;; *) return 0 ;; esac; }
+        sni_auto_select_default() {
+            local _c
+            for _c in $FX_RV_CANDIDATES; do
+                case ",${ABOX_SNI_EXCLUDE:-}," in *",$_c,"*) continue ;; esac
+                printf '%s\n' "$_c"; return 0
+            done
+            return 1
+        }
+        _rv_rewrites=0
+        _rv_rewrite() { _rv_rewrites=$((_rv_rewrites + 1)); return 0; }
+        # auto bad -> swap -> verified
+        FX_RV_CANDIDATES='bad1.example.com good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 || exit 5
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'verified' && "$ABOX_REALITY_FINAL_SNI" == 'good2.example.com' && "$_rv_rewrites" == 1 ]] || exit 6
+        # all candidates fail -> nonzero, 2 rewrites (3 candidates)
+        FX_RV_CANDIDATES='bad2.example.com bad3.example.com bad4.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 7
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'handshake-failed' && "$_rv_rewrites" == 2 ]] || exit 8
+        # explicit fail -> nonzero, never swapped
+        FX_RV_CANDIDATES='good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad9.example.com pbk sid uuid tcp 1 _rv_rewrite >/dev/null 2>&1 && exit 9
+        [[ "$_rv_rewrites" == 0 ]] || exit 10
+        # network -> unverified, no swap
+        _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 net1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 11
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'unverified' && "$_rv_rewrites" == 0 ]] || exit 12
+        # explicit detection: auto vs typed vs env vs manual
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=0 ABOX_AUTO_SNI_SELECTED='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' && exit 13
+        reality_sni_is_explicit 'typed.example.com' || exit 14
+        ABOX_SNI_EXPLICIT='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' || exit 15
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=1
+        reality_sni_is_explicit 'auto.example.com' || exit 16
+        ABOX_SNI_MANUAL=0
+        # config rewrite: named tag swapped, sibling untouched, missing tag fails clean
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"bad1.example.com:443","serverNames":["bad1.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"keep.example.com:443","serverNames":["keep.example.com"]}}}]}' > "$_rv_dir/xray.json"
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good2.example.com vision || exit 17
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'good2.example.com' ]] || exit 18
+        [[ "$(jq -r '.inbounds[1].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'keep.example.com' ]] || exit 19
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good3.example.com nosuchtag && exit 20
+        rm -rf -- "$_rv_dir"
+    ) || { echo 'FAIL: FAIL-1 Reality end-to-end verification gate (classify/swap/explicit/network/rewrite)'; failures=$((failures + 1)); }
     local sni_diverse_in="$tmp/sni-diverse.in" sni_diverse_out="$tmp/sni-diverse.out"
     printf '%s\n' \
         'www.example.co.uk' 'example.co.uk' 'another.co.uk' \

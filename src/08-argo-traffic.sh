@@ -5606,6 +5606,30 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    # FAIL-1: end-to-end Reality verification before this deploy may
+    # report success. Auto-selected SNI that fails the real handshake
+    # swaps candidates (config rewrite + restart + re-verify, <=3);
+    # explicit SNI only reports. Failure keeps the deployed stack
+    # (SS/HY2 still work) but skips the last-successful SNI record and
+    # makes the deploy return nonzero after the links are shown.
+    local _rv_failed=0 _rv_vision_state='none' _rv_xhttp_state='none' _rv_explicit=0 _rv_vision_sni_before=''
+    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
+        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
+        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+    fi
+    if [[ "$MODE_IN" == *'XHTTP'* ]]; then
+        _rv_vision_sni_before="${VISION_SNI:-}"
+        _rv_explicit=0; reality_sni_is_explicit "${XHTTP_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy xray vless "${XHTTP_PORT:-2053}" "${XHTTP_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" xhttp "$_rv_explicit" _reality_rewrite_main_xray || _rv_failed=1
+        _rv_xhttp_state="$ABOX_REALITY_VERIFY_STATE"
+        # A swap on a name shared with Vision changed Vision too:
+        # re-verify Vision on the new name before claiming success.
+        if [[ "$_rv_vision_state" == 'verified' && "${VISION_SNI:-}" != "$_rv_vision_sni_before" ]]; then
+            reality_verify_deploy xray vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp 0 _reality_rewrite_main_xray || _rv_failed=1
+            _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+        fi
+    fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
     if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
@@ -5622,8 +5646,9 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if [[ "$_rv_xhttp_state" == 'verified' ]] && valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -5693,6 +5718,8 @@ EOF_SVC
             msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
         fi
     fi
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -6170,6 +6197,13 @@ EOF_SVC
     service_manager start sing-box
     setup_active_defense
     setup_health_monitor
+    # FAIL-1: end-to-end Reality verification (see deploy_xray).
+    local _rv_failed=0 _rv_vision_state='none' _rv_explicit=0
+    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
+        _rv_explicit=0; reality_sni_is_explicit "${VISION_SNI:-}" && _rv_explicit=1
+        reality_verify_deploy sing-box vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "$_rv_explicit" _reality_rewrite_main_singbox || _rv_failed=1
+        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+    fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
     prune_owned_core_families_except sing-box
@@ -6212,8 +6246,8 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -6255,6 +6289,8 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 

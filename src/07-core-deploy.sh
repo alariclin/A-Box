@@ -380,6 +380,7 @@ pre_install_setup() {
     # SNI (ABOX_SNI_EXPLICIT) that fails verification stops the deploy
     # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
+    ABOX_SNI_MANUAL=0
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
         # Explicit choice failed inside the selector (the selector already
@@ -417,6 +418,9 @@ pre_install_setup() {
             # die() -- nonzero exit, never prompts.
             if [[ -t 0 ]]; then
                 ABOX_AUTO_SNI_SELECTED=$(prompt_reality_sni "$L_VISION" "$DEF_V_PORT") || return 1
+                # FAIL-1: manually entered SNI is explicit -- a failed
+                # Reality verification must report, never auto-swap it.
+                ABOX_SNI_MANUAL=1
             else
                 die "$(tr_msg pi_oneclick_sni_fail)"
             fi
@@ -7337,7 +7341,12 @@ deploy_xray_trojan_landing() {
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_xray_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_xray_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-6 rescan: the live config may legally carry // or /* */
@@ -7458,16 +7467,23 @@ deploy_xray_trojan_landing() {
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='xray' _RV_SVC='xray'
+    reality_verify_deploy xray trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-xray}" "$(tprintf sl_node_port 'Trojan-Reality (Xray)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # N1: trojan-path REALITY notice (trojan-variant mihomo line; no YAML here).
     show_reality_mlkem_notice 0 1
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
@@ -7480,6 +7496,8 @@ deploy_xray_trojan_landing() {
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 # Standalone Trojan-Reality via sing-box (toolbox entry).
@@ -7626,7 +7644,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # Build the trojan+reality inbound object.
@@ -7708,16 +7731,23 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-sb}" "$(tprintf sl_node_port 'Trojan-Reality (sing-box)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
@@ -7728,6 +7758,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -8434,7 +8466,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto 'AnyTLS')
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto 'AnyTLS' > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
@@ -8518,17 +8555,24 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box anytls "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
     local link="anytls://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}#AnyTLS-Reality"
-    msg "${GREEN}$(tr_msg anytls_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg anytls_done)${NC}"
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-anytls}" "$(tprintf sl_node_port 'AnyTLS-Reality' "$port")" "$link"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -8536,6 +8580,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 

@@ -5432,7 +5432,7 @@ restore_abox_iptables_snapshot() {
     local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=() _a_f=()
     local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
-    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _a_pend_postdup='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_postdup=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq=''
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _a_pend_succ2='' _a_pend_socc2='' _a_pend_postdup='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_succ2='' _anch_socc2=0 _anch_postdup=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _succ2_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _occ_first=-1 _occ_total=0 _idx_found=-1 _succ_bound=0 _p_ins=-1 _block_follow=-1 _b_b64='' _b_val='' _b_p='' _b_s='' _b_po='' _b_so='' _b_s2='' _b_s2o='' _deq='' _line_deq='' _succ_text='' _succ2_text='' _succ_total=0 _succ2_total=0
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -5595,6 +5595,7 @@ restore_abox_iptables_snapshot() {
                 _anch_placed=0; _anch_pred_hit=0; _anch_unsafe=0
                 _pred_idx=-1; _succ_idx=-1; _succ2_idx=-1; _deny_floor=-1
                 _occ_total=0; _occ_first=-1
+                _succ_text=''; _succ2_text=''; _succ_total=0; _succ2_total=0
                 _is_acc=0
                 # Re-review claim 4: a "-j DROP" / "-j ACCEPT" inside
                 # a quoted --comment is not a jump target. Strip
@@ -5648,6 +5649,7 @@ restore_abox_iptables_snapshot() {
                         if [[ "$_anch_succ" != '-' ]]; then
                             _anch_dec=$(printf '%s' "$_anch_succ" | base64 -d 2>/dev/null || true)
                             if [[ -n "$_anch_dec" ]]; then
+                                _succ_text="$_anch_dec"
                                 _occ_n=0; _occ_want="$_anch_socc"; _idx_found=-1
                                 for (( _j=0; _j<${#_live[@]}; _j++ )); do
                                     if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
@@ -5664,6 +5666,7 @@ restore_abox_iptables_snapshot() {
                         if [[ "$_anch_succ2" != '-' ]]; then
                             _anch_dec=$(printf '%s' "$_anch_succ2" | base64 -d 2>/dev/null || true)
                             if [[ -n "$_anch_dec" ]]; then
+                                _succ2_text="$_anch_dec"
                                 _occ_n=0; _occ_want="$_anch_socc2"; _idx_found=-1
                                 for (( _j=0; _j<${#_live[@]}; _j++ )); do
                                     if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
@@ -5674,6 +5677,22 @@ restore_abox_iptables_snapshot() {
                                 _succ2_idx="$_idx_found"
                             fi
                         fi
+                        # Re-review round 5 claim 1: the postdup
+                        # retention trusts the resolved successor
+                        # pair to be the ORIGINALS. If a successor
+                        # text occurs more than once live, the
+                        # recorded occurrence may resolve to a NEW
+                        # copy prepended before the original (the
+                        # original still after the survivor) --
+                        # retaining it would place the ACCEPT ahead
+                        # of a new DROP. Count the live occurrences
+                        # of each successor text; retention requires
+                        # exactly one of each (fail-closed otherwise).
+                        _succ_total=0; _succ2_total=0
+                        for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                            [[ -n "$_succ_text" && "${_live[$_j]}" == "$_succ_text" ]] && _succ_total=$(( _succ_total + 1 ))
+                            [[ -n "$_succ2_text" && "${_live[$_j]}" == "$_succ2_text" ]] && _succ2_total=$(( _succ2_total + 1 ))
+                        done
                         # Re-review round 2 claim 2: the sole-survivor
                         # predecessor fallback (re-review claim 1)
                         # applies only when no successor is usable.
@@ -5699,7 +5718,7 @@ restore_abox_iptables_snapshot() {
                         # retained -- clearing it would drop the
                         # restored ACCEPT behind the successor DROP.
                         if (( _pred_idx < 0 && _occ_total == 1 && _succ_idx >= 0 && _succ_idx <= _occ_first )); then
-                            if (( _anch_postdup == 1 && _succ2_idx >= 0 && _succ_idx < _succ2_idx && _succ2_idx < _occ_first )); then
+                            if (( _anch_postdup == 1 && _succ2_idx >= 0 && _succ_idx < _succ2_idx && _succ2_idx < _occ_first && _succ_total == 1 && _succ2_total == 1 )); then
                                 : # retain the unmoved successor
                             else
                                 _succ_idx=-1; _pred_idx="$_occ_first"

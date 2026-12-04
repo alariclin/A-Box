@@ -8274,6 +8274,18 @@ tr_msg() {
         ru:gd_mirror_sha_mismatch) echo 'Несовпадение SHA-256 geo-зеркала для %s; отклонено.' ;;
         fa:gd_mirror_sha_mismatch) echo 'عدم تطابق SHA-256 آینه geo برای %s؛ رد می‌شود.' ;;
         ja:gd_mirror_sha_mismatch) echo 'geo ミラー %s の SHA-256 が一致しません。拒否します。' ;;
+        zh:gd_mirror_manifest_fail) echo 'geo 镜像清单（geo-manifest.txt）缺失或校验失败；拒绝镜像 %s。' ;;
+        zh-tw:gd_mirror_manifest_fail) echo 'geo 鏡像清單（geo-manifest.txt）缺失或校驗失敗；拒絕鏡像 %s。' ;;
+        en:gd_mirror_manifest_fail) echo 'geo mirror manifest (geo-manifest.txt) missing or failed verification; refusing mirror %s.' ;;
+        ru:gd_mirror_manifest_fail) echo 'Манифест geo-зеркала (geo-manifest.txt) отсутствует или не прошёл проверку; зеркало %s отклонено.' ;;
+        fa:gd_mirror_manifest_fail) echo 'مانیفست آینه geo ‏(geo-manifest.txt) وجود ندارد یا اعتبارسنجی آن ناموفق بود؛ آینه %s رد می‌شود.' ;;
+        ja:gd_mirror_manifest_fail) echo 'geo ミラーのマニフェスト（geo-manifest.txt）が無いか検証に失敗しました。ミラー %s を拒否します。' ;;
+        zh:gd_mirror_stale) echo 'geo 镜像数据已超龄（清单时间 %s，上限 %s 天）；拒绝陈旧镜像，等待 CI 刷新。' ;;
+        zh-tw:gd_mirror_stale) echo 'geo 鏡像資料已超齡（清單時間 %s，上限 %s 天）；拒絕陳舊鏡像，等待 CI 刷新。' ;;
+        en:gd_mirror_stale) echo 'geo mirror data is stale (manifest time %s, limit %s days); refusing the stale mirror until CI refreshes it.' ;;
+        ru:gd_mirror_stale) echo 'Данные geo-зеркала устарели (время манифеста %s, предел %s дн.); устаревшее зеркало отклонено до обновления CI.' ;;
+        fa:gd_mirror_stale) echo 'داده آینه geo قدیمی است (زمان مانیفست %s، حد %s روز)؛ آینه قدیمی تا تازه‌سازی CI رد می‌شود.' ;;
+        ja:gd_mirror_stale) echo 'geo ミラーのデータが古すぎます（マニフェスト時刻 %s、上限 %s 日）。CI の更新まで古いミラーを拒否します。' ;;
         zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
         zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
         en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;

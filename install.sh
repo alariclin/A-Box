@@ -75362,12 +75362,27 @@ restore_abox_iptables_snapshot() {
                     if (( _is_acc == 0 )); then
                         for (( _j=_at; _j<=_own_deny_idx; _j++ )); do
                             _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
-                            [[ "$_deq" == *' -j ACCEPT' || "$_deq" == *' -j ACCEPT '* ]] || continue
+                            # Foreign-ness: owned rules stay inside
+                            # our own set.
                             _is_foreign=1
                             for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do
                                 if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then _is_foreign=0; break; fi
                             done
-                            if (( _is_foreign == 1 )); then _clamp_ok=0; break; fi
+                            (( _is_foreign == 1 )) || continue
+                            # A foreign ACCEPT is a barrier (round 9).
+                            if [[ "$_deq" == *' -j ACCEPT' || "$_deq" == *' -j ACCEPT '* ]]; then _clamp_ok=0; break; fi
+                            # A foreign jump/goto to a user-defined
+                            # chain is a barrier too (round 10): the
+                            # destination chain may accept the
+                            # traffic, so the DROP must not be moved
+                            # past it. A target not in the builtin
+                            # list is treated as a chain (fail-closed).
+                            if [[ "$_deq" =~ -[jg][[:space:]]+([^[:space:]]+) ]]; then
+                                case "${BASH_REMATCH[1]}" in
+                                    ACCEPT|DROP|REJECT|RETURN|LOG|ULOG|NFLOG|NFQUEUE|QUEUE|MARK|CONNMARK|DSCP|TOS|TTL|TCPMSS|SET|MASQUERADE|SNAT|DNAT|REDIRECT|TPROXY|NOTRACK|CT|AUDIT|CHECKSUM|ECN|TCPOPTSTRIP|LED|TRIGGER|CLUSTERIP|HMARK|CONNSECMARK|SECMARK) ;;
+                                    *) _clamp_ok=0; break ;;
+                                esac
+                            fi
                         done
                     fi
                     if (( _clamp_ok == 1 )); then _at=$(( _own_deny_idx + 1 )); _ins=$(( _at + 1 )); fi

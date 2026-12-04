@@ -5332,7 +5332,16 @@ _tx_restore_retired_xray_latest() {
             [[ -n "$_m" ]] || continue
             _m="${_m#./}"
             case "$_m" in
-                /*|*..*) return 1 ;;
+                /*) return 1 ;;
+            esac
+            # A path component equal to '..' escapes the legacy
+            # tree; a basename merely CONTAINING '..' (e.g. the
+            # drop-in 10-local..override.conf) is legitimate and
+            # must not fail the rollback (GPT claim 3, round 2).
+            case "$_m" in
+                ..|../*|*/../*|*/..) return 1 ;;
+            esac
+            case "$_m" in
                 usr/local/bin/xray-latest|etc/ddr/xray-latest|etc/ddr/xray-latest/*|etc/ddr/.xray-latest-state|etc/systemd/system/xray-latest.service|etc/systemd/system/xray-latest.service.d|etc/systemd/system/xray-latest.service.d/*|etc/systemd/system/*.wants/xray-latest.service|etc/init.d/xray-latest|etc/conf.d/xray-latest|etc/ddr/users.d/xray-latest__*.json|etc/ddr/standalone-links.d/latest-*.link) : ;;
                 *) return 1 ;;
             esac
@@ -5384,7 +5393,10 @@ _tx_restore_retired_xray_latest() {
     if [[ ! -f "$_pin_mf" || -L "$_pin_mf" ]] || [[ "$(stat -c %s "$_pin_mf" 2>/dev/null || echo 99999999)" -gt 4194304 ]]; then
         rm -rf -- "$_mfwork"; return 1
     fi
-    _mrows=$(awk -F'\t' '$2 == "xray-latest"' "$_pin_mf" 2>/dev/null || true)
+    # GPT claim 4 (round 2): propagate a manifest-read error
+    # instead of publishing a partial row set (the old `|| true`
+    # swallowed an awk failure after it had already emitted rows).
+    _mrows=$(awk -F'\t' '$2 == "xray-latest"' "$_pin_mf" 2>/dev/null) || { rm -rf -- "$_mfwork"; return 1; }
     if [[ -n "$_mrows" ]]; then
         _mfdir=$(dirname -- "$_mf")
         [[ -d "$_mfdir" && ! -L "$_mfdir" ]] || { rm -rf -- "$_mfwork"; return 1; }
@@ -5402,21 +5414,40 @@ _tx_restore_retired_xray_latest() {
         chmod 600 -- "$_mftmp" 2>/dev/null || true
         chown root:root -- "$_mftmp" 2>/dev/null || true
         mv -f -- "$_mftmp" "$_mf" 2>/dev/null || { rm -f -- "$_mftmp"; rm -rf -- "$_mfwork"; return 1; }
+        # GPT claim 4 (round 2): verify the publish. mv can succeed
+        # by moving the temp file INTO a directory that replaced the
+        # destination, and the live-file check above is separate
+        # from the cp -- either would report success with the rows
+        # unpublished. Re-read the published file and confirm every
+        # row landed.
+        [[ -f "$_mf" && ! -L "$_mf" ]] || { rm -rf -- "$_mfwork"; return 1; }
+        while IFS= read -r _row || [[ -n "$_row" ]]; do
+            [[ -n "$_row" ]] || continue
+            grep -Fxq -- "$_row" "$_mf" 2>/dev/null || { rm -rf -- "$_mfwork"; return 1; }
+        done <<< "$_mrows"
     fi
     rm -rf -- "$_mfwork"
-    if [[ "$_active" == 1 ]]; then
-        # Restart only when the service ran before retire. The
-        # enablement comes from the pinned service state (the
-        # retire snapshot carries no .wants link); a disabled
-        # service is started but not re-enabled.
+    # GPT claim 5 (round 2): enablement is independent of whether
+    # the service ran. An enabled-but-stopped service must come
+    # back enabled, and a disabled service must stay disabled -- the
+    # old code gated enablement on _active, so an enabled+stopped
+    # service lost its boot start. Only a persistent `enabled`
+    # state re-enables: `enabled-runtime` is transient (enable
+    # would make it persistent) and `indirect` arrives via the
+    # snapshot's .wants links. No snapshot (adopt-only) means no
+    # legacy instance to enable.
+    if [[ -n "$_snap" ]]; then
         _enabled=$(tar -xzOf "$_pinned" meta/services.state 2>/dev/null | awk -F'|' '$1 == "xray-latest" {print $3; exit}' || true)
-        if [[ "$_enabled" == enabled || "$_enabled" == enabled-runtime || "$_enabled" == indirect ]]; then
+        if [[ "$_enabled" == enabled ]]; then
             if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
                 systemctl enable xray-latest >/dev/null 2>&1 || return 1
             elif command -v rc-update >/dev/null 2>&1; then
                 rc-update add xray-latest default >/dev/null 2>&1 || return 1
             fi
         fi
+    fi
+    if [[ "$_active" == 1 ]]; then
+        # Restart only when the service ran before retire.
         if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
             systemctl start xray-latest >/dev/null 2>&1 || return 1
         elif command -v rc-service >/dev/null 2>&1; then
@@ -5709,7 +5740,12 @@ deployment_transaction_rollback_inner() {
     if ! _tx_restore_retired_xray_latest "$_pinned_archive"; then
         msg "${RED}[!] Rollback restored the backup, but the retired xray-latest instance could not be restored from its retire snapshot. Recovery bundle retained: ${_pinned_archive}${NC}" >&2
         _rollback_record_abort 'xl-retire-restore' 1
-        rollback_restart_services_from_backup "$_pinned_archive" 1 || true
+        # GPT claim 6 (round 2): no restart here. The hook refused
+        # the restore (e.g. the manifest merge failed after the
+        # files were extracted); the pinned-backup restart below
+        # would start that same half-restored instance. The resume
+        # path returns immediately after the abort; this path must
+        # do the same.
         return 1
     fi
     if [[ -n "$tx_tmp" ]]; then

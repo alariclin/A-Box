@@ -386,13 +386,18 @@ ABOX_TEST_MIRROR_RELEASE='test-tools-mirror'
 # Loyalsoldier geoip.dat/geosite.dat assets, same trust model as
 # test-tools-mirror (detached Ed25519 SHA256SUMS.sig + SHA-256 of the
 # asset itself; any verification failure refuses the mirror file).
-# NOTE: the 'geo-mirror' Release does not exist yet — it must be populated
-# by CI (assets geoip.dat, geosite.dat, SHA256SUMS + SHA256SUMS.sig signed
-# with the F-05 key) before the fallback can succeed; until then the mirror
-# leg fails closed and fetch_geo_data keeps its old die behaviour.
-# Override the base with ABOX_GEO_MIRROR_BASE (https:// only).
+# Populated by CI (.github/workflows/update-geo-mirror.yml, daily +
+# workflow_dispatch): assets geoip.dat, geosite.dat, geo-manifest.txt,
+# SHA256SUMS + SHA256SUMS.sig signed with the F-05 key. The manifest
+# records the upstream tag and retrieval time; the client refuses a
+# mirror whose signed manifest is older than
+# ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT days (stale-data gate, F-1) so a
+# dead CI can never silently serve ancient routing data.
+# Override the base with ABOX_GEO_MIRROR_BASE (https:// only) and the
+# age gate with ABOX_GEO_MIRROR_MAX_AGE_DAYS (validated, fail-closed).
 ABOX_GEO_MIRROR_RELEASE='geo-mirror'
 ABOX_GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT=30
 # Xray target for an explicitly selected pinned policy;
 # not an automatic disaster-recovery fallback.
 # It is NOT the default install target: Xray now tracks the latest stable
@@ -9876,6 +9881,18 @@ tr_msg() {
         ru:gd_mirror_sha_mismatch) echo 'Несовпадение SHA-256 geo-зеркала для %s; отклонено.' ;;
         fa:gd_mirror_sha_mismatch) echo 'عدم تطابق SHA-256 آینه geo برای %s؛ رد می‌شود.' ;;
         ja:gd_mirror_sha_mismatch) echo 'geo ミラー %s の SHA-256 が一致しません。拒否します。' ;;
+        zh:gd_mirror_manifest_fail) echo 'geo 镜像清单（geo-manifest.txt）缺失或校验失败；拒绝镜像 %s。' ;;
+        zh-tw:gd_mirror_manifest_fail) echo 'geo 鏡像清單（geo-manifest.txt）缺失或校驗失敗；拒絕鏡像 %s。' ;;
+        en:gd_mirror_manifest_fail) echo 'geo mirror manifest (geo-manifest.txt) missing or failed verification; refusing mirror %s.' ;;
+        ru:gd_mirror_manifest_fail) echo 'Манифест geo-зеркала (geo-manifest.txt) отсутствует или не прошёл проверку; зеркало %s отклонено.' ;;
+        fa:gd_mirror_manifest_fail) echo 'مانیفست آینه geo ‏(geo-manifest.txt) وجود ندارد یا اعتبارسنجی آن ناموفق بود؛ آینه %s رد می‌شود.' ;;
+        ja:gd_mirror_manifest_fail) echo 'geo ミラーのマニフェスト（geo-manifest.txt）が無いか検証に失敗しました。ミラー %s を拒否します。' ;;
+        zh:gd_mirror_stale) echo 'geo 镜像数据已超龄（清单时间 %s，上限 %s 天）；拒绝陈旧镜像，等待 CI 刷新。' ;;
+        zh-tw:gd_mirror_stale) echo 'geo 鏡像資料已超齡（清單時間 %s，上限 %s 天）；拒絕陳舊鏡像，等待 CI 刷新。' ;;
+        en:gd_mirror_stale) echo 'geo mirror data is stale (manifest time %s, limit %s days); refusing the stale mirror until CI refreshes it.' ;;
+        ru:gd_mirror_stale) echo 'Данные geo-зеркала устарели (время манифеста %s, предел %s дн.); устаревшее зеркало отклонено до обновления CI.' ;;
+        fa:gd_mirror_stale) echo 'داده آینه geo قدیمی است (زمان مانیفست %s، حد %s روز)؛ آینه قدیمی تا تازه‌سازی CI رد می‌شود.' ;;
+        ja:gd_mirror_stale) echo 'geo ミラーのデータが古すぎます（マニフェスト時刻 %s、上限 %s 日）。CI の更新まで古いミラーを拒否します。' ;;
         zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
         zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
         en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;
@@ -30496,13 +30513,81 @@ fetch_geo_upstream_data() {
 #      verify_ed25519_detached (the run_mirrored_test_script P3-02 pattern),
 #      NOT the degradable abox_verify_sig_gate: a missing or invalid
 #      signature rejects the mirror even when ABOX_SIGNING_ENFORCE=0.
-#   3. Download the asset and SHA-256-check it against the signed manifest.
+#   3. Fetch geo-manifest.txt, SHA-256-check it against the signed
+#      SHA256SUMS, and enforce the freshness gate (F-1): the signed
+#      retrieved_at_utc must be a real instant at/after the signing
+#      floor, not future-dated beyond clock skew, and no older than
+#      ABOX_GEO_MIRROR_MAX_AGE_DAYS (default 30). A stale or unverifiable
+#      manifest rejects the mirror -- ancient routing data is never
+#      served silently just because its signature still verifies.
+#   4. Download the asset and SHA-256-check it against the signed sums.
 # Any failure returns 1 (mirror file refused, never executed/installed);
 # the caller keeps the old geo file and dies only after both legs fail.
 # $1=file_name (geoip.dat|geosite.dat only), $2=tmp file to fill.
+# On success ABOX_GEO_MIRROR_UPSTREAM_TAG / _RETRIEVED_AT carry the
+# signed provenance for the caller's recovery message.
+
+# F-1 freshness/provenance gate for the signed geo-manifest.txt.
+# $1=manifest file, $2=verified SHA256SUMS file. Returns 0 iff the
+# manifest is well-formed, its per-asset hashes agree with the signed
+# sums, and retrieved_at_utc is fresh; 2 iff well-formed but stale;
+# 1 on any malformation. Sets the provenance globals on 0 and 2.
+geo_mirror_manifest_check() {
+    local manifest="${1:-}" sums="${2:-}"
+    local _line _key _val _repo='' _tag='' _retrieved='' _ip_sha='' _site_sha=''
+    local _sums_ip='' _sums_site='' _max_days='' _age_rc=0
+    [[ -n "$manifest" && -n "$sums" && -f "$manifest" && ! -L "$manifest" && -f "$sums" ]] || return 1
+    # Manifest is a handful of key=value lines; anything large is wrong.
+    local _msize
+    _msize=$(wc -c < "$manifest" 2>/dev/null | tr -d ' ')
+    [[ "$_msize" =~ ^[0-9]+$ ]] && (( _msize > 0 && _msize <= 65536 )) || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        [[ -n "$_line" ]] || continue
+        [[ "$_line" == *=* ]] || return 1
+        _key="${_line%%=*}"; _val="${_line#*=}"
+        case "$_key" in
+            upstream_repo) [[ -z "$_repo" ]] || return 1; _repo="$_val" ;;
+            upstream_tag) [[ -z "$_tag" ]] || return 1; _tag="$_val" ;;
+            retrieved_at_utc) [[ -z "$_retrieved" ]] || return 1; _retrieved="$_val" ;;
+            geoip.dat.sha256) [[ -z "$_ip_sha" ]] || return 1; _ip_sha="$_val" ;;
+            geosite.dat.sha256) [[ -z "$_site_sha" ]] || return 1; _site_sha="$_val" ;;
+            *) ;; # forward-compatible: unknown keys are ignored, never trusted
+        esac
+    done < "$manifest"
+    [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || return 1
+    [[ "$_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    [[ "$_retrieved" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    [[ "$_ip_sha" =~ ^[A-Fa-f0-9]{64}$ && "$_site_sha" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
+    # Anti-replay floor shared with all F-05 signed metadata.
+    abox_signing_timestamp_ok "$_retrieved" || return 1
+    _sums_ip=$(awk '$2=="geoip.dat" || $2=="*geoip.dat" {print $1; exit}' "$sums") || _sums_ip=''
+    _sums_site=$(awk '$2=="geosite.dat" || $2=="*geosite.dat" {print $1; exit}' "$sums") || _sums_site=''
+    [[ "${_ip_sha,,}" == "${_sums_ip,,}" && "${_site_sha,,}" == "${_sums_site,,}" ]] || return 1
+    _max_days="${ABOX_GEO_MIRROR_MAX_AGE_DAYS:-${ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT:-30}}"
+    [[ "$_max_days" =~ ^[0-9]{1,4}$ ]] && (( 10#$_max_days <= 3650 )) || return 1
+    ABOX_GEO_MIRROR_UPSTREAM_TAG="$_tag"
+    ABOX_GEO_MIRROR_RETRIEVED_AT="$_retrieved"
+    ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE="$_max_days"
+    # Age arithmetic in python3 (contract dependency; GNU date -d is
+    # absent on BusyBox/Alpine). rc 0 fresh, 2 stale, 1 malformed/future.
+    python3 -I - "$_retrieved" "$_max_days" <<'PY_GEO_AGE' || _age_rc=$?
+import datetime, sys
+try:
+    ts = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    max_age = int(sys.argv[2]) * 86400
+except Exception:
+    sys.exit(1)
+age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+if age < -86400:
+    sys.exit(1)
+sys.exit(2 if age > max_age else 0)
+PY_GEO_AGE
+    return "$_age_rc"
+}
 fetch_geo_mirror_data() {
     local file_name="${1:-}" tmp_out="${2:-}"
-    local base='' sum_dir='' sums='' sums_sig='' expected='' actual='' _m_max_time=90 _m_retry=2
+    local base='' sum_dir='' sums='' sums_sig='' manifest='' expected='' expected_manifest='' actual='' _m_max_time=90 _m_retry=2 _manifest_rc=0
+    ABOX_GEO_MIRROR_UPSTREAM_TAG=''; ABOX_GEO_MIRROR_RETRIEVED_AT=''; ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE=''
     [[ -n "$file_name" && -n "$tmp_out" ]] || return 1
     case "$file_name" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
     base="${ABOX_GEO_MIRROR_BASE:-${ABOX_GEO_MIRROR_BASE_DEFAULT:-}}"
@@ -30538,6 +30623,45 @@ fetch_geo_mirror_data() {
     fi
     expected=$(awk -v f="$file_name" '$2==f || $2==("*" f) {print $1; exit}' "$sums") || expected=''
     if [[ ! "$expected" =~ ^[A-Fa-f0-9]{64}$ ]]; then rm -rf -- "$sum_dir"; return 1; fi
+    # F-1: exactly one signed record each for the asset and the manifest;
+    # a duplicated record would let the first-match awk above and a
+    # stricter consumer disagree about which hash was signed.
+    local _dup_check
+    for _dup_check in "$file_name" geo-manifest.txt; do
+        if [[ "$(awk -v f="$_dup_check" '$2==f || $2==("*" f) {n++} END {print n+0}' "$sums")" != '1' ]]; then
+            printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+            rm -rf -- "$sum_dir"; return 1
+        fi
+    done
+    expected_manifest=$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {print $1; exit}' "$sums") || expected_manifest=''
+    if [[ ! "$expected_manifest" =~ ^[A-Fa-f0-9]{64}$ ]]; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (geo-manifest.txt)" || { rm -rf -- "$sum_dir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
+    fi
+    manifest="$sum_dir/geo-manifest.txt"
+    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/geo-manifest.txt" -o "$manifest" 2>/dev/null; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if [[ -L "$manifest" ]]; then rm -rf -- "$sum_dir"; return 1; fi
+    actual=$(sha256sum < "$manifest" 2>/dev/null | awk '{print $1}') || actual=''
+    if [[ "${actual,,}" != "${expected_manifest,,}" ]]; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    geo_mirror_manifest_check "$manifest" "$sums" || _manifest_rc=$?
+    if (( _manifest_rc == 2 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_stale "${ABOX_GEO_MIRROR_RETRIEVED_AT:-unknown}" "${ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE:-30}")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if (( _manifest_rc != 0 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
         abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (asset)" || { rm -rf -- "$sum_dir"; return 1; }
         _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
@@ -30609,7 +30733,7 @@ fetch_geo_data() {
         if (( _geo_leg_ok == 0 )) && fetch_geo_mirror_data "$file_name" "$tmp_out"; then
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
-                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror}")"
+                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror} upstream ${ABOX_GEO_MIRROR_UPSTREAM_TAG:-unknown} retrieved ${ABOX_GEO_MIRROR_RETRIEVED_AT:-unknown}")"
             else
                 msg "[fetch] geo ${file_name}: $(tr_msg gd_mirror_invalid)"
             fi
@@ -99090,6 +99214,74 @@ EOF_FAKE_CURL
         rm -rf -- "$_vgp_tmp"
     ); then
         echo 'FAIL: validate_geo_payload must accept a large non-HTML payload and reject small/HTML/missing ones'; failures=$((failures + 1))
+    fi
+
+    # F-1: signed geo-mirror fallback. Upstream API fails (rate limit);
+    # a fresh signed mirror must recover, a stale signed manifest and a
+    # bad signature must both fail closed and preserve the old file.
+    if selftest_has openssl && selftest_has python3; then
+        _geo_mirror_dir="$tmp/geo-mirror-fixture"
+        mkdir -p "$_geo_mirror_dir"
+        cp "$geo_payload" "$_geo_mirror_dir/geoip.dat"
+        cp "$geo_payload" "$_geo_mirror_dir/geosite.dat"
+        openssl genpkey -algorithm ED25519 -out "$tmp/geo-test-priv.pem" >/dev/null 2>&1
+        _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
+        _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_write_mirror() {
+            {
+                printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
+                printf 'upstream_tag=202612010000\n'
+                printf 'retrieved_at_utc=%s\n' "$1"
+                printf 'geoip.dat.sha256=%s\n' "$geo_payload_sha"
+                printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
+            } > "$_geo_mirror_dir/geo-manifest.txt"
+            ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
+            openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" 2>/dev/null | base64 > "$_geo_mirror_dir/SHA256SUMS.sig"
+        }
+        _geo_mirror_fetch() {
+            (
+                ABOX_SIGNING_PUBKEYS=("selftest-geo:$_geo_test_pub")
+                ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
+                github_api_get() { return 1; }
+                curl() {
+                    local out='' url=''
+                    while (($#)); do
+                        case "$1" in
+                            -o) out="$2"; shift 2 ;;
+                            https://*) url="$1"; shift ;;
+                            *) shift ;;
+                        esac
+                    done
+                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                }
+                fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
+            )
+        }
+        _geo_write_mirror "$_geo_fresh_ts"
+        geo_mirror_out="$tmp/geo-mirror-out.dat"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: fresh signed geo-mirror fallback must recover when upstream API fails'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_stale_ts"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale signed geo-mirror manifest must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '%s' 'tampered' >> "$_geo_mirror_dir/SHA256SUMS"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror with invalid signature must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: bad-signature geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
+        unset -f _geo_write_mirror _geo_mirror_fetch
+    else
+        selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
     fi
 
     # Core download helper must preserve an existing destination until the replacement

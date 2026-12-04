@@ -2613,6 +2613,74 @@ EOF_FAKE_CURL
         echo 'FAIL: validate_geo_payload must accept a large non-HTML payload and reject small/HTML/missing ones'; failures=$((failures + 1))
     fi
 
+    # F-1: signed geo-mirror fallback. Upstream API fails (rate limit);
+    # a fresh signed mirror must recover, a stale signed manifest and a
+    # bad signature must both fail closed and preserve the old file.
+    if selftest_has openssl && selftest_has python3; then
+        _geo_mirror_dir="$tmp/geo-mirror-fixture"
+        mkdir -p "$_geo_mirror_dir"
+        cp "$geo_payload" "$_geo_mirror_dir/geoip.dat"
+        cp "$geo_payload" "$_geo_mirror_dir/geosite.dat"
+        openssl genpkey -algorithm ED25519 -out "$tmp/geo-test-priv.pem" >/dev/null 2>&1
+        _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
+        _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_write_mirror() {
+            {
+                printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
+                printf 'upstream_tag=202612010000\n'
+                printf 'retrieved_at_utc=%s\n' "$1"
+                printf 'geoip.dat.sha256=%s\n' "$geo_payload_sha"
+                printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
+            } > "$_geo_mirror_dir/geo-manifest.txt"
+            ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
+            openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" 2>/dev/null | base64 > "$_geo_mirror_dir/SHA256SUMS.sig"
+        }
+        _geo_mirror_fetch() {
+            (
+                ABOX_SIGNING_PUBKEYS=("selftest-geo:$_geo_test_pub")
+                ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
+                github_api_get() { return 1; }
+                curl() {
+                    local out='' url=''
+                    while (($#)); do
+                        case "$1" in
+                            -o) out="$2"; shift 2 ;;
+                            https://*) url="$1"; shift ;;
+                            *) shift ;;
+                        esac
+                    done
+                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                }
+                fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
+            )
+        }
+        _geo_write_mirror "$_geo_fresh_ts"
+        geo_mirror_out="$tmp/geo-mirror-out.dat"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: fresh signed geo-mirror fallback must recover when upstream API fails'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_stale_ts"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale signed geo-mirror manifest must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '%s' 'tampered' >> "$_geo_mirror_dir/SHA256SUMS"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror with invalid signature must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: bad-signature geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
+        unset -f _geo_write_mirror _geo_mirror_fetch
+    else
+        selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
+    fi
+
     # Core download helper must preserve an existing destination until the replacement
     # has passed structural and digest validation.
     github_existing="$tmp/existing-core.zip"

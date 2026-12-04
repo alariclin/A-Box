@@ -92,7 +92,7 @@ jobs:
               echo "::error::$name unexpectedly small: $size bytes"
               exit 1
             }
-            if head -c 256 "$name" | grep -Eiq '<(html|!doctype)'; then
+            if grep -Eiq '<(html|!doctype)' < <(head -c 256 "$name"); then
               echo "::error::$name looks like an HTML error page"
               exit 1
             fi

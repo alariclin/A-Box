@@ -381,6 +381,8 @@ pre_install_setup() {
     # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
     ABOX_SNI_MANUAL=0
+    ABOX_VISION_SNI_EXPLICIT=0
+    ABOX_XHTTP_SNI_EXPLICIT=0
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
         # Explicit choice failed inside the selector (the selector already
@@ -421,6 +423,7 @@ pre_install_setup() {
                 # FAIL-1: manually entered SNI is explicit -- a failed
                 # Reality verification must report, never auto-swap it.
                 ABOX_SNI_MANUAL=1
+                ABOX_VISION_SNI_EXPLICIT=1
             else
                 die "$(tr_msg pi_oneclick_sni_fail)"
             fi
@@ -452,13 +455,24 @@ pre_install_setup() {
     esac
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
 
+    # Capture each wizard SNI via file so the per-inbound explicit
+    # flag (typed vs Enter-accepted, recorded by prompt_reality_sni)
+    # survives; name equality with the auto selection must never be
+    # used to infer intent after the fact.
+    local _pi_sni_tmp=''
     if [[ "$HAS_VISION" == 'true' ]]; then
         VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT") || die "$(tprintf pi_port_closed "$L_VISION")"
-        VISION_SNI=$(prompt_reality_sni "$L_VISION" "$VLESS_PORT") || die "$(tprintf pi_sni_closed "$L_VISION")"
+        _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        prompt_reality_sni "$L_VISION" "$VLESS_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_VISION")"; }
+        VISION_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
+        ABOX_VISION_SNI_EXPLICIT="${ABOX_PROMPT_SNI_EXPLICIT:-0}"
     fi
     if [[ "$HAS_XHTTP" == 'true' ]]; then
         XHTTP_PORT=$(prompt_port_input "$L_XHTTP" "$DEF_X_PORT") || die "$(tprintf pi_port_closed "$L_XHTTP")"
-        XHTTP_SNI=$(prompt_reality_sni "$L_XHTTP" "$XHTTP_PORT") || die "$(tprintf pi_sni_closed "$L_XHTTP")"
+        _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        prompt_reality_sni "$L_XHTTP" "$XHTTP_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_XHTTP")"; }
+        XHTTP_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
+        ABOX_XHTTP_SNI_EXPLICIT="${ABOX_PROMPT_SNI_EXPLICIT:-0}"
     fi
     VLESS_SNI=${VISION_SNI:-${XHTTP_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}
 

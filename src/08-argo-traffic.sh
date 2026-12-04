@@ -4893,10 +4893,6 @@ _xl_legacy_adopt() {
     # Version for the adoption notice.
     _ver=$(core_version_from_output "$("$_slot_bin" version 2>/dev/null | head -n 1 || true)" 2>/dev/null || true)
     [[ -n "$_ver" ]] || _ver='unknown'
-    # Adopt: drop stale xray-latest manifest rows FIRST (checked),
-    # then delete only the legacy state file, last. The adopted
-    # instance's rows are field-2 == xray and stay untouched.
-    _xl_legacy_drop_manifest_rows || { msg "${RED}[!] Takeover adoption failed: could not drop stale xray-latest manifest rows.${NC}" >&2; return 1; }
     # Q4-1: when a deployment transaction is active, capture the
     # state file's exact bytes BEFORE deleting it, and register
     # them: a later rollback re-creates the file (the manifest rows
@@ -4905,13 +4901,22 @@ _xl_legacy_adopt() {
     # every later deploy refuses the instance as unclassifiable.
     # A capture failure fails the adoption closed: deleting the
     # file with no rollback copy would strand the instance.
+    # Q4-1 round 2 (GPT claim 7): stage and register BEFORE
+    # dropping manifest rows. A staging failure after the drop
+    # would strand the rows: the unmutated rollback is a no-op and
+    # never restores them, so a later retire refuses the instance
+    # as foreign.
     local _xl_adopt_tmp=''
     if [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 && -n "${ABOX_DEPLOY_TX_ID:-}" ]]; then
         _xl_adopt_tmp=$(mktemp "${ABOX_DIR:-/etc/ddr}/.abox-tx-xl-adopt.XXXXXX" 2>/dev/null) || { msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
         cp -a -- "$_state" "$_xl_adopt_tmp" 2>/dev/null || { rm -f -- "$_xl_adopt_tmp"; msg "${RED}[!] Takeover adoption failed: could not stage the legacy state file for rollback.${NC}" >&2; return 1; }
         chmod 600 -- "$_xl_adopt_tmp" 2>/dev/null || true
-        _xl_legacy_tx_register_retire '' 0 "$_xl_adopt_tmp"
+        _xl_legacy_tx_register_retire '' 0 "$_xl_adopt_tmp" || { rm -f -- "$_xl_adopt_tmp"; msg "${RED}[!] Takeover adoption failed: could not register the legacy state file for rollback.${NC}" >&2; return 1; }
     fi
+    # Adopt: drop stale xray-latest manifest rows (checked), then
+    # delete only the legacy state file, last. The adopted
+    # instance's rows are field-2 == xray and stay untouched.
+    _xl_legacy_drop_manifest_rows || { msg "${RED}[!] Takeover adoption failed: could not drop stale xray-latest manifest rows.${NC}" >&2; return 1; }
     rm -f -- "$_state" || { msg "${RED}[!] Takeover adoption failed: could not remove the legacy state file.${NC}" >&2; return 1; }
     # Re-detect: must now report none.
     _m2=$(xray_latest_legacy_detect 2>/dev/null); _r2=$?
@@ -4941,7 +4946,12 @@ _xl_legacy_tx_register_retire() {
     # registration; the in-memory globals are the same-process
     # path. Best-effort: a failed durable write never fails the
     # retire -- the in-memory registration still covers the
-    # same-process rollback.
+    # same-process rollback. Checked (GPT claim 1, round 2): a
+    # failed durable write FAILS the retire -- a missing record is
+    # indistinguishable from "nothing was retired" in a fresh
+    # process, and the resume hook would return success without
+    # restoring the instance. Callers must check the return code
+    # and abort the retire/adopt before mutating anything.
     [[ "${ABOX_DEPLOY_TX_ACTIVE:-0}" == 1 ]] || return 0
     [[ -n "${ABOX_DEPLOY_TX_ID:-}" ]] || return 0
     ABOX_DEPLOY_TX_MUTATED=1
@@ -4951,15 +4961,15 @@ _xl_legacy_tx_register_retire() {
     if [[ -n "${3:-}" ]]; then ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE="$3"; fi
     local _dir="${ABOX_DEPLOY_TX_BACKUP_DIR:-${ABOX_DIR:-/etc/ddr}/backups}"
     local _f="$_dir/.abox-tx-xl-retire-${ABOX_DEPLOY_TX_ID}" _tmp=''
-    _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 0
+    _tmp=$(mktemp "$_dir/.abox-tx-xl-retire.XXXXXX" 2>/dev/null) || return 1
     {
         printf 'snapshot=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_SNAPSHOT:-}"
         printf 'active=%s\n' "${ABOX_DEPLOY_TX_XL_RETIRE_ACTIVE:-0}"
         printf 'adopt_state=%s\n' "${ABOX_DEPLOY_TX_XL_ADOPT_STATE_FILE:-}"
-    } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 0; }
+    } > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     chmod 600 -- "$_tmp" 2>/dev/null || true
     chown root:root -- "$_tmp" 2>/dev/null || true
-    mv -f -- "$_tmp" "$_f" 2>/dev/null || rm -f -- "$_tmp"
+    mv -f -- "$_tmp" "$_f" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
     return 0
 }
 
@@ -5106,10 +5116,14 @@ _xl_legacy_retire_coexist() {
     # later rollback restores the instance from this snapshot.
     # Registration also marks the transaction mutated, so a retire
     # that fails after this point takes the full rollback path.
+    # A failed registration refuses the retire outright (GPT claim
+    # 1, round 2): the instance is untouched at this point, so
+    # refusing is free -- proceeding with no durable record would
+    # strand it on a cross-process resume.
     local _xl_active_before=0 _xl_state_before=''
     _xl_state_before=$(service_active_state_value xray-latest 2>/dev/null || printf 'unknown')
     [[ "$_xl_state_before" == '1' ]] && _xl_active_before=1
-    _xl_legacy_tx_register_retire "${_snapfile:-}" "$_xl_active_before" ''
+    _xl_legacy_tx_register_retire "${_snapfile:-}" "$_xl_active_before" '' || { msg "${RED}[!] Could not register the retire in the deployment transaction; refusing to retire.${NC}" >&2; return 1; }
     # 4. Stop the service and verify it stopped; on failure delete nothing.
     # R15-02: the stop return code AND an explicit state query are BOTH
     # required. A failed stop is a refusal (the old `|| true` discarded

@@ -6,10 +6,24 @@ name: Update Geo data mirror
 # assets verified against the upstream API digest, SHA256SUMS detached-
 # signed with the F-05 Ed25519 key (ABOX_SIGNING_PRIVKEY_B64 secret),
 # payload uploaded before SHA256SUMS so a partial publish fails closed
-# against the previous manifest. geo-manifest.txt (inside SHA256SUMS)
-# records the upstream tag + retrieval time; the client refuses a
-# mirror older than its freshness gate (default 30 days), so this
-# workflow must keep succeeding -- daily schedule, plus manual dispatch.
+# against the previous manifest. Each generation is also uploaded
+# under generation-suffixed names (geoip.<tag>.dat etc.) BEFORE the
+# fixed names are clobbered, and the previous generation is retained,
+# so a failed refresh never destroys the last usable signed mirror.
+# geo-manifest.txt (inside SHA256SUMS) records the upstream tag,
+# upstream publish time and retrieval time; the client freshness gate
+# (default 30 days) judges the data age and refuses generation
+# rollback, so this workflow must keep succeeding -- daily schedule,
+# plus manual dispatch.
+#
+# Signing-secret scope: the private key is injected only into the Sign
+# step, never job-wide. It remains a repository-level secret shared
+# with the four pre-existing mirror workflows; binding it to a
+# protected GitHub Environment requires creating that environment and
+# moving the secret in GitHub settings for all five consumers at once
+# (backlog, not expressible in this file alone -- naming an
+# environment here without that move would create an unprotected
+# environment and protect nothing).
 #
 # Run manually: Actions -> Update Geo data mirror -> Run workflow
 # (dry_run=false to publish; the default dry run only builds + signs).
@@ -50,7 +64,6 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
       # Must match the release-2026 entry in install.sh ABOX_SIGNING_PUBKEYS.
       ABOX_SIGNING_PUBKEY_B64: 7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=
       GEO_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -70,7 +83,9 @@ jobs:
 
           release_json="$(gh api repos/Loyalsoldier/v2ray-rules-dat/releases/latest)"
           tag="$(jq -er '.tag_name | select(test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))' <<<"$release_json")"
-          echo "Upstream Geo release: $tag"
+          published_at="$(jq -er '.published_at | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' <<<"$release_json")"
+          echo "Upstream Geo release: $tag (published $published_at)"
+          echo "GEO_UPSTREAM_TAG=$tag" >> "$GITHUB_ENV"
 
           for name in geoip.dat geosite.dat; do
             digest="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$release_json")"
@@ -104,6 +119,7 @@ jobs:
           {
             printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
             printf 'upstream_tag=%s\n' "$tag"
+            printf 'upstream_published_at_utc=%s\n' "$published_at"
             printf 'retrieved_at_utc=%s\n' "$retrieved_at"
             printf 'geoip.dat.url=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/%s/geoip.dat\n' "$tag"
             printf 'geoip.dat.sha256=%s\n' "$sha_geoip"
@@ -118,6 +134,9 @@ jobs:
 
       - name: Sign SHA256SUMS (Ed25519, fail-closed)
         shell: bash
+        env:
+          # Step-scoped: fetch/publish/verify steps never see the key.
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
         run: |
           set -Eeuo pipefail
           cd "$GITHUB_WORKSPACE/dist/geo"
@@ -166,8 +185,32 @@ jobs:
               --title "$title" --notes-file "$notes"
           fi
           gh release edit "$tag" --title "$title" --notes-file "$notes"
-          # Payload first, SHA256SUMS last: a partial update then fails
-          # closed against the previous signed manifest.
+          # Remember the currently published generation so its
+          # generation-suffixed assets survive pruning as the rollback
+          # copy. Unknown previous generation => prune nothing.
+          prev_tag=''
+          if curl -fLsS --connect-timeout 10 --max-time 60 \
+               "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/geo-manifest.txt" \
+               -o "$RUNNER_TEMP/geo-prev-manifest.txt" 2>/dev/null; then
+            prev_tag="$(sed -n 's/^upstream_tag=//p' "$RUNNER_TEMP/geo-prev-manifest.txt" | head -n 1)"
+            [[ "$prev_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || prev_tag=''
+          fi
+          echo "GEO_PREV_TAG=$prev_tag" >> "$GITHUB_ENV"
+          # Generation-suffixed copies first: until the fixed names
+          # below are fully replaced, the previous generation stays
+          # downloadable under its own names even if this publish
+          # fails halfway (fixed names then fail closed, never serve
+          # a mixed generation).
+          gen_dir="$RUNNER_TEMP/geo-gen"
+          mkdir -p "$gen_dir"
+          cp "$asset_dir/geoip.dat" "$gen_dir/geoip.${GEO_UPSTREAM_TAG}.dat"
+          cp "$asset_dir/geosite.dat" "$gen_dir/geosite.${GEO_UPSTREAM_TAG}.dat"
+          cp "$asset_dir/geo-manifest.txt" "$gen_dir/geo-manifest.${GEO_UPSTREAM_TAG}.txt"
+          cp "$asset_dir/SHA256SUMS" "$gen_dir/SHA256SUMS.${GEO_UPSTREAM_TAG}"
+          cp "$asset_dir/SHA256SUMS.sig" "$gen_dir/SHA256SUMS.${GEO_UPSTREAM_TAG}.sig"
+          gh release upload "$tag" "$gen_dir"/* --clobber
+          # Fixed names: payload first, SHA256SUMS last, so a partial
+          # update fails closed against the previous signed manifest.
           gh release upload "$tag" \
             "$asset_dir/geoip.dat" "$asset_dir/geosite.dat" \
             "$asset_dir/geo-manifest.txt" "$asset_dir/SHA256SUMS.sig" --clobber
@@ -185,25 +228,55 @@ jobs:
           mkdir -p "$verify_dir"
           cd "$verify_dir"
           # Release asset CDN propagation can lag the upload; retry.
+          # All five fixed assets are read back, not just the sums:
+          # the two .dat payloads must hash-match the signed sums.
           for attempt in 1 2 3 4 5; do
-            if curl -fLsS --connect-timeout 10 --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS \
-               && curl -fLsS --connect-timeout 10 --max-time 60 "$base/SHA256SUMS.sig" -o SHA256SUMS.sig \
-               && curl -fLsS --connect-timeout 10 --max-time 60 "$base/geo-manifest.txt" -o geo-manifest.txt \
-               && cmp -s SHA256SUMS "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS"; then
+            if curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS" -o SHA256SUMS \
+               && curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.sig" -o SHA256SUMS.sig \
+               && curl -fLsS --connect-timeout 10 --max-time 120 "$base/geo-manifest.txt" -o geo-manifest.txt \
+               && curl -fLsS --connect-timeout 10 --max-time 300 "$base/geoip.dat" -o geoip.dat \
+               && curl -fLsS --connect-timeout 10 --max-time 300 "$base/geosite.dat" -o geosite.dat \
+               && cmp -s SHA256SUMS "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS" \
+               && sha256sum -c SHA256SUMS >/dev/null; then
               break
             fi
-            echo "Published assets not yet visible (attempt $attempt); waiting"
+            echo "Published assets not yet visible/consistent (attempt $attempt); waiting"
             sleep 10
-            [[ "$attempt" != 5 ]] || { echo "::error::Published SHA256SUMS never matched the built one"; exit 1; }
+            [[ "$attempt" != 5 ]] || { echo "::error::Published geo-mirror assets never matched the built generation"; exit 1; }
           done
+          # Generation-suffixed copies must match the fixed names.
+          curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.${GEO_UPSTREAM_TAG}" -o gen-SHA256SUMS
+          cmp -s gen-SHA256SUMS SHA256SUMS || { echo "::error::Generation SHA256SUMS copy mismatch"; exit 1; }
+          curl -fLsS --connect-timeout 10 --max-time 300 "$base/geoip.${GEO_UPSTREAM_TAG}.dat" -o gen-geoip.dat
+          cmp -s gen-geoip.dat geoip.dat || { echo "::error::Generation geoip.dat copy mismatch"; exit 1; }
+          curl -fLsS --connect-timeout 10 --max-time 300 "$base/geosite.${GEO_UPSTREAM_TAG}.dat" -o gen-geosite.dat
+          cmp -s gen-geosite.dat geosite.dat || { echo "::error::Generation geosite.dat copy mismatch"; exit 1; }
           python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' \
             "$ABOX_SIGNING_PUBKEY_B64" > /tmp/abox-verify-pub.pem
           openssl pkeyutl -verify -pubin -inkey /tmp/abox-verify-pub.pem \
             -rawin -in SHA256SUMS \
             -sigfile <(base64 -d SHA256SUMS.sig) \
             || { echo "::error::Published SHA256SUMS signature does not verify"; exit 1; }
-          grep -E '  geo-manifest.txt$' SHA256SUMS | sha256sum -c -
-          echo "Published geo-mirror round-trip verified (signature + manifest hash)."
+          sha256sum -c SHA256SUMS
+          echo "Published geo-mirror round-trip verified (signature + all asset hashes + generation copies)."
+          # Prune generation copies older than the previous generation
+          # (keep current + previous as the rollback pair). Only when
+          # the previous generation is known; a prune failure warns
+          # but does not fail a verified publish.
+          if [[ -n "${GEO_PREV_TAG:-}" && "$GEO_PREV_TAG" != "$GEO_UPSTREAM_TAG" ]]; then
+            while IFS= read -r asset; do
+              case "$asset" in
+                geoip.*.dat|geosite.*.dat|geo-manifest.*.txt|SHA256SUMS.*)
+                  gen="${asset#geoip.}"; gen="${gen#geosite.}"; gen="${gen#geo-manifest.}"; gen="${gen#SHA256SUMS.}"
+                  gen="${gen%.dat}"; gen="${gen%.txt}"; gen="${gen%.sig}"
+                  if [[ "$gen" =~ ^[0-9]{12}$ && "$gen" != "$GEO_UPSTREAM_TAG" && "$gen" != "$GEO_PREV_TAG" ]]; then
+                    gh release delete-asset geo-mirror "$asset" --yes \
+                      || echo "::warning::Could not prune old generation asset $asset"
+                  fi
+                  ;;
+              esac
+            done < <(gh release view geo-mirror --json assets --jq '.assets[].name')
+          fi
 
   dry-run-validate:
     if: ${{ github.event_name == 'pull_request' }}

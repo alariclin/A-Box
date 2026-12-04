@@ -5745,17 +5745,46 @@ restore_abox_iptables_snapshot() {
                                     if (( _retain == 1 )); then
                                         for (( _j=_succ_idx+1; _j<${#_live[@]}; _j++ )); do
                                             [[ "${_live[$_j]}" == "$_succ_text" || "${_live[$_j]}" == "$_succ2_text" ]] && continue
+                                            _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
+                                            [[ "$_deq" == *' -j DROP' || "$_deq" == *' -j DROP '* || "$_deq" == *' -j REJECT' || "$_deq" == *' -j REJECT '* ]] || continue
+                                            # A deny here vetoes
+                                            # retention unless it is
+                                            # an owned rule that comes
+                                            # AFTER this rule in the
+                                            # snapshot (round 7 claim
+                                            # 1: an owned DROP/REJECT
+                                            # that preceded this rule
+                                            # at capture must stay
+                                            # ahead of it; a later
+                                            # owned rule does not
+                                            # veto). Foreign denies
+                                            # always veto.
                                             _is_foreign=1
                                             for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do
-                                                if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then _is_foreign=0; break; fi
+                                                if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then
+                                                    if (( _k >= _i )); then _is_foreign=0; fi
+                                                    break
+                                                fi
                                             done
                                             (( _is_foreign == 0 )) && continue
-                                            _deq=$(printf '%s' "${_live[$_j]}" | sed 's/"\(\\.\|[^"\\]\)*"//g' 2>/dev/null || printf '%s' "${_live[$_j]}")
-                                            if [[ "$_deq" == *' -j DROP' || "$_deq" == *' -j DROP '* || "$_deq" == *' -j REJECT' || "$_deq" == *' -j REJECT '* ]]; then _retain=0; break; fi
+                                            _retain=0; break
                                         done
                                     fi
                                 else
-                                    _retain=1
+                                    # DROP/REJECT (round 7 claim 2):
+                                    # the placement anchor is the
+                                    # primary successor, so IT must be
+                                    # unambiguous -- a duplicated
+                                    # successor lets the retained
+                                    # insertion jump ahead of a rule
+                                    # that updates state the DROP
+                                    # tests (e.g. recent --set before
+                                    # a recent --rcheck DROP). The
+                                    # backup successor only bounds the
+                                    # floor, which a DROP does not
+                                    # use, so its duplication is still
+                                    # tolerated (round 6 claim 2).
+                                    (( _succ_total == 1 )) && _retain=1 || _retain=0
                                 fi
                             fi
                             if (( _retain == 1 )); then

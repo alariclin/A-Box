@@ -989,6 +989,73 @@ core_binary_managed_registered() {
     [[ -n "$_have" && "${_have,,}" == "${_want,,}" ]]
 }
 
+# MENU-PORT fix (20261204): a directory the ownership manifest
+# registers (one D row for the dir itself, one F row per file below
+# it with a matching SHA256, no unregistered entry, no stale row)
+# is A-Box-managed residue, not a foreign install. Same trust gate
+# as core_binary_managed_registered (root-owned 0600 non-symlink
+# manifest, 64-hex digests, ambiguous rows prove nothing). The
+# concrete case is /usr/local/share/xray on a unit-deleted host:
+# its geoip.dat / geosite.dat are A-Box's own data, and refusing
+# them locks the menu redeploy out while telling the user to delete
+# A-Box's own files. Any gap in the proof stays foreign
+# (fail-closed). Classification only: the caller excludes the dir
+# from the conflicts; nothing is deleted here and the redeploy
+# reuses the directory as-is.
+core_dir_managed_registered() {
+    local srv="$1" dir="$2"
+    local _mf="${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}"
+    local _drows='' _want='' _have='' _tmp='' _n='' _stale='' _type='' _mpath=''
+    [[ -f "$_mf" && ! -L "$_mf" ]] || return 1
+    [[ "$(stat -c %u:%g "$_mf" 2>/dev/null || true)" == 0:0 ]] || return 1
+    [[ "$(stat -c %a "$_mf" 2>/dev/null || true)" =~ ^0?600$ ]] || return 1
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    # The dir itself must have a D registration: at least one D row
+    # for this service/path, and every such row must carry the '-'
+    # marker (any other 4th field is malformed and proves nothing).
+    _drows=$(awk -F'\t' -v s="$srv" -v p="$dir" '$1=="D" && $2==s && $3==p { print $4 }' "$_mf" 2>/dev/null || true)
+    [[ -n "$_drows" ]] || return 1
+    [[ "$(printf '%s\n' "$_drows" | sort -u)" == '-' ]] || return 1
+    # Every live entry below the dir must be a plain dir with its own
+    # D row, or a regular file with one unambiguous F digest matching
+    # the live SHA256; links and abnormal entries refuse. Same digest
+    # idiom as core_binary_managed_registered (REG-06 portable: no
+    # awk interval expressions).
+    _tmp=$(mktemp) || return 1
+    if ! find "$dir" -mindepth 1 -print0 >"$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    while IFS= read -r -d '' _n; do
+        if [[ -L "$_n" ]]; then rm -f -- "$_tmp"; return 1; fi
+        if [[ -d "$_n" ]]; then
+            _drows=$(awk -F'\t' -v s="$srv" -v p="$_n" '$1=="D" && $2==s && $3==p { print $4 }' "$_mf" 2>/dev/null || true)
+            if [[ -z "$_drows" ]] || [[ "$(printf '%s\n' "$_drows" | sort -u)" != '-' ]]; then rm -f -- "$_tmp"; return 1; fi
+        elif [[ -f "$_n" ]]; then
+            _want=$(awk -F'\t' -v s="$srv" -v p="$_n" '$1=="F" && $2==s && $3==p { if (length($4)==64 && $4 ~ /^[0-9a-fA-F]+$/) print $4; else print "INVALID-DIGEST" }' "$_mf" 2>/dev/null || true)
+            if [[ -z "$_want" ]]; then rm -f -- "$_tmp"; return 1; fi
+            _want=$(printf '%s' "$_want" | tr '[:upper:]' '[:lower:]' | sort -u)
+            if [[ "$(printf '%s\n' "$_want" | wc -l)" != 1 ]]; then rm -f -- "$_tmp"; return 1; fi
+            _have=$(sha256sum -- "$_n" 2>/dev/null | awk '{print $1}') || { rm -f -- "$_tmp"; return 1; }
+            if [[ -z "$_have" || "${_have,,}" != "${_want,,}" ]]; then rm -f -- "$_tmp"; return 1; fi
+        else
+            rm -f -- "$_tmp"; return 1
+        fi
+    done < "$_tmp"
+    rm -f -- "$_tmp"
+    # No stale rows: every F/D row this service registers at or below
+    # the dir must still be a live entry of the right kind. (A row
+    # for a file that no longer exists proves the manifest no longer
+    # describes this tree.)
+    _stale=$(awk -F'\t' -v s="$srv" -v p="$dir" '$2==s && ($3==p || index($3, p "/")==1) { print $1 "\t" $3 }' "$_mf" 2>/dev/null || true)
+    while IFS=$'\t' read -r _type _mpath; do
+        [[ -n "$_mpath" ]] || continue
+        case "$_type" in
+            F) [[ -f "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
+            D) [[ -d "$_mpath" && ! -L "$_mpath" ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done <<< "$_stale"
+    return 0
+}
+
 assert_no_foreign_core_conflicts() {
     local conflicts _kept='' _srv='' _path='' _bin='' _all_orphan=1 _all_managed=1 _ans=''
     conflicts=$(list_foreign_core_conflicts "$@") || die "$(tr_msg af_enum)"
@@ -999,6 +1066,24 @@ assert_no_foreign_core_conflicts() {
         while IFS='|' read -r _srv _path; do
             [[ -n "$_path" ]] || continue
             case " ${ABOX_RESIDUE_TAKEOVER} " in *" ${_srv}|${_path} "*) continue ;; esac
+            _kept+="${_srv}|${_path}"$'\n'
+        done <<< "$conflicts"
+        conflicts="$_kept"
+        [[ -z "$conflicts" ]] && return 0
+    fi
+    # MENU-PORT fix (20261204): a directory conflict the ownership
+    # manifest proves is A-Box-managed is not foreign -- it is
+    # excluded here (never deleted); the redeploy reuses it. Any gap
+    # in the proof leaves the conflict in place and the hard refusal
+    # below still applies (fail-closed). File conflicts are untouched
+    # by this filter and keep the existing branches.
+    if [[ -n "$conflicts" ]]; then
+        _kept=''
+        while IFS='|' read -r _srv _path; do
+            [[ -n "$_path" ]] || continue
+            if [[ -d "$_path" && ! -L "$_path" ]] && core_dir_managed_registered "$_srv" "$_path"; then
+                continue
+            fi
             _kept+="${_srv}|${_path}"$'\n'
         done <<< "$conflicts"
         conflicts="$_kept"

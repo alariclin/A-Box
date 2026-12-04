@@ -69,6 +69,28 @@ ok_not_str() { # ok_not_str <label> <file> <fixed-string>
     else PASS=$((PASS+1)); echo "PASS: $_label"; fi
 }
 
+# REG-08 (20261203): restore only merges this run's own snapshot dir
+# (genuine /tmp/A-Box-preserve.XXXXXX, mode 700, ownership marker
+# matching ABOX_PRESERVE_TOKEN). Sections exercising the merge or
+# firewall paths must build that shape (fx-ci-ap05 make_genuine /
+# batch7 _p17_genuine form); a hand-made file+dir pair is refused at
+# the owner gate before anything merges.
+_b5a_genuine() { # $1 = preserve.json content
+    B5AD=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
+    chmod 700 "$B5AD"
+    printf '%s' "$1" > "$B5AD/preserve.json"
+    B5ATOK="b5a-token-$$-$RANDOM"
+    printf '%s' "$B5ATOK" > "$B5AD/.abox-preserve-owner"; chmod 600 "$B5AD/.abox-preserve-owner"
+    ABOX_PRESERVE_TOKEN="$B5ATOK"
+    ABOX_PRESERVE_DIR="$B5AD"; ABOX_PRESERVE_FILE="$B5AD/preserve.json"
+}
+_b5a_reap() { # restore removes the genuine dir on success; reap on failure
+    if [[ "${B5AD:-}" =~ ^/tmp/A-Box-preserve\.[A-Za-z0-9]{6}$ && -d "$B5AD" ]]; then
+        command rm -rf -- "$B5AD"
+    fi
+    B5AD=''
+}
+
 # ---- extract the real 04 module from the built install.sh ----
 S=$(grep -n '^managed_auxiliary_paths() {' "$INSTALL_SH" | head -1 | cut -d: -f1)
 E=$(grep -n '^save_firewall_rules() {' "$INSTALL_SH" | head -1 | cut -d: -f1)
@@ -191,9 +213,7 @@ ok_rc 'P1-6 control: no snapshot recorded, rc 0' 0 "$_rc"
 
 echo '=== P1-7: IPv6 addresses compare by value, not spelling ==='
 ABOX_PRESERVE_STANDALONE=1
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"0:0:0:0:0:0:0:1","port":8443}]' > "$T/preserve7.json"
-ABOX_PRESERVE_FILE="$T/preserve7.json"
-mkdir -p "$T/preserve7dir"; ABOX_PRESERVE_DIR="$T/preserve7dir"
+_b5a_genuine '[{"tag":"trojan-landing","protocol":"trojan","listen":"0:0:0:0:0:0:0:1","port":8443}]'
 printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"::1","port":8443}]}' > "$T/cfg7.json"
 : > "$SPY"; : > "$MSGLOG"
 ALLOWPORT_FAIL=''
@@ -205,9 +225,12 @@ else
     FAIL=$((FAIL+1)); echo 'FAIL: P1-7 trojan-landing was added (conflict missed)'
 fi
 ok_not_str 'P1-7 no firewall opening for the skipped inbound' "$SPY" 'ALLOWPORT:tcp/8443'
+# The skip must be a reported conflict, not a refused restore
+# (dp_preserve_fail owner would also leave the inbound unadded).
+ok_str 'P1-7 skip is reported as a conflict' "$MSGLOG" 'tprintf:dp_preserve_conflict trojan-landing'
+_b5a_reap
 # Control: a different IPv6 address on the same port is still added.
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"::2","port":8443}]' > "$T/preserve7b.json"
-ABOX_PRESERVE_FILE="$T/preserve7b.json"
+_b5a_genuine '[{"tag":"trojan-landing","protocol":"trojan","listen":"::2","port":8443}]'
 printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"::1","port":8443}]}' > "$T/cfg7b.json"
 : > "$SPY"
 standalone_preserve_restore xray "$T/cfg7b.json" > "$T/p17b.out" 2>&1; _rc=$?
@@ -218,7 +241,8 @@ else
     FAIL=$((FAIL+1)); echo 'FAIL: P1-7 control: trojan-landing was not added'
 fi
 ok_str 'P1-7 control: firewall opening for the added inbound' "$SPY" 'ALLOWPORT:tcp/8443'
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+_b5a_reap
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
 
 echo '=== P1-8: unknown core is rejected before publishing ==='
 ABOX_PRESERVE_STANDALONE=1
@@ -319,37 +343,43 @@ ok_str 'P0-4a refusal warning printed' "$MSGLOG" 'Refusing to remove non-preserv
 command rm -rf -- /tmp/A-Box-preserve.evil
 ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
 
-echo '=== P0-4b: restore success path refuses an arbitrary ABOX_PRESERVE_DIR ==='
+echo '=== P0-4b: restore refuses an arbitrary ABOX_PRESERVE_DIR (REG-08 owner gate) ==='
+# Pre-REG-08 this section expected the restore to succeed and only
+# the cleanup tail to refuse the victim dir. REG-08 (20261203)
+# moved the refusal to the restore entry: foreign preserve state is
+# not merged at all. The victim-survival assertions are unchanged;
+# rc/install expectations follow the new, stricter semantics.
 mkdir -p /tmp/victim-dir; printf 'VICTIM' > /tmp/victim-dir/marker.txt
 mkdir -p "$T/diag4b"
 printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","port":8443}]' > "$T/preserve4b.json"
 ABOX_PRESERVE_STANDALONE=1
 ABOX_PRESERVE_FILE="$T/preserve4b.json"
 ABOX_PRESERVE_DIR=/tmp/victim-dir
+ABOX_PRESERVE_TOKEN=''
 ABOX_PRESERVE_DIAG_DIR="$T/diag4b"
 printf '%s' '{"inbounds":[]}' > "$T/cfg4b.json"
 : > "$SPY"; : > "$MSGLOG"
 ALLOWPORT_FAIL=''; SAVE_FW_RC=0
 standalone_preserve_restore xray "$T/cfg4b.json" > "$T/p04b.out" 2>&1; _rc=$?
-ok_rc 'P0-4b restore rc is 0 (restore itself succeeded)' 0 "$_rc"
-if jq -e '.inbounds | map(.tag) | index("trojan-landing") != null' "$T/cfg4b.json" >/dev/null 2>&1; then
-    PASS=$((PASS+1)); echo 'PASS: P0-4b restore installed trojan-landing'
+ok_rc 'P0-4b restore rc is 1 (foreign preserve state refused)' 1 "$_rc"
+ok_str 'P0-4b refusal names the owner stage' "$MSGLOG" 'tprintf:dp_preserve_fail owner'
+if jq -e '.inbounds | map(.tag) | index("trojan-landing") == null' "$T/cfg4b.json" >/dev/null 2>&1; then
+    PASS=$((PASS+1)); echo 'PASS: P0-4b foreign inbound was not installed'
 else
-    FAIL=$((FAIL+1)); echo 'FAIL: P0-4b restore did not install the inbound'
+    FAIL=$((FAIL+1)); echo 'FAIL: P0-4b restore installed the foreign inbound'
 fi
+ok_not_str 'P0-4b no firewall opening for the refused restore' "$SPY" 'ALLOWPORT:'
 if [[ -e /tmp/victim-dir ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4b victim dir survived';
 else FAIL=$((FAIL+1)); echo 'FAIL: P0-4b victim dir was deleted'; fi
 if [[ -e "$T/preserve4b.json" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4b preserve file survived (not the genuine pair)';
 else FAIL=$((FAIL+1)); echo 'FAIL: P0-4b preserve file was deleted'; fi
 command rm -rf -- /tmp/victim-dir
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_STANDALONE=0
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; ABOX_PRESERVE_STANDALONE=0
 
 echo '=== P0-5: firewall failure stops the loop and reports the recovery obligation ==='
-mkdir -p "$T/diag5" "$T/preserve5dir"
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","port":8443},{"tag":"socks5-landing","protocol":"socks","port":1080,"settings":{}},{"tag":"trojan-landing-2","protocol":"trojan","port":9443}]' > "$T/preserve5.json"
+mkdir -p "$T/diag5"
 ABOX_PRESERVE_STANDALONE=1
-ABOX_PRESERVE_FILE="$T/preserve5.json"
-ABOX_PRESERVE_DIR="$T/preserve5dir"
+_b5a_genuine '[{"tag":"trojan-landing","protocol":"trojan","port":8443},{"tag":"socks5-landing","protocol":"socks","port":1080,"settings":{}},{"tag":"trojan-landing-2","protocol":"trojan","port":9443}]'
 ABOX_PRESERVE_DIAG_DIR="$T/diag5"
 ALLOWPORT_FAIL='tcp:8443'; SAVE_FW_RC=0
 : > "$SPY"; : > "$MSGLOG"
@@ -365,12 +395,14 @@ _n5=$(jq '.inbounds | length' "$T/cfg5.json" 2>/dev/null || echo '?')
 ok_rc 'P0-5 config was rolled back (0 inbounds)' 0 "$_n5"
 _fw_calls=$(grep -c '^ALLOWPORT:' "$SPY")
 ok_rc 'P0-5 exactly two firewall calls (1080 ok, 8443 failed, 9443 never tried)' 2 "$_fw_calls"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_STANDALONE=0; ALLOWPORT_FAIL=''
+# The failure must be the firewall path, not an owner-gate refusal
+# (which also returns rc 1 with an untouched config).
+ok_not_str 'P0-5 failure is not an owner-gate refusal' "$MSGLOG" 'tprintf:dp_preserve_fail owner'
+_b5a_reap
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; ABOX_PRESERVE_STANDALONE=0; ALLOWPORT_FAIL=''
 # P0-5c: all allowances succeed but save_firewall_rules fails -> same obligation.
-printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","port":8443},{"tag":"socks5-landing","protocol":"socks","port":1080,"settings":{}}]' > "$T/preserve5c.json"
 ABOX_PRESERVE_STANDALONE=1
-ABOX_PRESERVE_FILE="$T/preserve5c.json"
-ABOX_PRESERVE_DIR="$T/preserve5dir"
+_b5a_genuine '[{"tag":"trojan-landing","protocol":"trojan","port":8443},{"tag":"socks5-landing","protocol":"socks","port":1080,"settings":{}}]'
 ALLOWPORT_FAIL=''; SAVE_FW_RC=1
 : > "$SPY"; : > "$MSGLOG"
 printf '%s' '{"inbounds":[]}' > "$T/cfg5c.json"
@@ -380,7 +412,9 @@ ok_str 'P0-5c save was attempted' "$SPY" 'SAVE-FW'
 ok_str 'P0-5c recovery obligation names both opened ports' "$MSGLOG" 'tprintf:dp_preserve_fw_undo tcp/1080 tcp/8443'
 _n5c=$(jq '.inbounds | length' "$T/cfg5c.json" 2>/dev/null || echo '?')
 ok_rc 'P0-5c config was rolled back (0 inbounds)' 0 "$_n5c"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_STANDALONE=0; SAVE_FW_RC=0
+ok_not_str 'P0-5c failure is not an owner-gate refusal' "$MSGLOG" 'tprintf:dp_preserve_fail owner'
+_b5a_reap
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''; ABOX_PRESERVE_STANDALONE=0; SAVE_FW_RC=0
 
 echo '=== P0-6: firewall_snapshot_is_abox_managed rejects malformed / non-owned ==='
 FW_SAFE_RC=0
@@ -427,6 +461,11 @@ echo '=== P0-4b: a refused file pair must not delete the genuine dir ==='
 ABOX_PRESERVE_STANDALONE=1
 P04D=$(mktemp -d /tmp/A-Box-preserve.XXXXXX)
 printf 'FOREIGN-CONTENT' > "$P04D/foreign-planted.txt"
+# REG-08: the dir needs this run's ownership proof or the restore
+# refuses at the owner gate and never reaches the tail under test.
+P04TOK="p04-token-$$-$RANDOM"
+printf '%s' "$P04TOK" > "$P04D/.abox-preserve-owner"; chmod 600 "$P04D/.abox-preserve-owner"
+ABOX_PRESERVE_TOKEN="$P04TOK"
 # Valid snapshot, but OUTSIDE the genuine dir: the file/dir pair is
 # mismatched, so the tail must refuse the file AND keep the dir.
 printf '%s' '[{"tag":"trojan-landing","protocol":"trojan","listen":"0:0:0:0:0:0:0:1","port":8443}]' > "$T/preserve04.json"
@@ -436,6 +475,9 @@ printf '%s' '{"inbounds":[{"tag":"existing","protocol":"trojan","listen":"::1","
 : > "$MSGLOG"
 standalone_preserve_restore xray "$T/cfg04.json" > "$T/p04b.out" 2>&1; _rc=$?
 ok_rc 'P0-4b restore rc (success path, rc 0)' 0 "$_rc"
+# The merge must actually have run (conflict skip), not been
+# refused at the owner gate with the dir merely left alone.
+ok_str 'P0-4b merge ran: conflict skip reported' "$MSGLOG" 'tprintf:dp_preserve_conflict trojan-landing'
 ok_str 'P0-4b the file refusal was reported' "$MSGLOG" 'Refusing to remove non-preserve snapshot file'
 if [[ -f "$P04D/foreign-planted.txt" ]]; then PASS=$((PASS+1)); echo 'PASS: P0-4b foreign file inside the genuine dir survived';
 else FAIL=$((FAIL+1)); echo 'FAIL: P0-4b foreign file was deleted as a side effect of the dir removal'; fi
@@ -447,7 +489,7 @@ else FAIL=$((FAIL+1)); echo "FAIL: P1-9b dir variable was cleared (forgotten): [
 if [[ "${ABOX_PRESERVE_FILE:-}" == "$T/preserve04.json" ]]; then PASS=$((PASS+1)); echo 'PASS: P1-9b file variable retained for retry';
 else FAIL=$((FAIL+1)); echo "FAIL: P1-9b file variable was cleared (forgotten): [${ABOX_PRESERVE_FILE:-}]"; fi
 command rm -rf -- "$P04D"
-ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''
+ABOX_PRESERVE_FILE=''; ABOX_PRESERVE_DIR=''; ABOX_PRESERVE_TOKEN=''
 
 echo '=== P1-9c: snapshot returns 1 when the leading cleanup fails ==='
 ABOX_PRESERVE_STANDALONE=1

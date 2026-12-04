@@ -5977,7 +5977,7 @@ restore_abox_iptables_snapshot() {
                             if [[ "$_deq" =~ (^|[[:space:]])-([jg])[[:space:]]+([^[:space:]]+) ]]; then
                                 if [[ "${BASH_REMATCH[2]}" == 'g' ]]; then _clamp_ok=0; break; fi
                                 case "${BASH_REMATCH[3]}" in
-                                    ACCEPT|DROP|REJECT|RETURN|LOG|ULOG|NFLOG|MARK|CONNMARK|DSCP|TOS|TTL|TCPMSS|SET|MASQUERADE|SNAT|DNAT|REDIRECT|TPROXY|NOTRACK|CT|AUDIT|CHECKSUM|ECN|TCPOPTSTRIP|SECMARK|CONNSECMARK) ;;
+                                    ACCEPT|DROP|REJECT|RETURN|LOG|ULOG|NFLOG|MARK|CONNMARK|DSCP|TOS|TTL|TCPMSS|SET|MASQUERADE|SNAT|DNAT|REDIRECT|NOTRACK|CT|AUDIT|CHECKSUM|ECN|TCPOPTSTRIP|SECMARK|CONNSECMARK) ;;
                                     *) _clamp_ok=0; break ;;
                                 esac
                             fi

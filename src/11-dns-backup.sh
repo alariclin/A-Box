@@ -5315,7 +5315,9 @@ capture_abox_iptables_snapshot() {
     # HEAD when the owned rule led its chain), successor = the next
     # FOREIGN live rule after it (owned neighbours are the same
     # block, not bounds). Rule texts are base64 (no spaces) so the
-    # anchor line stays field-parseable.
+    # anchor line stays field-parseable; the two trailing fields are
+    # the pred/succ occurrence numbers among identical-text rules
+    # in the chain (claim 3; old 7-field anchors read as 0).
     local _anchored=''
     if _anchored=$(mktemp 2>/dev/null) && python3 -I - "$all" "$out" > "$_anchored" 2>/dev/null <<'PY_ABOX_ANCHOR' && [[ -s "$_anchored" ]]; then
 import base64, re, sys
@@ -5360,13 +5362,26 @@ for line in ext_lines:
                 break
         if idx >= 0:
             used[key] = idx + 1
-            pred = b64(rules[idx - 1]) if idx > 0 else 'HEAD'
+            if idx > 0:
+                pred = b64(rules[idx - 1])
+                # GPT focused review (sol, 20261204) claim 3: rule
+                # text alone is ambiguous when the same foreign rule
+                # occurs twice in a chain -- record the anchor's
+                # occurrence number among identical-text rules, so
+                # restore resolves the Nth live occurrence, not the
+                # first match. HEAD needs no occurrence.
+                pred_occ = rules[:idx - 1].count(rules[idx - 1])
+            else:
+                pred = 'HEAD'
+                pred_occ = 0
             succ = '-'
+            succ_occ = 0
             for j in range(idx + 1, len(rules)):
                 if rules[j] not in owned:
                     succ = b64(rules[j])
+                    succ_occ = rules[:j].count(rules[j])
                     break
-            out.append('# ABOX-ANCHOR %s %s %s %s %s' % (table, chain, b64(line), pred, succ))
+            out.append('# ABOX-ANCHOR %s %s %s %s %s %d %d' % (table, chain, b64(line), pred, succ, pred_occ, succ_occ))
         out.append(line)
     else:
         out.append(line)
@@ -5383,10 +5398,10 @@ PY_ABOX_ANCHOR
 restore_abox_iptables_snapshot() {
     local snapshot="$1" family="${2:-4}" mode="${3:-all}" ipt tmp
     local _table='' _chain='' _rest='' _args='' _line='' _live_out='' _pair='' _p=''
-    local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=()
+    local -a _snap_tables=() _snap_chains=() _snap_rules=() _pairs=() _live=() _argv=() _new_live=() _a_f=()
     local -A _anch=()
     local _i=0 _j=0 _k=0 _m=0 _pos=-1 _ins=0 _found=0 _seen=0 _follow=-1 _at=0
-    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0
+    local _a_table='' _a_chain='' _a_b64='' _a_pend_pred='' _a_pend_succ='' _a_pend_pocc='' _a_pend_socc='' _anch_b64='' _anch_val='' _anch_pred='' _anch_succ='' _anch_pocc=0 _anch_socc=0 _anch_dec='' _anch_placed=0 _a_dummy='' _anch_pred_hit=0 _pred_idx=-1 _succ_idx=-1 _deny_floor=-1 _anch_unsafe=0 _is_acc=0 _is_foreign=0 _occ_n=0 _occ_want=0 _idx_found=-1 _succ_bound=0 _p_ins=-1
     [[ "$family" == 6 ]] && ! host_has_usable_ipv6 && return 0
     [[ -s "$snapshot" ]] || return 0
     if [[ "$family" == 6 ]]; then ipt=ip6tables; else ipt=iptables; fi
@@ -5425,23 +5440,29 @@ restore_abox_iptables_snapshot() {
         done < "$tmp"
         # Q3-1: read the `# ABOX-ANCHOR` lines from the RAW snapshot
         # (extract drops `#` lines, so they are not in $tmp). Key is
-        # table|chain|base64(rule); value is "<pred> <succ>".
-        # A pending anchor attaches to the next -A line; a table
-        # header or COMMIT clears it. A snapshot without anchors
-        # leaves the map empty and restores exactly as before.
-        _a_pend_pred=''; _a_pend_succ=''; _a_b64=''
+        # table|chain|base64(rule); value is "<pred> <succ> <pocc>
+        # <socc>". A pending anchor attaches to the next -A line; a
+        # table header or COMMIT clears it. A snapshot without
+        # anchors leaves the map empty and restores exactly as
+        # before. Old 7-field anchors (no occurrence fields) read
+        # as occurrence 0, i.e. first match, exactly as before.
+        _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64=''
         while IFS= read -r _line || [[ -n "$_line" ]]; do
             case "$_line" in
                 \#\ ABOX-ANCHOR\ *)
-                    read -r _ _a_dummy _a_table _a_chain _a_b64 _a_pend_pred _a_pend_succ <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; }
+                    _a_f=()
+                    read -ra _a_f <<< "$_line" || { _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; }
+                    _a_table="${_a_f[2]:-}"; _a_chain="${_a_f[3]:-}"; _a_b64="${_a_f[4]:-}"
+                    _a_pend_pred="${_a_f[5]:-}"; _a_pend_succ="${_a_f[6]:-}"
+                    _a_pend_pocc="${_a_f[7]:-0}"; _a_pend_socc="${_a_f[8]:-0}"
                     ;;
                 -A\ *)
                     if [[ -n "$_a_pend_pred" && -n "$_a_pend_succ" && -n "$_a_b64" ]]; then
-                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ"
+                        _anch["${_a_table}|${_a_chain}|${_a_b64}"]="$_a_pend_pred $_a_pend_succ ${_a_pend_pocc:-0} ${_a_pend_socc:-0}"
                     fi
-                    _a_pend_pred=''; _a_pend_succ=''; _a_b64=''
+                    _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64=''
                     ;;
-                *) _a_pend_pred=''; _a_pend_succ=''; _a_b64='' ;;
+                *) _a_pend_pred=''; _a_pend_succ=''; _a_pend_pocc=''; _a_pend_socc=''; _a_b64='' ;;
             esac
         done < "$snapshot"
         for (( _i=0; _i<${#_snap_rules[@]}; _i++ )); do
@@ -5475,40 +5496,117 @@ restore_abox_iptables_snapshot() {
                 # reproduces the captured order against foreign
                 # rules added later -- a DROP lands before a wide
                 # ACCEPT that arrived after the snapshot instead of
-                # being appended behind it and shadowed. Two guards:
+                # being appended behind it and shadowed. Guards:
                 # a HEAD predecessor only ever places a DROP at
                 # chain position 1 (a DROP first is fail-closed; an
                 # ACCEPT there would be the FW-01 bypass, so an
                 # ACCEPT with a HEAD predecessor falls through to
-                # the successor/owned logic below); and an anchor
-                # whose rule is no longer live, or undecodable, or
+                # the successor/owned logic below); an anchor whose
+                # rule is no longer live, or undecodable, or
                 # missing (old snapshot, no base64) falls through
                 # to the existing owned-anchor logic, then append.
                 # A predecessor anchor only moves _pos, so the
                 # existing _pos branch below does the insert; a
                 # HEAD/successor placement sets _ins/_at directly.
-                _anch_placed=0; _anch_pred_hit=0
+                # GPT focused review (sol, 20261204) claims 1-3:
+                #  1. A predecessor anchor must not lift an ACCEPT
+                #     over a foreign DROP/REJECT added after the
+                #     snapshot inside the (pred, succ) interval
+                #     (FW-01 class). A DROP keeps pred placement:
+                #     a DROP before a new foreign rule is the Q3-1
+                #     intent. The deny floor below is the highest
+                #     live index of such a deny; an ACCEPT may only
+                #     be placed strictly after it.
+                #  2. A successor placement must respect a surviving
+                #     owned successor from the same captured block:
+                #     insert before the earlier of succ and the
+                #     nearest following live owned rule, so a HEAD
+                #     ACCEPT is not left behind its own DROP.
+                #  3. Anchor lookup resolves the recorded
+                #     occurrence among identical-text live rules,
+                #     not the first match.
+                _anch_placed=0; _anch_pred_hit=0; _anch_unsafe=0
+                _pred_idx=-1; _succ_idx=-1; _deny_floor=-1
+                _is_acc=0
+                [[ "$_line" == *' -j ACCEPT' || "$_line" == *' -j ACCEPT '* ]] && _is_acc=1
+                # Nearest following live owned rule (same table|
+                # chain): the claim-2 bound for succ placement, and
+                # the existing _follow fallback below.
+                _follow=-1
+                for (( _m=_i+1; _m<${#_snap_rules[@]}; _m++ )); do
+                    [[ "${_snap_tables[$_m]}" == "$_table" && "${_snap_chains[$_m]}" == "$_chain" ]] || continue
+                    for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                        if [[ "${_live[$_j]}" == "${_snap_rules[$_m]}" ]]; then _follow="$_j"; break; fi
+                    done
+                    (( _follow >= 0 )) && break
+                done
                 if command -v base64 >/dev/null 2>&1; then
                     _anch_b64=$(printf '%s' "$_line" | base64 2>/dev/null | tr -d '\n' || true)
                     _anch_val="${_anch["$_table|$_chain|$_anch_b64"]:-}"
                     if [[ -n "$_anch_val" ]]; then
-                        _anch_pred="${_anch_val%% *}"; _anch_succ="${_anch_val##* }"
+                        read -r _anch_pred _anch_succ _anch_pocc _anch_socc <<< "$_anch_val" || true
+                        _anch_pocc="${_anch_pocc:-0}"; _anch_socc="${_anch_socc:-0}"
+                        [[ "$_anch_pocc" =~ ^[0-9]+$ ]] || _anch_pocc=0
+                        [[ "$_anch_socc" =~ ^[0-9]+$ ]] || _anch_socc=0
+                        # Resolve the recorded occurrences (claim 3).
                         if [[ "$_anch_pred" != '-' && "$_anch_pred" != 'HEAD' ]]; then
                             _anch_dec=$(printf '%s' "$_anch_pred" | base64 -d 2>/dev/null || true)
                             if [[ -n "$_anch_dec" ]]; then
+                                _occ_n=0; _occ_want="$_anch_pocc"; _idx_found=-1
                                 for (( _j=0; _j<${#_live[@]}; _j++ )); do
-                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then _pos="$_j"; _anch_pred_hit=1; break; fi
+                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
+                                        if (( _occ_n == _occ_want )); then _idx_found="$_j"; break; fi
+                                        _occ_n=$(( _occ_n + 1 ))
+                                    fi
                                 done
+                                _pred_idx="$_idx_found"
+                            fi
+                        fi
+                        if [[ "$_anch_succ" != '-' ]]; then
+                            _anch_dec=$(printf '%s' "$_anch_succ" | base64 -d 2>/dev/null || true)
+                            if [[ -n "$_anch_dec" ]]; then
+                                _occ_n=0; _occ_want="$_anch_socc"; _idx_found=-1
+                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
+                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then
+                                        if (( _occ_n == _occ_want )); then _idx_found="$_j"; break; fi
+                                        _occ_n=$(( _occ_n + 1 ))
+                                    fi
+                                done
+                                _succ_idx="$_idx_found"
+                            fi
+                        fi
+                        # Deny floor for an ACCEPT (claim 1): the
+                        # highest live index of a foreign DROP/REJECT
+                        # strictly inside (pred, succ-bound]. Foreign
+                        # = not in this chain's snapshot rules. At
+                        # capture no foreign rule sat between pred and
+                        # succ, so any such deny is new and the
+                        # ACCEPT must land after it.
+                        if (( _is_acc == 1 )); then
+                            if (( _succ_idx >= 0 )); then _succ_bound="$_succ_idx"; else _succ_bound=${#_live[@]}; fi
+                            for (( _j=0; _j<_succ_bound; _j++ )); do
+                                (( _j > _pred_idx )) || continue
+                                [[ "${_live[$_j]}" == *' -j DROP' || "${_live[$_j]}" == *' -j DROP '* || "${_live[$_j]}" == *' -j REJECT' || "${_live[$_j]}" == *' -j REJECT '* ]] || continue
+                                _is_foreign=1
+                                for (( _k=0; _k<${#_snap_rules[@]}; _k++ )); do
+                                    if [[ "${_snap_tables[$_k]}" == "$_table" && "${_snap_chains[$_k]}" == "$_chain" && "${_snap_rules[$_k]}" == "${_live[$_j]}" ]]; then _is_foreign=0; break; fi
+                                done
+                                (( _is_foreign == 1 )) && _deny_floor="$_j"
+                            done
+                            (( _deny_floor > _pred_idx )) && _anch_unsafe=1
+                        fi
+                        if (( _pred_idx >= 0 )); then
+                            if (( _is_acc == 0 || _deny_floor <= _pred_idx )); then
+                                _pos="$_pred_idx"; _anch_pred_hit=1
                             fi
                         elif [[ "$_anch_pred" == 'HEAD' && ( "$_line" == *' -j DROP' || "$_line" == *' -j DROP '* ) ]]; then
                             _ins=1; _at=0; _anch_placed=1
                         fi
-                        if (( _anch_placed == 0 && _anch_pred_hit == 0 )) && [[ "$_anch_succ" != '-' ]]; then
-                            _anch_dec=$(printf '%s' "$_anch_succ" | base64 -d 2>/dev/null || true)
-                            if [[ -n "$_anch_dec" ]]; then
-                                for (( _j=0; _j<${#_live[@]}; _j++ )); do
-                                    if [[ "${_live[$_j]}" == "$_anch_dec" ]]; then _ins=$(( _j + 1 )); _at="$_j"; _anch_placed=1; break; fi
-                                done
+                        if (( _anch_placed == 0 && _anch_pred_hit == 0 )) && (( _succ_idx >= 0 )); then
+                            _p_ins="$_succ_idx"
+                            if (( _follow >= 0 && _follow < _p_ins )); then _p_ins="$_follow"; fi
+                            if (( _is_acc == 0 || _p_ins > _deny_floor )); then
+                                _ins=$(( _p_ins + 1 )); _at="$_p_ins"; _anch_placed=1
                             fi
                         fi
                     fi
@@ -5527,20 +5625,30 @@ restore_abox_iptables_snapshot() {
                 # rules, the GPT-B1 fix); else append at the end
                 # (a foreign DENY before it still applies -- the
                 # fail-closed direction for an owned ACCEPT).
-                _follow=-1
-                for (( _m=_i+1; _m<${#_snap_rules[@]}; _m++ )); do
-                    [[ "${_snap_tables[$_m]}" == "$_table" && "${_snap_chains[$_m]}" == "$_chain" ]] || continue
-                    for (( _j=0; _j<${#_live[@]}; _j++ )); do
-                        if [[ "${_live[$_j]}" == "${_snap_rules[$_m]}" ]]; then _follow="$_j"; break; fi
-                    done
-                    (( _follow >= 0 )) && break
-                done
+                # (_follow was computed above, before the anchor
+                # block, so the succ path could use it as well.)
                 if (( _pos >= 0 )); then
                     _ins=$(( _pos + 2 )); _at=$(( _pos + 1 ))
                 elif (( _follow >= 0 )); then
                     _ins=$(( _follow + 1 )); _at="$_follow"
                 else
                     _ins=$(( ${#_live[@]} + 1 )); _at=${#_live[@]}
+                fi
+                # GPT claim 1/2 follow-through: when the anchor
+                # interval held a new foreign deny that no anchor
+                # placement could clear (_anch_unsafe), the _follow
+                # point above is the same unsafe spot. Guard the
+                # fallback with the same floor; otherwise append
+                # (fail-closed for an ACCEPT). A _pos at or after
+                # the floor is safe (the insert lands past it).
+                if (( _is_acc == 1 && _anch_unsafe == 1 )); then
+                    if (( _pos >= 0 && _pos >= _deny_floor )); then
+                        _ins=$(( _pos + 2 )); _at=$(( _pos + 1 ))
+                    elif (( _follow >= 0 && _follow > _deny_floor )); then
+                        _ins=$(( _follow + 1 )); _at="$_follow"
+                    else
+                        _ins=$(( ${#_live[@]} + 1 )); _at=${#_live[@]}
+                    fi
                 fi
                 fi
                 _rest="${_line#-A }"

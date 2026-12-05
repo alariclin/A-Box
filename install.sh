@@ -386,13 +386,18 @@ ABOX_TEST_MIRROR_RELEASE='test-tools-mirror'
 # Loyalsoldier geoip.dat/geosite.dat assets, same trust model as
 # test-tools-mirror (detached Ed25519 SHA256SUMS.sig + SHA-256 of the
 # asset itself; any verification failure refuses the mirror file).
-# NOTE: the 'geo-mirror' Release does not exist yet — it must be populated
-# by CI (assets geoip.dat, geosite.dat, SHA256SUMS + SHA256SUMS.sig signed
-# with the F-05 key) before the fallback can succeed; until then the mirror
-# leg fails closed and fetch_geo_data keeps its old die behaviour.
-# Override the base with ABOX_GEO_MIRROR_BASE (https:// only).
+# Populated by CI (.github/workflows/update-geo-mirror.yml, daily +
+# workflow_dispatch): assets geoip.dat, geosite.dat, geo-manifest.txt,
+# SHA256SUMS + SHA256SUMS.sig signed with the F-05 key. The manifest
+# records the upstream tag and retrieval time; the client refuses a
+# mirror whose signed manifest is older than
+# ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT days (stale-data gate, F-1) so a
+# dead CI can never silently serve ancient routing data.
+# Override the base with ABOX_GEO_MIRROR_BASE (https:// only) and the
+# age gate with ABOX_GEO_MIRROR_MAX_AGE_DAYS (validated, fail-closed).
 ABOX_GEO_MIRROR_RELEASE='geo-mirror'
 ABOX_GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT=30
 # Xray target for an explicitly selected pinned policy;
 # not an automatic disaster-recovery fallback.
 # It is NOT the default install target: Xray now tracks the latest stable
@@ -9876,6 +9881,24 @@ tr_msg() {
         ru:gd_mirror_sha_mismatch) echo 'Несовпадение SHA-256 geo-зеркала для %s; отклонено.' ;;
         fa:gd_mirror_sha_mismatch) echo 'عدم تطابق SHA-256 آینه geo برای %s؛ رد می‌شود.' ;;
         ja:gd_mirror_sha_mismatch) echo 'geo ミラー %s の SHA-256 が一致しません。拒否します。' ;;
+        zh:gd_mirror_manifest_fail) echo 'geo 镜像清单（geo-manifest.txt）缺失或校验失败；拒绝镜像 %s。' ;;
+        zh-tw:gd_mirror_manifest_fail) echo 'geo 鏡像清單（geo-manifest.txt）缺失或校驗失敗；拒絕鏡像 %s。' ;;
+        en:gd_mirror_manifest_fail) echo 'geo mirror manifest (geo-manifest.txt) missing or failed verification; refusing mirror %s.' ;;
+        ru:gd_mirror_manifest_fail) echo 'Манифест geo-зеркала (geo-manifest.txt) отсутствует или не прошёл проверку; зеркало %s отклонено.' ;;
+        fa:gd_mirror_manifest_fail) echo 'مانیفست آینه geo ‏(geo-manifest.txt) وجود ندارد یا اعتبارسنجی آن ناموفق بود؛ آینه %s رد می‌شود.' ;;
+        ja:gd_mirror_manifest_fail) echo 'geo ミラーのマニフェスト（geo-manifest.txt）が無いか検証に失敗しました。ミラー %s を拒否します。' ;;
+        zh:gd_mirror_stale) echo 'geo 镜像数据已超龄（清单时间 %s，上限 %s 天）；拒绝陈旧镜像，等待 CI 刷新。' ;;
+        zh-tw:gd_mirror_stale) echo 'geo 鏡像資料已超齡（清單時間 %s，上限 %s 天）；拒絕陳舊鏡像，等待 CI 刷新。' ;;
+        en:gd_mirror_stale) echo 'geo mirror data is stale (manifest time %s, limit %s days); refusing the stale mirror until CI refreshes it.' ;;
+        ru:gd_mirror_stale) echo 'Данные geo-зеркала устарели (время манифеста %s, предел %s дн.); устаревшее зеркало отклонено до обновления CI.' ;;
+        fa:gd_mirror_stale) echo 'داده آینه geo قدیمی است (زمان مانیفست %s، حد %s روز)؛ آینه قدیمی تا تازه‌سازی CI رد می‌شود.' ;;
+        ja:gd_mirror_stale) echo 'geo ミラーのデータが古すぎます（マニフェスト時刻 %s、上限 %s 日）。CI の更新まで古いミラーを拒否します。' ;;
+        zh:gd_mirror_rollback) echo 'geo 镜像上游代际回退（清单代际 %s 低于本机已接受代际）；拒绝回退镜像。' ;;
+        zh-tw:gd_mirror_rollback) echo 'geo 鏡像上游代際回退（清單代際 %s 低於本機已接受代際）；拒絕回退鏡像。' ;;
+        en:gd_mirror_rollback) echo 'geo mirror upstream generation rolled back (manifest generation %s is below the generation already accepted on this host); refusing the rolled-back mirror.' ;;
+        ru:gd_mirror_rollback) echo 'Поколение geo-зеркала откатилось (поколение манифеста %s ниже уже принятого на этом хосте); откаченное зеркало отклонено.' ;;
+        fa:gd_mirror_rollback) echo 'نسل آینه geo به عقب برگشته است (نسل مانیفست %s پایین‌تر از نسل پذیرفته‌شده در این میزبان است)؛ آینه برگشتی رد می‌شود.' ;;
+        ja:gd_mirror_rollback) echo 'geo ミラーの上流世代が巻き戻っています（マニフェスト世代 %s はこのホストで受入済みの世代より古い）。巻き戻ったミラーを拒否します。' ;;
         zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
         zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
         en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;
@@ -12900,6 +12923,60 @@ tr_msg() {
         fa:sni_auto_select_default_chosen) echo '%s بر اساس آزمون‌های محلی TLS/SAN/ALPN و امتیازهای ASN/منطقهٔ VPS انتخاب شد.' ;;
         zh-tw:sni_auto_select_default_chosen) echo '已依本機 TLS/SAN/ALPN 實測結果及 VPS ASN/地區評分選擇 %s。' ;;
         ja:sni_auto_select_default_chosen) echo 'このホストでの TLS/SAN/ALPN 実測と VPS の ASN/地域評価に基づき、%s を選択しました。' ;;
+        zh:reality_e2e_verified) echo 'Reality 端到端验流通过（SNI %s，真实握手成功）。' ;;
+        en:reality_e2e_verified) echo 'Reality end-to-end verification passed (SNI %s, real handshake succeeded).' ;;
+        ru:reality_e2e_verified) echo 'Сквозная проверка Reality пройдена (SNI %s, настоящее рукопожатие успешно).' ;;
+        fa:reality_e2e_verified) echo 'بررسی سرتاسری Reality موفق بود (SNI %s، دست‌دهی واقعی موفق شد).' ;;
+        zh-tw:reality_e2e_verified) echo 'Reality 端到端驗流通過（SNI %s，真實握手成功）。' ;;
+        ja:reality_e2e_verified) echo 'Reality のエンドツーエンド検証に合格しました（SNI %s、実際のハンドシェイク成功）。' ;;
+        zh:reality_e2e_swap) echo 'Reality 验流失败：SNI %s 的目标无法完成 Reality 握手验证，自动换候选 %s 重试。' ;;
+        en:reality_e2e_swap) echo 'Reality verification failed: the target for SNI %s cannot complete Reality handshake verification; automatically retrying with candidate %s.' ;;
+        ru:reality_e2e_swap) echo 'Проверка Reality не пройдена: цель для SNI %s не может завершить проверку рукопожатия Reality; автоматический повтор с кандидатом %s.' ;;
+        fa:reality_e2e_swap) echo 'بررسی Reality ناموفق بود: هدف SNI %s نمی‌تواند بررسی دست‌دهی Reality را کامل کند؛ تلاش خودکار با نامزد %s.' ;;
+        zh-tw:reality_e2e_swap) echo 'Reality 驗流失敗：SNI %s 的目標無法完成 Reality 握手驗證，自動換候選 %s 重試。' ;;
+        ja:reality_e2e_swap) echo 'Reality 検証に失敗しました。SNI %s のターゲットは Reality ハンドシェイク検証を完了できません。候補 %s で自動的に再試行します。' ;;
+        zh:reality_e2e_not_ready) echo 'Reality 未就绪：已试候选均无法完成 Reality 握手验证（最后 SNI %s），本次部署不算全成功；其他协议不受影响，请换 SNI 后重新部署。' ;;
+        en:reality_e2e_not_ready) echo 'Reality is NOT ready: every tried candidate failed Reality handshake verification (last SNI %s); this deployment is not a full success. Other protocols are unaffected; redeploy with a different SNI.' ;;
+        ru:reality_e2e_not_ready) echo 'Reality НЕ готов: все испробованные кандидаты не прошли проверку рукопожатия Reality (последний SNI %s); это развёртывание не является полным успехом. Другие протоколы не затронуты; разверните заново с другим SNI.' ;;
+        fa:reality_e2e_not_ready) echo 'Reality آماده نیست: همه نامزدهای آزموده‌شده در بررسی دست‌دهی Reality ناموفق بودند (آخرین SNI %s)؛ این استقرار موفقیت کامل نیست. پروتکل‌های دیگر تحت تأثیر نیستند؛ با SNI دیگری دوباره مستقر کنید.' ;;
+        zh-tw:reality_e2e_not_ready) echo 'Reality 未就緒：已試候選均無法完成 Reality 握手驗證（最後 SNI %s），本次部署不算全成功；其他協議不受影響，請換 SNI 後重新部署。' ;;
+        ja:reality_e2e_not_ready) echo 'Reality は未準備です。試した候補はすべて Reality ハンドシェイク検証に失敗しました（最後の SNI %s）。今回のデプロイは完全な成功ではありません。他のプロトコルには影響しません。別の SNI で再デプロイしてください。' ;;
+        zh:reality_e2e_explicit_not_ready) echo 'Reality 未就绪：你指定的 SNI %s 无法完成 Reality 握手验证；按指定不自动更换，本次部署不算全成功。' ;;
+        en:reality_e2e_explicit_not_ready) echo 'Reality is NOT ready: your specified SNI %s cannot complete Reality handshake verification; it was not auto-replaced, and this deployment is not a full success.' ;;
+        ru:reality_e2e_explicit_not_ready) echo 'Reality НЕ готов: указанный вами SNI %s не может завершить проверку рукопожатия Reality; автоматической замены не было, и это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_explicit_not_ready) echo 'Reality آماده نیست: SNI مشخص‌شده %s نمی‌تواند بررسی دست‌دهی Reality را کامل کند؛ به‌صورت خودکار جایگزین نشد و این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_explicit_not_ready) echo 'Reality 未就緒：你指定的 SNI %s 無法完成 Reality 握手驗證；按指定不自動更換，本次部署不算全成功。' ;;
+        ja:reality_e2e_explicit_not_ready) echo 'Reality は未準備です。指定された SNI %s は Reality ハンドシェイク検証を完了できません。自動置換は行われず、今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_unverified_network) echo 'Reality 未验证：验流目标网络不通，无法判定 SNI %s 的握手是否可用（未自动更换）；本次部署不算全成功，请检查出站网络后复测。' ;;
+        en:reality_e2e_unverified_network) echo 'Reality UNVERIFIED: the verification targets were unreachable, so the handshake for SNI %s could not be judged (not auto-replaced); this deployment is not a full success. Check outbound network and retest.' ;;
+        ru:reality_e2e_unverified_network) echo 'Reality НЕ ПРОВЕРЕН: цели проверки были недоступны, поэтому рукопожатие для SNI %s оценить не удалось (автоматической замены не было); это развёртывание не является полным успехом. Проверьте исходящую сеть и повторите проверку.' ;;
+        fa:reality_e2e_unverified_network) echo 'Reality بررسی‌نشده است: هدف‌های بررسی در دسترس نبودند، پس دست‌دهی SNI %s قابل قضاوت نبود (جایگزینی خودکار انجام نشد)؛ این استقرار موفقیت کامل نیست. شبکه خروجی را بررسی و دوباره آزمایش کنید.' ;;
+        zh-tw:reality_e2e_unverified_network) echo 'Reality 未驗證：驗流目標網路不通，無法判定 SNI %s 的握手是否可用（未自動更換）；本次部署不算全成功，請檢查出站網路後複測。' ;;
+        ja:reality_e2e_unverified_network) echo 'Reality は未検証です。検証先に到達できず、SNI %s のハンドシェイクを判定できませんでした（自動置換なし）。今回のデプロイは完全な成功ではありません。送信ネットワークを確認して再テストしてください。' ;;
+        zh:reality_e2e_unverified_probe) echo 'Reality 未验证：本机缺少验流探针所需组件，无法判定 SNI %s（未自动更换）；本次部署不算全成功。' ;;
+        en:reality_e2e_unverified_probe) echo 'Reality UNVERIFIED: this host lacks a component the verification probe needs, so SNI %s could not be judged (not auto-replaced); this deployment is not a full success.' ;;
+        ru:reality_e2e_unverified_probe) echo 'Reality НЕ ПРОВЕРЕН: на этом хосте отсутствует компонент, нужный зонду проверки, поэтому SNI %s оценить не удалось (автоматической замены не было); это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_unverified_probe) echo 'Reality بررسی‌نشده است: این میزبان مؤلفه موردنیاز کاوشگر بررسی را ندارد، پس SNI %s قابل قضاوت نبود (جایگزینی خودکار انجام نشد)؛ این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_unverified_probe) echo 'Reality 未驗證：本機缺少驗流探針所需元件，無法判定 SNI %s（未自動更換）；本次部署不算全成功。' ;;
+        ja:reality_e2e_unverified_probe) echo 'Reality は未検証です。このホストには検証プローブに必要なコンポーネントがなく、SNI %s を判定できませんでした（自動置換なし）。今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_no_candidate) echo 'Reality 未就绪：SNI %s 握手验证失败且没有更多合格候选可换，本次部署不算全成功。' ;;
+        en:reality_e2e_no_candidate) echo 'Reality is NOT ready: SNI %s failed handshake verification and no further qualified candidate is available; this deployment is not a full success.' ;;
+        ru:reality_e2e_no_candidate) echo 'Reality НЕ готов: SNI %s не прошёл проверку рукопожатия, и других квалифицированных кандидатов нет; это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_no_candidate) echo 'Reality آماده نیست: SNI %s در بررسی دست‌دهی ناموفق بود و نامزد واجد شرایط دیگری در دسترس نیست؛ این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_no_candidate) echo 'Reality 未就緒：SNI %s 握手驗證失敗且沒有更多合格候選可換，本次部署不算全成功。' ;;
+        ja:reality_e2e_no_candidate) echo 'Reality は未準備です。SNI %s はハンドシェイク検証に失敗し、他に適格な候補がありません。今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_deadline) echo 'Reality 未验证：验流收尾超过共享时限，SNI %s 未能完成判定；本次部署不算全成功。' ;;
+        en:reality_e2e_deadline) echo 'Reality UNVERIFIED: verification exceeded its shared time budget before SNI %s could be judged; this deployment is not a full success.' ;;
+        ru:reality_e2e_deadline) echo 'Reality НЕ ПРОВЕРЕН: проверка превысила общий лимит времени до оценки SNI %s; это развёртывание не является полным успехом.' ;;
+        fa:reality_e2e_deadline) echo 'Reality بررسی‌نشده است: بررسی از بودجه زمانی مشترک گذشت و SNI %s ارزیابی نشد؛ این استقرار موفقیت کامل نیست.' ;;
+        zh-tw:reality_e2e_deadline) echo 'Reality 未驗證：驗流收尾超過共享時限，SNI %s 未能完成判定；本次部署不算全成功。' ;;
+        ja:reality_e2e_deadline) echo 'Reality は未検証です。検証が共有時間予算を超え、SNI %s を判定できませんでした。今回のデプロイは完全な成功ではありません。' ;;
+        zh:reality_e2e_rollback_fail) echo 'Reality 配置回滚失败：%s 可能与 .env/链接中的 SNI 不一致，请人工检查后重新部署。' ;;
+        en:reality_e2e_rollback_fail) echo 'Reality config rollback failed: %s may disagree with the SNI in .env/links; inspect manually and redeploy.' ;;
+        ru:reality_e2e_rollback_fail) echo 'Откат конфигурации Reality не удался: %s может не совпадать с SNI в .env/ссылках; проверьте вручную и разверните заново.' ;;
+        fa:reality_e2e_rollback_fail) echo 'بازگردانی پیکربندی Reality ناموفق بود: %s ممکن است با SNI در .env/پیوندها ناسازگار باشد؛ دستی بررسی و دوباره مستقر کنید.' ;;
+        zh-tw:reality_e2e_rollback_fail) echo 'Reality 設定回滾失敗：%s 可能與 .env/連結中的 SNI 不一致，請人工檢查後重新部署。' ;;
+        ja:reality_e2e_rollback_fail) echo 'Reality 設定のロールバックに失敗しました。%s が .env/リンクの SNI と一致しない可能性があります。手動で確認して再デプロイしてください。' ;;
         zh:sni_load_candidate_seed_cache_update_failed) echo 'SNI 数据已下载并通过格式校验，但无法安全更新本地缓存；本次测试将使用临时校验副本。' ;;
         en:sni_load_candidate_seed_cache_update_failed) echo 'SNI data was downloaded and passed format validation, but the local cache could not be updated safely; this test will use a temporary validated copy.' ;;
         ru:sni_load_candidate_seed_cache_update_failed) echo 'Данные SNI загружены и прошли проверку формата, но безопасно обновить локальный кеш не удалось; для этого теста будет использована проверенная временная копия.' ;;
@@ -14123,6 +14200,12 @@ sni_probe_candidate_tier() {
 
 prompt_reality_sni() {
     local label="$1" port="$2" default_sni input answer prompt warned custom_tier dns_rc
+    # Per-inbound explicit-intent record: 1 iff the operator typed a
+    # name (even one identical to the auto recommendation -- intent is
+    # recorded from the act of typing, never inferred from name
+    # equality), 0 iff Enter accepted the recommendation. Callers
+    # that need the flag must capture stdout via a file, not $(...).
+    ABOX_PROMPT_SNI_EXPLICIT=0
     default_sni=$(default_sni_for_port "$port")
     # F3 B2: one-shot rebuild default from the old .env (set only in
     # the confirmed-rebuild branch). Validated here; an invalid value
@@ -14135,6 +14218,7 @@ prompt_reality_sni() {
     while true; do
         prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
         read -r -p "$prompt" input || return 1
+        if [[ -n "$input" ]]; then ABOX_PROMPT_SNI_EXPLICIT=1; else ABOX_PROMPT_SNI_EXPLICIT=0; fi
         input=${input:-$default_sni}
         if ! valid_sni "$input"; then
             printf '%s\n' "${RED}[!] $(tprintf bad_sni "$input")$NC" >&2
@@ -30496,13 +30580,127 @@ fetch_geo_upstream_data() {
 #      verify_ed25519_detached (the run_mirrored_test_script P3-02 pattern),
 #      NOT the degradable abox_verify_sig_gate: a missing or invalid
 #      signature rejects the mirror even when ABOX_SIGNING_ENFORCE=0.
-#   3. Download the asset and SHA-256-check it against the signed manifest.
+#   3. Fetch geo-manifest.txt, SHA-256-check it against the signed
+#      SHA256SUMS, and enforce the freshness gate (F-1): the signed
+#      retrieved_at_utc must be a real instant at/after the signing
+#      floor, not future-dated beyond clock skew, and no older than
+#      ABOX_GEO_MIRROR_MAX_AGE_DAYS (default 30). A stale or unverifiable
+#      manifest rejects the mirror -- ancient routing data is never
+#      served silently just because its signature still verifies.
+#   4. Download the asset and SHA-256-check it against the signed sums.
 # Any failure returns 1 (mirror file refused, never executed/installed);
 # the caller keeps the old geo file and dies only after both legs fail.
 # $1=file_name (geoip.dat|geosite.dat only), $2=tmp file to fill.
+# On success ABOX_GEO_MIRROR_UPSTREAM_TAG / _RETRIEVED_AT carry the
+# signed provenance for the caller's recovery message.
+
+# F-1 freshness/provenance gate for the signed geo-manifest.txt.
+# $1=manifest file, $2=verified SHA256SUMS file. Returns 0 iff the
+# manifest is well-formed, its per-asset hashes agree with the signed
+# sums, and the data is fresh; 2 iff well-formed but stale; 3 iff the
+# upstream generation rolls back below the highest generation this
+# host has already accepted; 1 on any malformation. Sets the
+# provenance globals on 0, 2 and 3.
+# Freshness is judged on the DATA, not the download: when the signed
+# manifest carries upstream_published_at_utc (the upstream release
+# instant), that age must also pass the gate, so daily CI re-signing
+# of stopped/rolled-back upstream data cannot keep retrieved_at_utc
+# forever fresh. Legacy manifests without the field fall back to the
+# retrieved gate alone. Generation monotonicity: upstream tags are
+# YYYYMMDDHHMM; a lower tag than the recorded accepted generation is
+# refused, an equal tag (legitimate re-publish of unchanged data) and
+# a higher tag are accepted and recorded.
+geo_mirror_manifest_check() {
+    local manifest="${1:-}" sums="${2:-}"
+    local _line _key _val _repo='' _tag='' _retrieved='' _published='' _ip_sha='' _site_sha=''
+    local _sums_ip='' _sums_site='' _max_days='' _age_rc=0 _state_file='' _state_tag=''
+    [[ -n "$manifest" && -n "$sums" && -f "$manifest" && ! -L "$manifest" && -f "$sums" ]] || return 1
+    # Manifest is a handful of key=value lines; anything large is wrong.
+    local _msize
+    _msize=$(wc -c < "$manifest" 2>/dev/null | tr -d ' ')
+    [[ "$_msize" =~ ^[0-9]+$ ]] && (( _msize > 0 && _msize <= 65536 )) || return 1
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        [[ -n "$_line" ]] || continue
+        [[ "$_line" == *=* ]] || return 1
+        _key="${_line%%=*}"; _val="${_line#*=}"
+        case "$_key" in
+            upstream_repo) [[ -z "$_repo" ]] || return 1; _repo="$_val" ;;
+            upstream_tag) [[ -z "$_tag" ]] || return 1; _tag="$_val" ;;
+            retrieved_at_utc) [[ -z "$_retrieved" ]] || return 1; _retrieved="$_val" ;;
+            upstream_published_at_utc) [[ -z "$_published" ]] || return 1; _published="$_val" ;;
+            geoip.dat.sha256) [[ -z "$_ip_sha" ]] || return 1; _ip_sha="$_val" ;;
+            geosite.dat.sha256) [[ -z "$_site_sha" ]] || return 1; _site_sha="$_val" ;;
+            *) ;; # forward-compatible: unknown keys are ignored, never trusted
+        esac
+    done < "$manifest"
+    [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || return 1
+    [[ "$_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+    [[ "$_retrieved" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    if [[ -n "$_published" ]]; then
+        [[ "$_published" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+        abox_signing_timestamp_ok "$_published" || return 1
+    fi
+    [[ "$_ip_sha" =~ ^[A-Fa-f0-9]{64}$ && "$_site_sha" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
+    # Anti-replay floor shared with all F-05 signed metadata.
+    abox_signing_timestamp_ok "$_retrieved" || return 1
+    _sums_ip=$(awk '$2=="geoip.dat" || $2=="*geoip.dat" {print $1; exit}' "$sums") || _sums_ip=''
+    _sums_site=$(awk '$2=="geosite.dat" || $2=="*geosite.dat" {print $1; exit}' "$sums") || _sums_site=''
+    [[ "${_ip_sha,,}" == "${_sums_ip,,}" && "${_site_sha,,}" == "${_sums_site,,}" ]] || return 1
+    _max_days="${ABOX_GEO_MIRROR_MAX_AGE_DAYS:-${ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT:-30}}"
+    [[ "$_max_days" =~ ^[0-9]{1,4}$ ]] && (( 10#$_max_days <= 3650 )) || return 1
+    ABOX_GEO_MIRROR_UPSTREAM_TAG="$_tag"
+    ABOX_GEO_MIRROR_RETRIEVED_AT="$_retrieved"
+    ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE="$_max_days"
+    # Generation monotonicity against the highest accepted tag.
+    _state_file="${ABOX_GEO_MIRROR_STATE_FILE:-${ABOX_DIR:-}/A-Box-geo-mirror-state}"
+    if [[ "$_tag" =~ ^[0-9]{12}$ && -f "$_state_file" && ! -L "$_state_file" ]]; then
+        _state_tag=$(head -c 64 -- "$_state_file" 2>/dev/null | tr -d '[:space:]') || _state_tag=''
+        if [[ "$_state_tag" =~ ^[0-9]{12}$ && "$_tag" < "$_state_tag" ]]; then
+            return 3
+        fi
+    fi
+    # Age arithmetic in python3 (contract dependency; GNU date -d is
+    # absent on BusyBox/Alpine). rc 0 fresh, 2 stale, 1 malformed/future.
+    # Both instants are gated: retrieved (mirror liveness) and, when
+    # present, upstream published (data age).
+    python3 -I - "$_retrieved" "$_published" "$_max_days" <<'PY_GEO_AGE' || _age_rc=$?
+import datetime, sys
+try:
+    max_age = int(sys.argv[3]) * 86400
+    stamps = [sys.argv[1]] + ([sys.argv[2]] if sys.argv[2] else [])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for raw in stamps:
+        ts = datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        age = (now - ts).total_seconds()
+        if age < -86400:
+            sys.exit(1)
+        if age > max_age:
+            sys.exit(2)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+sys.exit(0)
+PY_GEO_AGE
+    if (( _age_rc == 0 )) && [[ "$_tag" =~ ^[0-9]{12}$ ]]; then
+        # Record the accepted generation (best-effort: an unwritable
+        # state dir degrades rollback protection, never blocks a
+        # verified fresh mirror).
+        local _state_dir='' _state_tmp=''
+        _state_dir=$(dirname -- "$_state_file")
+        if [[ -d "$_state_dir" && ! -L "$_state_file" ]]; then
+            _state_tmp=$(umask 077; mktemp "$_state_dir/.geo-mirror-state.XXXXXX" 2>/dev/null) || _state_tmp=''
+            if [[ -n "$_state_tmp" ]]; then
+                printf '%s\n' "$_tag" > "$_state_tmp" 2>/dev/null && chmod 600 "$_state_tmp" 2>/dev/null && mv -f -- "$_state_tmp" "$_state_file" 2>/dev/null || rm -f -- "$_state_tmp"
+            fi
+        fi
+    fi
+    return "$_age_rc"
+}
 fetch_geo_mirror_data() {
     local file_name="${1:-}" tmp_out="${2:-}"
-    local base='' sum_dir='' sums='' sums_sig='' expected='' actual='' _m_max_time=90 _m_retry=2
+    local base='' sum_dir='' sums='' sums_sig='' manifest='' expected='' expected_manifest='' actual='' _m_max_time=90 _m_retry=2 _manifest_rc=0
+    ABOX_GEO_MIRROR_UPSTREAM_TAG=''; ABOX_GEO_MIRROR_RETRIEVED_AT=''; ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE=''
     [[ -n "$file_name" && -n "$tmp_out" ]] || return 1
     case "$file_name" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
     base="${ABOX_GEO_MIRROR_BASE:-${ABOX_GEO_MIRROR_BASE_DEFAULT:-}}"
@@ -30538,6 +30736,49 @@ fetch_geo_mirror_data() {
     fi
     expected=$(awk -v f="$file_name" '$2==f || $2==("*" f) {print $1; exit}' "$sums") || expected=''
     if [[ ! "$expected" =~ ^[A-Fa-f0-9]{64}$ ]]; then rm -rf -- "$sum_dir"; return 1; fi
+    # F-1: exactly one signed record each for the asset and the manifest;
+    # a duplicated record would let the first-match awk above and a
+    # stricter consumer disagree about which hash was signed.
+    local _dup_check
+    for _dup_check in "$file_name" geo-manifest.txt; do
+        if [[ "$(awk -v f="$_dup_check" '$2==f || $2==("*" f) {n++} END {print n+0}' "$sums")" != '1' ]]; then
+            printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+            rm -rf -- "$sum_dir"; return 1
+        fi
+    done
+    expected_manifest=$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {print $1; exit}' "$sums") || expected_manifest=''
+    if [[ ! "$expected_manifest" =~ ^[A-Fa-f0-9]{64}$ ]]; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (geo-manifest.txt)" || { rm -rf -- "$sum_dir"; return 1; }
+        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
+    fi
+    manifest="$sum_dir/geo-manifest.txt"
+    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/geo-manifest.txt" -o "$manifest" 2>/dev/null; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if [[ -L "$manifest" ]]; then rm -rf -- "$sum_dir"; return 1; fi
+    actual=$(sha256sum < "$manifest" 2>/dev/null | awk '{print $1}') || actual=''
+    if [[ "${actual,,}" != "${expected_manifest,,}" ]]; then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    geo_mirror_manifest_check "$manifest" "$sums" || _manifest_rc=$?
+    if (( _manifest_rc == 2 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_stale "${ABOX_GEO_MIRROR_RETRIEVED_AT:-unknown}" "${ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE:-30}")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if (( _manifest_rc == 3 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_rollback "${ABOX_GEO_MIRROR_UPSTREAM_TAG:-unknown}")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
+    if (( _manifest_rc != 0 )); then
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
+        rm -rf -- "$sum_dir"; return 1
+    fi
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
         abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (asset)" || { rm -rf -- "$sum_dir"; return 1; }
         _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
@@ -30609,7 +30850,7 @@ fetch_geo_data() {
         if (( _geo_leg_ok == 0 )) && fetch_geo_mirror_data "$file_name" "$tmp_out"; then
             if validate_geo_payload "$tmp_out"; then
                 _geo_leg_ok=1
-                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror}")"
+                msg "[fetch] geo ${file_name}: $(tprintf gd_mirror_recovered "${ABOX_GEO_MIRROR_RELEASE:-geo-mirror} upstream ${ABOX_GEO_MIRROR_UPSTREAM_TAG:-unknown} retrieved ${ABOX_GEO_MIRROR_RETRIEVED_AT:-unknown}")"
             else
                 msg "[fetch] geo ${file_name}: $(tr_msg gd_mirror_invalid)"
             fi
@@ -35428,6 +35669,9 @@ pre_install_setup() {
     # SNI (ABOX_SNI_EXPLICIT) that fails verification stops the deploy
     # outright -- it is never silently replaced by another name.
     ABOX_AUTO_SNI_SELECTED=''
+    ABOX_SNI_MANUAL=0
+    ABOX_VISION_SNI_EXPLICIT=0
+    ABOX_XHTTP_SNI_EXPLICIT=0
     if [[ "$HAS_VISION" == 'true' || "$HAS_XHTTP" == 'true' ]]; then
         ABOX_AUTO_SNI_SELECTED=$(sni_auto_select_default) || ABOX_AUTO_SNI_SELECTED=''
         # Explicit choice failed inside the selector (the selector already
@@ -35465,6 +35709,10 @@ pre_install_setup() {
             # die() -- nonzero exit, never prompts.
             if [[ -t 0 ]]; then
                 ABOX_AUTO_SNI_SELECTED=$(prompt_reality_sni "$L_VISION" "$DEF_V_PORT") || return 1
+                # FAIL-1: manually entered SNI is explicit -- a failed
+                # Reality verification must report, never auto-swap it.
+                ABOX_SNI_MANUAL=1
+                ABOX_VISION_SNI_EXPLICIT=1
             else
                 die "$(tr_msg pi_oneclick_sni_fail)"
             fi
@@ -35496,13 +35744,24 @@ pre_install_setup() {
     esac
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
 
+    # Capture each wizard SNI via file so the per-inbound explicit
+    # flag (typed vs Enter-accepted, recorded by prompt_reality_sni)
+    # survives; name equality with the auto selection must never be
+    # used to infer intent after the fact.
+    local _pi_sni_tmp=''
     if [[ "$HAS_VISION" == 'true' ]]; then
         VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT") || die "$(tprintf pi_port_closed "$L_VISION")"
-        VISION_SNI=$(prompt_reality_sni "$L_VISION" "$VLESS_PORT") || die "$(tprintf pi_sni_closed "$L_VISION")"
+        _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        prompt_reality_sni "$L_VISION" "$VLESS_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_VISION")"; }
+        VISION_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
+        ABOX_VISION_SNI_EXPLICIT="${ABOX_PROMPT_SNI_EXPLICIT:-0}"
     fi
     if [[ "$HAS_XHTTP" == 'true' ]]; then
         XHTTP_PORT=$(prompt_port_input "$L_XHTTP" "$DEF_X_PORT") || die "$(tprintf pi_port_closed "$L_XHTTP")"
-        XHTTP_SNI=$(prompt_reality_sni "$L_XHTTP" "$XHTTP_PORT") || die "$(tprintf pi_sni_closed "$L_XHTTP")"
+        _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        prompt_reality_sni "$L_XHTTP" "$XHTTP_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_XHTTP")"; }
+        XHTTP_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
+        ABOX_XHTTP_SNI_EXPLICIT="${ABOX_PROMPT_SNI_EXPLICIT:-0}"
     fi
     VLESS_SNI=${VISION_SNI:-${XHTTP_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}
 
@@ -42385,7 +42644,12 @@ deploy_xray_trojan_landing() {
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_xray_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_xray_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-6 rescan: the live config may legally carry // or /* */
@@ -42506,16 +42770,23 @@ deploy_xray_trojan_landing() {
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='xray' _RV_SVC='xray'
+    reality_verify_deploy xray trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-xray}" "$(tprintf sl_node_port 'Trojan-Reality (Xray)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # N1: trojan-path REALITY notice (trojan-variant mihomo line; no YAML here).
     show_reality_mlkem_notice 0 1
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
@@ -42528,6 +42799,8 @@ deploy_xray_trojan_landing() {
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 # Standalone Trojan-Reality via sing-box (toolbox entry).
@@ -42674,7 +42947,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto)
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # Build the trojan+reality inbound object.
@@ -42756,16 +43034,23 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box trojan "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
-    msg "${GREEN}$(tr_msg trojan_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg trojan_done)${NC}"
     msg "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     generate_qr "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
     register_standalone_link "${ABOX_DEPLOY_STEM:-trojan-sb}" "$(tprintf sl_node_port 'Trojan-Reality (sing-box)' "$port")" "trojan://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#Trojan-Reality"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
@@ -42776,6 +43061,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -43482,7 +43769,12 @@ EOF_SVC
     IFS=$'\t' read -r pk pbk < <(parse_x25519_keypair_output "$keypair") || die "$(tr_msg dp_sb_keyparse)"
     [[ -n "${pk:-}" && -n "${pbk:-}" ]] || die "$(tr_msg dp_sb_keyempty)"
     sid=$(openssl rand -hex 4 | tr -d '\n\r') || die "$(tr_msg dp_shortid)"
-    sni=$(sni_prompt_or_auto 'AnyTLS')
+    # FAIL-1: capture via file, not $(...), so ABOX_SNI_PROMPT_EXPLICIT
+    # (typed vs auto-accepted) survives for the verification gate below.
+    local _sni_tmp=''
+    _sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    sni_prompt_or_auto 'AnyTLS' > "$_sni_tmp" || { rm -f -- "$_sni_tmp"; die "No verified SNI candidate available; refusing to deploy with an empty SNI."; }
+    sni=$(cat -- "$_sni_tmp"); rm -f -- "$_sni_tmp"
     valid_sni "$sni" || die "No verified SNI candidate available; refusing to deploy with an empty SNI."
 
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
@@ -43566,17 +43858,24 @@ EOF_SVC
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
 
+    # FAIL-1: end-to-end Reality verification before reporting success
+    # (auto SNI swaps candidates, explicit SNI only reports; failure
+    # keeps the inbound but returns nonzero and skips the
+    # last-successful SNI record).
+    local _rv_failed=0 _RV_CORE='sing-box' _RV_SVC='sing-box'
+    reality_verify_deploy sing-box anytls "$port" "$sni" "$pbk" "$sid" "$pass" tcp "${ABOX_SNI_PROMPT_EXPLICIT:-0}" _reality_rewrite_standalone || _rv_failed=1
+
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip=$(get_public_ip_fresh 2>/dev/null || true)
     [[ -n "$pub_ip" ]] || pub_ip='<server-ip>'
     local link="anytls://$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}?security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}#AnyTLS-Reality"
-    msg "${GREEN}$(tr_msg anytls_done)${NC}"
+    (( _rv_failed == 0 )) && msg "${GREEN}$(tr_msg anytls_done)${NC}"
     msg "$link"
     generate_qr "$link"
     register_standalone_link "${ABOX_DEPLOY_STEM:-anytls}" "$(tprintf sl_node_port 'AnyTLS-Reality' "$port")" "$link"
-    # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
-    sni_save_last_successful "$sni" "$port" || true
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
@@ -43584,6 +43883,8 @@ EOF_SVC
     # dead links until menu E. Best-effort (see helper): the deploy
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -50635,6 +50936,29 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    # FAIL-1: end-to-end Reality verification before this deploy may
+    # report success. Auto-selected SNI that fails the real handshake
+    # swaps candidates (config rewrite + restart + re-verify, <=3);
+    # explicit SNI only reports. Failure keeps the deployed stack
+    # (SS/HY2 still work) but skips the last-successful SNI record and
+    # makes the deploy return nonzero after the links are shown.
+    local _rv_failed=0 _rv_vision_state='none' _rv_xhttp_state='none' _rv_has_v=0 _rv_has_x=0
+    # Per-inbound explicit intent: prompt-time record OR env/manual/
+    # differs-from-auto detection. Either source marks the inbound
+    # explicit; neither is ever cleared by name equality.
+    if reality_sni_is_explicit "${VISION_SNI:-}"; then ABOX_VISION_SNI_EXPLICIT=1; fi
+    if reality_sni_is_explicit "${XHTTP_SNI:-}"; then ABOX_XHTTP_SNI_EXPLICIT=1; fi
+    [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]] && _rv_has_v=1
+    [[ "$MODE_IN" == *'XHTTP'* ]] && _rv_has_x=1
+    if (( _rv_has_v == 1 || _rv_has_x == 1 )); then
+        # Pair verification under one shared deadline: a swap on a
+        # shared auto name invalidates the sibling's earlier verified
+        # result, which is then re-probed on the final name before
+        # success or last-successful may be claimed.
+        reality_verify_xray_pair "${VLESS_PORT:-443}" "${XHTTP_PORT:-2053}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" "$_rv_has_v" "$_rv_has_x" || _rv_failed=1
+        _rv_vision_state="$ABOX_RV_VISION_STATE"
+        _rv_xhttp_state="$ABOX_RV_XHTTP_STATE"
+    fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
     if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
@@ -50651,8 +50975,9 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
+    if [[ "$_rv_xhttp_state" == 'verified' ]] && valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -50722,6 +51047,8 @@ EOF_SVC
             msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
         fi
     fi
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -51199,6 +51526,13 @@ EOF_SVC
     service_manager start sing-box
     setup_active_defense
     setup_health_monitor
+    # FAIL-1: end-to-end Reality verification (see deploy_xray).
+    local _rv_failed=0 _rv_vision_state='none'
+    if reality_sni_is_explicit "${VISION_SNI:-}"; then ABOX_VISION_SNI_EXPLICIT=1; fi
+    if [[ "$MODE_IN" == *'VISION'* || "$MODE_IN" == *'ALL'* || "$MODE_IN" == 'VLESS_SS' ]]; then
+        reality_verify_deploy sing-box vless "${VLESS_PORT:-443}" "${VISION_SNI:-}" "${PBK:-}" "${SHORT_ID:-}" "${UUID:-}" tcp "${ABOX_VISION_SNI_EXPLICIT:-0}" _reality_rewrite_main_singbox vision || _rv_failed=1
+        _rv_vision_state="$ABOX_REALITY_VERIFY_STATE"
+    fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
     prune_owned_core_families_except sing-box
@@ -51241,8 +51575,8 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
-    if valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    if valid_sni "${XHTTP_SNI:-}"; then sni_save_last_successful "${XHTTP_SNI}" "${XHTTP_PORT:-2053}" || true; fi
+    # FAIL-1: only a handshake-verified SNI is recorded as successful.
+    if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
     # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
     # newest trusted backup is no longer the pre-deployment empty
     # one (same posture as deploy_xray above). Best-effort: the
@@ -51284,6 +51618,8 @@ EOF_SVC
     # already committed, so an export failure warns but must not fail it.
     refresh_subscription_after_deploy || true
     view_config deploy
+    # FAIL-1: Reality not verified = not a full success.
+    (( _rv_failed == 0 )) || return 1
 }
 
 
@@ -71186,6 +71522,10 @@ sni_build_diverse_candidate_pool() {
 #   ABOX_SNI_MAX_BATCHES=<n>      disjoint batches to try (default 3)
 #   ABOX_SNI_BATCH_SIZE=<n>       candidates per batch (default 16)
 #   ABOX_SNI_PROBE_BUDGET_S=<n>   wall-clock budget for batch probing (default 300)
+#   ABOX_SNI_EXCLUDE=<a,b,...>    names never selected (FAIL-1 swap retries
+#                                 exclude every dest that failed Reality
+#                                 handshake verification; explicit SNI is
+#                                 unaffected, it is never swapped)
 # Prints the selected SNI on stdout; diagnostics go to stderr. Returns 0 on
 # selection, 1 otherwise. Never writes config, restarts a service, or emits a link.
 # R3-14/L11 forwarding EXIT trap (see the L11 comment inside
@@ -71630,6 +71970,7 @@ sni_auto_select_default() {
                     fi
                     while IFS=$'\t' read -r score domain app ttfb total_time http code ip tls13 alpn san asn country asnmatch samecountry org cdnpenalty; do
                         [[ -n "$domain" ]] || continue
+                        case ",${ABOX_SNI_EXCLUDE:-}," in *",$domain,"*) continue ;; esac
                         tier=$(sni_report_fit_tier "$tls13" "$alpn" "$san" "$asnmatch" "$samecountry" "$cdnpenalty")
                         case "$tier" in
                             A|B|C)
@@ -71666,6 +72007,7 @@ sni_auto_select_default() {
     # A previously saved Amazon target gets exactly the same treatment.
     if _saved=$(sni_load_last_successful 2>/dev/null); then
         IFS=$'\t' read -r saved_sni saved_port saved_date <<< "$_saved"
+        case ",${ABOX_SNI_EXCLUDE:-}," in *",$saved_sni,"*) saved_sni='' ;; esac
         if valid_sni "$saved_sni"; then
             _tier=$(sni_probe_candidate_tier "$saved_sni" 2>/dev/null || printf 'N')
             case "$_tier" in
@@ -71707,6 +72049,11 @@ sni_auto_select_default() {
 # stderr so the result can be captured with $(...).
 sni_prompt_or_auto() {
     local _in='' _tier='' _answer='' _dns_rc=0 _label="${1:-Trojan-Reality}"
+    # FAIL-1: record whether the operator typed the SNI (explicit, never
+    # auto-swapped after a failed Reality verification) or accepted the
+    # auto selection. Callers that need the flag must not capture this
+    # function in $(...) -- the subshell would lose it.
+    ABOX_SNI_PROMPT_EXPLICIT=0
     while true; do
         printf '%s' "$(tr_msg sni_custom_prompt)" >&2
         read -r _in || _in=''
@@ -71715,6 +72062,7 @@ sni_prompt_or_auto() {
         # behaviour: fall back to the verified auto-select.
         if [[ -z "$_in" ]] || ! valid_sni "$_in"; then
             [[ -n "$_in" ]] && printf '%s\n' "$(tr_msg sni_custom_invalid)" >&2
+            [[ -n "${ABOX_SNI_EXPLICIT:-}" ]] && ABOX_SNI_PROMPT_EXPLICIT=1
             sni_auto_select_default 2>/dev/null || { printf '%s\n' '[SNI auto] No verified SNI candidate is available; refusing to substitute an unverified fallback.' >&2; return 1; }
             return 0
         fi
@@ -71730,6 +72078,7 @@ sni_prompt_or_auto() {
         case "$_tier" in
             A|B|C)
                 printf '%s\n' "${GREEN}[SNI custom] $(tprintf sni_ok_tier "$_tier")$NC" >&2
+                ABOX_SNI_PROMPT_EXPLICIT=1
                 printf '%s' "$_in"
                 return 0
                 ;;
@@ -71745,10 +72094,695 @@ sni_prompt_or_auto() {
         esac
         # R/D/N: loud warning above; explicit second confirmation, default refuse.
         read -r -p "$(tprintf continue_or_reset "$_label")" _answer || continue
-        is_yes "$_answer" && { printf '%s' "$_in"; return 0; }
+        is_yes "$_answer" && { ABOX_SNI_PROMPT_EXPLICIT=1; printf '%s' "$_in"; return 0; }
     done
 }
 
+
+# FAIL-1 (full-coverage 2026-12-04): end-to-end Reality verification.
+# The auto-SNI selector grades TLS/SAN/ALPN only; a dest can pass every
+# tier check yet fail the Reality handshake verification on the client
+# (S2: blog.visualstudio.com, "reality verification failed" twice, deploy
+# reported success, node unusable). Every Reality deploy therefore runs
+# a real handshake through the just-deployed inbound before it may
+# report success: a temporary client of the same core connects to the
+# local inbound with the deployed credentials and fetches a deterministic
+# external target through it. Handshake failure on an auto-selected SNI
+# swaps in the next qualified candidate (ABOX_SNI_EXCLUDE), rewrites the
+# config, restarts the core and re-verifies, at most 3 candidates total.
+# An explicitly specified SNI is never swapped. Network/probe failures
+# are reported as unverified, never as success and never as an SNI fault.
+#
+# reality_probe_classify <client-log> <http-code>: pure classifier.
+# Prints verified | handshake-failed | network. An HTTP response through
+# the proxy proves the handshake; the cores' own verification-failure
+# log lines prove the dest is unverifiable; anything else is network /
+# inconclusive (target unreachable, DNS, egress), which must not be
+# blamed on the SNI.
+reality_probe_classify() {
+    local _log="${1:-}" _code="${2:-000}"
+    if [[ "$_code" =~ ^[0-9]{3}$ && "$_code" != '000' ]]; then
+        printf 'verified\n'; return 0
+    fi
+    if [[ -n "$_log" && -f "$_log" ]] && grep -qiE 'reality verification failed|received real certificate|REALITY[^ ]* (handshake )?(verification )?(failed|invalid)|invalid SNI' "$_log" 2>/dev/null; then
+        printf 'handshake-failed\n'; return 0
+    fi
+    printf 'network\n'; return 0
+}
+
+# _reality_probe_listener_owned <pid> <port>: 0 iff the loopback LISTEN
+# socket on <port> is owned by <pid> itself (checked via
+# /proc/net/tcp{,6} inode -> /proc/<pid>/fd). The probe port is picked
+# free then released before the client binds it, so a foreign process can
+# win the race and answer the evidence curl itself; readiness (connect
+# succeeds + client alive) cannot tell the two apart. 1 = foreign/no
+# listener, 2 = cannot tell (no python3//proc). Callers fail closed.
+_reality_probe_listener_owned() {
+    local _pid="${1:-}" _port="${2:-}"
+    [[ "$_pid" =~ ^[0-9]+$ && "$_port" =~ ^[0-9]+$ ]] || return 2
+    command -v python3 >/dev/null 2>&1 || return 2
+    python3 -I - "$_pid" "$_port" <<'PY_OWNER' 2>/dev/null
+import os, sys
+pid, port = int(sys.argv[1]), int(sys.argv[2])
+inodes = set()
+for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        lines = open(path).read().splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        f = line.split()
+        if len(f) < 10 or f[3] != "0A":  # LISTEN
+            continue
+        try:
+            if int(f[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f[9])
+        except (ValueError, IndexError):
+            continue
+if not inodes:
+    sys.exit(1)
+# The cores are single-process listeners; a child process holding the
+# socket is not the client and must not pass as its owner.
+for owner in (pid,):
+    try:
+        fds = os.listdir(f"/proc/{owner}/fd")
+    except OSError:
+        continue
+    for fd in fds:
+        try:
+            link = os.readlink(f"/proc/{owner}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link[8:-1] in inodes:
+            sys.exit(0)
+sys.exit(1)
+PY_OWNER
+}
+
+# Restore caller traps saved by reality_e2e_probe (dynamic scope).
+_reality_probe_restore_traps() {
+    if [[ -n "${_rv_caller_exit_trap:-}" ]]; then eval "$_rv_caller_exit_trap"; else trap - EXIT; fi
+    if [[ -n "${_rv_caller_int_trap:-}" ]]; then eval "$_rv_caller_int_trap"; else trap - INT; fi
+    if [[ -n "${_rv_caller_term_trap:-}" ]]; then eval "$_rv_caller_term_trap"; else trap - TERM; fi
+}
+
+# reality_e2e_probe <core> <proto> <port> <sni> <pbk> <sid> <credential> <transport>
+#   core: xray|sing-box   proto: vless|trojan|anytls   transport: tcp|xhttp
+# Returns 0 verified, 2 handshake-failed (confirmed on a second fresh
+# client), 3 network/inconclusive, 4 probe unavailable on this host.
+# Bounded: client start wait <=5s, each target curl --max-time 8s, at
+# most 3 targets; the success path stops at the first target.
+reality_e2e_probe() {
+    local _core="$1" _proto="$2" _port="$3" _sni="$4" _pbk="$5" _sid="$6" _cred="$7" _transport="${8:-tcp}"
+    local _bin='' _dir='' _cfg='' _log='' _sport='' _pid='' _tries=0 _target='' _code='' _class=''
+    local -a _targets=()
+    case "$_core" in
+        xray) _bin="${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ;;
+        sing-box) _bin="${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ;;
+        *) return 4 ;;
+    esac
+    [[ -x "$_bin" ]] || return 4
+    command -v curl >/dev/null 2>&1 || return 4
+    command -v jq >/dev/null 2>&1 || return 4
+    valid_sni "$_sni" || return 4
+    [[ "$_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$_port >= 1 && 10#$_port <= 65535 )) || return 4
+    [[ -n "$_pbk" && -n "$_sid" && -n "$_cred" ]] || return 4
+    if [[ -n "${ABOX_REALITY_PROBE_TARGETS:-}" ]]; then
+        read -r -a _targets <<< "$ABOX_REALITY_PROBE_TARGETS"
+        # Bounded evidence cost: an operator-supplied list never extends
+        # the probe past the first 3 targets (8s curl cap each).
+        (( ${#_targets[@]} > 3 )) && _targets=("${_targets[@]:0:3}")
+    else
+        _targets=('https://www.gstatic.com/generate_204' 'http://cp.cloudflare.com/generate_204' 'http://www.msftconnecttest.com/connecttest.txt')
+    fi
+    _dir=$(mktemp -d /tmp/A-Box-reality-probe.XXXXXX) || return 4
+    chmod 700 "$_dir" 2>/dev/null || { rm -rf -- "$_dir"; return 4; }
+    # Signal/exit cleanup: if the deploy shell alone is TERM'd (or dies)
+    # while the temporary client runs, the unauthenticated loopback
+    # SOCKS/mixed inbound and the credential directory must not outlive
+    # it. Same save/restore pattern as sni_auto_select_default: caller
+    # traps are restored on normal return; INT/TERM clean up, restore
+    # the caller EXIT trap and exit 130/143; EXIT cleans up and runs
+    # the caller action only in the owner shell. Globals carry pid/dir
+    # so the EXIT trap works even after locals leave scope.
+    local _rv_caller_exit_trap='' _rv_caller_int_trap='' _rv_caller_term_trap=''
+    _rv_caller_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+    _rv_caller_int_trap=$(trap -p INT 2>/dev/null || true)
+    _rv_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
+    ABOX_RV_PROBE_DIR="$_dir"; ABOX_RV_PROBE_PID=''
+    trap '_rv_rc=$?; trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" && "${BASHPID:-}" == "$$" ]]; then _rv_old_cmd="${_rv_caller_exit_trap#trap -- }"; _rv_old_cmd="${_rv_old_cmd% *}"; (exit "$_rv_rc"); eval "eval $_rv_old_cmd" || true; fi' EXIT
+    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 130' INT
+    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 143' TERM
+    _cfg="$_dir/client.json"; _log="$_dir/client.log"
+    # Free loopback port for the temporary client's SOCKS inbound.
+    if command -v python3 >/dev/null 2>&1; then
+        _sport=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true)
+    fi
+    [[ "$_sport" =~ ^[0-9]+$ ]] || _sport=$(( 20000 + (RANDOM % 20000) ))
+    if [[ "$_core" == 'xray' ]]; then
+        jq -n --argjson sport "$_sport" --argjson port "$_port" --arg proto "$_proto" \
+            --arg transport "$_transport" --arg sni "$_sni" \
+            --rawfile pbk <(printf '%s' "$_pbk") --rawfile sid <(printf '%s' "$_sid") \
+            --rawfile cred <(printf '%s' "$_cred") '
+            {log:{loglevel:"warning"},
+             inbounds:[{tag:"probe-in",listen:"127.0.0.1",port:$sport,protocol:"socks",settings:{udp:false}}],
+             outbounds:[(
+               (if $proto == "trojan"
+                then {tag:"probe-out",protocol:"trojan",settings:{servers:[{address:"127.0.0.1",port:$port,password:$cred}]}}
+                else {tag:"probe-out",protocol:"vless",settings:{vnext:[{address:"127.0.0.1",port:$port,users:[({id:$cred,encryption:"none"} + (if $transport == "tcp" then {flow:"xtls-rprx-vision"} else {} end))]}]}}
+                end)
+               + {streamSettings:({network:$transport,security:"reality",
+                    realitySettings:{serverName:$sni,fingerprint:"chrome",publicKey:$pbk,shortId:$sid,spiderX:"/"}}
+                   + (if $transport == "xhttp" then {xhttpSettings:{mode:"auto",path:"/xhttp"}} else {} end))}
+             )]}' > "$_cfg" 2>/dev/null || { _reality_probe_restore_traps; rm -rf -- "$_dir"; ABOX_RV_PROBE_DIR=''; return 4; }
+    else
+        jq -n --argjson sport "$_sport" --argjson port "$_port" --arg proto "$_proto" \
+            --arg sni "$_sni" \
+            --rawfile pbk <(printf '%s' "$_pbk") --rawfile sid <(printf '%s' "$_sid") \
+            --rawfile cred <(printf '%s' "$_cred") '
+            {log:{level:"warn",timestamp:true},
+             inbounds:[{tag:"probe-in",type:"mixed",listen:"127.0.0.1",listen_port:$sport}],
+             outbounds:[(
+               (if $proto == "trojan"
+                then {tag:"probe-out",type:"trojan",server:"127.0.0.1",server_port:$port,password:$cred}
+                elif $proto == "anytls"
+                then {tag:"probe-out",type:"anytls",server:"127.0.0.1",server_port:$port,password:$cred}
+                else {tag:"probe-out",type:"vless",server:"127.0.0.1",server_port:$port,uuid:$cred,flow:"xtls-rprx-vision"}
+                end)
+               + {tls:{enabled:true,server_name:$sni,
+                    utls:{enabled:true,fingerprint:"chrome"},
+                    reality:{enabled:true,public_key:$pbk,short_id:$sid}}}
+             )]}' > "$_cfg" 2>/dev/null || { _reality_probe_restore_traps; rm -rf -- "$_dir"; ABOX_RV_PROBE_DIR=''; return 4; }
+    fi
+    chmod 600 "$_cfg" 2>/dev/null || true
+    # One probe round: fresh client, try targets in order. Sets _class.
+    # Runs in the current shell (no subshell) so _pid cleanup is exact;
+    # the client is killed by PID, never by pattern.
+    _reality_probe_round() {
+        : > "$_log" 2>/dev/null || return 4
+        # Clear proxy env: the probe client must dial the loopback
+        # inbound directly, never through an operator-shell proxy.
+        if [[ "$_core" == 'xray' ]]; then
+            XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY "$_bin" run -config "$_cfg" >"$_log" 2>&1 9>&- 10>&- &
+        else
+            env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY "$_bin" run -c "$_cfg" >"$_log" 2>&1 9>&- 10>&- &
+        fi
+        _pid=$!
+        ABOX_RV_PROBE_PID="$_pid"
+        _tries=0
+        while (( _tries < 20 )); do
+            kill -0 "$_pid" 2>/dev/null || break
+            # Wait until the SOCKS listener accepts TCP (<=5s).
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$_sport" 2>/dev/null && break
+            elif (( _tries >= 4 )); then
+                break
+            fi
+            sleep 0.25; _tries=$((_tries + 1))
+        done
+        if ! kill -0 "$_pid" 2>/dev/null; then
+            _class='network'; _pid=''; ABOX_RV_PROBE_PID=''; return 0
+        fi
+        # The listener answering on $_sport must be this client, not a
+        # foreign process that won the bind race: a foreign SOCKS could
+        # fetch the target directly and fake a verified handshake.
+        if ! _reality_probe_listener_owned "$_pid" "$_sport"; then
+            kill "$_pid" 2>/dev/null || true
+            wait "$_pid" 2>/dev/null || true
+            _class='network'; _pid=''; ABOX_RV_PROBE_PID=''; return 0
+        fi
+        _class='network'
+        for _target in "${_targets[@]}"; do
+            # Evidence curl isolation: -q ignores ~/.curlrc (a noproxy
+            # line there bypasses even an explicit --socks5-hostname),
+            # --noproxy '' plus cleared proxy/NO_PROXY env remove the
+            # environment bypass. The request must go through the
+            # temporary client or not at all.
+            _code=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u no_proxy curl -q -sS -o /dev/null -w '%{http_code}' --noproxy '' --connect-timeout 5 --max-time 8 \
+                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000')
+            _class=$(reality_probe_classify "$_log" "$_code")
+            [[ "$_class" == 'network' ]] || break
+        done
+        kill "$_pid" 2>/dev/null || true
+        _tries=0
+        while (( _tries < 20 )) && kill -0 "$_pid" 2>/dev/null; do sleep 0.1; _tries=$((_tries + 1)); done
+        kill -9 "$_pid" 2>/dev/null || true
+        wait "$_pid" 2>/dev/null || true
+        _pid=''; ABOX_RV_PROBE_PID=''
+        return 0
+    }
+    _reality_probe_round
+    if [[ "$_class" == 'handshake-failed' ]]; then
+        # Confirm on a second fresh client before blaming the dest:
+        # a transient dest flap must not burn a candidate.
+        _reality_probe_round
+    fi
+    _reality_probe_restore_traps
+    rm -rf -- "$_dir"
+    ABOX_RV_PROBE_DIR=''; ABOX_RV_PROBE_PID=''
+    case "$_class" in
+        verified) return 0 ;;
+        handshake-failed) return 2 ;;
+        *) return 3 ;;
+    esac
+}
+
+# _reality_apply_config_permissions <core> <cfg> <orig-uid> <orig-gid> <orig-mode>
+# D1 (verify leg, S2 Run D): a rewritten live config must stay readable
+# by the service user. The normal deploy path ends in
+# prepare_abox_runtime_permissions (0640 root:runtime-group); the SNI
+# swap path installed 0600 root:root instead, so sing-box FATALed on
+# "permission denied" and crash-looped with the whole stack down.
+# Canonical live paths therefore go through that same prepare step;
+# any other path (self-test/fixture copies) keeps the exact
+# owner/group/mode the file had before the rewrite.
+_reality_apply_config_permissions() {
+    local _core="$1" _cfg="$2" _uid="${3:-}" _gid="${4:-}" _mode="${5:-}"
+    case "$_core:$_cfg" in
+        xray:/usr/local/etc/xray/config.json|sing-box:/etc/sing-box/config.json)
+            if declare -F prepare_abox_runtime_permissions >/dev/null 2>&1; then
+                prepare_abox_runtime_permissions "$_core"
+                return $?
+            fi
+            ;;
+    esac
+    [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || _mode=600
+    if (( EUID == 0 )) && [[ "$_uid" =~ ^[0-9]+$ && "$_gid" =~ ^[0-9]+$ ]]; then
+        chown "$_uid:$_gid" -- "$_cfg" 2>/dev/null || return 1
+    fi
+    chmod "$_mode" -- "$_cfg" 2>/dev/null || return 1
+    return 0
+}
+
+# reality_rewrite_config_sni <core> <cfg> <new-sni> <tag...>
+# Rewrite the Reality dest/SNI of the named inbounds in the live config,
+# validate with the core's own checker, install atomically, then
+# re-apply the runtime permissions the service user needs (D1).
+# Returns 1 (config untouched) when no named Reality inbound exists or
+# validation fails. Restart is the caller's job.
+reality_rewrite_config_sni() {
+    local _core="$1" _cfg="$2" _sni="$3"; shift 3
+    local _dir='' _tmp='' _count='' _tags_json='' _tag=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    valid_sni "$_sni" || return 1
+    (( $# >= 1 )) || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    # D3: tags travel as a JSON array via --argjson, not jq --args /
+    # $ARGS.positional (jq 1.6+ only; Debian 10 ships jq 1.5, where
+    # --args is an unknown option and every swap silently failed).
+    # Tags are internal constants; anything outside a conservative
+    # charset is refused instead of being escaped by hand.
+    for _tag in "$@"; do
+        [[ "$_tag" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+        _tags_json="${_tags_json:+$_tags_json,}\"$_tag\""
+    done
+    _tags_json="[$_tags_json]"
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
+    _dir=$(dirname -- "$_cfg")
+    _tmp=$(mktemp "$_dir/.A-Box-reality-sni.XXXXXX") || return 1
+    chmod 600 "$_tmp" 2>/dev/null || true
+    if [[ "$_core" == 'xray' ]]; then
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .streamSettings.realitySettings)] | length' < "$_cfg" 2>/dev/null || printf '0')
+        if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
+            .inbounds |= map(
+              if (.tag as $t | $tags | index($t)) and .streamSettings.realitySettings
+              then .streamSettings.realitySettings |= (.serverNames = [$s] | .target = ($s + ":443") | del(.dest))
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+        if [[ -x "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" ]]; then
+            XRAY_LOCATION_ASSET="${XRAY_LOCATION_ASSET:-/usr/local/share/xray}" "${ABOX_REALITY_PROBE_XRAY_BIN:-/usr/local/bin/xray}" run -test -config "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+        fi
+    elif [[ "$_core" == 'sing-box' ]]; then
+        _count=$(jq -r --argjson tags "$_tags_json" '[.inbounds[]? | select((.tag as $t | $tags | index($t)) and .tls.reality)] | length' < "$_cfg" 2>/dev/null || printf '0')
+        if [[ ! "$_count" =~ ^[1-9][0-9]*$ ]]; then rm -f -- "$_tmp"; return 1; fi
+        jq --arg s "$_sni" --argjson tags "$_tags_json" '
+            .inbounds |= map(
+              if (.tag as $t | $tags | index($t)) and .tls.reality
+              then .tls.server_name = $s | .tls.reality.handshake.server = $s | .tls.reality.handshake.server_port = 443
+              else . end)' < "$_cfg" > "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }
+        if [[ -x "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" ]]; then
+            "${ABOX_REALITY_PROBE_SB_BIN:-/usr/local/bin/sing-box}" check -c "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+        fi
+    else
+        rm -f -- "$_tmp"; return 1
+    fi
+    if declare -F install_file_atomically >/dev/null 2>&1; then
+        install_file_atomically "$_tmp" "$_cfg" 600 || { rm -f -- "$_tmp"; return 1; }
+        rm -f -- "$_tmp"
+    else
+        mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+        chmod 600 "$_cfg" 2>/dev/null || true
+    fi
+    # D1: the atomic install pins root:root 0600; without this step the
+    # service user cannot read its own config and crash-loops. A
+    # permission failure fails the rewrite so the caller's rollback
+    # restores the old config instead of committing an unreadable one.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode" || return 1
+    else
+        # Extraction-fixture fallback (helper not sourced): preserve
+        # the pre-rewrite owner/group/mode exactly.
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || return 1
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+# reality_verify_deploy <core> <proto> <port> <sni> <pbk> <sid> <credential>
+#                       <transport> <explicit:0|1> <rewrite-fn> [origin]
+# Shared wall-clock deadline: ABOX_REALITY_VERIFY_DEADLINE_EPOCH (set by
+# reality_verify_xray_pair across both inbounds) or, standalone, now +
+# ABOX_REALITY_VERIFY_BUDGET_S (default 600). Candidate re-selection is
+# capped by the remaining budget minus a probe/restart reserve, so the
+# whole verification tail is bounded instead of each of up to two
+# re-selections per inbound spending a full 300s selector budget.
+# Verify the deployed Reality inbound end to end. On handshake failure
+# with an auto-selected SNI, swap candidates (<=3 total): pick the next
+# qualified SNI excluding every tried name, call <rewrite-fn> <new> <old>
+# (rewrites config, restarts the core, updates caller state), re-verify.
+# Explicit SNI is never swapped. Sets ABOX_REALITY_FINAL_SNI and
+# ABOX_REALITY_VERIFY_STATE (verified|handshake-failed|unverified).
+# Returns 0 only when verified; the caller must not report full success
+# or persist the SNI as last-successful on a nonzero return.
+reality_verify_deploy() {
+    local _core="$1" _proto="$2" _port="$3" _sni="$4" _pbk="$5" _sid="$6" _cred="$7" _transport="$8" _explicit="$9" _rewrite_fn="${10}" _origin="${11:-}"
+    local _attempt=1 _rc=0 _tried='' _new='' _deadline=0 _now=0 _remaining=0 _sel_budget=0 _own_deadline=0
+    ABOX_REALITY_FINAL_SNI="$_sni"
+    ABOX_REALITY_VERIFY_STATE='unverified'
+    if [[ "${ABOX_REALITY_VERIFY_DEADLINE_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+        _deadline=$((10#${ABOX_REALITY_VERIFY_DEADLINE_EPOCH}))
+    else
+        _now=$(date +%s 2>/dev/null || printf '0'); [[ "$_now" =~ ^[0-9]+$ ]] || _now=0
+        _remaining=600
+        if [[ "${ABOX_REALITY_VERIFY_BUDGET_S:-}" =~ ^[0-9]+$ ]] && (( 10#${ABOX_REALITY_VERIFY_BUDGET_S} >= 10 && 10#${ABOX_REALITY_VERIFY_BUDGET_S} <= 3600 )); then
+            _remaining=$((10#${ABOX_REALITY_VERIFY_BUDGET_S}))
+        fi
+        _deadline=$((_now + _remaining)); _own_deadline=1
+    fi
+    while (( _attempt <= 3 )); do
+        _now=$(date +%s 2>/dev/null || printf '0'); [[ "$_now" =~ ^[0-9]+$ ]] || _now=0
+        if (( _deadline > 0 && _now >= _deadline )); then
+            ABOX_REALITY_VERIFY_STATE='unverified'
+            msg "${RED}$(tprintf reality_e2e_deadline "$_sni")${NC}" >&2
+            (( _own_deadline == 1 )) && ABOX_REALITY_VERIFY_DEADLINE_EPOCH=''
+            return 1
+        fi
+        reality_e2e_probe "$_core" "$_proto" "$_port" "$_sni" "$_pbk" "$_sid" "$_cred" "$_transport"
+        _rc=$?
+        ABOX_REALITY_FINAL_SNI="$_sni"
+        case "$_rc" in
+            0)
+                ABOX_REALITY_VERIFY_STATE='verified'
+                msg "${GREEN}$(tprintf reality_e2e_verified "$_sni")${NC}"
+                (( _own_deadline == 1 )) && ABOX_REALITY_VERIFY_DEADLINE_EPOCH=''
+                return 0
+                ;;
+            4)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_probe "$_sni")${NC}" >&2
+                return 1
+                ;;
+            3)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_network "$_sni")${NC}" >&2
+                return 1
+                ;;
+            2)
+                ABOX_REALITY_VERIFY_STATE='handshake-failed'
+                if [[ "$_explicit" == '1' ]]; then
+                    msg "${RED}$(tprintf reality_e2e_explicit_not_ready "$_sni")${NC}" >&2
+                    return 1
+                fi
+                if (( _attempt >= 3 )); then
+                    msg "${RED}$(tprintf reality_e2e_not_ready "$_sni")${NC}" >&2
+                    return 1
+                fi
+                _tried="${_tried:+$_tried,}$_sni"
+                if [[ "${ABOX_RV_GLOBAL_TRIED_SET:-0}" == '1' ]]; then
+                    case ",${ABOX_RV_GLOBAL_TRIED:-}," in
+                        *",$_sni,"*) ;;
+                        *) ABOX_RV_GLOBAL_TRIED="${ABOX_RV_GLOBAL_TRIED:+$ABOX_RV_GLOBAL_TRIED,}$_sni" ;;
+                    esac
+                    _tried="$ABOX_RV_GLOBAL_TRIED"
+                fi
+                # Cap re-selection by the shared deadline: reserve 30s
+                # for the restart + re-probe; under 40s remaining there
+                # is no honest room for another candidate cycle (the
+                # selector itself ignores budgets under 10s).
+                _now=$(date +%s 2>/dev/null || printf '0'); [[ "$_now" =~ ^[0-9]+$ ]] || _now=0
+                _remaining=$((_deadline - _now))
+                if (( _remaining < 40 )); then
+                    ABOX_REALITY_VERIFY_STATE='handshake-failed'
+                    msg "${RED}$(tprintf reality_e2e_deadline "$_sni")${NC}" >&2
+                    (( _own_deadline == 1 )) && ABOX_REALITY_VERIFY_DEADLINE_EPOCH=''
+                    return 1
+                fi
+                _sel_budget=$((_remaining - 30))
+                (( _sel_budget > 300 )) && _sel_budget=300
+                _new=$(ABOX_SNI_EXCLUDE="$_tried" ABOX_SNI_PROBE_BUDGET_S="$_sel_budget" sni_auto_select_default 2>/dev/null) || _new=''
+                if ! valid_sni "$_new" || [[ "$_new" == "$_sni" ]]; then
+                    msg "${RED}$(tprintf reality_e2e_no_candidate "$_sni")${NC}" >&2
+                    return 1
+                fi
+                msg "${YELLOW}$(tprintf reality_e2e_swap "$_sni" "$_new")${NC}"
+                if ! "$_rewrite_fn" "$_new" "$_sni" "$_origin"; then
+                    msg "${RED}$(tprintf reality_e2e_not_ready "$_new")${NC}" >&2
+                    ABOX_REALITY_FINAL_SNI="$_new"
+                    return 1
+                fi
+                _sni="$_new"
+                _attempt=$((_attempt + 1))
+                ;;
+            *)
+                ABOX_REALITY_VERIFY_STATE='unverified'
+                msg "${RED}$(tprintf reality_e2e_unverified_network "$_sni")${NC}" >&2
+                return 1
+                ;;
+        esac
+    done
+    (( _own_deadline == 1 )) && ABOX_REALITY_VERIFY_DEADLINE_EPOCH=''
+    return 1
+}
+
+# _reality_rewrite_with_rollback <core> <cfg> <new-sni> <svc> <tag...>
+# Transactional SNI rewrite: back up the live config, install the new
+# SNI, restart; on restart failure restore the old config byte-for-byte
+# and restart again, so disk config, .env and issued links never fork
+# (new SNI on disk vs old SNI in .env/links). Caller state is updated
+# by the callbacks only after this returns 0.
+_reality_rewrite_with_rollback() {
+    local _core="$1" _cfg="$2" _new="$3" _svc="$4"; shift 4
+    local _dir='' _bak=''
+    local _orig_uid='' _orig_gid='' _orig_mode=''
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _orig_uid=$(stat -c %u -- "$_cfg" 2>/dev/null || true)
+    _orig_gid=$(stat -c %g -- "$_cfg" 2>/dev/null || true)
+    _orig_mode=$(stat -c %a -- "$_cfg" 2>/dev/null || true)
+    _dir=$(dirname -- "$_cfg")
+    _bak=$(mktemp "$_dir/.A-Box-reality-bak.XXXXXX") || return 1
+    chmod 600 "$_bak" 2>/dev/null || true
+    cp -f -- "$_cfg" "$_bak" 2>/dev/null || { rm -f -- "$_bak"; return 1; }
+    chmod 600 "$_bak" 2>/dev/null || true
+    if ! reality_rewrite_config_sni "$_core" "$_cfg" "$_new" "$@"; then
+        rm -f -- "$_bak"; return 1
+    fi
+    # D1: a swap only counts when the service is really up afterwards.
+    # restart_service_soft samples is-active once, 2s after restart; a
+    # core that FATALs on startup (unreadable config, bad dest) can
+    # pass that sample and then crash-loop. routing_service_stable
+    # requires repeated active samples with a flat restart counter.
+    if restart_service_soft "$_svc" \
+        && { ! declare -F routing_service_stable >/dev/null 2>&1 || routing_service_stable "$_svc"; }; then
+        rm -f -- "$_bak"; return 0
+    fi
+    # Restart failed (or did not stay up) on the new SNI: roll the disk
+    # config back to the old SNI (the one .env/links still carry) and
+    # try to bring the service back on it. A failed restore is
+    # reported loudly: disk and .env may then disagree and need
+    # operator attention.
+    if declare -F install_file_atomically >/dev/null 2>&1; then
+        install_file_atomically "$_bak" "$_cfg" 600 || {
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            rm -f -- "$_bak"; return 1
+        }
+    else
+        mv -f -- "$_bak" "$_cfg" || {
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        }
+        chmod 600 "$_cfg" 2>/dev/null || true
+        _bak=''
+    fi
+    [[ -n "$_bak" ]] && rm -f -- "$_bak"
+    # D1: the restored config needs the same runtime permissions as
+    # the rewritten one, or the rollback itself leaves the service
+    # unable to read its config.
+    if declare -F _reality_apply_config_permissions >/dev/null 2>&1; then
+        if ! _reality_apply_config_permissions "$_core" "$_cfg" "$_orig_uid" "$_orig_gid" "$_orig_mode"; then
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        fi
+    else
+        [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]] || _orig_mode=600
+        if (( EUID == 0 )) && [[ "$_orig_uid" =~ ^[0-9]+$ && "$_orig_gid" =~ ^[0-9]+$ ]]; then
+            chown "$_orig_uid:$_orig_gid" -- "$_cfg" 2>/dev/null || {
+                msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+                return 1
+            }
+        fi
+        chmod "$_orig_mode" -- "$_cfg" 2>/dev/null || {
+            msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+            return 1
+        }
+    fi
+    if ! restart_service_soft "$_svc" \
+        || { declare -F routing_service_stable >/dev/null 2>&1 && ! routing_service_stable "$_svc"; }; then
+        msg "${RED}$(tprintf reality_e2e_rollback_fail "$_cfg")${NC}" >&2
+    fi
+    return 1
+}
+
+# FAIL-1 rewrite callbacks for reality_verify_deploy. Each rewrites only
+# the auto-selected inbounds that carried the failed SNI: an explicitly
+# specified sibling inbound is never clobbered even when it shares the
+# failed name (per-inbound ABOX_VISION_SNI_EXPLICIT /
+# ABOX_XHTTP_SNI_EXPLICIT recorded at prompt time, not inferred from
+# name equality). The standalone callback reads $cfg/$tag/$sni from the
+# deploy function's locals (bash dynamic scoping) plus _RV_CORE/_RV_SVC
+# set by the caller. $3 is the origin inbound group (vision|xhttp|tag).
+_reality_rewrite_main_xray() {
+    local _new="$1" _old="$2" _origin="${3:-}"
+    local -a _tags=()
+    local _vision=0 _xhttp=0
+    if [[ "${VISION_SNI:-}" == "$_old" && "${ABOX_VISION_SNI_EXPLICIT:-0}" != '1' ]]; then
+        _tags+=(vision vision-enc); _vision=1
+    fi
+    if [[ "${XHTTP_SNI:-}" == "$_old" && "${ABOX_XHTTP_SNI_EXPLICIT:-0}" != '1' ]]; then
+        _tags+=(xhttp xhttp-enc); _xhttp=1
+    fi
+    (( ${#_tags[@]} >= 1 )) || return 1
+    _reality_rewrite_with_rollback xray "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" "$_new" xray "${_tags[@]}" || return 1
+    (( _vision == 1 )) && VISION_SNI="$_new"
+    (( _xhttp == 1 )) && XHTTP_SNI="$_new"
+    if (( _vision == 1 )) && [[ "${VLESS_SNI:-}" == "$_old" ]]; then VLESS_SNI="$_new"; fi
+    ABOX_AUTO_SNI_SELECTED="$_new"
+    return 0
+}
+
+_reality_rewrite_main_singbox() {
+    local _new="$1" _old="$2"
+    [[ "${VISION_SNI:-}" == "$_old" ]] || return 1
+    [[ "${ABOX_VISION_SNI_EXPLICIT:-0}" != '1' ]] || return 1
+    _reality_rewrite_with_rollback sing-box /etc/sing-box/config.json "$_new" sing-box vision || return 1
+    VISION_SNI="$_new"
+    [[ "${VLESS_SNI:-}" == "$_old" ]] && VLESS_SNI="$_new"
+    ABOX_AUTO_SNI_SELECTED="$_new"
+    return 0
+}
+
+_reality_rewrite_standalone() {
+    local _new="$1" _old="$2"
+    [[ "${sni:-}" == "$_old" ]] || return 1
+    _reality_rewrite_with_rollback "${_RV_CORE:?}" "${cfg:?}" "$_new" "${_RV_SVC:?}" "${tag:?}" || return 1
+    sni="$_new"
+    return 0
+}
+
+# reality_verify_xray_pair <vision-port> <xhttp-port> <pbk> <sid> <uuid>
+#                          <has-vision:0|1> <has-xhttp:0|1>
+# Verify the Xray Vision/XHTTP Reality inbounds as one unit under a
+# shared deadline. A candidate swap on a shared auto name rewrites both
+# inbounds, which invalidates any earlier verified result for the
+# sibling: an inbound counts as verified only for the exact SNI it was
+# last probed on, and any inbound whose current SNI differs from its
+# verified SNI is re-verified (bounded rounds). Per-inbound explicit
+# flags are passed through on every round -- an explicit inbound is
+# never auto-swapped, including in re-verification position. Sets
+# ABOX_RV_VISION_STATE / ABOX_RV_XHTTP_STATE; returns 0 iff every
+# present inbound is verified on its final SNI. Only then may the
+# caller record last-successful.
+reality_verify_xray_pair() {
+    local _vport="$1" _xport="$2" _pbk="$3" _sid="$4" _uuid="$5" _has_v="$6" _has_x="$7"
+    local _v_verified_sni='' _x_verified_sni='' _rounds=0 _failed=0 _now=0 _budget=600
+    ABOX_RV_VISION_STATE='none'; ABOX_RV_XHTTP_STATE='none'
+    if [[ "${ABOX_REALITY_VERIFY_BUDGET_S:-}" =~ ^[0-9]+$ ]] && (( 10#${ABOX_REALITY_VERIFY_BUDGET_S} >= 10 && 10#${ABOX_REALITY_VERIFY_BUDGET_S} <= 3600 )); then
+        _budget=$((10#${ABOX_REALITY_VERIFY_BUDGET_S}))
+    fi
+    _now=$(date +%s 2>/dev/null || printf '0'); [[ "$_now" =~ ^[0-9]+$ ]] || _now=0
+    ABOX_REALITY_VERIFY_DEADLINE_EPOCH=$((_now + _budget))
+    # Names that handshake-failed for either inbound are excluded for
+    # both: without this the pair ping-pongs (Vision B->C, XHTTP C->B).
+    ABOX_RV_GLOBAL_TRIED=''; ABOX_RV_GLOBAL_TRIED_SET=1
+    while (( _rounds < 8 )); do
+        local _pending_v=0 _pending_x=0
+        if [[ "$_has_v" == '1' && "$_v_verified_sni" != "${VISION_SNI:-}" ]]; then _pending_v=1; fi
+        if [[ "$_has_x" == '1' && "$_x_verified_sni" != "${XHTTP_SNI:-}" ]]; then _pending_x=1; fi
+        (( _pending_v == 0 && _pending_x == 0 )) && break
+        if (( _pending_v == 1 )); then
+            _rounds=$((_rounds + 1))
+            if reality_verify_deploy xray vless "$_vport" "${VISION_SNI:-}" "$_pbk" "$_sid" "$_uuid" tcp "${ABOX_VISION_SNI_EXPLICIT:-0}" _reality_rewrite_main_xray vision; then
+                _v_verified_sni="${VISION_SNI:-}"
+            else
+                _v_verified_sni=''
+            fi
+            ABOX_RV_VISION_STATE="$ABOX_REALITY_VERIFY_STATE"
+            # A failed inbound is final for this deploy (its own retry
+            # loop already ran); do not loop on it. A sibling swap may
+            # still change its name -- that is handled below by only
+            # re-pending verified inbounds whose name moved.
+            if [[ "$ABOX_RV_VISION_STATE" != 'verified' ]]; then
+                # Park at the current name so we do not loop; if a
+                # sibling swap later moves this inbound, the name
+                # mismatch re-pends it for a fresh probe.
+                _v_verified_sni="${VISION_SNI:-}"
+            fi
+            continue
+        fi
+        if (( _pending_x == 1 )); then
+            _rounds=$((_rounds + 1))
+            if reality_verify_deploy xray vless "$_xport" "${XHTTP_SNI:-}" "$_pbk" "$_sid" "$_uuid" xhttp "${ABOX_XHTTP_SNI_EXPLICIT:-0}" _reality_rewrite_main_xray xhttp; then
+                _x_verified_sni="${XHTTP_SNI:-}"
+            else
+                _x_verified_sni=''
+            fi
+            ABOX_RV_XHTTP_STATE="$ABOX_REALITY_VERIFY_STATE"
+            if [[ "$ABOX_RV_XHTTP_STATE" != 'verified' ]]; then
+                _x_verified_sni="${XHTTP_SNI:-}"
+            fi
+            continue
+        fi
+    done
+    ABOX_REALITY_VERIFY_DEADLINE_EPOCH=''
+    ABOX_RV_GLOBAL_TRIED=''; ABOX_RV_GLOBAL_TRIED_SET=0
+    # Final truth check: verified state must match the final SNI.
+    if [[ "$_has_v" == '1' && "$ABOX_RV_VISION_STATE" == 'verified' && "$_v_verified_sni" != "${VISION_SNI:-}" ]]; then
+        ABOX_RV_VISION_STATE='unverified'; _failed=1
+    fi
+    if [[ "$_has_x" == '1' && "$ABOX_RV_XHTTP_STATE" == 'verified' && "$_x_verified_sni" != "${XHTTP_SNI:-}" ]]; then
+        ABOX_RV_XHTTP_STATE='unverified'; _failed=1
+    fi
+    if [[ "$_has_v" == '1' && "$ABOX_RV_VISION_STATE" != 'verified' ]]; then _failed=1; fi
+    if [[ "$_has_x" == '1' && "$ABOX_RV_XHTTP_STATE" != 'verified' ]]; then _failed=1; fi
+    (( _failed == 0 ))
+}
+
+# FAIL-1: is this deployed SNI operator-specified (never auto-swapped)?
+# $1 = deployed SNI. Explicit when ABOX_SNI_EXPLICIT names it, when the
+# quick path took it from the manual prompt (ABOX_SNI_MANUAL), or when it
+# differs from the auto selection (wizard-typed / rebuild default).
+reality_sni_is_explicit() {
+    local _sni="${1:-}"
+    [[ -n "${ABOX_SNI_EXPLICIT:-}" && "$_sni" == "$ABOX_SNI_EXPLICIT" ]] && return 0
+    [[ "${ABOX_SNI_MANUAL:-0}" == '1' ]] && return 0
+    [[ "$_sni" != "${ABOX_AUTO_SNI_SELECTED:-}" ]] && return 0
+    return 1
+}
 
 sni_render_ranked_report() {
     local report_file="${1:-}" requested_limit="${2:-100}" display_dir selected_file
@@ -98751,6 +99785,117 @@ EOF_FAKE_CURL
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
+    # FAIL-1: end-to-end Reality verification gate. Classifier separates
+    # handshake failure from network; the deploy loop swaps auto SNI
+    # candidates (<=3), never swaps explicit SNI, and never reports
+    # success unverified. Probe/selector are stubbed in a subshell; the
+    # loop, classifier, rewrite and explicit-detection code is real.
+    (
+        _rv_dir=$(mktemp -d "$tmp/fail1-rv.XXXXXX") || exit 1
+        printf 'ERROR reality verification failed\n' > "$_rv_dir/hs.log"
+        printf 'dial tcp: i/o timeout\n' > "$_rv_dir/net.log"
+        [[ "$(reality_probe_classify "$_rv_dir/hs.log" 000)" == 'handshake-failed' ]] || exit 2
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 000)" == 'network' ]] || exit 3
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 204)" == 'verified' ]] || exit 4
+        reality_e2e_probe() { case "$4" in bad*) return 2 ;; net*) return 3 ;; *) return 0 ;; esac; }
+        sni_auto_select_default() {
+            local _c
+            for _c in $FX_RV_CANDIDATES; do
+                case ",${ABOX_SNI_EXCLUDE:-}," in *",$_c,"*) continue ;; esac
+                printf '%s\n' "$_c"; return 0
+            done
+            return 1
+        }
+        _rv_rewrites=0
+        _rv_rewrite() { _rv_rewrites=$((_rv_rewrites + 1)); return 0; }
+        # auto bad -> swap -> verified
+        FX_RV_CANDIDATES='bad1.example.com good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 || exit 5
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'verified' && "$ABOX_REALITY_FINAL_SNI" == 'good2.example.com' && "$_rv_rewrites" == 1 ]] || exit 6
+        # all candidates fail -> nonzero, 2 rewrites (3 candidates)
+        FX_RV_CANDIDATES='bad2.example.com bad3.example.com bad4.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 7
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'handshake-failed' && "$_rv_rewrites" == 2 ]] || exit 8
+        # explicit fail -> nonzero, never swapped
+        FX_RV_CANDIDATES='good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad9.example.com pbk sid uuid tcp 1 _rv_rewrite >/dev/null 2>&1 && exit 9
+        [[ "$_rv_rewrites" == 0 ]] || exit 10
+        # network -> unverified, no swap
+        _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 net1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 11
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'unverified' && "$_rv_rewrites" == 0 ]] || exit 12
+        # explicit detection: auto vs typed vs env vs manual
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=0 ABOX_AUTO_SNI_SELECTED='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' && exit 13
+        reality_sni_is_explicit 'typed.example.com' || exit 14
+        ABOX_SNI_EXPLICIT='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' || exit 15
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=1
+        reality_sni_is_explicit 'auto.example.com' || exit 16
+        ABOX_SNI_MANUAL=0
+        # config rewrite: named tag swapped, sibling untouched, missing tag fails clean
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"bad1.example.com:443","serverNames":["bad1.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"keep.example.com:443","serverNames":["keep.example.com"]}}}]}' > "$_rv_dir/xray.json"
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good2.example.com vision || exit 17
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'good2.example.com' ]] || exit 18
+        [[ "$(jq -r '.inbounds[1].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'keep.example.com' ]] || exit 19
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good3.example.com nosuchtag && exit 20
+        # arbitration: restart failure rolls disk config back to the
+        # old SNI (no disk/.env fork); explicit sibling sharing the
+        # failed name is never rewritten.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        XRAY_SLOT_CFG="$_rv_dir/pair.json"; ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent
+        VISION_SNI='old.example.com'; XHTTP_SNI='old.example.com'; VLESS_SNI='old.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        restart_service_soft() { return 1; }
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray new.example.com old.example.com vision && exit 21
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 22
+        restart_service_soft() { return 0; }
+        ABOX_VISION_SNI_EXPLICIT=1
+        _reality_rewrite_main_xray new.example.com old.example.com xhttp || exit 23
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' ]] || exit 24
+        [[ "$(jq -r '.inbounds[2].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'new.example.com' && "$VISION_SNI" == 'old.example.com' && "$XHTTP_SNI" == 'new.example.com' ]] || exit 25
+        # D1: rewrite/rollback must preserve service-readable config
+        # permissions (0640 root:runtime-group live; exact preserve
+        # here), and a restart that does not stay up rolls back so
+        # disk SNI still equals the globals write_env persists.
+        chmod 640 "$XRAY_SLOT_CFG"
+        _rv_grp=$(stat -c %g "$XRAY_SLOT_CFG")
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=1
+        VISION_SNI='old.example.com'; XHTTP_SNI='new.example.com'; VLESS_SNI='old.example.com'
+        restart_service_soft() { return 0; }
+        routing_service_stable() { return 1; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision && exit 31
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 32
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 33
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision || exit 34
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'swap.example.com' && "$VISION_SNI" == 'swap.example.com' ]] || exit 35
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 36
+        # arbitration: pair verification re-probes a sibling whose
+        # name moved after it verified; final-name failure is never
+        # counted as verified.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        VISION_SNI='a.example.com'; XHTTP_SNI='a.example.com'; VLESS_SNI='a.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        reality_e2e_probe() {
+            case "$8:$4" in
+                tcp:a.example.com|xhttp:b.example.com|tcp:c.example.com) return 0 ;;
+                *) return 2 ;;
+            esac
+        }
+        FX_RV_CANDIDATES='b.example.com c.example.com d.example.com'
+        reality_verify_xray_pair 443 2053 pbk sid uuid 1 1 >/dev/null 2>&1 && exit 26
+        [[ "$ABOX_RV_XHTTP_STATE" != 'verified' || "$XHTTP_SNI" == 'b.example.com' ]] || exit 27
+        [[ "$ABOX_RV_VISION_STATE" != 'verified' || "$VISION_SNI" == 'c.example.com' ]] || exit 28
+        # arbitration: shared deadline caps selector budget.
+        reality_e2e_probe() { return 2; }
+        sni_auto_select_default() { printf '%s' "${ABOX_SNI_PROBE_BUDGET_S:-unset}" > "$_rv_dir/budget"; printf 'cand.example.com\n'; }
+        ABOX_REALITY_VERIFY_BUDGET_S=90 reality_verify_deploy xray vless 443 a.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 29
+        _rv_budget=$(cat "$_rv_dir/budget")
+        [[ "$_rv_budget" =~ ^[0-9]+$ ]] && (( _rv_budget >= 10 && _rv_budget <= 60 )) || exit 30
+        rm -rf -- "$_rv_dir"
+    ) || { echo 'FAIL: FAIL-1 Reality end-to-end verification gate (classify/swap/explicit/network/rewrite)'; failures=$((failures + 1)); }
     local sni_diverse_in="$tmp/sni-diverse.in" sni_diverse_out="$tmp/sni-diverse.out"
     printf '%s\n' \
         'www.example.co.uk' 'example.co.uk' 'another.co.uk' \
@@ -99090,6 +100235,174 @@ EOF_FAKE_CURL
         rm -rf -- "$_vgp_tmp"
     ); then
         echo 'FAIL: validate_geo_payload must accept a large non-HTML payload and reject small/HTML/missing ones'; failures=$((failures + 1))
+    fi
+
+    # F-1: signed geo-mirror fallback. Upstream API fails (rate limit);
+    # a fresh signed mirror must recover, a stale signed manifest and a
+    # bad signature must both fail closed and preserve the old file.
+    if selftest_has openssl && selftest_has python3; then
+        _geo_mirror_dir="$tmp/geo-mirror-fixture"
+        mkdir -p "$_geo_mirror_dir"
+        cp "$geo_payload" "$_geo_mirror_dir/geoip.dat"
+        cp "$geo_payload" "$_geo_mirror_dir/geosite.dat"
+        openssl genpkey -algorithm ED25519 -out "$tmp/geo-test-priv.pem" >/dev/null 2>&1
+        _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
+        _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        # D2: openssl pkeyutl -rawin needs OpenSSL 3.0+; on 1.1.1
+        # (Debian 10/11, Ubuntu 20.04, Rocky/Alma 8) the fixture could
+        # not sign at all and the fresh-mirror case failed even though
+        # production verification (ctypes libcrypto) works there. Sign
+        # through the same libcrypto EVP one-shot API as fallback; if
+        # neither path produces a signature the .sig stays empty and
+        # the case fails honestly (never a fake pass).
+        _geo_sign_mirror() {
+            if openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" -out "$tmp/geo-test-sig.bin" 2>/dev/null \
+                && [[ $(wc -c < "$tmp/geo-test-sig.bin" 2>/dev/null | tr -d ' ') == 64 ]]; then
+                base64 < "$tmp/geo-test-sig.bin" > "$_geo_mirror_dir/SHA256SUMS.sig"
+                return 0
+            fi
+            python3 -I - "$tmp/geo-test-priv.pem" "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.sig" <<'PY_GEO_SIGN'
+import base64, ctypes, ctypes.util, sys
+try:
+    pem = open(sys.argv[1]).read()
+    der = base64.b64decode(''.join(
+        line.strip() for line in pem.splitlines()
+        if line.strip() and not line.startswith('-----')))
+    msg = open(sys.argv[2], 'rb').read()
+except Exception:
+    sys.exit(1)
+# PKCS#8 Ed25519: fixed 16-byte prefix + 32-byte seed.
+if len(der) != 48 or not der.startswith(bytes.fromhex('302e020100300506032b657004220420')):
+    sys.exit(1)
+seed = der[16:]
+lib = None
+for name in ('libcrypto.so.1.1', 'libcrypto.so.3', 'libcrypto.so'):
+    try:
+        lib = ctypes.CDLL(name)
+        break
+    except Exception:
+        continue
+if lib is None:
+    found = ctypes.util.find_library('crypto')
+    if found:
+        try:
+            lib = ctypes.CDLL(found)
+        except Exception:
+            lib = None
+if lib is None:
+    sys.exit(1)
+try:
+    lib.OBJ_sn2nid.restype = ctypes.c_int
+    lib.OBJ_sn2nid.argtypes = [ctypes.c_char_p]
+    nid = lib.OBJ_sn2nid(b'ED25519')
+    if nid == 0:
+        sys.exit(1)
+    lib.EVP_PKEY_new_raw_private_key.restype = ctypes.c_void_p
+    lib.EVP_PKEY_new_raw_private_key.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_MD_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_MD_CTX_new.argtypes = []
+    lib.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_DigestSignInit.restype = ctypes.c_int
+    lib.EVP_DigestSignInit.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.EVP_DigestSign.restype = ctypes.c_int
+    lib.EVP_DigestSign.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p, ctypes.c_size_t]
+    pkey = lib.EVP_PKEY_new_raw_private_key(nid, None, seed, len(seed))
+    if not pkey:
+        sys.exit(1)
+    ctx = lib.EVP_MD_CTX_new()
+    if not ctx:
+        lib.EVP_PKEY_free(pkey)
+        sys.exit(1)
+    try:
+        if lib.EVP_DigestSignInit(ctx, None, None, None, pkey) != 1:
+            sys.exit(1)
+        sig = ctypes.create_string_buffer(64)
+        siglen = ctypes.c_size_t(64)
+        if lib.EVP_DigestSign(ctx, sig, ctypes.byref(siglen), msg, len(msg)) != 1 or siglen.value != 64:
+            sys.exit(1)
+    finally:
+        lib.EVP_MD_CTX_free(ctx)
+        lib.EVP_PKEY_free(pkey)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+open(sys.argv[3], 'w').write(base64.b64encode(sig.raw).decode() + '\n')
+PY_GEO_SIGN
+        }
+        _geo_write_mirror() {
+            {
+                printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
+                printf 'upstream_tag=%s\n' "${3:-202612010000}"
+                printf 'upstream_published_at_utc=%s\n' "${2:-$1}"
+                printf 'retrieved_at_utc=%s\n' "$1"
+                printf 'geoip.dat.sha256=%s\n' "$geo_payload_sha"
+                printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
+            } > "$_geo_mirror_dir/geo-manifest.txt"
+            ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
+            _geo_sign_mirror || : > "$_geo_mirror_dir/SHA256SUMS.sig"
+        }
+        _geo_mirror_fetch() {
+            (
+                ABOX_SIGNING_PUBKEYS=("selftest-geo:$_geo_test_pub")
+                ABOX_GEO_MIRROR_STATE_FILE="$tmp/geo-mirror-state"
+                ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
+                github_api_get() { return 1; }
+                curl() {
+                    local out='' url=''
+                    while (($#)); do
+                        case "$1" in
+                            -o) out="$2"; shift 2 ;;
+                            https://*) url="$1"; shift ;;
+                            *) shift ;;
+                        esac
+                    done
+                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                }
+                fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
+            )
+        }
+        _geo_write_mirror "$_geo_fresh_ts"
+        geo_mirror_out="$tmp/geo-mirror-out.dat"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: fresh signed geo-mirror fallback must recover when upstream API fails'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_stale_ts"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale signed geo-mirror manifest must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '%s' 'tampered' >> "$_geo_mirror_dir/SHA256SUMS"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror with invalid signature must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: bad-signature geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        # arbitration: fresh retrieved_at cannot launder stale upstream
+        # data (published-age gate), and a generation below the
+        # accepted one is refused (rollback gate).
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_stale_ts" 202612020000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale-published geo-mirror must be refused despite fresh retrieval'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale-published geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_fresh_ts" 202611010000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: rolled-back geo-mirror generation must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
+        unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
+    else
+        selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
     fi
 
     # Core download helper must preserve an existing destination until the replacement

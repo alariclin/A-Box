@@ -687,6 +687,12 @@ sni_probe_candidate_tier() {
 
 prompt_reality_sni() {
     local label="$1" port="$2" default_sni input answer prompt warned custom_tier dns_rc
+    # Per-inbound explicit-intent record: 1 iff the operator typed a
+    # name (even one identical to the auto recommendation -- intent is
+    # recorded from the act of typing, never inferred from name
+    # equality), 0 iff Enter accepted the recommendation. Callers
+    # that need the flag must capture stdout via a file, not $(...).
+    ABOX_PROMPT_SNI_EXPLICIT=0
     default_sni=$(default_sni_for_port "$port")
     # F3 B2: one-shot rebuild default from the old .env (set only in
     # the confirmed-rebuild branch). Validated here; an invalid value
@@ -699,6 +705,7 @@ prompt_reality_sni() {
     while true; do
         prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
         read -r -p "$prompt" input || return 1
+        if [[ -n "$input" ]]; then ABOX_PROMPT_SNI_EXPLICIT=1; else ABOX_PROMPT_SNI_EXPLICIT=0; fi
         input=${input:-$default_sni}
         if ! valid_sni "$input"; then
             printf '%s\n' "${RED}[!] $(tprintf bad_sni "$input")$NC" >&2

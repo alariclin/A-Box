@@ -334,13 +334,18 @@ ABOX_TEST_MIRROR_RELEASE='test-tools-mirror'
 # Loyalsoldier geoip.dat/geosite.dat assets, same trust model as
 # test-tools-mirror (detached Ed25519 SHA256SUMS.sig + SHA-256 of the
 # asset itself; any verification failure refuses the mirror file).
-# NOTE: the 'geo-mirror' Release does not exist yet — it must be populated
-# by CI (assets geoip.dat, geosite.dat, SHA256SUMS + SHA256SUMS.sig signed
-# with the F-05 key) before the fallback can succeed; until then the mirror
-# leg fails closed and fetch_geo_data keeps its old die behaviour.
-# Override the base with ABOX_GEO_MIRROR_BASE (https:// only).
+# Populated by CI (.github/workflows/update-geo-mirror.yml, daily +
+# workflow_dispatch): assets geoip.dat, geosite.dat, geo-manifest.txt,
+# SHA256SUMS + SHA256SUMS.sig signed with the F-05 key. The manifest
+# records the upstream tag and retrieval time; the client refuses a
+# mirror whose signed manifest is older than
+# ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT days (stale-data gate, F-1) so a
+# dead CI can never silently serve ancient routing data.
+# Override the base with ABOX_GEO_MIRROR_BASE (https:// only) and the
+# age gate with ABOX_GEO_MIRROR_MAX_AGE_DAYS (validated, fail-closed).
 ABOX_GEO_MIRROR_RELEASE='geo-mirror'
 ABOX_GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT=30
 # Xray target for an explicitly selected pinned policy;
 # not an automatic disaster-recovery fallback.
 # It is NOT the default install target: Xray now tracks the latest stable

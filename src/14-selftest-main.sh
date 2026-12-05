@@ -2272,6 +2272,117 @@ EOF_FAKE_CURL
     [[ "$(sni_domain_penalty www.microsoft.com)" == '0' ]] || { echo 'FAIL: Microsoft SNI must be neutral (research-aligned)'; failures=$((failures + 1)); }
     [[ "$(sni_raw_score 0.1 0.1 0.1 -220)" == '-92' ]] || { echo 'FAIL: SNI raw score must preserve negative ranking values'; failures=$((failures + 1)); }
     [[ "$(sni_adjust_score -92 -1500)" == '-1592' ]] || { echo 'FAIL: SNI ASN bonus must preserve negative ranking values'; failures=$((failures + 1)); }
+    # FAIL-1: end-to-end Reality verification gate. Classifier separates
+    # handshake failure from network; the deploy loop swaps auto SNI
+    # candidates (<=3), never swaps explicit SNI, and never reports
+    # success unverified. Probe/selector are stubbed in a subshell; the
+    # loop, classifier, rewrite and explicit-detection code is real.
+    (
+        _rv_dir=$(mktemp -d "$tmp/fail1-rv.XXXXXX") || exit 1
+        printf 'ERROR reality verification failed\n' > "$_rv_dir/hs.log"
+        printf 'dial tcp: i/o timeout\n' > "$_rv_dir/net.log"
+        [[ "$(reality_probe_classify "$_rv_dir/hs.log" 000)" == 'handshake-failed' ]] || exit 2
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 000)" == 'network' ]] || exit 3
+        [[ "$(reality_probe_classify "$_rv_dir/net.log" 204)" == 'verified' ]] || exit 4
+        reality_e2e_probe() { case "$4" in bad*) return 2 ;; net*) return 3 ;; *) return 0 ;; esac; }
+        sni_auto_select_default() {
+            local _c
+            for _c in $FX_RV_CANDIDATES; do
+                case ",${ABOX_SNI_EXCLUDE:-}," in *",$_c,"*) continue ;; esac
+                printf '%s\n' "$_c"; return 0
+            done
+            return 1
+        }
+        _rv_rewrites=0
+        _rv_rewrite() { _rv_rewrites=$((_rv_rewrites + 1)); return 0; }
+        # auto bad -> swap -> verified
+        FX_RV_CANDIDATES='bad1.example.com good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 || exit 5
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'verified' && "$ABOX_REALITY_FINAL_SNI" == 'good2.example.com' && "$_rv_rewrites" == 1 ]] || exit 6
+        # all candidates fail -> nonzero, 2 rewrites (3 candidates)
+        FX_RV_CANDIDATES='bad2.example.com bad3.example.com bad4.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 7
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'handshake-failed' && "$_rv_rewrites" == 2 ]] || exit 8
+        # explicit fail -> nonzero, never swapped
+        FX_RV_CANDIDATES='good2.example.com'; _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 bad9.example.com pbk sid uuid tcp 1 _rv_rewrite >/dev/null 2>&1 && exit 9
+        [[ "$_rv_rewrites" == 0 ]] || exit 10
+        # network -> unverified, no swap
+        _rv_rewrites=0
+        reality_verify_deploy sing-box vless 443 net1.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 11
+        [[ "$ABOX_REALITY_VERIFY_STATE" == 'unverified' && "$_rv_rewrites" == 0 ]] || exit 12
+        # explicit detection: auto vs typed vs env vs manual
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=0 ABOX_AUTO_SNI_SELECTED='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' && exit 13
+        reality_sni_is_explicit 'typed.example.com' || exit 14
+        ABOX_SNI_EXPLICIT='auto.example.com'
+        reality_sni_is_explicit 'auto.example.com' || exit 15
+        ABOX_SNI_EXPLICIT='' ABOX_SNI_MANUAL=1
+        reality_sni_is_explicit 'auto.example.com' || exit 16
+        ABOX_SNI_MANUAL=0
+        # config rewrite: named tag swapped, sibling untouched, missing tag fails clean
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"bad1.example.com:443","serverNames":["bad1.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"keep.example.com:443","serverNames":["keep.example.com"]}}}]}' > "$_rv_dir/xray.json"
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good2.example.com vision || exit 17
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'good2.example.com' ]] || exit 18
+        [[ "$(jq -r '.inbounds[1].streamSettings.realitySettings.serverNames[0]' "$_rv_dir/xray.json")" == 'keep.example.com' ]] || exit 19
+        ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent reality_rewrite_config_sni xray "$_rv_dir/xray.json" good3.example.com nosuchtag && exit 20
+        # arbitration: restart failure rolls disk config back to the
+        # old SNI (no disk/.env fork); explicit sibling sharing the
+        # failed name is never rewritten.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"old.example.com:443","serverNames":["old.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        XRAY_SLOT_CFG="$_rv_dir/pair.json"; ABOX_REALITY_PROBE_XRAY_BIN=/nonexistent
+        VISION_SNI='old.example.com'; XHTTP_SNI='old.example.com'; VLESS_SNI='old.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        restart_service_soft() { return 1; }
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray new.example.com old.example.com vision && exit 21
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 22
+        restart_service_soft() { return 0; }
+        ABOX_VISION_SNI_EXPLICIT=1
+        _reality_rewrite_main_xray new.example.com old.example.com xhttp || exit 23
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' ]] || exit 24
+        [[ "$(jq -r '.inbounds[2].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'new.example.com' && "$VISION_SNI" == 'old.example.com' && "$XHTTP_SNI" == 'new.example.com' ]] || exit 25
+        # D1: rewrite/rollback must preserve service-readable config
+        # permissions (0640 root:runtime-group live; exact preserve
+        # here), and a restart that does not stay up rolls back so
+        # disk SNI still equals the globals write_env persists.
+        chmod 640 "$XRAY_SLOT_CFG"
+        _rv_grp=$(stat -c %g "$XRAY_SLOT_CFG")
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=1
+        VISION_SNI='old.example.com'; XHTTP_SNI='new.example.com'; VLESS_SNI='old.example.com'
+        restart_service_soft() { return 0; }
+        routing_service_stable() { return 1; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision && exit 31
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'old.example.com' && "$VISION_SNI" == 'old.example.com' ]] || exit 32
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 33
+        routing_service_stable() { return 0; }
+        _reality_rewrite_main_xray swap.example.com old.example.com vision || exit 34
+        [[ "$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$XRAY_SLOT_CFG")" == 'swap.example.com' && "$VISION_SNI" == 'swap.example.com' ]] || exit 35
+        [[ "$(stat -c %a "$XRAY_SLOT_CFG")" == '640' && "$(stat -c %g "$XRAY_SLOT_CFG")" == "$_rv_grp" ]] || exit 36
+        # arbitration: pair verification re-probes a sibling whose
+        # name moved after it verified; final-name failure is never
+        # counted as verified.
+        printf '%s' '{"inbounds":[{"tag":"vision","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"vision-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}},{"tag":"xhttp-enc","streamSettings":{"realitySettings":{"target":"a.example.com:443","serverNames":["a.example.com"]}}}]}' > "$_rv_dir/pair.json"
+        VISION_SNI='a.example.com'; XHTTP_SNI='a.example.com'; VLESS_SNI='a.example.com'
+        ABOX_VISION_SNI_EXPLICIT=0; ABOX_XHTTP_SNI_EXPLICIT=0
+        reality_e2e_probe() {
+            case "$8:$4" in
+                tcp:a.example.com|xhttp:b.example.com|tcp:c.example.com) return 0 ;;
+                *) return 2 ;;
+            esac
+        }
+        FX_RV_CANDIDATES='b.example.com c.example.com d.example.com'
+        reality_verify_xray_pair 443 2053 pbk sid uuid 1 1 >/dev/null 2>&1 && exit 26
+        [[ "$ABOX_RV_XHTTP_STATE" != 'verified' || "$XHTTP_SNI" == 'b.example.com' ]] || exit 27
+        [[ "$ABOX_RV_VISION_STATE" != 'verified' || "$VISION_SNI" == 'c.example.com' ]] || exit 28
+        # arbitration: shared deadline caps selector budget.
+        reality_e2e_probe() { return 2; }
+        sni_auto_select_default() { printf '%s' "${ABOX_SNI_PROBE_BUDGET_S:-unset}" > "$_rv_dir/budget"; printf 'cand.example.com\n'; }
+        ABOX_REALITY_VERIFY_BUDGET_S=90 reality_verify_deploy xray vless 443 a.example.com pbk sid uuid tcp 0 _rv_rewrite >/dev/null 2>&1 && exit 29
+        _rv_budget=$(cat "$_rv_dir/budget")
+        [[ "$_rv_budget" =~ ^[0-9]+$ ]] && (( _rv_budget >= 10 && _rv_budget <= 60 )) || exit 30
+        rm -rf -- "$_rv_dir"
+    ) || { echo 'FAIL: FAIL-1 Reality end-to-end verification gate (classify/swap/explicit/network/rewrite)'; failures=$((failures + 1)); }
     local sni_diverse_in="$tmp/sni-diverse.in" sni_diverse_out="$tmp/sni-diverse.out"
     printf '%s\n' \
         'www.example.co.uk' 'example.co.uk' 'another.co.uk' \
@@ -2611,6 +2722,174 @@ EOF_FAKE_CURL
         rm -rf -- "$_vgp_tmp"
     ); then
         echo 'FAIL: validate_geo_payload must accept a large non-HTML payload and reject small/HTML/missing ones'; failures=$((failures + 1))
+    fi
+
+    # F-1: signed geo-mirror fallback. Upstream API fails (rate limit);
+    # a fresh signed mirror must recover, a stale signed manifest and a
+    # bad signature must both fail closed and preserve the old file.
+    if selftest_has openssl && selftest_has python3; then
+        _geo_mirror_dir="$tmp/geo-mirror-fixture"
+        mkdir -p "$_geo_mirror_dir"
+        cp "$geo_payload" "$_geo_mirror_dir/geoip.dat"
+        cp "$geo_payload" "$_geo_mirror_dir/geosite.dat"
+        openssl genpkey -algorithm ED25519 -out "$tmp/geo-test-priv.pem" >/dev/null 2>&1
+        _geo_test_pub=$(openssl pkey -in "$tmp/geo-test-priv.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n')
+        _geo_fresh_ts=$(python3 -I -c 'import datetime;print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_stale_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        # D2: openssl pkeyutl -rawin needs OpenSSL 3.0+; on 1.1.1
+        # (Debian 10/11, Ubuntu 20.04, Rocky/Alma 8) the fixture could
+        # not sign at all and the fresh-mirror case failed even though
+        # production verification (ctypes libcrypto) works there. Sign
+        # through the same libcrypto EVP one-shot API as fallback; if
+        # neither path produces a signature the .sig stays empty and
+        # the case fails honestly (never a fake pass).
+        _geo_sign_mirror() {
+            if openssl pkeyutl -sign -inkey "$tmp/geo-test-priv.pem" -rawin -in "$_geo_mirror_dir/SHA256SUMS" -out "$tmp/geo-test-sig.bin" 2>/dev/null \
+                && [[ $(wc -c < "$tmp/geo-test-sig.bin" 2>/dev/null | tr -d ' ') == 64 ]]; then
+                base64 < "$tmp/geo-test-sig.bin" > "$_geo_mirror_dir/SHA256SUMS.sig"
+                return 0
+            fi
+            python3 -I - "$tmp/geo-test-priv.pem" "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.sig" <<'PY_GEO_SIGN'
+import base64, ctypes, ctypes.util, sys
+try:
+    pem = open(sys.argv[1]).read()
+    der = base64.b64decode(''.join(
+        line.strip() for line in pem.splitlines()
+        if line.strip() and not line.startswith('-----')))
+    msg = open(sys.argv[2], 'rb').read()
+except Exception:
+    sys.exit(1)
+# PKCS#8 Ed25519: fixed 16-byte prefix + 32-byte seed.
+if len(der) != 48 or not der.startswith(bytes.fromhex('302e020100300506032b657004220420')):
+    sys.exit(1)
+seed = der[16:]
+lib = None
+for name in ('libcrypto.so.1.1', 'libcrypto.so.3', 'libcrypto.so'):
+    try:
+        lib = ctypes.CDLL(name)
+        break
+    except Exception:
+        continue
+if lib is None:
+    found = ctypes.util.find_library('crypto')
+    if found:
+        try:
+            lib = ctypes.CDLL(found)
+        except Exception:
+            lib = None
+if lib is None:
+    sys.exit(1)
+try:
+    lib.OBJ_sn2nid.restype = ctypes.c_int
+    lib.OBJ_sn2nid.argtypes = [ctypes.c_char_p]
+    nid = lib.OBJ_sn2nid(b'ED25519')
+    if nid == 0:
+        sys.exit(1)
+    lib.EVP_PKEY_new_raw_private_key.restype = ctypes.c_void_p
+    lib.EVP_PKEY_new_raw_private_key.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_MD_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_MD_CTX_new.argtypes = []
+    lib.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_DigestSignInit.restype = ctypes.c_int
+    lib.EVP_DigestSignInit.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.EVP_DigestSign.restype = ctypes.c_int
+    lib.EVP_DigestSign.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p, ctypes.c_size_t]
+    pkey = lib.EVP_PKEY_new_raw_private_key(nid, None, seed, len(seed))
+    if not pkey:
+        sys.exit(1)
+    ctx = lib.EVP_MD_CTX_new()
+    if not ctx:
+        lib.EVP_PKEY_free(pkey)
+        sys.exit(1)
+    try:
+        if lib.EVP_DigestSignInit(ctx, None, None, None, pkey) != 1:
+            sys.exit(1)
+        sig = ctypes.create_string_buffer(64)
+        siglen = ctypes.c_size_t(64)
+        if lib.EVP_DigestSign(ctx, sig, ctypes.byref(siglen), msg, len(msg)) != 1 or siglen.value != 64:
+            sys.exit(1)
+    finally:
+        lib.EVP_MD_CTX_free(ctx)
+        lib.EVP_PKEY_free(pkey)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+open(sys.argv[3], 'w').write(base64.b64encode(sig.raw).decode() + '\n')
+PY_GEO_SIGN
+        }
+        _geo_write_mirror() {
+            {
+                printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\n'
+                printf 'upstream_tag=%s\n' "${3:-202612010000}"
+                printf 'upstream_published_at_utc=%s\n' "${2:-$1}"
+                printf 'retrieved_at_utc=%s\n' "$1"
+                printf 'geoip.dat.sha256=%s\n' "$geo_payload_sha"
+                printf 'geosite.dat.sha256=%s\n' "$geo_payload_sha"
+            } > "$_geo_mirror_dir/geo-manifest.txt"
+            ( cd "$_geo_mirror_dir" && sha256sum geoip.dat geosite.dat geo-manifest.txt > SHA256SUMS )
+            _geo_sign_mirror || : > "$_geo_mirror_dir/SHA256SUMS.sig"
+        }
+        _geo_mirror_fetch() {
+            (
+                ABOX_SIGNING_PUBKEYS=("selftest-geo:$_geo_test_pub")
+                ABOX_GEO_MIRROR_STATE_FILE="$tmp/geo-mirror-state"
+                ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
+                github_api_get() { return 1; }
+                curl() {
+                    local out='' url=''
+                    while (($#)); do
+                        case "$1" in
+                            -o) out="$2"; shift 2 ;;
+                            https://*) url="$1"; shift ;;
+                            *) shift ;;
+                        esac
+                    done
+                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                }
+                fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
+            )
+        }
+        _geo_write_mirror "$_geo_fresh_ts"
+        geo_mirror_out="$tmp/geo-mirror-out.dat"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: fresh signed geo-mirror fallback must recover when upstream API fails'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_stale_ts"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale signed geo-mirror manifest must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '%s' 'tampered' >> "$_geo_mirror_dir/SHA256SUMS"
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror with invalid signature must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: bad-signature geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        # arbitration: fresh retrieved_at cannot launder stale upstream
+        # data (published-age gate), and a generation below the
+        # accepted one is refused (rollback gate).
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_stale_ts" 202612020000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: stale-published geo-mirror must be refused despite fresh retrieval'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: stale-published geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        _geo_write_mirror "$_geo_fresh_ts" "$_geo_fresh_ts" 202611010000
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: rolled-back geo-mirror generation must be refused'; failures=$((failures + 1))
+        fi
+        [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
+        unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
+    else
+        selftest_note 'geo-mirror fallback fixture skipped (openssl/python3 missing)'
     fi
 
     # Core download helper must preserve an existing destination until the replacement

@@ -9899,6 +9899,12 @@ tr_msg() {
         ru:gd_mirror_rollback) echo 'Поколение geo-зеркала откатилось (поколение манифеста %s ниже уже принятого на этом хосте); откаченное зеркало отклонено.' ;;
         fa:gd_mirror_rollback) echo 'نسل آینه geo به عقب برگشته است (نسل مانیفست %s پایین‌تر از نسل پذیرفته‌شده در این میزبان است)؛ آینه برگشتی رد می‌شود.' ;;
         ja:gd_mirror_rollback) echo 'geo ミラーの上流世代が巻き戻っています（マニフェスト世代 %s はこのホストで受入済みの世代より古い）。巻き戻ったミラーを拒否します。' ;;
+        zh:gd_mirror_retry) echo 'geo 镜像 %s 校验未通过（可能为发布传播延迟）；%s 秒后重试（第 %s/%s 次尝试）。' ;;
+        zh-tw:gd_mirror_retry) echo 'geo 鏡像 %s 校驗未通過（可能為發布傳播延遲）；%s 秒後重試（第 %s/%s 次嘗試）。' ;;
+        en:gd_mirror_retry) echo 'geo mirror %s did not verify (possible publish propagation lag); retrying in %s seconds (attempt %s/%s).' ;;
+        ru:gd_mirror_retry) echo 'Проверка geo-зеркала %s не удалась (возможна задержка распространения публикации); повтор через %s с (попытка %s/%s).' ;;
+        fa:gd_mirror_retry) echo 'بررسی آینه geo ‏%s ناموفق بود (احتمال تأخیر انتشار)؛ تلاش مجدد پس از %s ثانیه (تلاش %s/%s).' ;;
+        ja:gd_mirror_retry) echo 'geo ミラー %s の検証に失敗しました（公開伝播の遅延の可能性）。%s 秒後に再試行します（試行 %s/%s）。' ;;
         zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
         zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
         en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;
@@ -30590,6 +30596,22 @@ fetch_geo_upstream_data() {
 #   4. Download the asset and SHA-256-check it against the signed sums.
 # Any failure returns 1 (mirror file refused, never executed/installed);
 # the caller keeps the old geo file and dies only after both legs fail.
+# Propagation window: after CI clobbers the fixed-name assets, the
+# Release CDN can serve a mixed generation (new SHA256SUMS with the
+# old manifest/asset/signature) for over a minute (measured
+# 2026-12-04: still inconsistent after ~55s). fetch_geo_mirror_data
+# therefore retries the whole verified fetch up to 3 times with
+# 5/15/30s backoff (max +50s sleep per file, deadline-budget aware),
+# and between fixed-name attempts tries the generation-suffixed
+# assets (geoip.<tag>.dat etc., immutable names with no propagation
+# ambiguity) for the tag hinted by the fixed-name manifest. The hint
+# is UNVERIFIED and only selects which generation to fetch; the
+# generation bundle must pass the identical signature, hash,
+# freshness and rollback gates, so a forged hint can at worst select
+# an older signed generation that those gates then judge. Retries
+# never weaken verification: a deterministically bad signature,
+# stale manifest or rolled-back generation is refused after the
+# retries are exhausted, exactly as a single attempt refused it.
 # $1=file_name (geoip.dat|geosite.dat only), $2=tmp file to fill.
 # On success ABOX_GEO_MIRROR_UPSTREAM_TAG / _RETRIEVED_AT carry the
 # signed provenance for the caller's recovery message.
@@ -30697,26 +30719,39 @@ PY_GEO_AGE
     fi
     return "$_age_rc"
 }
-fetch_geo_mirror_data() {
-    local file_name="${1:-}" tmp_out="${2:-}"
+fetch_geo_mirror_data_once() {
+    local file_name="${1:-}" tmp_out="${2:-}" gen_tag="${3:-}"
     local base='' sum_dir='' sums='' sums_sig='' manifest='' expected='' expected_manifest='' actual='' _m_max_time=90 _m_retry=2 _manifest_rc=0
+    local sums_name='SHA256SUMS' manifest_name='geo-manifest.txt' asset_name=''
+    # Return 2 = non-retryable (bad arguments/config, spent fetch
+    # budget): retrying cannot change the outcome. Return 1 =
+    # retryable verification/download failure (propagation lag
+    # and deterministic tampering look identical on one attempt;
+    # the wrapper retries boundedly and still refuses at the end).
     ABOX_GEO_MIRROR_UPSTREAM_TAG=''; ABOX_GEO_MIRROR_RETRIEVED_AT=''; ABOX_GEO_MIRROR_MAX_AGE_DAYS_EFFECTIVE=''
-    [[ -n "$file_name" && -n "$tmp_out" ]] || return 1
-    case "$file_name" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
+    [[ -n "$file_name" && -n "$tmp_out" ]] || return 2
+    case "$file_name" in geoip.dat|geosite.dat) ;; *) return 2 ;; esac
+    asset_name="$file_name"
+    if [[ -n "$gen_tag" ]]; then
+        [[ "$gen_tag" =~ ^[0-9]{12}$ ]] || return 2
+        sums_name="SHA256SUMS.$gen_tag"
+        manifest_name="geo-manifest.$gen_tag.txt"
+        asset_name="${file_name%.dat}.$gen_tag.dat"
+    fi
     base="${ABOX_GEO_MIRROR_BASE:-${ABOX_GEO_MIRROR_BASE_DEFAULT:-}}"
-    [[ -n "$base" ]] || return 1
+    [[ -n "$base" ]] || return 2
     case "$base" in
         https://*) ;;
-        *) printf '%s\n' "[fetch] $(tr_msg gd_mirror_base_plain)" >&2; return 1 ;;
+        *) printf '%s\n' "[fetch] $(tr_msg gd_mirror_base_plain)" >&2; return 2 ;;
     esac
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
-        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS)" || return 1
-        _m_max_time=$(abox_fetch_curl_max_time 90) || return 1
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS)" || return 2
+        _m_max_time=$(abox_fetch_curl_max_time 90) || return 2
         _m_retry=0
     fi
     sum_dir=$(mktemp -d /tmp/A-Box-geo-mirror.XXXXXX) || return 1
     sums="$sum_dir/SHA256SUMS"; sums_sig="$sum_dir/SHA256SUMS.sig"
-    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/SHA256SUMS" -o "$sums" 2>/dev/null; then
+    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/${sums_name}" -o "$sums" 2>/dev/null; then
         rm -rf -- "$sum_dir"; return 1
     fi
     # GEO-F1: re-check the budget and recompute the per-call cap
@@ -30725,10 +30760,10 @@ fetch_geo_mirror_data() {
     # this request overrun by up to one _m_max_time (<=90s). The
     # asset stage below already recomputes the same way.
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
-        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS.sig)" || { rm -rf -- "$sum_dir"; return 1; }
-        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (SHA256SUMS.sig)" || { rm -rf -- "$sum_dir"; return 2; }
+        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 2; }
     fi
-    curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/SHA256SUMS.sig" -o "$sums_sig" 2>/dev/null || true
+    curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/${sums_name}.sig" -o "$sums_sig" 2>/dev/null || true
     if [[ -L "$sums" || ( -e "$sums_sig" && -L "$sums_sig" ) ]]; then rm -rf -- "$sum_dir"; return 1; fi
     if ! verify_ed25519_detached "$sums" "$sums_sig" >/dev/null 2>&1; then
         printf '%s\n' "[fetch] $(tprintf gd_mirror_sig_fail "$file_name")" >&2
@@ -30752,11 +30787,11 @@ fetch_geo_mirror_data() {
         rm -rf -- "$sum_dir"; return 1
     fi
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
-        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (geo-manifest.txt)" || { rm -rf -- "$sum_dir"; return 1; }
-        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (geo-manifest.txt)" || { rm -rf -- "$sum_dir"; return 2; }
+        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 2; }
     fi
     manifest="$sum_dir/geo-manifest.txt"
-    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/geo-manifest.txt" -o "$manifest" 2>/dev/null; then
+    if ! curl -fLsS --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/${manifest_name}" -o "$manifest" 2>/dev/null; then
         printf '%s\n' "[fetch] $(tprintf gd_mirror_manifest_fail "$file_name")" >&2
         rm -rf -- "$sum_dir"; return 1
     fi
@@ -30780,10 +30815,10 @@ fetch_geo_mirror_data() {
         rm -rf -- "$sum_dir"; return 1
     fi
     if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
-        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (asset)" || { rm -rf -- "$sum_dir"; return 1; }
-        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 1; }
+        abox_fetch_deadline_check "fetch_geo_mirror_data ${file_name} (asset)" || { rm -rf -- "$sum_dir"; return 2; }
+        _m_max_time=$(abox_fetch_curl_max_time 90) || { rm -rf -- "$sum_dir"; return 2; }
     fi
-    if ! abox_run_wait "$(tprintf gd_dl_label "$file_name")" curl -fLs --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/${file_name}" -o "$tmp_out"; then
+    if ! abox_run_wait "$(tprintf gd_dl_label "$file_name")" curl -fLs --proto =https --proto-redir =https --retry "$_m_retry" --retry-delay 2 --connect-timeout 10 -m "$_m_max_time" "${base%/}/${asset_name}" -o "$tmp_out"; then
         rm -rf -- "$sum_dir"; return 1
     fi
     rm -rf -- "$sum_dir"
@@ -30792,6 +30827,67 @@ fetch_geo_mirror_data() {
         printf '%s\n' "[fetch] $(tprintf gd_mirror_sha_mismatch "$file_name")" >&2
         return 1
     fi
+}
+
+# Unverified generation hint: fetch the fixed-name manifest and print
+# its upstream_tag iff it is a strict 12-digit generation. The result
+# only selects generation-suffixed asset names; it is never trusted
+# for content (the generation bundle is fully verified by
+# fetch_geo_mirror_data_once). Any failure prints nothing, rc 1.
+geo_mirror_generation_hint() {
+    local base='' _dir='' _tag='' _m_max_time=90
+    base="${ABOX_GEO_MIRROR_BASE:-${ABOX_GEO_MIRROR_BASE_DEFAULT:-}}"
+    [[ -n "$base" ]] || return 1
+    case "$base" in https://*) ;; *) return 1 ;; esac
+    if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+        abox_fetch_deadline_check "fetch_geo_mirror_data (generation hint)" || return 1
+        _m_max_time=$(abox_fetch_curl_max_time 90) || return 1
+    fi
+    _dir=$(mktemp -d /tmp/A-Box-geo-mirror-hint.XXXXXX) || return 1
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 --max-filesize 65536 -m "$_m_max_time" "${base%/}/geo-manifest.txt" -o "$_dir/geo-manifest.txt" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    if [[ -L "$_dir/geo-manifest.txt" ]]; then rm -rf -- "$_dir"; return 1; fi
+    _tag=$(sed -n 's/^upstream_tag=//p' "$_dir/geo-manifest.txt" 2>/dev/null | head -n 1)
+    rm -rf -- "$_dir"
+    [[ "$_tag" =~ ^[0-9]{12}$ ]] || return 1
+    printf '%s\n' "$_tag"
+}
+
+# Bounded-retry wrapper (propagation window, see header comment):
+# initial attempt + up to 3 retries, 5/15/30s backoff (max +50s sleep
+# per file; a second file normally succeeds at once once the first
+# has waited out propagation). Each round tries the fixed names,
+# then the generation-suffixed bundle hinted by the manifest. The
+# fetch deadline budget can cut the backoff short (fail closed, never
+# overrun). Non-retryable failures (rc 2 from the single attempt)
+# return at once. Final refusal is rc 1, as before.
+fetch_geo_mirror_data() {
+    local file_name="${1:-}" tmp_out="${2:-}"
+    local _attempt _delay _rc=1 _hint='' _remaining=''
+    local -a _delays=(5 15 30)
+    for _attempt in 1 2 3 4; do
+        fetch_geo_mirror_data_once "$file_name" "$tmp_out" && return 0
+        _rc=$?
+        (( _rc == 2 )) && return 1
+        _hint=$(geo_mirror_generation_hint) || _hint=''
+        if [[ -n "$_hint" ]]; then
+            fetch_geo_mirror_data_once "$file_name" "$tmp_out" "$_hint" && return 0
+            _rc=$?
+            (( _rc == 2 )) && return 1
+        fi
+        (( _attempt == 4 )) && break
+        _delay="${_delays[$((_attempt - 1))]}"
+        if [[ -n "${ABOX_FETCH_DEADLINE_EPOCH:-}" ]]; then
+            _remaining=$(abox_fetch_deadline_remaining 2>/dev/null) || _remaining=''
+            if [[ "$_remaining" =~ ^-?[0-9]+$ ]] && (( _remaining <= _delay )); then
+                return 1
+            fi
+        fi
+        printf '%s\n' "[fetch] $(tprintf gd_mirror_retry "$file_name" "$_delay" "$((_attempt + 1))" 4)" >&2
+        sleep "$_delay"
+    done
+    return 1
 }
 
 # GEO-F4: payload gate shared by both legs. Returns 0 iff $1 is a
@@ -100184,6 +100280,9 @@ EOF_FAKE_CURL
             printf '%s
 ' '{"tag_name":"latest","assets":[{"name":"geoip.dat","browser_download_url":"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/latest/geoip.dat","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}'
         }
+        # Mirror leg retries with 5/15/30s backoff on the bad sums
+        # this stub serves; stub sleep so the fixture stays instant.
+        sleep() { :; }
         curl() {
             local out=''
             while (($#)); do
@@ -100350,8 +100449,9 @@ PY_GEO_SIGN
                 ABOX_GEO_MIRROR_STATE_FILE="$tmp/geo-mirror-state"
                 ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
                 github_api_get() { return 1; }
+                sleep() { :; }
                 curl() {
-                    local out='' url=''
+                    local out='' url='' _name='' _n=0
                     while (($#)); do
                         case "$1" in
                             -o) out="$2"; shift 2 ;;
@@ -100359,7 +100459,25 @@ PY_GEO_SIGN
                             *) shift ;;
                         esac
                     done
-                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                    _name="$(basename "$url")"
+                    # Propagation window simulation: the fixed-name
+                    # manifest lags one generation behind the sums.
+                    # retry mode: only the first manifest fetch lags;
+                    # gen mode: it lags on every fetch, so only the
+                    # generation-suffixed bundle can verify.
+                    if [[ "${_geo_prop_mode:-}" == 'gen' && "$_name" == 'geo-manifest.txt' ]]; then
+                        cp "$tmp/geo-manifest-old.txt" "$out" 2>/dev/null || return 22
+                        return 0
+                    fi
+                    if [[ "${_geo_prop_mode:-}" == 'retry' && "$_name" == 'geo-manifest.txt' ]]; then
+                        _n=$(cat "$tmp/geo-prop-count" 2>/dev/null || printf '0')
+                        _n=$((_n + 1)); printf '%s' "$_n" > "$tmp/geo-prop-count"
+                        if (( _n == 1 )); then
+                            cp "$tmp/geo-manifest-old.txt" "$out" 2>/dev/null || return 22
+                            return 0
+                        fi
+                    fi
+                    cp "$_geo_mirror_dir/$_name" "$out" 2>/dev/null || return 22
                 }
                 fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
             )
@@ -100399,6 +100517,32 @@ PY_GEO_SIGN
             echo 'FAIL: rolled-back geo-mirror generation must be refused'; failures=$((failures + 1))
         fi
         [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        # Propagation window: mixed-generation fixed names must
+        # recover via bounded retry, and via the generation-suffixed
+        # bundle when the fixed manifest never catches up.
+        _geo_hour_ago_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_write_mirror "$_geo_hour_ago_ts"
+        cp "$_geo_mirror_dir/geo-manifest.txt" "$tmp/geo-manifest-old.txt"
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '0' > "$tmp/geo-prop-count"
+        _geo_prop_mode='retry'
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror propagation lag must recover via bounded retry'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: propagation-retry geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        cp "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.202612010000"
+        cp "$_geo_mirror_dir/SHA256SUMS.sig" "$_geo_mirror_dir/SHA256SUMS.202612010000.sig"
+        cp "$_geo_mirror_dir/geo-manifest.txt" "$_geo_mirror_dir/geo-manifest.202612010000.txt"
+        cp "$_geo_mirror_dir/geoip.dat" "$_geo_mirror_dir/geoip.202612010000.dat"
+        cp "$_geo_mirror_dir/geosite.dat" "$_geo_mirror_dir/geosite.202612010000.dat"
+        _geo_prop_mode='gen'
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror generation-suffixed bundle must recover when fixed names lag'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: generation-bundle geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        unset _geo_prop_mode _geo_hour_ago_ts
         unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
         unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
     else

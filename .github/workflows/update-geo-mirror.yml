@@ -227,38 +227,84 @@ jobs:
           verify_dir="$RUNNER_TEMP/geo-verify"
           mkdir -p "$verify_dir"
           cd "$verify_dir"
-          # Release asset CDN propagation can lag the upload; retry.
-          # All five fixed assets are read back, not just the sums:
-          # the two .dat payloads must hash-match the signed sums.
-          for attempt in 1 2 3 4 5; do
-            if curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS" -o SHA256SUMS \
-               && curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.sig" -o SHA256SUMS.sig \
-               && curl -fLsS --connect-timeout 10 --max-time 120 "$base/geo-manifest.txt" -o geo-manifest.txt \
-               && curl -fLsS --connect-timeout 10 --max-time 300 "$base/geoip.dat" -o geoip.dat \
-               && curl -fLsS --connect-timeout 10 --max-time 300 "$base/geosite.dat" -o geosite.dat \
-               && cmp -s SHA256SUMS "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS" \
-               && sha256sum -c SHA256SUMS >/dev/null; then
-              break
-            fi
-            echo "Published assets not yet visible/consistent (attempt $attempt); waiting"
-            sleep 10
-            [[ "$attempt" != 5 ]] || { echo "::error::Published geo-mirror assets never matched the built generation"; exit 1; }
-          done
-          # Generation-suffixed copies must match the fixed names.
-          curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.${GEO_UPSTREAM_TAG}" -o gen-SHA256SUMS
-          cmp -s gen-SHA256SUMS SHA256SUMS || { echo "::error::Generation SHA256SUMS copy mismatch"; exit 1; }
-          curl -fLsS --connect-timeout 10 --max-time 300 "$base/geoip.${GEO_UPSTREAM_TAG}.dat" -o gen-geoip.dat
-          cmp -s gen-geoip.dat geoip.dat || { echo "::error::Generation geoip.dat copy mismatch"; exit 1; }
-          curl -fLsS --connect-timeout 10 --max-time 300 "$base/geosite.${GEO_UPSTREAM_TAG}.dat" -o gen-geosite.dat
-          cmp -s gen-geosite.dat geosite.dat || { echo "::error::Generation geosite.dat copy mismatch"; exit 1; }
           python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' \
             "$ABOX_SIGNING_PUBKEY_B64" > /tmp/abox-verify-pub.pem
-          openssl pkeyutl -verify -pubin -inkey /tmp/abox-verify-pub.pem \
-            -rawin -in SHA256SUMS \
-            -sigfile <(base64 -d SHA256SUMS.sig) \
-            || { echo "::error::Published SHA256SUMS signature does not verify"; exit 1; }
+          # Release asset CDN propagation after a fixed-name clobber
+          # can serve a mixed generation for over a minute (measured
+          # 2026-12-04, run 47452431082: still inconsistent after 5
+          # attempts / ~55s, fully consistent minutes later). Retry
+          # the WHOLE round-trip -- fixed names, signature, and the
+          # generation-suffixed copies -- over a >=270s backoff
+          # window (15/30/45/60/60/60s between 7 attempts), printing
+          # exactly which item mismatches on every attempt. Still
+          # fail-closed: exhausting the window fails the run.
+          delays=(15 30 45 60 60 60)
+          verified=0
+          for attempt in 1 2 3 4 5 6 7; do
+            ok=1
+            for asset in SHA256SUMS SHA256SUMS.sig geo-manifest.txt geoip.dat geosite.dat; do
+              max_time=120
+              case "$asset" in *.dat) max_time=300 ;; esac
+              if ! curl -fLsS --connect-timeout 10 --max-time "$max_time" "$base/$asset" -o "$asset"; then
+                echo "attempt $attempt/7: download failed: $asset"
+                ok=0
+              fi
+            done
+            if (( ok == 1 )); then
+              if ! cmp -s SHA256SUMS "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS"; then
+                echo "attempt $attempt/7: published SHA256SUMS differs from the built generation"
+                echo "  published SHA256SUMS sha256: $(sha256sum SHA256SUMS | awk '{print $1}')"
+                echo "  built     SHA256SUMS sha256: $(sha256sum "$GITHUB_WORKSPACE/dist/geo/SHA256SUMS" | awk '{print $1}')"
+                ok=0
+              fi
+              if ! sums_out=$(sha256sum -c SHA256SUMS 2>&1); then
+                echo "attempt $attempt/7: sha256sum -c mismatch:"
+                printf '%s\n' "$sums_out" | grep -E 'FAILED|WARNING' || printf '%s\n' "$sums_out"
+                ok=0
+              fi
+              if ! openssl pkeyutl -verify -pubin -inkey /tmp/abox-verify-pub.pem \
+                   -rawin -in SHA256SUMS \
+                   -sigfile <(base64 -d SHA256SUMS.sig) >/dev/null 2>&1; then
+                echo "attempt $attempt/7: published SHA256SUMS signature does not verify (yet)"
+                ok=0
+              fi
+              # Generation-suffixed copies must match the fixed names.
+              if curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.${GEO_UPSTREAM_TAG}" -o gen-SHA256SUMS; then
+                cmp -s gen-SHA256SUMS SHA256SUMS || { echo "attempt $attempt/7: generation SHA256SUMS copy mismatch"; ok=0; }
+              else
+                echo "attempt $attempt/7: download failed: SHA256SUMS.${GEO_UPSTREAM_TAG}"
+                ok=0
+              fi
+              if curl -fLsS --connect-timeout 10 --max-time 300 "$base/geoip.${GEO_UPSTREAM_TAG}.dat" -o gen-geoip.dat; then
+                cmp -s gen-geoip.dat geoip.dat || { echo "attempt $attempt/7: generation geoip.dat copy mismatch"; ok=0; }
+              else
+                echo "attempt $attempt/7: download failed: geoip.${GEO_UPSTREAM_TAG}.dat"
+                ok=0
+              fi
+              if curl -fLsS --connect-timeout 10 --max-time 300 "$base/geosite.${GEO_UPSTREAM_TAG}.dat" -o gen-geosite.dat; then
+                cmp -s gen-geosite.dat geosite.dat || { echo "attempt $attempt/7: generation geosite.dat copy mismatch"; ok=0; }
+              else
+                echo "attempt $attempt/7: download failed: geosite.${GEO_UPSTREAM_TAG}.dat"
+                ok=0
+              fi
+            fi
+            if (( ok == 1 )); then
+              verified=1
+              break
+            fi
+            if (( attempt == 7 )); then
+              break
+            fi
+            delay="${delays[$((attempt - 1))]}"
+            echo "Published assets not yet visible/consistent (attempt $attempt/7); waiting ${delay}s"
+            sleep "$delay"
+          done
+          if (( verified != 1 )); then
+            echo "::error::Published geo-mirror assets never matched the built generation after 7 attempts over >=270s of backoff (per-attempt mismatches above)"
+            exit 1
+          fi
           sha256sum -c SHA256SUMS
-          echo "Published geo-mirror round-trip verified (signature + all asset hashes + generation copies)."
+          echo "Published geo-mirror round-trip verified on attempt $attempt/7 (signature + all asset hashes + generation copies)."
           # Prune generation copies older than the previous generation
           # (keep current + previous as the rollback pair). Only when
           # the previous generation is known; a prune failure warns

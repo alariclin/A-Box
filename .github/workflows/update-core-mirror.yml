@@ -155,7 +155,7 @@ jobs:
         run: bash scripts/verify-publish-gate.sh verified
       # F-05: Detached Ed25519 signatures for mirror metadata.
       # Signs CORE-VERSIONS and SHA256SUMS with the maintainer private key
-      # (GitHub Secret ABOX_SIGNING_PRIVKEY_B64 = base64 of raw 32-byte seed).
+      # (signing environment secret ABOX_SIGNING_PRIVKEY_B64_ENV = base64 of raw 32-byte seed).
       # Fails when the secret is absent (R6C19-02): publishing
       # unsigned manifests over signed ones is a mismatch.
       # See docs/SIGNING.md for key generation and rotation.

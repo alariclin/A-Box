@@ -4,7 +4,7 @@ name: Update Geo data mirror
 # back to when the unauthenticated GitHub API is rate-limited (403).
 # Same trust model as wallos-mirror / test-tools-mirror / core-binaries:
 # assets verified against the upstream API digest, SHA256SUMS detached-
-# signed with the F-05 Ed25519 key (ABOX_SIGNING_PRIVKEY_B64 secret),
+# signed with the F-05 Ed25519 key (ABOX_SIGNING_PRIVKEY_B64_ENV signing-environment secret),
 # payload uploaded before SHA256SUMS so a partial publish fails closed
 # against the previous manifest. Each generation is also uploaded
 # under generation-suffixed names (geoip.<tag>.dat etc.) BEFORE the

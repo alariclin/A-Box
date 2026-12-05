@@ -69,7 +69,10 @@ PY
 
 ### 3. Add the private key to GitHub Secrets
 
-Secret name: **`ABOX_SIGNING_PRIVKEY_B64`**
+Secret name: **`ABOX_SIGNING_PRIVKEY_B64_ENV`**, stored as an
+**environment secret** in the `signing` environment (deployment branch
+policy: `main` only; every signing job declares `environment: signing`,
+so non-`main` runs cannot read the key).
 Value: base64 of the **raw 32-byte private seed**, i.e.:
 
 ```bash
@@ -87,13 +90,14 @@ The CI signing step (`Sign mirror metadata (F-05)` in
 `update-mirrors.yml`) reconstructs the PEM from
 this secret, signs with `openssl pkeyutl -sign -rawin`, and uploads
 `<file>.sig` next to each metadata file. The step fails closed when the
-secret is absent: a missing `ABOX_SIGNING_PRIVKEY_B64` makes the signing
+secret is absent: a missing `ABOX_SIGNING_PRIVKEY_B64_ENV` environment
+secret makes the signing
 step exit 1 (`update-core-mirror.yml`, R6C19-02; Wallos manifests in
 `update-mirrors.yml`, R6C19-03), and the pre-publish gate refuses to upload
 manifests whose `.sig` files are missing — so unsigned metadata is never
 published over signed metadata. Forks or CI runs without the key therefore
 fail at signing instead of publishing unsigned manifests; to publish, they
-must provision their own secret under the same name. The single exception
+must provision their own `signing` environment secret under the same name. The single exception
 is the scheduled (non-manual) test-tools refresh in `update-mirrors.yml`,
 which logs a notice and skips signing; a manual (`workflow_dispatch`)
 test-tools refresh fails closed like the rest.
@@ -110,7 +114,8 @@ hatch only.)
 ## Rotation
 
 1. Add the new public key to `ABOX_SIGNING_PUBKEYS` (keep the old one).
-2. Switch CI to the new private key (`ABOX_SIGNING_PRIVKEY_B64`).
+2. Switch CI to the new private key (`ABOX_SIGNING_PRIVKEY_B64_ENV`
+   environment secret in the `signing` environment).
 3. After one release cycle, remove the old public key.
 
 ## Emergency revocation
@@ -121,7 +126,7 @@ hatch only.)
 2. Generate a new keypair; add the new public key to `ABOX_SIGNING_PUBKEYS`
    (keep the revoked one listed in `ABOX_REVOKED_PUBKEY_FPS`).
 3. CI re-signs all Release metadata with the new private key
-   (`ABOX_SIGNING_PRIVKEY_B64` secret must be updated first).
+   (`ABOX_SIGNING_PRIVKEY_B64_ENV` environment secret must be updated first).
 4. Ship the updated install.sh; clients reject anything signed by the
    revoked key even if the signature is otherwise valid.
 

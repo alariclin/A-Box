@@ -307,7 +307,7 @@ jobs:
 
           # F-05: Detached Ed25519 signatures for wallos-manifest.txt and
           # SHA256SUMS (same pattern as update-core-mirror.yml F-05).
-          # Uses ABOX_SIGNING_PRIVKEY_B64 secret; fails if absent
+          # Uses ABOX_SIGNING_PRIVKEY_B64_ENV signing-environment secret; fails if absent
           # (R6C19-03): skipping let the publish step upload a
           # new SHA256SUMS with the old .sig left behind.
           # See docs/SIGNING.md.

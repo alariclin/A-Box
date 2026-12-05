@@ -2671,6 +2671,9 @@ EOF_FAKE_CURL
             printf '%s
 ' '{"tag_name":"latest","assets":[{"name":"geoip.dat","browser_download_url":"https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/latest/geoip.dat","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}'
         }
+        # Mirror leg retries with 5/15/30s backoff on the bad sums
+        # this stub serves; stub sleep so the fixture stays instant.
+        sleep() { :; }
         curl() {
             local out=''
             while (($#)); do
@@ -2837,8 +2840,9 @@ PY_GEO_SIGN
                 ABOX_GEO_MIRROR_STATE_FILE="$tmp/geo-mirror-state"
                 ABOX_GEO_MIRROR_BASE='https://mirror.invalid/geo-mirror'
                 github_api_get() { return 1; }
+                sleep() { :; }
                 curl() {
-                    local out='' url=''
+                    local out='' url='' _name='' _n=0
                     while (($#)); do
                         case "$1" in
                             -o) out="$2"; shift 2 ;;
@@ -2846,7 +2850,25 @@ PY_GEO_SIGN
                             *) shift ;;
                         esac
                     done
-                    cp "$_geo_mirror_dir/$(basename "$url")" "$out" 2>/dev/null || return 22
+                    _name="$(basename "$url")"
+                    # Propagation window simulation: the fixed-name
+                    # manifest lags one generation behind the sums.
+                    # retry mode: only the first manifest fetch lags;
+                    # gen mode: it lags on every fetch, so only the
+                    # generation-suffixed bundle can verify.
+                    if [[ "${_geo_prop_mode:-}" == 'gen' && "$_name" == 'geo-manifest.txt' ]]; then
+                        cp "$tmp/geo-manifest-old.txt" "$out" 2>/dev/null || return 22
+                        return 0
+                    fi
+                    if [[ "${_geo_prop_mode:-}" == 'retry' && "$_name" == 'geo-manifest.txt' ]]; then
+                        _n=$(cat "$tmp/geo-prop-count" 2>/dev/null || printf '0')
+                        _n=$((_n + 1)); printf '%s' "$_n" > "$tmp/geo-prop-count"
+                        if (( _n == 1 )); then
+                            cp "$tmp/geo-manifest-old.txt" "$out" 2>/dev/null || return 22
+                            return 0
+                        fi
+                    fi
+                    cp "$_geo_mirror_dir/$_name" "$out" 2>/dev/null || return 22
                 }
                 fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$1" >/dev/null 2>&1
             )
@@ -2886,6 +2908,32 @@ PY_GEO_SIGN
             echo 'FAIL: rolled-back geo-mirror generation must be refused'; failures=$((failures + 1))
         fi
         [[ "$(cat "$geo_mirror_out" 2>/dev/null)" == 'OLD-GEO-CONTENT' ]] || { echo 'FAIL: rolled-back geo-mirror replaced the old file'; failures=$((failures + 1)); }
+        # Propagation window: mixed-generation fixed names must
+        # recover via bounded retry, and via the generation-suffixed
+        # bundle when the fixed manifest never catches up.
+        _geo_hour_ago_ts=$(python3 -I -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+        _geo_write_mirror "$_geo_hour_ago_ts"
+        cp "$_geo_mirror_dir/geo-manifest.txt" "$tmp/geo-manifest-old.txt"
+        _geo_write_mirror "$_geo_fresh_ts"
+        printf '0' > "$tmp/geo-prop-count"
+        _geo_prop_mode='retry'
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror propagation lag must recover via bounded retry'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: propagation-retry geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        cp "$_geo_mirror_dir/SHA256SUMS" "$_geo_mirror_dir/SHA256SUMS.202612010000"
+        cp "$_geo_mirror_dir/SHA256SUMS.sig" "$_geo_mirror_dir/SHA256SUMS.202612010000.sig"
+        cp "$_geo_mirror_dir/geo-manifest.txt" "$_geo_mirror_dir/geo-manifest.202612010000.txt"
+        cp "$_geo_mirror_dir/geoip.dat" "$_geo_mirror_dir/geoip.202612010000.dat"
+        cp "$_geo_mirror_dir/geosite.dat" "$_geo_mirror_dir/geosite.202612010000.dat"
+        _geo_prop_mode='gen'
+        printf '%s' 'OLD-GEO-CONTENT' > "$geo_mirror_out"
+        if ! _geo_mirror_fetch "$geo_mirror_out"; then
+            echo 'FAIL: geo-mirror generation-suffixed bundle must recover when fixed names lag'; failures=$((failures + 1))
+        fi
+        [[ "$(stat -c %s "$geo_mirror_out" 2>/dev/null || echo 0)" == '600000' ]] || { echo 'FAIL: generation-bundle geo-mirror payload was not committed'; failures=$((failures + 1)); }
+        unset _geo_prop_mode _geo_hour_ago_ts
         unset _geo_mirror_dir _geo_test_pub _geo_fresh_ts _geo_stale_ts geo_mirror_out
         unset -f _geo_write_mirror _geo_mirror_fetch _geo_sign_mirror
     else

@@ -8292,6 +8292,12 @@ tr_msg() {
         ru:gd_mirror_rollback) echo 'Поколение geo-зеркала откатилось (поколение манифеста %s ниже уже принятого на этом хосте); откаченное зеркало отклонено.' ;;
         fa:gd_mirror_rollback) echo 'نسل آینه geo به عقب برگشته است (نسل مانیفست %s پایین‌تر از نسل پذیرفته‌شده در این میزبان است)؛ آینه برگشتی رد می‌شود.' ;;
         ja:gd_mirror_rollback) echo 'geo ミラーの上流世代が巻き戻っています（マニフェスト世代 %s はこのホストで受入済みの世代より古い）。巻き戻ったミラーを拒否します。' ;;
+        zh:gd_mirror_retry) echo 'geo 镜像 %s 校验未通过（可能为发布传播延迟）；%s 秒后重试（第 %s/%s 次尝试）。' ;;
+        zh-tw:gd_mirror_retry) echo 'geo 鏡像 %s 校驗未通過（可能為發布傳播延遲）；%s 秒後重試（第 %s/%s 次嘗試）。' ;;
+        en:gd_mirror_retry) echo 'geo mirror %s did not verify (possible publish propagation lag); retrying in %s seconds (attempt %s/%s).' ;;
+        ru:gd_mirror_retry) echo 'Проверка geo-зеркала %s не удалась (возможна задержка распространения публикации); повтор через %s с (попытка %s/%s).' ;;
+        fa:gd_mirror_retry) echo 'بررسی آینه geo ‏%s ناموفق بود (احتمال تأخیر انتشار)؛ تلاش مجدد پس از %s ثانیه (تلاش %s/%s).' ;;
+        ja:gd_mirror_retry) echo 'geo ミラー %s の検証に失敗しました（公開伝播の遅延の可能性）。%s 秒後に再試行します（試行 %s/%s）。' ;;
         zh:sfr_nft_unsupported) echo '检测到原生 nftables 规则；A-Box 无法安全持久化或回滚它们。未更改任何防火墙规则。' ;;
         zh-tw:sfr_nft_unsupported) echo '檢測到原生 nftables 規則；A-Box 無法安全持久化或回滾它們。未更改任何防火牆規則。' ;;
         en:sfr_nft_unsupported) echo 'Native nftables rules detected; A-Box cannot safely persist or roll them back. No firewall rules were changed.' ;;

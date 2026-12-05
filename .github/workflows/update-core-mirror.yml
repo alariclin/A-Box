@@ -120,6 +120,7 @@ jobs:
     name: Publish verified assets to Release (no binary execution)
     needs: verify-publish
     runs-on: ubuntu-latest
+    environment: signing
     timeout-minutes: 30
     permissions:
       contents: write
@@ -160,7 +161,7 @@ jobs:
       # See docs/SIGNING.md for key generation and rotation.
       - name: Sign mirror metadata (F-05)
         env:
-          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: |
           set -euo pipefail
           # R6C19-02: a missing key must FAIL, not skip. Skipping

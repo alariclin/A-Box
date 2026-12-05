@@ -47,11 +47,12 @@ jobs:
   sign:
     name: Sign and publish CORE-VERSIONS.sig + SHA256SUMS.sig
     runs-on: ubuntu-latest
+    environment: signing
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
+      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
       # Must match the release-2026 entry in install.sh ABOX_SIGNING_PUBKEYS.
       ABOX_SIGNING_PUBKEY_B64: 7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=
       # Must match install.sh ABOX_SIGNING_MIN_TIMESTAMP_UTC.

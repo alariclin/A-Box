@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    environment: signing
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -136,7 +137,7 @@ jobs:
         shell: bash
         env:
           # Step-scoped: fetch/publish/verify steps never see the key.
-          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: |
           set -Eeuo pipefail
           cd "$GITHUB_WORKSPACE/dist/geo"

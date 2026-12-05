@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    environment: signing
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -46,7 +47,7 @@ jobs:
       # Absent in forks: Wallos signing fails closed (refuses to publish
       # unsigned manifests); test-tools signing fails on manual dispatch
       # and skips with a notice only on scheduled runs.
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64 }}
+      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime

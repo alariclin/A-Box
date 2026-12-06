@@ -269,13 +269,32 @@ check_rc "P2-5 a plaintext geo mirror base is refused (rc 1)" 1 "$rc"
 check "P2-5 the plaintext geo mirror message is translated (Japanese)" grep -q '平文' "$T/gd-err2.txt"
 unset ABOX_GEO_MIRROR_BASE
 export ABOX_GEO_MIRROR_BASE='https://mirror.example.com'
+# F-1 manifest gate: the signed sums must carry exactly one record
+# each for geoip.dat, geosite.dat and geo-manifest.txt, and the
+# manifest's per-asset hashes must agree with the sums. The stub
+# therefore generates the manifest from the scenario's GEO_SUMS_SHA
+# and hashes it into the sums it serves, so every scenario below
+# passes the manifest gate and reaches the assertion it names.
+# Fresh retrieved_at + a current 12-digit generation tag keep the
+# freshness/rollback gates green (and exercise the generation-hint
+# retry bundle, which the target-path-keyed stub serves identically).
+export GEO_MANIFEST_TAG="$(date -u +%Y%m%d%H%M)"
+export GEO_MANIFEST_RETRIEVED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export GEO_SITE_SHA='1111111111111111111111111111111111111111111111111111111111111111'
+geo_manifest_content() {
+    printf 'upstream_repo=Loyalsoldier/v2ray-rules-dat\nupstream_tag=%s\nretrieved_at_utc=%s\ngeoip.dat.sha256=%s\ngeosite.dat.sha256=%s\n' \
+        "$GEO_MANIFEST_TAG" "$GEO_MANIFEST_RETRIEVED" "$GEO_SUMS_SHA" "$GEO_SITE_SHA"
+}
 curl() {
-    local _o='' _u='' _prev=''
+    local _o='' _u='' _prev='' _mh=''
     for _a in "$@"; do [[ "$_prev" == -o ]] && _o="$_a"; _prev="$_a"; done
     _u="${@: -1}"
     case "$_u" in
-        *SHA256SUMS) printf '%s  geoip.dat\n' "$GEO_SUMS_SHA" > "$_o" ;;
+        *SHA256SUMS)
+            _mh=$(geo_manifest_content | sha256sum | awk '{print $1}')
+            printf '%s  geoip.dat\n%s  geosite.dat\n%s  geo-manifest.txt\n' "$GEO_SUMS_SHA" "$GEO_SITE_SHA" "$_mh" > "$_o" ;;
         *.sig) printf 'AAAA\n' > "$_o" ;;
+        *geo-manifest.txt) geo_manifest_content > "$_o" ;;
         *releases/download/*) cp "$T/geo-small.bin" "$_o" ;;
         *) cp "$GEO_MIRROR_ASSET" "$_o" ;;
     esac
@@ -309,9 +328,9 @@ check "P2-5 the recovered message is routed through tprintf gd_mirror_recovered"
 check "P2-5 the started message is routed through tprintf gd_started" grep -q 'tprintf:gd_started' "$MSGLOG"
 check "P2-5 the finished message is routed through tprintf gd_finished" grep -q 'tprintf:gd_finished' "$MSGLOG"
 check "P2-5 the recovered file is the big payload" test "$(wc -c < "$T/geo-out2.dat" | tr -d ' ')" = 600000
-unset -f curl github_api_get abox_run_wait
+unset -f curl github_api_get abox_run_wait geo_manifest_content
 eval "$_orig_verify_detached2"
-unset ABOX_GEO_MIRROR_BASE ABOX_GEO_MIRROR_RELEASE GEO_SUMS_SHA GEO_MIRROR_ASSET ABOX_LANG
+unset ABOX_GEO_MIRROR_BASE ABOX_GEO_MIRROR_RELEASE GEO_SUMS_SHA GEO_MIRROR_ASSET GEO_SITE_SHA GEO_MANIFEST_TAG GEO_MANIFEST_RETRIEVED ABOX_LANG
 
 echo "=== static: the old English literals are gone from src/05-firewall.sh ==="
 check_not_str "P2-3-static 'expired during' is gone" "$REPO_ROOT/src/05-firewall.sh" 'expired during'

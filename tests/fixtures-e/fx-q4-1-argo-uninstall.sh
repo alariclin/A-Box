@@ -5,7 +5,9 @@
 # stubbed surroundings and proves the runtime behaviour:
 #   S1: managed units + rewrite succeeds -> prune called EXACTLY
 #       ONCE, AFTER the live-config rewrite (install_file_atomically).
-#   S2: zero managed units -> prune NOT called, rewrite NOT run.
+#   S2: zero managed units -> rewrite NOT run, config untouched;
+#       prune still called exactly once (A08-10: unconditional, it
+#       only removes registries of inbounds confirmed absent).
 #   S3a: first-loop gate failure (unit cannot be confirmed stopped)
 #       -> rc 1, prune NOT called, rewrite NOT run.
 #   S3b: argo_remove_unit failure (after the rewrite) -> rc 1, prune
@@ -87,6 +89,19 @@ trap cleanup EXIT
 fx_extract_func "$INSTALL_SH" 'argo_uninstall' "$TMP/funcs.sh" || exit 1
 fx_extract_func "$INSTALL_SH" '_argo_uninstall_restore_cfg' "$TMP/funcs-restore.sh" || exit 1
 cat "$TMP/funcs-restore.sh" >> "$TMP/funcs.sh"
+# A08-07/A08-08: argo_uninstall now takes the REAL cf state lock and
+# gates the ws-inbound rewrite on the state uuid matching the live
+# config uuid. Extract those helpers verbatim too (no stubs: the
+# lock and the ownership gate are part of what is under test).
+for _fn in _cf_state_dir_prepare _cf_state_lock_file _cf_lock_acquire _cf_lock_release _argo_state_get _argo_refresh_log_path; do
+    fx_extract_func "$INSTALL_SH" "$_fn" "$TMP/fn-$_fn.sh" || exit 1
+    cat "$TMP/fn-$_fn.sh" >> "$TMP/funcs.sh"
+done
+# _argo_config_uuid's definition line carries a trailing comment and
+# so does the next function's, which fx_extract_func's end anchor
+# sails past; bound the extraction explicitly instead.
+fx_extract_until "$INSTALL_SH" '^_argo_config_uuid\(\) \{' '^_argo_refresh_verify_unit\(\) \{' "$TMP/fn-_argo_config_uuid.sh" || exit 1
+cat "$TMP/fn-_argo_config_uuid.sh" >> "$TMP/funcs.sh"
 fx_extract_i18n "$TMP/i18n.sh" || exit 1
 fx_extract_colors "$TMP/colors.sh" || exit 1
 # shellcheck source=/dev/null
@@ -150,14 +165,22 @@ if [[ -e "$CFG" ]]; then
     _cfg_had_real=1
 fi
 _cfg_owned=1
+# A08-08: the ws inbounds are only rewritten when the state uuid
+# matches the uuid in BOTH inbounds' ws paths and user entries, so
+# the test config and the state file carry the same fixture uuid.
+ARGO_FIXTURE_UUID='11111111-2222-4333-8444-555555555555'
 write_test_cfg() {
-    cat > "$CFG" <<'EOF_CFG'
-{"inbounds":[{"tag":"vmess-ws-in","type":"vmess"},{"tag":"vless-ws-in","type":"vless"},{"tag":"other","type":"socks"}],"route":{"rules":[]}}
+    cat > "$CFG" <<EOF_CFG
+{"inbounds":[{"tag":"vmess-ws-in","type":"vmess","users":[{"uuid":"$ARGO_FIXTURE_UUID"}],"transport":{"type":"ws","path":"/$ARGO_FIXTURE_UUID-vmess"}},{"tag":"vless-ws-in","type":"vless","users":[{"uuid":"$ARGO_FIXTURE_UUID"}],"transport":{"type":"ws","path":"/$ARGO_FIXTURE_UUID-vless"}},{"tag":"other","type":"socks"}],"route":{"rules":[]}}
 EOF_CFG
     chmod 600 "$CFG"
 }
 export ABOX_LANG='en' INIT_SYS='systemd'
 export ARGO_STATE_FILE="$TMP/argo-state"
+# A08-07: redirect the cf state lock into $TMP (the lock file lives
+# next to ABOX_CF_VERSION_FILE) and start with no lock held.
+export ABOX_CF_VERSION_FILE="$TMP/.abox-cloudflared-version"
+_CF_STATE_LOCK_FD=''
 
 # ---- scenario runner: $1 = name; env vars steer the stubs ----
 # Runs argo_uninstall in a subshell with 'y' on stdin; the rc is
@@ -170,7 +193,8 @@ run_scenario() {
     : > "$CALLS"; : > "$MSGLOG"
     write_test_cfg
     cp -a -- "$CFG" "$TMP/snap-$name" || { printf 'FAIL: could not snapshot the pre-rewrite config for %s\n' "$name" >&2; exit 1; }
-    rm -f -- "$ARGO_STATE_FILE"
+    printf 'uuid=%s\n' "$ARGO_FIXTURE_UUID" > "$ARGO_STATE_FILE"
+    chmod 600 "$ARGO_STATE_FILE"
     ( printf 'y\n' | argo_uninstall >/dev/null 2>&1; echo $? > "$TMP/rc-$name" )
 }
 rc_of() { cat "$TMP/rc-$1"; }
@@ -205,7 +229,11 @@ if grep -q 'Argo uninstalled\.' "$MSGLOG"; then ok "Q4-1(S1): success message pr
 # ================= S2: zero managed units =================
 MANAGED_UNITS='' STOPPED_FAIL_UNITS='' REMOVE_RC=0 PRUNE_RC=0 run_scenario S2
 if [[ "$(rc_of S2)" == 0 ]]; then ok "Q4-1(S2): uninstall completes with zero managed units (rc 0)"; else bad "Q4-1(S2): expected rc 0, got $(rc_of S2) msg=[$(cat "$MSGLOG")]"; fi
-if [[ "$(prune_count)" == 0 ]]; then ok "Q4-1(S2): prune NOT called with zero managed units"; else bad "Q4-1(S2): prune called $(prune_count) times with zero managed units"; fi
+# A08-10: the prune is unconditional now (a retry with zero targets
+# must not skip it); it only removes registries for inbounds
+# confirmed absent from the live config, so with the config
+# untouched below the ws registries survive inside the prune.
+if [[ "$(prune_count)" == 1 ]]; then ok "Q4-1(S2): prune called exactly once with zero managed units (A08-10 unconditional)"; else bad "Q4-1(S2): prune called $(prune_count) times with zero managed units, want 1"; fi
 if [[ -z "$(event_index 'rewrite-cfg-ok')" ]]; then ok "Q4-1(S2): config rewrite NOT run with zero managed units"; else bad "Q4-1(S2): rewrite ran with zero managed units"; fi
 if grep -q 'vmess-ws-in' "$CFG"; then ok "Q4-1(S2): shared config left untouched"; else bad "Q4-1(S2): shared config was rewritten with zero managed units"; fi
 

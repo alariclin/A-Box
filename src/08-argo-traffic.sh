@@ -4701,6 +4701,9 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -5654,6 +5657,9 @@ EOF_SVC
     # prune failure must not fail the deploy.
     _prune_standalone_links xray || true
     commit_deployment_transaction
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.

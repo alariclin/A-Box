@@ -2211,6 +2211,9 @@ vless_enc_enable() {
         fi
         return 1
     }
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -2327,6 +2330,9 @@ vless_enc_disable() {
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # CD-12 (20261203): a failed subscription refresh must refuse the
     # disable too -- the subscription still advertises the deleted ENC
     # inbounds, so reporting success would leave a live inconsistency
@@ -7533,6 +7539,9 @@ deploy_xray_trojan_landing() {
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving

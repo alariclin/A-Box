@@ -37,6 +37,7 @@ CFG='/etc/sing-box/config.json'
 SINGBOX='/usr/local/bin/sing-box'
 _cfg_real_bak="$TMP/cfg-real.bak"; _cfg_had_real=0
 _cfg_owned=0
+_cfg_dir_created=0
 _singbox_created=0
 FAILURES=0
 ok() { printf 'PASS: %s\n' "$*"; }
@@ -81,6 +82,11 @@ cleanup() {
         fi
     fi
     if (( _singbox_created )); then rm -f -- "$SINGBOX"; fi
+    # Remove the config dir only if this fixture created it (rmdir
+    # refuses a non-empty dir, so a restored real config is safe);
+    # leaking it makes fx-m3b1-batch1 refuse its own fx_rm cleanup
+    # as a pre-existing path on the next full run.
+    if (( _cfg_dir_created )); then rmdir -- /etc/sing-box 2>/dev/null || true; fi
     rm -rf -- "$TMP"
 }
 trap cleanup EXIT
@@ -156,6 +162,7 @@ systemctl() { printf 'CALL|systemctl %s\n' "$*" >> "$CALLS"; return 0; }
 { printf '%s\n' '#!/usr/bin/env bash' 'exit 0'; } > "$SINGBOX"
 chmod 755 "$SINGBOX"
 _singbox_created=1
+[[ -d /etc/sing-box ]] || _cfg_dir_created=1
 mkdir -p /etc/sing-box
 # FU2-Q5-1: the real config is backed up FIRST, and only once the
 # backup has succeeded does the fixture take ownership of $CFG (and

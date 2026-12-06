@@ -23421,6 +23421,9 @@ _fw_restore_leg() {
     # about OUR clamp.
     local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
 
+    # N04: every early exit before live rules are touched removes
+    # $backup (14 sites); the clamp-residual and final rollback
+    # returns deliberately keep it as the manual-recovery copy.
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
@@ -23431,13 +23434,13 @@ _fw_restore_leg() {
         /^\*/ { f=($0 ~ /^\*filter[ \t]*$/); next }
         /^COMMIT[ \t]*$/ { f=0; next }
         f && $1 == ":INPUT" { print $2 }
-    ' "$backup") || return 1
+    ' "$backup") || { rm -f -- "$backup"; return 1; }
 
     case "$final_policy" in
         ACCEPT|DROP) ;;
 
         *) echo "A-Box firewall restore: $cmd INPUT policy unknown; refusing to delete." >&2
-           return 1 ;;
+           rm -f -- "$backup"; return 1 ;;
     esac
 
     # REG-01 (20261203): keep the live policy in its own variable. The
@@ -23448,7 +23451,7 @@ _fw_restore_leg() {
     _live_policy="$final_policy"
 
     if snapshot_valid "$snapshot"; then
-        src=$(cat -- "$snapshot") || return 1
+        src=$(cat -- "$snapshot") || { rm -f -- "$backup"; return 1; }
 
         local snapshot_policy
 
@@ -23468,6 +23471,7 @@ _fw_restore_leg() {
             }
         ') || {
             echo "A-Box firewall restore: invalid snapshot INPUT policy; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         }
 
@@ -23479,10 +23483,10 @@ _fw_restore_leg() {
         case "$final_policy" in
             ACCEPT|DROP) ;;
             *) echo "A-Box firewall restore: invalid INPUT policy; refusing to delete." >&2
-               return 1 ;;
+               rm -f -- "$backup"; return 1 ;;
         esac
 
-        tmp=$(mktemp /run/A-Box-firewall-restore-clamped.XXXXXX) || return 1
+        tmp=$(mktemp /run/A-Box-firewall-restore-clamped.XXXXXX) || { rm -f -- "$backup"; return 1; }
         if ! printf '%s\n' "$src" | awk '
             /^\*/ { f=($0 ~ /^\*filter[ \t]*$/) }
             /^COMMIT[ \t]*$/ { f=0 }
@@ -23490,11 +23494,13 @@ _fw_restore_leg() {
             { print }
         ' > "$tmp"; then
             rm -f -- "$tmp"
+            rm -f -- "$backup"
             return 1
         fi
 
         snapshot_test_valid "$tmp" "$restore_cmd" || {
             rm -f -- "$tmp"
+            rm -f -- "$backup"
             return 1
         }
     else
@@ -23513,10 +23519,12 @@ _fw_restore_leg() {
         # whenever snapshot_valid fails, whatever the file's size.
         _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
             echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         }
         if [[ "$_leg_input" == *'A-Box-'* ]]; then
             echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box rules exist; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         fi
         _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
@@ -23544,11 +23552,13 @@ _fw_restore_leg() {
                 _leg_nat=''
             else
                 echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
+                rm -f -- "$backup"
                 return 1
             fi
         }
         if [[ "$_leg_nat" == *'A-Box-'* ]]; then
             echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box NAT rules exist; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         fi
     fi
@@ -23556,6 +23566,7 @@ _fw_restore_leg() {
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd clamp failed; refusing to delete." >&2
         if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+        rm -f -- "$backup"
         return 1
     fi
 
@@ -23589,6 +23600,7 @@ _fw_restore_leg() {
         # restoring it here would install the snapshot policy (e.g.
         # DROP) instead of the live one (e.g. ACCEPT).
         _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required." >&2
+        rm -f -- "$backup"
         return 1
     fi
 
@@ -23632,6 +23644,7 @@ _fw_restore_leg() {
             grep -qE -- "$_clamp_re" <<< "$_clamp_left"; _clamp_grep_rc=$?
             if (( _clamp_grep_rc == 0 )); then
                 echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
+                if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
                 return 1
             elif (( _clamp_grep_rc == 1 )); then
                 if [[ -n "$tmp" ]]; then

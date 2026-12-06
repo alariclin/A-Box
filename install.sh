@@ -46332,7 +46332,17 @@ argo_temp_cleanup_on_failure() {
     [[ "$_keep_vmess" == 0 ]] && _del+=(vmess-ws-in)
     [[ "$_keep_vless" == 0 ]] && _del+=(vless-ws-in)
     if (( ${#_del[@]} > 0 )); then
-        _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null || msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        if _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null; then
+            # N07: the deleted ws inbounds may have users.d registries
+            # (adopted while Argo was live); prune stale ones now that
+            # the removal committed, same as argo_uninstall. The prune
+            # re-reads live state under its own lock and keeps live /
+            # snapshot-carrying registries; .lock files are never
+            # unlinked (flock inode design). Best-effort: warn only.
+            users_reg_prune_stale_after_deploy sing-box || msg "${YELLOW}[!] Argo temp cleanup: stale user registry prune failed; registries of removed WS inbounds may linger until the next user-management visit.${NC}" >&2
+        else
+            msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        fi
     fi
     return 0
 }

@@ -65305,7 +65305,17 @@ user_guard_tick() {
     # the tick (return 1 with a diagnostic), like the fd 8 main-lock
     # open failure below. The old `|| return 0` reported success
     # while skipping the whole round of quota/expiry/window checks.
-    exec 9>>/run/A-Box-user-guard.lock || { msg "${RED}A-Box: cannot open user guard lock /run/A-Box-user-guard.lock.${NC}" >&2; return 1; }
+    # HARD-02 (audit-20261206): refuse a symlink / non-regular lock
+    # path before opening, same rule as open_runtime_flock_fd. A
+    # pre-planted symlink would redirect the flock to an arbitrary
+    # file, and a FIFO would block the >> open forever. /run is
+    # root-only, so this is defence in depth, not a vuln fix.
+    local _ug_guard_lock='/run/A-Box-user-guard.lock'
+    local _ug_main_lock="${LOCK_FILE:-/run/A-Box.lock}" _ug_fb_rc=0
+    if [[ -e "$_ug_guard_lock" || -L "$_ug_guard_lock" ]]; then
+        [[ -f "$_ug_guard_lock" && ! -L "$_ug_guard_lock" ]] || { msg "${RED}A-Box: user guard lock $_ug_guard_lock is not a regular file; refusing to follow it.${NC}" >&2; return 1; }
+    fi
+    exec 9>>"$_ug_guard_lock" || { msg "${RED}A-Box: cannot open user guard lock $_ug_guard_lock.${NC}" >&2; return 1; }
     flock -n 9; _flock_rc=$?
     if (( _flock_rc != 0 )); then
         # rc 1 is contention: another tick holds the lock, skip silently.
@@ -65315,6 +65325,21 @@ user_guard_tick() {
         (( _flock_rc == 1 )) || { msg "${RED}A-Box: flock failed (rc=$_flock_rc), not contention.${NC}" >&2; return 1; }
         return 0
     fi
+    # HARD-02: an interactive session on a flock-less / BusyBox-flock
+    # system holds the fallback directory lock instead of the main
+    # flock, so the fd 8 flock below would succeed and race its
+    # users_sync. Reuse the tri-state probe: 0 = live holder (skip
+    # this round silently, like flock contention), 1 = no live
+    # holder (proceed), 2 = unknown (fail closed with a diagnostic,
+    # never silent success). A stale residue dir (rc 1) does not
+    # block the tick; reclaiming it stays a manual action.
+    LOCK_FALLBACK_DIR="${LOCK_FALLBACK_DIR:-/run/A-Box.lock.d}"
+    fallback_runtime_lock_held || _ug_fb_rc=$?
+    case "$_ug_fb_rc" in
+        0) return 0 ;;
+        1) : ;;
+        *) msg "${RED}A-Box: fallback runtime lock state unknown; skipping this user guard tick.${NC}" >&2; return 1 ;;
+    esac
     # The tick entry point bypasses enter_runtime, so detect the
     # init system here: service-state helpers key off INIT_SYS and
     # would otherwise report every service as down (no stats would
@@ -65330,7 +65355,12 @@ user_guard_tick() {
         # flock error must not masquerade as success, or the quota
         # enforcement after this point would be silently disabled
         # (R10C12-01).
-        exec 8>>"${LOCK_FILE:-/run/A-Box.lock}" || { msg "${RED}A-Box: cannot open main runtime lock ${LOCK_FILE:-/run/A-Box.lock}.${NC}" >&2; return 1; }
+        # HARD-02: same symlink / non-regular refusal as the guard
+        # lock above (open_runtime_flock_fd rule) before the open.
+        if [[ -e "$_ug_main_lock" || -L "$_ug_main_lock" ]]; then
+            [[ -f "$_ug_main_lock" && ! -L "$_ug_main_lock" ]] || { msg "${RED}A-Box: main runtime lock $_ug_main_lock is not a regular file; refusing to follow it.${NC}" >&2; return 1; }
+        fi
+        exec 8>>"$_ug_main_lock" || { msg "${RED}A-Box: cannot open main runtime lock $_ug_main_lock.${NC}" >&2; return 1; }
         flock -n 8; _flock_rc=$?
         if (( _flock_rc != 0 )); then
             (( _flock_rc == 1 )) || { msg "${RED}A-Box: flock failed (rc=$_flock_rc), not contention.${NC}" >&2; return 1; }

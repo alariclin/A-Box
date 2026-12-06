@@ -29,7 +29,7 @@ _trap_cleanup() { command rm -rf -- "$T"; true; }
 trap '_trap_cleanup' EXIT
 
 # ---- extract the REAL functions from the built install.sh ----
-for _fn in _tx_family_unit_path _tx_archive_has_member _tx_family_unit_matches_backup _tx_family_config_matches_backup _tx_family_config_path _tx_family_config_archive_member _tx_resume_cleanup_only _tx_reverify_pinned_archive backup_checksum_verify backup_auth_verify backup_auth_verify_with_key_file backup_sidecar_safe backup_hmac_sha256; do
+for _fn in _tx_family_unit_path _tx_archive_has_member _tx_family_unit_matches_backup _tx_family_config_matches_backup _tx_family_config_path _tx_family_config_archive_member _tx_resume_cleanup_only _tx_restore_retired_xray_latest _tx_reverify_pinned_archive backup_checksum_verify backup_auth_verify backup_auth_verify_with_key_file backup_sidecar_safe backup_hmac_sha256; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"
@@ -98,6 +98,7 @@ source "$T/fn-_tx_family_config_matches_backup.sh"
 source "$T/fn-_tx_family_config_path.sh"
 source "$T/fn-_tx_family_config_archive_member.sh"
 source "$T/fn-_tx_resume_cleanup_only.sh"
+source "$T/fn-_tx_restore_retired_xray_latest.sh"
 source "$T/i18n.sh"
 source "$T/colors.sh"
 export ABOX_LANG=en

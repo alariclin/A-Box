@@ -2485,16 +2485,6 @@ xray_api_add_inbound() {
     return 0
 }
 
-# Low-level: remove an inbound from the running Xray by tag via gRPC API.
-# $1 = inbound tag. The built-in "api" tag is protected and always refused.
-xray_api_remove_inbound() {
-    local tag="$1"
-    [[ -n "$tag" && "$tag" != 'api' ]] || return 1
-    [[ -x /usr/local/bin/xray ]] || return 1
-    /usr/local/bin/xray api rmi --server="$XRAY_API_SERVER" "$tag" >/dev/null 2>&1
-}
-
-
 # Ensure an Xray-family config carries the stats/policy blocks and the
 # loopback API inbound that per-user accounting (fix47) relies on.
 # Idempotent. Used when the multi-user manager first touches a config

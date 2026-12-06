@@ -2146,7 +2146,7 @@ N11EOF
     grep -Fq '[[ "$digest" == sha256:* && "${digest#sha256:}" =~ ^[A-Fa-f0-9]{64}$ ]]' "$source_body_file" || { echo 'FAIL: fetch helper must prevalidate GitHub digest before mirror retry'; failures=$((failures + 1)); }
     ( ABOX_ASSUME_YES_OTA=1 confirm_ota_script_hash 0000000000000000000000000000000000000000000000000000000000000000 https://example.com/script.sh ) >/dev/null 2>&1 && { echo 'FAIL: ABOX_ASSUME_YES_OTA must be rejected without allowlist'; failures=$((failures + 1)); }
     # N-05: assert the REAL env -i call site (not a self-matching pattern).
-    grep -Fq "env -i \\" "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
+    grep -Fq 'env -i PATH="$PATH"' "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
 
     [[ "$(normalize_port_spec 020000-025000)" == '20000:25000' ]] || { echo 'FAIL: normalize port range'; failures=$((failures + 1)); }
     HY2_DOMAIN=example.com HY2_ACME_TYPE=http CORE_IN=hysteria MODE_IN=HY2 VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_HOP=false HY2_HOP_IMPL=none
@@ -4349,7 +4349,7 @@ PY_SELFTEST_YAML
     # (never the hardcoded 8, which could be the caller's); the
     # assertion still requires a shared non-blocking flock.
     grep -Fq 'flock -s -n "$_status_lock_fd"' "$source_body_file" || { echo 'FAIL: status/preflight must use shared non-blocking flock'; failures=$((failures + 1)); }
-    grep -Fq 'umask 077; mktemp /tmp/A-Box-remote.XXXXXX' "$source_body_file" || { echo 'FAIL: remote script temp must use umask 077'; failures=$((failures + 1)); }
+    grep -Fq 'abox_mktemp_exec_dir A-Box-test-tool' "$source_body_file" || { echo 'FAIL: mirrored test script temp must use private mktemp dir'; failures=$((failures + 1)); }
     ! grep -Fq 'mktemp /tmp/A-Box-remote.XXXXXX.sh' "$source_body_file" || { echo 'FAIL: remote script temp must not use .sh suffix (BusyBox mktemp requires template to end with XXXXXX)'; failures=$((failures + 1)); }
     grep -Fq 'unset ABOX_DIE_HOOK' "$source_body_file" || { echo 'FAIL: enter_runtime must ignore ambient ABOX_DIE_HOOK'; failures=$((failures + 1)); }
 

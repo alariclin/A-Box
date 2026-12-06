@@ -12725,24 +12725,6 @@ tr_msg() {
         fa:run_local_sni_mini_benchmark_title) echo 'گزینش محلی SNI برای میزبان کوچک' ;;
         zh-tw:run_local_sni_mini_benchmark_title) echo '迷你主機本機 SNI 優選' ;;
         ja:run_local_sni_mini_benchmark_title) echo 'ミニホストのローカル SNI 最適選択' ;;
-        zh:run_remote_bash_script_download_failed) echo '远程脚本下载失败: %s' ;;
-        en:run_remote_bash_script_download_failed) echo 'Remote script download failed: %s' ;;
-        ru:run_remote_bash_script_download_failed) echo 'Не удалось загрузить удалённый скрипт: %s' ;;
-        fa:run_remote_bash_script_download_failed) echo 'دانلود اسکریپت راه دور ناموفق بود: %s' ;;
-        zh-tw:run_remote_bash_script_download_failed) echo '遠端腳本下載失敗: %s' ;;
-        ja:run_remote_bash_script_download_failed) echo 'リモートスクリプトのダウンロードに失敗しました: %s' ;;
-        zh:run_remote_bash_script_syntax_failed) echo '远程脚本语法校验失败: %s' ;;
-        en:run_remote_bash_script_syntax_failed) echo 'Remote script syntax check failed: %s' ;;
-        ru:run_remote_bash_script_syntax_failed) echo 'Проверка синтаксиса удалённого скрипта не пройдена: %s' ;;
-        fa:run_remote_bash_script_syntax_failed) echo 'بررسی نحو اسکریپت راه دور ناموفق بود: %s' ;;
-        zh-tw:run_remote_bash_script_syntax_failed) echo '遠端腳本語法檢查失敗: %s' ;;
-        ja:run_remote_bash_script_syntax_failed) echo 'リモートスクリプトの構文チェックに失敗しました: %s' ;;
-        zh:run_remote_bash_script_tmpfile_failed) echo '远程脚本临时文件创建失败。' ;;
-        en:run_remote_bash_script_tmpfile_failed) echo 'Failed to create a temporary file for the remote script.' ;;
-        ru:run_remote_bash_script_tmpfile_failed) echo 'Не удалось создать временный файл для удалённого скрипта.' ;;
-        fa:run_remote_bash_script_tmpfile_failed) echo 'ایجاد فایل موقت برای اسکریپت راه دور ناموفق بود.' ;;
-        zh-tw:run_remote_bash_script_tmpfile_failed) echo '遠端腳本的暫存檔建立失敗。' ;;
-        ja:run_remote_bash_script_tmpfile_failed) echo 'リモートスクリプト用の一時ファイルの作成に失敗しました。' ;;
         zh:setup_geo_cron_flock_missing) echo 'flock 命令不可用：Geo 更新脚本依赖 flock 锁，缺失时脚本会静默退出，拒绝安装。' ;;
         en:setup_geo_cron_flock_missing) echo 'flock is unavailable: the Geo update script requires a flock lock and will exit silently without it. Installation refused.' ;;
         ru:setup_geo_cron_flock_missing) echo 'Команда flock недоступна: скрипт обновления Geo требует блокировки flock и без неё завершится без сообщений. Установка отклонена.' ;;
@@ -37819,16 +37801,6 @@ xray_api_add_inbound() {
     return 0
 }
 
-# Low-level: remove an inbound from the running Xray by tag via gRPC API.
-# $1 = inbound tag. The built-in "api" tag is protected and always refused.
-xray_api_remove_inbound() {
-    local tag="$1"
-    [[ -n "$tag" && "$tag" != 'api' ]] || return 1
-    [[ -x /usr/local/bin/xray ]] || return 1
-    /usr/local/bin/xray api rmi --server="$XRAY_API_SERVER" "$tag" >/dev/null 2>&1
-}
-
-
 # Ensure an Xray-family config carries the stats/policy blocks and the
 # loopback API inbound that per-user accounting (fix47) relies on.
 # Idempotent. Used when the multi-user manager first touches a config
@@ -53404,11 +53376,6 @@ EOF_TRAFFIC
     [[ -z "${ABOX_TRAFFIC_TX_DIR:-}" ]] || capture_traffic_quota_expected_state "$ABOX_TRAFFIC_TX_DIR" || { msg "${RED}[!] $(tr_msg valid_hy2_bandwidth_mbps_cron_snapshot_failed)${NC}" >&2; return 1; }
 }
 
-disable_traffic_monitor() {
-    remove_abox_cron_block TRAFFIC || return 1
-    remove_owned_runtime_helper "$ABOX_DIR/traffic_monitor.sh" || return 1
-    clear_traffic_block_period || return 1
-}
 
 traffic_snapshot_file_hash() {
     local file="$1"
@@ -70932,37 +70899,6 @@ _abox_child_term() {
     esac
 }
 
-run_remote_bash_script() {
-    local label="$1" url="$2" tmp sha
-    shift 2 || true
-    tmp=$(umask 077; mktemp /tmp/A-Box-remote.XXXXXX) || die "$(tr_msg run_remote_bash_script_tmpfile_failed)"
-    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 120 "$url" -o "$tmp"; then
-        rm -f "$tmp"
-        die "$(tprintf run_remote_bash_script_download_failed "$label")"
-    fi
-    chmod 600 "$tmp"
-    sha=$(sha256sum "$tmp" | awk '{print $1}')
-    msg "${YELLOW}[*] Remote script: ${label}${NC}"
-    msg "${YELLOW}[*] Source: ${url}${NC}"
-    msg "${YELLOW}[*] SHA256: ${sha}${NC}"
-    bash -n "$tmp" || { rm -f "$tmp"; die "$(tprintf run_remote_bash_script_syntax_failed "$label")"; }
-    confirm_remote_script_hash "$label" "$url" "$sha" || { rm -f "$tmp"; msg "${YELLOW}[*] Remote script execution canceled: ${label}${NC}"; return 130; }
-    # Third-party code is explicitly opt-in, but must not inherit any exported
-    # controller credentials (including secrets unknown to this script). Start
-    # from an empty environment and pass only the minimum non-secret runtime context.
-    env -i \
-        PATH="$PATH" \
-        HOME="${HOME:-/root}" \
-        LANG="${LANG:-C.UTF-8}" \
-        TERM="$(_abox_child_term)" \
-        bash "$tmp" "$@"
-    local rc=$?
-    rm -f "$tmp"
-    return "$rc"
-}
-
-
-
 sni_normalize_candidate_file() {
     local source="${1:-}" output="${2:-}" bytes line domain rows=0
     local -A seen=()
@@ -71201,18 +71137,6 @@ remove_sni_candidate_cache() {
     [[ ! -e "$cache" && ! -L "$cache" ]]
 }
 
-restore_sni_candidate_cache_snapshot() {
-    local backup="${1:-}" existed="${2:-0}" cache="${ABOX_DIR}/A-Box-sni-candidates.txt"
-    if [[ "$existed" == '1' ]]; then
-        [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-        install_file_atomically "$backup" "$cache" 600 || return 1
-        path_owned_by_root "$cache" && path_mode_has_no_group_other_write "$cache"
-        return $?
-    fi
-    [[ ! -e "$cache" && ! -L "$cache" ]] && return 0
-    remove_sni_candidate_cache
-}
-
 sni_resolve_public_ip() {
     local domain="${1:-}" ip any=0 chosen='' resolved=''
     valid_domain "$domain" || return 1
@@ -71374,13 +71298,11 @@ asn_lookup_ip() {
             # evidence for an A or B tier. Mark it and fall through to the
             # backup source below instead of giving up here.
             : > "$cache_dir/.rate_limited" 2>/dev/null || true
-            ABOX_SNI_ASN_RATE_LIMITED=1
         fi
         if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
             org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
-            [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
         fi
     fi
     if [[ -z "${asn:-}" || "$asn" == 'unknown' ]]; then
@@ -71405,7 +71327,6 @@ asn_lookup_ip() {
                 asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$_ipapi_as")
                 [[ -n "$_ipapi_cc" ]] && country="$_ipapi_cc"
                 [[ -n "$_ipapi_org" ]] && org="$_ipapi_org"
-                [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ip-api'
             fi
         fi
     fi
@@ -99976,7 +99897,7 @@ N11EOF
     grep -Fq '[[ "$digest" == sha256:* && "${digest#sha256:}" =~ ^[A-Fa-f0-9]{64}$ ]]' "$source_body_file" || { echo 'FAIL: fetch helper must prevalidate GitHub digest before mirror retry'; failures=$((failures + 1)); }
     ( ABOX_ASSUME_YES_OTA=1 confirm_ota_script_hash 0000000000000000000000000000000000000000000000000000000000000000 https://example.com/script.sh ) >/dev/null 2>&1 && { echo 'FAIL: ABOX_ASSUME_YES_OTA must be rejected without allowlist'; failures=$((failures + 1)); }
     # N-05: assert the REAL env -i call site (not a self-matching pattern).
-    grep -Fq "env -i \\" "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
+    grep -Fq 'env -i PATH="$PATH"' "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
 
     [[ "$(normalize_port_spec 020000-025000)" == '20000:25000' ]] || { echo 'FAIL: normalize port range'; failures=$((failures + 1)); }
     HY2_DOMAIN=example.com HY2_ACME_TYPE=http CORE_IN=hysteria MODE_IN=HY2 VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_HOP=false HY2_HOP_IMPL=none
@@ -102179,7 +102100,7 @@ PY_SELFTEST_YAML
     # (never the hardcoded 8, which could be the caller's); the
     # assertion still requires a shared non-blocking flock.
     grep -Fq 'flock -s -n "$_status_lock_fd"' "$source_body_file" || { echo 'FAIL: status/preflight must use shared non-blocking flock'; failures=$((failures + 1)); }
-    grep -Fq 'umask 077; mktemp /tmp/A-Box-remote.XXXXXX' "$source_body_file" || { echo 'FAIL: remote script temp must use umask 077'; failures=$((failures + 1)); }
+    grep -Fq 'abox_mktemp_exec_dir A-Box-test-tool' "$source_body_file" || { echo 'FAIL: mirrored test script temp must use private mktemp dir'; failures=$((failures + 1)); }
     ! grep -Fq 'mktemp /tmp/A-Box-remote.XXXXXX.sh' "$source_body_file" || { echo 'FAIL: remote script temp must not use .sh suffix (BusyBox mktemp requires template to end with XXXXXX)'; failures=$((failures + 1)); }
     grep -Fq 'unset ABOX_DIE_HOOK' "$source_body_file" || { echo 'FAIL: enter_runtime must ignore ambient ABOX_DIE_HOOK'; failures=$((failures + 1)); }
 

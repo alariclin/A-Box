@@ -26,6 +26,9 @@ jobs:
           bash -n build.sh
           bash -n scripts/update-core-mirror.sh
           bash -n scripts/prune-core-mirror.sh
+          bash -n scripts/verify-core-mirror-live.sh
+          bash -n scripts/verify-core-versions-gate.sh
+          bash -n scripts/verify-publish-gate.sh
       - name: Verify install.sh matches modular build
         # Roadmap step 3 (split leg): install.sh is a build artifact
         # assembled by build.sh from src/ modules. Rebuild to a temp
@@ -65,6 +68,15 @@ jobs:
             fi
           done
           shellcheck --severity=error scripts/update-core-mirror.sh scripts/prune-core-mirror.sh
+          # C07: the three verify gate scripts get the same bash -n +
+          # shellcheck coverage as the mirror scripts. fx-run-all is
+          # deliberately NOT a CI job: local full run on b27652a
+          # (2026-12-06) took ~11 min with 14/111 fixtures failing
+          # for pre-existing sandbox-environment reasons (namespace
+          # checks, GPT-E, P2-15 sidecar, ...), so a CI job would be
+          # red for environmental reasons, not code. Revisit when the
+          # fixture suite is green in a clean container.
+          shellcheck --severity=error scripts/verify-core-mirror-live.sh scripts/verify-core-versions-gate.sh scripts/verify-publish-gate.sh
       - name: Lint GitHub Actions workflows
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12, pinned to commit SHA
       - name: Built-in self-test (root-only fixtures enabled)

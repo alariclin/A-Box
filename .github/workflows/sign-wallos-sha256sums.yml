@@ -97,7 +97,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
-            echo "::error::ABOX_SIGNING_PRIVKEY_B64 secret is not set; cannot sign."
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV secret is not set; cannot sign."
             exit 1
           fi
           umask 077

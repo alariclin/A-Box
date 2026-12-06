@@ -407,7 +407,7 @@ XRAY_SLOT_CFG='/usr/local/etc/xray/config.json'
 #   3. A later release removes the old pubkey.
 ABOX_SIGNING_PUBKEYS=(
     # Production Ed25519 public key (base64 raw 32 bytes).
-    # Private key held in GitHub Actions Secret ABOX_SIGNING_PRIVKEY_B64.
+    # Private key held in GitHub Actions Secret ABOX_SIGNING_PRIVKEY_B64_ENV.
     'release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
 )
 # SHA256 fingerprints (lowercase hex) of REVOKED public keys.

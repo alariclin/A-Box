@@ -168,7 +168,7 @@ jobs:
           # let the upload step publish new manifests while the
           # old .sig assets stayed in the Release (mismatch).
           if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
-            echo "::error::ABOX_SIGNING_PRIVKEY_B64 not set; refusing to publish unsigned manifests."
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV not set; refusing to publish unsigned manifests."
             exit 1
           fi
           umask 077

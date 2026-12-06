@@ -101796,7 +101796,7 @@ Authentication: ML-KEM-768, Post-Quantum
         # Plain-XHTTP live state: exact inbound present / absent
         # (new ALL, xhttp-enc only) / unreadable (malformed, missing).
         _xhttp_plain_live_state; [[ $? == 0 ]] || { echo 'FAIL: historical live xhttp must read as present'; failures=$((failures + 1)); }
-        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{}}]}' > "$clash_dir/live-new-all.json"
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{}}]}' > "$clash_dir/live-new-all.json"
         ( XRAY_SLOT_CFG="$clash_dir/live-new-all.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: new ALL without xhttp must read as authoritatively absent'; failures=$((failures + 1)); }
         printf '%s' '{"inbounds":[{"tag":"vision-enc","port":41200,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp-enc","port":41201,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"xhttp","security":"reality"}}]}' > "$clash_dir/live-enc-only.json"
         ( XRAY_SLOT_CFG="$clash_dir/live-enc-only.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: xhttp-enc only must not count as plain xhttp'; failures=$((failures + 1)); }

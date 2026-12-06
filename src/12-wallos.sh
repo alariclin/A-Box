@@ -1560,7 +1560,8 @@ wallos_pull_or_restore_image() {
                         return 1
                     fi
                     if ! abox_verify_sig_gate "$_n2_work/wallos-manifest.txt" "$_n2_work/wallos-manifest.txt.sig" "Wallos manifest (N-2 fast path)"; then
-                        # D-10: abox_verify_sig_gate only returns 1 when ABOX_SIGNING_ENFORCE=1.
+                        # D-10: abox_verify_sig_gate returns 1 whenever enforcement is on
+                        # (only an explicit ABOX_SIGNING_ENFORCE=0 disables it).
                         # In that mode, falling back to an unsigned tag pull would defeat
                         # enforcement, so fail hard instead of silently downgrading.
                         msg "${RED}$(tr_msg wl_pi_sig_manifest)${NC}"
@@ -1573,10 +1574,10 @@ wallos_pull_or_restore_image() {
                         _n2_ts=$(awk -F= '$1=="retrieved_at_utc" {print $2; exit}' "$_n2_work/wallos-manifest.txt" 2>/dev/null || true)
                         if ! abox_signing_timestamp_ok "$_n2_ts"; then
                             printf '[A-Box][F-05] FATAL: Wallos manifest timestamp %s predates trust floor\n' "$_n2_ts" >&2
-                            # X-02: under ENFORCE=1, a stale timestamp must fail hard
+                            # X-02: under enforcement (ENFORCE != 0), a stale timestamp must fail hard
                             # like a bad signature (D-10); falling back to an
                             # unsigned tag pull would defeat enforcement.
-                            if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+                            if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
                                 msg "${RED}$(tr_msg wl_pi_ts_reject_on)${NC}"
                                 trap - EXIT
                                 restore_saved_trap EXIT "$_n2_prev_trap_exit"
@@ -1604,7 +1605,7 @@ wallos_pull_or_restore_image() {
             rm -rf -- "$_n2_work"
         fi
         if [[ -n "$_n2_fail_reason" ]]; then
-            if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+            if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
                 msg "${RED}Wallos manifest verification failed and signing enforcement is ON; refusing unsigned tag pull.${NC}"
                 return 1
             elif [[ "$_n2_fail_reason" == 'hash' ]]; then
@@ -1643,10 +1644,10 @@ wallos_pull_or_restore_image() {
                 msg "${YELLOW}$(tprintf wl_pi_manifest_mismatch "$tag" "$_manifest_tag")${NC}"
             fi
         fi
-        # S133: under ENFORCE=1, never fall back to the unsigned tag pull:
+        # S133: under enforcement (ENFORCE != 0), never fall back to the unsigned tag pull:
         # the observed RepoDigest is not the manifest-verified digest.
         # Skip it and fall through to the manifest-verified recovery path.
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             msg "${YELLOW}Wallos upstream digest-pinned path did not provide an image; signing enforcement is ON, so unsigned tag pull is skipped.${NC}"
         elif (( _pre_tag_foreign == 1 )); then
             # Audit 20261203 G9a-WL-07: the verified-digest path above
@@ -1723,9 +1724,10 @@ wallos_pull_or_restore_image() {
     # F-05 anti-replay on manifest timestamp.
     _w_ts=$(awk -F= '$1=="retrieved_at_utc" {print $2; exit}' "$work/wallos-manifest.txt" 2>/dev/null || true)
     if ! abox_signing_timestamp_ok "$_w_ts"; then
-        # X-10: gate on ENFORCE like the core path (L5297); unconditional
-        # reject breaks the default ENFORCE=0 flow on a stale mirror.
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        # X-10: gate on enforcement like the core path (only an explicit
+        # ENFORCE=0 disables it; the default is on); unconditional
+        # reject breaks the ENFORCE=0 flow on a stale mirror.
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             printf '[A-Box][F-05] FATAL: Wallos manifest timestamp %s predates trust floor\n' "$_w_ts" >&2
             rm -rf -- "$work"
             return 1

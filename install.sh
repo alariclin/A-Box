@@ -51360,12 +51360,20 @@ detect_singbox_orphan_state() {
     # Evidence that a sing-box deployment existed and was expected to
     # keep running. With none of it, this is a fresh install.
     _f3_manifest_has_family sing-box && _evidence=1
+    # C02: .desired_state is shared across cores (xray/Hy2 write RUNNING
+    # too) and the rollback record is a cross-core transaction record;
+    # both prove run intent only (graded below), never sing-box
+    # existence. Counting them as evidence made every pure Xray/Hy2
+    # host report a sing-box orphan suspect on every menu redraw.
     _desired="${ABOX_DESIRED_STATE:-/etc/ddr/.desired_state}"
-    if [[ -f "$_desired" ]] && grep -q 'RUNNING' "$_desired" 2>/dev/null; then _evidence=1; fi
+    # Surviving sing-box family paths are core-specific evidence even
+    # when unowned (foreign residue must still report suspect).
+    while IFS= read -r _p; do
+        if [[ -n "$_p" && ( -e "$_p" || -L "$_p" ) ]]; then _evidence=1; fi
+    done < <(core_family_paths sing-box 2>/dev/null || true)
     if [[ -f "$_rb_state" ]]; then
         _rb_tx=$(grep '^tx-id: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
         _rb_archive=$(grep '^pinned-archive: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
-        if [[ -n "$_rb_tx" ]] && { grep -q '^abort-stage: ' "$_rb_state" 2>/dev/null || grep -q '^retry: ' "$_rb_state" 2>/dev/null; } && [[ -n "$_rb_archive" && -f "$_rb_archive" ]]; then _evidence=1; fi
     fi
     [[ -L "$_cfg" ]] && _evidence=1
     if is_service_running sing-box 2>/dev/null; then _evidence=1; fi

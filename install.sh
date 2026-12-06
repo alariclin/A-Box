@@ -47580,10 +47580,16 @@ trojan_toolbox_entry() {
     if [[ "${CORE:-}" == "singbox" ]]; then
         _default='2'
     fi
-    read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice || _core_choice=''
+    # N03: EOF (Ctrl-D) is a cancel, never an acceptance of the
+    # default (same convention as socks5_toolbox_entry G9b-18); only a
+    # successfully-read empty line takes the default.
+    if ! read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice; then
+        return 0
+    fi
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray trojan-landing deploy_xray_trojan_landing ;;
         2) deploy_with_instance_choice sing-box trojan-landing deploy_singbox_trojan_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;
@@ -91128,6 +91134,7 @@ socks5_toolbox_entry() {
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray socks5-landing deploy_socks5_landing ;;
         2) deploy_with_instance_choice sing-box socks5-landing deploy_singbox_socks5_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;

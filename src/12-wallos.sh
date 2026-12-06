@@ -10234,6 +10234,7 @@ socks5_toolbox_entry() {
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray socks5-landing deploy_socks5_landing ;;
         2) deploy_with_instance_choice sing-box socks5-landing deploy_singbox_socks5_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;

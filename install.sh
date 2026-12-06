@@ -47722,8 +47722,25 @@ users_reg_is_live() {
 }
 
 _menu_info_collect() {
-    [[ -n "${_MI_COLLECTED:-}" ]] && return 0
+    # A3 (audit-20261206): TTL cache. A full collect costs ~0.3-0.5s
+    # (72 command substitutions, 26 jq on a deployed host, parallel
+    # timeout probes), and main_loop used to unset _MI_COLLECTED
+    # after every choice, so even an invalid-input redraw paid it
+    # again. Cache for 15s (SECONDS is a bash builtin: no fork, and
+    # nothing in this script assigns it): read-only returns
+    # (view/guide/invalid) inside the window redraw instantly,
+    # while staleness is hard-bounded at 15s. main_loop invalidates
+    # explicitly after any state-changing choice, so a deploy /
+    # uninstall / toggle is never masked by the cache; only
+    # external changes (service crash, traffic) can lag, by <15s,
+    # on an informational panel. A missing/corrupt timestamp
+    # recollects (fail fresh, never stale-forever).
+    if [[ -n "${_MI_COLLECTED:-}" && "${_MI_COLLECTED_SEC:-}" =~ ^[0-9]+$ ]] \
+        && (( SECONDS - _MI_COLLECTED_SEC >= 0 && SECONDS - _MI_COLLECTED_SEC < 15 )); then
+        return 0
+    fi
     _MI_COLLECTED=1
+    _MI_COLLECTED_SEC=$SECONDS
 
     # AP-01-residual (B-leg): strip-once JSONC views of the two live
     # core configs. Both files may legally carry // or /* */ comments
@@ -103708,7 +103725,17 @@ main_loop() {
             0) clear; exit 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $choice${NC}"; sleep 1 ;;
         esac
-        unset _MI_COLLECTED
+        # A3: keep the 15s TTL menu-info cache across read-only
+        # choices (12 view, 13 guide) and invalid input; invalidate
+        # after anything that can change state (deploys, toolbox,
+        # OTA, tuning, cleanup, traffic, other protocols, language,
+        # uninstall, one-click) so the next panel is never stale
+        # about our own actions.
+        case "$choice" in
+            12|13) : ;;
+            1|2|3|4|5|6|7|8|9|10|11|14|15|16|17|18|19|20|r|R) unset _MI_COLLECTED _MI_COLLECTED_SEC ;;
+            *) : ;;
+        esac
     done
 }
 

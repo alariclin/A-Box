@@ -5895,7 +5895,17 @@ main_loop() {
             0) clear; exit 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $choice${NC}"; sleep 1 ;;
         esac
-        unset _MI_COLLECTED
+        # A3: keep the 15s TTL menu-info cache across read-only
+        # choices (12 view, 13 guide) and invalid input; invalidate
+        # after anything that can change state (deploys, toolbox,
+        # OTA, tuning, cleanup, traffic, other protocols, language,
+        # uninstall, one-click) so the next panel is never stale
+        # about our own actions.
+        case "$choice" in
+            12|13) : ;;
+            1|2|3|4|5|6|7|8|9|10|11|14|15|16|17|18|19|20|r|R) unset _MI_COLLECTED _MI_COLLECTED_SEC ;;
+            *) : ;;
+        esac
     done
 }
 

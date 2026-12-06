@@ -47652,8 +47652,14 @@ _ip_geo_fetch_now() {
     local resp='' cc2='' tmpd=''
     tmpd=$(mktemp -d /tmp/A-Box-geo.XXXXXX 2>/dev/null) || return 1
     ( curl -fsS --max-time 4 "https://ipwho.is/${ip}?fields=success,country_code" 2>/dev/null | jq -r 'select(.success == true) | .country_code // empty' 2>/dev/null > "$tmpd/cc2" ) &
-    resp=$(curl -fsS --max-time 5 "https://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { rm -rf "$tmpd"; return 1; }
-    wait
+    local _cc2_pid=$!
+    # C05: ip-api.com free endpoint is HTTP-only (no key); the https
+    # form fails, the whole fetch returned 1 and the geo cache never
+    # formed. Same source over http is the accepted precedent in
+    # src/11 (ASN lookup). The query is this host's own public IP and
+    # control characters are stripped below before caching.
+    resp=$(curl -fsS --max-time 5 "http://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { wait "$_cc2_pid" 2>/dev/null; rm -rf "$tmpd"; return 1; }
+    wait "$_cc2_pid" 2>/dev/null
     [[ "$(printf '%s' "$resp" | head -1)" == 'success' ]] || { rm -rf "$tmpd"; return 1; }
     # Second source (ipwho.is) country code, best-effort: only used to flag
     # multi-source country disagreement (broadcast/anycast heuristic).

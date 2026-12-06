@@ -97477,6 +97477,12 @@ prepare_noninteractive_file_operation() {
 }
 
 prepare_noninteractive_service_control() {
+    # N05: resolve the language BEFORE any tr_msg use (same root
+    # cause as prepare_noninteractive_file_operation L12): the
+    # top-level ABOX_LANG='zh' init runs before main() dispatches
+    # --stop/--start here, so without detect_lang() every message
+    # on this path stayed zh even with a saved LANG_FILE.
+    detect_lang
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_service_control_root_required)"
     mkdir -p /var/run || die "$(tr_msg prepare_noninteractive_service_control_var_run_failed)"
     ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"

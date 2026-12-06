@@ -124,9 +124,13 @@ run_child_case missing 1 || failures=$((failures + 1))
 # Cases 4-5: real rollback inner with stubbed restore step.
 fx_extract_func "$INSTALL_SH" deployment_transaction_rollback_inner "$TMP/inner.sh" || exit 1
 fx_extract_func "$INSTALL_SH" _rollback_record_abort "$TMP/abort.sh" || exit 1
+# The rollback inner now has an xl-retire-restore step calling the
+# real helper; extract it verbatim (unregistered here, so its
+# no-op path runs) instead of stubbing it away.
+fx_extract_func "$INSTALL_SH" _tx_restore_retired_xray_latest "$TMP/xl-retire.sh" || exit 1
 {
     fx_msg_stub
-    cat "$TMP/colors.sh" "$TMP/i18n.sh" "$TMP/inner.sh" "$TMP/abort.sh"
+    cat "$TMP/colors.sh" "$TMP/i18n.sh" "$TMP/inner.sh" "$TMP/abort.sh" "$TMP/xl-retire.sh"
     cat <<'EOF_STUB2'
 now_iso() { printf '%s' '2026-11-29T10:34:27+0000'; }
 rollback_residual_inventory() { printf 'residual: none\n'; }

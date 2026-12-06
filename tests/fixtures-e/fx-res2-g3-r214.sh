@@ -45,7 +45,7 @@ trap 'command rm -rf -- "$T"' EXIT
 mkdir -p "$T/model" "$T/fakebin"
 umask 027
 
-for _fn in clean_chain _fw_nat_guard _iptables_q _iptables_do _iptables_probe_w _iptables_cmd_approved; do
+for _fn in _iptables_family_ok clean_chain _fw_nat_guard _iptables_q _iptables_do _iptables_probe_w _iptables_cmd_approved; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"

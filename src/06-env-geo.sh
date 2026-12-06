@@ -263,6 +263,24 @@ env_set_trojan_port() {
     return 0
 }
 
+# Standalone SOCKS5 counterpart of env_set_trojan_port: record the
+# listener port in .env so the self-heal coverage gate and the
+# firewall/health readers that key off SOCKS_PORT expect it. The
+# standalone deployers never synced it, so .env kept a stale/empty
+# SOCKS_PORT while the live config served the new port. Reuses the
+# generic env_set_value upsert below (temp-file + rename, env_quote)
+# instead of a second sed writer. Best-effort: rc 0 recorded,
+# rc 1 not recorded (invalid port, missing/symlink .env, write
+# failure). With several SOCKS5 instances the last deploy wins,
+# same single-key limitation as TROJAN_PORT.
+env_set_socks_port() {
+    local _port="${1:-}"
+    valid_canonical_port "$_port" || return 1
+    env_set_value SOCKS_PORT "$_port" || return 1
+    SOCKS_PORT="$_port"
+    return 0
+}
+
 # D-leg (VLESS native encryption, opt-in): generic single-key upsert
 # for .env (same replace-or-append model as env_set_trojan_port, but
 # without the port validation -- callers validate their own values).

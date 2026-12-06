@@ -29,7 +29,7 @@ _trap_cleanup() { command rm -rf -- "$T"; true; }
 trap '_trap_cleanup' EXIT
 
 # ---- extract the REAL functions from the built install.sh ----
-for _fn in _tx_family_unit_path _tx_archive_has_member _tx_family_unit_matches_backup _tx_family_config_matches_backup _tx_family_config_path _tx_family_config_archive_member _tx_resume_cleanup_only _tx_resume_run _tx_reverify_pinned_archive backup_checksum_verify backup_auth_verify backup_auth_verify_with_key_file backup_sidecar_safe backup_hmac_sha256; do
+for _fn in _tx_family_unit_path _tx_archive_has_member _tx_family_unit_matches_backup _tx_family_config_matches_backup _tx_family_config_path _tx_family_config_archive_member _tx_resume_cleanup_only _tx_restore_retired_xray_latest _tx_resume_run _tx_reverify_pinned_archive backup_checksum_verify backup_auth_verify backup_auth_verify_with_key_file backup_sidecar_safe backup_hmac_sha256; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"
@@ -112,6 +112,7 @@ source "$T/fn-_tx_family_config_matches_backup.sh"
 source "$T/fn-_tx_family_config_path.sh"
 source "$T/fn-_tx_family_config_archive_member.sh"
 source "$T/fn-_tx_resume_cleanup_only.sh"
+source "$T/fn-_tx_restore_retired_xray_latest.sh"
 source "$T/fn-_tx_resume_run.sh"
 source "$T/fn-_tx_reverify_pinned_archive.sh"
 source "$T/fn-backup_checksum_verify.sh"
@@ -146,6 +147,29 @@ setlive() { # $1=cfg-bytes-or-ABSENT $2=unit-bytes-or-ABSENT
     [[ "${2:-ABSENT}" != ABSENT ]] && printf '%s' "$2" > /etc/systemd/system/xray.service
     chmod 600 /usr/local/etc/xray/config.json /etc/systemd/system/xray.service 2>/dev/null || true
 }
+# G4: the bind mount point /usr/local/etc/xray is created on the REAL
+# filesystem (a mount namespace isolates mounts, not directory
+# creation), so remove it on exit when this fixture created it --
+# otherwise the leaked empty directory makes the foreign-dir
+# fixtures refuse to model. Bind-mount cleanup discipline: umount
+# FIRST, then rmdir the (empty) mount point only -- never rm -rf a
+# mount alias -- and assert the bind source survived.
+_ns_created_xray_dir=0
+[[ -d /usr/local/etc/xray ]] || _ns_created_xray_dir=1
+_ns_cleanup() {
+    local _rc=$?
+    umount /usr/local/etc/xray 2>/dev/null || true
+    umount /etc/systemd/system 2>/dev/null || true
+    if (( _ns_created_xray_dir == 1 )); then
+        rmdir /usr/local/etc/xray 2>/dev/null || true
+    fi
+    if [[ ! -d "$T/root/usr/local/etc/xray" ]]; then
+        printf 'FAIL: bind source vanished after mount-point cleanup\n' >&2
+        exit 1
+    fi
+    exit "$_rc"
+}
+trap '_ns_cleanup' EXIT
 mkdir -p /usr/local/etc/xray /etc/systemd/system
 mount --bind "$T/root/usr/local/etc/xray" /usr/local/etc/xray || exit 1
 mount --bind "$T/root/etc/systemd/system" /etc/systemd/system || exit 1

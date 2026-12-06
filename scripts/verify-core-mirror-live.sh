@@ -275,7 +275,11 @@ page=1
 while [[ -n "$api_url" ]]; do
   [[ "$page" -le 10 ]] || fail api 'too many API pages (pagination loop)'
   hdr="$WORK/api-hdr.$page"; body="$WORK/api-body.$page"
-  curl -fLsS --connect-timeout 10 --max-time 60 -D "$hdr" "${api_auth[@]}" \
+  # HARD-01 follow-up: pin the API fetch (and its pagination
+  # redirects, whose URL comes from the Link header) to https, same
+  # as dl() above. ${api_auth[@]+...} keeps the empty-array case
+  # safe under set -u on Bash < 4.4 (macOS 3.2).
+  curl -fLsS --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -D "$hdr" ${api_auth[@]+"${api_auth[@]}"} \
     -H 'Accept: application/vnd.github+json' "$api_url" -o "$body" \
     || fail api "cannot fetch $api_url (network/rate-limit/auth; try --full)"
   python3 -I - "$body" "$WORK/api-assets.tsv" <<'PYEOF' || fail api 'API response is not valid release JSON (see above)'

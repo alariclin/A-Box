@@ -805,37 +805,6 @@ _abox_child_term() {
     esac
 }
 
-run_remote_bash_script() {
-    local label="$1" url="$2" tmp sha
-    shift 2 || true
-    tmp=$(umask 077; mktemp /tmp/A-Box-remote.XXXXXX) || die "$(tr_msg run_remote_bash_script_tmpfile_failed)"
-    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 120 "$url" -o "$tmp"; then
-        rm -f "$tmp"
-        die "$(tprintf run_remote_bash_script_download_failed "$label")"
-    fi
-    chmod 600 "$tmp"
-    sha=$(sha256sum "$tmp" | awk '{print $1}')
-    msg "${YELLOW}[*] Remote script: ${label}${NC}"
-    msg "${YELLOW}[*] Source: ${url}${NC}"
-    msg "${YELLOW}[*] SHA256: ${sha}${NC}"
-    bash -n "$tmp" || { rm -f "$tmp"; die "$(tprintf run_remote_bash_script_syntax_failed "$label")"; }
-    confirm_remote_script_hash "$label" "$url" "$sha" || { rm -f "$tmp"; msg "${YELLOW}[*] Remote script execution canceled: ${label}${NC}"; return 130; }
-    # Third-party code is explicitly opt-in, but must not inherit any exported
-    # controller credentials (including secrets unknown to this script). Start
-    # from an empty environment and pass only the minimum non-secret runtime context.
-    env -i \
-        PATH="$PATH" \
-        HOME="${HOME:-/root}" \
-        LANG="${LANG:-C.UTF-8}" \
-        TERM="$(_abox_child_term)" \
-        bash "$tmp" "$@"
-    local rc=$?
-    rm -f "$tmp"
-    return "$rc"
-}
-
-
-
 sni_normalize_candidate_file() {
     local source="${1:-}" output="${2:-}" bytes line domain rows=0
     local -A seen=()
@@ -1074,18 +1043,6 @@ remove_sni_candidate_cache() {
     [[ ! -e "$cache" && ! -L "$cache" ]]
 }
 
-restore_sni_candidate_cache_snapshot() {
-    local backup="${1:-}" existed="${2:-0}" cache="${ABOX_DIR}/A-Box-sni-candidates.txt"
-    if [[ "$existed" == '1' ]]; then
-        [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-        install_file_atomically "$backup" "$cache" 600 || return 1
-        path_owned_by_root "$cache" && path_mode_has_no_group_other_write "$cache"
-        return $?
-    fi
-    [[ ! -e "$cache" && ! -L "$cache" ]] && return 0
-    remove_sni_candidate_cache
-}
-
 sni_resolve_public_ip() {
     local domain="${1:-}" ip any=0 chosen='' resolved=''
     valid_domain "$domain" || return 1
@@ -1247,13 +1204,11 @@ asn_lookup_ip() {
             # evidence for an A or B tier. Mark it and fall through to the
             # backup source below instead of giving up here.
             : > "$cache_dir/.rate_limited" 2>/dev/null || true
-            ABOX_SNI_ASN_RATE_LIMITED=1
         fi
         if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
             org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
-            [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
         fi
     fi
     if [[ -z "${asn:-}" || "$asn" == 'unknown' ]]; then
@@ -1278,7 +1233,6 @@ asn_lookup_ip() {
                 asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$_ipapi_as")
                 [[ -n "$_ipapi_cc" ]] && country="$_ipapi_cc"
                 [[ -n "$_ipapi_org" ]] && org="$_ipapi_org"
-                [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ip-api'
             fi
         fi
     fi

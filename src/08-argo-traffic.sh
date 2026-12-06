@@ -2233,8 +2233,25 @@ users_reg_is_live() {
 }
 
 _menu_info_collect() {
-    [[ -n "${_MI_COLLECTED:-}" ]] && return 0
+    # A3 (audit-20261206): TTL cache. A full collect costs ~0.3-0.5s
+    # (72 command substitutions, 26 jq on a deployed host, parallel
+    # timeout probes), and main_loop used to unset _MI_COLLECTED
+    # after every choice, so even an invalid-input redraw paid it
+    # again. Cache for 15s (SECONDS is a bash builtin: no fork, and
+    # nothing in this script assigns it): read-only returns
+    # (view/guide/invalid) inside the window redraw instantly,
+    # while staleness is hard-bounded at 15s. main_loop invalidates
+    # explicitly after any state-changing choice, so a deploy /
+    # uninstall / toggle is never masked by the cache; only
+    # external changes (service crash, traffic) can lag, by <15s,
+    # on an informational panel. A missing/corrupt timestamp
+    # recollects (fail fresh, never stale-forever).
+    if [[ -n "${_MI_COLLECTED:-}" && "${_MI_COLLECTED_SEC:-}" =~ ^[0-9]+$ ]] \
+        && (( SECONDS - _MI_COLLECTED_SEC >= 0 && SECONDS - _MI_COLLECTED_SEC < 15 )); then
+        return 0
+    fi
     _MI_COLLECTED=1
+    _MI_COLLECTED_SEC=$SECONDS
 
     # AP-01-residual (B-leg): strip-once JSONC views of the two live
     # core configs. Both files may legally carry // or /* */ comments
@@ -4724,6 +4741,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # Record the SOCKS5 port in .env (trojan precedent) so the
+    # self-heal coverage gate expects it; best-effort, the deploy
+    # already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true

@@ -2,11 +2,6 @@
 #   Source: install.sh lines 38402-42574 @ baseline 800a419bab03e7448533eb99072b3f07c8abba18
 #   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
 # ABOX-MODULE-END
-disable_traffic_monitor() {
-    remove_abox_cron_block TRAFFIC || return 1
-    remove_owned_runtime_helper "$ABOX_DIR/traffic_monitor.sh" || return 1
-    clear_traffic_block_period || return 1
-}
 
 traffic_snapshot_file_hash() {
     local file="$1"

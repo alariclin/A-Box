@@ -96,7 +96,7 @@ export PATH="$BIN:/usr/bin:/bin"
 # ---- extract REAL functions verbatim from install.sh --------------------
 : > "$EXT/functions.sh"
 for _fn in _iptables_cmd_approved _iptables_probe_w _iptables_q _iptables_do \
-           _iptables_cmds_init host_has_usable_ipv6 clean_nat_rules; do
+           _iptables_cmds_init _iptables_family_ok host_has_usable_ipv6 clean_nat_rules; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$EXT/fn.$_fn" || exit 2
     cat "$EXT/fn.$_fn" >> "$EXT/functions.sh"
 done

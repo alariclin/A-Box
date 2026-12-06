@@ -77,29 +77,135 @@ unset MOCK_V6_S_FAIL
 check_rc "P1-9b reorder returns 1 on v6 query failure" 1 "$rc"
 
 echo "=== P1-10b: rollback must refuse restore when version probes fail ==="
+# Q2-1: when the inner rollback fails but the live rules (policy
+# excluded) still match the pre-rollback state byte for byte, the
+# terminal DROP rule is provably in place, so the ACCEPT policy is
+# restored (no default-deny lockout) and the recovery snapshot is
+# kept. When the live rules differ, the DROP clamp stays.
+snap_list() { ls "${1:-/run}"/A-Box-firewall-recovery.* 2>/dev/null | sort; }
+# Snapshot identification (GPT re-review, cleanup race): /run is shared,
+# so "first file not in the before-list" may be a concurrent process's
+# recovery snapshot -- deleting it would destroy someone else's rollback
+# state. A snapshot is only OURS if it is new (not in the before-list),
+# its mtime falls inside this fixture's window, AND its content carries
+# this fixture's exact mock rules (443 DROP + WL comments). Cleanup
+# deletes only when exactly one such candidate exists; zero or several
+# (e.g. an identical twin from a concurrent run of this same fixture)
+# means ownership is unprovable -- delete nothing, just report. Leaking
+# our own snapshot is safe; deleting a foreign one is not. (Dual-
+# candidate test: stable-intersection enumeration deleted the foreign
+# file in the only-foreign and old-mtime scenarios; this rule never did.)
+snap_candidates() { # $1=dir $2=before-list $3=window-start-epoch; print ours, one per line
+    local _dir="$1" _before="$2" _start="$3" _f _mt
+    for _f in "$_dir"/A-Box-firewall-recovery.*; do
+        [[ -e "$_f" ]] || continue
+        grep -qxF "$_f" <<< "$_before" && continue
+        _mt=$(stat -c %Y -- "$_f" 2>/dev/null) || continue
+        (( _mt >= _start )) || continue
+        grep -qF '"A-Box-443-tcp-DROP"' -- "$_f" 2>/dev/null || continue
+        grep -qF '"A-Box-443-tcp-WL"' -- "$_f" 2>/dev/null || continue
+        printf '%s\n' "$_f"
+    done
+    return 0
+}
+cleanup_snapshot() { # $1=dir $2=before-list $3=window-start-epoch
+    local _cands _n
+    _cands=$(snap_candidates "$1" "$2" "$3")
+    _n=$(grep -c . <<< "$_cands")
+    if [[ "$_n" == 1 ]]; then
+        rm -f -- "$_cands"
+        echo "snapshot cleanup: deleted uniquely identified own snapshot $_cands"
+    else
+        echo "snapshot cleanup: $_n candidate(s) match own-snapshot criteria; ownership unprovable, deleting none (candidates: ${_cands:-none})"
+    fi
+}
+# Discrimination self-test on a fake /run (never touches the real one):
+# foreign-only must survive, ours+foreign deletes only ours, an identical
+# twin deletes neither.
+_snap_fake="$T/fake-run"; mkdir -p "$_snap_fake"
+_snap_ours_content='*filter
+-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP
+-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT
+COMMIT'
+_snap_foreign_content='*filter
+-A INPUT -p tcp --dport 8443 -m comment --comment "A-Box-8443-tcp-DROP" -j DROP
+COMMIT'
+printf '%s\n' "$_snap_foreign_content" > "$_snap_fake/A-Box-firewall-recovery.preexist"
+_snap_fb=$(snap_list "$_snap_fake"); _snap_fs=$(date +%s)
+printf '%s\n' "$_snap_foreign_content" > "$_snap_fake/A-Box-firewall-recovery.foreign1"
+cleanup_snapshot "$_snap_fake" "$_snap_fb" "$_snap_fs" >/dev/null
+check "P1-10b/snap-id foreign-only snapshot NOT deleted" test -f "$_snap_fake/A-Box-firewall-recovery.foreign1"
+printf '%s\n' "$_snap_ours_content" > "$_snap_fake/A-Box-firewall-recovery.ours1"
+cleanup_snapshot "$_snap_fake" "$_snap_fb" "$_snap_fs" >/dev/null
+check "P1-10b/snap-id own snapshot deleted when uniquely identified" test ! -e "$_snap_fake/A-Box-firewall-recovery.ours1"
+check "P1-10b/snap-id foreign snapshot survives own cleanup" test -f "$_snap_fake/A-Box-firewall-recovery.foreign1"
+printf '%s\n' "$_snap_ours_content" > "$_snap_fake/A-Box-firewall-recovery.ours2"
+printf '%s\n' "$_snap_ours_content" > "$_snap_fake/A-Box-firewall-recovery.twin2"
+cleanup_snapshot "$_snap_fake" "$_snap_fb" "$_snap_fs" >/dev/null
+check "P1-10b/snap-id identical twin: neither deleted (ownership unprovable)" test -f "$_snap_fake/A-Box-firewall-recovery.ours2" -a -f "$_snap_fake/A-Box-firewall-recovery.twin2"
+unset _snap_fake _snap_ours_content _snap_foreign_content _snap_fb _snap_fs
 fw_mock_init
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
 export MOCK_VER_FAIL=1 MOCK_RESTORE_HELP_HAS_TEST=1 HOST_V6=0
 touch "$FW_MOCK_DIR/v4i-fail-once"
+_snap_before=$(snap_list); _snap_start=$(date +%s)
 reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
 check_rc "P1-10b reorder returns 1 when first insert fails" 1 "$rc"
 no_restore_apply() { ! grep -q 'RESTOREv4.*--noflush' "$FW_MOCK_DIR/calls.log"; }
 check "P1-10b restore NOT invoked (version probes failed)" no_restore_apply
-check_str "P1-10b policy left DROP (fail-closed)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT DROP'
 order_ok() { [[ "$(grep -o 'A-Box-443-tcp-[A-Z]*' "$FW_MOCK_DIR/v4filter.txt" | tr '\n' ' ')" == "A-Box-443-tcp-DROP A-Box-443-tcp-WL " ]]; }
 check "P1-10b chain untouched (still DROP, WL)" order_ok
+check_str "P1-10b/Q2-1 policy restored ACCEPT (live rules match pre-rollback, terminal DROP in place)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT ACCEPT'
+_snap_kept=$(snap_candidates /run "$_snap_before" "$_snap_start")
+check "P1-10b/Q2-1 recovery snapshot kept after inner failure" test -n "$_snap_kept"
+# Fixture cleanup of the snapshot production deliberately kept --
+# only if uniquely identifiable as ours (see snap_candidates).
+cleanup_snapshot /run "$_snap_before" "$_snap_start"
+# Q2-1 counter-case: an external foreign rule appears mid-transaction,
+# so at rollback time the live rules differ from the pre-rollback
+# state -- the DROP clamp must stay (fail closed) and the snapshot
+# must be kept.
+fw_mock_init
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+unset MOCK_VER_FAIL
+_orig_ipt_do=$(declare -f _iptables_do)
+_q21_mutated=0
+_iptables_do() {
+    local _cmd="$1"; shift
+    "$_cmd" "$@"; local _rc=$?
+    if (( _rc == 0 && _q21_mutated == 0 )) && [[ "${1:-}" == -I ]]; then
+        _q21_mutated=1
+        printf '%s\n' '-A INPUT -p tcp --dport 443 -j ACCEPT' >> "$FW_MOCK_DIR/v4filter.txt"
+    fi
+    return "$_rc"
+}
+_snap_before=$(snap_list); _snap_start=$(date +%s)
+reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
+eval "$_orig_ipt_do"
+check_rc "P1-10b/Q2-1-neg reorder returns 1 on mid-transaction foreign change" 1 "$rc"
+check "P1-10b/Q2-1-neg external mutation really happened" test "$_q21_mutated" == 1
+check_str "P1-10b/Q2-1-neg policy left DROP (live rules differ from pre-rollback)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT DROP'
+_snap_kept=$(snap_candidates /run "$_snap_before" "$_snap_start")
+check "P1-10b/Q2-1-neg recovery snapshot kept" test -n "$_snap_kept"
+cleanup_snapshot /run "$_snap_before" "$_snap_start"
+unset _orig_ipt_do _q21_mutated _snap_before _snap_kept _snap_start
+export MOCK_VER_FAIL=1
 # Control: probes OK -> rollback runs restore, chain restored.
 fw_mock_init
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
 unset MOCK_VER_FAIL
 touch "$FW_MOCK_DIR/v4i-fail-once"
+_snap_before=$(snap_list); _snap_start=$(date +%s)
 reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
 check_rc "P1-10b-control reorder returns 1 (insert failed, rollback ran)" 1 "$rc"
 check "P1-10b-control restore WAS invoked" grep -q 'RESTOREv4.*--noflush' "$FW_MOCK_DIR/calls.log"
 check "P1-10b-control chain restored to original order" order_ok
-unset MOCK_RESTORE_HELP_HAS_TEST
+# Same ownership-safe cleanup: this path also leaves a snapshot in /run.
+cleanup_snapshot /run "$_snap_before" "$_snap_start"
+unset MOCK_RESTORE_HELP_HAS_TEST _snap_before _snap_start
 
 echo "=== P1-16: loopback-only is NOT usable IPv6 ==="
 # Restore the REAL host_has_usable_ipv6 (harness overrides it with HOST_V6).

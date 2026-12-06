@@ -46,7 +46,7 @@ _trap_cleanup() {
 trap '_trap_cleanup' EXIT
 
 # ---- extract the REAL ENC functions from the built install.sh ----
-for _fn in _vless_enc_restore_bak _vless_enc_apply_inbounds _vless_enc_build_inbounds vless_enc_pick_ports _vless_enc_saved_port_ok _vless_enc_ready _vless_enc_rollback_enable vless_enc_enable vless_enc_disable allow_enc_tcp_if_present env_set_value env_quote; do
+for _fn in _vless_enc_restore_bak _vless_enc_apply_inbounds _vless_enc_build_inbounds vless_enc_pick_ports _vless_enc_saved_port_ok _vless_enc_ready _vless_enc_rollback_enable vless_enc_enable vless_enc_disable _xrc_port_entry_members allow_enc_tcp_if_present env_set_value env_quote; do
     fx_extract_func "$INSTALL_SH" "$_fn" "$T/fn-$_fn.sh" || exit 1
     # shellcheck disable=SC1091
     source "$T/fn-$_fn.sh"

@@ -2177,36 +2177,6 @@ tr_msg() {
         fa:update_script_save_sni_cache_failed) echo 'ذخیره حافظه نهان فعلی SNI ممکن نیست؛ OTA لغو شد.' ;;
         zh-tw:update_script_save_sni_cache_failed) echo '無法儲存目前的 SNI 快取；OTA 已取消。' ;;
         ja:update_script_save_sni_cache_failed) echo '現在の SNI キャッシュを保存できません。OTA をキャンセルしました。' ;;
-        zh:update_script_commit_sni_cache_failed) echo '无法安全提交与 OTA 同 commit 的 SNI 数据缓存；脚本未替换。' ;;
-        en:update_script_commit_sni_cache_failed) echo 'Cannot safely commit the SNI data cache from the same commit as the OTA update; the script was not replaced.' ;;
-        ru:update_script_commit_sni_cache_failed) echo 'Не удалось безопасно зафиксировать кэш данных SNI из того же commit, что и обновление OTA; скрипт не заменён.' ;;
-        fa:update_script_commit_sni_cache_failed) echo 'ثبت امن حافظه نهان داده‌های SNI از همان commit به‌روزرسانی OTA ممکن نیست؛ اسکریپت جایگزین نشد.' ;;
-        zh-tw:update_script_commit_sni_cache_failed) echo '無法安全提交與 OTA 同 commit 的 SNI 資料快取；腳本未替換。' ;;
-        ja:update_script_commit_sni_cache_failed) echo 'OTA と同じ commit の SNI データキャッシュを安全に確定できません。スクリプトは置き換えていません。' ;;
-        zh:update_script_atomic_write_failed_rolled_back) echo 'OTA 脚本原子写入失败；旧脚本保留，SNI 缓存已回滚。' ;;
-        en:update_script_atomic_write_failed_rolled_back) echo 'Atomic writing of the OTA script failed; the old script was retained and the SNI cache has been rolled back.' ;;
-        ru:update_script_atomic_write_failed_rolled_back) echo 'Атомарная запись скрипта OTA не удалась; старый скрипт сохранён, кэш SNI откачен.' ;;
-        fa:update_script_atomic_write_failed_rolled_back) echo 'نوشتن اتمی اسکریپت OTA ناموفق بود؛ اسکریپت قدیمی نگه داشته شد و بازگشت حافظه نهان SNI انجام شد.' ;;
-        zh-tw:update_script_atomic_write_failed_rolled_back) echo 'OTA 腳本原子寫入失敗；舊腳本保留，SNI 快取已回滾。' ;;
-        ja:update_script_atomic_write_failed_rolled_back) echo 'OTA スクリプトのアトミック書き込みに失敗しました。旧スクリプトを保持し、SNI キャッシュをロールバックしました。' ;;
-        zh:update_script_atomic_write_failed_rollback_incomplete) echo 'OTA 脚本原子写入失败，且 SNI 缓存回滚不完整；请勿重试，先检查 A-Box.sh 与 SNI 缓存。旧脚本快照与旧 SNI 缓存快照保留于 /tmp（A-Box-update-old-*）。' ;;
-        en:update_script_atomic_write_failed_rollback_incomplete) echo 'Atomic writing of the OTA script failed, and the SNI cache rollback is incomplete; do not retry. Check A-Box.sh and the SNI cache first. Snapshots of the old script and old SNI cache are retained in /tmp (A-Box-update-old-*).' ;;
-        ru:update_script_atomic_write_failed_rollback_incomplete) echo 'Атомарная запись скрипта OTA не удалась, а откат кэша SNI выполнен не полностью; не повторяйте попытку, сначала проверьте A-Box.sh и кэш SNI. Снимки старого скрипта и старого кэша SNI сохранены в /tmp (A-Box-update-old-*).' ;;
-        fa:update_script_atomic_write_failed_rollback_incomplete) echo 'نوشتن اتمی اسکریپت OTA ناموفق بود و بازگشت حافظه نهان SNI کامل نشده است؛ دوباره تلاش نکنید و ابتدا A-Box.sh و حافظه نهان SNI را بررسی کنید. اسنپ‌شات‌های اسکریپت قدیمی و حافظه نهان قدیمی SNI در /tmp (A-Box-update-old-*) نگه داشته شده‌اند.' ;;
-        zh-tw:update_script_atomic_write_failed_rollback_incomplete) echo 'OTA 腳本原子寫入失敗，且 SNI 快取回滾不完整；請勿重試，先檢查 A-Box.sh 與 SNI 快取。舊腳本快照與舊 SNI 快取快照保留於 /tmp（A-Box-update-old-*）。' ;;
-        ja:update_script_atomic_write_failed_rollback_incomplete) echo 'OTA スクリプトのアトミック書き込みに失敗し、SNI キャッシュのロールバックも不完全です。再試行せず、まず A-Box.sh と SNI キャッシュを確認してください。旧スクリプトと旧 SNI キャッシュのスナップショットは /tmp（A-Box-update-old-*）に保持しています。' ;;
-        zh:update_script_persist_verify_failed_restored) echo 'OTA 持久化校验失败；旧脚本和旧 SNI 缓存已恢复。' ;;
-        en:update_script_persist_verify_failed_restored) echo 'OTA persistence verification failed; the old script and old SNI cache have been restored.' ;;
-        ru:update_script_persist_verify_failed_restored) echo 'Проверка сохранения результатов OTA не удалась; старый скрипт и старый кэш SNI восстановлены.' ;;
-        fa:update_script_persist_verify_failed_restored) echo 'بررسی ماندگاری OTA ناموفق بود؛ اسکریپت قدیمی و حافظه نهان قدیمی SNI بازیابی شدند.' ;;
-        zh-tw:update_script_persist_verify_failed_restored) echo 'OTA 持久化校驗失敗；舊腳本和舊 SNI 快取已恢復。' ;;
-        ja:update_script_persist_verify_failed_restored) echo 'OTA の永続化の検証に失敗しました。旧スクリプトと旧 SNI キャッシュを復旧しました。' ;;
-        zh:update_script_persist_verify_failed_rollback_incomplete) echo 'OTA 持久化校验失败且回滚不完整；请勿重试，先检查 A-Box.sh 与 SNI 缓存。旧脚本快照与旧 SNI 缓存快照保留于 /tmp（A-Box-update-old-*）。' ;;
-        en:update_script_persist_verify_failed_rollback_incomplete) echo 'OTA persistence verification failed, and rollback is incomplete; do not retry. Check A-Box.sh and the SNI cache first. Snapshots of the old script and old SNI cache are retained in /tmp (A-Box-update-old-*).' ;;
-        ru:update_script_persist_verify_failed_rollback_incomplete) echo 'Проверка сохранения результатов OTA не удалась, а откат выполнен не полностью; не повторяйте попытку, сначала проверьте A-Box.sh и кэш SNI. Снимки старого скрипта и старого кэша SNI сохранены в /tmp (A-Box-update-old-*).' ;;
-        fa:update_script_persist_verify_failed_rollback_incomplete) echo 'بررسی ماندگاری OTA ناموفق بود و بازگشت کامل نشده است؛ دوباره تلاش نکنید و ابتدا A-Box.sh و حافظه نهان SNI را بررسی کنید. اسنپ‌شات‌های اسکریپت قدیمی و حافظه نهان قدیمی SNI در /tmp (A-Box-update-old-*) نگه داشته شده‌اند.' ;;
-        zh-tw:update_script_persist_verify_failed_rollback_incomplete) echo 'OTA 持久化校驗失敗且回滾不完整；請勿重試，先檢查 A-Box.sh 與 SNI 快取。舊腳本快照與舊 SNI 快取快照保留於 /tmp（A-Box-update-old-*）。' ;;
-        ja:update_script_persist_verify_failed_rollback_incomplete) echo 'OTA の永続化の検証に失敗し、ロールバックも不完全です。再試行せず、まず A-Box.sh と SNI キャッシュを確認してください。旧スクリプトと旧 SNI キャッシュのスナップショットは /tmp（A-Box-update-old-*）に保持しています。' ;;
         zh:update_script_ota_record_write_failed) echo 'OTA 事务记录写入失败；脚本与 SNI 缓存均未更改。' ;;
         en:update_script_ota_record_write_failed) echo 'OTA transaction record could not be written; the script and SNI cache were not changed.' ;;
         ru:update_script_ota_record_write_failed) echo 'Не удалось записать запись транзакции OTA; скрипт и кэш SNI не изменены.' ;;
@@ -3239,12 +3209,6 @@ tr_msg() {
         fa:wl_hs_cert_ratelimit) echo 'صدور گواهی به دلیل محدودیت نرخ Let'\''s Encrypt رد شد: ۵ گواهی برای این IP در ۷ روز صادر شده است؛ زودترین تلاش مجدد پس از %s است. آن زمان نصب را دوباره اجرا کنید؛ مخزن گواهی و حساب ACME حفظ شده است.' ;;
         zh-tw:wl_hs_cert_ratelimit) echo '簽發被 Let'\''s Encrypt 限流拒絕：同一 IP 7 天內已簽發 5 張憑證，最早 %s 後可重試；屆時重跑安裝即可，憑證庫與 ACME 帳號已保留。' ;;
         ja:wl_hs_cert_ratelimit) echo '発行は Let'\''s Encrypt のレート制限で拒否されました。この IP は 7 日以内に 5 件の証明書を発行済みです。再試行は %s 以降に可能です。そのときにインストールを再実行してください。証明書ストアと ACME アカウントは保持されています。' ;;
-        zh:wl_hs_probe_warn) echo '证书已签发，但本机回环探测 Caddy 未通（服务可能尚在启动）：稍后打开网址确认；若仍不通，请看 /etc/ddr/abox-wallos-caddy.log。外网可达性取决于云安全组是否放行 TCP %s 与 TCP 80。' ;;
-        en:wl_hs_probe_warn) echo 'The certificate was issued, but the local loopback probe to Caddy did not pass (the service may still be starting): open the URL shortly to confirm; if it still fails, see /etc/ddr/abox-wallos-caddy.log. External reachability depends on the cloud security group allowing TCP %s and TCP 80.' ;;
-        ru:wl_hs_probe_warn) echo 'Сертификат выпущен, но локальная проверка Caddy через loopback не прошла (служба, возможно, ещё запускается): откройте адрес чуть позже для подтверждения; если не работает, см. /etc/ddr/abox-wallos-caddy.log. Внешняя доступность зависит от того, разрешены ли в группе безопасности TCP %s и TCP 80.' ;;
-        fa:wl_hs_probe_warn) echo 'گواهی صادر شد، اما بررسی محلی Caddy از راه loopback موفق نبود (سرویس ممکن است هنوز در حال راه‌اندازی باشد): کمی بعد نشانی را برای تأیید باز کنید؛ اگر همچنان نشد، /etc/ddr/abox-wallos-caddy.log را ببینید. دسترسی از بیرون به این بستگی دارد که گروه امنیتی ابری TCP %s و TCP 80 را اجازه دهد.' ;;
-        zh-tw:wl_hs_probe_warn) echo '憑證已簽發，但本機回環探測 Caddy 未通（服務可能尚在啟動）：稍後打開網址確認；若仍不通，請看 /etc/ddr/abox-wallos-caddy.log。外網可達性取決於雲安全組是否放行 TCP %s 與 TCP 80。' ;;
-        ja:wl_hs_probe_warn) echo '証明書は発行されましたが、Caddy へのローカルループバック探査が通りませんでした（サービスはまだ起動中の可能性があります）。しばらくしてから URL を開いて確認してください。それでも失敗する場合は /etc/ddr/abox-wallos-caddy.log を確認してください。外部からの到達性は、クラウドのセキュリティグループで TCP %s と TCP 80 が許可されているかによります。' ;;
         zh:wl_hs_tls_ok) echo 'TLS 握手自检通过（SNI / 无 SNI 双路正常）。' ;;
         en:wl_hs_tls_ok) echo 'TLS handshake self-check passed (SNI and no-SNI both OK).' ;;
         ru:wl_hs_tls_ok) echo 'Самопроверка TLS-рукопожатия пройдена (SNI и без SNI - OK).' ;;
@@ -4787,12 +4751,6 @@ tr_msg() {
         fa:rb_continue) echo 'بازیابی ادامه یابد؟ [Y/N]: ' ;;
         zh-tw:rb_continue) echo '繼續還原？[Y/N]: ' ;;
         ja:rb_continue) echo '復元を続行しますか？[Y/N]: ' ;;
-        zh:rb_snapshot_fail) echo '恢复前快照创建失败。' ;;
-        en:rb_snapshot_fail) echo 'Pre-restore snapshot creation failed.' ;;
-        ru:rb_snapshot_fail) echo 'Не удалось создать снимок перед восстановлением.' ;;
-        fa:rb_snapshot_fail) echo 'ایجاد snapshot پیش از بازیابی ناموفق بود.' ;;
-        zh-tw:rb_snapshot_fail) echo '還原前快照建立失敗。' ;;
-        ja:rb_snapshot_fail) echo '復元前スナップショットの作成に失敗しました。' ;;
         zh:rb_done) echo '恢复完成。' ;;
         en:rb_done) echo 'Restore completed.' ;;
         ru:rb_done) echo 'Восстановление завершено.' ;;
@@ -7390,6 +7348,12 @@ tr_msg() {
         ru:trojan_env_port_fail) echo 'Порт Trojan %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
         fa:trojan_env_port_fail) echo 'پورت Trojan %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
         ja:trojan_env_port_fail) echo 'Trojan ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
+        zh:socks_env_port_fail) echo 'SOCKS5 端口 %s 未能记入 .env；自愈覆盖检查将暂不期待该端口。' ;;
+        zh-tw:socks_env_port_fail) echo 'SOCKS5 連接埠 %s 未能記入 .env；自愈覆蓋檢查將暫不期待該連接埠。' ;;
+        en:socks_env_port_fail) echo 'SOCKS5 port %s could not be recorded in .env; the self-heal coverage check will not expect this port yet.' ;;
+        ru:socks_env_port_fail) echo 'Порт SOCKS5 %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
+        fa:socks_env_port_fail) echo 'پورت SOCKS5 %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
+        ja:socks_env_port_fail) echo 'SOCKS5 ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
         zh:bk_created) echo '备份已创建：' ;;
         en:bk_created) echo 'Backup created:' ;;
         ru:bk_created) echo 'Резервная копия создана:' ;;
@@ -10415,12 +10379,6 @@ tr_msg() {
         ru:fw2_v4_check) echo 'Невозможно проверить правило брандмауэра IPv4: %s' ;;
         fa:fw2_v4_check) echo 'بررسی قانون دیوار آتش IPv4 ممکن نیست: %s' ;;
         ja:fw2_v4_check) echo 'IPv4 ファイアウォールルールを確認できません： %s' ;;
-        zh:fw2_v6_allow) echo 'IPv6 防火墙放行失败: %s' ;;
-        zh-tw:fw2_v6_allow) echo 'IPv6 防火牆放行失敗: %s' ;;
-        en:fw2_v6_allow) echo 'The IPv6 firewall open failed: %s' ;;
-        ru:fw2_v6_allow) echo 'Не удалось открыть порт в брандмауэре IPv6: %s' ;;
-        fa:fw2_v6_allow) echo 'باز کردن پورت در دیوار آتش IPv6 ناموفق بود: %s' ;;
-        ja:fw2_v6_allow) echo 'IPv6 ファイアウォールの開放に失敗しました： %s' ;;
         zh:fw2_v6_check) echo '无法检查 IPv6 防火墙规则: %s' ;;
         zh-tw:fw2_v6_check) echo '無法檢查 IPv6 防火牆規則: %s' ;;
         en:fw2_v6_check) echo 'Cannot check the IPv6 firewall rule: %s' ;;
@@ -11369,12 +11327,6 @@ tr_msg() {
         ru:cf_download) echo 'Не удалось загрузить cloudflared.' ;;
         fa:cf_download) echo 'دانلود cloudflared ناموفق بود.' ;;
         ja:cf_download) echo 'cloudflared のダウンロードに失敗しました。' ;;
-        zh:cf_exec) echo 'cloudflared 执行校验失败。' ;;
-        zh-tw:cf_exec) echo 'cloudflared 執行校驗失敗。' ;;
-        en:cf_exec) echo 'The cloudflared execution check failed.' ;;
-        ru:cf_exec) echo 'Проверка запуска cloudflared не пройдена.' ;;
-        fa:cf_exec) echo 'بررسی اجرای cloudflared ناموفق بود.' ;;
-        ja:cf_exec) echo 'cloudflared の実行チェックに失敗しました。' ;;
         zh:cf_install) echo 'cloudflared 原子安装失败。' ;;
         zh-tw:cf_install) echo 'cloudflared 原子安裝失敗。' ;;
         en:cf_install) echo 'Failed to atomically install cloudflared.' ;;
@@ -11531,12 +11483,6 @@ tr_msg() {
         fa:vless_enc_no_template) echo 'پیکربندی فعلی inboundهای Vision/XHTTP ندارد، بنابراین نمی‌توان inbound رمزگذاری‌شده متناظر را ساخت.' ;;
         zh-tw:vless_enc_no_template) echo '目前設定沒有 Vision/XHTTP 入站，無法建立對應的加密入站。' ;;
         ja:vless_enc_no_template) echo '現在の設定には Vision/XHTTP inbound がないため、対応する暗号化 inbound を作成できません。' ;;
-        zh:cf_upa_pin_fail) echo 'cloudflared 版本记录写入失败，下次安装可能回退到固定版本。' ;;
-        en:cf_upa_pin_fail) echo 'Failed to record the cloudflared version; the next install may fall back to the pinned version.' ;;
-        ru:cf_upa_pin_fail) echo 'Не удалось записать версию cloudflared; следующая установка может вернуться к закреплённой версии.' ;;
-        fa:cf_upa_pin_fail) echo 'ثبت نسخه cloudflared ناموفق بود؛ نصب بعدی ممکن است به نسخه ثابت برگردد.' ;;
-        zh-tw:cf_upa_pin_fail) echo 'cloudflared 版本記錄寫入失敗，下次安裝可能回退到固定版本。' ;;
-        ja:cf_upa_pin_fail) echo 'cloudflared のバージョン記録に失敗しました。次回のインストールで固定版に戻る可能性があります。' ;;
         zh:cf_upa_restart_fail) echo 'cloudflared 已更新，但已管隧道重启失败，请手动检查隧道状态。' ;;
         en:cf_upa_restart_fail) echo 'cloudflared updated, but restarting the managed tunnels failed; check the tunnel status manually.' ;;
         ru:cf_upa_restart_fail) echo 'cloudflared обновлён, но перезапуск управляемых туннелей не удался; проверьте статус туннелей вручную.' ;;
@@ -11561,12 +11507,6 @@ tr_msg() {
         fa:cf_register_unknown) echo 'ثبت رد شد: فایل باینری نصب‌شده cloudflared با هیچ خلاصه معتبری مطابقت ندارد (نسخه ناشناخته یا دستکاری‌شده)؛ به‌عنوان هدف ثبت نمی‌شود و اجرا هم نشده است.' ;;
         zh-tw:cf_register_unknown) echo '登記拒絕：已裝 cloudflared 二進位與任何可信摘要均不相符（未知版本或已被竄改），不會將其登記為目標，也不會執行它。' ;;
         ja:cf_register_unknown) echo '登録を拒否します：インストール済み cloudflared バイナリが信頼できるダイジェストと一致しません（不明なバージョンまたは改ざん）。目標として登録せず、実行もしませんでした。' ;;
-        zh:cf_installed_unparsable) echo '无法判定已装 cloudflared 版本（--version 输出无法解析），拒绝替换该未经核实的二进制。请手动移除它并重新安装钉版。' ;;
-        en:cf_installed_unparsable) echo 'Cannot determine the installed cloudflared version (unparsable --version output); refusing to replace the unverified binary. Remove it manually and reinstall the pinned release.' ;;
-        ru:cf_installed_unparsable) echo 'Не удалось определить установленную версию cloudflared (неразбираемый вывод --version); замена непроверенного бинарного файла отклонена. Удалите его вручную и переустановите закреплённый релиз.' ;;
-        fa:cf_installed_unparsable) echo 'نسخه نصب‌شده cloudflared قابل تشخیص نیست (خروجی --version قابل تجزیه نیست)؛ جایگزینی فایل باینری تأییدنشده رد می‌شود. آن را به‌صورت دستی حذف و نسخه ثابت را دوباره نصب کنید.' ;;
-        zh-tw:cf_installed_unparsable) echo '無法判定已裝 cloudflared 版本（--version 輸出無法解析），拒絕替換該未經核實的二進位。請手動移除它並重新安裝釘版。' ;;
-        ja:cf_installed_unparsable) echo 'インストール済み cloudflared のバージョンを判定できません（--version 出力が解析不能）。未検証のバイナリの置換を拒否します。手動で削除し、固定版を再インストールしてください。' ;;
         zh:cf_installed_unverified_replace) echo '已装 cloudflared 二进制无法验证（版本未知或摘要不符），不会执行它；将用已校验的 %s 版本替换。' ;;
         en:cf_installed_unverified_replace) echo 'Installed cloudflared binary could not be authenticated (unknown version or digest mismatch); it will not be executed and will be replaced with the verified %s release.' ;;
         ru:cf_installed_unverified_replace) echo 'Установленный бинарный файл cloudflared не удалось проверить (неизвестная версия или несовпадение дайджеста); он не будет запущен и будет заменён проверенным выпуском %s.' ;;
@@ -11759,12 +11699,6 @@ tr_msg() {
         ru:hy2hop_pending_write_failed) echo 'Не удалось записать ожидающую идентификацию прыжков портов Hy2; создание правил прыжков отклонено.' ;;
         fa:hy2hop_pending_write_failed) echo 'نوشتن هویت در انتظار پرش پورت Hy2 ناموفق بود؛ ساخت قوانین پرش رد می‌شود.' ;;
         ja:hy2hop_pending_write_failed) echo '保留中の Hy2 ホップ識別情報の書き込みに失敗したため、ホップルールの作成を拒否します。' ;;
-        zh:hy2hop_history_capacity_refused) echo 'Hy2 跳跃身份记录已满（128 个），拒绝为新身份建规则；请先清理旧身份。' ;;
-        zh-tw:hy2hop_history_capacity_refused) echo 'Hy2 跳躍身份記錄已滿（128 個），拒絕為新身份建立規則；請先清理舊身份。' ;;
-        en:hy2hop_history_capacity_refused) echo 'The Hy2 hop identity record is full (128 identities); refusing to build rules for a new identity. Clean up old identities first.' ;;
-        ru:hy2hop_history_capacity_refused) echo 'Запись идентификаций прыжков портов Hy2 заполнена (128 идентификаций); создание правил для новой идентификации отклонено. Сначала очистите старые идентификации.' ;;
-        fa:hy2hop_history_capacity_refused) echo 'رکورد هویت پرش پورت Hy2 پر است (128 هویت)؛ ساخت قوانین برای هویت جدید رد می‌شود. ابتدا هویت‌های قدیمی را پاک کنید.' ;;
-        ja:hy2hop_history_capacity_refused) echo 'Hy2 ホップ識別情報レコードがいっぱいです（128 件）。新しい識別情報のルール作成を拒否します。まず古い識別情報をクリーンアップしてください。' ;;
         zh:hy2hop_history_corrupt) echo 'Hy2 跳跃身份记录不可读或已损坏（坏行、未知版本、权限或链接异常）；拒绝删除任何规则，本次零删除。' ;;
         zh-tw:hy2hop_history_corrupt) echo 'Hy2 跳躍身份記錄無法讀取或已損壞（壞列、未知版本、權限或連結異常）；拒絕刪除任何規則，本次零刪除。' ;;
         en:hy2hop_history_corrupt) echo 'The Hy2 hop identity record is unreadable or corrupt (bad row, unknown version, permission or link problem); refusing to delete any rules, nothing deleted.' ;;
@@ -12017,12 +11951,6 @@ tr_msg() {
         ru:tp_lang_write) echo 'Не удалось записать состояние языка.' ;;
         fa:tp_lang_write) echo 'نوشتن وضعیت زبان ناموفق بود.' ;;
         ja:tp_lang_write) echo '言語状態を書き込めませんでした。' ;;
-        zh:tp_lock) echo '重新获取 A-Box 运行锁失败；可能另有实例已启动。请退出后重试。' ;;
-        zh-tw:tp_lock) echo '重新獲取 A-Box 執行鎖失敗；可能另有實例已啟動。請退出後重試。' ;;
-        en:tp_lock) echo 'Failed to re-acquire the A-Box run lock; another instance may already be running. Exit and retry.' ;;
-        ru:tp_lock) echo 'Не удалось повторно получить блокировку запуска A-Box; возможно, уже запущен другой экземпляр. Выйдите и повторите.' ;;
-        fa:tp_lock) echo 'دریافت مجدد قفل اجرای A-Box ناموفق بود؛ ممکن است نمونه دیگری در حال اجرا باشد. خارج شوید و دوباره تلاش کنید.' ;;
-        ja:tp_lock) echo 'A-Box 実行ロックの再取得に失敗しました。別のインスタンスが実行中の可能性があります。終了して再試行してください。' ;;
         zh:tp_tty_menu) echo '当前环境无可交互 TTY，无法运行交互式菜单。' ;;
         zh-tw:tp_tty_menu) echo '目前環境無可互動 TTY，無法運行互動式選單。' ;;
         en:tp_tty_menu) echo 'There is no interactive TTY in the current environment; cannot run the interactive menu.' ;;
@@ -12131,12 +12059,6 @@ tr_msg() {
         fa:abox_zram_teardown_stop_failed) echo 'توقف فضای مبادلهٔ zram ناموفق بود؛ ابزار کمکی abox-zram و پیکربندی برای تلاش مجدد حفظ شده‌اند.' ;;
         zh-tw:abox_zram_teardown_stop_failed) echo 'zram 交換空間無法停止，已保留 abox-zram 輔助程式與設定以便重試。' ;;
         ja:abox_zram_teardown_stop_failed) echo 'zram のスワップ領域を停止できませんでした。再試行できるよう、abox-zram ヘルパーと設定を保持しました。' ;;
-        zh:allowport_ufw_global_rule) echo '%s/%s 已由非 A-Box UFW 全局规则放行；保留该规则且不声明所有权。' ;;
-        en:allowport_ufw_global_rule) echo '%s/%s is already allowed by a non-A-Box global UFW rule; preserving the rule without claiming ownership.' ;;
-        ru:allowport_ufw_global_rule) echo '%s/%s уже разрешён глобальным правилом UFW, не принадлежащим A-Box; правило сохраняется без заявления о принадлежности.' ;;
-        fa:allowport_ufw_global_rule) echo '%s/%s از قبل توسط یک قانون سراسری UFW غیرمتعلق به A-Box مجاز شده است؛ قانون حفظ می‌شود و ادعای مالکیت نمی‌شود.' ;;
-        zh-tw:allowport_ufw_global_rule) echo '%s/%s 已由不屬於 A-Box 的 UFW 全域規則允許通行；保留該規則，不宣告其所有權。' ;;
-        ja:allowport_ufw_global_rule) echo '%s/%s は A-Box 所有ではない UFW のグローバルルールで既に許可されています。ルールを保持し、所有権は主張しません。' ;;
         zh:apply_host_dns_cancelled) echo '已取消。' ;;
         en:apply_host_dns_cancelled) echo 'Cancelled.' ;;
         ru:apply_host_dns_cancelled) echo 'Отменено.' ;;
@@ -12173,12 +12095,6 @@ tr_msg() {
         fa:apply_host_dns_verify_mismatch) echo 'پس از اعمال تغییرات، مجموعه DNS سراسری با مقدار مورد انتظار مطابقت نداشت؛ تغییرات بازگردانده شد.' ;;
         zh-tw:apply_host_dns_verify_mismatch) echo '套用後的全域 DNS 集合與預期不符，已回滾。' ;;
         ja:apply_host_dns_verify_mismatch) echo '適用後のシステム全体の DNS セットが期待値と一致しなかったため、ロールバックしました。' ;;
-        zh:dns_rollback_failed_staging_removed) echo 'DNS 回滚失败；本次快照暂存目录已删除。基线快照仍保留，可用 DNS 菜单回滚。' ;;
-        en:dns_rollback_failed_staging_removed) echo 'DNS rollback failed; the per-attempt snapshot staging directory was removed. The baseline snapshot is preserved; use the DNS menu to roll back.' ;;
-        ru:dns_rollback_failed_staging_removed) echo 'Откат DNS не удался; временный каталог снимка этой попытки удалён. Базовый снимок сохранён; для отката используйте меню DNS.' ;;
-        fa:dns_rollback_failed_staging_removed) echo 'بازگشت DNS ناموفق بود؛ پوشه موقت نسخه این تلاش حذف شد. نسخه پایه حفظ شده است؛ برای بازگشت از منوی DNS استفاده کنید.' ;;
-        zh-tw:dns_rollback_failed_staging_removed) echo 'DNS 回滾失敗；本次快照暫存目錄已刪除。基線快照仍保留，可用 DNS 選單回滾。' ;;
-        ja:dns_rollback_failed_staging_removed) echo 'DNS のロールバックに失敗しました。今回のスナップショット用一時ディレクトリは削除されました。ベースラインのスナップショットは保持されています。ロールバックするには DNS メニューを使用してください。' ;;
         zh:dns_rollback_failed_staging_kept) echo 'DNS 回滚失败；本次快照暂存目录已保留，可手动回滚。基线快照仍保留。' ;;
         en:dns_rollback_failed_staging_kept) echo 'DNS rollback failed; the per-attempt snapshot staging directory was kept for a manual rollback. The baseline snapshot is preserved.' ;;
         ru:dns_rollback_failed_staging_kept) echo 'Откат DNS не удался; временный каталог снимка этой попытки сохранён для отката вручную. Базовый снимок сохранён.' ;;
@@ -12815,24 +12731,6 @@ tr_msg() {
         fa:run_local_sni_mini_benchmark_title) echo 'گزینش محلی SNI برای میزبان کوچک' ;;
         zh-tw:run_local_sni_mini_benchmark_title) echo '迷你主機本機 SNI 優選' ;;
         ja:run_local_sni_mini_benchmark_title) echo 'ミニホストのローカル SNI 最適選択' ;;
-        zh:run_remote_bash_script_download_failed) echo '远程脚本下载失败: %s' ;;
-        en:run_remote_bash_script_download_failed) echo 'Remote script download failed: %s' ;;
-        ru:run_remote_bash_script_download_failed) echo 'Не удалось загрузить удалённый скрипт: %s' ;;
-        fa:run_remote_bash_script_download_failed) echo 'دانلود اسکریپت راه دور ناموفق بود: %s' ;;
-        zh-tw:run_remote_bash_script_download_failed) echo '遠端腳本下載失敗: %s' ;;
-        ja:run_remote_bash_script_download_failed) echo 'リモートスクリプトのダウンロードに失敗しました: %s' ;;
-        zh:run_remote_bash_script_syntax_failed) echo '远程脚本语法校验失败: %s' ;;
-        en:run_remote_bash_script_syntax_failed) echo 'Remote script syntax check failed: %s' ;;
-        ru:run_remote_bash_script_syntax_failed) echo 'Проверка синтаксиса удалённого скрипта не пройдена: %s' ;;
-        fa:run_remote_bash_script_syntax_failed) echo 'بررسی نحو اسکریپت راه دور ناموفق بود: %s' ;;
-        zh-tw:run_remote_bash_script_syntax_failed) echo '遠端腳本語法檢查失敗: %s' ;;
-        ja:run_remote_bash_script_syntax_failed) echo 'リモートスクリプトの構文チェックに失敗しました: %s' ;;
-        zh:run_remote_bash_script_tmpfile_failed) echo '远程脚本临时文件创建失败。' ;;
-        en:run_remote_bash_script_tmpfile_failed) echo 'Failed to create a temporary file for the remote script.' ;;
-        ru:run_remote_bash_script_tmpfile_failed) echo 'Не удалось создать временный файл для удалённого скрипта.' ;;
-        fa:run_remote_bash_script_tmpfile_failed) echo 'ایجاد فایل موقت برای اسکریپت راه دور ناموفق بود.' ;;
-        zh-tw:run_remote_bash_script_tmpfile_failed) echo '遠端腳本的暫存檔建立失敗。' ;;
-        ja:run_remote_bash_script_tmpfile_failed) echo 'リモートスクリプト用の一時ファイルの作成に失敗しました。' ;;
         zh:setup_geo_cron_flock_missing) echo 'flock 命令不可用：Geo 更新脚本依赖 flock 锁，缺失时脚本会静默退出，拒绝安装。' ;;
         en:setup_geo_cron_flock_missing) echo 'flock is unavailable: the Geo update script requires a flock lock and will exit silently without it. Installation refused.' ;;
         ru:setup_geo_cron_flock_missing) echo 'Команда flock недоступна: скрипт обновления Geo требует блокировки flock и без неё завершится без сообщений. Установка отклонена.' ;;
@@ -31785,6 +31683,24 @@ env_set_trojan_port() {
     return 0
 }
 
+# Standalone SOCKS5 counterpart of env_set_trojan_port: record the
+# listener port in .env so the self-heal coverage gate and the
+# firewall/health readers that key off SOCKS_PORT expect it. The
+# standalone deployers never synced it, so .env kept a stale/empty
+# SOCKS_PORT while the live config served the new port. Reuses the
+# generic env_set_value upsert below (temp-file + rename, env_quote)
+# instead of a second sed writer. Best-effort: rc 0 recorded,
+# rc 1 not recorded (invalid port, missing/symlink .env, write
+# failure). With several SOCKS5 instances the last deploy wins,
+# same single-key limitation as TROJAN_PORT.
+env_set_socks_port() {
+    local _port="${1:-}"
+    valid_canonical_port "$_port" || return 1
+    env_set_value SOCKS_PORT "$_port" || return 1
+    SOCKS_PORT="$_port"
+    return 0
+}
+
 # D-leg (VLESS native encryption, opt-in): generic single-key upsert
 # for .env (same replace-or-append model as env_set_trojan_port, but
 # without the port validation -- callers validate their own values).
@@ -37909,16 +37825,6 @@ xray_api_add_inbound() {
     return 0
 }
 
-# Low-level: remove an inbound from the running Xray by tag via gRPC API.
-# $1 = inbound tag. The built-in "api" tag is protected and always refused.
-xray_api_remove_inbound() {
-    local tag="$1"
-    [[ -n "$tag" && "$tag" != 'api' ]] || return 1
-    [[ -x /usr/local/bin/xray ]] || return 1
-    /usr/local/bin/xray api rmi --server="$XRAY_API_SERVER" "$tag" >/dev/null 2>&1
-}
-
-
 # Ensure an Xray-family config carries the stats/policy blocks and the
 # loopback API inbound that per-user accounting (fix47) relies on.
 # Idempotent. Used when the multi-user manager first touches a config
@@ -42238,6 +42144,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_sb_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
+    # Record the SOCKS5 port in .env, same as the Xray standalone
+    # deployer (trojan precedent, both cores); best-effort, the
+    # deploy already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -47812,8 +47722,25 @@ users_reg_is_live() {
 }
 
 _menu_info_collect() {
-    [[ -n "${_MI_COLLECTED:-}" ]] && return 0
+    # A3 (audit-20261206): TTL cache. A full collect costs ~0.3-0.5s
+    # (72 command substitutions, 26 jq on a deployed host, parallel
+    # timeout probes), and main_loop used to unset _MI_COLLECTED
+    # after every choice, so even an invalid-input redraw paid it
+    # again. Cache for 15s (SECONDS is a bash builtin: no fork, and
+    # nothing in this script assigns it): read-only returns
+    # (view/guide/invalid) inside the window redraw instantly,
+    # while staleness is hard-bounded at 15s. main_loop invalidates
+    # explicitly after any state-changing choice, so a deploy /
+    # uninstall / toggle is never masked by the cache; only
+    # external changes (service crash, traffic) can lag, by <15s,
+    # on an informational panel. A missing/corrupt timestamp
+    # recollects (fail fresh, never stale-forever).
+    if [[ -n "${_MI_COLLECTED:-}" && "${_MI_COLLECTED_SEC:-}" =~ ^[0-9]+$ ]] \
+        && (( SECONDS - _MI_COLLECTED_SEC >= 0 && SECONDS - _MI_COLLECTED_SEC < 15 )); then
+        return 0
+    fi
     _MI_COLLECTED=1
+    _MI_COLLECTED_SEC=$SECONDS
 
     # AP-01-residual (B-leg): strip-once JSONC views of the two live
     # core configs. Both files may legally carry // or /* */ comments
@@ -50303,6 +50230,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # Record the SOCKS5 port in .env (trojan precedent) so the
+    # self-heal coverage gate expects it; best-effort, the deploy
+    # already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
@@ -53494,11 +53425,6 @@ EOF_TRAFFIC
     [[ -z "${ABOX_TRAFFIC_TX_DIR:-}" ]] || capture_traffic_quota_expected_state "$ABOX_TRAFFIC_TX_DIR" || { msg "${RED}[!] $(tr_msg valid_hy2_bandwidth_mbps_cron_snapshot_failed)${NC}" >&2; return 1; }
 }
 
-disable_traffic_monitor() {
-    remove_abox_cron_block TRAFFIC || return 1
-    remove_owned_runtime_helper "$ABOX_DIR/traffic_monitor.sh" || return 1
-    clear_traffic_block_period || return 1
-}
 
 traffic_snapshot_file_hash() {
     local file="$1"
@@ -65428,7 +65354,17 @@ user_guard_tick() {
     # the tick (return 1 with a diagnostic), like the fd 8 main-lock
     # open failure below. The old `|| return 0` reported success
     # while skipping the whole round of quota/expiry/window checks.
-    exec 9>>/run/A-Box-user-guard.lock || { msg "${RED}A-Box: cannot open user guard lock /run/A-Box-user-guard.lock.${NC}" >&2; return 1; }
+    # HARD-02 (audit-20261206): refuse a symlink / non-regular lock
+    # path before opening, same rule as open_runtime_flock_fd. A
+    # pre-planted symlink would redirect the flock to an arbitrary
+    # file, and a FIFO would block the >> open forever. /run is
+    # root-only, so this is defence in depth, not a vuln fix.
+    local _ug_guard_lock='/run/A-Box-user-guard.lock'
+    local _ug_main_lock="${LOCK_FILE:-/run/A-Box.lock}" _ug_fb_rc=0
+    if [[ -e "$_ug_guard_lock" || -L "$_ug_guard_lock" ]]; then
+        [[ -f "$_ug_guard_lock" && ! -L "$_ug_guard_lock" ]] || { msg "${RED}A-Box: user guard lock $_ug_guard_lock is not a regular file; refusing to follow it.${NC}" >&2; return 1; }
+    fi
+    exec 9>>"$_ug_guard_lock" || { msg "${RED}A-Box: cannot open user guard lock $_ug_guard_lock.${NC}" >&2; return 1; }
     flock -n 9; _flock_rc=$?
     if (( _flock_rc != 0 )); then
         # rc 1 is contention: another tick holds the lock, skip silently.
@@ -65438,6 +65374,21 @@ user_guard_tick() {
         (( _flock_rc == 1 )) || { msg "${RED}A-Box: flock failed (rc=$_flock_rc), not contention.${NC}" >&2; return 1; }
         return 0
     fi
+    # HARD-02: an interactive session on a flock-less / BusyBox-flock
+    # system holds the fallback directory lock instead of the main
+    # flock, so the fd 8 flock below would succeed and race its
+    # users_sync. Reuse the tri-state probe: 0 = live holder (skip
+    # this round silently, like flock contention), 1 = no live
+    # holder (proceed), 2 = unknown (fail closed with a diagnostic,
+    # never silent success). A stale residue dir (rc 1) does not
+    # block the tick; reclaiming it stays a manual action.
+    LOCK_FALLBACK_DIR="${LOCK_FALLBACK_DIR:-/run/A-Box.lock.d}"
+    fallback_runtime_lock_held || _ug_fb_rc=$?
+    case "$_ug_fb_rc" in
+        0) return 0 ;;
+        1) : ;;
+        *) msg "${RED}A-Box: fallback runtime lock state unknown; skipping this user guard tick.${NC}" >&2; return 1 ;;
+    esac
     # The tick entry point bypasses enter_runtime, so detect the
     # init system here: service-state helpers key off INIT_SYS and
     # would otherwise report every service as down (no stats would
@@ -65453,7 +65404,12 @@ user_guard_tick() {
         # flock error must not masquerade as success, or the quota
         # enforcement after this point would be silently disabled
         # (R10C12-01).
-        exec 8>>"${LOCK_FILE:-/run/A-Box.lock}" || { msg "${RED}A-Box: cannot open main runtime lock ${LOCK_FILE:-/run/A-Box.lock}.${NC}" >&2; return 1; }
+        # HARD-02: same symlink / non-regular refusal as the guard
+        # lock above (open_runtime_flock_fd rule) before the open.
+        if [[ -e "$_ug_main_lock" || -L "$_ug_main_lock" ]]; then
+            [[ -f "$_ug_main_lock" && ! -L "$_ug_main_lock" ]] || { msg "${RED}A-Box: main runtime lock $_ug_main_lock is not a regular file; refusing to follow it.${NC}" >&2; return 1; }
+        fi
+        exec 8>>"$_ug_main_lock" || { msg "${RED}A-Box: cannot open main runtime lock $_ug_main_lock.${NC}" >&2; return 1; }
         flock -n 8; _flock_rc=$?
         if (( _flock_rc != 0 )); then
             (( _flock_rc == 1 )) || { msg "${RED}A-Box: flock failed (rc=$_flock_rc), not contention.${NC}" >&2; return 1; }
@@ -71022,37 +70978,6 @@ _abox_child_term() {
     esac
 }
 
-run_remote_bash_script() {
-    local label="$1" url="$2" tmp sha
-    shift 2 || true
-    tmp=$(umask 077; mktemp /tmp/A-Box-remote.XXXXXX) || die "$(tr_msg run_remote_bash_script_tmpfile_failed)"
-    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 120 "$url" -o "$tmp"; then
-        rm -f "$tmp"
-        die "$(tprintf run_remote_bash_script_download_failed "$label")"
-    fi
-    chmod 600 "$tmp"
-    sha=$(sha256sum "$tmp" | awk '{print $1}')
-    msg "${YELLOW}[*] Remote script: ${label}${NC}"
-    msg "${YELLOW}[*] Source: ${url}${NC}"
-    msg "${YELLOW}[*] SHA256: ${sha}${NC}"
-    bash -n "$tmp" || { rm -f "$tmp"; die "$(tprintf run_remote_bash_script_syntax_failed "$label")"; }
-    confirm_remote_script_hash "$label" "$url" "$sha" || { rm -f "$tmp"; msg "${YELLOW}[*] Remote script execution canceled: ${label}${NC}"; return 130; }
-    # Third-party code is explicitly opt-in, but must not inherit any exported
-    # controller credentials (including secrets unknown to this script). Start
-    # from an empty environment and pass only the minimum non-secret runtime context.
-    env -i \
-        PATH="$PATH" \
-        HOME="${HOME:-/root}" \
-        LANG="${LANG:-C.UTF-8}" \
-        TERM="$(_abox_child_term)" \
-        bash "$tmp" "$@"
-    local rc=$?
-    rm -f "$tmp"
-    return "$rc"
-}
-
-
-
 sni_normalize_candidate_file() {
     local source="${1:-}" output="${2:-}" bytes line domain rows=0
     local -A seen=()
@@ -71291,18 +71216,6 @@ remove_sni_candidate_cache() {
     [[ ! -e "$cache" && ! -L "$cache" ]]
 }
 
-restore_sni_candidate_cache_snapshot() {
-    local backup="${1:-}" existed="${2:-0}" cache="${ABOX_DIR}/A-Box-sni-candidates.txt"
-    if [[ "$existed" == '1' ]]; then
-        [[ -n "$backup" && -f "$backup" && ! -L "$backup" ]] || return 1
-        install_file_atomically "$backup" "$cache" 600 || return 1
-        path_owned_by_root "$cache" && path_mode_has_no_group_other_write "$cache"
-        return $?
-    fi
-    [[ ! -e "$cache" && ! -L "$cache" ]] && return 0
-    remove_sni_candidate_cache
-}
-
 sni_resolve_public_ip() {
     local domain="${1:-}" ip any=0 chosen='' resolved=''
     valid_domain "$domain" || return 1
@@ -71464,13 +71377,11 @@ asn_lookup_ip() {
             # evidence for an A or B tier. Mark it and fall through to the
             # backup source below instead of giving up here.
             : > "$cache_dir/.rate_limited" 2>/dev/null || true
-            ABOX_SNI_ASN_RATE_LIMITED=1
         fi
         if [[ "$http_code" == '200' && -n "$body" ]] && command -v jq >/dev/null 2>&1; then
             org=$(jq -r '.org // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             country=$(jq -r '.country // "unknown"' <<< "$body" 2>/dev/null | tr '\t\n\r' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
             asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$org")
-            [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ipinfo'
         fi
     fi
     if [[ -z "${asn:-}" || "$asn" == 'unknown' ]]; then
@@ -71495,7 +71406,6 @@ asn_lookup_ip() {
                 asn=$(sed -nE 's/^(AS[0-9]+).*/\1/p' <<< "$_ipapi_as")
                 [[ -n "$_ipapi_cc" ]] && country="$_ipapi_cc"
                 [[ -n "$_ipapi_org" ]] && org="$_ipapi_org"
-                [[ -n "$asn" ]] && ABOX_SNI_ASN_SOURCE='ip-api'
             fi
         fi
     fi
@@ -100066,7 +99976,7 @@ N11EOF
     grep -Fq '[[ "$digest" == sha256:* && "${digest#sha256:}" =~ ^[A-Fa-f0-9]{64}$ ]]' "$source_body_file" || { echo 'FAIL: fetch helper must prevalidate GitHub digest before mirror retry'; failures=$((failures + 1)); }
     ( ABOX_ASSUME_YES_OTA=1 confirm_ota_script_hash 0000000000000000000000000000000000000000000000000000000000000000 https://example.com/script.sh ) >/dev/null 2>&1 && { echo 'FAIL: ABOX_ASSUME_YES_OTA must be rejected without allowlist'; failures=$((failures + 1)); }
     # N-05: assert the REAL env -i call site (not a self-matching pattern).
-    grep -Fq "env -i \\" "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
+    grep -Fq 'env -i PATH="$PATH"' "$source_body_file" || { echo 'FAIL: remote third-party scripts must not inherit GITHUB_TOKEN'; failures=$((failures + 1)); }
 
     [[ "$(normalize_port_spec 020000-025000)" == '20000:25000' ]] || { echo 'FAIL: normalize port range'; failures=$((failures + 1)); }
     HY2_DOMAIN=example.com HY2_ACME_TYPE=http CORE_IN=hysteria MODE_IN=HY2 VLESS_PORT=8443 XHTTP_PORT=9443 SS_PORT=2053 HY2_BASE_PORT=443 HY2_HOP=false HY2_HOP_IMPL=none
@@ -102269,7 +102179,7 @@ PY_SELFTEST_YAML
     # (never the hardcoded 8, which could be the caller's); the
     # assertion still requires a shared non-blocking flock.
     grep -Fq 'flock -s -n "$_status_lock_fd"' "$source_body_file" || { echo 'FAIL: status/preflight must use shared non-blocking flock'; failures=$((failures + 1)); }
-    grep -Fq 'umask 077; mktemp /tmp/A-Box-remote.XXXXXX' "$source_body_file" || { echo 'FAIL: remote script temp must use umask 077'; failures=$((failures + 1)); }
+    grep -Fq 'abox_mktemp_exec_dir A-Box-test-tool' "$source_body_file" || { echo 'FAIL: mirrored test script temp must use private mktemp dir'; failures=$((failures + 1)); }
     ! grep -Fq 'mktemp /tmp/A-Box-remote.XXXXXX.sh' "$source_body_file" || { echo 'FAIL: remote script temp must not use .sh suffix (BusyBox mktemp requires template to end with XXXXXX)'; failures=$((failures + 1)); }
     grep -Fq 'unset ABOX_DIE_HOOK' "$source_body_file" || { echo 'FAIL: enter_runtime must ignore ambient ABOX_DIE_HOOK'; failures=$((failures + 1)); }
 
@@ -103815,7 +103725,17 @@ main_loop() {
             0) clear; exit 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $choice${NC}"; sleep 1 ;;
         esac
-        unset _MI_COLLECTED
+        # A3: keep the 15s TTL menu-info cache across read-only
+        # choices (12 view, 13 guide) and invalid input; invalidate
+        # after anything that can change state (deploys, toolbox,
+        # OTA, tuning, cleanup, traffic, other protocols, language,
+        # uninstall, one-click) so the next panel is never stale
+        # about our own actions.
+        case "$choice" in
+            12|13) : ;;
+            1|2|3|4|5|6|7|8|9|10|11|14|15|16|17|18|19|20|r|R) unset _MI_COLLECTED _MI_COLLECTED_SEC ;;
+            *) : ;;
+        esac
     done
 }
 

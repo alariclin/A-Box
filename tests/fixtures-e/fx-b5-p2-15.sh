@@ -147,6 +147,16 @@ cat > "$TMP/bin15b/mv" <<'EOF_MV2'
 # Pass-through mv: in this sub-case the final rename MUST succeed (the
 # new db goes live); only the sidecar removal fails. Shadows bin15's
 # failing mv (bin15b precedes bin15 in PATH).
+# Swap marker (GPT re-review): when the final `mv -fT ... wallos.db`
+# succeeds, record the swap event IN docker.log, in true chronological
+# order with the stop/start lines, so the assertion below can bound on
+# the actual swap instead of the last stop.
+last="${@: -1}"
+if [[ "$1" == -fT && "$last" == */wallos.db ]]; then
+    /bin/mv "$@"; _rc=$?
+    if [[ "$_rc" == 0 ]]; then printf 'swap-installed %s\n' "$last" >> "$TMP/docker.log"; fi
+    exit "$_rc"
+fi
 exec /bin/mv "$@"
 EOF_MV2
 chmod +x "$TMP/bin15b/rm" "$TMP/bin15b/mv"
@@ -154,8 +164,42 @@ chmod +x "$TMP/bin15b/rm" "$TMP/bin15b/mv"
 export PATH="$TMP/bin15b:$TMP/bin15:$PATH"
 : > "$TMP/mv.log"
 : > "$TMP/docker.log"
+# Assertion boundary (GPT re-review): bound on the actual SWAP event
+# (the swap-installed marker the mv stub writes into docker.log), not
+# on the last stop. The old last-stop boundary missed the unsafe
+# sequence swap -> start -> stop (a later stop hid the start). The
+# docker log may contain an EARLY start: resuming run 1's terminal
+# journal restarts the container on the old db once that db is
+# verified intact, before this repair stops it again for the swap.
+# That resume start is safe and intended -- it precedes the swap.
+# Invariant: a swap marker exists (fail closed if the swap never
+# happened, so the check cannot pass vacuously) and no start follows it.
+no_start_after_swap() { # $1 = docker.log path
+    local _swap
+    _swap=$(grep -n '^swap-installed ' "$1" | head -1 | cut -d: -f1)
+    [[ -n "$_swap" ]] || return 1
+    ! tail -n +"$((_swap + 1))" "$1" | grep -q '^start '
+}
+# Counterexample self-test of the assertion itself (synthetic logs):
+# the unsafe swap->start->stop sequence MUST be caught (the old
+# last-stop boundary passed it), resume-before-swap MUST pass, and a
+# log with no swap marker MUST fail closed.
+printf 'stop wallos\nswap-installed /x/wallos.db\nstart wallos\nstop wallos\n' > "$TMP/swap-unsafe.log"
+printf 'start wallos\nstop wallos\nswap-installed /x/wallos.db\n' > "$TMP/swap-safe.log"
+printf 'stop wallos\nswap-installed /x/wallos.db\nstart wallos\n' > "$TMP/swap-unsafe2.log"
+printf 'stop wallos\nstart wallos\n' > "$TMP/swap-none.log"
+if ! no_start_after_swap "$TMP/swap-unsafe.log" \
+   && no_start_after_swap "$TMP/swap-safe.log" \
+   && ! no_start_after_swap "$TMP/swap-unsafe2.log" \
+   && ! no_start_after_swap "$TMP/swap-none.log"; then
+    good "P2-15(swap-boundary self-test): swap->start->stop is CAUGHT (old last-stop boundary missed it), resume start before the swap passes, swap->start is caught, and no swap marker fails closed"
+else
+    bad "P2-15(swap-boundary self-test): assertion misclassifies a synthetic log"
+fi
 wallos_db_repair_poisoned </dev/null >"$TMP/db15b.log" 2>&1; rc15b=$?
 journal="$WALLOS_DIR/.db-repair-journal"
+_swap_seen=0; grep -q '^swap-installed ' "$TMP/docker.log" && _swap_seen=1
+_start_after_swap=0; no_start_after_swap "$TMP/docker.log" || _start_after_swap=1
 if [[ "$rc15b" == 1 ]] \
    && grep -q 'sidecar removal failed' "$TMP/db15b.log" \
    && grep -q '原数据库保留在' "$TMP/db15b.log" \
@@ -163,8 +207,8 @@ if [[ "$rc15b" == 1 ]] \
    && [[ "$(sha256sum "$WALLOS_DIR/db/wallos.db" | awk '{print $1}')" != "$hash_before" ]] \
    && [[ -f "$WALLOS_DIR/db/wallos.db-wal" ]] \
    && [[ "$(cat "$TMP/dstate/running")" == 0 ]] \
-   && ! grep -q '^start ' "$TMP/docker.log"; then
-    good "P2-15(sidecar, GPT arbitration): new db installed + hash-verified but the old -wal removal fails -> rc=1 ('sidecar removal failed' + backup path), journal phase=failed, live db IS the new template (hash changed), old -wal still present, container stays STOPPED (no start attempted) -- an unverified db+sidecar combination is never started"
+   && [[ "$_swap_seen" == 1 && "$_start_after_swap" == 0 ]]; then
+    good "P2-15(sidecar, GPT arbitration): new db installed + hash-verified but the old -wal removal fails -> rc=1 ('sidecar removal failed' + backup path), journal phase=failed, live db IS the new template (hash changed), old -wal still present, container stays STOPPED after the swap (swap-installed marker present, no start after the swap; an earlier resume restart on the verified old db is allowed) -- an unverified db+sidecar combination is never started"
 else
     bad "P2-15(sidecar): rc=$rc15b running=$(cat "$TMP/dstate/running") docker=[$(cat "$TMP/docker.log" | tr '\n' ' ')] journal=[$(cat "$journal" 2>/dev/null | tr '\n' ' ')] sidecars=[$(ls "$WALLOS_DIR/db/" | tr '\n' ' ')] log=$(tail -c 300 "$TMP/db15b.log")"
 fi

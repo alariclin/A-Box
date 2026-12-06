@@ -4424,7 +4424,7 @@ split_rule_del_interactive() {
 
 deploy_socks5_landing() {
     local port user pass cfg='/usr/local/etc/xray/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak='' old_port=''
     # M-24(2): tmp_json holds the cleartext SOCKS5 password and cfg_bak
     # a copy of the whole live config (all credentials). die() exits
     # the process, so a RETURN trap never fires on those paths; an
@@ -4617,6 +4617,13 @@ EOF_SVC
         _jq_cfg="$cfg"
     fi
 
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    # Only a numeric .port is taken; a range/string port
+    # (hand-edited config) is left alone.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (if (.port | type) == "number" then (.port | tostring) else empty end)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # If the tag already exists, replace it in place; otherwise hot-add.
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_jq_cfg" >/dev/null 2>&1; then
         local tmp_cfg
@@ -4682,6 +4689,11 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_cfg_backup "$cfg_bak" "$cfg"; then if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; fi; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
+    fi
     # Ensure the service is running (minimal-install path or API-unavailable hosts).
     ensure_service_running_soft xray || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; die "$(tr_msg dp_xray_restart)"; }
     rm -f -- "$cfg_bak"

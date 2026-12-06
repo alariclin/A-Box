@@ -7547,7 +7547,7 @@ deploy_xray_trojan_landing() {
 # Mirrors the Xray flow; no API hot-push: config rewrite + `sing-box check` + restart.
 deploy_singbox_trojan_landing() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
     # SX-TMP: $tmp_json holds the cleartext Trojan password and
     # $cfg_bak a copy of the live config (all credentials); die()
     # exits the process, so only an EXIT trap cleans them on the
@@ -7721,6 +7721,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "trojan")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg trojan_exists)${NC}"
@@ -7769,6 +7774,11 @@ EOF_SVC
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
@@ -7811,7 +7821,7 @@ EOF_SVC
 # live sing-box config by tag, validated with `sing-box check` before install.
 deploy_singbox_tuic() {
     local port pass uuid sni cc cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -7991,6 +8001,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "tuic")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg tuic_exists)${NC}"
@@ -8086,6 +8101,11 @@ EOF_SVC
     save_firewall_rules || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_tuic_prev_trap_exit"
@@ -8134,7 +8154,7 @@ snell_links_for() { # $1=ip $2=port $3=psk
 
 deploy_singbox_snell() {
     local port uuid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
     # live config (all credentials); die() exits the process, so only
     # an EXIT trap cleans them on the gate / post-install die paths
@@ -8290,6 +8310,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg snell_exists)${NC}"
@@ -8334,6 +8359,11 @@ EOF_SVC
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
@@ -8366,7 +8396,7 @@ EOF_SVC
 # inbound merged into the live sing-box config by tag, `sing-box check` first.
 deploy_singbox_anytls() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -8532,6 +8562,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "anytls")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg anytls_exists)${NC}"
@@ -8593,6 +8628,11 @@ EOF_SVC
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
@@ -8631,7 +8671,7 @@ EOF_SVC
 
 deploy_singbox_shadowtls() {
     local port pass inner sni cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json
+    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json old_port=''
     local itag='shadowtls-ss'; [[ "$tag" != 'shadowtls-in' ]] && itag="${tag}-ss"
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
@@ -8797,6 +8837,11 @@ EOF_SVC
     else
         _jq_cfg="$cfg"
     fi
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
     # refused redeploy leaves no secret temp file behind.
     # 2dh: same guard as R14C9-01, for the outer tag. An independent
@@ -8883,6 +8928,11 @@ EOF_SVC
     save_firewall_rules || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
     [[ -n "$cfg_bak" ]] && rm -f -- "$cfg_bak"
     (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
+    # C04: recycle the replaced port's rules when no inbound still
+    # uses it (shared ports survive; helper fails closed).
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_sh_prev_trap_exit"

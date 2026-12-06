@@ -7348,6 +7348,12 @@ tr_msg() {
         ru:trojan_env_port_fail) echo 'Порт Trojan %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
         fa:trojan_env_port_fail) echo 'پورت Trojan %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
         ja:trojan_env_port_fail) echo 'Trojan ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
+        zh:socks_env_port_fail) echo 'SOCKS5 端口 %s 未能记入 .env；自愈覆盖检查将暂不期待该端口。' ;;
+        zh-tw:socks_env_port_fail) echo 'SOCKS5 連接埠 %s 未能記入 .env；自愈覆蓋檢查將暫不期待該連接埠。' ;;
+        en:socks_env_port_fail) echo 'SOCKS5 port %s could not be recorded in .env; the self-heal coverage check will not expect this port yet.' ;;
+        ru:socks_env_port_fail) echo 'Порт SOCKS5 %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
+        fa:socks_env_port_fail) echo 'پورت SOCKS5 %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
+        ja:socks_env_port_fail) echo 'SOCKS5 ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
         zh:bk_created) echo '备份已创建：' ;;
         en:bk_created) echo 'Backup created:' ;;
         ru:bk_created) echo 'Резервная копия создана:' ;;
@@ -31677,6 +31683,24 @@ env_set_trojan_port() {
     return 0
 }
 
+# Standalone SOCKS5 counterpart of env_set_trojan_port: record the
+# listener port in .env so the self-heal coverage gate and the
+# firewall/health readers that key off SOCKS_PORT expect it. The
+# standalone deployers never synced it, so .env kept a stale/empty
+# SOCKS_PORT while the live config served the new port. Reuses the
+# generic env_set_value upsert below (temp-file + rename, env_quote)
+# instead of a second sed writer. Best-effort: rc 0 recorded,
+# rc 1 not recorded (invalid port, missing/symlink .env, write
+# failure). With several SOCKS5 instances the last deploy wins,
+# same single-key limitation as TROJAN_PORT.
+env_set_socks_port() {
+    local _port="${1:-}"
+    valid_canonical_port "$_port" || return 1
+    env_set_value SOCKS_PORT "$_port" || return 1
+    SOCKS_PORT="$_port"
+    return 0
+}
+
 # D-leg (VLESS native encryption, opt-in): generic single-key upsert
 # for .env (same replace-or-append model as env_set_trojan_port, but
 # without the port validation -- callers validate their own values).
@@ -42120,6 +42144,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_sb_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
+    # Record the SOCKS5 port in .env, same as the Xray standalone
+    # deployer (trojan precedent, both cores); best-effort, the
+    # deploy already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -50185,6 +50213,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # Record the SOCKS5 port in .env (trojan precedent) so the
+    # self-heal coverage gate expects it; best-effort, the deploy
+    # already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true

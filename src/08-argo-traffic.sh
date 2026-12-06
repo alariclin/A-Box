@@ -4724,6 +4724,10 @@ EOF_SVC
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # Record the SOCKS5 port in .env (trojan precedent) so the
+    # self-heal coverage gate expects it; best-effort, the deploy
+    # already committed.
+    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true

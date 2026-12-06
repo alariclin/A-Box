@@ -5741,6 +5741,12 @@ tr_msg() {
         ru:trojan_env_port_fail) echo 'Порт Trojan %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
         fa:trojan_env_port_fail) echo 'پورت Trojan %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
         ja:trojan_env_port_fail) echo 'Trojan ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
+        zh:socks_env_port_fail) echo 'SOCKS5 端口 %s 未能记入 .env；自愈覆盖检查将暂不期待该端口。' ;;
+        zh-tw:socks_env_port_fail) echo 'SOCKS5 連接埠 %s 未能記入 .env；自愈覆蓋檢查將暫不期待該連接埠。' ;;
+        en:socks_env_port_fail) echo 'SOCKS5 port %s could not be recorded in .env; the self-heal coverage check will not expect this port yet.' ;;
+        ru:socks_env_port_fail) echo 'Порт SOCKS5 %s не удалось записать в .env; проверка покрытия самовосстановления пока не будет ожидать этот порт.' ;;
+        fa:socks_env_port_fail) echo 'پورت SOCKS5 %s در .env ثبت نشد؛ بررسی پوشش خودترمیمی فعلا این پورت را انتظار نخواهد داشت.' ;;
+        ja:socks_env_port_fail) echo 'SOCKS5 ポート %s を .env に記録できませんでした。自己修復のカバレッジチェックは当面このポートを期待しません。' ;;
         zh:bk_created) echo '备份已创建：' ;;
         en:bk_created) echo 'Backup created:' ;;
         ru:bk_created) echo 'Резервная копия создана:' ;;

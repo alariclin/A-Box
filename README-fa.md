@@ -85,7 +85,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 
 | شماره | پروتکل | توضیح |
 |---:|---|---|
-| 1 | Trojan-Reality | تروجان مستقل با REALITY؛ هسته Xray یا sing-box به انتخاب شما |
+| 1 | Trojan-Reality | Trojan مستقل با REALITY؛ هسته Xray یا sing-box به انتخاب شما |
 | 2 | TUIC | ‏TUIC v5 روی sing-box، ‏UDP، گواهی خودامضا |
 | 3 | AnyTLS | ‏AnyTLS روی sing-box، با REALITY |
 | 4 | SOCKS5 / Mixed | ‏SOCKS5 مستقل با احراز هویت؛ هسته به انتخاب شما |

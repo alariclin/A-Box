@@ -23599,8 +23599,14 @@ _fw_restore_leg() {
         # branch overwrote $final_policy with the snapshot policy, so
         # restoring it here would install the snapshot policy (e.g.
         # DROP) instead of the live one (e.g. ACCEPT).
-        _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required." >&2
-        rm -f -- "$backup"
+        # GPT-D: delete the backup only when the policy restore
+        # succeeds; on failure it is the manual-recovery copy and
+        # its path is printed (INPUT may still be DROP-clamped).
+        if _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1; then
+            rm -f -- "$backup"
+        else
+            echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required (recovery backup: $backup)." >&2
+        fi
         return 1
     fi
 

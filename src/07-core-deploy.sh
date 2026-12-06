@@ -1306,15 +1306,32 @@ vless_enc_pick_ports() {
         if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision")' >/dev/null 2>&1; then _want_vision=1; fi
         if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp")' >/dev/null 2>&1; then _want_xhttp=1; fi
     fi
-    if (( _want_vision == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
-        VLESS_ENC_PORT="$_p"
-        env_set_value VLESS_ENC_PORT "$_p" || true
+    # GPT-D: the other leg's saved port is the mutual-exclusion peer
+    # only when that leg is also wanted or a live enc inbound for it
+    # exists; an unselected, non-listening leg must not force a
+    # reselect of an otherwise reusable saved port.
+    local _peer=''
+    if (( _want_vision == 1 )); then
+        _peer=''
+        if (( _want_xhttp == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_XHTTP_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_PORT="$_p"
+            env_set_value VLESS_ENC_PORT "$_p" || true
+        fi
     fi
-    if (( _want_xhttp == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
-        VLESS_ENC_XHTTP_PORT="$_p"
-        env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+    if (( _want_xhttp == 1 )); then
+        _peer=''
+        if (( _want_vision == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_XHTTP_PORT="$_p"
+            env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+        fi
     fi
     return 0
 }

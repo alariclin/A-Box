@@ -7,20 +7,28 @@
 set -u
 source "$(dirname "$0")/fx-lib.sh"
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
+[[ -n "$TMP" && -d "$TMP" ]] || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 failures=0
 
 # $1=func $2=anchor that must precede the publish $3=label
 check_publish() {
-    local f="$1" anchor="$2" label="$3" a p
+    local f="$1" anchor="$2" label="$3" a p pub_line above
     fx_extract_func "$INSTALL_SH" "$f" "$TMP/fn.sh" || { fx_fail "$label: extract $f"; failures=$((failures + 1)); return; }
     a=$(grep -nF "$anchor" "$TMP/fn.sh" | head -1 | cut -d: -f1)
     p=$(grep -nF '_xrc_publish_desired_config >/dev/null 2>&1 || true' "$TMP/fn.sh" | head -1 | cut -d: -f1)
-    if [[ -n "$a" && -n "$p" && "$a" -lt "$p" ]]; then
-        fx_pass "$label: best-effort publish@$p after $anchor@$a"
+    pub_line=''
+    [[ -n "$p" ]] && pub_line=$(sed -n "${p}p" "$TMP/fn.sh")
+    above=''
+    [[ -n "$p" && "$p" -gt 5 ]] && above=$(sed -n "$((p - 5)),$((p - 1))p" "$TMP/fn.sh")
+    # GPT-D: publish must be a top-level statement on the success
+    # path (exactly 4-space indent, no failure-branch opener in the
+    # lines above), not merely textually after the anchor.
+    if [[ -n "$a" && -n "$p" && "$a" -lt "$p" && "$pub_line" == '    _xrc_publish_desired_config >/dev/null 2>&1 || true' && "$above" != *'|| {'* ]]; then
+        fx_pass "$label: best-effort publish@$p after $anchor@$a on success path"
     else
-        fx_fail "$label: anchor=$a publish=$p (want anchor<publish, best-effort form)"
+        fx_fail "$label: anchor=$a publish=$p line=[$pub_line] (want anchor<publish, top-level, not in failure branch)"
         failures=$((failures + 1))
     fi
 }

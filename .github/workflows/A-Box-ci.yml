@@ -68,8 +68,8 @@ jobs:
             fi
           done
           shellcheck --severity=error scripts/update-core-mirror.sh scripts/prune-core-mirror.sh
-          # C07: the three verify gate scripts get the same bash -n +
-          # shellcheck coverage as the mirror scripts. fx-run-all is
+          # C07: the three verify gate scripts get the same syntax +
+          # lint coverage as the mirror scripts. fx-run-all is
           # deliberately NOT a CI job: local full run on b27652a
           # (2026-12-06) took ~11 min with 14/111 fixtures failing
           # for pre-existing sandbox-environment reasons (namespace

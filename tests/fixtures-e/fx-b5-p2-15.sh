@@ -156,6 +156,17 @@ export PATH="$TMP/bin15b:$TMP/bin15:$PATH"
 : > "$TMP/docker.log"
 wallos_db_repair_poisoned </dev/null >"$TMP/db15b.log" 2>&1; rc15b=$?
 journal="$WALLOS_DIR/.db-repair-journal"
+# The docker log may contain an EARLY start: resuming run 1's
+# terminal journal restarts the container on the old db once that
+# db is verified intact, before this repair stops it again for the
+# swap. That start is safe and intended. The invariant under test
+# is narrower: no start AFTER the final stop (the swap), i.e. the
+# unverified new-db + stale-sidecar combination is never started.
+_last_stop=$(grep -n '^stop ' "$TMP/docker.log" | tail -1 | cut -d: -f1)
+_start_after_stop=0
+if [[ -n "$_last_stop" ]] && tail -n +"$((_last_stop + 1))" "$TMP/docker.log" | grep -q '^start '; then
+    _start_after_stop=1
+fi
 if [[ "$rc15b" == 1 ]] \
    && grep -q 'sidecar removal failed' "$TMP/db15b.log" \
    && grep -q '原数据库保留在' "$TMP/db15b.log" \
@@ -163,8 +174,8 @@ if [[ "$rc15b" == 1 ]] \
    && [[ "$(sha256sum "$WALLOS_DIR/db/wallos.db" | awk '{print $1}')" != "$hash_before" ]] \
    && [[ -f "$WALLOS_DIR/db/wallos.db-wal" ]] \
    && [[ "$(cat "$TMP/dstate/running")" == 0 ]] \
-   && ! grep -q '^start ' "$TMP/docker.log"; then
-    good "P2-15(sidecar, GPT arbitration): new db installed + hash-verified but the old -wal removal fails -> rc=1 ('sidecar removal failed' + backup path), journal phase=failed, live db IS the new template (hash changed), old -wal still present, container stays STOPPED (no start attempted) -- an unverified db+sidecar combination is never started"
+   && [[ -n "$_last_stop" && "$_start_after_stop" == 0 ]]; then
+    good "P2-15(sidecar, GPT arbitration): new db installed + hash-verified but the old -wal removal fails -> rc=1 ('sidecar removal failed' + backup path), journal phase=failed, live db IS the new template (hash changed), old -wal still present, container stays STOPPED after the swap (no start after the final stop; an earlier resume restart on the verified old db is allowed) -- an unverified db+sidecar combination is never started"
 else
     bad "P2-15(sidecar): rc=$rc15b running=$(cat "$TMP/dstate/running") docker=[$(cat "$TMP/docker.log" | tr '\n' ' ')] journal=[$(cat "$journal" 2>/dev/null | tr '\n' ' ')] sidecars=[$(ls "$WALLOS_DIR/db/" | tr '\n' ' ')] log=$(tail -c 300 "$TMP/db15b.log")"
 fi

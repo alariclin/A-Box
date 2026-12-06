@@ -77,18 +77,67 @@ unset MOCK_V6_S_FAIL
 check_rc "P1-9b reorder returns 1 on v6 query failure" 1 "$rc"
 
 echo "=== P1-10b: rollback must refuse restore when version probes fail ==="
+# Q2-1: when the inner rollback fails but the live rules (policy
+# excluded) still match the pre-rollback state byte for byte, the
+# terminal DROP rule is provably in place, so the ACCEPT policy is
+# restored (no default-deny lockout) and the recovery snapshot is
+# kept. When the live rules differ, the DROP clamp stays.
+snap_list() { ls /run/A-Box-firewall-recovery.* 2>/dev/null | sort; }
+new_snapshot() { # $1 = before-list; print first snapshot not in it
+    local _f
+    for _f in /run/A-Box-firewall-recovery.*; do
+        [[ -e "$_f" ]] || continue
+        grep -qxF "$_f" <<< "$1" || { printf '%s' "$_f"; return 0; }
+    done
+    return 1
+}
 fw_mock_init
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
 export MOCK_VER_FAIL=1 MOCK_RESTORE_HELP_HAS_TEST=1 HOST_V6=0
 touch "$FW_MOCK_DIR/v4i-fail-once"
+_snap_before=$(snap_list)
 reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
 check_rc "P1-10b reorder returns 1 when first insert fails" 1 "$rc"
 no_restore_apply() { ! grep -q 'RESTOREv4.*--noflush' "$FW_MOCK_DIR/calls.log"; }
 check "P1-10b restore NOT invoked (version probes failed)" no_restore_apply
-check_str "P1-10b policy left DROP (fail-closed)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT DROP'
 order_ok() { [[ "$(grep -o 'A-Box-443-tcp-[A-Z]*' "$FW_MOCK_DIR/v4filter.txt" | tr '\n' ' ')" == "A-Box-443-tcp-DROP A-Box-443-tcp-WL " ]]; }
 check "P1-10b chain untouched (still DROP, WL)" order_ok
+check_str "P1-10b/Q2-1 policy restored ACCEPT (live rules match pre-rollback, terminal DROP in place)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT ACCEPT'
+_snap_kept=$(new_snapshot "$_snap_before")
+check "P1-10b/Q2-1 recovery snapshot kept after inner failure" test -n "$_snap_kept" -a -f "$_snap_kept"
+# Fixture cleanup of the snapshot production deliberately kept.
+[[ -n "$_snap_kept" ]] && rm -f -- "$_snap_kept"
+# Q2-1 counter-case: an external foreign rule appears mid-transaction,
+# so at rollback time the live rules differ from the pre-rollback
+# state -- the DROP clamp must stay (fail closed) and the snapshot
+# must be kept.
+fw_mock_init
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'
+fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-WL" -j ACCEPT'
+unset MOCK_VER_FAIL
+_orig_ipt_do=$(declare -f _iptables_do)
+_q21_mutated=0
+_iptables_do() {
+    local _cmd="$1"; shift
+    "$_cmd" "$@"; local _rc=$?
+    if (( _rc == 0 && _q21_mutated == 0 )) && [[ "${1:-}" == -I ]]; then
+        _q21_mutated=1
+        printf '%s\n' '-A INPUT -p tcp --dport 443 -j ACCEPT' >> "$FW_MOCK_DIR/v4filter.txt"
+    fi
+    return "$_rc"
+}
+_snap_before=$(snap_list)
+reorder_ss_whitelist_rules_one iptables 443 tcp WL DROP; rc=$?
+eval "$_orig_ipt_do"
+check_rc "P1-10b/Q2-1-neg reorder returns 1 on mid-transaction foreign change" 1 "$rc"
+check "P1-10b/Q2-1-neg external mutation really happened" test "$_q21_mutated" == 1
+check_str "P1-10b/Q2-1-neg policy left DROP (live rules differ from pre-rollback)" "$FW_MOCK_DIR/v4filter.txt" '-P INPUT DROP'
+_snap_kept=$(new_snapshot "$_snap_before")
+check "P1-10b/Q2-1-neg recovery snapshot kept" test -n "$_snap_kept" -a -f "$_snap_kept"
+[[ -n "$_snap_kept" ]] && rm -f -- "$_snap_kept"
+unset _orig_ipt_do _q21_mutated _snap_before _snap_kept
+export MOCK_VER_FAIL=1
 # Control: probes OK -> rollback runs restore, chain restored.
 fw_mock_init
 fw_rule v4 '-A INPUT -p tcp --dport 443 -m comment --comment "A-Box-443-tcp-DROP" -j DROP'

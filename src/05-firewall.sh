@@ -3662,9 +3662,24 @@ selected_port_pairs() {
     # port must be caught here. Gated on VLESS_ENC==1: a stale .env
     # value while ENC is off is not a live port. (release_ports reads
     # this list too; ENC ports are live listeners there as well.)
+    # Leg-gated like the build/firewall: only an ENC leg this mode
+    # builds reserves its port (ALL has no xhttp leg, so a saved
+    # xhttp-enc port must not dup-block the wizard). MODE_IN is the
+    # deploy target when set (dynamic scope from deploy/pre_install);
+    # with no mode known, both legs stay reserved (old behaviour).
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
-        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        local _enc_pair_mode="${MODE_IN:-${MODE:-}}"
+        if [[ -z "$_enc_pair_mode" ]]; then
+            add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+            add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        else
+            case "$_enc_pair_mode" in
+                *VISION*|*ALL*|VLESS_SS) add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1 ;;
+            esac
+            case "$_enc_pair_mode" in
+                *XHTTP*) add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1 ;;
+            esac
+        fi
     fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and

@@ -5485,7 +5485,7 @@ deploy_xray() {
     # itself is generated after the new binary lands, below.
     if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+        vless_enc_pick_ports "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     fi
     pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     _f3_clear_rebuild_wizard_defaults
@@ -5704,18 +5704,20 @@ EOF_SVC
     refresh_subscription_after_deploy || true
     view_config deploy
     # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
-    # Xray-only when the opt-in is on. The two-link note is only true
-    # when the xhttp-enc inbound actually exists in the live config; a
-    # Vision-only deploy has a single ENC link, so it gets the
-    # single-link note. An unreadable config keeps the old note.
+    # Xray-only when the opt-in is on. The note follows the ENC legs
+    # the live config actually has: two legs get the two-link note,
+    # one leg the single-link note, and no leg (a no-VLESS deploy,
+    # where ENC did not activate) gets no note at all instead of a
+    # claim about links that do not exist. An unreadable config
+    # keeps the old two-link note.
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        local _enc_note_xhttp='unknown'
-        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
-        if [[ "$_enc_note_xhttp" == 'no' ]]; then
-            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
-        else
-            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
-        fi
+        local _enc_note_legs='unknown'
+        _enc_note_legs=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then ([.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc")] | length | tostring) else "unknown" end' 2>/dev/null) || _enc_note_legs='unknown'
+        case "$_enc_note_legs" in
+            0) : ;;
+            1) msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}" ;;
+            *) msg "${YELLOW}$(tr_msg vless_enc_note)${NC}" ;;
+        esac
     fi
     # FAIL-1: Reality not verified = not a full success.
     (( _rv_failed == 0 )) || return 1

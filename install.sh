@@ -28024,9 +28024,24 @@ selected_port_pairs() {
     # port must be caught here. Gated on VLESS_ENC==1: a stale .env
     # value while ENC is off is not a live port. (release_ports reads
     # this list too; ENC ports are live listeners there as well.)
+    # Leg-gated like the build/firewall: only an ENC leg this mode
+    # builds reserves its port (ALL has no xhttp leg, so a saved
+    # xhttp-enc port must not dup-block the wizard). MODE_IN is the
+    # deploy target when set (dynamic scope from deploy/pre_install);
+    # with no mode known, both legs stay reserved (old behaviour).
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
-        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        local _enc_pair_mode="${MODE_IN:-${MODE:-}}"
+        if [[ -z "$_enc_pair_mode" ]]; then
+            add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+            add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        else
+            case "$_enc_pair_mode" in
+                *VISION*|*ALL*|VLESS_SS) add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1 ;;
+            esac
+            case "$_enc_pair_mode" in
+                *XHTTP*) add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1 ;;
+            esac
+        fi
     fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
@@ -36012,11 +36027,15 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
-    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
-    # picked before this step (vless_enc_pick_ports in deploy_xray).
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
-        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open only the ENC port
+    # of a leg this deploy actually builds (vless_enc_pick_ports in
+    # deploy_xray picks by the same legs). ALL is a 3-in-1 with no
+    # XHTTP leg, so its saved xhttp-enc port must not be opened; a
+    # no-VLESS mode (SS/HY2/...) builds no ENC inbound at all. ENC is
+    # Xray-only, so a sing-box deploy never opens either port.
+    if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' ]]; then
+        [[ "$HAS_VISION" == 'true' && -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ "$HAS_XHTTP" == 'true' && -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
     fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
@@ -36108,7 +36127,7 @@ build_xray_config() {
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
-        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -36626,13 +36645,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A saved port is
-# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
-# not the peer, not used by a live inbound); otherwise it is reselected.
-# The live config is stripped once here and shared by both checks.
-# Persists via env_set_value when a .env already exists (best-effort: a
-# fresh install persists through write_env instead).
+# Pick (once) and persist the ENC listening port(s) for the leg(s)
+# that will actually be built. $1 = deploy mode when called from
+# deploy_xray: the vision leg exists for VISION/ALL/VLESS_SS, the
+# xhttp leg only for XHTTP (ALL is a 3-in-1 with no XHTTP inbound, so
+# it must not pick an xhttp-enc port). A no-VLESS mode (SS/HY2/...)
+# picks neither leg: ENC simply does not activate for that deploy
+# (the VLESS_ENC flag and any saved ports are kept, so a later VLESS
+# deploy re-activates it; status keeps reporting the mismatch until
+# then). With no mode argument (vless_enc_enable) the legs are the
+# live config's exact vision/xhttp templates, mirroring
+# _vless_enc_build_inbounds; an unreadable/missing config picks
+# neither (the enable then fails on the missing template without
+# having rewritten .env ports). A non-selected leg is left untouched
+# (saved port kept for status/disable/re-enable); every consumer
+# (build, firewall, port-pair enumeration) gates on the leg itself.
+# A saved port is kept only if _vless_enc_saved_port_ok accepts it
+# (numeric, in range, not the peer, not used by a live inbound);
+# otherwise it is reselected. The live config is stripped once here
+# and shared by both checks. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
 vless_enc_pick_ports() {
+    local _mode="${1:-}" _want_vision=0 _want_xhttp=0
     local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
     # CD-07 (20261203): snapshot the pre-pick port keys (value + whether
     # the key exists in .env) before any rewrite, so a failed enable can
@@ -36662,12 +36697,21 @@ vless_enc_pick_ports() {
     else
         _cfg_missing=1
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+    if [[ -n "$_mode" ]]; then
+        case "$_mode" in *VISION*|*ALL*|VLESS_SS) _want_vision=1 ;; esac
+        case "$_mode" in *XHTTP*) _want_xhttp=1 ;; esac
+    elif (( _strip_ok == 1 )); then
+        # Enable path: exact live templates only (an existing
+        # xhttp-enc is not a template for a new xhttp-enc leg).
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision")' >/dev/null 2>&1; then _want_vision=1; fi
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp")' >/dev/null 2>&1; then _want_xhttp=1; fi
+    fi
+    if (( _want_vision == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
         VLESS_ENC_PORT="$_p"
         env_set_value VLESS_ENC_PORT "$_p" || true
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+    if (( _want_xhttp == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
         VLESS_ENC_XHTTP_PORT="$_p"
         env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
@@ -50911,7 +50955,7 @@ deploy_xray() {
     # itself is generated after the new binary lands, below.
     if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+        vless_enc_pick_ports "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     fi
     pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     _f3_clear_rebuild_wizard_defaults
@@ -51130,18 +51174,20 @@ EOF_SVC
     refresh_subscription_after_deploy || true
     view_config deploy
     # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
-    # Xray-only when the opt-in is on. The two-link note is only true
-    # when the xhttp-enc inbound actually exists in the live config; a
-    # Vision-only deploy has a single ENC link, so it gets the
-    # single-link note. An unreadable config keeps the old note.
+    # Xray-only when the opt-in is on. The note follows the ENC legs
+    # the live config actually has: two legs get the two-link note,
+    # one leg the single-link note, and no leg (a no-VLESS deploy,
+    # where ENC did not activate) gets no note at all instead of a
+    # claim about links that do not exist. An unreadable config
+    # keeps the old two-link note.
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        local _enc_note_xhttp='unknown'
-        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
-        if [[ "$_enc_note_xhttp" == 'no' ]]; then
-            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
-        else
-            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
-        fi
+        local _enc_note_legs='unknown'
+        _enc_note_legs=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then ([.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc")] | length | tostring) else "unknown" end' 2>/dev/null) || _enc_note_legs='unknown'
+        case "$_enc_note_legs" in
+            0) : ;;
+            1) msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}" ;;
+            *) msg "${YELLOW}$(tr_msg vless_enc_note)${NC}" ;;
+        esac
     fi
     # FAIL-1: Reality not verified = not a full success.
     (( _rv_failed == 0 )) || return 1
@@ -101092,12 +101138,23 @@ Authentication: ML-KEM-768, Post-Quantum
 "decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
 "encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"'
     _vless_enc_pick_pair "$_vl_one" >/dev/null 2>&1 && { echo 'FAIL: vlessenc parsing must reject a single-pair output'; failures=$((failures + 1)); }
-    # Opt-in build: both ENC inbounds appear with the pair descriptor
-    # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
-    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, ALL (3-in-1, no XHTTP leg): vision-enc appears
+    # with the pair descriptor on its own port and NO xhttp-enc is
+    # created (the split-state bug: xhttp-enc without plain xhttp).
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-all-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "xhttp" and .tag != "xhttp-enc")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: ALL with ENC must not create xhttp or xhttp-enc inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, XHTTP: xhttp-enc appears with the pair descriptor;
+    # the compatible inbounds stay "none" in both builds.
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config XHTTP "$tmp/xray/config-xhttp-enc.json" ) || { echo 'FAIL: build_xray_config XHTTP with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in ALL build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in XHTTP build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Downstream link fixtures need a live config carrying BOTH ENC
+    # legs (the historical both-templates state): merge the xhttp-enc
+    # inbound into the ALL build. This merged file is a fixture, not
+    # a topology any single deploy mode generates now.
+    jq --slurpfile x "$tmp/xray/config-xhttp-enc.json" '.inbounds += [$x[0].inbounds[] | select(.tag == "xhttp-enc")]' "$tmp/xray/config-all-enc.json" > "$tmp/xray/config-enc.json" || { echo 'FAIL: assemble both-ENC-legs live fixture'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
     # Case one: both plain templates present -> two ENC inbounds. The

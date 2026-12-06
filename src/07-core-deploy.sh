@@ -627,11 +627,15 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
-    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
-    # picked before this step (vless_enc_pick_ports in deploy_xray).
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
-        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open only the ENC port
+    # of a leg this deploy actually builds (vless_enc_pick_ports in
+    # deploy_xray picks by the same legs). ALL is a 3-in-1 with no
+    # XHTTP leg, so its saved xhttp-enc port must not be opened; a
+    # no-VLESS mode (SS/HY2/...) builds no ENC inbound at all. ENC is
+    # Xray-only, so a sing-box deploy never opens either port.
+    if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' ]]; then
+        [[ "$HAS_VISION" == 'true' && -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ "$HAS_XHTTP" == 'true' && -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
     fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
@@ -723,7 +727,7 @@ build_xray_config() {
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
-        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -1241,13 +1245,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A saved port is
-# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
-# not the peer, not used by a live inbound); otherwise it is reselected.
-# The live config is stripped once here and shared by both checks.
-# Persists via env_set_value when a .env already exists (best-effort: a
-# fresh install persists through write_env instead).
+# Pick (once) and persist the ENC listening port(s) for the leg(s)
+# that will actually be built. $1 = deploy mode when called from
+# deploy_xray: the vision leg exists for VISION/ALL/VLESS_SS, the
+# xhttp leg only for XHTTP (ALL is a 3-in-1 with no XHTTP inbound, so
+# it must not pick an xhttp-enc port). A no-VLESS mode (SS/HY2/...)
+# picks neither leg: ENC simply does not activate for that deploy
+# (the VLESS_ENC flag and any saved ports are kept, so a later VLESS
+# deploy re-activates it; status keeps reporting the mismatch until
+# then). With no mode argument (vless_enc_enable) the legs are the
+# live config's exact vision/xhttp templates, mirroring
+# _vless_enc_build_inbounds; an unreadable/missing config picks
+# neither (the enable then fails on the missing template without
+# having rewritten .env ports). A non-selected leg is left untouched
+# (saved port kept for status/disable/re-enable); every consumer
+# (build, firewall, port-pair enumeration) gates on the leg itself.
+# A saved port is kept only if _vless_enc_saved_port_ok accepts it
+# (numeric, in range, not the peer, not used by a live inbound);
+# otherwise it is reselected. The live config is stripped once here
+# and shared by both checks. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
 vless_enc_pick_ports() {
+    local _mode="${1:-}" _want_vision=0 _want_xhttp=0
     local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
     # CD-07 (20261203): snapshot the pre-pick port keys (value + whether
     # the key exists in .env) before any rewrite, so a failed enable can
@@ -1277,12 +1297,21 @@ vless_enc_pick_ports() {
     else
         _cfg_missing=1
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+    if [[ -n "$_mode" ]]; then
+        case "$_mode" in *VISION*|*ALL*|VLESS_SS) _want_vision=1 ;; esac
+        case "$_mode" in *XHTTP*) _want_xhttp=1 ;; esac
+    elif (( _strip_ok == 1 )); then
+        # Enable path: exact live templates only (an existing
+        # xhttp-enc is not a template for a new xhttp-enc leg).
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision")' >/dev/null 2>&1; then _want_vision=1; fi
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp")' >/dev/null 2>&1; then _want_xhttp=1; fi
+    fi
+    if (( _want_vision == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
         VLESS_ENC_PORT="$_p"
         env_set_value VLESS_ENC_PORT "$_p" || true
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+    if (( _want_xhttp == 1 )) && ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
         _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
         VLESS_ENC_XHTTP_PORT="$_p"
         env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true

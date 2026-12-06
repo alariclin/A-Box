@@ -3481,12 +3481,23 @@ Authentication: ML-KEM-768, Post-Quantum
 "decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
 "encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"'
     _vless_enc_pick_pair "$_vl_one" >/dev/null 2>&1 && { echo 'FAIL: vlessenc parsing must reject a single-pair output'; failures=$((failures + 1)); }
-    # Opt-in build: both ENC inbounds appear with the pair descriptor
-    # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
-    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, ALL (3-in-1, no XHTTP leg): vision-enc appears
+    # with the pair descriptor on its own port and NO xhttp-enc is
+    # created (the split-state bug: xhttp-enc without plain xhttp).
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-all-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "xhttp" and .tag != "xhttp-enc")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: ALL with ENC must not create xhttp or xhttp-enc inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, XHTTP: xhttp-enc appears with the pair descriptor;
+    # the compatible inbounds stay "none" in both builds.
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config XHTTP "$tmp/xray/config-xhttp-enc.json" ) || { echo 'FAIL: build_xray_config XHTTP with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in ALL build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in XHTTP build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Downstream link fixtures need a live config carrying BOTH ENC
+    # legs (the historical both-templates state): merge the xhttp-enc
+    # inbound into the ALL build. This merged file is a fixture, not
+    # a topology any single deploy mode generates now.
+    jq --slurpfile x "$tmp/xray/config-xhttp-enc.json" '.inbounds += [$x[0].inbounds[] | select(.tag == "xhttp-enc")]' "$tmp/xray/config-all-enc.json" > "$tmp/xray/config-enc.json" || { echo 'FAIL: assemble both-ENC-legs live fixture'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
     # Case one: both plain templates present -> two ENC inbounds. The

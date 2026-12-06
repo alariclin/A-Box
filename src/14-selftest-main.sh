@@ -3984,9 +3984,11 @@ Authentication: ML-KEM-768, Post-Quantum
         # live-read at an empty/nonexistent temp path for this block:
         #   ABOX_USERS_DIR  -> empty temp dir (list_usersd_uuids,
         #                      users_reg_file, ss/hy2 effective passwords)
-        #   XRAY_SLOT_CFG   -> nonexistent temp path (users_cfg_of xray:
-        #                      list_xhttp_live_uuids fails open to the
-        #                      merged list; L6 publishability fails open)
+        #   XRAY_SLOT_CFG   -> fixture live config below with exact
+        #                      vision/xhttp/ss inbounds (plain XHTTP is
+        #                      emitted only for a live exact xhttp
+        #                      inbound, so MODE=ALL here exercises the
+        #                      historical 4-in-1 consumer path)
         #   ABOX_HY2_CONFIG -> nonexistent temp path (hy2_effective_password
         #                      fails open to $HY2_PASS; _hy2_node_publishable
         #                      sees nothing readable and fails open)
@@ -4006,7 +4008,8 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "${ABOX_HY2_CONFIG:-}" ]] && _st_had_hy2_cfg=1
         [[ -n "${ABOX_SB_CFG:-}" ]] && _st_had_sb_cfg=1
         ABOX_USERS_DIR="$clash_users_dir"
-        XRAY_SLOT_CFG="$clash_dir/no-live-xray.json"
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp","port":8443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"testss","network":"tcp,udp"}}]}' > "$clash_dir/live-xray.json" || { echo 'FAIL: self-test live xray fixture'; failures=$((failures + 1)); }
+        XRAY_SLOT_CFG="$clash_dir/live-xray.json"
         ABOX_HY2_CONFIG="$clash_dir/no-live-hy2.yaml"
         ABOX_SB_CFG="$clash_dir/no-live-sb.json"
         # M1: self-test must not do real network I/O. write_clash_yaml
@@ -4064,6 +4067,24 @@ Authentication: ML-KEM-768, Post-Quantum
         fi
         [[ ! -e "$clash_dir/A-Box-mihomo-single-ss.yaml" ]] || { echo 'FAIL: refused single-user YAML must not leave a file behind'; failures=$((failures + 1)); }
         ABOX_DIR="$clash_dir" CORE=xray MODE=SS LINK_IP=203.0.113.10 SS_PORT=2053 SS_PASS='a"b\c' HY2_PASS='h"p' HY2_OBFS='o\b' CLASH_YAML_PATH="$clash_dir/A-Box-clash-escaped.yaml" write_clash_yaml >/dev/null 2>&1 || { echo 'FAIL: Clash YAML escaped secret generation'; failures=$((failures + 1)); }
+        # Plain-XHTTP live state: exact inbound present / absent
+        # (new ALL, xhttp-enc only) / unreadable (malformed, missing).
+        _xhttp_plain_live_state; [[ $? == 0 ]] || { echo 'FAIL: historical live xhttp must read as present'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{}}]}' > "$clash_dir/live-new-all.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-new-all.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: new ALL without xhttp must read as authoritatively absent'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision-enc","port":41200,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp-enc","port":41201,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"xhttp","security":"reality"}}]}' > "$clash_dir/live-enc-only.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-enc-only.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: xhttp-enc only must not count as plain xhttp'; failures=$((failures + 1)); }
+        printf '%s' 'not json{' > "$clash_dir/live-bad.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-bad.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: malformed live config must read as unverifiable'; failures=$((failures + 1)); }
+        ( XRAY_SLOT_CFG="$clash_dir/no-live-xray.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: missing live config must read as unverifiable'; failures=$((failures + 1)); }
+        # Consumer level: new ALL (no live xhttp) with a stale
+        # XHTTP_PORT emits no XHTTP Clash node and warns about
+        # neither the port nor the missing inbound.
+        local _new_all_yaml_err=''
+        _new_all_yaml_err=$(XRAY_SLOT_CFG="$clash_dir/live-new-all.json" ABOX_XRAY_VERSION=v26.11.9 ABOX_DIR="$clash_dir" ABOX_ENV="$clash_dir/.env" CORE=xray MODE=ALL PUBLIC_KEY=publickey LINK_IP=203.0.113.10 UUID=11111111-1111-4111-8111-111111111111 VLESS_PORT=443 XHTTP_PORT=8443 SS_PORT=2053 HY2_BASE_PORT=443 VLESS_SNI=www.microsoft.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_DOMAIN='' HY2_HOP=false HY2_CERT_SHA256_FP=abcdef HY2_CERT_PUBKEY_SHA256_B64=abcdef CLASH_YAML_PATH="$clash_dir/A-Box-clash-new-all.yaml" write_clash_yaml 2>&1 >/dev/null) || { echo 'FAIL: new ALL Clash YAML generation'; failures=$((failures + 1)); }
+        grep -q 'name: "XHTTP"' "$clash_dir/A-Box-clash-new-all.yaml" && { echo 'FAIL: new ALL must not emit an XHTTP Clash node'; failures=$((failures + 1)); }
+        grep -q 'name: "Vision"' "$clash_dir/A-Box-clash-new-all.yaml" || { echo 'FAIL: new ALL must still emit the Vision Clash node'; failures=$((failures + 1)); }
+        [[ "$_new_all_yaml_err" != *'XHTTP'* ]] || { echo 'FAIL: new ALL Clash YAML must not warn about XHTTP'; failures=$((failures + 1)); }
         # SELFTEST-ISOLATION (leftover 20261126): restore the four
         # live-read variables the block above redirected; later blocks
         # (W2/L2) save and restore their own overrides from these values.

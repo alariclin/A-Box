@@ -798,6 +798,36 @@ _clash_hy2_user_password() {
     return 0
 }
 
+# Plain-XHTTP live state, shared by every consumer that would emit a
+# plain (encryption=none) XHTTP link/node: write_clash_yaml,
+# write_mihomo_user_yaml and view_config. MODE alone never proves a
+# plain XHTTP inbound exists: ALL is a 3-in-1 without one (only a
+# historical 4-in-1 live config still carries it), and even an
+# explicit XHTTP mode can point at a config where the inbound is
+# gone. Tri-state: 0 a readable live config has an exact plain xhttp
+# inbound (tag exactly "xhttp", VLESS, xhttp transport, decryption
+# none/absent -- xhttp-enc/xhttp-cdn siblings never count), 1 a
+# readable live config has no such inbound (authoritative absence),
+# 2 the live config is missing/unreadable/unparseable (unverifiable:
+# consumers must not guess-emit a link from .env alone).
+_xhttp_plain_live_state() {
+    local _cfg='' _stripped='' _jq_rc=0
+    _cfg=$(users_cfg_of xray 2>/dev/null || true)
+    [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" && -s "$_cfg" ]] || return 2
+    command -v jq >/dev/null 2>&1 || return 2
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+    # Malformed inbounds shape is unverifiable, not absence (same
+    # rule as _users_live_inbound_exists).
+    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object" and ((has("tag") | not) or (.tag | type == "string"))))))' >/dev/null 2>&1 || return 2
+    printf '%s' "$_stripped" | jq -s -e '[.[] | (.inbounds[]? | select(((.protocol // "vless") == "vless") and ((.tag // "") == "xhttp") and ((.streamSettings.network // "") == "xhttp") and (((.settings.decryption // "none")) == "none")))] | length > 0' >/dev/null 2>&1 || _jq_rc=$?
+    case "$_jq_rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 # L6: live-first publishability, shared by write_clash_yaml and
 # view_config. A node is publishable only when the live state actually
 # serves it: the inbound must exist in the live config AND at least one
@@ -1035,17 +1065,24 @@ PY_CLASH_REALPATH
         msg "${RED}UUID list unreadable or untrusted; refusing to generate incomplete Clash config.${NC}" >&2
         return 1
     fi
-    # E62-NEW-01 (candidate B): XHTTP nodes are emitted only for UUIDs
-    # the live XHTTP inbound actually has. The merged registry list is
-    # the fallback when the live state cannot be read or has no xhttp
-    # inbound (not-installed / self-test contexts, where the YAML is
-    # .env-driven); a readable live xhttp inbound is authoritative even
-    # when its client list is empty. A plain variable needs no temp-file
+    # E62-NEW-01: XHTTP nodes are emitted only for UUIDs the live
+    # plain XHTTP inbound actually has, and only when that inbound
+    # exists at all (_xhttp_plain_live_state): ALL without a live
+    # xhttp inbound (the current 3-in-1) emits no XHTTP node and
+    # stays silent, a historical 4-in-1 keeps its node, and an
+    # unreadable config never guess-emits from .env/registry. A
+    # readable live xhttp inbound is authoritative even when its
+    # client list is empty. A plain variable needs no temp-file
     # cleanup on the early returns below.
-    local _xhttp_uuid_list=''
+    local _xhttp_uuid_list='' _xhttp_live_rc=1
     if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-        if ! _xhttp_uuid_list=$(list_xhttp_live_uuids 2>/dev/null); then
-            _xhttp_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 0 )); then
+            _xhttp_uuid_list=$(list_xhttp_live_uuids 2>/dev/null) || _xhttp_uuid_list=''
+        elif (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); skipping XHTTP nodes in Clash YAML.${NC}" >&2
+        elif [[ "${MODE:-}" == *'XHTTP'* ]]; then
+            msg "${YELLOW}[!] No live plain XHTTP inbound; skipping XHTTP nodes in Clash YAML.${NC}" >&2
         fi
     else
         _xhttp_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
@@ -1205,8 +1242,10 @@ PY_CLASH_REALPATH
         # O1 (followup5 D-leg): XHTTP is xray-only (emission gated
         # on CORE == xray below); on a sing-box stack the warning is
         # pure cross-stack noise, so suppress it there. The flag
-        # still gates emission either way.
-        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
+        # still gates emission either way. Likewise a mode with no
+        # live plain XHTTP inbound (new ALL) must not warn about a
+        # port it never uses: warn only when the inbound exists.
+        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )); then
             msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is missing or invalid; skipping XHTTP nodes in Clash YAML.${NC}" >&2
         fi
         _xhttp_port_ok=0
@@ -1373,7 +1412,7 @@ EOF_CLASH
                 emit_mihomo_vless_proxy_block vision "$proxy_name" "$client_uuid" "$clash_mlkem"
             done <<< "$_vision_uuid_list"
         fi
-        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
+        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
             while IFS= read -r client_uuid; do
                 [[ -n "$client_uuid" ]] || continue
                 _xhttp_emit=1
@@ -1748,7 +1787,19 @@ PY_CLASH_REALPATH
         fi
     fi
     if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-        if valid_canonical_port "${XHTTP_PORT:-}"; then
+        # Plain XHTTP exists only when the live config has the exact
+        # inbound (historical 4-in-1 included); ALL alone does not
+        # imply it, and an unreadable config must not guess-emit.
+        local _xhttp_live_rc=1
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            _xhttp_veto_unverifiable=1
+        elif (( _xhttp_live_rc == 1 )); then
+            if [[ "${MODE:-}" == *'XHTTP'* ]]; then
+                msg "${YELLOW}[!] No live plain XHTTP inbound; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            fi
+        elif valid_canonical_port "${XHTTP_PORT:-}"; then
             _has_xhttp=1
         else
             msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is missing or invalid; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
@@ -1761,7 +1812,7 @@ PY_CLASH_REALPATH
     # the symlink / non-regular guards above, so $out here is either
     # absent or a regular file under $ABOX_DIR. Best-effort: a removal
     # failure must not fail the deploy (the file is advisory only).
-    if (( _has_vision == 0 && _has_xhttp == 0 )) && [[ -f "$out" ]]; then
+    if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
         rm -f -- "$out" 2>/dev/null || true
     fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
@@ -2023,7 +2074,7 @@ view_config() {
     # the (empty) local and the global fallback never works.
     local _clash_sub_global="${CLASH_SUB_URL:-}"
     local F_IP="${LINK_IP:-}" S_IP VLESS_URL XHTTP_URL HY2_URL SS_URL CLASH_FILE CLASH_SUB_URL CLASH_SCHEME MIHOMO_USER_FILE _mihomo_single_rc=0
-    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok _lm_rc
+    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok _lm_rc _xhttp_live_rc
     # H-24: a bad Hy2 port endpoint skips the Hy2 blocks below (and warns)
     # instead of killing the whole view (menu 12 must not die on one
     # protocol's port problem).
@@ -2090,8 +2141,23 @@ view_config() {
             _vless_ok=0
         fi
     fi
+    _xhttp_live_rc=1
     if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]]; then
-        if ! valid_canonical_port "${XHTTP_PORT:-}" || [[ -z "${UUID:-}" ]]; then
+        # Plain XHTTP exists only when the live config has the exact
+        # inbound: new ALL (3-in-1) has none and must neither warn
+        # about XHTTP_PORT nor emit a link (empty or stale port
+        # alike); a historical 4-in-1 keeps its link; an unreadable
+        # config must not guess-emit from .env.
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); XHTTP link skipped.${NC}"
+            _xhttp_ok=0
+        elif (( _xhttp_live_rc == 1 )); then
+            if [[ "$MODE" == *'XHTTP'* ]]; then
+                msg "${YELLOW}[!] No live plain XHTTP inbound; XHTTP link skipped.${NC}"
+            fi
+            _xhttp_ok=0
+        elif ! valid_canonical_port "${XHTTP_PORT:-}" || [[ -z "${UUID:-}" ]]; then
             msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is invalid or UUID is missing; XHTTP link skipped.${NC}"
             _xhttp_ok=0
         fi
@@ -2129,10 +2195,13 @@ view_config() {
     # the YAML channel (XHTTP: E62-NEW-01; Vision: the same rule via
     # list_vision_live_uuids). Folding the verdict into _vless_ok /
     # _xhttp_ok covers the URI + QR blocks and the XHTTP JSON block
-    # below, which all read those flags. Only an authoritative
-    # absence (rc 1) hides the link; an unverifiable state (rc 2:
-    # no live inbound, unreadable config, not deployed yet) keeps
-    # the old .env-driven behaviour.
+    # below, which all read those flags. Vision keeps the old rule
+    # (only authoritative absence rc 1 hides; rc 2 unverifiable
+    # keeps the .env-driven link). XHTTP is stricter: the exact
+    # plain inbound must exist (_xhttp_live_rc == 0, gated above),
+    # and a membership read that then fails (rc 2) hides the link
+    # instead of guessing -- xhttp-enc membership never endorses a
+    # plain encryption=none link.
     if [[ "$MODE" == *'VISION'* || "$MODE" == *'ALL'* || "$MODE" == 'VLESS_SS' ]] && (( _vless_ok == 1 )); then
         _vless_live_uuid_member vision "${UUID:-}"; _lm_rc=$?
         if (( _lm_rc == 1 )); then
@@ -2140,9 +2209,9 @@ view_config() {
             _vless_ok=0
         fi
     fi
-    if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+    if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
         _vless_live_uuid_member xhttp "${UUID:-}"; _lm_rc=$?
-        if (( _lm_rc == 1 )); then
+        if (( _lm_rc != 0 )); then
             msg "${YELLOW}[!] UUID is not in the live XHTTP inbound; XHTTP link skipped.${NC}"
             _xhttp_ok=0
         fi
@@ -2162,7 +2231,7 @@ view_config() {
         fi
         generate_qr "$VLESS_URL"
     fi
-    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
         XHTTP_URL="vless://${UUID:-}@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#XHTTP"
         msg "${BOLD}${CYAN}── $(tprintf view_config_vless_xhttp_reality_port "${XHTTP_PORT:-}")${NC}"
         msg "${GREEN}${XHTTP_URL}${NC}"
@@ -2318,7 +2387,7 @@ EOF_SB
 EOF_SB
     fi
     if (( _sb_json_started == 1 )); then printf '    ]\n'; fi
-    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
         printf '\n%s\n' "${YELLOW}--- v2rayN / v2rayNG XHTTP JSON ---${NC}"
         cat <<EOF_V2N
 {

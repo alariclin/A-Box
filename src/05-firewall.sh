@@ -3662,9 +3662,29 @@ selected_port_pairs() {
     # port must be caught here. Gated on VLESS_ENC==1: a stale .env
     # value while ENC is off is not a live port. (release_ports reads
     # this list too; ENC ports are live listeners there as well.)
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
-        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    # Leg-gated like the build/firewall: only an ENC leg this mode
+    # builds reserves its port (ALL has no xhttp leg, so a saved
+    # xhttp-enc port must not dup-block the wizard). MODE_IN is the
+    # deploy target when set (dynamic scope from deploy/pre_install);
+    # with no mode known, both legs stay reserved (old behaviour).
+    # GPT-D: ENC is xray-only -- when the deploy target core is
+    # sing-box (CORE_IN dynamic scope wins over CORE), a retained
+    # VLESS_ENC=1 must not reserve the old ENC ports. No core
+    # information keeps the old behaviour.
+    local _enc_pair_core="${CORE_IN:-${CORE:-}}"
+    if [[ "${VLESS_ENC:-0}" == '1' && "$_enc_pair_core" != 'singbox' && "$_enc_pair_core" != 'sing-box' ]]; then
+        local _enc_pair_mode="${MODE_IN:-${MODE:-}}"
+        if [[ -z "$_enc_pair_mode" ]]; then
+            add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+            add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        else
+            case "$_enc_pair_mode" in
+                *VISION*|*ALL*|VLESS_SS) add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1 ;;
+            esac
+            case "$_enc_pair_mode" in
+                *XHTTP*) add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1 ;;
+            esac
+        fi
     fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
@@ -4843,7 +4863,7 @@ github_api_get() {
     fi
     tmp=$(umask 077; mktemp /tmp/A-Box-github-api.XXXXXX) || return 1
     headers=$(umask 077; mktemp /tmp/A-Box-github-api-headers.XXXXXX) || { rm -f -- "$tmp"; return 1; }
-    args=(-sS -L --proto =https --proto-redir =https --connect-timeout 10 -m 60 -D "$headers"
+    args=(-sS -L --proto '=https' --proto-redir '=https' --connect-timeout 10 -m 60 -D "$headers"
         -H 'Accept: application/vnd.github+json'
         -H 'X-GitHub-Api-Version: 2026-03-10' -o "$tmp")
     while (( attempt <= max_attempts )); do
@@ -4858,7 +4878,7 @@ github_api_get() {
             abox_fetch_deadline_check "github_api_get $url" || { rm -f -- "$tmp" "$headers"; return 1; }
             _api_max_time=$(abox_fetch_curl_max_time 60) || { rm -f -- "$tmp" "$headers"; return 1; }
         fi
-        args=(-sS -L --proto =https --proto-redir =https --connect-timeout 10 -m "$_api_max_time" -D "$headers"
+        args=(-sS -L --proto '=https' --proto-redir '=https' --connect-timeout 10 -m "$_api_max_time" -D "$headers"
             -H 'Accept: application/vnd.github+json'
             -H 'X-GitHub-Api-Version: 2026-03-10' -o "$tmp")
         : > "$headers" || { rm -f -- "$tmp" "$headers"; return 1; }

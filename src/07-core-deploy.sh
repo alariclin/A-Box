@@ -627,11 +627,15 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
-    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
-    # picked before this step (vless_enc_pick_ports in deploy_xray).
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
-        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open only the ENC port
+    # of a leg this deploy actually builds (vless_enc_pick_ports in
+    # deploy_xray picks by the same legs). ALL is a 3-in-1 with no
+    # XHTTP leg, so its saved xhttp-enc port must not be opened; a
+    # no-VLESS mode (SS/HY2/...) builds no ENC inbound at all. ENC is
+    # Xray-only, so a sing-box deploy never opens either port.
+    if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' ]]; then
+        [[ "$HAS_VISION" == 'true' && -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ "$HAS_XHTTP" == 'true' && -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
     fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
@@ -723,7 +727,7 @@ build_xray_config() {
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
-        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -1241,13 +1245,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A saved port is
-# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
-# not the peer, not used by a live inbound); otherwise it is reselected.
-# The live config is stripped once here and shared by both checks.
-# Persists via env_set_value when a .env already exists (best-effort: a
-# fresh install persists through write_env instead).
+# Pick (once) and persist the ENC listening port(s) for the leg(s)
+# that will actually be built. $1 = deploy mode when called from
+# deploy_xray: the vision leg exists for VISION/ALL/VLESS_SS, the
+# xhttp leg only for XHTTP (ALL is a 3-in-1 with no XHTTP inbound, so
+# it must not pick an xhttp-enc port). A no-VLESS mode (SS/HY2/...)
+# picks neither leg: ENC simply does not activate for that deploy
+# (the VLESS_ENC flag and any saved ports are kept, so a later VLESS
+# deploy re-activates it; status keeps reporting the mismatch until
+# then). With no mode argument (vless_enc_enable) the legs are the
+# live config's exact vision/xhttp templates, mirroring
+# _vless_enc_build_inbounds; an unreadable/missing config picks
+# neither (the enable then fails on the missing template without
+# having rewritten .env ports). A non-selected leg is left untouched
+# (saved port kept for status/disable/re-enable); every consumer
+# (build, firewall, port-pair enumeration) gates on the leg itself.
+# A saved port is kept only if _vless_enc_saved_port_ok accepts it
+# (numeric, in range, not the peer, not used by a live inbound);
+# otherwise it is reselected. The live config is stripped once here
+# and shared by both checks. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
 vless_enc_pick_ports() {
+    local _mode="${1:-}" _want_vision=0 _want_xhttp=0
     local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
     # CD-07 (20261203): snapshot the pre-pick port keys (value + whether
     # the key exists in .env) before any rewrite, so a failed enable can
@@ -1277,15 +1297,41 @@ vless_enc_pick_ports() {
     else
         _cfg_missing=1
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
-        VLESS_ENC_PORT="$_p"
-        env_set_value VLESS_ENC_PORT "$_p" || true
+    if [[ -n "$_mode" ]]; then
+        case "$_mode" in *VISION*|*ALL*|VLESS_SS) _want_vision=1 ;; esac
+        case "$_mode" in *XHTTP*) _want_xhttp=1 ;; esac
+    elif (( _strip_ok == 1 )); then
+        # Enable path: exact live templates only (an existing
+        # xhttp-enc is not a template for a new xhttp-enc leg).
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision")' >/dev/null 2>&1; then _want_vision=1; fi
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp")' >/dev/null 2>&1; then _want_xhttp=1; fi
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
-        VLESS_ENC_XHTTP_PORT="$_p"
-        env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+    # GPT-D: the other leg's saved port is the mutual-exclusion peer
+    # only when that leg is also wanted or a live enc inbound for it
+    # exists; an unselected, non-listening leg must not force a
+    # reselect of an otherwise reusable saved port.
+    local _peer=''
+    if (( _want_vision == 1 )); then
+        _peer=''
+        if (( _want_xhttp == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_XHTTP_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_PORT="$_p"
+            env_set_value VLESS_ENC_PORT "$_p" || true
+        fi
+    fi
+    if (( _want_xhttp == 1 )); then
+        _peer=''
+        if (( _want_vision == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_XHTTP_PORT="$_p"
+            env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+        fi
     fi
     return 0
 }
@@ -2182,6 +2228,9 @@ vless_enc_enable() {
         fi
         return 1
     }
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -2298,6 +2347,9 @@ vless_enc_disable() {
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # CD-12 (20261203): a failed subscription refresh must refuse the
     # disable too -- the subscription still advertises the deleted ENC
     # inbounds, so reporting success would leave a live inconsistency
@@ -6749,19 +6801,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # Recycle the replaced port's rules when no inbound still uses it.
-    # Either core's config counts: a port rule shared with another
-    # core's live inbound must survive. Cleanup failure never fails
-    # the deployment itself. _recycle_port_rules_if_unused fails
-    # closed: a corrupt config or a query error keeps the rules.
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-
-    # Ensure the service is running (minimal-install path).
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -7469,14 +7518,16 @@ deploy_xray_trojan_landing() {
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    # R29b-M3: recycle the replaced port's rules when no inbound still
-    # uses it (same helper as the sing-box SOCKS5 deploy).
+    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
     fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
@@ -7504,6 +7555,9 @@ deploy_xray_trojan_landing() {
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -7518,7 +7572,7 @@ deploy_xray_trojan_landing() {
 # Mirrors the Xray flow; no API hot-push: config rewrite + `sing-box check` + restart.
 deploy_singbox_trojan_landing() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
     # SX-TMP: $tmp_json holds the cleartext Trojan password and
     # $cfg_bak a copy of the live config (all credentials); die()
     # exits the process, so only an EXIT trap cleans them on the
@@ -7692,6 +7746,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "trojan")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg trojan_exists)${NC}"
@@ -7738,9 +7797,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -7782,7 +7848,7 @@ EOF_SVC
 # live sing-box config by tag, validated with `sing-box check` before install.
 deploy_singbox_tuic() {
     local port pass uuid sni cc cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -7962,6 +8028,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "tuic")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg tuic_exists)${NC}"
@@ -8055,9 +8126,16 @@ EOF_SVC
 
     ( allowPort "$port" udp ) || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_tuic_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8105,7 +8183,7 @@ snell_links_for() { # $1=ip $2=port $3=psk
 
 deploy_singbox_snell() {
     local port uuid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
     # live config (all credentials); die() exits the process, so only
     # an EXIT trap cleans them on the gate / post-install die paths
@@ -8261,6 +8339,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg snell_exists)${NC}"
@@ -8303,9 +8386,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8337,7 +8427,7 @@ EOF_SVC
 # inbound merged into the live sing-box config by tag, `sing-box check` first.
 deploy_singbox_anytls() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -8503,6 +8593,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "anytls")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg anytls_exists)${NC}"
@@ -8562,9 +8657,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8602,7 +8704,7 @@ EOF_SVC
 
 deploy_singbox_shadowtls() {
     local port pass inner sni cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json
+    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json old_port=''
     local itag='shadowtls-ss'; [[ "$tag" != 'shadowtls-in' ]] && itag="${tag}-ss"
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
@@ -8768,6 +8870,11 @@ EOF_SVC
     else
         _jq_cfg="$cfg"
     fi
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
     # refused redeploy leaves no secret temp file behind.
     # 2dh: same guard as R14C9-01, for the outer tag. An independent
@@ -8852,9 +8959,16 @@ EOF_SVC
     restart_service_soft sing-box || { if [[ -n "$cfg_bak" ]]; then restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; fi; die "$(tr_msg dp_sb_restart)"; }
     ( allowPort "$port" tcp ) || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     [[ -n "$cfg_bak" ]] && rm -f -- "$cfg_bak"
     (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_sh_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"

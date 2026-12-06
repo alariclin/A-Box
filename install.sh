@@ -459,7 +459,7 @@ XRAY_SLOT_CFG='/usr/local/etc/xray/config.json'
 #   3. A later release removes the old pubkey.
 ABOX_SIGNING_PUBKEYS=(
     # Production Ed25519 public key (base64 raw 32 bytes).
-    # Private key held in GitHub Actions Secret ABOX_SIGNING_PRIVKEY_B64.
+    # Private key held in GitHub Actions Secret ABOX_SIGNING_PRIVKEY_B64_ENV.
     'release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
 )
 # SHA256 fingerprints (lowercase hex) of REVOKED public keys.
@@ -23421,6 +23421,9 @@ _fw_restore_leg() {
     # about OUR clamp.
     local _clamp_re='-m comment --comment "?A-Box-restore-clamp"?([[:space:]]|$)'
 
+    # N04: every early exit before live rules are touched removes
+    # $backup (14 sites); the clamp-residual and final rollback
+    # returns deliberately keep it as the manual-recovery copy.
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
@@ -23431,13 +23434,13 @@ _fw_restore_leg() {
         /^\*/ { f=($0 ~ /^\*filter[ \t]*$/); next }
         /^COMMIT[ \t]*$/ { f=0; next }
         f && $1 == ":INPUT" { print $2 }
-    ' "$backup") || return 1
+    ' "$backup") || { rm -f -- "$backup"; return 1; }
 
     case "$final_policy" in
         ACCEPT|DROP) ;;
 
         *) echo "A-Box firewall restore: $cmd INPUT policy unknown; refusing to delete." >&2
-           return 1 ;;
+           rm -f -- "$backup"; return 1 ;;
     esac
 
     # REG-01 (20261203): keep the live policy in its own variable. The
@@ -23448,7 +23451,7 @@ _fw_restore_leg() {
     _live_policy="$final_policy"
 
     if snapshot_valid "$snapshot"; then
-        src=$(cat -- "$snapshot") || return 1
+        src=$(cat -- "$snapshot") || { rm -f -- "$backup"; return 1; }
 
         local snapshot_policy
 
@@ -23468,6 +23471,7 @@ _fw_restore_leg() {
             }
         ') || {
             echo "A-Box firewall restore: invalid snapshot INPUT policy; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         }
 
@@ -23479,10 +23483,10 @@ _fw_restore_leg() {
         case "$final_policy" in
             ACCEPT|DROP) ;;
             *) echo "A-Box firewall restore: invalid INPUT policy; refusing to delete." >&2
-               return 1 ;;
+               rm -f -- "$backup"; return 1 ;;
         esac
 
-        tmp=$(mktemp /run/A-Box-firewall-restore-clamped.XXXXXX) || return 1
+        tmp=$(mktemp /run/A-Box-firewall-restore-clamped.XXXXXX) || { rm -f -- "$backup"; return 1; }
         if ! printf '%s\n' "$src" | awk '
             /^\*/ { f=($0 ~ /^\*filter[ \t]*$/) }
             /^COMMIT[ \t]*$/ { f=0 }
@@ -23490,11 +23494,13 @@ _fw_restore_leg() {
             { print }
         ' > "$tmp"; then
             rm -f -- "$tmp"
+            rm -f -- "$backup"
             return 1
         fi
 
         snapshot_test_valid "$tmp" "$restore_cmd" || {
             rm -f -- "$tmp"
+            rm -f -- "$backup"
             return 1
         }
     else
@@ -23513,10 +23519,12 @@ _fw_restore_leg() {
         # whenever snapshot_valid fails, whatever the file's size.
         _leg_input=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || {
             echo "A-Box firewall restore: $cmd live INPUT query failed; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         }
         if [[ "$_leg_input" == *'A-Box-'* ]]; then
             echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box rules exist; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         fi
         _leg_nat=$(_iptables_q "$cmd" -t nat -S PREROUTING 2>/dev/null) || {
@@ -23544,11 +23552,13 @@ _fw_restore_leg() {
                 _leg_nat=''
             else
                 echo "A-Box firewall restore: $cmd NAT query failed; refusing to delete." >&2
+                rm -f -- "$backup"
                 return 1
             fi
         }
         if [[ "$_leg_nat" == *'A-Box-'* ]]; then
             echo "A-Box firewall restore: $cmd snapshot invalid but live A-Box NAT rules exist; refusing to delete." >&2
+            rm -f -- "$backup"
             return 1
         fi
     fi
@@ -23556,6 +23566,7 @@ _fw_restore_leg() {
     if ! _iptables_do "$cmd" -P INPUT DROP >/dev/null 2>&1; then
         echo "A-Box firewall restore: $cmd clamp failed; refusing to delete." >&2
         if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+        rm -f -- "$backup"
         return 1
     fi
 
@@ -23588,7 +23599,14 @@ _fw_restore_leg() {
         # branch overwrote $final_policy with the snapshot policy, so
         # restoring it here would install the snapshot policy (e.g.
         # DROP) instead of the live one (e.g. ACCEPT).
-        _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required." >&2
+        # GPT-D: delete the backup only when the policy restore
+        # succeeds; on failure it is the manual-recovery copy and
+        # its path is printed (INPUT may still be DROP-clamped).
+        if _iptables_do "$cmd" -P INPUT "$_live_policy" >/dev/null 2>&1; then
+            rm -f -- "$backup"
+        else
+            echo "A-Box firewall restore: $cmd failed to restore INPUT policy $_live_policy; manual recovery required (recovery backup: $backup)." >&2
+        fi
         return 1
     fi
 
@@ -23632,6 +23650,7 @@ _fw_restore_leg() {
             grep -qE -- "$_clamp_re" <<< "$_clamp_left"; _clamp_grep_rc=$?
             if (( _clamp_grep_rc == 0 )); then
                 echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
+                if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
                 return 1
             elif (( _clamp_grep_rc == 1 )); then
                 if [[ -n "$tmp" ]]; then
@@ -28024,9 +28043,29 @@ selected_port_pairs() {
     # port must be caught here. Gated on VLESS_ENC==1: a stale .env
     # value while ENC is off is not a live port. (release_ports reads
     # this list too; ENC ports are live listeners there as well.)
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
-        add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+    # Leg-gated like the build/firewall: only an ENC leg this mode
+    # builds reserves its port (ALL has no xhttp leg, so a saved
+    # xhttp-enc port must not dup-block the wizard). MODE_IN is the
+    # deploy target when set (dynamic scope from deploy/pre_install);
+    # with no mode known, both legs stay reserved (old behaviour).
+    # GPT-D: ENC is xray-only -- when the deploy target core is
+    # sing-box (CORE_IN dynamic scope wins over CORE), a retained
+    # VLESS_ENC=1 must not reserve the old ENC ports. No core
+    # information keeps the old behaviour.
+    local _enc_pair_core="${CORE_IN:-${CORE:-}}"
+    if [[ "${VLESS_ENC:-0}" == '1' && "$_enc_pair_core" != 'singbox' && "$_enc_pair_core" != 'sing-box' ]]; then
+        local _enc_pair_mode="${MODE_IN:-${MODE:-}}"
+        if [[ -z "$_enc_pair_mode" ]]; then
+            add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1
+            add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1
+        else
+            case "$_enc_pair_mode" in
+                *VISION*|*ALL*|VLESS_SS) add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1 ;;
+            esac
+            case "$_enc_pair_mode" in
+                *XHTTP*) add_port_pair pairs tcp "${VLESS_ENC_XHTTP_PORT:-}" || return 1 ;;
+            esac
+        fi
     fi
     # S30 (GPT-8): SOCKS was never listed, so check_selected_ports_free
     # and release_ports both skipped it (XHTTP/80 dup, hopping-range and
@@ -29205,7 +29244,7 @@ github_api_get() {
     fi
     tmp=$(umask 077; mktemp /tmp/A-Box-github-api.XXXXXX) || return 1
     headers=$(umask 077; mktemp /tmp/A-Box-github-api-headers.XXXXXX) || { rm -f -- "$tmp"; return 1; }
-    args=(-sS -L --proto =https --proto-redir =https --connect-timeout 10 -m 60 -D "$headers"
+    args=(-sS -L --proto '=https' --proto-redir '=https' --connect-timeout 10 -m 60 -D "$headers"
         -H 'Accept: application/vnd.github+json'
         -H 'X-GitHub-Api-Version: 2026-03-10' -o "$tmp")
     while (( attempt <= max_attempts )); do
@@ -29220,7 +29259,7 @@ github_api_get() {
             abox_fetch_deadline_check "github_api_get $url" || { rm -f -- "$tmp" "$headers"; return 1; }
             _api_max_time=$(abox_fetch_curl_max_time 60) || { rm -f -- "$tmp" "$headers"; return 1; }
         fi
-        args=(-sS -L --proto =https --proto-redir =https --connect-timeout 10 -m "$_api_max_time" -D "$headers"
+        args=(-sS -L --proto '=https' --proto-redir '=https' --connect-timeout 10 -m "$_api_max_time" -D "$headers"
             -H 'Accept: application/vnd.github+json'
             -H 'X-GitHub-Api-Version: 2026-03-10' -o "$tmp")
         : > "$headers" || { rm -f -- "$tmp" "$headers"; return 1; }
@@ -36012,11 +36051,15 @@ pre_install_setup() {
 
     [[ "$HAS_VISION" == 'true' ]] && allowPort "$VLESS_PORT" tcp
     [[ "$HAS_XHTTP" == 'true' ]] && allowPort "$XHTTP_PORT" tcp
-    # D-leg (VLESS native encryption, opt-in): open the two ENC ports
-    # picked before this step (vless_enc_pick_ports in deploy_xray).
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        [[ -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
-        [[ -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
+    # D-leg (VLESS native encryption, opt-in): open only the ENC port
+    # of a leg this deploy actually builds (vless_enc_pick_ports in
+    # deploy_xray picks by the same legs). ALL is a 3-in-1 with no
+    # XHTTP leg, so its saved xhttp-enc port must not be opened; a
+    # no-VLESS mode (SS/HY2/...) builds no ENC inbound at all. ENC is
+    # Xray-only, so a sing-box deploy never opens either port.
+    if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' ]]; then
+        [[ "$HAS_VISION" == 'true' && -n "${VLESS_ENC_PORT:-}" ]] && allowPort "$VLESS_ENC_PORT" tcp
+        [[ "$HAS_XHTTP" == 'true' && -n "${VLESS_ENC_XHTTP_PORT:-}" ]] && allowPort "$VLESS_ENC_XHTTP_PORT" tcp
     fi
     if [[ "$HAS_HY2" == 'true' ]]; then
         if hy2_http01_enabled "$CORE_IN" "$MODE_IN"; then
@@ -36108,7 +36151,7 @@ build_xray_config() {
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision] else . end
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
-        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and (($mode|contains("XHTTP")) or ($mode|contains("ALL"))) then . + [xhttp_enc] else . end
+        | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
         | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
@@ -36626,13 +36669,29 @@ _vless_enc_pick_free_port() {
     return 1
 }
 
-# Pick (once) and persist the two ENC listening ports. A saved port is
-# kept only if _vless_enc_saved_port_ok accepts it (numeric, in range,
-# not the peer, not used by a live inbound); otherwise it is reselected.
-# The live config is stripped once here and shared by both checks.
-# Persists via env_set_value when a .env already exists (best-effort: a
-# fresh install persists through write_env instead).
+# Pick (once) and persist the ENC listening port(s) for the leg(s)
+# that will actually be built. $1 = deploy mode when called from
+# deploy_xray: the vision leg exists for VISION/ALL/VLESS_SS, the
+# xhttp leg only for XHTTP (ALL is a 3-in-1 with no XHTTP inbound, so
+# it must not pick an xhttp-enc port). A no-VLESS mode (SS/HY2/...)
+# picks neither leg: ENC simply does not activate for that deploy
+# (the VLESS_ENC flag and any saved ports are kept, so a later VLESS
+# deploy re-activates it; status keeps reporting the mismatch until
+# then). With no mode argument (vless_enc_enable) the legs are the
+# live config's exact vision/xhttp templates, mirroring
+# _vless_enc_build_inbounds; an unreadable/missing config picks
+# neither (the enable then fails on the missing template without
+# having rewritten .env ports). A non-selected leg is left untouched
+# (saved port kept for status/disable/re-enable); every consumer
+# (build, firewall, port-pair enumeration) gates on the leg itself.
+# A saved port is kept only if _vless_enc_saved_port_ok accepts it
+# (numeric, in range, not the peer, not used by a live inbound);
+# otherwise it is reselected. The live config is stripped once here
+# and shared by both checks. Persists via env_set_value when a .env
+# already exists (best-effort: a fresh install persists through
+# write_env instead).
 vless_enc_pick_ports() {
+    local _mode="${1:-}" _want_vision=0 _want_xhttp=0
     local _p='' _stripped='' _strip_ok=0 _cfg_missing=0
     # CD-07 (20261203): snapshot the pre-pick port keys (value + whether
     # the key exists in .env) before any rewrite, so a failed enable can
@@ -36662,15 +36721,41 @@ vless_enc_pick_ports() {
     else
         _cfg_missing=1
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_XHTTP_PORT:-}") || return 1
-        VLESS_ENC_PORT="$_p"
-        env_set_value VLESS_ENC_PORT "$_p" || true
+    if [[ -n "$_mode" ]]; then
+        case "$_mode" in *VISION*|*ALL*|VLESS_SS) _want_vision=1 ;; esac
+        case "$_mode" in *XHTTP*) _want_xhttp=1 ;; esac
+    elif (( _strip_ok == 1 )); then
+        # Enable path: exact live templates only (an existing
+        # xhttp-enc is not a template for a new xhttp-enc leg).
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision")' >/dev/null 2>&1; then _want_vision=1; fi
+        if printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp")' >/dev/null 2>&1; then _want_xhttp=1; fi
     fi
-    if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "${VLESS_ENC_PORT:-}" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
-        _p=$(_vless_enc_pick_free_port "${VLESS_ENC_PORT:-}") || return 1
-        VLESS_ENC_XHTTP_PORT="$_p"
-        env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+    # GPT-D: the other leg's saved port is the mutual-exclusion peer
+    # only when that leg is also wanted or a live enc inbound for it
+    # exists; an unselected, non-listening leg must not force a
+    # reselect of an otherwise reusable saved port.
+    local _peer=''
+    if (( _want_vision == 1 )); then
+        _peer=''
+        if (( _want_xhttp == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "xhttp-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_XHTTP_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_PORT="$_p"
+            env_set_value VLESS_ENC_PORT "$_p" || true
+        fi
+    fi
+    if (( _want_xhttp == 1 )); then
+        _peer=''
+        if (( _want_vision == 1 )) || { (( _strip_ok == 1 )) && printf '%s' "$_stripped" | jq -e 'any(.inbounds[]?; .tag == "vision-enc")' >/dev/null 2>&1; }; then
+            _peer="${VLESS_ENC_PORT:-}"
+        fi
+        if ! _vless_enc_saved_port_ok "${VLESS_ENC_XHTTP_PORT:-}" "$_peer" "$_stripped" "$_strip_ok" "$_cfg_missing"; then
+            _p=$(_vless_enc_pick_free_port "$_peer") || return 1
+            VLESS_ENC_XHTTP_PORT="$_p"
+            env_set_value VLESS_ENC_XHTTP_PORT "$_p" || true
+        fi
     fi
     return 0
 }
@@ -37567,6 +37652,9 @@ vless_enc_enable() {
         fi
         return 1
     }
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # Success message mentions only the ENC ports actually built.
     if (( _has_vision_enc == 1 && _has_xhttp_enc == 1 )); then
         msg "${GREEN}$(tprintf vless_enc_enabled_with_xhttp "${VLESS_ENC_PORT:-}" "${VLESS_ENC_XHTTP_PORT:-}")${NC}"
@@ -37683,6 +37771,9 @@ vless_enc_disable() {
     VLESS_ENC='0'
     # R5-18: a failed persist refuses the disable (no "disabled" message).
     env_set_value VLESS_ENC '0' || return 1
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # CD-12 (20261203): a failed subscription refresh must refuse the
     # disable too -- the subscription still advertises the deleted ENC
     # inbounds, so reporting success would leave a live inconsistency
@@ -42134,19 +42225,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # Recycle the replaced port's rules when no inbound still uses it.
-    # Either core's config counts: a port rule shared with another
-    # core's live inbound must survive. Cleanup failure never fails
-    # the deployment itself. _recycle_port_rules_if_unused fails
-    # closed: a corrupt config or a query error keeps the rules.
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-
-    # Ensure the service is running (minimal-install path).
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -42854,14 +42942,16 @@ deploy_xray_trojan_landing() {
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    # R29b-M3: recycle the replaced port's rules when no inbound still
-    # uses it (same helper as the sing-box SOCKS5 deploy).
+    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
     fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
@@ -42889,6 +42979,9 @@ deploy_xray_trojan_landing() {
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -42903,7 +42996,7 @@ deploy_xray_trojan_landing() {
 # Mirrors the Xray flow; no API hot-push: config rewrite + `sing-box check` + restart.
 deploy_singbox_trojan_landing() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-trojan-landing}" tmp_json cfg_bak='' old_port=''
     # SX-TMP: $tmp_json holds the cleartext Trojan password and
     # $cfg_bak a copy of the live config (all credentials); die()
     # exits the process, so only an EXIT trap cleans them on the
@@ -43077,6 +43170,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "trojan")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg trojan_exists)${NC}"
@@ -43123,9 +43221,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -43167,7 +43272,7 @@ EOF_SVC
 # live sing-box config by tag, validated with `sing-box check` before install.
 deploy_singbox_tuic() {
     local port pass uuid sni cc cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-tuic-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -43347,6 +43452,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "tuic")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg tuic_exists)${NC}"
@@ -43440,9 +43550,16 @@ EOF_SVC
 
     ( allowPort "$port" udp ) || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_tuic_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -43490,7 +43607,7 @@ snell_links_for() { # $1=ip $2=port $3=psk
 
 deploy_singbox_snell() {
     local port uuid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-snell-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the PSK and $cfg_bak a copy of the
     # live config (all credentials); die() exits the process, so only
     # an EXIT trap cleans them on the gate / post-install die paths
@@ -43646,6 +43763,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "snell")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg snell_exists)${NC}"
@@ -43688,9 +43810,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -43722,7 +43851,7 @@ EOF_SVC
 # inbound merged into the live sing-box config by tag, `sing-box check` first.
 deploy_singbox_anytls() {
     local port pass sni pk pbk sid cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-anytls-in}" tmp_json cfg_bak='' old_port=''
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
     # credentials); die() exits the process, so only an EXIT trap
@@ -43888,6 +44017,11 @@ EOF_SVC
     local _cfg_stripped=''
     _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
     jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_cfg_stripped" 2>/dev/null || true)
+    fi
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_cfg_stripped" >/dev/null 2>&1; then
         if jq -e --arg t "$tag" '[.inbounds[]? | select(.tag==$t)] as $same | (($same | length) == 1 and $same[0].type == "anytls")' "$_cfg_stripped" >/dev/null 2>&1; then
             msg "${YELLOW}$(tr_msg anytls_exists)${NC}"
@@ -43947,9 +44081,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -43987,7 +44128,7 @@ EOF_SVC
 
 deploy_singbox_shadowtls() {
     local port pass inner sni cfg='/etc/sing-box/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json
+    local tag="${ABOX_DEPLOY_TAG:-shadowtls-in}" tmp_json old_port=''
     local itag='shadowtls-ss'; [[ "$tag" != 'shadowtls-in' ]] && itag="${tag}-ss"
     # SX-TMP (M-1): $tmp_json holds the cleartext password / REALITY
     # private key and $cfg_bak a copy of the live config (all
@@ -44153,6 +44294,11 @@ EOF_SVC
     else
         _jq_cfg="$cfg"
     fi
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (.listen_port // empty)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # M-1: uniqueness gate runs BEFORE $tmp_json is written, so a
     # refused redeploy leaves no secret temp file behind.
     # 2dh: same guard as R14C9-01, for the outer tag. An independent
@@ -44237,9 +44383,16 @@ EOF_SVC
     restart_service_soft sing-box || { if [[ -n "$cfg_bak" ]]; then restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; fi; die "$(tr_msg dp_sb_restart)"; }
     ( allowPort "$port" tcp ) || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
+    fi
     [[ -n "$cfg_bak" ]] && rm -f -- "$cfg_bak"
     (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_sb_sh_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -46216,7 +46369,17 @@ argo_temp_cleanup_on_failure() {
     [[ "$_keep_vmess" == 0 ]] && _del+=(vmess-ws-in)
     [[ "$_keep_vless" == 0 ]] && _del+=(vless-ws-in)
     if (( ${#_del[@]} > 0 )); then
-        _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null || msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        if _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null; then
+            # N07: the deleted ws inbounds may have users.d registries
+            # (adopted while Argo was live); prune stale ones now that
+            # the removal committed, same as argo_uninstall. The prune
+            # re-reads live state under its own lock and keeps live /
+            # snapshot-carrying registries; .lock files are never
+            # unlinked (flock inode design). Best-effort: warn only.
+            users_reg_prune_stale_after_deploy sing-box || msg "${YELLOW}[!] Argo temp cleanup: stale user registry prune failed; registries of removed WS inbounds may linger until the next user-management visit.${NC}" >&2
+        else
+            msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        fi
     fi
     return 0
 }
@@ -47477,10 +47640,16 @@ trojan_toolbox_entry() {
     if [[ "${CORE:-}" == "singbox" ]]; then
         _default='2'
     fi
-    read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice || _core_choice=''
+    # N03: EOF (Ctrl-D) is a cancel, never an acceptance of the
+    # default (same convention as socks5_toolbox_entry G9b-18); only a
+    # successfully-read empty line takes the default.
+    if ! read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice; then
+        return 0
+    fi
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray trojan-landing deploy_xray_trojan_landing ;;
         2) deploy_with_instance_choice sing-box trojan-landing deploy_singbox_trojan_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;
@@ -47549,8 +47718,14 @@ _ip_geo_fetch_now() {
     local resp='' cc2='' tmpd=''
     tmpd=$(mktemp -d /tmp/A-Box-geo.XXXXXX 2>/dev/null) || return 1
     ( curl -fsS --max-time 4 "https://ipwho.is/${ip}?fields=success,country_code" 2>/dev/null | jq -r 'select(.success == true) | .country_code // empty' 2>/dev/null > "$tmpd/cc2" ) &
-    resp=$(curl -fsS --max-time 5 "https://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { rm -rf "$tmpd"; return 1; }
-    wait
+    local _cc2_pid=$!
+    # C05: ip-api.com free endpoint is HTTP-only (no key); the https
+    # form fails, the whole fetch returned 1 and the geo cache never
+    # formed. Same source over http is the accepted precedent in
+    # src/11 (ASN lookup). The query is this host's own public IP and
+    # control characters are stripped below before caching.
+    resp=$(curl -fsS --max-time 5 "http://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { wait "$_cc2_pid" 2>/dev/null; rm -rf "$tmpd"; return 1; }
+    wait "$_cc2_pid" 2>/dev/null
     [[ "$(printf '%s' "$resp" | head -1)" == 'success' ]] || { rm -rf "$tmpd"; return 1; }
     # Second source (ipwho.is) country code, best-effort: only used to flag
     # multi-source country disagreement (broadcast/anycast heuristic).
@@ -49850,7 +50025,7 @@ split_rule_del_interactive() {
 
 deploy_socks5_landing() {
     local port user pass cfg='/usr/local/etc/xray/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak='' old_port=''
     # M-24(2): tmp_json holds the cleartext SOCKS5 password and cfg_bak
     # a copy of the whole live config (all credentials). die() exits
     # the process, so a RETURN trap never fires on those paths; an
@@ -50043,6 +50218,13 @@ EOF_SVC
         _jq_cfg="$cfg"
     fi
 
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    # Only a numeric .port is taken; a range/string port
+    # (hand-edited config) is left alone.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (if (.port | type) == "number" then (.port | tostring) else empty end)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # If the tag already exists, replace it in place; otherwise hot-add.
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_jq_cfg" >/dev/null 2>&1; then
         local tmp_cfg
@@ -50108,13 +50290,22 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_cfg_backup "$cfg_bak" "$cfg"; then if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; fi; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    # Ensure the service is running (minimal-install path or API-unavailable hosts).
     ensure_service_running_soft xray || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; die "$(tr_msg dp_xray_restart)"; }
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -50911,7 +51102,7 @@ deploy_xray() {
     # itself is generated after the new binary lands, below.
     if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+        vless_enc_pick_ports "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     fi
     pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     _f3_clear_rebuild_wizard_defaults
@@ -51068,6 +51259,9 @@ EOF_SVC
     # prune failure must not fail the deploy.
     _prune_standalone_links xray || true
     commit_deployment_transaction
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
@@ -51130,18 +51324,20 @@ EOF_SVC
     refresh_subscription_after_deploy || true
     view_config deploy
     # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
-    # Xray-only when the opt-in is on. The two-link note is only true
-    # when the xhttp-enc inbound actually exists in the live config; a
-    # Vision-only deploy has a single ENC link, so it gets the
-    # single-link note. An unreadable config keeps the old note.
+    # Xray-only when the opt-in is on. The note follows the ENC legs
+    # the live config actually has: two legs get the two-link note,
+    # one leg the single-link note, and no leg (a no-VLESS deploy,
+    # where ENC did not activate) gets no note at all instead of a
+    # claim about links that do not exist. An unreadable config
+    # keeps the old two-link note.
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        local _enc_note_xhttp='unknown'
-        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
-        if [[ "$_enc_note_xhttp" == 'no' ]]; then
-            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
-        else
-            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
-        fi
+        local _enc_note_legs='unknown'
+        _enc_note_legs=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then ([.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc")] | length | tostring) else "unknown" end' 2>/dev/null) || _enc_note_legs='unknown'
+        case "$_enc_note_legs" in
+            0) : ;;
+            1) msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}" ;;
+            *) msg "${YELLOW}$(tr_msg vless_enc_note)${NC}" ;;
+        esac
     fi
     # FAIL-1: Reality not verified = not a full success.
     (( _rv_failed == 0 )) || return 1
@@ -51237,12 +51433,20 @@ detect_singbox_orphan_state() {
     # Evidence that a sing-box deployment existed and was expected to
     # keep running. With none of it, this is a fresh install.
     _f3_manifest_has_family sing-box && _evidence=1
+    # C02: .desired_state is shared across cores (xray/Hy2 write RUNNING
+    # too) and the rollback record is a cross-core transaction record;
+    # both prove run intent only (graded below), never sing-box
+    # existence. Counting them as evidence made every pure Xray/Hy2
+    # host report a sing-box orphan suspect on every menu redraw.
     _desired="${ABOX_DESIRED_STATE:-/etc/ddr/.desired_state}"
-    if [[ -f "$_desired" ]] && grep -q 'RUNNING' "$_desired" 2>/dev/null; then _evidence=1; fi
+    # Surviving sing-box family paths are core-specific evidence even
+    # when unowned (foreign residue must still report suspect).
+    while IFS= read -r _p; do
+        if [[ -n "$_p" && ( -e "$_p" || -L "$_p" ) ]]; then _evidence=1; fi
+    done < <(core_family_paths sing-box 2>/dev/null || true)
     if [[ -f "$_rb_state" ]]; then
         _rb_tx=$(grep '^tx-id: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
         _rb_archive=$(grep '^pinned-archive: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
-        if [[ -n "$_rb_tx" ]] && { grep -q '^abort-stage: ' "$_rb_state" 2>/dev/null || grep -q '^retry: ' "$_rb_state" 2>/dev/null; } && [[ -n "$_rb_archive" && -f "$_rb_archive" ]]; then _evidence=1; fi
     fi
     [[ -L "$_cfg" ]] && _evidence=1
     if is_service_running sing-box 2>/dev/null; then _evidence=1; fi
@@ -60908,23 +61112,23 @@ def mkusers($tag): map({
 
 users_adopt() {
     local core="$1" tag="$2" outfile="${3:-}" cfg='' proto='' users='[]' ssecret='' raw='' _jq_cfg='' _jq_tmp=0
-    cfg=$(users_cfg_of "$core") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
-    [[ -f "$cfg" && ! -L "$cfg" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+    cfg=$(users_cfg_of "$core") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+    [[ -f "$cfg" && ! -L "$cfg" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     # R16-F11-02: xray/sing-box jq reads go through the
     # JSONC-stripped view: a commented config makes raw jq fail and
     # the empty protocol below is misread as "no such protocol".
     # Hy2 keeps the raw file (YAML, not JSONC).
     if [[ "$core" == xray || "$core" == sing-box ]]; then
-        _jq_cfg=$(mktemp /tmp/A-Box-adopt-json.XXXXXX) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        _jq_cfg=$(mktemp /tmp/A-Box-adopt-json.XXXXXX) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
-        jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     else
         _jq_cfg="$cfg"
     fi
     case "$core" in
         xray)
             proto=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .protocol // ""' "$_jq_cfg" 2>/dev/null | head -1)
-            [[ -n "$proto" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+            [[ -n "$proto" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             raw=$(jq -c --arg t "$tag" '
                 .inbounds[]? | select(.tag == $t) | .settings as $st
                 | if .protocol == "vless" then [$st.clients[]? | {name: (if .email then (if .email == "" then "main" else (.email | split("/") | .[-1]) end) else "main" end), secret: .id, flow: (.flow // "")}]
@@ -60935,7 +61139,7 @@ users_adopt() {
                        else [{name: "main", secret: ($st.password // ""), password_only: true}] end)
                   elif .protocol == "socks" then [$st.accounts[]? | {name: (.user // "main"), secret: (.pass // "")}]
                   elif .protocol == "vmess" then [$st.clients[]? | {name: (if .email then (if .email == "" then "main" else (.email | split("/") | .[-1]) end) else "main" end), secret: .id, uuid: .id, alterId: (.alterId // 0)}]
-                  else [] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+                  else [] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             if [[ "$proto" == 'shadowsocks' ]]; then
                 # clients-form SS keeps the server key separately.
                 if jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.settings.clients // null | type) == "array"' "$_jq_cfg" >/dev/null 2>&1; then
@@ -60945,7 +61149,7 @@ users_adopt() {
             ;;
         sing-box)
             proto=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .type // ""' "$_jq_cfg" 2>/dev/null | head -1)
-            [[ -n "$proto" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+            [[ -n "$proto" ]] || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             raw=$(jq -c --arg t "$tag" '
                 .inbounds[]? | select(.tag == $t)
                 | if .type == "vmess" then [.users[]? | {name: (.name // "main"), secret: (.uuid // .password // ""), uuid: (.uuid // .password // ""), flow: (.flow // ""), alterId: (.alterId // 0)}]
@@ -60956,28 +61160,28 @@ users_adopt() {
                        then [.users[] | {name: (.name // "main"), secret: (.password // "")}]
                        else [{name: "main", secret: (.password // ""), password_only: true}] end)
                   elif .type == "mixed" or .type == "socks" then [.users[]? | {name: (.username // "main"), secret: (.password // "")}]
-                  else [.users[]? | {name: (.name // "main"), secret: (.password // "")}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+                  else [.users[]? | {name: (.name // "main"), secret: (.password // "")}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             if [[ "$proto" == 'shadowsocks' ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t) | ((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
                 ssecret=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1)
             fi
             ;;
         hy2)
             proto='hysteria2'
-            raw=$(users_hy2_read_users "$cfg") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+            raw=$(users_hy2_read_users "$cfg") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             ;;
-        *) (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1 ;;
+        *) (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
     [[ -n "$raw" ]] || raw='[]'
-    users=$(printf '%s' "$raw" | jq -c --arg tag "$tag" "$USERS_JQ_DEDUPE; mkusers(\$tag)") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+    users=$(printf '%s' "$raw" | jq -c --arg tag "$tag" "$USERS_JQ_DEDUPE; mkusers(\$tag)") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     local now=''
     now=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo '')
-    users=$(printf '%s' "$users" | jq -c --arg now "$now" 'map(.created = (if .created == "" then $now else .created end))') || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+    users=$(printf '%s' "$users" | jq -c --arg now "$now" 'map(.created = (if .created == "" then $now else .created end))') || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     local reg=''
     reg=$(jq -cn --arg core "$core" --arg tag "$tag" --arg proto "$proto" --rawfile ss <(printf '%s' "$ssecret") --slurpfile users <(printf '%s' "$users") \
-        '{core: $core, tag: $tag, protocol: $proto, server_secret: $ss, users: $users[0]}') || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        '{core: $core, tag: $tag, protocol: $proto, server_secret: $ss, users: $users[0]}') || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     if [[ -n "$outfile" ]]; then users_reg_write_path "$outfile" "$reg"; else users_reg_write "$core" "$tag" "$reg"; fi
     local _adopt_rc=$?
-    (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }
+    (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }
     return "$_adopt_rc"
 }
 
@@ -62378,9 +62582,9 @@ users_sync() {
     # view, like users_adopt: raw jq on a commented config fails and
     # sync misreads the live state. Hy2 keeps the raw file (YAML).
     if [[ "$core" == xray || "$core" == sing-box ]]; then
-        _jq_cfg=$(mktemp /tmp/A-Box-usync-json.XXXXXX) || { msg "users_sync stage SYNC-09: stripped-view temp creation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        _jq_cfg=$(mktemp /tmp/A-Box-usync-json.XXXXXX) || { msg "users_sync stage SYNC-09: stripped-view temp creation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
-        jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC strip failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC strip failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     else
         _jq_cfg="$cfg"
     fi
@@ -62401,7 +62605,7 @@ users_sync() {
     if [[ "$proto" == 'shadowsocks' ]] && (( encount > 1 )) && [[ -z "$eff_ss" ]]; then
         msg "users_sync stage SYNC-10: shadowsocks multi-user without server key" >&2; 
         msg "${RED}[!] $(tprintf users_ss_no_server_key "$tag")${NC}"
-        rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
+        rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
     fi
     # sing-box socks/mixed inbounds treat an empty users list as "no
     # authentication required" (upstream docs), so syncing zero enabled
@@ -62423,7 +62627,7 @@ users_sync() {
         if (( encount == 0 )); then
             if jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$_jq_cfg" >/dev/null 2>&1; then
                 sb_will_delete=1
-                sb_snap_obj=$(jq -c --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$_jq_cfg" 2>/dev/null) || { msg "users_sync stage SYNC-11: inbound snapshot read failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+                sb_snap_obj=$(jq -c --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$_jq_cfg" 2>/dev/null) || { msg "users_sync stage SYNC-11: inbound snapshot read failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             fi
         elif [[ "$sb_snap" != 'null' ]]; then
             jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$_jq_cfg" >/dev/null 2>&1 || sb_will_rebuild=1
@@ -62432,7 +62636,7 @@ users_sync() {
             # Syncing would silently do nothing; fail loudly instead.
             msg "users_sync stage SYNC-12: inbound missing with no snapshot" >&2; 
             msg "${RED}[!] ${core} ${proto} inbound ${tag} is missing and no registry snapshot exists; cannot rebuild. Re-deploy the node, then re-run sync.${NC}"
-            rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
+            rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
         fi
     fi
     # U65: persist the deletion snapshot BEFORE the commit, not after it.
@@ -62440,9 +62644,9 @@ users_sync() {
     # without a snapshot while the inbound was already gone, and a later
     # re-enable then silently succeeded without rebuilding.
     if (( sb_will_delete == 1 )); then
-        [[ -n "$sb_snap_obj" ]] || { msg "users_sync stage SYNC-13: deletion snapshot empty" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        [[ -n "$sb_snap_obj" ]] || { msg "users_sync stage SYNC-13: deletion snapshot empty" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         local regj_pre=''
-        regj_pre=$(jq -c --slurpfile ib <(printf '%s' "$sb_snap_obj") '.inbound_snapshot = $ib[0]' "$reg" 2>/dev/null) && users_reg_write "$core" "$tag" "$regj_pre" || { msg "users_sync stage SYNC-14: deletion snapshot persist failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        regj_pre=$(jq -c --slurpfile ib <(printf '%s' "$sb_snap_obj") '.inbound_snapshot = $ib[0]' "$reg" 2>/dev/null) && users_reg_write "$core" "$tag" "$regj_pre" || { msg "users_sync stage SYNC-14: deletion snapshot persist failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     fi
     # L6: capture the pre-sync Hy2 usability before the rewrite: an
     # all-disabled Hy2 sync flips live auth to deny (official) or
@@ -62466,7 +62670,7 @@ users_sync() {
             # lost StatsService. Re-strip the live config now, so the
             # rewrite starts from the post-ensure state.
             if (( _jq_tmp == 1 )); then
-                jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC re-strip after xray_ensure_stats failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; return 1; }
+                jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC re-strip after xray_ensure_stats failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; rm -f -- "$_jq_cfg" 2>/dev/null; return 1; }
             fi
             if ! jq --arg t "$tag" --arg proto "$proto" --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --slurpfile snap <(printf '%s' "$sb_snap") '
                 (if $proto == "shadowsocks" and ($users[0] | length) > 0 and $snap[0] != null
@@ -62503,7 +62707,7 @@ users_sync() {
                 # it from the XHTTP registry own enabled list.
             ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
                 msg "users_sync stage SYNC-15: xray config rewrite failed" >&2; 
-                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
+                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
             fi
             ;;
         sing-box)
@@ -62530,19 +62734,19 @@ users_sync() {
                 else . end)
             ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
                 msg "users_sync stage SYNC-16: sing-box config rewrite failed" >&2; 
-                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
+                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
             fi
             ;;
         hy2)
-            users_hy2_write_users "$cfg" "$enabled" "$tmp" || { msg "users_sync stage SYNC-17: hy2 users write failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+            users_hy2_write_users "$cfg" "$enabled" "$tmp" || { msg "users_sync stage SYNC-17: hy2 users write failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             ;;
-        *) msg "users_sync stage SYNC-18: unknown core" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1 ;;
+        *) msg "users_sync stage SYNC-18: unknown core" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
     # SS promotion persistence BEFORE the commit (see U65 precedent above):
     # the config below already uses eff_ss as the server key.
     if (( promote == 1 )); then
         local regj=''
-        regj=$(jq -c --rawfile ss <(printf '%s' "$eff_ss") '.server_secret = $ss' "$reg" 2>/dev/null) && users_reg_write "$core" "$tag" "$regj" || { msg "users_sync stage SYNC-19: server-secret promotion persist failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1; }
+        regj=$(jq -c --rawfile ss <(printf '%s' "$eff_ss") '.server_secret = $ss' "$reg" 2>/dev/null) && users_reg_write "$core" "$tag" "$regj" || { msg "users_sync stage SYNC-19: server-secret promotion persist failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
     fi
     # L6: plan the post-commit cleanup BEFORE the commit (U65
     # precedent: the snapshot is persisted pre-commit for the same
@@ -62652,19 +62856,19 @@ users_sync() {
         elif (( _cleanup_needed == 1 )); then
             if ! _users_sync_run_cleanup_steps "$core" "$tag" "$_cleanup_kind" "$proto" "$_cleanup_steps"; then
                 msg "users_sync stage SYNC-21: config commit succeeded for ${core}/${tag} but post-commit cleanup failed and no todo could be recorded (partial failure)" >&2
-                (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }
+                (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }
                 return 3
             fi
         fi
-        (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }
+        (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }
         return 0
     fi
     if (( _commit_rc == 2 )); then
         msg "users_sync stage SYNC-20: config commit failed and restore failed; backup kept at $bak for manual recovery" >&2
-        rm -f "$tmp"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 2
+        rm -f "$tmp"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 2
     fi
     msg "users_sync stage SYNC-20: config commit failed" >&2; 
-    rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; trap - RETURN; }; return 1
+    rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
 }
 
 # Write a new hysteria config with the auth block replaced by $enabled
@@ -72327,8 +72531,8 @@ reality_e2e_probe() {
     _rv_caller_term_trap=$(trap -p TERM 2>/dev/null || true)
     ABOX_RV_PROBE_DIR="$_dir"; ABOX_RV_PROBE_PID=''
     trap '_rv_rc=$?; trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" && "${BASHPID:-}" == "$$" ]]; then _rv_old_cmd="${_rv_caller_exit_trap#trap -- }"; _rv_old_cmd="${_rv_old_cmd% *}"; (exit "$_rv_rc"); eval "eval $_rv_old_cmd" || true; fi' EXIT
-    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 130' INT
-    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 143' TERM
+    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" && "${BASHPID:-}" == "$$" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 130' INT
+    trap 'trap - EXIT INT TERM; [[ -n "${ABOX_RV_PROBE_PID:-}" ]] && kill "$ABOX_RV_PROBE_PID" 2>/dev/null; [[ -n "${ABOX_RV_PROBE_DIR:-}" ]] && rm -rf -- "$ABOX_RV_PROBE_DIR"; if [[ -n "${_rv_caller_exit_trap:-}" && "${BASHPID:-}" == "$$" ]]; then eval "$_rv_caller_exit_trap"; fi; exit 143' TERM
     _cfg="$_dir/client.json"; _log="$_dir/client.log"
     # Free loopback port for the temporary client's SOCKS inbound.
     if command -v python3 >/dev/null 2>&1; then
@@ -82317,7 +82521,8 @@ wallos_pull_or_restore_image() {
                         return 1
                     fi
                     if ! abox_verify_sig_gate "$_n2_work/wallos-manifest.txt" "$_n2_work/wallos-manifest.txt.sig" "Wallos manifest (N-2 fast path)"; then
-                        # D-10: abox_verify_sig_gate only returns 1 when ABOX_SIGNING_ENFORCE=1.
+                        # D-10: abox_verify_sig_gate returns 1 whenever enforcement is on
+                        # (only an explicit ABOX_SIGNING_ENFORCE=0 disables it).
                         # In that mode, falling back to an unsigned tag pull would defeat
                         # enforcement, so fail hard instead of silently downgrading.
                         msg "${RED}$(tr_msg wl_pi_sig_manifest)${NC}"
@@ -82330,10 +82535,10 @@ wallos_pull_or_restore_image() {
                         _n2_ts=$(awk -F= '$1=="retrieved_at_utc" {print $2; exit}' "$_n2_work/wallos-manifest.txt" 2>/dev/null || true)
                         if ! abox_signing_timestamp_ok "$_n2_ts"; then
                             printf '[A-Box][F-05] FATAL: Wallos manifest timestamp %s predates trust floor\n' "$_n2_ts" >&2
-                            # X-02: under ENFORCE=1, a stale timestamp must fail hard
+                            # X-02: under enforcement (ENFORCE != 0), a stale timestamp must fail hard
                             # like a bad signature (D-10); falling back to an
                             # unsigned tag pull would defeat enforcement.
-                            if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+                            if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
                                 msg "${RED}$(tr_msg wl_pi_ts_reject_on)${NC}"
                                 trap - EXIT
                                 restore_saved_trap EXIT "$_n2_prev_trap_exit"
@@ -82361,7 +82566,7 @@ wallos_pull_or_restore_image() {
             rm -rf -- "$_n2_work"
         fi
         if [[ -n "$_n2_fail_reason" ]]; then
-            if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+            if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
                 msg "${RED}Wallos manifest verification failed and signing enforcement is ON; refusing unsigned tag pull.${NC}"
                 return 1
             elif [[ "$_n2_fail_reason" == 'hash' ]]; then
@@ -82400,10 +82605,10 @@ wallos_pull_or_restore_image() {
                 msg "${YELLOW}$(tprintf wl_pi_manifest_mismatch "$tag" "$_manifest_tag")${NC}"
             fi
         fi
-        # S133: under ENFORCE=1, never fall back to the unsigned tag pull:
+        # S133: under enforcement (ENFORCE != 0), never fall back to the unsigned tag pull:
         # the observed RepoDigest is not the manifest-verified digest.
         # Skip it and fall through to the manifest-verified recovery path.
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             msg "${YELLOW}Wallos upstream digest-pinned path did not provide an image; signing enforcement is ON, so unsigned tag pull is skipped.${NC}"
         elif (( _pre_tag_foreign == 1 )); then
             # Audit 20261203 G9a-WL-07: the verified-digest path above
@@ -82480,9 +82685,10 @@ wallos_pull_or_restore_image() {
     # F-05 anti-replay on manifest timestamp.
     _w_ts=$(awk -F= '$1=="retrieved_at_utc" {print $2; exit}' "$work/wallos-manifest.txt" 2>/dev/null || true)
     if ! abox_signing_timestamp_ok "$_w_ts"; then
-        # X-10: gate on ENFORCE like the core path (L5297); unconditional
-        # reject breaks the default ENFORCE=0 flow on a stale mirror.
-        if [[ "${ABOX_SIGNING_ENFORCE:-1}" == '1' ]]; then
+        # X-10: gate on enforcement like the core path (only an explicit
+        # ENFORCE=0 disables it; the default is on); unconditional
+        # reject breaks the ENFORCE=0 flow on a stale mirror.
+        if [[ "${ABOX_SIGNING_ENFORCE:-1}" != '0' ]]; then
             printf '[A-Box][F-05] FATAL: Wallos manifest timestamp %s predates trust floor\n' "$_w_ts" >&2
             rm -rf -- "$work"
             return 1
@@ -90989,6 +91195,7 @@ socks5_toolbox_entry() {
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray socks5-landing deploy_socks5_landing ;;
         2) deploy_with_instance_choice sing-box socks5-landing deploy_singbox_socks5_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;
@@ -92216,6 +92423,56 @@ _clash_hy2_user_password() {
     return 0
 }
 
+# Plain-XHTTP live state, shared by every consumer that would emit a
+# plain (encryption=none) XHTTP link/node: write_clash_yaml,
+# write_mihomo_user_yaml and view_config. MODE alone never proves a
+# plain XHTTP inbound exists: ALL is a 3-in-1 without one (only a
+# historical 4-in-1 live config still carries it), and even an
+# explicit XHTTP mode can point at a config where the inbound is
+# gone. Tri-state: 0 a readable live config has an exact plain xhttp
+# inbound (tag exactly "xhttp", VLESS, xhttp transport, decryption
+# none/absent -- xhttp-enc/xhttp-cdn siblings never count), 1 a
+# readable live config has no such inbound (authoritative absence),
+# 2 the live config is missing/unreadable/unparseable (unverifiable:
+# consumers must not guess-emit a link from .env alone).
+# Prints a JSON array of the .port values of every exact plain xhttp
+# inbound; rc 2 = unverifiable (missing/unreadable/malformed config).
+# Strict field types (GPT-D): protocol must be exactly "vless" (false
+# or missing is not vless) and decryption must be absent or exactly
+# "none" (false is not none) -- the old // defaults coerced both.
+_xhttp_plain_live_query() {
+    local _cfg='' _stripped=''
+    _cfg=$(users_cfg_of xray 2>/dev/null || true)
+    [[ -n "$_cfg" && -f "$_cfg" && ! -L "$_cfg" && -s "$_cfg" ]] || return 2
+    command -v jq >/dev/null 2>&1 || return 2
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+    # Malformed inbounds shape is unverifiable, not absence (same
+    # rule as _users_live_inbound_exists).
+    printf '%s' "$_stripped" | jq -s -e 'all(.[]; (has("inbounds") | not) or ((.inbounds | type == "array") and (all(.inbounds[]; type == "object" and ((has("tag") | not) or (.tag | type == "string"))))))' >/dev/null 2>&1 || return 2
+    printf '%s' "$_stripped" | jq -s -c '[.[] | (.inbounds[]? | select((.protocol == "vless") and (.tag == "xhttp") and (.streamSettings.network == "xhttp") and ((has("settings") | not) or ((.settings | type == "object") and ((.settings | has("decryption") | not) or (.settings.decryption == "none"))))) | .port)]' 2>/dev/null || return 2
+}
+
+_xhttp_plain_live_state() {
+    local _ports=''
+    _ports=$(_xhttp_plain_live_query) || return 2
+    [[ "$_ports" != '[]' ]] && return 0
+    return 1
+}
+
+# GPT-D: the port consumers must emit is the LIVE inbound's port, not
+# the .env XHTTP_PORT (a live port change with a stale .env emitted
+# dead links). Prints the single distinct valid port; rc 1 = no exact
+# inbound / ambiguous / invalid port (emit nothing), rc 2 =
+# unverifiable.
+_xhttp_plain_live_port() {
+    local _ports='' _port=''
+    _ports=$(_xhttp_plain_live_query) || return 2
+    _port=$(printf '%s' "$_ports" | jq -r 'if length == 0 then empty elif ([.[] | tostring] | unique | length) == 1 then (.[0] | tostring) else empty end' 2>/dev/null) || return 1
+    valid_canonical_port "$_port" || return 1
+    printf '%s' "$_port"
+}
+
 # L6: live-first publishability, shared by write_clash_yaml and
 # view_config. A node is publishable only when the live state actually
 # serves it: the inbound must exist in the live config AND at least one
@@ -92453,17 +92710,29 @@ PY_CLASH_REALPATH
         msg "${RED}UUID list unreadable or untrusted; refusing to generate incomplete Clash config.${NC}" >&2
         return 1
     fi
-    # E62-NEW-01 (candidate B): XHTTP nodes are emitted only for UUIDs
-    # the live XHTTP inbound actually has. The merged registry list is
-    # the fallback when the live state cannot be read or has no xhttp
-    # inbound (not-installed / self-test contexts, where the YAML is
-    # .env-driven); a readable live xhttp inbound is authoritative even
-    # when its client list is empty. A plain variable needs no temp-file
+    # E62-NEW-01: XHTTP nodes are emitted only for UUIDs the live
+    # plain XHTTP inbound actually has, and only when that inbound
+    # exists at all (_xhttp_plain_live_state): ALL without a live
+    # xhttp inbound (the current 3-in-1) emits no XHTTP node and
+    # stays silent, a historical 4-in-1 keeps its node, and an
+    # unreadable config never guess-emits from .env/registry. A
+    # readable live xhttp inbound is authoritative even when its
+    # client list is empty. A plain variable needs no temp-file
     # cleanup on the early returns below.
-    local _xhttp_uuid_list=''
+    local _xhttp_uuid_list='' _xhttp_live_rc=1 _xhttp_live_port=''
+    # GPT-D: shadow XHTTP_PORT so the emitter prints the live port
+    # (assigned below when the live inbound exists); the .env value
+    # is only the fallback for the no-live-inbound warning path.
+    local XHTTP_PORT="${XHTTP_PORT:-}"
     if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-        if ! _xhttp_uuid_list=$(list_xhttp_live_uuids 2>/dev/null); then
-            _xhttp_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 0 )); then
+            _xhttp_live_port=$(_xhttp_plain_live_port 2>/dev/null) || _xhttp_live_port=''
+            _xhttp_uuid_list=$(list_xhttp_live_uuids 2>/dev/null) || _xhttp_uuid_list=''
+        elif (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); skipping XHTTP nodes in Clash YAML.${NC}" >&2
+        elif [[ "${MODE:-}" == *'XHTTP'* ]]; then
+            msg "${YELLOW}[!] No live plain XHTTP inbound; skipping XHTTP nodes in Clash YAML.${NC}" >&2
         fi
     else
         _xhttp_uuid_list=$(cat "$_clash_uuid_list_tmp" 2>/dev/null || true)
@@ -92619,14 +92888,16 @@ PY_CLASH_REALPATH
         fi
         _vless_port_ok=0
     fi
-    if ! valid_canonical_port "${XHTTP_PORT:-}"; then
-        # O1 (followup5 D-leg): XHTTP is xray-only (emission gated
-        # on CORE == xray below); on a sing-box stack the warning is
-        # pure cross-stack noise, so suppress it there. The flag
-        # still gates emission either way.
-        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-            msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is missing or invalid; skipping XHTTP nodes in Clash YAML.${NC}" >&2
+    if (( _xhttp_live_rc == 0 )); then
+        # GPT-D: emit the live inbound's port, never the stale .env
+        # value; an unresolvable live port skips the node.
+        if valid_canonical_port "$_xhttp_live_port"; then
+            XHTTP_PORT="$_xhttp_live_port"
+        else
+            msg "${YELLOW}[!] Live XHTTP port is missing or invalid; skipping XHTTP nodes in Clash YAML.${NC}" >&2
+            _xhttp_port_ok=0
         fi
+    elif ! valid_canonical_port "${XHTTP_PORT:-}"; then
         _xhttp_port_ok=0
     fi
     if ! valid_canonical_port "${SS_PORT:-}"; then
@@ -92791,7 +93062,7 @@ EOF_CLASH
                 emit_mihomo_vless_proxy_block vision "$proxy_name" "$client_uuid" "$clash_mlkem"
             done <<< "$_vision_uuid_list"
         fi
-        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
+        if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_port_ok == 1 )) && (( _clash_host_ok == 1 )); then
             while IFS= read -r client_uuid; do
                 [[ -n "$client_uuid" ]] || continue
                 _xhttp_emit=1
@@ -93128,6 +93399,7 @@ write_mihomo_user_yaml() {
     local _uuid="${1:-${UUID:-}}" out="${2:-${MIHOMO_USER_YAML_PATH:-$ABOX_DIR/A-Box-mihomo-single.yaml}}"
     local clash_mlkem=false clash_mlkem_rc tmp_out out_real base_real
     local _has_vision=0 _has_xhttp=0 _emit_rc=0
+    local XHTTP_PORT="${XHTTP_PORT:-}" # GPT-D: live-port shadow, see below
     local _xhttp_veto_unverifiable=0 _vision_veto_unverifiable=0 _dx_rc=0 _dv_rc=0
     # S1-NEW-06: the UUID gate lives below the stale-file removal, not
     # here: a UUID-less node (Hy2-only .env has UUID="") must still reach
@@ -93166,10 +93438,23 @@ PY_CLASH_REALPATH
         fi
     fi
     if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]]; then
-        if valid_canonical_port "${XHTTP_PORT:-}"; then
+        # Plain XHTTP exists only when the live config has the exact
+        # inbound (historical 4-in-1 included); ALL alone does not
+        # imply it, and an unreadable config must not guess-emit.
+        local _xhttp_live_rc=1
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            _xhttp_veto_unverifiable=1
+        elif (( _xhttp_live_rc == 1 )); then
+            if [[ "${MODE:-}" == *'XHTTP'* ]]; then
+                msg "${YELLOW}[!] No live plain XHTTP inbound; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            fi
+        elif XHTTP_PORT=$(_xhttp_plain_live_port 2>/dev/null) && valid_canonical_port "$XHTTP_PORT"; then
+            # GPT-D: emit the live inbound's port, not the .env value.
             _has_xhttp=1
         else
-            msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is missing or invalid; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
+            msg "${YELLOW}[!] Live XHTTP port is missing or invalid; skipping XHTTP node in Mihomo single-user YAML.${NC}" >&2
         fi
     fi
     # S1-Low-1 (final-round follow-up): a deploy with no VLESS leg (SS /
@@ -93179,7 +93464,7 @@ PY_CLASH_REALPATH
     # the symlink / non-regular guards above, so $out here is either
     # absent or a regular file under $ABOX_DIR. Best-effort: a removal
     # failure must not fail the deploy (the file is advisory only).
-    if (( _has_vision == 0 && _has_xhttp == 0 )) && [[ -f "$out" ]]; then
+    if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
         rm -f -- "$out" 2>/dev/null || true
     fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
@@ -93441,7 +93726,7 @@ view_config() {
     # the (empty) local and the global fallback never works.
     local _clash_sub_global="${CLASH_SUB_URL:-}"
     local F_IP="${LINK_IP:-}" S_IP VLESS_URL XHTTP_URL HY2_URL SS_URL CLASH_FILE CLASH_SUB_URL CLASH_SCHEME MIHOMO_USER_FILE _mihomo_single_rc=0
-    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok _lm_rc
+    local VISION_SNI_E XHTTP_SNI_E PUBLIC_KEY_E SHORT_ID_E HY2_PASS_E HY2_OBFS_E HY2_DOMAIN_E HY2_PIN_E HY2_URI_PORT HY2_QUERY_PREFIX _hy2_tls_json _hy2_eff_pass _sb_json_started _vless_ok _xhttp_ok _ss_ok _hy2_json_ok _host_ok _hy2_pub_ok _lm_rc _xhttp_live_rc _xhttp_live_port
     # H-24: a bad Hy2 port endpoint skips the Hy2 blocks below (and warns)
     # instead of killing the whole view (menu 12 must not die on one
     # protocol's port problem).
@@ -93508,9 +93793,26 @@ view_config() {
             _vless_ok=0
         fi
     fi
+    _xhttp_live_rc=1
     if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]]; then
-        if ! valid_canonical_port "${XHTTP_PORT:-}" || [[ -z "${UUID:-}" ]]; then
-            msg "${YELLOW}[!] XHTTP port '${XHTTP_PORT:-}' is invalid or UUID is missing; XHTTP link skipped.${NC}"
+        # Plain XHTTP exists only when the live config has the exact
+        # inbound: new ALL (3-in-1) has none and must neither warn
+        # about XHTTP_PORT nor emit a link (empty or stale port
+        # alike); a historical 4-in-1 keeps its link; an unreadable
+        # config must not guess-emit from .env.
+        _xhttp_plain_live_state; _xhttp_live_rc=$?
+        if (( _xhttp_live_rc == 2 )); then
+            msg "${YELLOW}[!] Live XHTTP inbound unverifiable (config unreadable); XHTTP link skipped.${NC}"
+            _xhttp_ok=0
+        elif (( _xhttp_live_rc == 1 )); then
+            if [[ "$MODE" == *'XHTTP'* ]]; then
+                msg "${YELLOW}[!] No live plain XHTTP inbound; XHTTP link skipped.${NC}"
+            fi
+            _xhttp_ok=0
+        elif ! _xhttp_live_port=$(_xhttp_plain_live_port 2>/dev/null) || ! valid_canonical_port "$_xhttp_live_port" || [[ -z "${UUID:-}" ]]; then
+            # GPT-D: the link carries the live inbound's port; an
+            # unresolvable live port emits nothing (no .env guess).
+            msg "${YELLOW}[!] Live XHTTP port is invalid or UUID is missing; XHTTP link skipped.${NC}"
             _xhttp_ok=0
         fi
     fi
@@ -93547,10 +93849,13 @@ view_config() {
     # the YAML channel (XHTTP: E62-NEW-01; Vision: the same rule via
     # list_vision_live_uuids). Folding the verdict into _vless_ok /
     # _xhttp_ok covers the URI + QR blocks and the XHTTP JSON block
-    # below, which all read those flags. Only an authoritative
-    # absence (rc 1) hides the link; an unverifiable state (rc 2:
-    # no live inbound, unreadable config, not deployed yet) keeps
-    # the old .env-driven behaviour.
+    # below, which all read those flags. Vision keeps the old rule
+    # (only authoritative absence rc 1 hides; rc 2 unverifiable
+    # keeps the .env-driven link). XHTTP is stricter: the exact
+    # plain inbound must exist (_xhttp_live_rc == 0, gated above),
+    # and a membership read that then fails (rc 2) hides the link
+    # instead of guessing -- xhttp-enc membership never endorses a
+    # plain encryption=none link.
     if [[ "$MODE" == *'VISION'* || "$MODE" == *'ALL'* || "$MODE" == 'VLESS_SS' ]] && (( _vless_ok == 1 )); then
         _vless_live_uuid_member vision "${UUID:-}"; _lm_rc=$?
         if (( _lm_rc == 1 )); then
@@ -93558,9 +93863,9 @@ view_config() {
             _vless_ok=0
         fi
     fi
-    if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+    if [[ "$CORE" == 'xray' && ( "$MODE" == *'XHTTP'* || "$MODE" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
         _vless_live_uuid_member xhttp "${UUID:-}"; _lm_rc=$?
-        if (( _lm_rc == 1 )); then
+        if (( _lm_rc != 0 )); then
             msg "${YELLOW}[!] UUID is not in the live XHTTP inbound; XHTTP link skipped.${NC}"
             _xhttp_ok=0
         fi
@@ -93580,9 +93885,9 @@ view_config() {
         fi
         generate_qr "$VLESS_URL"
     fi
-    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
-        XHTTP_URL="vless://${UUID:-}@$F_IP:${XHTTP_PORT:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#XHTTP"
-        msg "${BOLD}${CYAN}── $(tprintf view_config_vless_xhttp_reality_port "${XHTTP_PORT:-}")${NC}"
+    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
+        XHTTP_URL="vless://${UUID:-}@$F_IP:${_xhttp_live_port:-}?encryption=none&security=reality&sni=$XHTTP_SNI_E&fp=chrome&pbk=$PUBLIC_KEY_E&sid=$SHORT_ID_E&type=xhttp&host=$XHTTP_SNI_E&path=%2Fxhttp&mode=stream-one#XHTTP"
+        msg "${BOLD}${CYAN}── $(tprintf view_config_vless_xhttp_reality_port "${_xhttp_live_port:-}")${NC}"
         msg "${GREEN}${XHTTP_URL}${NC}"
         # L-4: pure-XHTTP mode never reaches the VISION branch above,
         # so print the ML-KEM note here too; in ALL/VISION modes the
@@ -93736,14 +94041,14 @@ EOF_SB
 EOF_SB
     fi
     if (( _sb_json_started == 1 )); then printf '    ]\n'; fi
-    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_ok == 1 )); then
+    if [[ "${CORE:-}" == 'xray' && ( "${MODE:-}" == *'XHTTP'* || "${MODE:-}" == *'ALL'* ) ]] && (( _xhttp_live_rc == 0 )) && (( _xhttp_ok == 1 )); then
         printf '\n%s\n' "${YELLOW}--- v2rayN / v2rayNG XHTTP JSON ---${NC}"
         cat <<EOF_V2N
 {
   "v": "2",
   "ps": "XHTTP",
   "add": "${LINK_IP:-}",
-  "port": "${XHTTP_PORT:-}",
+  "port": "${_xhttp_live_port:-}",
   "id": "${UUID:-}",
   "net": "xhttp",
   "type": "none",
@@ -97249,6 +97554,12 @@ prepare_noninteractive_file_operation() {
 }
 
 prepare_noninteractive_service_control() {
+    # N05: resolve the language BEFORE any tr_msg use (same root
+    # cause as prepare_noninteractive_file_operation L12): the
+    # top-level ABOX_LANG='zh' init runs before main() dispatches
+    # --stop/--start here, so without detect_lang() every message
+    # on this path stayed zh even with a saved LANG_FILE.
+    detect_lang
     [[ $EUID -eq 0 ]] || die "$(tr_msg prepare_noninteractive_service_control_root_required)"
     mkdir -p /var/run || die "$(tr_msg prepare_noninteractive_service_control_var_run_failed)"
     ensure_abox_dir_owned "$ABOX_DIR" || die "$(tr_msg state_dir_prep)"
@@ -101090,12 +101401,23 @@ Authentication: ML-KEM-768, Post-Quantum
 "decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
 "encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"'
     _vless_enc_pick_pair "$_vl_one" >/dev/null 2>&1 && { echo 'FAIL: vlessenc parsing must reject a single-pair output'; failures=$((failures + 1)); }
-    # Opt-in build: both ENC inbounds appear with the pair descriptor
-    # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
-    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, ALL (3-in-1, no XHTTP leg): vision-enc appears
+    # with the pair descriptor on its own port and NO xhttp-enc is
+    # created (the split-state bug: xhttp-enc without plain xhttp).
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-all-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "xhttp" and .tag != "xhttp-enc")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: ALL with ENC must not create xhttp or xhttp-enc inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, XHTTP: xhttp-enc appears with the pair descriptor;
+    # the compatible inbounds stay "none" in both builds.
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config XHTTP "$tmp/xray/config-xhttp-enc.json" ) || { echo 'FAIL: build_xray_config XHTTP with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in ALL build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in XHTTP build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Downstream link fixtures need a live config carrying BOTH ENC
+    # legs (the historical both-templates state): merge the xhttp-enc
+    # inbound into the ALL build. This merged file is a fixture, not
+    # a topology any single deploy mode generates now.
+    jq --slurpfile x "$tmp/xray/config-xhttp-enc.json" '.inbounds += [$x[0].inbounds[] | select(.tag == "xhttp-enc")]' "$tmp/xray/config-all-enc.json" > "$tmp/xray/config-enc.json" || { echo 'FAIL: assemble both-ENC-legs live fixture'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
     # Case one: both plain templates present -> two ENC inbounds. The
@@ -101582,9 +101904,11 @@ Authentication: ML-KEM-768, Post-Quantum
         # live-read at an empty/nonexistent temp path for this block:
         #   ABOX_USERS_DIR  -> empty temp dir (list_usersd_uuids,
         #                      users_reg_file, ss/hy2 effective passwords)
-        #   XRAY_SLOT_CFG   -> nonexistent temp path (users_cfg_of xray:
-        #                      list_xhttp_live_uuids fails open to the
-        #                      merged list; L6 publishability fails open)
+        #   XRAY_SLOT_CFG   -> fixture live config below with exact
+        #                      vision/xhttp/ss inbounds (plain XHTTP is
+        #                      emitted only for a live exact xhttp
+        #                      inbound, so MODE=ALL here exercises the
+        #                      historical 4-in-1 consumer path)
         #   ABOX_HY2_CONFIG -> nonexistent temp path (hy2_effective_password
         #                      fails open to $HY2_PASS; _hy2_node_publishable
         #                      sees nothing readable and fails open)
@@ -101604,7 +101928,8 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "${ABOX_HY2_CONFIG:-}" ]] && _st_had_hy2_cfg=1
         [[ -n "${ABOX_SB_CFG:-}" ]] && _st_had_sb_cfg=1
         ABOX_USERS_DIR="$clash_users_dir"
-        XRAY_SLOT_CFG="$clash_dir/no-live-xray.json"
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp","port":8443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"testss","network":"tcp,udp"}}]}' > "$clash_dir/live-xray.json" || { echo 'FAIL: self-test live xray fixture'; failures=$((failures + 1)); }
+        XRAY_SLOT_CFG="$clash_dir/live-xray.json"
         ABOX_HY2_CONFIG="$clash_dir/no-live-hy2.yaml"
         ABOX_SB_CFG="$clash_dir/no-live-sb.json"
         # M1: self-test must not do real network I/O. write_clash_yaml
@@ -101662,6 +101987,24 @@ Authentication: ML-KEM-768, Post-Quantum
         fi
         [[ ! -e "$clash_dir/A-Box-mihomo-single-ss.yaml" ]] || { echo 'FAIL: refused single-user YAML must not leave a file behind'; failures=$((failures + 1)); }
         ABOX_DIR="$clash_dir" CORE=xray MODE=SS LINK_IP=203.0.113.10 SS_PORT=2053 SS_PASS='a"b\c' HY2_PASS='h"p' HY2_OBFS='o\b' CLASH_YAML_PATH="$clash_dir/A-Box-clash-escaped.yaml" write_clash_yaml >/dev/null 2>&1 || { echo 'FAIL: Clash YAML escaped secret generation'; failures=$((failures + 1)); }
+        # Plain-XHTTP live state: exact inbound present / absent
+        # (new ALL, xhttp-enc only) / unreadable (malformed, missing).
+        _xhttp_plain_live_state; [[ $? == 0 ]] || { echo 'FAIL: historical live xhttp must read as present'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{}}]}' > "$clash_dir/live-new-all.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-new-all.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: new ALL without xhttp must read as authoritatively absent'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision-enc","port":41200,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp-enc","port":41201,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"xhttp","security":"reality"}}]}' > "$clash_dir/live-enc-only.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-enc-only.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: xhttp-enc only must not count as plain xhttp'; failures=$((failures + 1)); }
+        printf '%s' 'not json{' > "$clash_dir/live-bad.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-bad.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: malformed live config must read as unverifiable'; failures=$((failures + 1)); }
+        ( XRAY_SLOT_CFG="$clash_dir/no-live-xray.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: missing live config must read as unverifiable'; failures=$((failures + 1)); }
+        # Consumer level: new ALL (no live xhttp) with a stale
+        # XHTTP_PORT emits no XHTTP Clash node and warns about
+        # neither the port nor the missing inbound.
+        local _new_all_yaml_err=''
+        _new_all_yaml_err=$(XRAY_SLOT_CFG="$clash_dir/live-new-all.json" ABOX_XRAY_VERSION=v26.11.9 ABOX_DIR="$clash_dir" ABOX_ENV="$clash_dir/.env" CORE=xray MODE=ALL PUBLIC_KEY=publickey LINK_IP=203.0.113.10 UUID=11111111-1111-4111-8111-111111111111 VLESS_PORT=443 XHTTP_PORT=8443 SS_PORT=2053 HY2_BASE_PORT=443 VLESS_SNI=www.microsoft.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_DOMAIN='' HY2_HOP=false HY2_CERT_SHA256_FP=abcdef HY2_CERT_PUBKEY_SHA256_B64=abcdef CLASH_YAML_PATH="$clash_dir/A-Box-clash-new-all.yaml" write_clash_yaml 2>&1 >/dev/null) || { echo 'FAIL: new ALL Clash YAML generation'; failures=$((failures + 1)); }
+        grep -q 'name: "XHTTP"' "$clash_dir/A-Box-clash-new-all.yaml" && { echo 'FAIL: new ALL must not emit an XHTTP Clash node'; failures=$((failures + 1)); }
+        grep -q 'name: "Vision"' "$clash_dir/A-Box-clash-new-all.yaml" || { echo 'FAIL: new ALL must still emit the Vision Clash node'; failures=$((failures + 1)); }
+        [[ "$_new_all_yaml_err" != *'XHTTP'* ]] || { echo 'FAIL: new ALL Clash YAML must not warn about XHTTP'; failures=$((failures + 1)); }
         # SELFTEST-ISOLATION (leftover 20261126): restore the four
         # live-read variables the block above redirected; later blocks
         # (W2/L2) save and restore their own overrides from these values.
@@ -103302,32 +103645,12 @@ main_loop() {
     done
     GLOBAL_PUBLIC_IP=$(get_public_ip_swr || true)
     while true; do
-        local STATUS_STR='' CUR_MODE='' choice
-        # Portable epoch seconds: EPOCHSECONDS is Bash 5.0+ only and
-        # this script supports Bash 4.4 (Rocky/Alma 8) under set -u.
-        local _ml_now=0 _ml_now_ok=1
-        _ml_now=$(date +%s 2>/dev/null) || _ml_now_ok=0
-        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now_ok=0
-        # U237: a backwards clock jump makes the age negative (< 5),
-        # so the stale cache would be reused until the old timestamp
-        # plus five seconds; a negative age forces a rebuild instead.
-        # G10b-4: a failed clock read must not masquerade as epoch 0 (a
-        # plausible timestamp that pins the cache forever: age 0 never
-        # reaches 5 s). On failure bypass the cache and never store 0.
-        if (( _ml_now_ok == 0 )) || [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
-            STATUS_STR=$(build_status_str)
-            _ABOX_STATUS_CACHE="$STATUS_STR"
-            if (( _ml_now_ok == 1 )); then _ABOX_STATUS_TS=$_ml_now; fi
-        else
-            STATUS_STR="$_ABOX_STATUS_CACHE"
-        fi
-        # A loadable .env may carry no deployment yet (e.g. traffic limit set
-        # before any protocol install); only show [CORE-MODE] when both exist.
-        if load_abox_env "$ABOX_ENV" 2>/dev/null && [[ -n "${CORE:-}" && -n "${MODE:-}" ]]; then
-            CUR_MODE="[${CORE}-${MODE}]"
-        else
-            CUR_MODE=''
-        fi
+        local choice
+        # A1: STATUS_STR/CUR_MODE were recomputed on cache expiry but
+        # never displayed (build_status_str cost a systemctl batch for
+        # nothing). load_abox_env stays: it refreshes the CORE/MODE
+        # globals the menu display and deploy branches read.
+        load_abox_env "$ABOX_ENV" 2>/dev/null || true
         clear
         _menu_banner
         # F3 B1: menu-banner orphan report (read-only; never rebuilds).

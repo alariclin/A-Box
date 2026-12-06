@@ -790,7 +790,17 @@ argo_temp_cleanup_on_failure() {
     [[ "$_keep_vmess" == 0 ]] && _del+=(vmess-ws-in)
     [[ "$_keep_vless" == 0 ]] && _del+=(vless-ws-in)
     if (( ${#_del[@]} > 0 )); then
-        _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null || msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        if _remove_inbounds_from_config sing-box "${_del[@]}" 2>/dev/null; then
+            # N07: the deleted ws inbounds may have users.d registries
+            # (adopted while Argo was live); prune stale ones now that
+            # the removal committed, same as argo_uninstall. The prune
+            # re-reads live state under its own lock and keeps live /
+            # snapshot-carrying registries; .lock files are never
+            # unlinked (flock inode design). Best-effort: warn only.
+            users_reg_prune_stale_after_deploy sing-box || msg "${YELLOW}[!] Argo temp cleanup: stale user registry prune failed; registries of removed WS inbounds may linger until the next user-management visit.${NC}" >&2
+        else
+            msg "${YELLOW}[!] Argo temp cleanup: the temp ws inbounds could not be removed; check them manually.${NC}" >&2
+        fi
     fi
     return 0
 }
@@ -2051,10 +2061,16 @@ trojan_toolbox_entry() {
     if [[ "${CORE:-}" == "singbox" ]]; then
         _default='2'
     fi
-    read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice || _core_choice=''
+    # N03: EOF (Ctrl-D) is a cancel, never an acceptance of the
+    # default (same convention as socks5_toolbox_entry G9b-18); only a
+    # successfully-read empty line takes the default.
+    if ! read -r -p "$(tr_msg trojan_core_prompt) [${_default}]: " _core_choice; then
+        return 0
+    fi
     _core_choice="${_core_choice:-$_default}"
     _core_choice=$(normalize_fa_ar_digits "$_core_choice")
     case "$_core_choice" in
+        0) return 0 ;;
         1) deploy_with_instance_choice xray trojan-landing deploy_xray_trojan_landing ;;
         2) deploy_with_instance_choice sing-box trojan-landing deploy_singbox_trojan_landing ;;
         *) msg "${RED}$(tr_msg invalid_input): $_core_choice${NC}"; return 1 ;;
@@ -2123,8 +2139,14 @@ _ip_geo_fetch_now() {
     local resp='' cc2='' tmpd=''
     tmpd=$(mktemp -d /tmp/A-Box-geo.XXXXXX 2>/dev/null) || return 1
     ( curl -fsS --max-time 4 "https://ipwho.is/${ip}?fields=success,country_code" 2>/dev/null | jq -r 'select(.success == true) | .country_code // empty' 2>/dev/null > "$tmpd/cc2" ) &
-    resp=$(curl -fsS --max-time 5 "https://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { rm -rf "$tmpd"; return 1; }
-    wait
+    local _cc2_pid=$!
+    # C05: ip-api.com free endpoint is HTTP-only (no key); the https
+    # form fails, the whole fetch returned 1 and the geo cache never
+    # formed. Same source over http is the accepted precedent in
+    # src/11 (ASN lookup). The query is this host's own public IP and
+    # control characters are stripped below before caching.
+    resp=$(curl -fsS --max-time 5 "http://ip-api.com/line/${ip}?fields=status,country,countryCode,city,isp,org,as,mobile,hosting&lang=${geo_lang}" 2>/dev/null) || { wait "$_cc2_pid" 2>/dev/null; rm -rf "$tmpd"; return 1; }
+    wait "$_cc2_pid" 2>/dev/null
     [[ "$(printf '%s' "$resp" | head -1)" == 'success' ]] || { rm -rf "$tmpd"; return 1; }
     # Second source (ipwho.is) country code, best-effort: only used to flag
     # multi-source country disagreement (broadcast/anycast heuristic).
@@ -4424,7 +4446,7 @@ split_rule_del_interactive() {
 
 deploy_socks5_landing() {
     local port user pass cfg='/usr/local/etc/xray/config.json'
-    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak=''
+    local tag="${ABOX_DEPLOY_TAG:-socks5-landing}" tmp_json inbound_json cfg_bak='' old_port=''
     # M-24(2): tmp_json holds the cleartext SOCKS5 password and cfg_bak
     # a copy of the whole live config (all credentials). die() exits
     # the process, so a RETURN trap never fires on those paths; an
@@ -4617,6 +4639,13 @@ EOF_SVC
         _jq_cfg="$cfg"
     fi
 
+    # C04: capture the replaced inbound's port before the merge
+    # discards it, so its firewall rules can be recycled below.
+    # Only a numeric .port is taken; a range/string port
+    # (hand-edited config) is left alone.
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        old_port=$(jq -r --arg t "$tag" 'first(.inbounds[]? | select(.tag==$t)) | (if (.port | type) == "number" then (.port | tostring) else empty end)' "$_jq_cfg" 2>/dev/null || true)
+    fi
     # If the tag already exists, replace it in place; otherwise hot-add.
     if [[ -f "$cfg" && ! -L "$cfg" ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag==$t)' "$_jq_cfg" >/dev/null 2>&1; then
         local tmp_cfg
@@ -4682,13 +4711,22 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || true; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_cfg_backup "$cfg_bak" "$cfg"; then if service_restart_permitted xray; then restart_service_soft xray 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; fi; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    # Ensure the service is running (minimal-install path or API-unavailable hosts).
     ensure_service_running_soft xray || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; die "$(tr_msg dp_xray_restart)"; }
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
+    fi
     rm -f -- "$cfg_bak"
     (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
     trap - EXIT
     restore_saved_trap EXIT "$_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -5485,7 +5523,7 @@ deploy_xray() {
     # itself is generated after the new binary lands, below.
     if [[ "${ABOX_VLESS_ENC:-}" == '1' ]]; then VLESS_ENC='1'; fi
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        vless_enc_pick_ports || { deployment_transaction_rollback; return 1; }
+        vless_enc_pick_ports "$MODE_IN" || { deployment_transaction_rollback; return 1; }
     fi
     pre_install_setup xray "$MODE_IN" || { _f3_clear_rebuild_wizard_defaults; deployment_transaction_rollback; return 1; }
     _f3_clear_rebuild_wizard_defaults
@@ -5642,6 +5680,9 @@ EOF_SVC
     # prune failure must not fail the deploy.
     _prune_standalone_links xray || true
     commit_deployment_transaction
+    # C12: refresh the auto-recovery desired config now that the
+    # live config and .env agree; best-effort, never fails the deploy.
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
     # SNI leg ⑤: persist the actually deployed SNI only now that the deploy
     # committed (never on mere nomination). Best-effort: a save failure must
     # not fail a committed deploy.
@@ -5704,18 +5745,20 @@ EOF_SVC
     refresh_subscription_after_deploy || true
     view_config deploy
     # D-leg (VLESS native encryption, opt-in): label the ENC link(s)
-    # Xray-only when the opt-in is on. The two-link note is only true
-    # when the xhttp-enc inbound actually exists in the live config; a
-    # Vision-only deploy has a single ENC link, so it gets the
-    # single-link note. An unreadable config keeps the old note.
+    # Xray-only when the opt-in is on. The note follows the ENC legs
+    # the live config actually has: two legs get the two-link note,
+    # one leg the single-link note, and no leg (a no-VLESS deploy,
+    # where ENC did not activate) gets no note at all instead of a
+    # claim about links that do not exist. An unreadable config
+    # keeps the old two-link note.
     if [[ "${VLESS_ENC:-0}" == '1' ]]; then
-        local _enc_note_xhttp='unknown'
-        _enc_note_xhttp=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then (if any(.inbounds[]?; .tag == "xhttp-enc") then "yes" else "no" end) else "unknown" end' 2>/dev/null) || _enc_note_xhttp='unknown'
-        if [[ "$_enc_note_xhttp" == 'no' ]]; then
-            msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}"
-        else
-            msg "${YELLOW}$(tr_msg vless_enc_note)${NC}"
-        fi
+        local _enc_note_legs='unknown'
+        _enc_note_legs=$(jsonc_strip_comments "$XRAY_SLOT_CFG" 2>/dev/null | jq -r 'if (.inbounds | type) == "array" then ([.inbounds[]? | select(.tag == "vision-enc" or .tag == "xhttp-enc")] | length | tostring) else "unknown" end' 2>/dev/null) || _enc_note_legs='unknown'
+        case "$_enc_note_legs" in
+            0) : ;;
+            1) msg "${YELLOW}$(tr_msg vless_enc_note_single)${NC}" ;;
+            *) msg "${YELLOW}$(tr_msg vless_enc_note)${NC}" ;;
+        esac
     fi
     # FAIL-1: Reality not verified = not a full success.
     (( _rv_failed == 0 )) || return 1
@@ -5811,12 +5854,20 @@ detect_singbox_orphan_state() {
     # Evidence that a sing-box deployment existed and was expected to
     # keep running. With none of it, this is a fresh install.
     _f3_manifest_has_family sing-box && _evidence=1
+    # C02: .desired_state is shared across cores (xray/Hy2 write RUNNING
+    # too) and the rollback record is a cross-core transaction record;
+    # both prove run intent only (graded below), never sing-box
+    # existence. Counting them as evidence made every pure Xray/Hy2
+    # host report a sing-box orphan suspect on every menu redraw.
     _desired="${ABOX_DESIRED_STATE:-/etc/ddr/.desired_state}"
-    if [[ -f "$_desired" ]] && grep -q 'RUNNING' "$_desired" 2>/dev/null; then _evidence=1; fi
+    # Surviving sing-box family paths are core-specific evidence even
+    # when unowned (foreign residue must still report suspect).
+    while IFS= read -r _p; do
+        if [[ -n "$_p" && ( -e "$_p" || -L "$_p" ) ]]; then _evidence=1; fi
+    done < <(core_family_paths sing-box 2>/dev/null || true)
     if [[ -f "$_rb_state" ]]; then
         _rb_tx=$(grep '^tx-id: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
         _rb_archive=$(grep '^pinned-archive: ' "$_rb_state" 2>/dev/null | tail -1 | cut -d' ' -f2-)
-        if [[ -n "$_rb_tx" ]] && { grep -q '^abort-stage: ' "$_rb_state" 2>/dev/null || grep -q '^retry: ' "$_rb_state" 2>/dev/null; } && [[ -n "$_rb_archive" && -f "$_rb_archive" ]]; then _evidence=1; fi
     fi
     [[ -L "$_cfg" ]] && _evidence=1
     if is_service_running sing-box 2>/dev/null; then _evidence=1; fi

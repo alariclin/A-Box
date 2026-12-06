@@ -120,7 +120,15 @@ case "$BASE_URL" in
   *) fail source "unsupported base URL scheme (want https://, got ${BASE_URL%%:*}://)" ;;
 esac
 dl() { # $1=url $2=dest $3=max-bytes
-  curl -fLsS --connect-timeout 10 --max-time 120 --max-filesize "$3" "$1" -o "$2" \
+  # HARD-01: pin the protocol (and redirects) to the URL scheme so an
+  # https endpoint cannot 302-downgrade to http/file. The array is
+  # never empty, so "${proto_args[@]}" is safe under set -u on
+  # Bash < 4.4 (macOS 3.2) where empty-array expansion crashes.
+  local -a proto_args=(--proto '=https' --proto-redir '=https')
+  case "$1" in
+    file://*) proto_args=(--proto '=file' --proto-redir '=file') ;;
+  esac
+  curl -fLsS "${proto_args[@]}" --connect-timeout 10 --max-time 120 --max-filesize "$3" "$1" -o "$2" \
     || fail download "cannot download $1"
 }
 dl "$BASE_URL/CORE-VERSIONS" "$WORK/CORE-VERSIONS" 1048576

@@ -3481,12 +3481,23 @@ Authentication: ML-KEM-768, Post-Quantum
 "decryption": "mlkem768x25519plus.native.600s.AAAAX25519"
 "encryption": "mlkem768x25519plus.native.0rtt.BBBBX25519"'
     _vless_enc_pick_pair "$_vl_one" >/dev/null 2>&1 && { echo 'FAIL: vlessenc parsing must reject a single-pair output'; failures=$((failures + 1)); }
-    # Opt-in build: both ENC inbounds appear with the pair descriptor
-    # on their own ports; the compatible inbounds stay "none".
-    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
-    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
-    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, ALL (3-in-1, no XHTTP leg): vision-enc appears
+    # with the pair descriptor on its own port and NO xhttp-enc is
+    # created (the split-state bug: xhttp-enc without plain xhttp).
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config ALL "$tmp/xray/config-all-enc.json" ) || { echo 'FAIL: build_xray_config ALL with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "vision-enc") | .port == 41200 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .settings.clients[0].flow == "xtls-rprx-vision"' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: vision-enc inbound must carry the pair decryption on its own port with the Vision flow'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[]; .tag != "xhttp" and .tag != "xhttp-enc")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: ALL with ENC must not create xhttp or xhttp-enc inbounds'; failures=$((failures + 1)); }
+    # Opt-in build, XHTTP: xhttp-enc appears with the pair descriptor;
+    # the compatible inbounds stay "none" in both builds.
+    ( VLESS_ENC=1 VLESS_ENC_DECRYPTION="$_enc_dec" VLESS_ENC_PORT=41200 VLESS_ENC_XHTTP_PORT=41201 build_xray_config XHTTP "$tmp/xray/config-xhttp-enc.json" ) || { echo 'FAIL: build_xray_config XHTTP with ENC'; failures=$((failures + 1)); }
+    jq -e '.inbounds[] | select(.tag == "xhttp-enc") | .port == 41201 and .settings.decryption == "mlkem768x25519plus.native.600s.QUJDREVGR0hJSg" and .streamSettings.xhttpSettings.mode == "auto" and .streamSettings.xhttpSettings.path == "/xhttp"' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: xhttp-enc inbound must carry the pair decryption with auto /xhttp'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-all-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in ALL build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    jq -e 'all(.inbounds[] | select(.tag == "vision" or .tag == "xhttp"); .settings.decryption == "none")' "$tmp/xray/config-xhttp-enc.json" >/dev/null 2>&1 || { echo 'FAIL: opt-in XHTTP build must keep decryption none on the compatible inbounds'; failures=$((failures + 1)); }
+    # Downstream link fixtures need a live config carrying BOTH ENC
+    # legs (the historical both-templates state): merge the xhttp-enc
+    # inbound into the ALL build. This merged file is a fixture, not
+    # a topology any single deploy mode generates now.
+    jq --slurpfile x "$tmp/xray/config-xhttp-enc.json" '.inbounds += [$x[0].inbounds[] | select(.tag == "xhttp-enc")]' "$tmp/xray/config-all-enc.json" > "$tmp/xray/config-enc.json" || { echo 'FAIL: assemble both-ENC-legs live fixture'; failures=$((failures + 1)); }
     # D-leg: the enable-path inbound builder copies the live vision /
     # xhttp inbounds with the pair decryption on the ENC ports.
     # Case one: both plain templates present -> two ENC inbounds. The
@@ -3973,9 +3984,11 @@ Authentication: ML-KEM-768, Post-Quantum
         # live-read at an empty/nonexistent temp path for this block:
         #   ABOX_USERS_DIR  -> empty temp dir (list_usersd_uuids,
         #                      users_reg_file, ss/hy2 effective passwords)
-        #   XRAY_SLOT_CFG   -> nonexistent temp path (users_cfg_of xray:
-        #                      list_xhttp_live_uuids fails open to the
-        #                      merged list; L6 publishability fails open)
+        #   XRAY_SLOT_CFG   -> fixture live config below with exact
+        #                      vision/xhttp/ss inbounds (plain XHTTP is
+        #                      emitted only for a live exact xhttp
+        #                      inbound, so MODE=ALL here exercises the
+        #                      historical 4-in-1 consumer path)
         #   ABOX_HY2_CONFIG -> nonexistent temp path (hy2_effective_password
         #                      fails open to $HY2_PASS; _hy2_node_publishable
         #                      sees nothing readable and fails open)
@@ -3995,7 +4008,8 @@ Authentication: ML-KEM-768, Post-Quantum
         [[ -n "${ABOX_HY2_CONFIG:-}" ]] && _st_had_hy2_cfg=1
         [[ -n "${ABOX_SB_CFG:-}" ]] && _st_had_sb_cfg=1
         ABOX_USERS_DIR="$clash_users_dir"
-        XRAY_SLOT_CFG="$clash_dir/no-live-xray.json"
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp","port":8443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"testss","network":"tcp,udp"}}]}' > "$clash_dir/live-xray.json" || { echo 'FAIL: self-test live xray fixture'; failures=$((failures + 1)); }
+        XRAY_SLOT_CFG="$clash_dir/live-xray.json"
         ABOX_HY2_CONFIG="$clash_dir/no-live-hy2.yaml"
         ABOX_SB_CFG="$clash_dir/no-live-sb.json"
         # M1: self-test must not do real network I/O. write_clash_yaml
@@ -4053,6 +4067,24 @@ Authentication: ML-KEM-768, Post-Quantum
         fi
         [[ ! -e "$clash_dir/A-Box-mihomo-single-ss.yaml" ]] || { echo 'FAIL: refused single-user YAML must not leave a file behind'; failures=$((failures + 1)); }
         ABOX_DIR="$clash_dir" CORE=xray MODE=SS LINK_IP=203.0.113.10 SS_PORT=2053 SS_PASS='a"b\c' HY2_PASS='h"p' HY2_OBFS='o\b' CLASH_YAML_PATH="$clash_dir/A-Box-clash-escaped.yaml" write_clash_yaml >/dev/null 2>&1 || { echo 'FAIL: Clash YAML escaped secret generation'; failures=$((failures + 1)); }
+        # Plain-XHTTP live state: exact inbound present / absent
+        # (new ALL, xhttp-enc only) / unreadable (malformed, missing).
+        _xhttp_plain_live_state; [[ $? == 0 ]] || { echo 'FAIL: historical live xhttp must read as present'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{}}]}' > "$clash_dir/live-new-all.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-new-all.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: new ALL without xhttp must read as authoritatively absent'; failures=$((failures + 1)); }
+        printf '%s' '{"inbounds":[{"tag":"vision-enc","port":41200,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp-enc","port":41201,"protocol":"vless","settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.QUJD"},"streamSettings":{"network":"xhttp","security":"reality"}}]}' > "$clash_dir/live-enc-only.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-enc-only.json" _xhttp_plain_live_state ); [[ $? == 1 ]] || { echo 'FAIL: xhttp-enc only must not count as plain xhttp'; failures=$((failures + 1)); }
+        printf '%s' 'not json{' > "$clash_dir/live-bad.json"
+        ( XRAY_SLOT_CFG="$clash_dir/live-bad.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: malformed live config must read as unverifiable'; failures=$((failures + 1)); }
+        ( XRAY_SLOT_CFG="$clash_dir/no-live-xray.json" _xhttp_plain_live_state ); [[ $? == 2 ]] || { echo 'FAIL: missing live config must read as unverifiable'; failures=$((failures + 1)); }
+        # Consumer level: new ALL (no live xhttp) with a stale
+        # XHTTP_PORT emits no XHTTP Clash node and warns about
+        # neither the port nor the missing inbound.
+        local _new_all_yaml_err=''
+        _new_all_yaml_err=$(XRAY_SLOT_CFG="$clash_dir/live-new-all.json" ABOX_XRAY_VERSION=v26.11.9 ABOX_DIR="$clash_dir" ABOX_ENV="$clash_dir/.env" CORE=xray MODE=ALL PUBLIC_KEY=publickey LINK_IP=203.0.113.10 UUID=11111111-1111-4111-8111-111111111111 VLESS_PORT=443 XHTTP_PORT=8443 SS_PORT=2053 HY2_BASE_PORT=443 VLESS_SNI=www.microsoft.com VISION_SNI=www.microsoft.com XHTTP_SNI=www.microsoft.com HY2_DOMAIN='' HY2_HOP=false HY2_CERT_SHA256_FP=abcdef HY2_CERT_PUBKEY_SHA256_B64=abcdef CLASH_YAML_PATH="$clash_dir/A-Box-clash-new-all.yaml" write_clash_yaml 2>&1 >/dev/null) || { echo 'FAIL: new ALL Clash YAML generation'; failures=$((failures + 1)); }
+        grep -q 'name: "XHTTP"' "$clash_dir/A-Box-clash-new-all.yaml" && { echo 'FAIL: new ALL must not emit an XHTTP Clash node'; failures=$((failures + 1)); }
+        grep -q 'name: "Vision"' "$clash_dir/A-Box-clash-new-all.yaml" || { echo 'FAIL: new ALL must still emit the Vision Clash node'; failures=$((failures + 1)); }
+        [[ "$_new_all_yaml_err" != *'XHTTP'* ]] || { echo 'FAIL: new ALL Clash YAML must not warn about XHTTP'; failures=$((failures + 1)); }
         # SELFTEST-ISOLATION (leftover 20261126): restore the four
         # live-read variables the block above redirected; later blocks
         # (W2/L2) save and restore their own overrides from these values.
@@ -5693,32 +5725,12 @@ main_loop() {
     done
     GLOBAL_PUBLIC_IP=$(get_public_ip_swr || true)
     while true; do
-        local STATUS_STR='' CUR_MODE='' choice
-        # Portable epoch seconds: EPOCHSECONDS is Bash 5.0+ only and
-        # this script supports Bash 4.4 (Rocky/Alma 8) under set -u.
-        local _ml_now=0 _ml_now_ok=1
-        _ml_now=$(date +%s 2>/dev/null) || _ml_now_ok=0
-        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now_ok=0
-        # U237: a backwards clock jump makes the age negative (< 5),
-        # so the stale cache would be reused until the old timestamp
-        # plus five seconds; a negative age forces a rebuild instead.
-        # G10b-4: a failed clock read must not masquerade as epoch 0 (a
-        # plausible timestamp that pins the cache forever: age 0 never
-        # reaches 5 s). On failure bypass the cache and never store 0.
-        if (( _ml_now_ok == 0 )) || [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
-            STATUS_STR=$(build_status_str)
-            _ABOX_STATUS_CACHE="$STATUS_STR"
-            if (( _ml_now_ok == 1 )); then _ABOX_STATUS_TS=$_ml_now; fi
-        else
-            STATUS_STR="$_ABOX_STATUS_CACHE"
-        fi
-        # A loadable .env may carry no deployment yet (e.g. traffic limit set
-        # before any protocol install); only show [CORE-MODE] when both exist.
-        if load_abox_env "$ABOX_ENV" 2>/dev/null && [[ -n "${CORE:-}" && -n "${MODE:-}" ]]; then
-            CUR_MODE="[${CORE}-${MODE}]"
-        else
-            CUR_MODE=''
-        fi
+        local choice
+        # A1: STATUS_STR/CUR_MODE were recomputed on cache expiry but
+        # never displayed (build_status_str cost a systemctl batch for
+        # nothing). load_abox_env stays: it refreshes the CORE/MODE
+        # globals the menu display and deploy branches read.
+        load_abox_env "$ABOX_ENV" 2>/dev/null || true
         clear
         _menu_banner
         # F3 B1: menu-banner orphan report (read-only; never rebuilds).

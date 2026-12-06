@@ -338,7 +338,7 @@ jobs:
             echo "Signed: SHA256SUMS.sig"
             shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
           else
-            echo "::error::ABOX_SIGNING_PRIVKEY_B64 not set; refusing to publish unsigned Wallos manifests."
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV not set; refusing to publish unsigned Wallos manifests."
             exit 1
           fi
 
@@ -473,10 +473,10 @@ jobs:
           else
             # Fail on manual trigger, notice on scheduled run
             if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
-              echo "::error::ABOX_SIGNING_PRIVKEY_B64 not set; cannot publish unsigned test-tools"
+              echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV not set; cannot publish unsigned test-tools"
               exit 1
             fi
-            echo "::notice::ABOX_SIGNING_PRIVKEY_B64 not set; skipping test-tools signing."
+            echo "::notice::ABOX_SIGNING_PRIVKEY_B64_ENV not set; skipping test-tools signing."
           fi
 
       - name: Publish Wallos stable recovery Release

@@ -133,6 +133,29 @@ mkarchive_ns() { # $1=out $2=with-config $3=with-unit
     (cd "$_w" && tar --hard-dereference -czf "$_out" root meta) || return 1
     chmod 600 "$_out"
 }
+# G4: the bind mount point /usr/local/etc/xray is created on the REAL
+# filesystem (a mount namespace isolates mounts, not directory
+# creation), so remove it on exit when this fixture created it --
+# otherwise the leaked empty directory makes the foreign-dir
+# fixtures refuse to model. Bind-mount cleanup discipline: umount
+# FIRST, then rmdir the (empty) mount point only -- never rm -rf a
+# mount alias -- and assert the bind source survived.
+_ns_created_xray_dir=0
+[[ -d /usr/local/etc/xray ]] || _ns_created_xray_dir=1
+_ns_cleanup() {
+    local _rc=$?
+    umount /usr/local/etc/xray 2>/dev/null || true
+    umount /etc/systemd/system 2>/dev/null || true
+    if (( _ns_created_xray_dir == 1 )); then
+        rmdir /usr/local/etc/xray 2>/dev/null || true
+    fi
+    if [[ ! -d "$T/root/usr/local/etc/xray" ]]; then
+        printf 'FAIL: bind source vanished after mount-point cleanup\n' >&2
+        exit 1
+    fi
+    exit "$_rc"
+}
+trap '_ns_cleanup' EXIT
 mkdir -p /usr/local/etc/xray /etc/systemd/system
 mount --bind "$T/root/usr/local/etc/xray" /usr/local/etc/xray || exit 1
 mount --bind "$T/root/etc/systemd/system" /etc/systemd/system || exit 1

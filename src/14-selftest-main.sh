@@ -5725,32 +5725,12 @@ main_loop() {
     done
     GLOBAL_PUBLIC_IP=$(get_public_ip_swr || true)
     while true; do
-        local STATUS_STR='' CUR_MODE='' choice
-        # Portable epoch seconds: EPOCHSECONDS is Bash 5.0+ only and
-        # this script supports Bash 4.4 (Rocky/Alma 8) under set -u.
-        local _ml_now=0 _ml_now_ok=1
-        _ml_now=$(date +%s 2>/dev/null) || _ml_now_ok=0
-        [[ "$_ml_now" =~ ^[0-9]+$ ]] || _ml_now_ok=0
-        # U237: a backwards clock jump makes the age negative (< 5),
-        # so the stale cache would be reused until the old timestamp
-        # plus five seconds; a negative age forces a rebuild instead.
-        # G10b-4: a failed clock read must not masquerade as epoch 0 (a
-        # plausible timestamp that pins the cache forever: age 0 never
-        # reaches 5 s). On failure bypass the cache and never store 0.
-        if (( _ml_now_ok == 0 )) || [[ -z "${_ABOX_STATUS_CACHE:-}" ]] || (( _ml_now - ${_ABOX_STATUS_TS:-0} >= 5 )) || (( _ml_now < ${_ABOX_STATUS_TS:-0} )); then
-            STATUS_STR=$(build_status_str)
-            _ABOX_STATUS_CACHE="$STATUS_STR"
-            if (( _ml_now_ok == 1 )); then _ABOX_STATUS_TS=$_ml_now; fi
-        else
-            STATUS_STR="$_ABOX_STATUS_CACHE"
-        fi
-        # A loadable .env may carry no deployment yet (e.g. traffic limit set
-        # before any protocol install); only show [CORE-MODE] when both exist.
-        if load_abox_env "$ABOX_ENV" 2>/dev/null && [[ -n "${CORE:-}" && -n "${MODE:-}" ]]; then
-            CUR_MODE="[${CORE}-${MODE}]"
-        else
-            CUR_MODE=''
-        fi
+        local choice
+        # A1: STATUS_STR/CUR_MODE were recomputed on cache expiry but
+        # never displayed (build_status_str cost a systemctl batch for
+        # nothing). load_abox_env stays: it refreshes the CORE/MODE
+        # globals the menu display and deploy branches read.
+        load_abox_env "$ABOX_ENV" 2>/dev/null || true
         clear
         _menu_banner
         # F3 B1: menu-banner orphan report (read-only; never rebuilds).

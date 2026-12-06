@@ -6784,19 +6784,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # Recycle the replaced port's rules when no inbound still uses it.
-    # Either core's config counts: a port rule shared with another
-    # core's live inbound must survive. Cleanup failure never fails
-    # the deployment itself. _recycle_port_rules_if_unused fails
-    # closed: a corrupt config or a query error keeps the rules.
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-
-    # Ensure the service is running (minimal-install path).
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_socks5_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -7504,14 +7501,16 @@ deploy_xray_trojan_landing() {
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    # R29b-M3: recycle the replaced port's rules when no inbound still
-    # uses it (same helper as the sing-box SOCKS5 deploy).
+    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
     fi
     rm -f -- "$cfg_bak"
     [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    ensure_service_running_soft xray || die "$(tr_msg dp_xray_restart)"
     trap - EXIT
     restore_saved_trap EXIT "$_xj_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
@@ -7781,14 +7780,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # C04: recycle the replaced port's rules when no inbound still
-    # uses it (shared ports survive; helper fails closed).
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_trojan_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8108,14 +8109,16 @@ EOF_SVC
 
     ( allowPort "$port" udp ) || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { if restore_tuic_backups "$_tuic_key" "$_tuic_crt" "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else cfg_bak=''; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # C04: recycle the replaced port's rules when no inbound still
-    # uses it (shared ports survive; helper fails closed).
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak" "${_tuic_key}.A-Box-bak" "${_tuic_crt}.A-Box-bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_tuic_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8366,14 +8369,16 @@ EOF_SVC
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     ( allowPort "$port" udp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/udp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # C04: recycle the replaced port's rules when no inbound still
-    # uses it (shared ports survive; helper fails closed).
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_snell_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8635,14 +8640,16 @@ EOF_SVC
 
     ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    rm -f -- "$cfg_bak"
-    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
-    # C04: recycle the replaced port's rules when no inbound still
-    # uses it (shared ports survive; helper fails closed).
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    rm -f -- "$cfg_bak"
+    [[ -n "${_cfg_stripped:-}" ]] && rm -f -- "$_cfg_stripped" 2>/dev/null
     trap - EXIT
     restore_saved_trap EXIT "$_sb_anytls_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
@@ -8935,14 +8942,16 @@ EOF_SVC
     restart_service_soft sing-box || { if [[ -n "$cfg_bak" ]]; then restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft sing-box 2>/dev/null || true; fi; die "$(tr_msg dp_sb_restart)"; }
     ( allowPort "$port" tcp ) || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
     save_firewall_rules || { if [[ -n "$cfg_bak" ]]; then if restore_cfg_backup "$cfg_bak" "$cfg"; then restart_service_soft sing-box 2>/dev/null || msg "${RED}[!] $(tr_msg rollback_restart_fail)${NC}"; else msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; fi; fi; _recycle_port_rules_if_unused "$port" "$cfg" 2>/dev/null || true; die "$(tr_msg pi_fw_persist_fail)"; }
-    [[ -n "$cfg_bak" ]] && rm -f -- "$cfg_bak"
-    (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
-    # C04: recycle the replaced port's rules when no inbound still
-    # uses it (shared ports survive; helper fails closed).
+    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    # C04: recycle the replaced port's rules only after ensure
+    # succeeds -- an ensure failure (config rollback on the xray
+    # path) must keep the old port's rules. Shared ports survive;
+    # helper fails closed.
     if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
         _recycle_port_rules_if_unused "$old_port" "$cfg" 2>/dev/null || true
     fi
-    ensure_service_running_soft sing-box || die "$(tr_msg dp_sb_restart)"
+    [[ -n "$cfg_bak" ]] && rm -f -- "$cfg_bak"
+    (( ${_jq_tmp:-0} == 1 )) && rm -f -- "$_jq_cfg" 2>/dev/null || true
     trap - EXIT
     restore_saved_trap EXIT "$_sb_sh_prev_trap_exit"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"

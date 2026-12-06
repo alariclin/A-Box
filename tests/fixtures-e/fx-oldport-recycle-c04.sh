@@ -10,22 +10,29 @@
 set -u
 source "$(dirname "$0")/fx-lib.sh"
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
+[[ -n "$TMP" && -d "$TMP" ]] || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 failures=0
 
 # $1=func $2=old-port field regex $3=label
 check_deployer() {
-    local f="$1" field="$2" label="$3" cap save rec guard
+    local f="$1" field="$2" label="$3" cap save rec guard ens fi_line
     fx_extract_func "$INSTALL_SH" "$f" "$TMP/fn.sh" || { fx_fail "$label: extract $f"; failures=$((failures + 1)); return; }
     cap=$(grep -nE "old_port=.*$field" "$TMP/fn.sh" | head -1 | cut -d: -f1)
     save=$(grep -nF 'save_firewall_rules ||' "$TMP/fn.sh" | head -1 | cut -d: -f1)
     rec=$(grep -nF '_recycle_port_rules_if_unused "$old_port"' "$TMP/fn.sh" | head -1 | cut -d: -f1)
     guard=$(grep -nF '"$old_port" != "$port"' "$TMP/fn.sh" | head -1 | cut -d: -f1)
-    if [[ -n "$cap" && -n "$save" && -n "$rec" && -n "$guard" && "$cap" -lt "$save" && "$save" -lt "$rec" ]]; then
-        fx_pass "$label: old_port captured@$cap, recycle@$rec after save@$save, same-port guard present"
+    ens=$(grep -nF 'ensure_service_running_soft' "$TMP/fn.sh" | head -1 | cut -d: -f1)
+    fi_line=''
+    [[ -n "$rec" ]] && fi_line=$(sed -n "$((rec + 1))p" "$TMP/fn.sh")
+    # GPT-D: the guard must be the line directly above the recycle
+    # call with `fi` directly below (recycle inside the guard, not
+    # merely present somewhere), and recycle runs after ensure.
+    if [[ -n "$cap" && -n "$save" && -n "$rec" && -n "$guard" && -n "$ens" && "$cap" -lt "$save" && "$save" -lt "$ens" && "$ens" -lt "$rec" && "$guard" -eq $((rec - 1)) && "$fi_line" == '    fi' ]]; then
+        fx_pass "$label: cap@$cap<save@$save<ensure@$ens<recycle@$rec inside old!=port guard"
     else
-        fx_fail "$label: cap=$cap save=$save recycle=$rec guard=$guard (want cap<save<recycle + guard)"
+        fx_fail "$label: cap=$cap save=$save ensure=$ens recycle=$rec guard=$guard fi=[$fi_line] (want cap<save<ensure<recycle, guard=recycle-1, fi after)"
         failures=$((failures + 1))
     fi
 }

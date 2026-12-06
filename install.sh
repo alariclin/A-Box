@@ -28042,7 +28042,12 @@ selected_port_pairs() {
     # xhttp-enc port must not dup-block the wizard). MODE_IN is the
     # deploy target when set (dynamic scope from deploy/pre_install);
     # with no mode known, both legs stay reserved (old behaviour).
-    if [[ "${VLESS_ENC:-0}" == '1' ]]; then
+    # GPT-D: ENC is xray-only -- when the deploy target core is
+    # sing-box (CORE_IN dynamic scope wins over CORE), a retained
+    # VLESS_ENC=1 must not reserve the old ENC ports. No core
+    # information keeps the old behaviour.
+    local _enc_pair_core="${CORE_IN:-${CORE:-}}"
+    if [[ "${VLESS_ENC:-0}" == '1' && "$_enc_pair_core" != 'singbox' && "$_enc_pair_core" != 'sing-box' ]]; then
         local _enc_pair_mode="${MODE_IN:-${MODE:-}}"
         if [[ -z "$_enc_pair_mode" ]]; then
             add_port_pair pairs tcp "${VLESS_ENC_PORT:-}" || return 1

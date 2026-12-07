@@ -775,6 +775,7 @@ users_adopt() {
                        then [.users[] | {name: (.name // "main"), secret: (.password // "")}]
                        else [{name: "main", secret: (.password // ""), password_only: true}] end)
                   elif .type == "mixed" or .type == "socks" then [.users[]? | {name: (.username // "main"), secret: (.password // "")}]
+                  elif .type == "snell" then [{name: "main", secret: (.psk // ""), password_only: true}]
                   else [.users[]? | {name: (.name // "main"), secret: (.password // "")}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             if [[ "$proto" == 'shadowsocks' ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t) | ((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
                 ssecret=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1)
@@ -2327,7 +2328,7 @@ users_sync() {
             ;;
         sing-box)
             if ! jq --arg t "$tag" --arg proto "$proto" --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --slurpfile snap <(printf '%s' "$sb_snap") '
-                (if ($proto == "mixed" or $proto == "socks" or $proto == "shadowsocks") and ($users[0] | length) > 0 and $snap[0] != null
+                (if ($proto == "mixed" or $proto == "socks" or $proto == "shadowsocks" or $proto == "snell") and ($users[0] | length) > 0 and $snap[0] != null
                     and ((.inbounds | map(.tag == $t) | any) | not)
                  then .inbounds += [$snap[0]] else . end)
                 | .inbounds |= map(if .tag == $t then
@@ -2344,6 +2345,9 @@ users_sync() {
                      elif $proto == "mixed" or $proto == "socks" then
                         (if ($users[0] | length) == 0 then empty
                          else .users = [$users[0][] | {username: (.login // .name), password: .secret}] end)
+                     elif $proto == "snell" then
+                        (if ($users[0] | length) == 0 then empty
+                         else .psk = $users[0][0].secret | del(.users) end)
                      else
                         .users = [$users[0][] | {name: .name, password: .secret}] end)
                 else . end)
@@ -3651,6 +3655,14 @@ multi_user_menu() {
             [[ -n "$core" && -n "$tag" ]] || continue
             [[ "$proto" == 'shadowtls' ]] && continue
             users_reg_ensure "$core" "$tag" >/dev/null 2>&1 || continue
+            # O4 (final round): the ShadowTLS backend (shadowtls-ss)
+            # has no listen_port of its own (detour-only), so its row
+            # showed a blank port. Display the outer inbound's port.
+            if [[ -z "$port" && "$tag" == shadowtls*-ss ]]; then
+                local _mu_outer="${tag%-ss}"
+                [[ "$_mu_outer" == 'shadowtls' ]] && _mu_outer='shadowtls-in'
+                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$2 == t {print $4; exit}')
+            fi
             local cnt=0
             cnt=$(jq '.users | length' "$(users_reg_file "$core" "$tag")" 2>/dev/null || echo 0)
             i=$((i + 1))

@@ -1842,6 +1842,15 @@ PY_CLASH_REALPATH
     if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
         rm -f -- "$out" 2>/dev/null || true
     fi
+    # O1 (final round): a node with no VLESS leg at all (Hy2-only /
+    # SS-only) has nothing to deliver -- return 2 (the caller stays
+    # silent) BEFORE the UUID gate. Hy2-only .env carries UUID="", so
+    # the gate below returned 1 and every menu-4 deploy printed a
+    # spurious "single-user Mihomo generation failed" warning. An
+    # unverifiable XHTTP veto keeps the old path (stale file kept).
+    if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )); then
+        return 2
+    fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
     # the removal above still runs for a UUID-less no-leg node). Still
     # returns 1 on a bad UUID, so the caller warning is unchanged; the

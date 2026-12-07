@@ -42218,6 +42218,12 @@ EOF_SVC
         register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-sb}" "$(tprintf sl_node_port 'SOCKS5 (sing-box)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     fi
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -42937,6 +42943,12 @@ deploy_xray_trojan_landing() {
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -43211,6 +43223,12 @@ EOF_SVC
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -43531,6 +43549,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: tuic" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -43792,6 +43816,12 @@ EOF_SVC
     msg "${YELLOW}$(tr_msg snell_compat)${NC}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -44069,6 +44099,12 @@ EOF_SVC
     # FAIL-1: only a handshake-verified SNI is recorded as successful.
     (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -44370,6 +44406,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$itag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: shadowtls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -50311,6 +50353,12 @@ EOF_SVC
     generate_qr "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-xray}" "$(tprintf sl_node_port 'SOCKS5 (Xray)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -59873,6 +59921,14 @@ check_virgin_state() {
     # and the reset still committed + printed vg_done. Track it and
     # report the reset incomplete instead of full success.
     users_registries_wipe || { msg "${YELLOW}[!] $(tprintf cu_users_note '/etc/ddr/users.d')${NC}"; _vg_reg_failed=1; }
+    # O2 (final round): the subscription export still listed the
+    # reset stack's links (clear-all already refreshes it, M41-NEW-03;
+    # the reset path never touched it). Delete both files outright --
+    # registries are wiped, so there is nothing to re-export, and a
+    # missing export is safe while a stale one keeps serving revoked
+    # links. A removal failure is reported like the registry wipe.
+    local _vg_sub_failed=0
+    rm -f -- "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/uri-list.txt" "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/subscription.base64" 2>/dev/null || _vg_sub_failed=1
     abox_zram_teardown || die 'zram teardown failed; aborting environment reset.'
     # Wallos is a standalone addon, not a protocol/core: environment
     # resets and protocol removal never tear it down, and its
@@ -59891,6 +59947,11 @@ check_virgin_state() {
     remove_abox_swap || msg "${YELLOW}[!] $(tr_msg cl_swap_keep)${NC}"
     if (( _vg_reg_failed == 1 )); then
         msg "${YELLOW}[!] Environment reset finished with user registry cleanup incomplete; credentials may remain on disk.${NC}"
+        pause_return
+        return 1
+    fi
+    if (( _vg_sub_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
         pause_return
         return 1
     fi
@@ -61161,6 +61222,7 @@ users_adopt() {
                        then [.users[] | {name: (.name // "main"), secret: (.password // "")}]
                        else [{name: "main", secret: (.password // ""), password_only: true}] end)
                   elif .type == "mixed" or .type == "socks" then [.users[]? | {name: (.username // "main"), secret: (.password // "")}]
+                  elif .type == "snell" then [{name: "main", secret: (.psk // ""), password_only: true}]
                   else [.users[]? | {name: (.name // "main"), secret: (.password // "")}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             if [[ "$proto" == 'shadowsocks' ]] && jq -e --arg t "$tag" '.inbounds[]? | select(.tag == $t) | ((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
                 ssecret=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1)
@@ -62713,7 +62775,7 @@ users_sync() {
             ;;
         sing-box)
             if ! jq --arg t "$tag" --arg proto "$proto" --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --slurpfile snap <(printf '%s' "$sb_snap") '
-                (if ($proto == "mixed" or $proto == "socks" or $proto == "shadowsocks") and ($users[0] | length) > 0 and $snap[0] != null
+                (if ($proto == "mixed" or $proto == "socks" or $proto == "shadowsocks" or $proto == "snell") and ($users[0] | length) > 0 and $snap[0] != null
                     and ((.inbounds | map(.tag == $t) | any) | not)
                  then .inbounds += [$snap[0]] else . end)
                 | .inbounds |= map(if .tag == $t then
@@ -62730,6 +62792,9 @@ users_sync() {
                      elif $proto == "mixed" or $proto == "socks" then
                         (if ($users[0] | length) == 0 then empty
                          else .users = [$users[0][] | {username: (.login // .name), password: .secret}] end)
+                     elif $proto == "snell" then
+                        (if ($users[0] | length) == 0 then empty
+                         else .psk = $users[0][0].secret | del(.users) end)
                      else
                         .users = [$users[0][] | {name: .name, password: .secret}] end)
                 else . end)
@@ -64037,6 +64102,14 @@ multi_user_menu() {
             [[ -n "$core" && -n "$tag" ]] || continue
             [[ "$proto" == 'shadowtls' ]] && continue
             users_reg_ensure "$core" "$tag" >/dev/null 2>&1 || continue
+            # O4 (final round): the ShadowTLS backend (shadowtls-ss)
+            # has no listen_port of its own (detour-only), so its row
+            # showed a blank port. Display the outer inbound's port.
+            if [[ -z "$port" && "$tag" == shadowtls*-ss ]]; then
+                local _mu_outer="${tag%-ss}"
+                [[ "$_mu_outer" == 'shadowtls' ]] && _mu_outer='shadowtls-in'
+                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$2 == t {print $4; exit}')
+            fi
             local cnt=0
             cnt=$(jq '.users | length' "$(users_reg_file "$core" "$tag")" 2>/dev/null || echo 0)
             i=$((i + 1))
@@ -93499,6 +93572,15 @@ PY_CLASH_REALPATH
     # failure must not fail the deploy (the file is advisory only).
     if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )) && [[ -f "$out" ]]; then
         rm -f -- "$out" 2>/dev/null || true
+    fi
+    # O1 (final round): a node with no VLESS leg at all (Hy2-only /
+    # SS-only) has nothing to deliver -- return 2 (the caller stays
+    # silent) BEFORE the UUID gate. Hy2-only .env carries UUID="", so
+    # the gate below returned 1 and every menu-4 deploy printed a
+    # spurious "single-user Mihomo generation failed" warning. An
+    # unverifiable XHTTP veto keeps the old path (stale file kept).
+    if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )); then
+        return 2
     fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
     # the removal above still runs for a UUID-less no-leg node). Still

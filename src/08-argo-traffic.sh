@@ -4764,6 +4764,12 @@ EOF_SVC
     generate_qr "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-xray}" "$(tprintf sl_node_port 'SOCKS5 (Xray)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving

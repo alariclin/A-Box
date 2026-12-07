@@ -6852,6 +6852,12 @@ EOF_SVC
         register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-sb}" "$(tprintf sl_node_port 'SOCKS5 (sing-box)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     fi
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -7571,6 +7577,12 @@ deploy_xray_trojan_landing() {
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -7845,6 +7857,12 @@ EOF_SVC
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8165,6 +8183,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: tuic" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8426,6 +8450,12 @@ EOF_SVC
     msg "${YELLOW}$(tr_msg snell_compat)${NC}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8703,6 +8733,12 @@ EOF_SVC
     # FAIL-1: only a handshake-verified SNI is recorded as successful.
     (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -9004,6 +9040,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$itag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: shadowtls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving

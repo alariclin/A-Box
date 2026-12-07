@@ -9180,11 +9180,16 @@ wallos_status() {
         :
     elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
-        # Container removal deliberately retains data (marker + db
-        # under $WALLOS_DIR, reused on reinstall); say so here too,
-        # or this page cannot tell "never installed" from "removed,
-        # data kept". Deletion semantics unchanged.
-        if [[ -f "${WALLOS_DIR:-/opt/wallos}/.A-Box-managed" || -f "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
+        # Container removal deliberately retains data (db under
+        # $WALLOS_DIR, reused on reinstall); say so here too, or
+        # this page cannot tell "never installed" from "removed,
+        # data kept". Only the db itself proves retained data: the
+        # .A-Box-managed marker alone (db deleted/purged, install
+        # aborted before seeding) must not claim data is kept, and
+        # an empty or symlinked db is no data either (the seed path
+        # deletes empty dbs and refuses symlinked ones). Deletion
+        # semantics unchanged.
+        if [[ -s "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" && ! -L "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
             msg "$(tprintf wl_st_data_retained "${WALLOS_DIR:-/opt/wallos}")"
         fi
         return 0

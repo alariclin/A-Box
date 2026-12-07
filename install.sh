@@ -90137,11 +90137,16 @@ wallos_status() {
         :
     elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
-        # Container removal deliberately retains data (marker + db
-        # under $WALLOS_DIR, reused on reinstall); say so here too,
-        # or this page cannot tell "never installed" from "removed,
-        # data kept". Deletion semantics unchanged.
-        if [[ -f "${WALLOS_DIR:-/opt/wallos}/.A-Box-managed" || -f "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
+        # Container removal deliberately retains data (db under
+        # $WALLOS_DIR, reused on reinstall); say so here too, or
+        # this page cannot tell "never installed" from "removed,
+        # data kept". Only the db itself proves retained data: the
+        # .A-Box-managed marker alone (db deleted/purged, install
+        # aborted before seeding) must not claim data is kept, and
+        # an empty or symlinked db is no data either (the seed path
+        # deletes empty dbs and refuses symlinked ones). Deletion
+        # semantics unchanged.
+        if [[ -s "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" && ! -L "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
             msg "$(tprintf wl_st_data_retained "${WALLOS_DIR:-/opt/wallos}")"
         fi
         return 0
@@ -102771,6 +102776,33 @@ EOF_SVC_TEST_RCUPDATE
         grep -Fxq 'before-upgrade' "$WALLOS_DIR/db/state.txt" || exit 45
     ); then
         echo 'FAIL: Wallos backup/restore transaction failed or damaged data on invalid archive'
+        failures=$((failures + 1))
+    fi
+    # wallos_status retained-data claim: with the container confirmed
+    # gone (docker stubbed), only a non-empty regular db proves data
+    # is retained. The marker alone, and an empty db, must not claim
+    # it. The retained line is the only one naming $WALLOS_DIR.
+    if ! (
+        WALLOS_DIR="$tmp/wallos-status-fixture"
+        mkdir -p "$WALLOS_DIR/db" || exit 51
+        docker() {
+            case "${1:-}" in
+                container) printf 'Error: No such container: wallos\n' >&2; return 1 ;;
+                ps) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        : > "$WALLOS_DIR/.A-Box-managed" || exit 52
+        _ws_out=$(wallos_status 2>&1) || exit 53
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 54
+        : > "$WALLOS_DIR/db/wallos.db" || exit 55
+        _ws_out=$(wallos_status 2>&1) || exit 56
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 57
+        printf 'db-bytes\n' > "$WALLOS_DIR/db/wallos.db" || exit 58
+        _ws_out=$(wallos_status 2>&1) || exit 59
+        [[ "$_ws_out" == *"$WALLOS_DIR"* ]] || exit 60
+    ); then
+        echo 'FAIL: wallos_status must claim retained data only when a non-empty db exists (not marker-only, not empty db)'
         failures=$((failures + 1))
     fi
     # F-05: Ed25519 detached-signature round-trip with a throwaway keypair.

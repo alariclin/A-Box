@@ -4272,6 +4272,9 @@ warp_split_menu() {
                 warp_undeploy || true
             fi
             pause_return ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $choice${NC}"; sleep 1 ;;
     esac

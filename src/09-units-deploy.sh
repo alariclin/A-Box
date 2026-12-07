@@ -995,6 +995,9 @@ PY_TRAFFIC_DASH
             msg "${GREEN}$(tr_msg traffic_management_menu_limit_removed)${NC}"
             pause_return
             ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $tr_choice${NC}"; sleep 1 ;;
     esac

@@ -3754,6 +3754,22 @@ EOF_SVC
         # sub-deploy commits nothing here). Best-effort: warns,
         # never fails the deploy.
         auto_backup_silent "post-deployment snapshot: hysteria2 HY2" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+        # D1 (2026-12-07): adopt main into users.d BEFORE the refresh,
+        # like deploy_xray/deploy_singbox (S2-NEW-03 fresh-deploy
+        # segment): the export reads registries only, and on a fresh
+        # menu-4 install no hy2 registry exists yet, so the refresh
+        # cleared the subscription to 0 links. Only the stack THIS
+        # deploy built (hy2): any other core's config left on disk
+        # belongs to a pruned stack. Best-effort: the deploy already
+        # committed, so a failure warns via the refresh count but
+        # must not fail it. SILENT (Xray ALL) is covered by the
+        # deploy_xray tail, which adopts hy2 there.
+        local _d1_c='' _d1_t='' _d1_p='' _d1_pt=''
+        while IFS=$'\t' read -r _d1_c _d1_t _d1_p _d1_pt; do
+            [[ "$_d1_c" == 'hy2' ]] || continue
+            [[ -n "$_d1_t" && "$_d1_p" != 'shadowtls' ]] || continue
+            users_reg_ensure "$_d1_c" "$_d1_t" >/dev/null 2>&1 || true
+        done < <(protocol_inventory 2>/dev/null || true)
         # S2-NEW-03: refresh the subscription export so the deployed node
         # set is what subscribers see; without this the files keep serving
         # dead links until menu E. Best-effort (see helper): the deploy

@@ -703,8 +703,20 @@ prompt_reality_sni() {
     fi
     unset ABOX_REBUILD_SNI_ONCE
     while true; do
-        prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        if [[ -n "$default_sni" ]]; then
+            prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        else
+            # No qualified candidate: there is no default to accept
+            # with Enter, so say so and offer an explicit cancel
+            # (0/q, same return 1 as EOF) instead of printing an
+            # empty "default:". No auto re-probe, no unverified
+            # fallback name (deliberate design, see pi_sni_none).
+            prompt=$(tprintf reality_sni_prompt_manual "$label" "$port")
+        fi
         read -r -p "$prompt" input || return 1
+        if [[ -z "$default_sni" && ( "$input" == '0' || "$input" == 'q' ) ]]; then
+            return 1
+        fi
         if [[ -n "$input" ]]; then ABOX_PROMPT_SNI_EXPLICIT=1; else ABOX_PROMPT_SNI_EXPLICIT=0; fi
         input=${input:-$default_sni}
         if ! valid_sni "$input"; then

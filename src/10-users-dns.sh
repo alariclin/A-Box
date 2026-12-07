@@ -3097,6 +3097,26 @@ refresh_subscription_after_deploy() {
 # file formats the legacy exporter produced.
 users_export_all() {
     local dir='' out='' count=0 reg='' core='' tag='' failed=0 skipped=0 seen=0
+    # ENC registries (vision-enc/xhttp-enc) are deliberately retained
+    # while VLESS_ENC is disabled, so re-enable restores the same
+    # users/links; their inbound is gone by design and users_link
+    # refuses them. That is not a failure: skip them silently (not
+    # counted in skipped) only when ENC is explicitly off ('0', the
+    # only value the disable/write_env paths write). An unreadable
+    # flag is NOT off: _xrc_env_port_value returns rc 1 with empty
+    # output for a missing key and for a missing/unreadable file
+    # alike, and a present-but-empty/garbage value is no explicit
+    # '0' either -- treating any of those as off silently dropped
+    # live ENC links from the subscription. Unknown therefore
+    # falls through to link generation below: a live ENC inbound
+    # still exports, and a dead one is counted in skipped with the
+    # usual warning. The flag comes from the shell when set, else
+    # a single-key .env read (never a full load here, cf.
+    # refresh_subscription_after_deploy).
+    local _enc_flag="${VLESS_ENC:-}"
+    if [[ -z "$_enc_flag" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && declare -F _xrc_env_port_value >/dev/null 2>&1; then
+        _enc_flag=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC 2>/dev/null || true)
+    fi
     dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
     mkdir -p "$dir" 2>/dev/null || return 1
     chmod 700 "$dir" 2>/dev/null || true
@@ -3108,6 +3128,9 @@ users_export_all() {
         core=$(jq -r '.core // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: core unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         tag=$(jq -r '.tag // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: tag unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         [[ -n "$core" && -n "$tag" ]] || { msg "${YELLOW}[!] Skipped registry $reg: missing core or tag.${NC}" >&2; skipped=$((skipped + 1)); continue; }
+        if [[ "$_enc_flag" == '0' && ( "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' ) ]]; then
+            continue
+        fi
         local uname='' link='' ulist=''
         ulist=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: users unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         while IFS= read -r uname; do

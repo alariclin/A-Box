@@ -575,13 +575,16 @@ dns_menu() {
         6) dns_enable_doh; pause_return ;;
         9) if [[ -f "$DNS_BACKUP_DIR/COMPLETE" ]]; then if restore_dns_snapshot "$DNS_BACKUP_DIR"; then msg "${GREEN}DNS restored.${NC}"; else msg "${RED}DNS rollback failed.${NC}"; fi; else msg "${YELLOW}No DNS snapshot exists.${NC}"; fi; pause_return ;;
         10) dns_setup_tri_mode ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac
     done
 }
 tune_vps() {
-    # Submenu loop: sub-functions return here; 0 goes back to the parent menu.
+    # Submenu loop: sub-functions return here; 0/Enter goes back to the parent menu.
     while true; do
     clear
     local prompt
@@ -630,6 +633,9 @@ tune_vps() {
     case "$c" in
         1) apply_vps_tune; pause_return ;;
         2) restore_vps_tune; pause_return ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac

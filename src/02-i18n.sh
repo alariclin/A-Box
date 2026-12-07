@@ -1698,6 +1698,12 @@ tr_msg() {
         fa:wl_st_not_installed) echo 'Wallos نصب نشده است.' ;;
         zh-tw:wl_st_not_installed) echo 'Wallos 尚未安裝。' ;;
         ja:wl_st_not_installed) echo 'Wallos はまだインストールされていません。' ;;
+        zh:wl_st_data_retained) echo '容器已删除，数据保留在 %s，重装将复用；彻底清除请手动删除该目录与 bellamy/wallos 镜像。' ;;
+        en:wl_st_data_retained) echo 'Container removed; data retained in %s and will be reused on reinstall. To purge completely, delete that directory and the bellamy/wallos image manually.' ;;
+        ru:wl_st_data_retained) echo 'Контейнер удалён; данные сохранены в %s и будут использованы при переустановке. Для полного удаления вручную удалите этот каталог и образ bellamy/wallos.' ;;
+        fa:wl_st_data_retained) echo 'کانتینر حذف شده است؛ داده‌ها در %s حفظ شده‌اند و هنگام نصب مجدد استفاده می‌شوند. برای پاک‌سازی کامل، آن پوشه و تصویر bellamy/wallos را دستی حذف کنید.' ;;
+        zh-tw:wl_st_data_retained) echo '容器已刪除，資料保留在 %s，重裝將複用；徹底清除請手動刪除該目錄與 bellamy/wallos 映像。' ;;
+        ja:wl_st_data_retained) echo 'コンテナは削除済みです。データは %s に保持され、再インストール時に再利用されます。完全に消去するには、そのディレクトリと bellamy/wallos イメージを手動で削除してください。' ;;
         zh:wl_st_health_ok) echo '健康：正常（容器稳定、数据库完整）' ;;
         en:wl_st_health_ok) echo 'Health: OK (container stable, database complete)' ;;
         ru:wl_st_health_ok) echo 'Состояние: OK (контейнер стабилен, база данных полна)' ;;
@@ -5831,6 +5837,12 @@ tr_msg() {
         fa:reality_sni_prompt) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، پیش‌فرض: %s): ' ;;
         zh-tw:reality_sni_prompt) echo '   %s 請輸入偽裝 SNI (連接埠 %s，回車默認: %s): ' ;;
         ja:reality_sni_prompt) echo '   %s カモフラージュ SNI を入力 (ポート %s、デフォルト: %s): ' ;;
+        zh:reality_sni_prompt_manual) echo '   %s 请输入伪装 SNI (端口 %s，无自动候选，请手动输入；输入 0 或 q 取消): ' ;;
+        en:reality_sni_prompt_manual) echo '   %s Enter camouflage SNI (port %s, no automatic candidate; type one manually, or 0/q to cancel): ' ;;
+        ru:reality_sni_prompt_manual) echo '   %s Введите маскирующий SNI (порт %s, автоматического кандидата нет; введите вручную или 0/q для отмены): ' ;;
+        fa:reality_sni_prompt_manual) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، گزینهٔ خودکار نیست؛ دستی وارد کنید یا برای لغو 0/q بزنید): ' ;;
+        zh-tw:reality_sni_prompt_manual) echo '   %s 請輸入偽裝 SNI (連接埠 %s，無自動候選，請手動輸入；輸入 0 或 q 取消): ' ;;
+        ja:reality_sni_prompt_manual) echo '   %s カモフラージュ SNI を入力 (ポート %s、自動候補なし。手動で入力、0/q でキャンセル): ' ;;
         zh:bad_sni) echo 'SNI 格式非法: %s' ;;
         en:bad_sni) echo 'Invalid SNI format: %s' ;;
         ru:bad_sni) echo 'Недопустимый формат SNI: %s' ;;

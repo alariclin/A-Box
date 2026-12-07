@@ -3805,6 +3805,23 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 users_export_all must report 0 with no enabled users'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 zero-link export must clear uri-list.txt'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 zero-link export must clear subscription.base64'; failures=$((failures + 1)); }
+    # ENC flag unknown vs explicitly off: a retained vision-enc
+    # registry (no ENC inbound in the VLESS_SS fixture config) is
+    # skipped silently only on an explicit VLESS_ENC='0'. A missing
+    # key must attempt link generation and surface the skipped
+    # warning -- _xrc_env_port_value cannot tell missing-key from
+    # unreadable-file (both rc 1, empty), so neither may read as off.
+    printf '%s' '{"core":"xray","tag":"vision-enc","protocol":"vless","users":[{"name":"main","secret":"44444444-4444-4444-8444-444444444444","uuid":"44444444-4444-4444-8444-444444444444"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s\n' "OTHER='1'" > "$tmp/o6-enc-missing.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-missing.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC flag unknown and a dead ENC registry'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-unknown export must report 0 when the ENC link cannot be built'; failures=$((failures + 1)); }
+    grep -Fq 'Skipped user main (xray/vision-enc)' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC flag missing/unreadable must attempt generation and warn skipped, not silently skip as off'; failures=$((failures + 1)); }
+    printf '%s\n' "VLESS_ENC='0'" > "$tmp/o6-enc-off.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-off.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC explicitly off'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-off export must report 0 with only a retained ENC registry enabled'; failures=$((failures + 1)); }
+    [[ -r "$tmp/o6-enc-err" ]] || { echo 'FAIL: O6-03 ENC-off stderr must be readable before asserting silence'; failures=$((failures + 1)); }
+    ! grep -Fq 'vision-enc' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC explicitly off must skip the retained ENC registry silently'; failures=$((failures + 1)); }
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json"
     if (( _o6_sub_had == 1 )); then SUBSCRIBE_DIR="$_o6_sub_old"; else unset SUBSCRIBE_DIR; fi
     if (( _o6_users_had == 1 )); then ABOX_USERS_DIR="$_o6_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_o6_env_old2"
@@ -4830,6 +4847,33 @@ EOF_SVC_TEST_RCUPDATE
         echo 'FAIL: Wallos backup/restore transaction failed or damaged data on invalid archive'
         failures=$((failures + 1))
     fi
+    # wallos_status retained-data claim: with the container confirmed
+    # gone (docker stubbed), only a non-empty regular db proves data
+    # is retained. The marker alone, and an empty db, must not claim
+    # it. The retained line is the only one naming $WALLOS_DIR.
+    if ! (
+        WALLOS_DIR="$tmp/wallos-status-fixture"
+        mkdir -p "$WALLOS_DIR/db" || exit 51
+        docker() {
+            case "${1:-}" in
+                container) printf 'Error: No such container: wallos\n' >&2; return 1 ;;
+                ps) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        : > "$WALLOS_DIR/.A-Box-managed" || exit 52
+        _ws_out=$(wallos_status 2>&1) || exit 53
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 54
+        : > "$WALLOS_DIR/db/wallos.db" || exit 55
+        _ws_out=$(wallos_status 2>&1) || exit 56
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 57
+        printf 'db-bytes\n' > "$WALLOS_DIR/db/wallos.db" || exit 58
+        _ws_out=$(wallos_status 2>&1) || exit 59
+        [[ "$_ws_out" == *"$WALLOS_DIR"* ]] || exit 60
+    ); then
+        echo 'FAIL: wallos_status must claim retained data only when a non-empty db exists (not marker-only, not empty db)'
+        failures=$((failures + 1))
+    fi
     # F-05: Ed25519 detached-signature round-trip with a throwaway keypair.
     # Generates a fresh key, signs data, verifies OK; tampered data/sig must FAIL.
     # Also exercises the enforcement gate and anti-replay timestamp check.
@@ -5155,6 +5199,14 @@ PY_F05_TPUB
     # Hy2: begin_deployment_transaction takes the pre-deployment backup
     # (auto_backup_silent inside it) before build_hysteria_config writes.
     g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Post-deployment snapshot vs registry adopt: backup_current_config
+    # tars all of ABOX_DIR=/etc/ddr (users.d included, no exclude), so
+    # each deploy tail must adopt main into users.d BEFORE its
+    # post-deployment snapshot or the newest trusted backup restores
+    # a stack whose fresh registry is missing. All three tails alike.
+    g2_ordered_in_func deploy_official_hy2 'users_reg_ensure "$_d1_c"' 'auto_backup_silent "post-deployment snapshot: hysteria2' || { echo 'FAIL: deploy_official_hy2 must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_xray 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: xray' || { echo 'FAIL: deploy_xray must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: sing-box' || { echo 'FAIL: deploy_singbox must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
     # Q4-1: the legacy retire must run INSIDE the xray deployment
     # transaction (after begin), so a commit failure can roll the
     # legacy instance back from its registered retire snapshot.

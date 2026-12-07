@@ -3305,6 +3305,12 @@ tr_msg() {
         fa:wl_st_not_installed) echo 'Wallos نصب نشده است.' ;;
         zh-tw:wl_st_not_installed) echo 'Wallos 尚未安裝。' ;;
         ja:wl_st_not_installed) echo 'Wallos はまだインストールされていません。' ;;
+        zh:wl_st_data_retained) echo '容器已删除，数据保留在 %s，重装将复用；彻底清除请手动删除该目录与 bellamy/wallos 镜像。' ;;
+        en:wl_st_data_retained) echo 'Container removed; data retained in %s and will be reused on reinstall. To purge completely, delete that directory and the bellamy/wallos image manually.' ;;
+        ru:wl_st_data_retained) echo 'Контейнер удалён; данные сохранены в %s и будут использованы при переустановке. Для полного удаления вручную удалите этот каталог и образ bellamy/wallos.' ;;
+        fa:wl_st_data_retained) echo 'کانتینر حذف شده است؛ داده‌ها در %s حفظ شده‌اند و هنگام نصب مجدد استفاده می‌شوند. برای پاک‌سازی کامل، آن پوشه و تصویر bellamy/wallos را دستی حذف کنید.' ;;
+        zh-tw:wl_st_data_retained) echo '容器已刪除，資料保留在 %s，重裝將複用；徹底清除請手動刪除該目錄與 bellamy/wallos 映像。' ;;
+        ja:wl_st_data_retained) echo 'コンテナは削除済みです。データは %s に保持され、再インストール時に再利用されます。完全に消去するには、そのディレクトリと bellamy/wallos イメージを手動で削除してください。' ;;
         zh:wl_st_health_ok) echo '健康：正常（容器稳定、数据库完整）' ;;
         en:wl_st_health_ok) echo 'Health: OK (container stable, database complete)' ;;
         ru:wl_st_health_ok) echo 'Состояние: OK (контейнер стабилен, база данных полна)' ;;
@@ -7438,6 +7444,12 @@ tr_msg() {
         fa:reality_sni_prompt) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، پیش‌فرض: %s): ' ;;
         zh-tw:reality_sni_prompt) echo '   %s 請輸入偽裝 SNI (連接埠 %s，回車默認: %s): ' ;;
         ja:reality_sni_prompt) echo '   %s カモフラージュ SNI を入力 (ポート %s、デフォルト: %s): ' ;;
+        zh:reality_sni_prompt_manual) echo '   %s 请输入伪装 SNI (端口 %s，无自动候选，请手动输入；输入 0 或 q 取消): ' ;;
+        en:reality_sni_prompt_manual) echo '   %s Enter camouflage SNI (port %s, no automatic candidate; type one manually, or 0/q to cancel): ' ;;
+        ru:reality_sni_prompt_manual) echo '   %s Введите маскирующий SNI (порт %s, автоматического кандидата нет; введите вручную или 0/q для отмены): ' ;;
+        fa:reality_sni_prompt_manual) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، گزینهٔ خودکار نیست؛ دستی وارد کنید یا برای لغو 0/q بزنید): ' ;;
+        zh-tw:reality_sni_prompt_manual) echo '   %s 請輸入偽裝 SNI (連接埠 %s，無自動候選，請手動輸入；輸入 0 或 q 取消): ' ;;
+        ja:reality_sni_prompt_manual) echo '   %s カモフラージュ SNI を入力 (ポート %s、自動候補なし。手動で入力、0/q でキャンセル): ' ;;
         zh:bad_sni) echo 'SNI 格式非法: %s' ;;
         en:bad_sni) echo 'Invalid SNI format: %s' ;;
         ru:bad_sni) echo 'Недопустимый формат SNI: %s' ;;
@@ -14120,8 +14132,20 @@ prompt_reality_sni() {
     fi
     unset ABOX_REBUILD_SNI_ONCE
     while true; do
-        prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        if [[ -n "$default_sni" ]]; then
+            prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        else
+            # No qualified candidate: there is no default to accept
+            # with Enter, so say so and offer an explicit cancel
+            # (0/q, same return 1 as EOF) instead of printing an
+            # empty "default:". No auto re-probe, no unverified
+            # fallback name (deliberate design, see pi_sni_none).
+            prompt=$(tprintf reality_sni_prompt_manual "$label" "$port")
+        fi
         read -r -p "$prompt" input || return 1
+        if [[ -z "$default_sni" && ( "$input" == '0' || "$input" == 'q' ) ]]; then
+            return 1
+        fi
         if [[ -n "$input" ]]; then ABOX_PROMPT_SNI_EXPLICIT=1; else ABOX_PROMPT_SNI_EXPLICIT=0; fi
         input=${input:-$default_sni}
         if ! valid_sni "$input"; then
@@ -39089,6 +39113,25 @@ EOF_SVC
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || prune_owned_core_families_except hysteria
         setup_geo_cron
         commit_deployment_transaction
+        # D1 (2026-12-07): adopt main into users.d BEFORE the refresh
+        # and BEFORE the snapshot below (backup_current_config tars
+        # all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+        # taken first would restore a stack with no hy2 registry),
+        # like deploy_xray/deploy_singbox (S2-NEW-03 fresh-deploy
+        # segment): the export reads registries only, and on a fresh
+        # menu-4 install no hy2 registry exists yet, so the refresh
+        # cleared the subscription to 0 links. Only the stack THIS
+        # deploy built (hy2): any other core's config left on disk
+        # belongs to a pruned stack. Best-effort: the deploy already
+        # committed, so a failure warns via the refresh count but
+        # must not fail it. SILENT (Xray ALL) is covered by the
+        # deploy_xray tail, which adopts hy2 there.
+        local _d1_c='' _d1_t='' _d1_p='' _d1_pt=''
+        while IFS=$'\t' read -r _d1_c _d1_t _d1_p _d1_pt; do
+            [[ "$_d1_c" == 'hy2' ]] || continue
+            [[ -n "$_d1_t" && "$_d1_p" != 'shadowtls' ]] || continue
+            users_reg_ensure "$_d1_c" "$_d1_t" >/dev/null 2>&1 || true
+        done < <(protocol_inventory 2>/dev/null || true)
         # R27-H-NF-06 (M-6): same post-deployment snapshot as the
         # xray and sing-box deployers (NORMAL mode only: a SILENT
         # sub-deploy commits nothing here). Best-effort: warns,
@@ -49761,6 +49804,9 @@ warp_split_menu() {
                 warp_undeploy || true
             fi
             pause_return ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $choice${NC}"; sleep 1 ;;
     esac
@@ -51211,22 +51257,11 @@ EOF_SVC
     # removed (Vision coverage over xray4 leaves stale ss/xhttp files
     # that the export then skips). Best-effort like reconcile above.
     users_reg_prune_stale_after_deploy xray || msg "O1: stale user registry prune after deploy failed; registries of removed inbounds may linger until the next user-management visit." >&2
-    # R27-H-NF-06 (GPT-arbitrated B): snapshot the just-deployed config
-    # so the newest trusted backup is no longer the pre-deployment
-    # empty one; a later self-heal then restores nodes instead of an
-    # empty stack. Best-effort: the deploy already committed, so a
-    # snapshot failure warns but must not fail it. Committed-state
-    # snapshot, not a proven-healthy one: restore-time screening (A)
-    # still applies, and the gap (death between commit and snapshot)
-    # is exactly what A covers.
-    auto_backup_silent "post-deployment snapshot: xray ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
-    # N1: deploy-time REALITY compatibility notice. Flags come from the
-    # freshly rebuilt, committed config -- not MODE alone (GPT Q2 hybrid).
-    local _n1_flags='' _n1_reality='0' _n1_xhttp='0'
-    _n1_flags=$(xray_config_reality_flags "$XRAY_SLOT_CFG" || true)
-    read -r _n1_reality _n1_xhttp <<< "${_n1_flags:-0 0}"
-    if [[ "$_n1_reality" == '1' ]]; then show_reality_mlkem_notice "$_n1_xhttp" 0; fi
-    # S2-NEW-03 follow-up (fresh-deploy segment): the refresh below
+    # S2-NEW-03 follow-up (fresh-deploy segment): adopt BEFORE the
+    # post-deployment snapshot as well as the refresh -- the backup
+    # tars all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+    # taken first would restore a stack with no fresh registry.
+    # The refresh below
     # exports registries only, and on a fresh install no registry
     # exists yet -- main lives only in the live config, so the export
     # is always 0 links. Adopt main into users.d FIRST (the same
@@ -51248,6 +51283,21 @@ EOF_SVC
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
+    # R27-H-NF-06 (GPT-arbitrated B): snapshot the just-deployed config
+    # so the newest trusted backup is no longer the pre-deployment
+    # empty one; a later self-heal then restores nodes instead of an
+    # empty stack. Best-effort: the deploy already committed, so a
+    # snapshot failure warns but must not fail it. Committed-state
+    # snapshot, not a proven-healthy one: restore-time screening (A)
+    # still applies, and the gap (death between commit and snapshot)
+    # is exactly what A covers.
+    auto_backup_silent "post-deployment snapshot: xray ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    # N1: deploy-time REALITY compatibility notice. Flags come from the
+    # freshly rebuilt, committed config -- not MODE alone (GPT Q2 hybrid).
+    local _n1_flags='' _n1_reality='0' _n1_xhttp='0'
+    _n1_flags=$(xray_config_reality_flags "$XRAY_SLOT_CFG" || true)
+    read -r _n1_reality _n1_xhttp <<< "${_n1_flags:-0 0}"
+    if [[ "$_n1_reality" == '1' ]]; then show_reality_mlkem_notice "$_n1_xhttp" 0; fi
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
     # dead links until menu E. Best-effort (see helper): the deploy
@@ -51808,12 +51858,6 @@ EOF_SVC
     # not fail a committed deploy.
     # FAIL-1: only a handshake-verified SNI is recorded as successful.
     if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
-    # newest trusted backup is no longer the pre-deployment empty
-    # one (same posture as deploy_xray above). Best-effort: the
-    # deploy already committed, so a snapshot failure warns but
-    # must not fail it.
-    auto_backup_silent "post-deployment snapshot: sing-box ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -51825,7 +51869,11 @@ EOF_SVC
     # deploy above (single-protocol coverage drops the other tags'
     # inbounds; their registries must not linger into the export).
     users_reg_prune_stale_after_deploy sing-box || msg "O1: stale user registry prune after deploy failed; registries of removed inbounds may linger until the next user-management visit." >&2
-    # S2-NEW-03 follow-up (fresh-deploy segment): the refresh below
+    # S2-NEW-03 follow-up (fresh-deploy segment): adopt BEFORE the
+    # post-deployment snapshot as well as the refresh -- the backup
+    # tars all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+    # taken first would restore a stack with no fresh registry.
+    # The refresh below
     # exports registries only, and on a fresh install no registry
     # exists yet -- main lives only in the live config, so the export
     # is always 0 links. Adopt main into users.d FIRST (the same
@@ -51843,6 +51891,12 @@ EOF_SVC
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
+    # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
+    # newest trusted backup is no longer the pre-deployment empty
+    # one (same posture as deploy_xray above). Best-effort: the
+    # deploy already committed, so a snapshot failure warns but
+    # must not fail it.
+    auto_backup_silent "post-deployment snapshot: sing-box ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
     # dead links until menu E. Best-effort (see helper): the deploy
@@ -54418,6 +54472,9 @@ PY_TRAFFIC_DASH
             msg "${GREEN}$(tr_msg traffic_management_menu_limit_removed)${NC}"
             pause_return
             ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $tr_choice${NC}"; sleep 1 ;;
     esac
@@ -63408,6 +63465,26 @@ refresh_subscription_after_deploy() {
 # file formats the legacy exporter produced.
 users_export_all() {
     local dir='' out='' count=0 reg='' core='' tag='' failed=0 skipped=0 seen=0
+    # ENC registries (vision-enc/xhttp-enc) are deliberately retained
+    # while VLESS_ENC is disabled, so re-enable restores the same
+    # users/links; their inbound is gone by design and users_link
+    # refuses them. That is not a failure: skip them silently (not
+    # counted in skipped) only when ENC is explicitly off ('0', the
+    # only value the disable/write_env paths write). An unreadable
+    # flag is NOT off: _xrc_env_port_value returns rc 1 with empty
+    # output for a missing key and for a missing/unreadable file
+    # alike, and a present-but-empty/garbage value is no explicit
+    # '0' either -- treating any of those as off silently dropped
+    # live ENC links from the subscription. Unknown therefore
+    # falls through to link generation below: a live ENC inbound
+    # still exports, and a dead one is counted in skipped with the
+    # usual warning. The flag comes from the shell when set, else
+    # a single-key .env read (never a full load here, cf.
+    # refresh_subscription_after_deploy).
+    local _enc_flag="${VLESS_ENC:-}"
+    if [[ -z "$_enc_flag" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && declare -F _xrc_env_port_value >/dev/null 2>&1; then
+        _enc_flag=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC 2>/dev/null || true)
+    fi
     dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
     mkdir -p "$dir" 2>/dev/null || return 1
     chmod 700 "$dir" 2>/dev/null || true
@@ -63419,6 +63496,9 @@ users_export_all() {
         core=$(jq -r '.core // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: core unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         tag=$(jq -r '.tag // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: tag unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         [[ -n "$core" && -n "$tag" ]] || { msg "${YELLOW}[!] Skipped registry $reg: missing core or tag.${NC}" >&2; skipped=$((skipped + 1)); continue; }
+        if [[ "$_enc_flag" == '0' && ( "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' ) ]]; then
+            continue
+        fi
         local uname='' link='' ulist=''
         ulist=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: users unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
         while IFS= read -r uname; do
@@ -70748,13 +70828,16 @@ dns_menu() {
         6) dns_enable_doh; pause_return ;;
         9) if [[ -f "$DNS_BACKUP_DIR/COMPLETE" ]]; then if restore_dns_snapshot "$DNS_BACKUP_DIR"; then msg "${GREEN}DNS restored.${NC}"; else msg "${RED}DNS rollback failed.${NC}"; fi; else msg "${YELLOW}No DNS snapshot exists.${NC}"; fi; pause_return ;;
         10) dns_setup_tri_mode ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac
     done
 }
 tune_vps() {
-    # Submenu loop: sub-functions return here; 0 goes back to the parent menu.
+    # Submenu loop: sub-functions return here; 0/Enter goes back to the parent menu.
     while true; do
     clear
     local prompt
@@ -70803,6 +70886,9 @@ tune_vps() {
     case "$c" in
         1) apply_vps_tune; pause_return ;;
         2) restore_vps_tune; pause_return ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $c${NC}"; sleep 1 ;;
     esac
@@ -90051,6 +90137,18 @@ wallos_status() {
         :
     elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
+        # Container removal deliberately retains data (db under
+        # $WALLOS_DIR, reused on reinstall); say so here too, or
+        # this page cannot tell "never installed" from "removed,
+        # data kept". Only the db itself proves retained data: the
+        # .A-Box-managed marker alone (db deleted/purged, install
+        # aborted before seeding) must not claim data is kept, and
+        # an empty or symlinked db is no data either (the seed path
+        # deletes empty dbs and refuses symlinked ones). Deletion
+        # semantics unchanged.
+        if [[ -s "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" && ! -L "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
+            msg "$(tprintf wl_st_data_retained "${WALLOS_DIR:-/opt/wallos}")"
+        fi
         return 0
     else
         msg "${RED}Wallos container state unknown; refusing to report status.${NC}"
@@ -96831,6 +96929,9 @@ ota_and_geo_menu() {
         3) upgrade_current_cores_only ;;
         4) show_core_pin_docs ;;
         5) try_latest_cores_danger ;;
+        # 0/Enter goes back (header contract, cf. R16-F16-03):
+        # empty input returns instead of "invalid input".
+        "" ) return 0 ;;
         0) return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $ota_choice${NC}"; sleep 1 ;;
     esac
@@ -101635,6 +101736,23 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 users_export_all must report 0 with no enabled users'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 zero-link export must clear uri-list.txt'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 zero-link export must clear subscription.base64'; failures=$((failures + 1)); }
+    # ENC flag unknown vs explicitly off: a retained vision-enc
+    # registry (no ENC inbound in the VLESS_SS fixture config) is
+    # skipped silently only on an explicit VLESS_ENC='0'. A missing
+    # key must attempt link generation and surface the skipped
+    # warning -- _xrc_env_port_value cannot tell missing-key from
+    # unreadable-file (both rc 1, empty), so neither may read as off.
+    printf '%s' '{"core":"xray","tag":"vision-enc","protocol":"vless","users":[{"name":"main","secret":"44444444-4444-4444-8444-444444444444","uuid":"44444444-4444-4444-8444-444444444444"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s\n' "OTHER='1'" > "$tmp/o6-enc-missing.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-missing.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC flag unknown and a dead ENC registry'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-unknown export must report 0 when the ENC link cannot be built'; failures=$((failures + 1)); }
+    grep -Fq 'Skipped user main (xray/vision-enc)' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC flag missing/unreadable must attempt generation and warn skipped, not silently skip as off'; failures=$((failures + 1)); }
+    printf '%s\n' "VLESS_ENC='0'" > "$tmp/o6-enc-off.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-off.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC explicitly off'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-off export must report 0 with only a retained ENC registry enabled'; failures=$((failures + 1)); }
+    [[ -r "$tmp/o6-enc-err" ]] || { echo 'FAIL: O6-03 ENC-off stderr must be readable before asserting silence'; failures=$((failures + 1)); }
+    ! grep -Fq 'vision-enc' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC explicitly off must skip the retained ENC registry silently'; failures=$((failures + 1)); }
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json"
     if (( _o6_sub_had == 1 )); then SUBSCRIBE_DIR="$_o6_sub_old"; else unset SUBSCRIBE_DIR; fi
     if (( _o6_users_had == 1 )); then ABOX_USERS_DIR="$_o6_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_o6_env_old2"
@@ -102660,6 +102778,33 @@ EOF_SVC_TEST_RCUPDATE
         echo 'FAIL: Wallos backup/restore transaction failed or damaged data on invalid archive'
         failures=$((failures + 1))
     fi
+    # wallos_status retained-data claim: with the container confirmed
+    # gone (docker stubbed), only a non-empty regular db proves data
+    # is retained. The marker alone, and an empty db, must not claim
+    # it. The retained line is the only one naming $WALLOS_DIR.
+    if ! (
+        WALLOS_DIR="$tmp/wallos-status-fixture"
+        mkdir -p "$WALLOS_DIR/db" || exit 51
+        docker() {
+            case "${1:-}" in
+                container) printf 'Error: No such container: wallos\n' >&2; return 1 ;;
+                ps) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        : > "$WALLOS_DIR/.A-Box-managed" || exit 52
+        _ws_out=$(wallos_status 2>&1) || exit 53
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 54
+        : > "$WALLOS_DIR/db/wallos.db" || exit 55
+        _ws_out=$(wallos_status 2>&1) || exit 56
+        [[ "$_ws_out" != *"$WALLOS_DIR"* ]] || exit 57
+        printf 'db-bytes\n' > "$WALLOS_DIR/db/wallos.db" || exit 58
+        _ws_out=$(wallos_status 2>&1) || exit 59
+        [[ "$_ws_out" == *"$WALLOS_DIR"* ]] || exit 60
+    ); then
+        echo 'FAIL: wallos_status must claim retained data only when a non-empty db exists (not marker-only, not empty db)'
+        failures=$((failures + 1))
+    fi
     # F-05: Ed25519 detached-signature round-trip with a throwaway keypair.
     # Generates a fresh key, signs data, verifies OK; tampered data/sig must FAIL.
     # Also exercises the enforcement gate and anti-replay timestamp check.
@@ -102985,6 +103130,14 @@ PY_F05_TPUB
     # Hy2: begin_deployment_transaction takes the pre-deployment backup
     # (auto_backup_silent inside it) before build_hysteria_config writes.
     g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Post-deployment snapshot vs registry adopt: backup_current_config
+    # tars all of ABOX_DIR=/etc/ddr (users.d included, no exclude), so
+    # each deploy tail must adopt main into users.d BEFORE its
+    # post-deployment snapshot or the newest trusted backup restores
+    # a stack whose fresh registry is missing. All three tails alike.
+    g2_ordered_in_func deploy_official_hy2 'users_reg_ensure "$_d1_c"' 'auto_backup_silent "post-deployment snapshot: hysteria2' || { echo 'FAIL: deploy_official_hy2 must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_xray 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: xray' || { echo 'FAIL: deploy_xray must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: sing-box' || { echo 'FAIL: deploy_singbox must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
     # Q4-1: the legacy retire must run INSIDE the xray deployment
     # transaction (after begin), so a commit failure can roll the
     # legacy instance back from its registered retire snapshot.

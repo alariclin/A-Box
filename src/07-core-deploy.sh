@@ -3749,6 +3749,25 @@ EOF_SVC
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || prune_owned_core_families_except hysteria
         setup_geo_cron
         commit_deployment_transaction
+        # D1 (2026-12-07): adopt main into users.d BEFORE the refresh
+        # and BEFORE the snapshot below (backup_current_config tars
+        # all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+        # taken first would restore a stack with no hy2 registry),
+        # like deploy_xray/deploy_singbox (S2-NEW-03 fresh-deploy
+        # segment): the export reads registries only, and on a fresh
+        # menu-4 install no hy2 registry exists yet, so the refresh
+        # cleared the subscription to 0 links. Only the stack THIS
+        # deploy built (hy2): any other core's config left on disk
+        # belongs to a pruned stack. Best-effort: the deploy already
+        # committed, so a failure warns via the refresh count but
+        # must not fail it. SILENT (Xray ALL) is covered by the
+        # deploy_xray tail, which adopts hy2 there.
+        local _d1_c='' _d1_t='' _d1_p='' _d1_pt=''
+        while IFS=$'\t' read -r _d1_c _d1_t _d1_p _d1_pt; do
+            [[ "$_d1_c" == 'hy2' ]] || continue
+            [[ -n "$_d1_t" && "$_d1_p" != 'shadowtls' ]] || continue
+            users_reg_ensure "$_d1_c" "$_d1_t" >/dev/null 2>&1 || true
+        done < <(protocol_inventory 2>/dev/null || true)
         # R27-H-NF-06 (M-6): same post-deployment snapshot as the
         # xray and sing-box deployers (NORMAL mode only: a SILENT
         # sub-deploy commits nothing here). Best-effort: warns,

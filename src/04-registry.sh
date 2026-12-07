@@ -6124,6 +6124,18 @@ _fw_restore_leg() {
     # $backup (14 sites); the clamp-residual and final rollback
     # returns deliberately keep it as the manual-recovery copy.
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
+    # BOOT-FW (20261207): at early boot (before docker or any other
+    # manager runs) the filter table may not exist yet, and then
+    # iptables-save prints nothing and still exits 0 (netns-verified),
+    # so the policy parse below saw no :INPUT and refused with
+    # "policy unknown" -- the v4 leg hit this on every S1 boot,
+    # while the v6 leg was accidentally primed by its outer
+    # -S INPUT checks. Prime the table with a read-only -S query
+    # (instantiates filter with the kernel-default ACCEPT policies,
+    # exactly what the outer v6 checks and clean_chain already do)
+    # so the backup save is authoritative. Best-effort: if the prime
+    # fails, the save + policy parse below still decide, fail-closed.
+    _iptables_q "$cmd" -t filter -S INPUT >/dev/null 2>&1 || true
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
         return 1

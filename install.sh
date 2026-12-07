@@ -23349,16 +23349,23 @@ _fw_restore_leg() {
     backup=$(mktemp /run/A-Box-firewall-restore-backup.XXXXXX) || return 1
     # BOOT-FW (20261207): at early boot (before docker or any other
     # manager runs) the filter table may not exist yet, and then
-    # iptables-save prints nothing and still exits 0 (netns-verified),
-    # so the policy parse below saw no :INPUT and refused with
-    # "policy unknown" -- the v4 leg hit this on every S1 boot,
-    # while the v6 leg was accidentally primed by its outer
-    # -S INPUT checks. Prime the table with a read-only -S query
-    # (instantiates filter with the kernel-default ACCEPT policies,
-    # exactly what the outer v6 checks and clean_chain already do)
-    # so the backup save is authoritative. Best-effort: if the prime
-    # fails, the save + policy parse below still decide, fail-closed.
-    _iptables_q "$cmd" -t filter -S INPUT >/dev/null 2>&1 || true
+    # iptables-save prints nothing and still exits 0, so the policy
+    # parse below saw no :INPUT and refused with "policy unknown"
+    # (S1 boot journal, twice). Prime the table so the backup save
+    # is authoritative. The prime must be a WRITE: on the nft
+    # backend read-only queries (-S/-L, even save -t filter) do not
+    # instantiate the table and a plain save still omits it
+    # (S1 netns-verified, iptables 1.8.10 nf_tables; legacy -S does
+    # instantiate). Create+delete a probe chain: it instantiates
+    # filter with kernel-default policies on both backends without
+    # touching INPUT policy or rules. Only delete the chain when we
+    # created it -- a pre-existing chain of this name means the
+    # table already exists (save will emit it) and is not ours to
+    # remove. Best-effort: if the prime fails, the save + policy
+    # parse below still decide, fail-closed.
+    if _iptables_q "$cmd" -t filter -N A-Box-boot-probe >/dev/null 2>&1; then
+        _iptables_q "$cmd" -t filter -X A-Box-boot-probe >/dev/null 2>&1 || true
+    fi
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
         return 1

@@ -3805,6 +3805,23 @@ Authentication: ML-KEM-768, Post-Quantum
     [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 users_export_all must report 0 with no enabled users'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/uri-list.txt" ]] || { echo 'FAIL: O6-03 zero-link export must clear uri-list.txt'; failures=$((failures + 1)); }
     [[ ! -s "$SUBSCRIBE_DIR/subscription.base64" ]] || { echo 'FAIL: O6-03 zero-link export must clear subscription.base64'; failures=$((failures + 1)); }
+    # ENC flag unknown vs explicitly off: a retained vision-enc
+    # registry (no ENC inbound in the VLESS_SS fixture config) is
+    # skipped silently only on an explicit VLESS_ENC='0'. A missing
+    # key must attempt link generation and surface the skipped
+    # warning -- _xrc_env_port_value cannot tell missing-key from
+    # unreadable-file (both rc 1, empty), so neither may read as off.
+    printf '%s' '{"core":"xray","tag":"vision-enc","protocol":"vless","users":[{"name":"main","secret":"44444444-4444-4444-8444-444444444444","uuid":"44444444-4444-4444-8444-444444444444"}]}' > "$ABOX_USERS_DIR/xray__vision-enc.json"
+    printf '%s\n' "OTHER='1'" > "$tmp/o6-enc-missing.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-missing.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC flag unknown and a dead ENC registry'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-unknown export must report 0 when the ENC link cannot be built'; failures=$((failures + 1)); }
+    grep -Fq 'Skipped user main (xray/vision-enc)' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC flag missing/unreadable must attempt generation and warn skipped, not silently skip as off'; failures=$((failures + 1)); }
+    printf '%s\n' "VLESS_ENC='0'" > "$tmp/o6-enc-off.env"
+    _o6_n=$( ( unset VLESS_ENC; ABOX_ENV="$tmp/o6-enc-off.env"; users_export_all ) 2>"$tmp/o6-enc-err" ) || { echo 'FAIL: O6-03 users_export_all must succeed (0) with ENC explicitly off'; failures=$((failures + 1)); }
+    [[ "$_o6_n" == '0' ]] || { echo 'FAIL: O6-03 ENC-off export must report 0 with only a retained ENC registry enabled'; failures=$((failures + 1)); }
+    [[ -r "$tmp/o6-enc-err" ]] || { echo 'FAIL: O6-03 ENC-off stderr must be readable before asserting silence'; failures=$((failures + 1)); }
+    ! grep -Fq 'vision-enc' "$tmp/o6-enc-err" || { echo 'FAIL: O6-03 ENC explicitly off must skip the retained ENC registry silently'; failures=$((failures + 1)); }
+    rm -f -- "$ABOX_USERS_DIR/xray__vision-enc.json"
     if (( _o6_sub_had == 1 )); then SUBSCRIBE_DIR="$_o6_sub_old"; else unset SUBSCRIBE_DIR; fi
     if (( _o6_users_had == 1 )); then ABOX_USERS_DIR="$_o6_users_old"; else unset ABOX_USERS_DIR; fi
     ABOX_ENV="$_o6_env_old2"

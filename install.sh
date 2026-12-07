@@ -1608,12 +1608,11 @@ normalize_lang() {
 }
 
 # OPT-01 (final round): the message table is an associative array,
-# not a 11,766-arm case. The case version cost ~27-31 ms per
-# $(tr_msg ...) call (bash scans arms linearly); the table
-# lookup is ~1.6 ms forked / ~0.02 ms in-process, for a one-time
-# ~70 ms table load at startup. Equivalence: every key x 6
-# languages byte-identical to the case version (fixture in the
-# final-round fix work).
+# not an 11,796-arm case (bash scans case arms linearly: measured
+# ~15.7 ms per forked $(tr_msg ...) call on the tail key). The
+# table lookup measured ~0.55 ms forked, with no startup penalty
+# (source 0.065 s vs 0.091 s for the case version). Equivalence:
+# all 1,966 keys x 6 languages byte-identical to the case version.
 declare -gA _TR_MSG=()
 _TR_MSG['zh:pi_bad_domain']='域名格式非法：%s'
 _TR_MSG['en:pi_bad_domain']='Invalid domain format: %s'

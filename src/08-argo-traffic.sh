@@ -1205,12 +1205,15 @@ deploy_argo_fixed() {
     light_preflight_check
     local domain='' token=''
     read -r -p "$(tr_msg argo_domain_prompt)" domain || domain=''
-    valid_domain "$domain" || die "$(tr_msg ag_bad_domain)"
+    # Final round: input-validation failures return to the Argo menu
+    # instead of die()-ing the whole script (nothing mutated yet);
+    # mid-deploy failures below keep die() + EXIT-trap rollback.
+    valid_domain "$domain" || { printf '%s\n' "${RED}[!] $(tr_msg ag_bad_domain)${NC}" >&2; return 1; }
     IFS= read -r -s -p "$(tr_msg argo_token_prompt)" token || token=''
     msg ''
-    [[ -n "$token" ]] || die "$(tr_msg ag_token_empty)"
-    valid_single_line_secret "$token" 512 || die "$(tr_msg ag_token_bad)"
-    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || die "$(tr_msg ag_token_bad)"
+    [[ -n "$token" ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_empty)${NC}" >&2; return 1; }
+    valid_single_line_secret "$token" 512 || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
+    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
     install_cloudflared
     # R5C9-02: back up the existing token before overwriting; the
     # EXIT trap restores it on any failure (die exits), and it is
@@ -4761,6 +4764,12 @@ EOF_SVC
     generate_qr "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-xray}" "$(tprintf sl_node_port 'SOCKS5 (Xray)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving

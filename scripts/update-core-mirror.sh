@@ -172,7 +172,7 @@ download_verified_asset() {
   path="$out/$mirror_name"
   if [[ "$upstream_name" == *arm64* || "$mirror_name" == *arm64* ]]; then arch_kind="arm64"; else arch_kind="amd64"; fi
   if [[ "$mirror_name" == *-musl.tar.gz ]]; then libc_kind="musl"; else libc_kind="glibc"; fi
-  curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 "$url" -o "$path"
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 "$url" -o "$path"
   actual="$(sha256sum "$path" | awk '{print $1}')"
   [[ "${actual,,}" == "${expected,,}" ]] || {
     echo "::error::SHA-256 mismatch for $repo:$tag/$upstream_name"

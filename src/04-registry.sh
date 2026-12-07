@@ -5246,8 +5246,8 @@ reorder_one() {
     # Open+flock before chown/chmod so the critical section starts immediately.
     exec {lock_fd}>>"$lock_file" || return 1
     flock -n "$lock_fd" || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
-    chown root:root "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; rm -f -- "$lock_file"; return 1; }
-    chmod 600 "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; rm -f -- "$lock_file"; return 1; }
+    chown root:root "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
+    chmod 600 "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
 
     capture_firewall_views() {
         local item normalized
@@ -5729,8 +5729,8 @@ reorder_plain_accepts() {
     # Open+flock before chown/chmod so the critical section starts immediately.
     exec {lock_fd}>>"$lock_file" || return 1
     flock -n "$lock_fd" || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
-    chown root:root "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; rm -f -- "$lock_file"; return 1; }
-    chmod 600 "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; rm -f -- "$lock_file"; return 1; }
+    chown root:root "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
+    chmod 600 "$lock_file" 2>/dev/null || { [[ "$lock_fd" =~ ^[0-9]+$ ]] && eval "exec ${lock_fd}>&-"; return 1; }
     iter=0; max_moves=-1
     while :; do
         iter=$((iter + 1))
@@ -6475,7 +6475,11 @@ _fw_restore_leg() {
         for (( _clamp_i=0; _clamp_i<10; _clamp_i++ )); do
             _iptables_do "$cmd" -D INPUT "${_clamp_argv[@]}" >/dev/null 2>&1 || break
         done
-        if _iptables_q "$cmd" -S INPUT 2>/dev/null | grep -qE -- "$_clamp_re"; then
+        # A-02: capture first -- under pipefail a grep -q early exit
+        # SIGPIPEs the producer on a large INPUT table (rc 141) and
+        # the still-present clamp warning below would be swallowed.
+        _clamp_left=$(_iptables_q "$cmd" -S INPUT 2>/dev/null || true)
+        if grep -qE -- "$_clamp_re" <<< "$_clamp_left"; then
             echo "A-Box firewall restore: $cmd temporary clamp rule could not be removed; remove it manually: $cmd -D INPUT -j DROP -m comment --comment \"A-Box-restore-clamp\"" >&2
         fi
     else

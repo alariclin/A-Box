@@ -549,13 +549,13 @@ PY_SELFTEST_TAR
         # printf, so the rc alone is not sufficient evidence.
         local _i18n_gen_failed=0
         : > "$_i18n_syn/empty.txt" || _i18n_gen_failed=1
-        printf '%s\n' '        zh:synkey) echo x ;;' '        en:synkey) echo x ;;' '        ru:synkey) echo x ;;' '        fa:synkey) echo x ;;' '        zh-tw:synkey) echo x ;;' > "$_i18n_syn/missing.txt" || _i18n_gen_failed=1
-        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '        zh:synkey) echo x ;;\n'; } > "$_i18n_syn/dup.txt" || _i18n_gen_failed=1
-        { for _l in en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '        zh:synkey echo x ;;\n'; } > "$_i18n_syn/badpat.txt" || _i18n_gen_failed=1
+        printf '%s\n' "_TR_MSG['zh:synkey']='x'" "_TR_MSG['en:synkey']='x'" "_TR_MSG['ru:synkey']='x'" "_TR_MSG['fa:synkey']='x'" "_TR_MSG['zh-tw:synkey']='x'" > "$_i18n_syn/missing.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw ja; do printf "_TR_MSG['%s:synkey']='x'\n" "$_l"; done; printf "_TR_MSG['zh:synkey']='x'\n"; } > "$_i18n_syn/dup.txt" || _i18n_gen_failed=1
+        { for _l in en ru fa zh-tw ja; do printf "_TR_MSG['%s:synkey']='x'\n" "$_l"; done; printf "_TR_MSG['zh:synkey'] 'x'\n"; } > "$_i18n_syn/badpat.txt" || _i18n_gen_failed=1
         # S167: cancellation sample: zh twice, ja missing, total still
         # 6 -- the old total-count guard passed this; per-language
         # counting must fail it (on ja with 0 arms and zh with 2).
-        { for _l in zh en ru fa zh-tw; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '        zh:synkey) echo x ;;\n'; } > "$_i18n_syn/cancel.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw; do printf "_TR_MSG['%s:synkey']='x'\n" "$_l"; done; printf "_TR_MSG['zh:synkey']='x'\n"; } > "$_i18n_syn/cancel.txt" || _i18n_gen_failed=1
         for _s in missing dup badpat cancel; do [[ -s "$_i18n_syn/$_s.txt" ]] || _i18n_gen_failed=1; done
         [[ -e "$_i18n_syn/empty.txt" ]] || _i18n_gen_failed=1
         if (( _i18n_gen_failed == 1 )); then
@@ -573,8 +573,8 @@ PY_SELFTEST_TAR
         # The dangling key is built dynamically so the guard scan of
         # $0 never sees a literal "tr_msg <dangling-key>" here.
         local _o6_dangle_key='nosuch_key_xyz'
-        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' "$_o6_dangle_key"; } > "$_i18n_syn/dangle.txt" || _i18n_gen_failed=1
-        { for _l in zh en ru fa zh-tw ja; do printf '        %s:synkey) echo x ;;\n' "$_l"; done; printf '    msg "$(tr_msg %s)"\n' 'synkey'; } > "$_i18n_syn/validuse.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw ja; do printf "_TR_MSG['%s:synkey']='x'\n" "$_l"; done; printf '    msg "$(tr_msg %s)"\n' "$_o6_dangle_key"; } > "$_i18n_syn/dangle.txt" || _i18n_gen_failed=1
+        { for _l in zh en ru fa zh-tw ja; do printf "_TR_MSG['%s:synkey']='x'\n" "$_l"; done; printf '    msg "$(tr_msg %s)"\n' 'synkey'; } > "$_i18n_syn/validuse.txt" || _i18n_gen_failed=1
         [[ -s "$_i18n_syn/dangle.txt" && -s "$_i18n_syn/validuse.txt" ]] || { echo 'FAIL: O6-02 i18n call-side sample generation failed'; failures=$((failures + 1)); }
         check_i18n_parity_file "$_i18n_syn/dangle.txt" >/dev/null 2>&1 && { echo 'FAIL: O6-02 i18n guard must catch a dangling tr_msg key usage'; failures=$((failures + 1)); }
         check_i18n_parity_file "$_i18n_syn/validuse.txt" >/dev/null 2>&1 || { echo 'FAIL: O6-02 i18n guard must pass a file whose tr_msg key is in the table'; failures=$((failures + 1)); }
@@ -669,16 +669,16 @@ PY_SELFTEST_TAR
     declare -f asn_lookup_ip >/dev/null || { echo 'FAIL: ASN lookup function missing'; failures=$((failures + 1)); }
     declare -f sni_org_cdn_penalty >/dev/null || { echo 'FAIL: ASN/CDN scoring function missing'; failures=$((failures + 1)); }
     [[ "$(tr_msg confirm_local_sni_full)" != *'远程执行第三方脚本'* ]] || { echo 'FAIL: local SNI prompt still says remote third-party'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_non443_warn)' "$source_body_file" || { echo 'FAIL: English non-443 SNI warning translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:apple_sni_warn)' "$source_body_file" || { echo 'FAIL: English Apple/iCloud SNI warning translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_title)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_title translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_cannot)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_cannot translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_mihomo)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_mihomo translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_ok)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_ok translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_xhttp)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_xhttp translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_unverified)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_unverified translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:reality_mlkem_notice_mihomo_trojan)' "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_mihomo_trojan translation missing'; failures=$((failures + 1)); }
-    grep -Fq 'en:we_old_quota)' "$source_body_file" || { echo 'FAIL: English write_env we_old_quota translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_non443_warn']" "$source_body_file" || { echo 'FAIL: English non-443 SNI warning translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:apple_sni_warn']" "$source_body_file" || { echo 'FAIL: English Apple/iCloud SNI warning translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_title']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_title translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_cannot']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_cannot translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_mihomo']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_mihomo translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_ok']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_ok translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_xhttp']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_xhttp translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_unverified']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_unverified translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:reality_mlkem_notice_mihomo_trojan']" "$source_body_file" || { echo 'FAIL: English REALITY notice reality_mlkem_notice_mihomo_trojan translation missing'; failures=$((failures + 1)); }
+    grep -Fq "en:we_old_quota']" "$source_body_file" || { echo 'FAIL: English write_env we_old_quota translation missing'; failures=$((failures + 1)); }
     declare -F sni_domain_public_dns >/dev/null 2>&1 || { echo 'FAIL: SNI public-DNS guard missing'; failures=$((failures + 1)); }
     grep -Fq '__abox_missing_pkg_for "$release" groupadd passwd shadow-utils shadow' "$source_body_file" || { echo 'FAIL: group management dependency mapping missing'; failures=$((failures + 1)); }
     grep -Fq '__abox_missing_pkg_for "$release" useradd passwd shadow-utils shadow' "$source_body_file" || { echo 'FAIL: user management dependency mapping missing'; failures=$((failures + 1)); }
@@ -5711,7 +5711,7 @@ EOF_L2
 main() {
     case "${1:-}" in
         --version|-V) printf 'A-Box %s (%s)\n' "$ABOX_BUILD" "$ABOX_BUILD_EPOCH"; exit 0 ;;
-        --export-backup-key) shift; prepare_noninteractive_file_operation; export_backup_recovery_key "${1:-}"; exit 0 ;;
+        --export-backup-key) shift; prepare_noninteractive_file_operation; export_backup_recovery_key "${1:-}"; exit $? ;;
         --convert-legacy-backup) shift; prepare_noninteractive_file_operation; _conv_out="${2:-$(dirname -- "${1:-.}")}"; [[ ! -L "$_conv_out" ]] || die 'Legacy conversion output directory must not be a symbolic link.'; _conv_out=$(realpath -m -- "$_conv_out" 2>/dev/null) || _conv_out="$_conv_out"; convert_legacy_backup_archive "${1:-}" "$_conv_out"; exit $? ;;
         --xray-config-autorecover) shift; prepare_noninteractive_file_operation; xray_config_autorecover; exit $? ;;
         --help|-h) show_cli_help; exit 0 ;;

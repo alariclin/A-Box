@@ -6852,6 +6852,12 @@ EOF_SVC
         register_standalone_link "${ABOX_DEPLOY_STEM:-socks5-sb}" "$(tprintf sl_node_port 'SOCKS5 (sing-box)' "$port")" "socks5://$(urlencode "$user"):$(urlencode "$pass")@$(uri_host "$pub_ip"):${port}"
     fi
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: socks5 (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -7571,6 +7577,12 @@ deploy_xray_trojan_landing() {
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure xray "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -7845,6 +7857,12 @@ EOF_SVC
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
     env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: trojan (sing-box)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8165,6 +8183,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: tuic" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8426,6 +8450,12 @@ EOF_SVC
     msg "${YELLOW}$(tr_msg snell_compat)${NC}"
     register_standalone_link "${ABOX_DEPLOY_STEM:-snell}" "$(tprintf sl_node_port 'Snell-V6' "$port")" "$link1" "$link2"
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: snell" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -8703,6 +8733,12 @@ EOF_SVC
     # FAIL-1: only a handshake-verified SNI is recorded as successful.
     (( _rv_failed == 0 )) && { sni_save_last_successful "$sni" "$port" || true; }
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$tag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: anytls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -9004,6 +9040,12 @@ EOF_SVC
     # SNI leg ⑤: persist the actually deployed SNI (deploy committed above).
     sni_save_last_successful "$sni" "$port" || true
     ( setup_active_defense ) || msg "${YELLOW}[!] $(tr_msg defense_mount_fail)${NC}"
+    # O6 (final round): adopt this standalone node into users.d
+    # before the snapshot + subscription refresh below (same
+    # D1/S2-NEW-03 pattern as the combo deployers): the export
+    # reads registries only, so without this the new node never
+    # reached uri-list.txt until a multi-user menu visit + E.
+    users_reg_ensure sing-box "$itag" >/dev/null 2>&1 || true
     auto_backup_silent "post-deployment snapshot: shadowtls" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
@@ -9679,9 +9721,27 @@ install_cloudflared() {
 # Managed tunnels are restarted (never started when stopped) so the new
 # binary takes over. This branch carries no protocol state, so units are
 # restarted, not rewritten (see _cf_restart_managed_units).
+# F1 (final round): upa failures return to the caller instead of
+# die()-ing the whole script -- from the Argo menu a refused update
+# (e.g. no trusted SHA-256 for the latest cloudflared) kicked the
+# user out of the menu entirely. The CLI dispatch already exits with
+# this function's status, so rc 1 is preserved there. Prints exactly
+# like die(), releases the cf state lock (a no-op when unheld), and
+# the caller returns 1. No deployment transaction wraps upa (menu /
+# CLI only), so no ABOX_DIE_HOOK rollback is skipped.
+_argo_upa_fail() {
+    printf '%s\n' "${RED}[!] $1${NC}" >&2
+    # GPT re-review: upa stages _CF_RESTART_FAILED before the pending
+    # save; a failure return to the menu must not carry that staged
+    # list into a later unrelated save (the pending FILE is the
+    # authoritative record, and it was not written on this path).
+    _CF_RESTART_FAILED=''
+    _cf_lock_release
+    return 1
+}
 argo_update_cloudflared() {
-    _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
-    _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
+    _cf_state_dir_prepare || { _argo_upa_fail "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"; return 1; }
+    _cf_lock_acquire || { _argo_upa_fail "$(tr_msg cf_lock_busy)"; return 1; }
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
@@ -9694,9 +9754,9 @@ argo_update_cloudflared() {
         _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
         _upa_latest="${_upa_latest#v}"
     fi
-    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1; }
     get_architecture
-    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    case "$SB_ARCH" in amd64|arm64) ;; *) _argo_upa_fail "$(tprintf cf_arch "$SB_ARCH")"; return 1 ;; esac
     # G4-01 (arb-B): NEVER execute the installed binary to learn its
     # version (same defect as install_cloudflared). Identify it
     # purely from its bytes; an unidentified binary is not trusted
@@ -9782,42 +9842,42 @@ argo_update_cloudflared() {
         _cf_register_current "$_upa_latest" "$SB_ARCH"; _upa_reg_rc=$?
         case "$_upa_reg_rc" in
             0) msg "$(tprintf cf_register_done "$_upa_latest")"; _cf_lock_release; return 0 ;;
-            1) die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")" ;;
-            2) die "$(tprintf cf_register_verify "$_upa_latest" "$SB_ARCH")" ;;
-            *) die "$(tprintf cf_target_commit_fail "$_upa_latest")" ;;
+            1) _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1 ;;
+            2) _argo_upa_fail "$(tprintf cf_register_verify "$_upa_latest" "$SB_ARCH")"; return 1 ;;
+            *) _argo_upa_fail "$(tprintf cf_target_commit_fail "$_upa_latest")"; return 1 ;;
         esac
     fi
     # Downgrade guard: upa never installs below what is already running.
     # Q4-5: fail closed -- a comparator error (or an unrecognised
     # result) refuses the update; only an explicit -1/0 may proceed.
     if [[ -n "$_upa_installed" ]]; then
-        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"
+        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || { _argo_upa_fail "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"; return 1; }
         case "$_upa_cmp" in
             -1|0) ;;
-            1) die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")" ;;
-            *) die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")" ;;
+            1) _argo_upa_fail "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")"; return 1 ;;
+            *) _argo_upa_fail "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"; return 1 ;;
         esac
     fi
-    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
     # Q4-10 (round 2): an empty trusted digest never equals anything
     # (see install_cloudflared above); a failing sha256sum must not
     # read as a match either.
-    [[ -n "$_upa_want" ]] || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    [[ -n "$_upa_want" ]] || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
-    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
+    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || { _argo_upa_fail "$(tr_msg cf_tmp)"; return 1; }
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
     if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_download)"; return 1
     fi
     _upa_got=$(_cf_sha256_file "$_upa_tmp/cloudflared" 2>/dev/null || true)
     if [[ -z "$_upa_got" || "$_upa_got" != "$_upa_want" ]]; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_sha)"; return 1
     fi
-    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
-    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_chmod)"; return 1; }
+    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_upa_verify)"; return 1; }
     # Commit the target BEFORE swapping the binary; a failed commit aborts
     # with the old binary still in place.
-    _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_upa_latest")"; }
+    _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tprintf cf_target_commit_fail "$_upa_latest")"; return 1; }
     # G4-04 (arb-B): persist the restart intent BEFORE swapping the
     # binary. If the process is killed between the swap and the
     # post-swap pre-record below, the next already-current upa still
@@ -9827,9 +9887,9 @@ argo_update_cloudflared() {
     # and record later.
     _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
     if ! _cf_restart_pending_save; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"; return 1
     fi
-    install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_install)"; return 1; }
     touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$_upa_tmp"
     ABOX_DEPLOY_TX_TMP=''

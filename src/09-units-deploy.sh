@@ -6378,6 +6378,14 @@ check_virgin_state() {
     # and the reset still committed + printed vg_done. Track it and
     # report the reset incomplete instead of full success.
     users_registries_wipe || { msg "${YELLOW}[!] $(tprintf cu_users_note '/etc/ddr/users.d')${NC}"; _vg_reg_failed=1; }
+    # O2 (final round): the subscription export still listed the
+    # reset stack's links (clear-all already refreshes it, M41-NEW-03;
+    # the reset path never touched it). Delete both files outright --
+    # registries are wiped, so there is nothing to re-export, and a
+    # missing export is safe while a stale one keeps serving revoked
+    # links. A removal failure is reported like the registry wipe.
+    local _vg_sub_failed=0
+    rm -f -- "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/uri-list.txt" "${SUBSCRIBE_DIR:-/etc/ddr/subscribe}/subscription.base64" 2>/dev/null || _vg_sub_failed=1
     abox_zram_teardown || die 'zram teardown failed; aborting environment reset.'
     # Wallos is a standalone addon, not a protocol/core: environment
     # resets and protocol removal never tear it down, and its
@@ -6401,6 +6409,11 @@ check_virgin_state() {
     fi
     if (( _vg_argo_rm_failed == 1 )); then
         msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
+        pause_return
+        return 1
+    fi
+    if (( _vg_sub_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
         pause_return
         return 1
     fi

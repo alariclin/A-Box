@@ -7888,7 +7888,10 @@ wallos_choose_access_mode() {
         fi
         _ans=$(normalize_fa_ar_digits "$_ans")
         case "$_ans" in
-            1) wmode='https'; return 0 ;;
+            # Final round: the prompt advertises [1], so a bare Enter
+            # takes that advertised default; M-36 still rejects any
+            # unknown non-empty choice instead of guessing.
+            ''|1) wmode='https'; return 0 ;;
             2) wmode='local'; return 0 ;;
             3) wmode='cftunnel'; return 0 ;;
             4) wmode='http'; return 0 ;;

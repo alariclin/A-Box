@@ -296,7 +296,6 @@ TZ_STATE_FILE="${ABOX_DIR}/.timezone-state"
 ABOX_CORE_MIRROR_RELEASE='core-binaries'
 ABOX_CORE_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/core-binaries'
 FAST_MODE_FILE='/etc/ddr/.fast-mode'
-MIRROR_PREFER_FILE='/etc/ddr/.mirror-prefer'
 EXTRA_UUID_FILE='/etc/ddr/.extra-uuids'
 SUBSCRIBE_DIR='/etc/ddr/subscribe'
 PUBLIC_IP_CACHE='/etc/ddr/.public_ip.cache'

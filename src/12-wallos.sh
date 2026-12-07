@@ -9180,6 +9180,13 @@ wallos_status() {
         :
     elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
+        # Container removal deliberately retains data (marker + db
+        # under $WALLOS_DIR, reused on reinstall); say so here too,
+        # or this page cannot tell "never installed" from "removed,
+        # data kept". Deletion semantics unchanged.
+        if [[ -f "${WALLOS_DIR:-/opt/wallos}/.A-Box-managed" || -f "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
+            msg "$(tprintf wl_st_data_retained "${WALLOS_DIR:-/opt/wallos}")"
+        fi
         return 0
     else
         msg "${RED}Wallos container state unknown; refusing to report status.${NC}"

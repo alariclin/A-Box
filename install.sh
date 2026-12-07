@@ -3305,6 +3305,12 @@ tr_msg() {
         fa:wl_st_not_installed) echo 'Wallos نصب نشده است.' ;;
         zh-tw:wl_st_not_installed) echo 'Wallos 尚未安裝。' ;;
         ja:wl_st_not_installed) echo 'Wallos はまだインストールされていません。' ;;
+        zh:wl_st_data_retained) echo '容器已删除，数据保留在 %s，重装将复用；彻底清除请手动删除该目录与 bellamy/wallos 镜像。' ;;
+        en:wl_st_data_retained) echo 'Container removed; data retained in %s and will be reused on reinstall. To purge completely, delete that directory and the bellamy/wallos image manually.' ;;
+        ru:wl_st_data_retained) echo 'Контейнер удалён; данные сохранены в %s и будут использованы при переустановке. Для полного удаления вручную удалите этот каталог и образ bellamy/wallos.' ;;
+        fa:wl_st_data_retained) echo 'کانتینر حذف شده است؛ داده‌ها در %s حفظ شده‌اند و هنگام نصب مجدد استفاده می‌شوند. برای پاک‌سازی کامل، آن پوشه و تصویر bellamy/wallos را دستی حذف کنید.' ;;
+        zh-tw:wl_st_data_retained) echo '容器已刪除，資料保留在 %s，重裝將複用；徹底清除請手動刪除該目錄與 bellamy/wallos 映像。' ;;
+        ja:wl_st_data_retained) echo 'コンテナは削除済みです。データは %s に保持され、再インストール時に再利用されます。完全に消去するには、そのディレクトリと bellamy/wallos イメージを手動で削除してください。' ;;
         zh:wl_st_health_ok) echo '健康：正常（容器稳定、数据库完整）' ;;
         en:wl_st_health_ok) echo 'Health: OK (container stable, database complete)' ;;
         ru:wl_st_health_ok) echo 'Состояние: OK (контейнер стабилен, база данных полна)' ;;
@@ -90097,6 +90103,13 @@ wallos_status() {
         :
     elif _wallos_container_gone "$_wallos_inspect_err"; then
         msg "$(tr_msg wl_st_not_installed)"
+        # Container removal deliberately retains data (marker + db
+        # under $WALLOS_DIR, reused on reinstall); say so here too,
+        # or this page cannot tell "never installed" from "removed,
+        # data kept". Deletion semantics unchanged.
+        if [[ -f "${WALLOS_DIR:-/opt/wallos}/.A-Box-managed" || -f "${WALLOS_DIR:-/opt/wallos}/db/wallos.db" ]]; then
+            msg "$(tprintf wl_st_data_retained "${WALLOS_DIR:-/opt/wallos}")"
+        fi
         return 0
     else
         msg "${RED}Wallos container state unknown; refusing to report status.${NC}"

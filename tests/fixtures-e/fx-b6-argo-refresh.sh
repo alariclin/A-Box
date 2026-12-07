@@ -175,7 +175,7 @@ grep -Fq '_b6_drift' "$INSTALL_SH" && ok 'A3 probe drift check present' || bad '
 grep -Fq '_ARGO_REFRESH_QUIET=1 bash "$SCRIPT_DIR/A-Box.sh" argo-refresh-temp-domains' "$INSTALL_SH" && ok 'A3b probe refresh call present' || bad 'A3b probe refresh call missing'
 [[ $(grep -c 'argo_refresh_temp_domains || true' "$INSTALL_SH") -ge 3 ]] && ok 'A4 upa(2x)+protocol-switch refresh calls present' || bad 'A4 expected >=3 refresh call sites (upa x2 + protocol switch)'
 for _k in argo_links_refreshed argo_refresh_deferred; do
-    [[ $(grep -cE "^        (zh|en|ru|fa|zh-tw|ja):${_k}\)" "$INSTALL_SH") -eq 6 ]] && ok "A5 i18n $_k in all 6 languages" || bad "A5 i18n $_k missing a language"
+    [[ $(grep -cE "^_TR_MSG\['(zh|en|ru|fa|zh-tw|ja):${_k}'\]=" "$INSTALL_SH") -eq 6 ]] && ok "A5 i18n $_k in all 6 languages" || bad "A5 i18n $_k missing a language"
 done
 grep -Fq "grep -q '^mode=temp\$' \"\$SCRIPT_DIR/.argo-state\"" "$INSTALL_SH" && ok 'A6 probe drift check is temp-mode only' || bad 'A6 probe drift check temp-mode guard missing'
 if [[ $(type -t argo_refresh_temp_domains) != function ]]; then

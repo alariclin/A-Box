@@ -1205,12 +1205,15 @@ deploy_argo_fixed() {
     light_preflight_check
     local domain='' token=''
     read -r -p "$(tr_msg argo_domain_prompt)" domain || domain=''
-    valid_domain "$domain" || die "$(tr_msg ag_bad_domain)"
+    # Final round: input-validation failures return to the Argo menu
+    # instead of die()-ing the whole script (nothing mutated yet);
+    # mid-deploy failures below keep die() + EXIT-trap rollback.
+    valid_domain "$domain" || { printf '%s\n' "${RED}[!] $(tr_msg ag_bad_domain)${NC}" >&2; return 1; }
     IFS= read -r -s -p "$(tr_msg argo_token_prompt)" token || token=''
     msg ''
-    [[ -n "$token" ]] || die "$(tr_msg ag_token_empty)"
-    valid_single_line_secret "$token" 512 || die "$(tr_msg ag_token_bad)"
-    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || die "$(tr_msg ag_token_bad)"
+    [[ -n "$token" ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_empty)${NC}" >&2; return 1; }
+    valid_single_line_secret "$token" 512 || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
+    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
     install_cloudflared
     # R5C9-02: back up the existing token before overwriting; the
     # EXIT trap restores it on any failure (die exits), and it is

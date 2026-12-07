@@ -6863,15 +6863,19 @@ prepare_backup_auth_for_manual_restore() {
 
 export_backup_recovery_key() {
     local dest="${1:-}" key fingerprint
-    [[ $EUID -eq 0 ]] || die "$(tr_msg export_backup_recovery_key_need_root)"
-    [[ -n "$dest" ]] || die "$(tr_msg export_backup_recovery_key_usage)"
-    [[ "$dest" == /* ]] || die "$(tr_msg export_backup_recovery_key_dest_not_absolute)"
-    [[ ! -e "$dest" && ! -L "$dest" ]] || die "$(tprintf export_backup_recovery_key_dest_exists "$dest")"
-    ensure_backup_auth_key || die "$(tr_msg export_backup_recovery_key_auth_key_fail)"
-    IFS= read -r key < "$ABOX_BACKUP_KEY" || die "$(tr_msg export_backup_recovery_key_read_fail)"
-    [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || die "$(tr_msg export_backup_recovery_key_format_invalid)"
-    write_private_sidecar "$dest" "$key" || die "$(tr_msg export_backup_recovery_key_export_fail)"
-    fingerprint=$(backup_key_fingerprint "$dest") || die "$(tr_msg export_backup_recovery_key_fingerprint_fail)"
+    # F2 (final round): failures return 1 instead of die()-ing the
+    # whole script -- from the backup menu an empty destination path
+    # kicked the user out entirely. The CLI dispatch exits with this
+    # function's status, so rc 1 is preserved there.
+    [[ $EUID -eq 0 ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_need_root)${NC}" >&2; return 1; }
+    [[ -n "$dest" ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_usage)${NC}" >&2; return 1; }
+    [[ "$dest" == /* ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_dest_not_absolute)${NC}" >&2; return 1; }
+    [[ ! -e "$dest" && ! -L "$dest" ]] || { printf '%s\n' "${RED}[!] $(tprintf export_backup_recovery_key_dest_exists "$dest")${NC}" >&2; return 1; }
+    ensure_backup_auth_key || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_auth_key_fail)${NC}" >&2; return 1; }
+    IFS= read -r key < "$ABOX_BACKUP_KEY" || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_read_fail)${NC}" >&2; return 1; }
+    [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_format_invalid)${NC}" >&2; return 1; }
+    write_private_sidecar "$dest" "$key" || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_export_fail)${NC}" >&2; return 1; }
+    fingerprint=$(backup_key_fingerprint "$dest") || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_fingerprint_fail)${NC}" >&2; return 1; }
     msg "${GREEN}[*] Recovery key exported:${NC} $dest"
     msg "${GREEN}[*] Key fingerprint (SHA256):${NC} $fingerprint"
     msg "${YELLOW}[!] Store this key separately from backup archives. Anyone holding both can authenticate modified archives.${NC}"

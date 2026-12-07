@@ -45045,9 +45045,22 @@ install_cloudflared() {
 # Managed tunnels are restarted (never started when stopped) so the new
 # binary takes over. This branch carries no protocol state, so units are
 # restarted, not rewritten (see _cf_restart_managed_units).
+# F1 (final round): upa failures return to the caller instead of
+# die()-ing the whole script -- from the Argo menu a refused update
+# (e.g. no trusted SHA-256 for the latest cloudflared) kicked the
+# user out of the menu entirely. The CLI dispatch already exits with
+# this function's status, so rc 1 is preserved there. Prints exactly
+# like die(), releases the cf state lock (a no-op when unheld), and
+# the caller returns 1. No deployment transaction wraps upa (menu /
+# CLI only), so no ABOX_DIE_HOOK rollback is skipped.
+_argo_upa_fail() {
+    printf '%s\n' "${RED}[!] $1${NC}" >&2
+    _cf_lock_release
+    return 1
+}
 argo_update_cloudflared() {
-    _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
-    _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
+    _cf_state_dir_prepare || { _argo_upa_fail "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"; return 1; }
+    _cf_lock_acquire || { _argo_upa_fail "$(tr_msg cf_lock_busy)"; return 1; }
     local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
     _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
     _upa_latest="${_upa_eff##*/tag/}"
@@ -45060,9 +45073,9 @@ argo_update_cloudflared() {
         _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
         _upa_latest="${_upa_latest#v}"
     fi
-    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$(tr_msg cf_upa_latest)"
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1; }
     get_architecture
-    case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    case "$SB_ARCH" in amd64|arm64) ;; *) _argo_upa_fail "$(tprintf cf_arch "$SB_ARCH")"; return 1 ;; esac
     # G4-01 (arb-B): NEVER execute the installed binary to learn its
     # version (same defect as install_cloudflared). Identify it
     # purely from its bytes; an unidentified binary is not trusted
@@ -45148,42 +45161,42 @@ argo_update_cloudflared() {
         _cf_register_current "$_upa_latest" "$SB_ARCH"; _upa_reg_rc=$?
         case "$_upa_reg_rc" in
             0) msg "$(tprintf cf_register_done "$_upa_latest")"; _cf_lock_release; return 0 ;;
-            1) die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")" ;;
-            2) die "$(tprintf cf_register_verify "$_upa_latest" "$SB_ARCH")" ;;
-            *) die "$(tprintf cf_target_commit_fail "$_upa_latest")" ;;
+            1) _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1 ;;
+            2) _argo_upa_fail "$(tprintf cf_register_verify "$_upa_latest" "$SB_ARCH")"; return 1 ;;
+            *) _argo_upa_fail "$(tprintf cf_target_commit_fail "$_upa_latest")"; return 1 ;;
         esac
     fi
     # Downgrade guard: upa never installs below what is already running.
     # Q4-5: fail closed -- a comparator error (or an unrecognised
     # result) refuses the update; only an explicit -1/0 may proceed.
     if [[ -n "$_upa_installed" ]]; then
-        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"
+        _upa_cmp=$(core_version_compare "$_upa_installed" "$_upa_latest") || { _argo_upa_fail "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"; return 1; }
         case "$_upa_cmp" in
             -1|0) ;;
-            1) die "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")" ;;
-            *) die "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")" ;;
+            1) _argo_upa_fail "$(tprintf cf_downgrade_refuse "$_upa_installed" "$_upa_latest" "$(tr_msg cf_src_latest)")"; return 1 ;;
+            *) _argo_upa_fail "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"; return 1 ;;
         esac
     fi
-    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
     # Q4-10 (round 2): an empty trusted digest never equals anything
     # (see install_cloudflared above); a failing sha256sum must not
     # read as a match either.
-    [[ -n "$_upa_want" ]] || die "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"
+    [[ -n "$_upa_want" ]] || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
-    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || die "$(tr_msg cf_tmp)"
+    _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || { _argo_upa_fail "$(tr_msg cf_tmp)"; return 1; }
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
     if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_download)"; return 1
     fi
     _upa_got=$(_cf_sha256_file "$_upa_tmp/cloudflared" 2>/dev/null || true)
     if [[ -z "$_upa_got" || "$_upa_got" != "$_upa_want" ]]; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_sha)"; return 1
     fi
-    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
-    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_chmod)"; return 1; }
+    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_upa_verify)"; return 1; }
     # Commit the target BEFORE swapping the binary; a failed commit aborts
     # with the old binary still in place.
-    _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_upa_latest")"; }
+    _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tprintf cf_target_commit_fail "$_upa_latest")"; return 1; }
     # G4-04 (arb-B): persist the restart intent BEFORE swapping the
     # binary. If the process is killed between the swap and the
     # post-swap pre-record below, the next already-current upa still
@@ -45193,9 +45206,9 @@ argo_update_cloudflared() {
     # and record later.
     _CF_RESTART_FAILED='argo-vmess argo-vless argo abox-wallos-cftunnel'
     if ! _cf_restart_pending_save; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"
+        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tprintf cf_upa_restart_pending_fail "$(_cf_restart_pending_path)")"; return 1
     fi
-    install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
+    install_binary_atomically "$_upa_tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_install)"; return 1; }
     touch "$ABOX_CF_OWNED_FILE" 2>/dev/null || true
     rm -rf "$_upa_tmp"
     ABOX_DEPLOY_TX_TMP=''
@@ -46739,12 +46752,15 @@ deploy_argo_fixed() {
     light_preflight_check
     local domain='' token=''
     read -r -p "$(tr_msg argo_domain_prompt)" domain || domain=''
-    valid_domain "$domain" || die "$(tr_msg ag_bad_domain)"
+    # Final round: input-validation failures return to the Argo menu
+    # instead of die()-ing the whole script (nothing mutated yet);
+    # mid-deploy failures below keep die() + EXIT-trap rollback.
+    valid_domain "$domain" || { printf '%s\n' "${RED}[!] $(tr_msg ag_bad_domain)${NC}" >&2; return 1; }
     IFS= read -r -s -p "$(tr_msg argo_token_prompt)" token || token=''
     msg ''
-    [[ -n "$token" ]] || die "$(tr_msg ag_token_empty)"
-    valid_single_line_secret "$token" 512 || die "$(tr_msg ag_token_bad)"
-    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || die "$(tr_msg ag_token_bad)"
+    [[ -n "$token" ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_empty)${NC}" >&2; return 1; }
+    valid_single_line_secret "$token" 512 || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
+    [[ "$token" =~ ^[A-Za-z0-9_+/=.-]+$ ]] || { printf '%s\n' "${RED}[!] $(tr_msg ag_token_bad)${NC}" >&2; return 1; }
     install_cloudflared
     # R5C9-02: back up the existing token before overwriting; the
     # EXIT trap restores it on any failure (die exits), and it is
@@ -77118,15 +77134,19 @@ prepare_backup_auth_for_manual_restore() {
 
 export_backup_recovery_key() {
     local dest="${1:-}" key fingerprint
-    [[ $EUID -eq 0 ]] || die "$(tr_msg export_backup_recovery_key_need_root)"
-    [[ -n "$dest" ]] || die "$(tr_msg export_backup_recovery_key_usage)"
-    [[ "$dest" == /* ]] || die "$(tr_msg export_backup_recovery_key_dest_not_absolute)"
-    [[ ! -e "$dest" && ! -L "$dest" ]] || die "$(tprintf export_backup_recovery_key_dest_exists "$dest")"
-    ensure_backup_auth_key || die "$(tr_msg export_backup_recovery_key_auth_key_fail)"
-    IFS= read -r key < "$ABOX_BACKUP_KEY" || die "$(tr_msg export_backup_recovery_key_read_fail)"
-    [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || die "$(tr_msg export_backup_recovery_key_format_invalid)"
-    write_private_sidecar "$dest" "$key" || die "$(tr_msg export_backup_recovery_key_export_fail)"
-    fingerprint=$(backup_key_fingerprint "$dest") || die "$(tr_msg export_backup_recovery_key_fingerprint_fail)"
+    # F2 (final round): failures return 1 instead of die()-ing the
+    # whole script -- from the backup menu an empty destination path
+    # kicked the user out entirely. The CLI dispatch exits with this
+    # function's status, so rc 1 is preserved there.
+    [[ $EUID -eq 0 ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_need_root)${NC}" >&2; return 1; }
+    [[ -n "$dest" ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_usage)${NC}" >&2; return 1; }
+    [[ "$dest" == /* ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_dest_not_absolute)${NC}" >&2; return 1; }
+    [[ ! -e "$dest" && ! -L "$dest" ]] || { printf '%s\n' "${RED}[!] $(tprintf export_backup_recovery_key_dest_exists "$dest")${NC}" >&2; return 1; }
+    ensure_backup_auth_key || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_auth_key_fail)${NC}" >&2; return 1; }
+    IFS= read -r key < "$ABOX_BACKUP_KEY" || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_read_fail)${NC}" >&2; return 1; }
+    [[ "$key" =~ ^[A-Fa-f0-9]{64}$ ]] || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_format_invalid)${NC}" >&2; return 1; }
+    write_private_sidecar "$dest" "$key" || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_export_fail)${NC}" >&2; return 1; }
+    fingerprint=$(backup_key_fingerprint "$dest") || { printf '%s\n' "${RED}[!] $(tr_msg export_backup_recovery_key_fingerprint_fail)${NC}" >&2; return 1; }
     msg "${GREEN}[*] Recovery key exported:${NC} $dest"
     msg "${GREEN}[*] Key fingerprint (SHA256):${NC} $fingerprint"
     msg "${YELLOW}[!] Store this key separately from backup archives. Anyone holding both can authenticate modified archives.${NC}"
@@ -88847,7 +88867,10 @@ wallos_choose_access_mode() {
         fi
         _ans=$(normalize_fa_ar_digits "$_ans")
         case "$_ans" in
-            1) wmode='https'; return 0 ;;
+            # Final round: the prompt advertises [1], so a bare Enter
+            # takes that advertised default; M-36 still rejects any
+            # unknown non-empty choice instead of guessing.
+            ''|1) wmode='https'; return 0 ;;
             2) wmode='local'; return 0 ;;
             3) wmode='cftunnel'; return 0 ;;
             4) wmode='http'; return 0 ;;
@@ -103644,7 +103667,7 @@ EOF_L2
 main() {
     case "${1:-}" in
         --version|-V) printf 'A-Box %s (%s)\n' "$ABOX_BUILD" "$ABOX_BUILD_EPOCH"; exit 0 ;;
-        --export-backup-key) shift; prepare_noninteractive_file_operation; export_backup_recovery_key "${1:-}"; exit 0 ;;
+        --export-backup-key) shift; prepare_noninteractive_file_operation; export_backup_recovery_key "${1:-}"; exit $? ;;
         --convert-legacy-backup) shift; prepare_noninteractive_file_operation; _conv_out="${2:-$(dirname -- "${1:-.}")}"; [[ ! -L "$_conv_out" ]] || die 'Legacy conversion output directory must not be a symbolic link.'; _conv_out=$(realpath -m -- "$_conv_out" 2>/dev/null) || _conv_out="$_conv_out"; convert_legacy_backup_archive "${1:-}" "$_conv_out"; exit $? ;;
         --xray-config-autorecover) shift; prepare_noninteractive_file_operation; xray_config_autorecover; exit $? ;;
         --help|-h) show_cli_help; exit 0 ;;

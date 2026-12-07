@@ -3661,7 +3661,7 @@ multi_user_menu() {
             if [[ -z "$port" && "$tag" == shadowtls*-ss ]]; then
                 local _mu_outer="${tag%-ss}"
                 [[ "$_mu_outer" == 'shadowtls' ]] && _mu_outer='shadowtls-in'
-                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$2 == t {print $4; exit}')
+                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$1 == "sing-box" && $2 == t {print $4; exit}')
             fi
             local cnt=0
             cnt=$(jq '.users | length' "$(users_reg_file "$core" "$tag")" 2>/dev/null || echo 0)

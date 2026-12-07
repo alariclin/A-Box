@@ -1849,6 +1849,9 @@ PY_CLASH_REALPATH
     # spurious "single-user Mihomo generation failed" warning. An
     # unverifiable XHTTP veto keeps the old path (stale file kept).
     if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )); then
+        # GPT re-review: if the stale-file removal above failed, the
+        # dead file is still there -- warn (rc 1) instead of silence.
+        [[ -f "$out" ]] && return 1
         return 2
     fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
@@ -6254,7 +6257,7 @@ EOF_HELP
 
 check_i18n_parity_file() {
     local _f="$1" _keys _out _bad
-    _keys=$(grep -oE "^_TR_MSG\['(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+'\]=" "$_f" | sed "s/^_TR_MSG\['[^:]*://; s/'\]=//" | sort -u)
+    _keys=$(grep -oE "^_TR_MSG\[['\"]?(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+['\"]?\]=" "$_f" | sed "s/^_TR_MSG\[['\"]*[^:]*://; s/['\"]*\]=//" | sort -u)
     [[ -n "$_keys" ]] || { echo 'FAIL: i18n key enumeration empty'; return 1; }
     # S172: single-pass count. S167 counted PER language (a total of 6
     # can hide one missing arm cancelled by one duplicate arm, so the
@@ -6263,7 +6266,7 @@ check_i18n_parity_file() {
     # grep at ~43ms/scan that is ~300s and blows the 180s harness cap,
     # while GNU grep at ~1ms hides it elsewhere. One grep extracts
     # every lang:key arm, one awk counts per pair; verdicts unchanged.
-    _out=$(grep -oE "^_TR_MSG\['(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+'\]=" "$_f" | sed "s/^_TR_MSG\['//; s/'\]=//" | awk -v keys="$_keys" '
+    _out=$(grep -oE "^_TR_MSG\[['\"]?(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+['\"]?\]=" "$_f" | sed "s/^_TR_MSG\[['\"]*//; s/['\"]*\]=//" | awk -v keys="$_keys" '
         BEGIN { n = split(keys, ka, "\n"); }
         { cnt[$0]++ }
         END {

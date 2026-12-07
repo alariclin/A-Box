@@ -6407,13 +6407,13 @@ check_virgin_state() {
         pause_return
         return 1
     fi
-    if (( _vg_sub_failed == 1 )); then
-        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
         pause_return
         return 1
     fi
-    if (( _vg_argo_rm_failed == 1 )); then
-        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
+    if (( _vg_sub_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
         pause_return
         return 1
     fi

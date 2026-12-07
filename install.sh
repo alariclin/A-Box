@@ -45099,6 +45099,11 @@ install_cloudflared() {
 # CLI only), so no ABOX_DIE_HOOK rollback is skipped.
 _argo_upa_fail() {
     printf '%s\n' "${RED}[!] $1${NC}" >&2
+    # GPT re-review: upa stages _CF_RESTART_FAILED before the pending
+    # save; a failure return to the menu must not carry that staged
+    # list into a later unrelated save (the pending FILE is the
+    # authoritative record, and it was not written on this path).
+    _CF_RESTART_FAILED=''
     _cf_lock_release
     return 1
 }
@@ -59952,13 +59957,13 @@ check_virgin_state() {
         pause_return
         return 1
     fi
-    if (( _vg_sub_failed == 1 )); then
-        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
+    if (( _vg_argo_rm_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
         pause_return
         return 1
     fi
-    if (( _vg_argo_rm_failed == 1 )); then
-        msg "${YELLOW}[!] Environment reset finished with Argo unit removal incomplete; the Argo unit, cloudflared binary, token and Argo state were kept for retry.${NC}"
+    if (( _vg_sub_failed == 1 )); then
+        msg "${YELLOW}[!] Environment reset finished with subscription export cleanup incomplete; stale links may remain on disk.${NC}"
         pause_return
         return 1
     fi
@@ -64110,7 +64115,7 @@ multi_user_menu() {
             if [[ -z "$port" && "$tag" == shadowtls*-ss ]]; then
                 local _mu_outer="${tag%-ss}"
                 [[ "$_mu_outer" == 'shadowtls' ]] && _mu_outer='shadowtls-in'
-                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$2 == t {print $4; exit}')
+                port=$(printf '%s\n' "$rows" | awk -F'\t' -v t="$_mu_outer" '$1 == "sing-box" && $2 == t {print $4; exit}')
             fi
             local cnt=0
             cnt=$(jq '.users | length' "$(users_reg_file "$core" "$tag")" 2>/dev/null || echo 0)
@@ -93582,6 +93587,9 @@ PY_CLASH_REALPATH
     # spurious "single-user Mihomo generation failed" warning. An
     # unverifiable XHTTP veto keeps the old path (stale file kept).
     if (( _has_vision == 0 && _has_xhttp == 0 && _xhttp_veto_unverifiable == 0 )); then
+        # GPT re-review: if the stale-file removal above failed, the
+        # dead file is still there -- warn (rc 1) instead of silence.
+        [[ -f "$out" ]] && return 1
         return 2
     fi
     # S1-NEW-06: UUID gate (moved down from the top of this function so
@@ -97987,7 +97995,7 @@ EOF_HELP
 
 check_i18n_parity_file() {
     local _f="$1" _keys _out _bad
-    _keys=$(grep -oE "^_TR_MSG\['(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+'\]=" "$_f" | sed "s/^_TR_MSG\['[^:]*://; s/'\]=//" | sort -u)
+    _keys=$(grep -oE "^_TR_MSG\[['\"]?(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+['\"]?\]=" "$_f" | sed "s/^_TR_MSG\[['\"]*[^:]*://; s/['\"]*\]=//" | sort -u)
     [[ -n "$_keys" ]] || { echo 'FAIL: i18n key enumeration empty'; return 1; }
     # S172: single-pass count. S167 counted PER language (a total of 6
     # can hide one missing arm cancelled by one duplicate arm, so the
@@ -97996,7 +98004,7 @@ check_i18n_parity_file() {
     # grep at ~43ms/scan that is ~300s and blows the 180s harness cap,
     # while GNU grep at ~1ms hides it elsewhere. One grep extracts
     # every lang:key arm, one awk counts per pair; verdicts unchanged.
-    _out=$(grep -oE "^_TR_MSG\['(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+'\]=" "$_f" | sed "s/^_TR_MSG\['//; s/'\]=//" | awk -v keys="$_keys" '
+    _out=$(grep -oE "^_TR_MSG\[['\"]?(zh|en|ru|fa|zh-tw|ja):[A-Za-z0-9_]+['\"]?\]=" "$_f" | sed "s/^_TR_MSG\[['\"]*//; s/['\"]*\]=//" | awk -v keys="$_keys" '
         BEGIN { n = split(keys, ka, "\n"); }
         { cnt[$0]++ }
         END {

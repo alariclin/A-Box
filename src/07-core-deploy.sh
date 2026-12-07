@@ -9731,6 +9731,11 @@ install_cloudflared() {
 # CLI only), so no ABOX_DIE_HOOK rollback is skipped.
 _argo_upa_fail() {
     printf '%s\n' "${RED}[!] $1${NC}" >&2
+    # GPT re-review: upa stages _CF_RESTART_FAILED before the pending
+    # save; a failure return to the menu must not carry that staged
+    # list into a later unrelated save (the pending FILE is the
+    # authoritative record, and it was not written on this path).
+    _CF_RESTART_FAILED=''
     _cf_lock_release
     return 1
 }

@@ -7438,6 +7438,12 @@ tr_msg() {
         fa:reality_sni_prompt) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، پیش‌فرض: %s): ' ;;
         zh-tw:reality_sni_prompt) echo '   %s 請輸入偽裝 SNI (連接埠 %s，回車默認: %s): ' ;;
         ja:reality_sni_prompt) echo '   %s カモフラージュ SNI を入力 (ポート %s、デフォルト: %s): ' ;;
+        zh:reality_sni_prompt_manual) echo '   %s 请输入伪装 SNI (端口 %s，无自动候选，请手动输入；输入 0 或 q 取消): ' ;;
+        en:reality_sni_prompt_manual) echo '   %s Enter camouflage SNI (port %s, no automatic candidate; type one manually, or 0/q to cancel): ' ;;
+        ru:reality_sni_prompt_manual) echo '   %s Введите маскирующий SNI (порт %s, автоматического кандидата нет; введите вручную или 0/q для отмены): ' ;;
+        fa:reality_sni_prompt_manual) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، گزینهٔ خودکار نیست؛ دستی وارد کنید یا برای لغو 0/q بزنید): ' ;;
+        zh-tw:reality_sni_prompt_manual) echo '   %s 請輸入偽裝 SNI (連接埠 %s，無自動候選，請手動輸入；輸入 0 或 q 取消): ' ;;
+        ja:reality_sni_prompt_manual) echo '   %s カモフラージュ SNI を入力 (ポート %s、自動候補なし。手動で入力、0/q でキャンセル): ' ;;
         zh:bad_sni) echo 'SNI 格式非法: %s' ;;
         en:bad_sni) echo 'Invalid SNI format: %s' ;;
         ru:bad_sni) echo 'Недопустимый формат SNI: %s' ;;
@@ -14120,8 +14126,20 @@ prompt_reality_sni() {
     fi
     unset ABOX_REBUILD_SNI_ONCE
     while true; do
-        prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        if [[ -n "$default_sni" ]]; then
+            prompt=$(tprintf reality_sni_prompt "$label" "$port" "$default_sni")
+        else
+            # No qualified candidate: there is no default to accept
+            # with Enter, so say so and offer an explicit cancel
+            # (0/q, same return 1 as EOF) instead of printing an
+            # empty "default:". No auto re-probe, no unverified
+            # fallback name (deliberate design, see pi_sni_none).
+            prompt=$(tprintf reality_sni_prompt_manual "$label" "$port")
+        fi
         read -r -p "$prompt" input || return 1
+        if [[ -z "$default_sni" && ( "$input" == '0' || "$input" == 'q' ) ]]; then
+            return 1
+        fi
         if [[ -n "$input" ]]; then ABOX_PROMPT_SNI_EXPLICIT=1; else ABOX_PROMPT_SNI_EXPLICIT=0; fi
         input=${input:-$default_sni}
         if ! valid_sni "$input"; then

@@ -5831,6 +5831,12 @@ tr_msg() {
         fa:reality_sni_prompt) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، پیش‌فرض: %s): ' ;;
         zh-tw:reality_sni_prompt) echo '   %s 請輸入偽裝 SNI (連接埠 %s，回車默認: %s): ' ;;
         ja:reality_sni_prompt) echo '   %s カモフラージュ SNI を入力 (ポート %s、デフォルト: %s): ' ;;
+        zh:reality_sni_prompt_manual) echo '   %s 请输入伪装 SNI (端口 %s，无自动候选，请手动输入；输入 0 或 q 取消): ' ;;
+        en:reality_sni_prompt_manual) echo '   %s Enter camouflage SNI (port %s, no automatic candidate; type one manually, or 0/q to cancel): ' ;;
+        ru:reality_sni_prompt_manual) echo '   %s Введите маскирующий SNI (порт %s, автоматического кандидата нет; введите вручную или 0/q для отмены): ' ;;
+        fa:reality_sni_prompt_manual) echo '   %s نام SNI پوششی را وارد کنید (درگاه %s، گزینهٔ خودکار نیست؛ دستی وارد کنید یا برای لغو 0/q بزنید): ' ;;
+        zh-tw:reality_sni_prompt_manual) echo '   %s 請輸入偽裝 SNI (連接埠 %s，無自動候選，請手動輸入；輸入 0 或 q 取消): ' ;;
+        ja:reality_sni_prompt_manual) echo '   %s カモフラージュ SNI を入力 (ポート %s、自動候補なし。手動で入力、0/q でキャンセル): ' ;;
         zh:bad_sni) echo 'SNI 格式非法: %s' ;;
         en:bad_sni) echo 'Invalid SNI format: %s' ;;
         ru:bad_sni) echo 'Недопустимый формат SNI: %s' ;;

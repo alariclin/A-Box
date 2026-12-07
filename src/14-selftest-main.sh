@@ -5172,6 +5172,14 @@ PY_F05_TPUB
     # Hy2: begin_deployment_transaction takes the pre-deployment backup
     # (auto_backup_silent inside it) before build_hysteria_config writes.
     g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Post-deployment snapshot vs registry adopt: backup_current_config
+    # tars all of ABOX_DIR=/etc/ddr (users.d included, no exclude), so
+    # each deploy tail must adopt main into users.d BEFORE its
+    # post-deployment snapshot or the newest trusted backup restores
+    # a stack whose fresh registry is missing. All three tails alike.
+    g2_ordered_in_func deploy_official_hy2 'users_reg_ensure "$_d1_c"' 'auto_backup_silent "post-deployment snapshot: hysteria2' || { echo 'FAIL: deploy_official_hy2 must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_xray 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: xray' || { echo 'FAIL: deploy_xray must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: sing-box' || { echo 'FAIL: deploy_singbox must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
     # Q4-1: the legacy retire must run INSIDE the xray deployment
     # transaction (after begin), so a commit failure can roll the
     # legacy instance back from its registered retire snapshot.

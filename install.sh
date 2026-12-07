@@ -39113,12 +39113,10 @@ EOF_SVC
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || prune_owned_core_families_except hysteria
         setup_geo_cron
         commit_deployment_transaction
-        # R27-H-NF-06 (M-6): same post-deployment snapshot as the
-        # xray and sing-box deployers (NORMAL mode only: a SILENT
-        # sub-deploy commits nothing here). Best-effort: warns,
-        # never fails the deploy.
-        auto_backup_silent "post-deployment snapshot: hysteria2 HY2" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
-        # D1 (2026-12-07): adopt main into users.d BEFORE the refresh,
+        # D1 (2026-12-07): adopt main into users.d BEFORE the refresh
+        # and BEFORE the snapshot below (backup_current_config tars
+        # all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+        # taken first would restore a stack with no hy2 registry),
         # like deploy_xray/deploy_singbox (S2-NEW-03 fresh-deploy
         # segment): the export reads registries only, and on a fresh
         # menu-4 install no hy2 registry exists yet, so the refresh
@@ -39134,6 +39132,11 @@ EOF_SVC
             [[ -n "$_d1_t" && "$_d1_p" != 'shadowtls' ]] || continue
             users_reg_ensure "$_d1_c" "$_d1_t" >/dev/null 2>&1 || true
         done < <(protocol_inventory 2>/dev/null || true)
+        # R27-H-NF-06 (M-6): same post-deployment snapshot as the
+        # xray and sing-box deployers (NORMAL mode only: a SILENT
+        # sub-deploy commits nothing here). Best-effort: warns,
+        # never fails the deploy.
+        auto_backup_silent "post-deployment snapshot: hysteria2 HY2" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
         # S2-NEW-03: refresh the subscription export so the deployed node
         # set is what subscribers see; without this the files keep serving
         # dead links until menu E. Best-effort (see helper): the deploy
@@ -51254,22 +51257,11 @@ EOF_SVC
     # removed (Vision coverage over xray4 leaves stale ss/xhttp files
     # that the export then skips). Best-effort like reconcile above.
     users_reg_prune_stale_after_deploy xray || msg "O1: stale user registry prune after deploy failed; registries of removed inbounds may linger until the next user-management visit." >&2
-    # R27-H-NF-06 (GPT-arbitrated B): snapshot the just-deployed config
-    # so the newest trusted backup is no longer the pre-deployment
-    # empty one; a later self-heal then restores nodes instead of an
-    # empty stack. Best-effort: the deploy already committed, so a
-    # snapshot failure warns but must not fail it. Committed-state
-    # snapshot, not a proven-healthy one: restore-time screening (A)
-    # still applies, and the gap (death between commit and snapshot)
-    # is exactly what A covers.
-    auto_backup_silent "post-deployment snapshot: xray ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
-    # N1: deploy-time REALITY compatibility notice. Flags come from the
-    # freshly rebuilt, committed config -- not MODE alone (GPT Q2 hybrid).
-    local _n1_flags='' _n1_reality='0' _n1_xhttp='0'
-    _n1_flags=$(xray_config_reality_flags "$XRAY_SLOT_CFG" || true)
-    read -r _n1_reality _n1_xhttp <<< "${_n1_flags:-0 0}"
-    if [[ "$_n1_reality" == '1' ]]; then show_reality_mlkem_notice "$_n1_xhttp" 0; fi
-    # S2-NEW-03 follow-up (fresh-deploy segment): the refresh below
+    # S2-NEW-03 follow-up (fresh-deploy segment): adopt BEFORE the
+    # post-deployment snapshot as well as the refresh -- the backup
+    # tars all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+    # taken first would restore a stack with no fresh registry.
+    # The refresh below
     # exports registries only, and on a fresh install no registry
     # exists yet -- main lives only in the live config, so the export
     # is always 0 links. Adopt main into users.d FIRST (the same
@@ -51291,6 +51283,21 @@ EOF_SVC
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
+    # R27-H-NF-06 (GPT-arbitrated B): snapshot the just-deployed config
+    # so the newest trusted backup is no longer the pre-deployment
+    # empty one; a later self-heal then restores nodes instead of an
+    # empty stack. Best-effort: the deploy already committed, so a
+    # snapshot failure warns but must not fail it. Committed-state
+    # snapshot, not a proven-healthy one: restore-time screening (A)
+    # still applies, and the gap (death between commit and snapshot)
+    # is exactly what A covers.
+    auto_backup_silent "post-deployment snapshot: xray ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    # N1: deploy-time REALITY compatibility notice. Flags come from the
+    # freshly rebuilt, committed config -- not MODE alone (GPT Q2 hybrid).
+    local _n1_flags='' _n1_reality='0' _n1_xhttp='0'
+    _n1_flags=$(xray_config_reality_flags "$XRAY_SLOT_CFG" || true)
+    read -r _n1_reality _n1_xhttp <<< "${_n1_flags:-0 0}"
+    if [[ "$_n1_reality" == '1' ]]; then show_reality_mlkem_notice "$_n1_xhttp" 0; fi
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
     # dead links until menu E. Best-effort (see helper): the deploy
@@ -51851,12 +51858,6 @@ EOF_SVC
     # not fail a committed deploy.
     # FAIL-1: only a handshake-verified SNI is recorded as successful.
     if [[ "$_rv_vision_state" == 'verified' ]] && valid_sni "${VISION_SNI:-}"; then sni_save_last_successful "${VISION_SNI}" "${VLESS_PORT:-443}" || true; fi
-    # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
-    # newest trusted backup is no longer the pre-deployment empty
-    # one (same posture as deploy_xray above). Best-effort: the
-    # deploy already committed, so a snapshot failure warns but
-    # must not fail it.
-    auto_backup_silent "post-deployment snapshot: sing-box ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # OBS-S1-08: an overwrite redeploy writes fresh credentials into
     # live config but never touched the user registries; re-adopt every
     # existing registry of this core from live before any link is
@@ -51868,7 +51869,11 @@ EOF_SVC
     # deploy above (single-protocol coverage drops the other tags'
     # inbounds; their registries must not linger into the export).
     users_reg_prune_stale_after_deploy sing-box || msg "O1: stale user registry prune after deploy failed; registries of removed inbounds may linger until the next user-management visit." >&2
-    # S2-NEW-03 follow-up (fresh-deploy segment): the refresh below
+    # S2-NEW-03 follow-up (fresh-deploy segment): adopt BEFORE the
+    # post-deployment snapshot as well as the refresh -- the backup
+    # tars all of ABOX_DIR=/etc/ddr, users.d included, so a snapshot
+    # taken first would restore a stack with no fresh registry.
+    # The refresh below
     # exports registries only, and on a fresh install no registry
     # exists yet -- main lives only in the live config, so the export
     # is always 0 links. Adopt main into users.d FIRST (the same
@@ -51886,6 +51891,12 @@ EOF_SVC
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
+    # R27-H-NF-06 (M-6): snapshot the just-deployed config so the
+    # newest trusted backup is no longer the pre-deployment empty
+    # one (same posture as deploy_xray above). Best-effort: the
+    # deploy already committed, so a snapshot failure warns but
+    # must not fail it.
+    auto_backup_silent "post-deployment snapshot: sing-box ${MODE_IN}" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
     # S2-NEW-03: refresh the subscription export so the deployed node
     # set is what subscribers see; without this the files keep serving
     # dead links until menu E. Best-effort (see helper): the deploy
@@ -103087,6 +103098,14 @@ PY_F05_TPUB
     # Hy2: begin_deployment_transaction takes the pre-deployment backup
     # (auto_backup_silent inside it) before build_hysteria_config writes.
     g2_ordered_in_func deploy_official_hy2 "begin_deployment_transaction 'official Hysteria 2 deployment' hysteria" 'build_hysteria_config' || { echo 'FAIL: M-6 deploy_official_hy2 must snapshot before building the new config'; failures=$((failures + 1)); }
+    # Post-deployment snapshot vs registry adopt: backup_current_config
+    # tars all of ABOX_DIR=/etc/ddr (users.d included, no exclude), so
+    # each deploy tail must adopt main into users.d BEFORE its
+    # post-deployment snapshot or the newest trusted backup restores
+    # a stack whose fresh registry is missing. All three tails alike.
+    g2_ordered_in_func deploy_official_hy2 'users_reg_ensure "$_d1_c"' 'auto_backup_silent "post-deployment snapshot: hysteria2' || { echo 'FAIL: deploy_official_hy2 must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_xray 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: xray' || { echo 'FAIL: deploy_xray must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
+    g2_ordered_in_func deploy_singbox 'users_reg_ensure "$_s2n03_c"' 'auto_backup_silent "post-deployment snapshot: sing-box' || { echo 'FAIL: deploy_singbox must adopt into users.d before the post-deployment snapshot'; failures=$((failures + 1)); }
     # Q4-1: the legacy retire must run INSIDE the xray deployment
     # transaction (after begin), so a commit failure can roll the
     # legacy instance back from its registered retire snapshot.

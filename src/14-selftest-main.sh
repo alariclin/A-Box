@@ -3996,22 +3996,29 @@ Authentication: ML-KEM-768, Post-Quantum
         #                      / _hy2_node_publishable fail open; the
         #                      standalone calls below override it with
         #                      their own fixture paths)
+        #   ABOX_XRAY_CFG   -> nonexistent temp path (write_clash_yaml
+        #                      merges standalone Xray inbounds via
+        #                      write_clash_standalone_yaml; a live
+        #                      trojan/socks5-landing inbound otherwise
+        #                      leaks into the hop/escaping fixtures)
         # Plain assignments: the emitters run in this shell, so dynamic
         # scope carries them; restored at the end of this block.
         # Product emitters untouched.
         local clash_users_dir="$tmp/abox-users.d"
         mkdir -m 700 "$clash_users_dir" || { echo 'FAIL: self-test users.d isolation directory'; failures=$((failures + 1)); }
-        local _st_old_users_dir="${ABOX_USERS_DIR:-}" _st_old_slot_cfg="${XRAY_SLOT_CFG:-}" _st_old_hy2_cfg="${ABOX_HY2_CONFIG:-}" _st_old_sb_cfg="${ABOX_SB_CFG:-}"
-        local _st_had_users_dir=0 _st_had_slot_cfg=0 _st_had_hy2_cfg=0 _st_had_sb_cfg=0
+        local _st_old_users_dir="${ABOX_USERS_DIR:-}" _st_old_slot_cfg="${XRAY_SLOT_CFG:-}" _st_old_hy2_cfg="${ABOX_HY2_CONFIG:-}" _st_old_sb_cfg="${ABOX_SB_CFG:-}" _st_old_xray_cfg="${ABOX_XRAY_CFG:-}"
+        local _st_had_users_dir=0 _st_had_slot_cfg=0 _st_had_hy2_cfg=0 _st_had_sb_cfg=0 _st_had_xray_cfg=0
         [[ -n "${ABOX_USERS_DIR:-}" ]] && _st_had_users_dir=1
         [[ -n "${XRAY_SLOT_CFG:-}" ]] && _st_had_slot_cfg=1
         [[ -n "${ABOX_HY2_CONFIG:-}" ]] && _st_had_hy2_cfg=1
         [[ -n "${ABOX_SB_CFG:-}" ]] && _st_had_sb_cfg=1
+        [[ -n "${ABOX_XRAY_CFG:-}" ]] && _st_had_xray_cfg=1
         ABOX_USERS_DIR="$clash_users_dir"
         printf '%s' '{"inbounds":[{"tag":"vision","port":443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"tcp","security":"reality"}},{"tag":"xhttp","port":8443,"protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"reality"}},{"tag":"ss","port":2053,"protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"testss","network":"tcp,udp"}}]}' > "$clash_dir/live-xray.json" || { echo 'FAIL: self-test live xray fixture'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$clash_dir/live-xray.json"
         ABOX_HY2_CONFIG="$clash_dir/no-live-hy2.yaml"
         ABOX_SB_CFG="$clash_dir/no-live-sb.json"
+        ABOX_XRAY_CFG="$clash_dir/no-live-xray-cfg.json"
         # M1: self-test must not do real network I/O. write_clash_yaml
         # probes the VPS country via a Cloudflare trace fetch; these
         # fixtures only check YAML structure, so fail the detection here
@@ -4085,13 +4092,14 @@ Authentication: ML-KEM-768, Post-Quantum
         grep -q 'name: "XHTTP"' "$clash_dir/A-Box-clash-new-all.yaml" && { echo 'FAIL: new ALL must not emit an XHTTP Clash node'; failures=$((failures + 1)); }
         grep -q 'name: "Vision"' "$clash_dir/A-Box-clash-new-all.yaml" || { echo 'FAIL: new ALL must still emit the Vision Clash node'; failures=$((failures + 1)); }
         [[ "$_new_all_yaml_err" != *'XHTTP'* ]] || { echo 'FAIL: new ALL Clash YAML must not warn about XHTTP'; failures=$((failures + 1)); }
-        # SELFTEST-ISOLATION (leftover 20261126): restore the four
+        # SELFTEST-ISOLATION (leftover 20261126): restore the five
         # live-read variables the block above redirected; later blocks
         # (W2/L2) save and restore their own overrides from these values.
         if (( _st_had_users_dir == 1 )); then ABOX_USERS_DIR="$_st_old_users_dir"; else unset ABOX_USERS_DIR; fi
         if (( _st_had_slot_cfg == 1 )); then XRAY_SLOT_CFG="$_st_old_slot_cfg"; else unset XRAY_SLOT_CFG; fi
         if (( _st_had_hy2_cfg == 1 )); then ABOX_HY2_CONFIG="$_st_old_hy2_cfg"; else unset ABOX_HY2_CONFIG; fi
         if (( _st_had_sb_cfg == 1 )); then ABOX_SB_CFG="$_st_old_sb_cfg"; else unset ABOX_SB_CFG; fi
+        if (( _st_had_xray_cfg == 1 )); then ABOX_XRAY_CFG="$_st_old_xray_cfg"; else unset ABOX_XRAY_CFG; fi
         if selftest_has python3; then
         python3 -I - "$clash_dir/A-Box-clash-escaped.yaml" <<'PY_SELFTEST_YAML' >/dev/null 2>&1 || { echo 'FAIL: Clash YAML secret escaping'; failures=$((failures + 1)); }
 import json, sys

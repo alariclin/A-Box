@@ -10332,7 +10332,7 @@ _ss_live_server_key_matches() {
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
             ;;
         shadowsocks)
-            probe=$(jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__") else "__ABOX_LEGACY__" end' "$cfg" 2>/dev/null) || return 0
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__") else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
             ;;
         *) return 0 ;;
     esac
@@ -10369,7 +10369,7 @@ _ss_live_clients_form() {
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
             ;;
         shadowsocks)
-            probe=$(jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__" else "__ABOX_LEGACY__" end' "$cfg" 2>/dev/null) || return 2
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__" else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
             ;;
         *) return 2 ;;
     esac
@@ -10402,7 +10402,7 @@ _ss_live_client_key() {
                 | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
             ;;
         shadowsocks)
-            key=$(jq -r --arg n "$name" '.users[]? | select(.name == $n) | .password // ""' "$cfg" 2>/dev/null | head -1 || true)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg n "$name" '.users[]? | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
             ;;
         *) return 2 ;;
     esac

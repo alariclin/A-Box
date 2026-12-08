@@ -5573,6 +5573,73 @@ EOF_W2F1
         fi
         XRAY_SLOT_CFG="$_w2_old_slot"; ABOX_DIR="$_w2_old_dir"; ABOX_ENV="$_w2_old_env"; ABOX_SB_CFG="$_w2_old_sb"; ABOX_HY2_CFG="$_w2_old_hy2"; XRAY_BIN="$_w2_old_xbin"; XRAY_CFG="$_w2_old_xcfg"
     }
+    # 8b. CONF-16/17/18/19 + HARD-09 (pass3-20261207): the xray
+    # expected-port set is ownership-scoped. A saved ENC port for a
+    # leg this mode never built (ghost), a sing-box standalone
+    # trojan/socks port recorded in the shared key, and main-stack
+    # ports on a singbox/hysteria CORE must not poison autorecover;
+    # a pre-ENC backup (G1-06) and a pre-Trojan backup must still be
+    # rejected; deleting an enc inbound clears its port and, with no
+    # leg left, the flag; a sing-box deploy must not steal the shared
+    # key from a live xray standalone.
+    {
+        local _p3d="$tmp/pass3" _p3_cov=0 _p3_env=''
+        local _p3_old_slot="${XRAY_SLOT_CFG:-}" _p3_old_dir="${ABOX_DIR:-}" _p3_old_env="${ABOX_ENV:-}" _p3_old_sb="${ABOX_SB_CFG:-}" _p3_old_hy2="${ABOX_HY2_CFG:-}" _p3_old_xcfg="${XRAY_CFG:-}"
+        mkdir -p "$_p3d/ddr" || { echo 'FAIL: pass3 test dir'; failures=$((failures + 1)); }
+        XRAY_SLOT_CFG="$_p3d/xray.json"; XRAY_CFG="$_p3d/xray.json"
+        ABOX_DIR="$_p3d/ddr"; ABOX_ENV="$_p3d/.env"; ABOX_SB_CFG="$_p3d/sb.json"; ABOX_HY2_CFG="$_p3d/hy2.yaml"
+        rm -f "$ABOX_SB_CFG" "$ABOX_HY2_CFG"
+        # S1 ghost xhttp-enc port on a VISION+ENC stack: no poison.
+        printf 'VLESS_PORT=443\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\nVLESS_ENC_XHTTP_PORT=41201\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443},{"tag":"vision-enc","protocol":"vless","port":41200}]}' > "$XRAY_CFG"
+        _xrc_config_has_expected_data_inbound "$XRAY_CFG" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 0 )) || { echo 'FAIL: CONF-16 ghost xhttp-enc port must not poison coverage'; failures=$((failures + 1)); }
+        # G1-06: pre-ENC config missing the built leg is rejected.
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$XRAY_CFG"
+        _xrc_config_has_expected_data_inbound "$XRAY_CFG" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 1 )) || { echo 'FAIL: G1-06 pre-ENC config must not count as covering'; failures=$((failures + 1)); }
+        # S4: deleting vision-enc, sync clears port + flag.
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: CONF-16 sync after enc delete'; failures=$((failures + 1)); }
+        _p3_env=$(sed -n 's/^VLESS_ENC_PORT=//p' "$ABOX_ENV" | head -n 1 | tr -d '"')
+        [[ -z "$_p3_env" ]] || { echo 'FAIL: CONF-16 sync must clear the deleted enc leg port'; failures=$((failures + 1)); }
+        _p3_env=$(sed -n 's/^VLESS_ENC=//p' "$ABOX_ENV" | head -n 1 | tr -d '"')
+        [[ "$_p3_env" == '0' ]] || { echo 'FAIL: CONF-16 sync must flip VLESS_ENC=0 when no enc leg remains'; failures=$((failures + 1)); }
+        # A1: sing-box trojan recorded in the shared key is not an
+        # xray expectation; anti-steal keeps a live xray trojan key.
+        printf 'CORE=xray\nVLESS_PORT=443\nTROJAN_PORT=8445\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$XRAY_CFG"
+        printf '{"inbounds":[{"tag":"trojan-landing","type":"trojan","listen_port":8445}]}' > "$ABOX_SB_CFG"
+        _xrc_config_has_expected_data_inbound "$XRAY_CFG" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 0 )) || { echo 'FAIL: CONF-17 sing-box trojan port must not poison xray coverage'; failures=$((failures + 1)); }
+        printf 'CORE=xray\nVLESS_PORT=443\nTROJAN_PORT=8444\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443},{"tag":"trojan-landing","protocol":"trojan","port":8444}]}' > "$XRAY_CFG"
+        env_set_trojan_port 8445 singbox >/dev/null 2>&1
+        _p3_env=$(sed -n 's/^TROJAN_PORT=//p' "$ABOX_ENV" | head -n 1 | tr -d "'\"")
+        [[ "$_p3_env" == '8444' ]] || { echo 'FAIL: CONF-17 sing-box deploy must not steal TROJAN_PORT from live xray trojan'; failures=$((failures + 1)); }
+        # B1: singbox main ports + ENC flag are not xray expectations;
+        # the xray standalone trojan still is.
+        printf 'CORE=singbox\nVLESS_PORT=443\nSS_PORT=8443\nTROJAN_PORT=8444\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"trojan-landing","protocol":"trojan","port":8444}]}' > "$XRAY_CFG"
+        printf '{"inbounds":[{"tag":"vision","type":"vless","listen_port":443},{"tag":"ss","type":"shadowsocks","listen_port":8443}]}' > "$ABOX_SB_CFG"
+        _xrc_config_has_expected_data_inbound "$XRAY_CFG" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 0 )) || { echo 'FAIL: CONF-17/18 singbox-main ports and ENC must not poison xray coverage'; failures=$((failures + 1)); }
+        printf '{"inbounds":[]}' > "$XRAY_CFG"
+        _xrc_config_has_expected_data_inbound "$XRAY_CFG" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 1 )) || { echo 'FAIL: CONF-17 xray standalone trojan must stay expected on singbox main'; failures=$((failures + 1)); }
+        # HARD-09: deep mkdir_private creates intermediates 700 and
+        # never re-modes an existing parent.
+        ( umask 022; mkdir_private "$_p3d/deep/a/b" ) >/dev/null 2>&1
+        [[ "$(stat -c %a "$_p3d/deep/a" 2>/dev/null || echo '')" == '700' ]] || { echo 'FAIL: HARD-09 mkdir_private intermediate must be 700 under umask 022'; failures=$((failures + 1)); }
+        mkdir -p "$_p3d/exist/x"; chmod 755 "$_p3d/exist/x"
+        ( umask 022; mkdir_private "$_p3d/exist/x/y" ) >/dev/null 2>&1
+        [[ "$(stat -c %a "$_p3d/exist/x" 2>/dev/null || echo '')" == '755' ]] || { echo 'FAIL: HARD-09 mkdir_private must not re-mode an existing parent'; failures=$((failures + 1)); }
+        XRAY_SLOT_CFG="$_p3_old_slot"; ABOX_DIR="$_p3_old_dir"; ABOX_ENV="$_p3_old_env"; ABOX_SB_CFG="$_p3_old_sb"; ABOX_HY2_CFG="$_p3_old_hy2"; XRAY_CFG="$_p3_old_xcfg"
+    }
+    # CONF-18 quick branch mirrors the normal ENC firewall allow
+    # (two allowPort sites in pre_install_setup: quick + normal);
+    # CONF-19 placeholder key goes through tprintf, never tr_msg.
+    g2_func_count pre_install_setup 'allowPort "$VLESS_ENC_PORT" tcp' 2 || { echo 'FAIL: CONF-18 pre_install_setup must allow the ENC port on quick and normal paths'; failures=$((failures + 1)); }
+    g2_func_contains deploy_official_hy2 'tprintf hy2hop_history_write_failed "$HY2_LISTEN"' || { echo 'FAIL: CONF-19 hy2hop failure must tprintf the listen identity'; failures=$((failures + 1)); }
     # 9. L2 (fix-leftover-20261126): generalize the W7-OBS-4 Hy2
     # non-port cleanup to SS_PASS / SOCKS_USER / SOCKS_PASS / UUID /
     # VLESS_SNI / VISION_SNI / XHTTP_SNI. verify4 saw SS_PASS survive

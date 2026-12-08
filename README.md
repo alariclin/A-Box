@@ -36,7 +36,7 @@ Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOC
 
 ## What it is
 
-A-Box is a single-file Bash script (`install.sh`, about 106,387 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2Ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
+A-Box is a single-file Bash script (`install.sh`, about 106,387 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
 
 ## Quick start
 
@@ -82,7 +82,7 @@ The Xray 3-in-1 combines Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) and H
 
 ### More protocols (menu 18)
 
-Standalone deployments, independent of the combined bundles above. Each one asks for a port, generates or accepts a password, verifies the configuration with the core before writing it, registers its share link under menu 12, and refreshes the Fail2Ban rules when it finishes. Where a protocol uses an SNI, deployment offers a choice: press Enter for automatic best-SNI selection or type a domain; the SNI of an already deployed node can be changed later in the toolbox (item 12).
+Standalone deployments, independent of the combined bundles above. Each one asks for a port, generates or accepts a password, verifies the configuration with the core before writing it, registers its share link under menu 12, and refreshes the Fail2ban rules when it finishes. Where a protocol uses an SNI, deployment offers a choice: press Enter for automatic best-SNI selection or type a domain; the SNI of an already deployed node can be changed later in the toolbox (item 12).
 
 | No. | Protocol | Notes |
 |---:|---|---|
@@ -98,7 +98,7 @@ Standalone deployments, independent of the combined bundles above. Each one asks
 
 ## Status panel
 
-The top of the menu shows a 16-cell status matrix (running / not started / fault) for Xray, sing-box, Hy2, Trojan, TUIC, AnyTLS, ShadowTLS, SOCKS5, WARP, Cloudflare, Fail2Ban, Wallos, Traffic, Docker, BBR and Firewall, followed by system, hardware and network lines. The network line identifies the egress IP's location and type (datacentre / residential / mobile, anycast or native). Deployed nodes are listed with their ports and SNI. A green cell means the service is running or listening; it is not an end-to-end connectivity test — verify with a client. The users section below lists, per node, the active users with their own traffic (shown in M/G units), quota and expiry when set; blocked or disabled users are not shown on the panel — they are managed in the toolbox (item 14).
+The top of the menu shows a 16-cell status matrix (running / not started / fault) for Xray, sing-box, Hy2, Trojan, TUIC, AnyTLS, ShadowTLS, SOCKS5, WARP, Cloudflare, Fail2ban, Wallos, Traffic, Docker, BBR and Firewall, followed by system, hardware and network lines. The network line identifies the egress IP's location and type (datacentre / residential / mobile, anycast or native). Deployed nodes are listed with their ports and SNI. A green cell means the service is running or listening; it is not an end-to-end connectivity test — verify with a client. The users section below lists, per node, the active users with their own traffic (shown in M/G units), quota and expiry when set; blocked or disabled users are not shown on the panel — they are managed in the toolbox (item 14).
 
 ## Toolbox (menu 11)
 
@@ -118,7 +118,7 @@ The test scripts (items 2–3) run the latest upstream version by default after 
 
 Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](https://github.com/alariclin/A-Check) project. The script runs only the pinned copy from the verified `test-tools-mirror` release: it must match the Ed25519-signed SHA256SUMS entry and pass structural checks (shebang, VERSION marker, size, py_compile) before it runs, and it is executed from the verified temporary file rather than the shared cache path (a verified copy is also installed under `/etc/ddr/tools`). If any check fails, nothing is executed — there is no live fetch from the A-Check repository and no fallback to a previously cached copy. It requires Python 3.8 or newer.
 
-**Multi-user management (toolbox item 14).** Every deployed node — combos and standalone protocols alike, on Xray, sing-box and the official Hysteria 2 — can carry multiple named users, each with an own credential and share link / QR code. Per user you can set a monthly traffic quota (GB), an expiry (in days) and an allowed time window. A background check runs every 5 minutes and enforces them: expired, over-quota or out-of-window users are revoked automatically (on Xray cores the revocation is hot, with no restart). Per-user traffic statistics and quota enforcement exist on the Xray family (StatsService); the official sing-box binary exposes no per-user statistics, so on sing-box only expiry and time-window rules apply. The official Hysteria 2 binary does provide a per-user Traffic Stats API, but this script does not currently consume any statistics source, so quotas do not take effect on Hysteria 2 either. All user links can be exported at once as subscription files.
+**Multi-user management (toolbox item 14).** Every deployed node — combos and standalone protocols alike, on Xray, sing-box and the official Hysteria 2 — can carry multiple named users, each with its own credential and share link / QR code. Per user you can set a monthly traffic quota (GB), an expiry (in days) and an allowed time window. A background check runs every 5 minutes and enforces them: expired, over-quota or out-of-window users are revoked automatically (on Xray cores the revocation is hot, with no restart). Per-user traffic statistics and quota enforcement exist on the Xray family (StatsService); the official sing-box binary exposes no per-user statistics, so on sing-box only expiry and time-window rules apply. The official Hysteria 2 binary does provide a per-user Traffic Stats API, but this script does not currently consume any statistics source, so quotas do not take effect on Hysteria 2 either. All user links can be exported at once as subscription files.
 
 **Multiple instances of one protocol.** When a standalone protocol already exists on a core, its deploy entry now offers "add another instance": the extra copy gets its own port, credentials and user list (tags suffixed -2, -3, ...) and is managed and deleted independently.
 
@@ -126,13 +126,15 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Client configurations.** Every deployment prints a share link and a QR code. Menu 12 re-displays all node parameters and links at any time — including the standalone protocols of menu 18 — and exports Clash / Mihomo YAML, sing-box JSON and v2rayN / v2rayNG configurations. Multiple UUIDs can be added or revoked server-side, with per-user export. Node names in exported files carry the core as a suffix where both cores offer the protocol — e.g. `Trojan-Reality-sing-box`, `Trojan-Reality-Xray`, `SOCKS5-Xray`, `SOCKS5-sing-box` — while single-core protocols keep the protocol name (`TUIC`, `AnyTLS-Reality`, `ShadowTLS`); share-link fragments are protocol-only for standalone nodes, and per-user combo links are `#<tag>-<user>`.
 
-**WARP & split routing.** One-click Cloudflare WARP egress as a native WireGuard outbound/endpoint, with streaming, CN-direct and global presets, plus custom domain routing rules and multi-host SOCKS5 outbounds.
+**VLESS native encryption (opt-in).** Xray's native VLESS encryption is available only as an explicit opt-in on separate inbounds; existing REALITY/TLS inbounds are not changed. Manage it with `--vless-enc enable|disable|status`. Only Xray clients can connect to these inbounds.
+
+**WARP & split routing.** One-click Cloudflare WARP egress as a native WireGuard outbound/endpoint, with streaming, CN-direct and global presets, plus custom domain routing rules and multi-host SOCKS5 outbounds. Anonymous WARP registration requires explicit enablement: interactive use asks for confirmation first, and automation must set `ABOX_WARP_ENABLE=1` (an existing persisted account needs no new consent).
 
 **DNS settings.** Automatic measurement picks the fastest resolver from live queries for plain DNS, DoT and DoH; there are also custom entries, Cloudflare / Quad9 presets, a rollback snapshot of the previous configuration, and a three-mode stack setting (IPv4 only / IPv6 only / dual stack). DoT applies through systemd-resolved; DoH runs through a local dnscrypt-proxy forwarder.
 
 **Wallos.** Optional self-hosted subscription tracker (Docker). At install time you choose how it is reached: public HTTPS with a Let's Encrypt IP certificate terminated by Caddy (auto-renewed; falls back to the next option on failure only with your confirmation), local-only access through an SSH tunnel, a Cloudflare Tunnel with your own domain, or plain public HTTP as a fallback. Includes status, database health checks and tar backups.
 
-**Active defense.** Fail2Ban is installed automatically when missing. Its jails cover SSH plus every public port found in the live Xray / sing-box configurations — not just the ports of the last deployment — with incremental ban times. Wallos gets its own jail on its login endpoint.
+**Active defense.** Fail2ban is installed automatically when missing. Its jails cover SSH plus every public port found in the live Xray / sing-box configurations — not just the ports of the last deployment — with incremental ban times. Wallos gets its own jail on its login endpoint.
 
 **Fast mode.** Setting `ABOX_FAST=1` skips repeated confirmation prompts during deployments.
 
@@ -155,6 +157,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 | `sudo bash A-Box.sh --status` | Show managed services and configuration status |
 | `sudo bash A-Box.sh --start` / `--stop` | Start or stop the managed services |
 | `sudo bash A-Box.sh --version` | Show the script build identifier |
+| `sudo bash A-Box.sh --vless-enc enable|disable|status` | Manage VLESS native encryption (separate opt-in inbounds, Xray clients only) |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | Export the backup recovery key |
 | `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | Convert a legacy backup to the current format |
 

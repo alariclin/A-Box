@@ -36,7 +36,7 @@
 
 ## 这是什么
 
-A-Box 是一个单文件 Bash 脚本（`install.sh`，约 106,387 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2Ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
+A-Box 是一个单文件 Bash 脚本（`install.sh`，约 106,387 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
 
 ## 快速开始
 
@@ -69,7 +69,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 4 | Hysteria 2（官方服务端） | 9 | Hysteria 2（sing-box） |
 | 5 | 全协议三合一（Xray+Hy2） | 10 | 全协议三合一（sing-box） |
 
-Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 与 Hysteria 2，不含 XHTTP。XHTTP 已移至菜单 18（更多协议）作为独立入口。 Shadowsocks-2022 部署（菜单 2/3/5/7/8/10）会询问使用原生 shadowsocks-rust 服务端还是核心内置实现，默认原生；sing-box 的 Hysteria 2 部署（菜单 9/10）同样询问官方 hysteria 服务端还是 sing-box 内置，默认原生。非交互部署取原生默认。
+Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 与 Hysteria 2，不含 XHTTP。XHTTP 在菜单 18 作为独立入口提供。Shadowsocks-2022 部署（菜单 2/3/5/7/8/10）会询问使用原生 shadowsocks-rust 服务端还是核心内置实现，默认原生；sing-box 的 Hysteria 2 部署（菜单 9/10）同样询问官方 hysteria 服务端还是 sing-box 内置，默认原生。非交互部署取原生默认。
 
 | 编号 | 工具与系统 | 编号 | 运维与策略 |
 |---:|---|---:|---|
@@ -82,7 +82,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 ### 更多协议（菜单 18）
 
-独立部署，与上面的组合部署互不影响。每个协议都会询问端口、生成或接受密码、写入前先用核心校验配置、把分享链接登记到菜单 12，并在结束时刷新 Fail2Ban 规则。涉及 SNI 的协议在部署时可选：回车自动优选，或手填域名；已部署节点的 SNI 可在工具箱 12 修改。
+独立部署，与上面的组合部署互不影响。每个协议都会询问端口、生成或接受密码、写入前先用核心校验配置、把分享链接登记到菜单 12，并在结束时刷新 Fail2ban 规则。涉及 SNI 的协议在部署时可选：回车自动优选，或手填域名；已部署节点的 SNI 可在工具箱 12 修改。
 
 | 编号 | 协议 | 说明 |
 |---:|---|---|
@@ -126,13 +126,15 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **客户端配置。** 每次部署都会打印分享链接和二维码。菜单 12 随时可重看全部节点参数与链接——包括菜单 18 的独立协议——并导出 Clash / Mihomo YAML、sing-box JSON 与 v2rayN / v2rayNG 配置。支持在服务端添加或吊销多个 UUID，并按用户分别导出。导出文件中的节点名在双核心都提供该协议时带核心后缀，例如 `Trojan-Reality-sing-box`、`Trojan-Reality-Xray`、`SOCKS5-Xray`、`SOCKS5-sing-box`，单核心协议保留协议名（`TUIC`、`AnyTLS-Reality`、`ShadowTLS`）；独立节点分享链接的片段为协议名，按用户组合链接为 `#<标签>-<用户>`。
 
-**WARP 与分流。** 一键把 Cloudflare WARP 作为原生 WireGuard 出站部署，带流媒体、CN 直连与全局三种预设，外加自定义域名分流规则和多主机 SOCKS5 出站。
+**VLESS 原生加密（opt-in）。** Xray 的 VLESS 原生加密仅作为显式 opt-in 提供，使用独立入站，不改动现有 REALITY/TLS 入站。用 `--vless-enc enable|disable|status` 管理。仅 Xray 客户端可连接此类入站。
+
+**WARP 与分流。** 一键把 Cloudflare WARP 作为原生 WireGuard 出站部署，带流媒体、CN 直连与全局三种预设，外加自定义域名分流规则和多主机 SOCKS5 出站。匿名 WARP 注册须显式启用：交互使用时先询问确认，自动化须设置 `ABOX_WARP_ENABLE=1`（已有持久化账号无需再次同意）。
 
 **DNS 设置。** 自动实测优选会用真实查询分别测出最快的明文 DNS、DoT 与 DoH；另有自定义填写、Cloudflare / Quad9 预置、改动前的配置快照回滚，以及三模式设置（仅 IPv4 / 仅 IPv6 / 双栈）。DoT 经 systemd-resolved 生效；DoH 经本地 dnscrypt-proxy 转发。
 
 **Wallos。** 可选的自托管订阅管理器（Docker）。安装时选择访问方式：公网 HTTPS（Caddy 终结 Let's Encrypt 的 IP 证书，自动续期；失败时经你确认才回退到下一种方式）、仅本机 + SSH 隧道、用自己域名的 Cloudflare 隧道，或公网明文 HTTP 容灾。带状态页、数据库健康检查与 tar 备份。
 
-**主动防御。** 系统没有 Fail2Ban 时自动安装。它的 jail 除 SSH 外，还覆盖从现行 Xray / sing-box 配置里收割到的全部公网端口——不只是最近一次部署的端口——封禁时长递增。Wallos 有盯住其登录入口的专属 jail。
+**主动防御。** 系统没有 Fail2ban 时自动安装。它的 jail 除 SSH 外，还覆盖从现行 Xray / sing-box 配置里收割到的全部公网端口——不只是最近一次部署的端口——封禁时长递增。Wallos 有盯住其登录入口的专属 jail。
 
 **快速模式。** 设置 `ABOX_FAST=1` 后，部署过程中的重复确认提示会被跳过。
 
@@ -155,6 +157,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | `sudo bash A-Box.sh --status` | 显示受管服务与配置状态 |
 | `sudo bash A-Box.sh --start` / `--stop` | 启动或停止受管服务 |
 | `sudo bash A-Box.sh --version` | 显示脚本构建标识 |
+| `sudo bash A-Box.sh --vless-enc enable|disable|status` | 管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | 导出备份恢复密钥 |
 | `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 把旧格式备份转换为现行格式 |
 

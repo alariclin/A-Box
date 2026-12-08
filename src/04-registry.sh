@@ -4020,6 +4020,7 @@ _preserve_sync_env_ports() {
             _proto='socks'
             [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
             _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
+            [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
             if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
                 _xrc_cfg_has_proto_port xray "$_proto" "$_cur"; then
                 continue

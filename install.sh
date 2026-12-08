@@ -21243,6 +21243,7 @@ _preserve_sync_env_ports() {
             _proto='socks'
             [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
             _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
+            [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
             if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
                 _xrc_cfg_has_proto_port xray "$_proto" "$_cur"; then
                 continue
@@ -31742,6 +31743,7 @@ env_set_trojan_port() { # $1=port $2=core (xray|singbox, optional)
     # the consumer that breaks when the key points elsewhere.
     if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
         _cur=$(_xrc_env_port_value "$_envf" TROJAN_PORT 2>/dev/null || true)
+        [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
         if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
             _xrc_cfg_has_proto_port xray trojan "$_cur"; then
             TROJAN_PORT="$_cur"
@@ -31776,6 +31778,7 @@ env_set_socks_port() { # $1=port $2=core (xray|singbox, optional)
     # CONF-17: same anti-steal as env_set_trojan_port.
     if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
         _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" SOCKS_PORT 2>/dev/null || true)
+        [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
         if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
             _xrc_cfg_has_proto_port xray socks "$_cur"; then
             SOCKS_PORT="$_cur"
@@ -32865,17 +32868,27 @@ _xrc_stop_xray() {
 # proven (absent, unreadable, unparseable -- callers fail closed and
 # keep the old expectation).
 _xrc_cfg_has_proto_port() { # $1=xray|sing-box $2=trojan|socks $3=port
-    local _core="$1" _proto="$2" _port="$3" _cfg='' _stripped='' _prog=''
-    [[ "$_port" =~ ^[0-9]+$ ]] || return 1
+    # Tri-state: rc 0 = proven owner, rc 1 = config read and parsed
+    # and does NOT serve it, rc 2 = unverifiable (missing, unreadable,
+    # unparseable, bad structure). Callers that EXCLUDE an expectation
+    # must require rc 1 from the other core: a corrupt xray config
+    # (exactly the autorecover case) is not proof xray dropped it.
+    local _core="$1" _proto="$2" _port="$3" _cfg='' _stripped='' _prog='' _ports=''
+    [[ "$_port" =~ ^[0-9]+$ && "${#_port}" -le 5 ]] || return 2
+    _port="$((10#$_port))"
     case "$_core" in
         xray) _cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}" ;;
         sing-box) _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
-        *) return 1 ;;
+        *) return 2 ;;
     esac
-    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
-    command -v jq >/dev/null 2>&1 || return 1
-    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
-    [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 2
+    command -v jq >/dev/null 2>&1 || return 2
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+    # Structure gate: a non-object document or non-array inbounds is
+    # damage, not ownership proof (jq .inbounds[]? would happily
+    # traverse an object's values).
+    printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || return 2
     if [[ "$_core" == 'xray' ]]; then
         _prog='.inbounds[]? | select(.protocol == $p) | .port // empty'
     elif [[ "$_proto" == 'trojan' ]]; then
@@ -32883,7 +32896,29 @@ _xrc_cfg_has_proto_port() { # $1=xray|sing-box $2=trojan|socks $3=port
     else
         _prog='.inbounds[]? | select(.type == "socks" or .type == "mixed") | .listen_port // empty'
     fi
-    printf '%s' "$_stripped" | jq -r --arg p "$_proto" "$_prog" 2>/dev/null | grep -qx "$_port"
+    _ports=$(printf '%s' "$_stripped" | jq -r --arg p "$_proto" "$_prog" 2>/dev/null) || return 2
+    if printf '%s\n' "$_ports" | grep -qx "$_port"; then
+        return 0
+    fi
+    return 1
+}
+
+# CONF-16 (GPT review): is this ENC leg live in the xray config right
+# now (exact tag + port)? An enc leg whose ordinary counterpart was
+# deleted is still a real listener and stays expected; a ghost leg
+# (saved port, never built / already deleted) is not live and stays
+# excluded. rc 0 = live, anything else = not proven live.
+_xrc_live_enc_leg() { # $1=tag $2=port
+    local _tag="$1" _port="$2" _cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}" _stripped='' _ports=''
+    [[ "$_port" =~ ^[0-9]+$ && "${#_port}" -le 5 ]] || return 1
+    _port="$((10#$_port))"
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
+    printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || return 1
+    _ports=$(printf '%s' "$_stripped" | jq -r --arg t "$_tag" '.inbounds[]? | select(.tag == $t) | .port // empty' 2>/dev/null) || return 1
+    printf '%s\n' "$_ports" | grep -qx "$_port"
 }
 
 # CONF-16/17/18 (20261207): the xray expected-port set, shared by the
@@ -32948,20 +32983,31 @@ _xrc_expected_ports() { # $1 = env file
         _val="$((10#$_val))"
         local _proto='socks'
         [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
-        if _xrc_cfg_has_proto_port sing-box "$_proto" "$_val" &&
-            ! _xrc_cfg_has_proto_port xray "$_proto" "$_val"; then
-            continue
+        local _sb_rc=0 _xr_rc=0
+        _xrc_cfg_has_proto_port sing-box "$_proto" "$_val" || _sb_rc=$?
+        if (( _sb_rc == 0 )); then
+            _xrc_cfg_has_proto_port xray "$_proto" "$_val" || _xr_rc=$?
+            # Exclude only on proven xray absence (rc 1); an
+            # unverifiable xray config keeps the expectation.
+            (( _xr_rc == 1 )) && continue
         fi
         printf '%s\n' "$_val"
     done
     if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
-        local _leg='' _ordinary=''
+        local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-            _ordinary='VLESS_PORT'
-            [[ "$_leg" == 'VLESS_ENC_XHTTP_PORT' ]] && _ordinary='XHTTP_PORT'
-            [[ -n "${_raw[$_ordinary]:-}" ]] || continue
+            _ordinary='VLESS_PORT'; _tag='vision-enc'
+            if [[ "$_leg" == 'VLESS_ENC_XHTTP_PORT' ]]; then
+                _ordinary='XHTTP_PORT'; _tag='xhttp-enc'
+            fi
             _val="${_raw[$_leg]:-}"
             [[ -n "$_val" ]] || continue
+            # Expected while the ordinary leg is recorded (G1-06) or
+            # while the enc leg itself is live (ordinary deleted
+            # first); a saved ghost port satisfies neither.
+            if [[ -z "${_raw[$_ordinary]:-}" ]] && ! _xrc_live_enc_leg "$_tag" "$_val"; then
+                continue
+            fi
             if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
                 printf '%s\n' "$((10#$_val))"
             else
@@ -56027,6 +56073,11 @@ sync_env_ports_after_removal() {
         # misread as "no live ports" and clear live .env ports.
         _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { _read_failed=1; continue; }
         [[ "$_stripped" =~ [^[:space:]] ]] || { _read_failed=1; continue; }
+        # GPT review: a non-object document or non-array inbounds is
+        # damage, not "no live ports" -- .inbounds[]? on 42 yields
+        # empty success and would clear live .env ports. Fail closed
+        # like a parse failure.
+        printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || { _read_failed=1; continue; }
         # Classify each live inbound by the protocol that owns its
         # .env var (protocol/type first, tag/flow second -- Q1-3/Q1-4,
         # finaldef-q1-20261130: tag-first misread an SS inbound tagged
@@ -56109,16 +56160,24 @@ sync_env_ports_after_removal() {
     if (( _read_failed == 1 )); then
         return 1
     fi
+    local _sync_core='' _sync_enc_flag=''
+    _sync_core=$(sed -n -e 's/^CORE=//p' -e 's/^export[[:space:]][[:space:]]*CORE=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    _sync_enc_flag=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
     for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         # CONF-16: ENC state is xray-only saved state. With no xray
         # config at all (core switched away, stack pruned) the saved
         # flag/ports are the auto-restore record for switching back;
         # a sing-box-side removal must not clear them. The _xrc
         # readers already ignore them while CORE is not xray.
-        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] && (( _xray_cfg_seen == 0 )); then
+        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] &&
+            { (( _xray_cfg_seen == 0 )) || [[ "$_sync_core" == 'singbox' || "$_sync_core" == 'hysteria' || "$_sync_enc_flag" == '0' ]]; }; then
+            # GPT review: on a non-xray main (xray config may still
+            # exist for standalone trojan/socks) or with ENC disabled,
+            # the saved flag/ports are the switch-back / re-enable
+            # record; an unrelated removal must not clear them.
             continue
         fi
-        val=$(sed -n "s/^${var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        val=$(sed -n -e "s/^${var}=//p" -e "s/^export[[:space:]][[:space:]]*${var}=//p" "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         [[ -n "$val" ]] || continue
         # W2-FAIL-1: each var is kept only by a live inbound of its
         # own protocol. A Hy2 listener on 443 must not keep
@@ -56194,7 +56253,7 @@ sync_env_ports_after_removal() {
             done
         fi
         (( _keep == 1 )) && continue
-        if ! sed -i "s/^${var}=.*/${var}=\"\"/" "$envf" 2>/dev/null; then
+        if ! sed -i -e "s/^${var}=.*/${var}=\"\"/" -e "s/^export[[:space:]][[:space:]]*${var}=.*/${var}=\"\"/" "$envf" 2>/dev/null; then
             _write_failed=1
             continue
         fi
@@ -56205,11 +56264,12 @@ sync_env_ports_after_removal() {
     # the flag to 0 (disable semantics; the keypair on disk is kept)
     # instead of leaving VLESS_ENC=1 to re-arm expectations against
     # saved ports. A surviving leg keeps flag and its port above.
-    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )); then
+    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )) &&
+        [[ "$_sync_core" != 'singbox' && "$_sync_core" != 'hysteria' ]]; then
         local _enc_cur=''
-        _enc_cur=$(sed -n 's/^VLESS_ENC=//p' "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _enc_cur=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         if [[ -n "$_enc_cur" && "$_enc_cur" != '0' ]]; then
-            if sed -i 's/^VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
+            if sed -i -e 's/^VLESS_ENC=.*/VLESS_ENC="0"/' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
                 VLESS_ENC=0
                 cleared+="VLESS_ENC "
             else
@@ -103837,6 +103897,27 @@ EOF_W2F1
         mkdir -p "$_p3d/exist/x"; chmod 755 "$_p3d/exist/x"
         ( umask 022; mkdir_private "$_p3d/exist/x/y" ) >/dev/null 2>&1
         [[ "$(stat -c %a "$_p3d/exist/x" 2>/dev/null || echo '')" == '755' ]] || { echo 'FAIL: HARD-09 mkdir_private must not re-mode an existing parent'; failures=$((failures + 1)); }
+        # GPT review: corrupt xray live config is not proof of
+        # absence -- the sb-owned shared port stays expected.
+        printf 'CORE=xray\nVLESS_PORT=443\nTROJAN_PORT=8445\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$_p3d/cand.json"
+        printf 'not json{' > "$XRAY_CFG"
+        printf '{"inbounds":[{"tag":"trojan-landing","type":"trojan","listen_port":8445}]}' > "$ABOX_SB_CFG"
+        _xrc_config_has_expected_data_inbound "$_p3d/cand.json" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 1 )) || { echo 'FAIL: GPT corrupt xray config must keep the shared-port expectation'; failures=$((failures + 1)); }
+        # GPT review: export-form ENC port clears on sync; saved ENC
+        # state survives sync on a singbox main.
+        printf 'VLESS_PORT=443\nXHTTP_PORT=2053\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\nexport VLESS_ENC_XHTTP_PORT=41201\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443},{"tag":"vision-enc","protocol":"vless","port":41200},{"tag":"xhttp","protocol":"vless","port":2053}]}' > "$XRAY_CFG"
+        rm -f "$ABOX_SB_CFG"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: GPT sync export-form enc'; failures=$((failures + 1)); }
+        grep -q '41201' "$ABOX_ENV" && { echo 'FAIL: GPT export-form enc port must clear on sync'; failures=$((failures + 1)); }
+        printf 'CORE=singbox\nTROJAN_PORT=8444\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"trojan-landing","protocol":"trojan","port":8444}]}' > "$XRAY_CFG"
+        printf '{"inbounds":[]}' > "$ABOX_SB_CFG"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: GPT sync singbox main'; failures=$((failures + 1)); }
+        _p3_env=$(sed -n 's/^VLESS_ENC_PORT=//p' "$ABOX_ENV" | head -n 1 | tr -d '"')
+        [[ "$_p3_env" == '41200' ]] || { echo 'FAIL: GPT saved ENC port must survive sync on singbox main'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_p3_old_slot"; ABOX_DIR="$_p3_old_dir"; ABOX_ENV="$_p3_old_env"; ABOX_SB_CFG="$_p3_old_sb"; ABOX_HY2_CFG="$_p3_old_hy2"; XRAY_CFG="$_p3_old_xcfg"
     }
     # CONF-18 quick branch mirrors the normal ENC firewall allow

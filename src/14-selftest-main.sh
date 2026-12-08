@@ -5633,6 +5633,27 @@ EOF_W2F1
         mkdir -p "$_p3d/exist/x"; chmod 755 "$_p3d/exist/x"
         ( umask 022; mkdir_private "$_p3d/exist/x/y" ) >/dev/null 2>&1
         [[ "$(stat -c %a "$_p3d/exist/x" 2>/dev/null || echo '')" == '755' ]] || { echo 'FAIL: HARD-09 mkdir_private must not re-mode an existing parent'; failures=$((failures + 1)); }
+        # GPT review: corrupt xray live config is not proof of
+        # absence -- the sb-owned shared port stays expected.
+        printf 'CORE=xray\nVLESS_PORT=443\nTROJAN_PORT=8445\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443}]}' > "$_p3d/cand.json"
+        printf 'not json{' > "$XRAY_CFG"
+        printf '{"inbounds":[{"tag":"trojan-landing","type":"trojan","listen_port":8445}]}' > "$ABOX_SB_CFG"
+        _xrc_config_has_expected_data_inbound "$_p3d/cand.json" 2>/dev/null; _p3_cov=$?
+        (( _p3_cov == 1 )) || { echo 'FAIL: GPT corrupt xray config must keep the shared-port expectation'; failures=$((failures + 1)); }
+        # GPT review: export-form ENC port clears on sync; saved ENC
+        # state survives sync on a singbox main.
+        printf 'VLESS_PORT=443\nXHTTP_PORT=2053\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\nexport VLESS_ENC_XHTTP_PORT=41201\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"vision","protocol":"vless","port":443},{"tag":"vision-enc","protocol":"vless","port":41200},{"tag":"xhttp","protocol":"vless","port":2053}]}' > "$XRAY_CFG"
+        rm -f "$ABOX_SB_CFG"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: GPT sync export-form enc'; failures=$((failures + 1)); }
+        grep -q '41201' "$ABOX_ENV" && { echo 'FAIL: GPT export-form enc port must clear on sync'; failures=$((failures + 1)); }
+        printf 'CORE=singbox\nTROJAN_PORT=8444\nVLESS_ENC=1\nVLESS_ENC_PORT=41200\n' > "$ABOX_ENV"
+        printf '{"inbounds":[{"tag":"trojan-landing","protocol":"trojan","port":8444}]}' > "$XRAY_CFG"
+        printf '{"inbounds":[]}' > "$ABOX_SB_CFG"
+        sync_env_ports_after_removal >/dev/null 2>&1 || { echo 'FAIL: GPT sync singbox main'; failures=$((failures + 1)); }
+        _p3_env=$(sed -n 's/^VLESS_ENC_PORT=//p' "$ABOX_ENV" | head -n 1 | tr -d '"')
+        [[ "$_p3_env" == '41200' ]] || { echo 'FAIL: GPT saved ENC port must survive sync on singbox main'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_p3_old_slot"; ABOX_DIR="$_p3_old_dir"; ABOX_ENV="$_p3_old_env"; ABOX_SB_CFG="$_p3_old_sb"; ABOX_HY2_CFG="$_p3_old_hy2"; XRAY_CFG="$_p3_old_xcfg"
     }
     # CONF-18 quick branch mirrors the normal ENC firewall allow

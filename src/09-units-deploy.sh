@@ -2357,6 +2357,11 @@ sync_env_ports_after_removal() {
         # misread as "no live ports" and clear live .env ports.
         _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { _read_failed=1; continue; }
         [[ "$_stripped" =~ [^[:space:]] ]] || { _read_failed=1; continue; }
+        # GPT review: a non-object document or non-array inbounds is
+        # damage, not "no live ports" -- .inbounds[]? on 42 yields
+        # empty success and would clear live .env ports. Fail closed
+        # like a parse failure.
+        printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || { _read_failed=1; continue; }
         # Classify each live inbound by the protocol that owns its
         # .env var (protocol/type first, tag/flow second -- Q1-3/Q1-4,
         # finaldef-q1-20261130: tag-first misread an SS inbound tagged
@@ -2439,16 +2444,24 @@ sync_env_ports_after_removal() {
     if (( _read_failed == 1 )); then
         return 1
     fi
+    local _sync_core='' _sync_enc_flag=''
+    _sync_core=$(sed -n -e 's/^CORE=//p' -e 's/^export[[:space:]][[:space:]]*CORE=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+    _sync_enc_flag=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
     for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         # CONF-16: ENC state is xray-only saved state. With no xray
         # config at all (core switched away, stack pruned) the saved
         # flag/ports are the auto-restore record for switching back;
         # a sing-box-side removal must not clear them. The _xrc
         # readers already ignore them while CORE is not xray.
-        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] && (( _xray_cfg_seen == 0 )); then
+        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] &&
+            { (( _xray_cfg_seen == 0 )) || [[ "$_sync_core" == 'singbox' || "$_sync_core" == 'hysteria' || "$_sync_enc_flag" == '0' ]]; }; then
+            # GPT review: on a non-xray main (xray config may still
+            # exist for standalone trojan/socks) or with ENC disabled,
+            # the saved flag/ports are the switch-back / re-enable
+            # record; an unrelated removal must not clear them.
             continue
         fi
-        val=$(sed -n "s/^${var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        val=$(sed -n -e "s/^${var}=//p" -e "s/^export[[:space:]][[:space:]]*${var}=//p" "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         [[ -n "$val" ]] || continue
         # W2-FAIL-1: each var is kept only by a live inbound of its
         # own protocol. A Hy2 listener on 443 must not keep
@@ -2524,7 +2537,7 @@ sync_env_ports_after_removal() {
             done
         fi
         (( _keep == 1 )) && continue
-        if ! sed -i "s/^${var}=.*/${var}=\"\"/" "$envf" 2>/dev/null; then
+        if ! sed -i -e "s/^${var}=.*/${var}=\"\"/" -e "s/^export[[:space:]][[:space:]]*${var}=.*/${var}=\"\"/" "$envf" 2>/dev/null; then
             _write_failed=1
             continue
         fi
@@ -2535,11 +2548,12 @@ sync_env_ports_after_removal() {
     # the flag to 0 (disable semantics; the keypair on disk is kept)
     # instead of leaving VLESS_ENC=1 to re-arm expectations against
     # saved ports. A surviving leg keeps flag and its port above.
-    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )); then
+    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )) &&
+        [[ "$_sync_core" != 'singbox' && "$_sync_core" != 'hysteria' ]]; then
         local _enc_cur=''
-        _enc_cur=$(sed -n 's/^VLESS_ENC=//p' "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        _enc_cur=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         if [[ -n "$_enc_cur" && "$_enc_cur" != '0' ]]; then
-            if sed -i 's/^VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
+            if sed -i -e 's/^VLESS_ENC=.*/VLESS_ENC="0"/' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
                 VLESS_ENC=0
                 cleared+="VLESS_ENC "
             else

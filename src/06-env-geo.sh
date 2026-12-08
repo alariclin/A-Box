@@ -260,6 +260,7 @@ env_set_trojan_port() { # $1=port $2=core (xray|singbox, optional)
     # the consumer that breaks when the key points elsewhere.
     if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
         _cur=$(_xrc_env_port_value "$_envf" TROJAN_PORT 2>/dev/null || true)
+        [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
         if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
             _xrc_cfg_has_proto_port xray trojan "$_cur"; then
             TROJAN_PORT="$_cur"
@@ -294,6 +295,7 @@ env_set_socks_port() { # $1=port $2=core (xray|singbox, optional)
     # CONF-17: same anti-steal as env_set_trojan_port.
     if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
         _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" SOCKS_PORT 2>/dev/null || true)
+        [[ "$_cur" =~ ^[0-9]+$ && "${#_cur}" -le 5 ]] && _cur="$((10#$_cur))"
         if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
             _xrc_cfg_has_proto_port xray socks "$_cur"; then
             SOCKS_PORT="$_cur"
@@ -1383,17 +1385,27 @@ _xrc_stop_xray() {
 # proven (absent, unreadable, unparseable -- callers fail closed and
 # keep the old expectation).
 _xrc_cfg_has_proto_port() { # $1=xray|sing-box $2=trojan|socks $3=port
-    local _core="$1" _proto="$2" _port="$3" _cfg='' _stripped='' _prog=''
-    [[ "$_port" =~ ^[0-9]+$ ]] || return 1
+    # Tri-state: rc 0 = proven owner, rc 1 = config read and parsed
+    # and does NOT serve it, rc 2 = unverifiable (missing, unreadable,
+    # unparseable, bad structure). Callers that EXCLUDE an expectation
+    # must require rc 1 from the other core: a corrupt xray config
+    # (exactly the autorecover case) is not proof xray dropped it.
+    local _core="$1" _proto="$2" _port="$3" _cfg='' _stripped='' _prog='' _ports=''
+    [[ "$_port" =~ ^[0-9]+$ && "${#_port}" -le 5 ]] || return 2
+    _port="$((10#$_port))"
     case "$_core" in
         xray) _cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}" ;;
         sing-box) _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
-        *) return 1 ;;
+        *) return 2 ;;
     esac
-    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
-    command -v jq >/dev/null 2>&1 || return 1
-    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
-    [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 2
+    command -v jq >/dev/null 2>&1 || return 2
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 2
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 2
+    # Structure gate: a non-object document or non-array inbounds is
+    # damage, not ownership proof (jq .inbounds[]? would happily
+    # traverse an object's values).
+    printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || return 2
     if [[ "$_core" == 'xray' ]]; then
         _prog='.inbounds[]? | select(.protocol == $p) | .port // empty'
     elif [[ "$_proto" == 'trojan' ]]; then
@@ -1401,7 +1413,29 @@ _xrc_cfg_has_proto_port() { # $1=xray|sing-box $2=trojan|socks $3=port
     else
         _prog='.inbounds[]? | select(.type == "socks" or .type == "mixed") | .listen_port // empty'
     fi
-    printf '%s' "$_stripped" | jq -r --arg p "$_proto" "$_prog" 2>/dev/null | grep -qx "$_port"
+    _ports=$(printf '%s' "$_stripped" | jq -r --arg p "$_proto" "$_prog" 2>/dev/null) || return 2
+    if printf '%s\n' "$_ports" | grep -qx "$_port"; then
+        return 0
+    fi
+    return 1
+}
+
+# CONF-16 (GPT review): is this ENC leg live in the xray config right
+# now (exact tag + port)? An enc leg whose ordinary counterpart was
+# deleted is still a real listener and stays expected; a ghost leg
+# (saved port, never built / already deleted) is not live and stays
+# excluded. rc 0 = live, anything else = not proven live.
+_xrc_live_enc_leg() { # $1=tag $2=port
+    local _tag="$1" _port="$2" _cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}" _stripped='' _ports=''
+    [[ "$_port" =~ ^[0-9]+$ && "${#_port}" -le 5 ]] || return 1
+    _port="$((10#$_port))"
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
+    printf '%s' "$_stripped" | jq -e 'type == "object" and ((has("inbounds") | not) or (.inbounds | type == "array"))' >/dev/null 2>&1 || return 1
+    _ports=$(printf '%s' "$_stripped" | jq -r --arg t "$_tag" '.inbounds[]? | select(.tag == $t) | .port // empty' 2>/dev/null) || return 1
+    printf '%s\n' "$_ports" | grep -qx "$_port"
 }
 
 # CONF-16/17/18 (20261207): the xray expected-port set, shared by the
@@ -1466,20 +1500,31 @@ _xrc_expected_ports() { # $1 = env file
         _val="$((10#$_val))"
         local _proto='socks'
         [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
-        if _xrc_cfg_has_proto_port sing-box "$_proto" "$_val" &&
-            ! _xrc_cfg_has_proto_port xray "$_proto" "$_val"; then
-            continue
+        local _sb_rc=0 _xr_rc=0
+        _xrc_cfg_has_proto_port sing-box "$_proto" "$_val" || _sb_rc=$?
+        if (( _sb_rc == 0 )); then
+            _xrc_cfg_has_proto_port xray "$_proto" "$_val" || _xr_rc=$?
+            # Exclude only on proven xray absence (rc 1); an
+            # unverifiable xray config keeps the expectation.
+            (( _xr_rc == 1 )) && continue
         fi
         printf '%s\n' "$_val"
     done
     if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
-        local _leg='' _ordinary=''
+        local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-            _ordinary='VLESS_PORT'
-            [[ "$_leg" == 'VLESS_ENC_XHTTP_PORT' ]] && _ordinary='XHTTP_PORT'
-            [[ -n "${_raw[$_ordinary]:-}" ]] || continue
+            _ordinary='VLESS_PORT'; _tag='vision-enc'
+            if [[ "$_leg" == 'VLESS_ENC_XHTTP_PORT' ]]; then
+                _ordinary='XHTTP_PORT'; _tag='xhttp-enc'
+            fi
             _val="${_raw[$_leg]:-}"
             [[ -n "$_val" ]] || continue
+            # Expected while the ordinary leg is recorded (G1-06) or
+            # while the enc leg itself is live (ordinary deleted
+            # first); a saved ghost port satisfies neither.
+            if [[ -z "${_raw[$_ordinary]:-}" ]] && ! _xrc_live_enc_leg "$_tag" "$_val"; then
+                continue
+            fi
             if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
                 printf '%s\n' "$((10#$_val))"
             else

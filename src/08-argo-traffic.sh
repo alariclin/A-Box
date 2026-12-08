@@ -4750,7 +4750,7 @@ EOF_SVC
     # Record the SOCKS5 port in .env (trojan precedent) so the
     # self-heal coverage gate expects it; best-effort, the deploy
     # already committed.
-    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
+    env_set_socks_port "$port" xray || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true

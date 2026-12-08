@@ -497,7 +497,11 @@ mkdir_private() {
     if [[ -L "$_d" ]]; then return 1; fi
     if [[ -d "$_d" ]]; then return 0; fi
     if [[ -e "$_d" ]]; then return 1; fi
-    mkdir -p -m 700 "$_d"
+    # HARD-09: -m applies only to the leaf; intermediate dirs follow
+    # umask (755 at 022, 777 at 000). A 077 subshell makes every
+    # directory this call creates 700, while pre-existing parents
+    # keep their mode (the contract above).
+    ( umask 077; mkdir -p -m 700 "$_d" )
 }
 
 users_reg_write_path() {

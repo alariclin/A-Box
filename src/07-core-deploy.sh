@@ -434,6 +434,13 @@ pre_install_setup() {
         msg "${GREEN}$(tprintf pi_oneclick_defaults "$VLESS_PORT" "$VISION_SNI")${NC}"
         check_selected_ports_free
         allowPort "$VLESS_PORT" tcp
+        # CONF-18: mirror the normal branch's ENC allow. Quick deploy
+        # builds vision-enc when ENC is on (deploy_xray picked the
+        # port before pre_install_setup), so its port must be opened
+        # here too; sing-box quick never builds an ENC inbound.
+        if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' && -n "${VLESS_ENC_PORT:-}" ]]; then
+            allowPort "$VLESS_ENC_PORT" tcp
+        fi
         save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
         return 0
     fi
@@ -3678,7 +3685,7 @@ EOF_SVC
     # (GPT Q8 / defect 1). Outside the IS_SILENT gate, like the hop
     # check above, so SILENT sub-deploys record exactly like NORMAL.
     if [[ "${HY2_HOP:-false}" == true && "${HY2_HOP_IMPL:-none}" == official ]]; then
-        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tr_msg hy2hop_history_write_failed)"
+        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tprintf hy2hop_history_write_failed "$HY2_LISTEN")"
     fi
     setup_active_defense
     setup_health_monitor
@@ -6826,7 +6833,7 @@ EOF_SVC
     # Record the SOCKS5 port in .env, same as the Xray standalone
     # deployer (trojan precedent, both cores); best-effort, the
     # deploy already committed.
-    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
+    env_set_socks_port "$port" singbox || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -7573,7 +7580,7 @@ deploy_xray_trojan_landing() {
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
-    env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    env_set_trojan_port "$port" xray || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
@@ -7856,7 +7863,7 @@ EOF_SVC
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
-    env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    env_set_trojan_port "$port" singbox || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
     # O6 (final round): adopt this standalone node into users.d
     # before the snapshot + subscription refresh below (same
     # D1/S2-NEW-03 pattern as the combo deployers): the export

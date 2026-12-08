@@ -386,9 +386,9 @@ users_normalize_all_default_names() {
 users_cfg_of() {
     case "$1" in
         xray) printf '%s' "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" ;;
-        sing-box) printf '%s' '/etc/sing-box/config.json' ;;
+        sing-box) printf '%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
         hy2) printf '%s' '/etc/hysteria/config.yaml' ;;
-        shadowsocks) printf '%s' '/etc/shadowsocks/config.json' ;;
+        shadowsocks) printf '%s' "${ABOX_SS_CFG:-/etc/shadowsocks/config.json}" ;;
         *) return 1 ;;
     esac
 }
@@ -2707,7 +2707,7 @@ _users_live_inbound_exists() {
         return 0
     fi
     if [[ "$_core" == shadowsocks ]]; then
-        _cfg='/etc/shadowsocks/config.json'
+        _cfg="${ABOX_SS_CFG:-/etc/shadowsocks/config.json}"
         [[ -L "$_cfg" ]] && return 2
         [[ -e "$_cfg" ]] || return 1
         [[ -f "$_cfg" && -s "$_cfg" ]] || return 2
@@ -2788,7 +2788,16 @@ users_link() {
         if [[ "$_live_rc" == 1 ]]; then return 1; fi
     fi
     # Combo inbounds (either core) build from .env + live config values.
-    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
+    # S1 F1/F3/F4: native SS (shadowsocks/ss) and the ShadowTLS inner
+    # registry (sing-box/shadowtls-ss) have no standalone .link file of
+    # their own stem, so the registered-link path below always failed
+    # and subscription export skipped them (zero-link export cleared
+    # the old subscription). Build both from the live config instead,
+    # like the combo tags; ShadowTLS then also carries the CURRENT
+    # handshake SNI, never the stale standalone link's.
+    if { [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; } \
+        || [[ "$core" == 'shadowsocks' && "$tag" == 'ss' ]] \
+        || { [[ "$core" == 'sing-box' ]] && [[ "$tag" =~ ^shadowtls(-in-[0-9]+)?-ss$ ]]; }; then
         users_link_combo "$core" "$tag" "$name" "$secret" "$ssecret" "$proto" "$enabled_count"
         return $?
     fi
@@ -2992,14 +3001,41 @@ users_link_combo() {
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
 
         ss)
-            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
-            method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            if [[ "$core" == 'shadowsocks' ]]; then
+                # Native ssserver config is flat (no .inbounds).
+                port=$(printf '%s' "$_jq_stripped" | jq -r '.server_port // ""' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r '.method // ""' 2>/dev/null | head -1)
+            else
+                port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            fi
             [[ -n "$method" ]] || method='2022-blake3-aes-128-gcm'
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
                 "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        shadowtls-ss|shadowtls-in-*-ss)
+            # S1 F3: build from the live outer+inner inbounds (same
+            # encoding as rebuild_standalone_links / deploy), so a
+            # handshake SNI changed after deploy is reflected at once
+            # instead of serving the stale standalone link.
+            local _st_outer='shadowtls-in' _st_pass='' _st_sni='' _st_method='' _st_eff='' _st_ub='' _st_pb='' _st_json=''
+            [[ "$tag" == 'shadowtls-ss' ]] || _st_outer="${tag%-ss}"
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.listen_port // "")' 2>/dev/null | head -1)
+            _st_pass=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.users[0].password // "")' 2>/dev/null | head -1)
+            _st_sni=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.handshake.server // "")' 2>/dev/null | head -1)
+            _st_method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // "")' 2>/dev/null | head -1)
+            [[ "$port" =~ ^[0-9]+$ && -n "$_st_pass" && -n "$_st_sni" ]] || return 1
+            [[ -n "$_st_method" ]] || _st_method='2022-blake3-aes-128-gcm'
+            if [[ -n "$ssecret" ]]; then _st_eff="${ssecret}:${secret}"; else _st_eff="$secret"; fi
+            _st_ub=$(set -o pipefail; printf '%s' "${_st_method}:${_st_eff}@$(uri_host "$ip"):${port}" | base64 | tr -d '\n\r') || _st_ub=''
+            _st_json=$(jq -cn --arg h "$_st_sni" --rawfile p <(printf '%s' "$_st_pass") '{version:"3", host:$h, password:$p}' 2>/dev/null) || _st_json=''
+            if [[ -n "$_st_json" ]]; then
+                _st_pb=$(set -o pipefail; printf '%s' "$_st_json" | base64 | tr -d '\n\r') || _st_pb=''
+            fi
+            [[ -n "$_st_ub" && -n "$_st_pb" ]] || return 1
+            printf 'ss://%s?shadow-tls=%s#%s-%s' "$_st_ub" "$_st_pb" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -3118,6 +3154,24 @@ users_link_combo() {
 # S2-NEW-03 follow-up: also called after a committed registry change
 # (users_apply_reg) and on a manual menu-12 reprint (view_config,
 # CALLER != deploy); the "after_deploy" name is historical.
+# F_IP derivation for rebuild_standalone_links callers outside
+# view_config (see refresh_subscription_after_deploy for the chain
+# rationale). Prints the bracketed-or-empty F_IP.
+_standalone_rebuild_fip() {
+    local _fip="${LINK_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip="${GLOBAL_PUBLIC_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    if [[ -z "$_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        _fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
+    fi
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ "$_fip" =~ : ]] && _fip="[$_fip]"
+    printf '%s' "$_fip"
+}
+
 refresh_subscription_after_deploy() {
     local _n
     # S2-NEW-12: the deploy-time export used to run before any
@@ -3144,23 +3198,8 @@ refresh_subscription_after_deploy() {
     # here: it clears every deploy variable on entry and wipes them
     # again on any validation failure), then the public-IP cache.
     # 'N/A' is treated as empty, like the view_config gate.
-    local _s2n12_fip="${LINK_IP:-}"
-    # 06a1-M3: normalize 'N/A' to empty at EACH step, not only at
-    # the end of the chain. 'N/A' is non-empty, so it used to block
-    # every later fallback (GLOBAL_PUBLIC_IP, .env, cache) and the
-    # final F_IP came out empty, even though the comment calls
-    # 'N/A' empty "like the view_config gate".
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip="${GLOBAL_PUBLIC_IP:-}"
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    if [[ -z "$_s2n12_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
-        _s2n12_fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
-    fi
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip=$(read_cached_public_ip 2>/dev/null || true)
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ "$_s2n12_fip" =~ : ]] && _s2n12_fip="[$_s2n12_fip]"
-    local F_IP="$_s2n12_fip"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
     rebuild_standalone_links || true
     _n=$(users_export_all || true)
     if [[ -n "$_n" ]]; then
@@ -3175,6 +3214,24 @@ refresh_subscription_after_deploy() {
 # file formats the legacy exporter produced.
 users_export_all() {
     local dir='' out='' count=0 reg='' core='' tag='' failed=0 skipped=0 seen=0
+    # S1 F3: a direct export (toolbox 14 E) used to read standalone
+    # .link files as-is; a handshake SNI changed after deploy left
+    # shadowtls.link stale and clients failed. Rebuild from the live
+    # configs first (best-effort, same as the deploy-time refresh).
+    # Capture export dirs BEFORE the rebuild: rebuild paths load
+    # .env, which clears SUBSCRIBE_DIR/ABOX_USERS_DIR shell vars, and
+    # the export would then fall back to the live tree.
+    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
+    local _users_dir="${ABOX_USERS_DIR:-$USERS_DIR}"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
+    # Only when the link dir already exists: with no standalone links
+    # there is nothing stale to refresh, and export must not create
+    # live state (self-test O6 exports against a fixture registry
+    # while ABOX_DIR still points at the live tree).
+    if [[ -d "${ABOX_DIR:-/etc/ddr}/standalone-links.d" ]]; then
+        rebuild_standalone_links || true
+    fi
     # ENC registries (vision-enc/xhttp-enc) are deliberately retained
     # while VLESS_ENC is disabled, so re-enable restores the same
     # users/links; their inbound is gone by design and users_link
@@ -3195,12 +3252,11 @@ users_export_all() {
     if [[ -z "$_enc_flag" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && declare -F _xrc_env_port_value >/dev/null 2>&1; then
         _enc_flag=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC 2>/dev/null || true)
     fi
-    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
     mkdir -p "$dir" 2>/dev/null || return 1
     chmod 700 "$dir" 2>/dev/null || true
     local tmp=''
     tmp=$(umask 077; mktemp "$dir/.uri-list.XXXXXX") || return 1
-    for reg in "${ABOX_USERS_DIR:-$USERS_DIR}"/*.json; do
+    for reg in "$_users_dir"/*.json; do
         [[ -f "$reg" ]] || continue
         seen=1
         core=$(jq -r '.core // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: core unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }

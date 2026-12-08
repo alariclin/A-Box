@@ -5923,6 +5923,53 @@ EOF_L2
         CORE="$_nc_old_core"; SS_IMPL="$_nc_old_ss"; HY2_IMPL="$_nc_old_hy2"; SS_ARCH="$_nc_old_arch"; release="$_nc_old_rel"
     }
 
+    # S1 findings (2026-12-08): F1 native SS link must enter the
+    # subscription, F3 ShadowTLS link must carry the live handshake
+    # SNI (not the stale standalone link), F4 export must not skip
+    # shadowsocks/ss or sing-box/shadowtls-ss, F2 mirror resolution
+    # must fall back to the pinned mirror version when CORE-VERSIONS
+    # has no line for the core yet (ss-rust) and upstream API is down.
+    {
+        local _s1_d="$tmp/s1-links" _s1_link='' _s1_host='' _s1_n=''
+        mkdir -p "$_s1_d/users" "$_s1_d/sub" "$_s1_d/ddr/standalone-links.d"
+        printf "CORE='shadowsocks'\nMODE='SS'\nSS_IMPL='native'\nSS_PORT='8443'\nLINK_IP='203.0.113.10'\n" > "$_s1_d/.env"
+        printf '%s' '{"server":"::","server_port":8443,"password":"c2VydmVyc2VjcmV0MTIzNA==","method":"2022-blake3-aes-128-gcm","mode":"tcp_and_udp"}' > "$_s1_d/ss.json"
+        printf '%s' '{"inbounds":[{"type":"shadowtls","tag":"shadowtls-in","listen":"::","listen_port":10443,"version":3,"users":[{"password":"outerpass"}],"handshake":{"server":"www.sydney.edu.au","server_port":443},"detour":"shadowtls-ss"},{"type":"shadowsocks","tag":"shadowtls-ss","listen":"127.0.0.1","method":"2022-blake3-aes-128-gcm","password":"aW5uZXJzZWNyZXQxMjM0"}]}' > "$_s1_d/sb.json"
+        printf '%s' '{"core":"shadowsocks","tag":"ss","protocol":"shadowsocks","server_secret":"","users":[{"name":"main","secret":"c2VydmVyc2VjcmV0MTIzNA=="}]}' > "$_s1_d/users/shadowsocks__ss.json"
+        printf '%s' '{"core":"sing-box","tag":"shadowtls-ss","protocol":"shadowsocks","server_secret":"","users":[{"name":"main","secret":"aW5uZXJzZWNyZXQxMjM0"}]}' > "$_s1_d/users/sing-box__shadowtls-ss.json"
+        _s1_link=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_link shadowsocks ss main 2>/dev/null) || _s1_link=''
+        [[ "$_s1_link" == ss://*':8443#ss-main' ]] || { echo 'FAIL: S1 F1 native SS users_link must build ss://...:8443#ss-main'; failures=$((failures + 1)); }
+        _s1_link=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_link sing-box shadowtls-ss main 2>/dev/null) || _s1_link=''
+        _s1_host=$(printf '%s' "${_s1_link##*shadow-tls=}" | cut -d'#' -f1 | base64 -d 2>/dev/null | jq -r '.host // ""' 2>/dev/null)
+        [[ "$_s1_link" == ss://*'?shadow-tls='* && "$_s1_host" == 'www.sydney.edu.au' ]] || { echo 'FAIL: S1 F3 ShadowTLS users_link must carry the live handshake SNI'; failures=$((failures + 1)); }
+        _s1_n=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" SUBSCRIBE_DIR="$_s1_d/sub" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_export_all 2>"$_s1_d/err") || _s1_n=''
+        [[ "$_s1_n" == '2' ]] || { echo 'FAIL: S1 F4 export must export native SS + ShadowTLS (2 links)'; failures=$((failures + 1)); }
+        ! grep -q 'link build failed' "$_s1_d/err" || { echo 'FAIL: S1 F4 export must not skip shadowsocks/ss or shadowtls-ss'; failures=$((failures + 1)); }
+        grep -q ':8443#ss-main' "$_s1_d/sub/uri-list.txt" || { echo 'FAIL: S1 F1 uri-list.txt must hold the native SS link'; failures=$((failures + 1)); }
+        [[ -s "$_s1_d/sub/subscription.base64" ]] || { echo 'FAIL: S1 F1 subscription.base64 must be written'; failures=$((failures + 1)); }
+        mkdir -p "$_s1_d/mirror"
+        printf 'updated_at_utc=%s\nXray=v26.11.9\nsing-box=v1.14.8\nHysteria=app/v2.14.0\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_s1_d/mirror/CORE-VERSIONS"
+        ( cd "$_s1_d/mirror" && sha256sum CORE-VERSIONS > SHA256SUMS )
+        _s1_link=$(
+            ABOX_CORE_MIRROR_BASE='https://mirror.example.invalid/core-binaries'
+            ABOX_SIGNING_ENFORCE=0
+            _s1_mirror="$_s1_d/mirror"
+            curl() {
+                local _out='' _url='' _prev='' _a=''
+                for _a in "$@"; do [[ "$_prev" == '-o' ]] && _out="$_a"; _prev="$_a"; _url="$_a"; done
+                case "$_url" in
+                    */CORE-VERSIONS) cp "$_s1_mirror/CORE-VERSIONS" "$_out" ;;
+                    */SHA256SUMS) cp "$_s1_mirror/SHA256SUMS" "$_out" ;;
+                    *) return 22 ;;
+                esac
+            }
+            github_api_get() { return 1; }
+            clear_core_release_resolution shadowsocks/shadowsocks-rust
+            resolve_core_release_target shadowsocks/shadowsocks-rust 2>/dev/null \
+                && printf '%s %s' "$(core_resolved_version shadowsocks/shadowsocks-rust)" "$(core_resolved_source shadowsocks/shadowsocks-rust)"
+        ) || _s1_link=''
+        [[ "$_s1_link" == "$ABOX_SHADOWSOCKS_MIRROR_VERSION mirror"* ]] || { echo 'FAIL: S1 F2 resolve must fall back to pinned mirror version when CORE-VERSIONS lacks Shadowsocks'; failures=$((failures + 1)); }
+    }
     # ===== Final batch (20261207) regression block =====
     # H1: standalone Hy2 resets impl markers after loading old .env;
     # menu 4/9 native topologies validate.

@@ -5977,6 +5977,17 @@ resolve_core_release_target() {
                 esac
                 # No usable upstream candidate: try mirror-latest.
                 latest=$(core_latest_mirror_release_ref "$repo" || true)
+                # S1 F2: mirror metadata may not carry this core yet
+                # (ss-rust assets added after the other cores), so
+                # core_latest_mirror_release_ref fails on the missing
+                # CORE-VERSIONS line even though the pinned mirror
+                # asset is present and SHA/signature/version-verified
+                # by fetch_abox_mirror_asset. Fall back to the pinned
+                # mirror version instead of hard-failing the deploy
+                # (GitHub API rate limit + binary already installed).
+                if ! core_release_ref_valid "$repo" "$latest"; then
+                    latest=$(core_release_mirror_version "$repo" 2>/dev/null || true)
+                fi
                 if core_release_ref_valid "$repo" "$latest" && [[ "$latest" != *-* ]]; then
                     # No local cooling check (2026-11-10 policy): the current
                     # verified mirror version is adopted immediately.
@@ -6262,6 +6273,11 @@ fetch_github_release() {
     # the fixed-name asset where it applies (R9 F06-4).
     if [[ "$target_source" == 'upstream' || "$target_source" == 'mirror-latest' ]]; then
         mirror_ref=$(core_latest_mirror_release_ref "$repo" || true)
+        # S1 F2: same missing-CORE-VERSIONS-line fallback as resolve:
+        # the pinned mirror version is a verified candidate.
+        if ! core_release_ref_valid "$repo" "$mirror_ref"; then
+            mirror_ref=$(core_release_mirror_version "$repo" 2>/dev/null || true)
+        fi
         if core_release_ref_valid "$repo" "$mirror_ref" && [[ "$mirror_ref" != *-* ]] && [[ "$mirror_ref" != "$target_ref" ]] && fetch_abox_mirror_asset "$repo" "$output_file" "$dest_file" "$mirror_ref"; then
             core_set_resolved_target "$repo" "$mirror_ref" mirror || die "$(tr_msg fg_record_pin)"
             ABOX_LAST_CORE_RELEASE_REF="$mirror_ref"; ABOX_LAST_CORE_SOURCE='mirror'

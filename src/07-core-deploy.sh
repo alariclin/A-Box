@@ -3685,7 +3685,7 @@ EOF_SVC
     # (GPT Q8 / defect 1). Outside the IS_SILENT gate, like the hop
     # check above, so SILENT sub-deploys record exactly like NORMAL.
     if [[ "${HY2_HOP:-false}" == true && "${HY2_HOP_IMPL:-none}" == official ]]; then
-        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tr_msg hy2hop_history_write_failed)"
+        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tprintf hy2hop_history_write_failed "$HY2_LISTEN")"
     fi
     setup_active_defense
     setup_health_monitor

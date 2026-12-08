@@ -39166,7 +39166,7 @@ EOF_SVC
     # (GPT Q8 / defect 1). Outside the IS_SILENT gate, like the hop
     # check above, so SILENT sub-deploys record exactly like NORMAL.
     if [[ "${HY2_HOP:-false}" == true && "${HY2_HOP_IMPL:-none}" == official ]]; then
-        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tr_msg hy2hop_history_write_failed)"
+        record_hy2_hop_identity "$HY2_LISTEN" "${_hy2hop_tx:-}" || die "$(tprintf hy2hop_history_write_failed "$HY2_LISTEN")"
     fi
     setup_active_defense
     setup_health_monitor
@@ -61103,7 +61103,11 @@ mkdir_private() {
     if [[ -L "$_d" ]]; then return 1; fi
     if [[ -d "$_d" ]]; then return 0; fi
     if [[ -e "$_d" ]]; then return 1; fi
-    mkdir -p -m 700 "$_d"
+    # HARD-09: -m applies only to the leaf; intermediate dirs follow
+    # umask (755 at 022, 777 at 000). A 077 subshell makes every
+    # directory this call creates 700, while pre-existing parents
+    # keep their mode (the contract above).
+    ( umask 077; mkdir -p -m 700 "$_d" )
 }
 
 users_reg_write_path() {

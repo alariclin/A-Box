@@ -35915,6 +35915,13 @@ pre_install_setup() {
         msg "${GREEN}$(tprintf pi_oneclick_defaults "$VLESS_PORT" "$VISION_SNI")${NC}"
         check_selected_ports_free
         allowPort "$VLESS_PORT" tcp
+        # CONF-18: mirror the normal branch's ENC allow. Quick deploy
+        # builds vision-enc when ENC is on (deploy_xray picked the
+        # port before pre_install_setup), so its port must be opened
+        # here too; sing-box quick never builds an ENC inbound.
+        if [[ "${VLESS_ENC:-0}" == '1' && "$CORE_IN" == 'xray' && -n "${VLESS_ENC_PORT:-}" ]]; then
+            allowPort "$VLESS_ENC_PORT" tcp
+        fi
         save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
         return 0
     fi

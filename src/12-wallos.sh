@@ -9917,6 +9917,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -9929,6 +9930,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -9941,6 +9943,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -9953,6 +9956,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -9965,6 +9969,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -9977,11 +9982,12 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt _xhttp_choice _xhttp_needs_pause
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-9]: ' ;; ru) select_prompt='Выберите [0–9]: ' ;; fa) select_prompt='انتخاب [۰ تا ۹]: ' ;; ja) select_prompt='選択してください [0-9]: ' ;; zh-tw) select_prompt='請選擇 [0-9]：' ;; *) select_prompt='请选择 [0-9]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -10020,6 +10026,7 @@ other_protocols_menu() {
            esac
            done
            if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
+        9) deploy_native_ss_standalone; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -10324,6 +10331,9 @@ _ss_live_server_key_matches() {
                   elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__")
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
             ;;
+        shadowsocks)
+            probe=$(jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__") else "__ABOX_LEGACY__" end' "$cfg" 2>/dev/null) || return 0
+            ;;
         *) return 0 ;;
     esac
     case "$probe" in
@@ -10358,6 +10368,9 @@ _ss_live_clients_form() {
                   elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__"
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
             ;;
+        shadowsocks)
+            probe=$(jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__" else "__ABOX_LEGACY__" end' "$cfg" 2>/dev/null) || return 2
+            ;;
         *) return 2 ;;
     esac
     case "$probe" in
@@ -10388,6 +10401,9 @@ _ss_live_client_key() {
                 [.inbounds[]? | select(.tag == $t)][0].users[]?
                 | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
             ;;
+        shadowsocks)
+            key=$(jq -r --arg n "$name" '.users[]? | select(.name == $n) | .password // ""' "$cfg" 2>/dev/null | head -1 || true)
+            ;;
         *) return 2 ;;
     esac
     [[ -n "$key" ]] || return 1
@@ -10412,8 +10428,10 @@ ss_effective_password() {
     local want="${1:-}" core='' reg='' ssecret='' main_secret='' main_name='' _live_key='' _lrc=0 _main_pair=''
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     if [[ -f "$reg" && ! -L "$reg" ]]; then
         ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null || true)
@@ -10503,8 +10521,10 @@ ss_effective_password_for_user() {
     [[ -n "$name" ]] || return 1
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     [[ -f "$reg" && ! -L "$reg" ]] || return 1
     secret=$(jq -r --arg n "$name" '.users[] | select(.name == $n and .disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)

@@ -31,11 +31,11 @@ Toolbox (menu 11):
 More protocols (menu 18):
 
 ![More protocols](docs/showcase-more-protocols-en.png)
-Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality
+Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality, Shadowsocks-2022 (shadowsocks-rust)
 
 ## What it is
 
-A-Box is a single-file Bash script (`install.sh`, about 104,333 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2Ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
+A-Box is a single-file Bash script (`install.sh`, about 104,933 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2Ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
 
 ## Quick start
 
@@ -68,7 +68,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 4 | Hysteria 2 (official server) | 9 | Hysteria 2 (sing-box) |
 | 5 | All protocols: 3-in-1 (Xray+Hy2) | 10 | All protocols: 3-in-1 (sing-box) |
 
-The Xray 3-in-1 combines Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) and Hysteria 2 (UDP 443). The sing-box 3-in-1 combines Vision, Shadowsocks-2022 and Hysteria 2; it does not include XHTTP. XHTTP is available as a standalone entry under menu 18 (More Protocols).
+The Xray 3-in-1 combines Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) and Hysteria 2 (UDP 443). The sing-box 3-in-1 combines Vision, Shadowsocks-2022 and Hysteria 2; it does not include XHTTP. XHTTP is available as a standalone entry under menu 18 (More Protocols). Shadowsocks-2022 deployments (menu 2/3/5/7/8/10) ask whether to run the native shadowsocks-rust server or the core built-in implementation, defaulting to native; sing-box Hysteria 2 deployments (menu 9/10) likewise ask between the official hysteria server and the sing-box built-in, defaulting to native. Non-interactive deploys take the native default.
 
 | No. | Tools & system | No. | Operations |
 |---:|---|---:|---|
@@ -93,6 +93,7 @@ Standalone deployments, independent of the combined bundles above. Each one asks
 | 6 | Argo (CDN) | VMess / VLESS over WebSocket through a Cloudflare Tunnel — no inbound port is opened on the server. Temporary quick tunnels get a random `*.trycloudflare.com` address that changes on restart; fixed tunnels use your own domain and tunnel token |
 | 7 | Snell-V6 | Snell v6 on sing-box, TCP/UDP, random default port (20000–55000), UUID as PSK; requires sing-box 1.14+ / Shadowrocket / Surge 5.20+ / 6.7+ / Throne — v1–v4 clients cannot connect to a v6 node |
 | 8 | VLESS-XHTTP-Reality | VLESS + XHTTP + Reality on Xray, default port 2053; direct deployment (Reality SNI, mode auto, path /xhttp). The CDN option in its submenu is a structural entry only and never deploys |
+| 9 | Shadowsocks-2022 (shadowsocks-rust) | Standalone native Shadowsocks-2022 on shadowsocks-rust, TCP/UDP, default port 8443 |
 
 ## Status panel
 
@@ -136,7 +137,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Backup, upgrades, OTA.** Configuration backup/restore uses a versioned manifest with a recovery key (`--export-backup-key`). Core upgrades keep existing node parameters; the script's own OTA update shows the SHA-256 and asks for explicit confirmation. Xray Geo data can be updated separately.
 
-**Core versions.** Xray, sing-box and Hysteria all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure, automatic recovery tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit `pinned` policy selects the compatibility default configured in `install.sh`; an explicit version override instead requests its specified tag and takes precedence over policy. Mirror recovery for either must match the selected tag. Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo uses cloudflared `2026.10.2` and the Wallos HTTPS frontend uses Caddy `2.11.7`, both pinned with SHA-256 verification. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
+**Core versions.** Xray, sing-box, Hysteria and shadowsocks-rust all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure, automatic recovery tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit `pinned` policy selects the compatibility default configured in `install.sh`; an explicit version override instead requests its specified tag and takes precedence over policy. Mirror recovery for either must match the selected tag. Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo uses cloudflared `2026.10.2` and the Wallos HTTPS frontend uses Caddy `2.11.7`, both pinned with SHA-256 verification. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
 
 **SNI candidates.** The repository ships a seed list of 4,092 candidate hostnames (`data/sni-candidates.txt`). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
 

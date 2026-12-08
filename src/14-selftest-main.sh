@@ -5775,6 +5775,52 @@ EOF_L2
         g2_func_contains clear_all_protocols '_clear_stale_nonport_env_vars' || { echo 'FAIL: L2 clear_all_protocols must call the non-port cleanup'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_l2_old_slot"; ABOX_DIR="$_l2_old_dir"; ABOX_ENV="$_l2_old_env"; ABOX_SB_CFG="$_l2_old_sb"; ABOX_HY2_CFG="$_l2_old_hy2"
     }
+    # Native-core impl selection (shadowsocks-rust / official hysteria):
+    # legacy empty impl must keep the old topology (never silently
+    # switch on OTA/restore), non-TTY/EOF prompts default native, an
+    # invalid preset is a hard error, and the shadowsocks family is
+    # enumerated with its real paths.
+    {
+        local _nc_old_core="${CORE:-}" _nc_old_ss="${SS_IMPL:-}" _nc_old_hy2="${HY2_IMPL:-}" _nc_old_arch="${SS_ARCH:-}" _nc_old_rel="${release:-}" _nc_out=''
+        CORE='singbox'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'builtin' && "$(hy2_impl_effective)" == 'builtin' ]] || { echo 'FAIL: legacy singbox empty impl must stay builtin/builtin'; failures=$((failures + 1)); }
+        CORE='xray'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'builtin' && "$(hy2_impl_effective)" == 'native' ]] || { echo 'FAIL: legacy xray empty impl must stay SS builtin + Hy2 native'; failures=$((failures + 1)); }
+        CORE='shadowsocks'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'native' ]] || { echo 'FAIL: shadowsocks core empty impl must be native'; failures=$((failures + 1)); }
+        CORE='hysteria'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(hy2_impl_effective)" == 'native' ]] || { echo 'FAIL: hysteria core empty impl must be native'; failures=$((failures + 1)); }
+        SS_IMPL='native'; HY2_IMPL='builtin'; CORE='singbox'
+        [[ "$(ss_impl_effective)" == 'native' && "$(hy2_impl_effective)" == 'builtin' ]] || { echo 'FAIL: explicit impl must win over legacy default'; failures=$((failures + 1)); }
+        _nc_out=$(prompt_impl_choice ss '' </dev/null) || _nc_out='ERR'
+        [[ "$_nc_out" == 'native' ]] || { echo 'FAIL: non-TTY SS impl prompt must default native'; failures=$((failures + 1)); }
+        _nc_out=$(prompt_impl_choice hy2 builtin </dev/null) || _nc_out='ERR'
+        [[ "$_nc_out" == 'builtin' ]] || { echo 'FAIL: valid impl preset must be honoured without prompting'; failures=$((failures + 1)); }
+        if _nc_out=$(prompt_impl_choice ss bogus </dev/null); then
+            echo 'FAIL: invalid impl preset must be a hard error'; failures=$((failures + 1))
+        fi
+        [[ -z "$_nc_out" ]] || { echo 'FAIL: invalid impl preset must print nothing'; failures=$((failures + 1)); }
+        _nc_out=$(core_family_paths shadowsocks systemd) || _nc_out=''
+        [[ "$_nc_out" == *'/usr/local/bin/ssserver'* && "$_nc_out" == *'/etc/shadowsocks'* && "$_nc_out" == *'/etc/systemd/system/shadowsocks.service'* ]] || { echo 'FAIL: shadowsocks family paths (systemd) incomplete'; failures=$((failures + 1)); }
+        _nc_out=$(core_family_paths shadowsocks openrc) || _nc_out=''
+        [[ "$_nc_out" == *'/etc/init.d/shadowsocks'* && "$_nc_out" == *'/etc/conf.d/shadowsocks'* ]] || { echo 'FAIL: shadowsocks family paths (openrc) incomplete'; failures=$((failures + 1)); }
+        SS_ARCH='x86_64'; release='debian'
+        [[ "$(shadowsocks_asset_leaf v1.25.0)" == 'shadowsocks-v1.25.0.x86_64-unknown-linux-gnu.tar.xz' ]] || { echo 'FAIL: shadowsocks gnu asset leaf mismatch'; failures=$((failures + 1)); }
+        release='alpine'
+        [[ "$(shadowsocks_asset_leaf v1.25.0)" == 'shadowsocks-v1.25.0.x86_64-unknown-linux-musl.tar.xz' ]] || { echo 'FAIL: shadowsocks musl asset leaf mismatch'; failures=$((failures + 1)); }
+        CORE='shadowsocks'; MODE='SS'; SS_IMPL='native'; HY2_IMPL=''
+        validate_abox_env_semantics || { echo 'FAIL: shadowsocks:SS native env semantics must validate'; failures=$((failures + 1)); }
+        SS_IMPL='builtin'
+        if validate_abox_env_semantics; then echo 'FAIL: shadowsocks core with SS_IMPL=builtin must be rejected'; failures=$((failures + 1)); fi
+        CORE='hysteria'; MODE='HY2'; SS_IMPL=''; HY2_IMPL='builtin'
+        if validate_abox_env_semantics; then echo 'FAIL: hysteria core with HY2_IMPL=builtin must be rejected'; failures=$((failures + 1)); fi
+        SS_IMPL='bogus'; CORE='singbox'; MODE='ALL'; HY2_IMPL='native'
+        if validate_abox_env_semantics; then echo 'FAIL: bogus SS_IMPL must be rejected'; failures=$((failures + 1)); fi
+        grep -q 'deploy_native_ss_standalone' "$0" || { echo 'FAIL: native SS standalone entry missing'; failures=$((failures + 1)); }
+        grep -q '9) deploy_native_ss_standalone' "$0" || { echo 'FAIL: menu 18-9 must dispatch native SS standalone'; failures=$((failures + 1)); }
+        grep -q 'shadowsocks/shadowsocks-rust:ss_core.tar.xz' "$0" || { echo 'FAIL: ss-rust fetch rule missing'; failures=$((failures + 1)); }
+        CORE="$_nc_old_core"; SS_IMPL="$_nc_old_ss"; HY2_IMPL="$_nc_old_hy2"; SS_ARCH="$_nc_old_arch"; release="$_nc_old_rel"
+    }
     # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the

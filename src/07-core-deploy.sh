@@ -486,7 +486,7 @@ pre_install_setup() {
     if [[ "$HAS_HY2" == 'true' ]]; then
         HY2_BASE_PORT=$(prompt_port_input "$L_HY2" "$DEF_H_PORT") || die "$(tprintf pi_port_closed "$L_HY2")"
 
-        if [[ "$CORE_IN" == 'singbox' ]]; then
+        if [[ "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" != 'native' ]]; then
             read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain_sb)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
         else
             read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
@@ -498,7 +498,7 @@ pre_install_setup() {
             HY2_ACME_TYPE='http'
             HY2_ACME_DNS_PROVIDER=''
             HY2_ACME_DNS_CF_API_TOKEN=''
-            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) ]]; then
+            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) || ( "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ]]; then
                 if [[ -n "${ABOX_HY2_ACME_DNS_PROVIDER:-${ABOX_ACME_DNS_PROVIDER:-}}" ]]; then
                     HY2_ACME_TYPE='dns'
                     HY2_ACME_DNS_PROVIDER="${ABOX_HY2_ACME_DNS_PROVIDER:-${ABOX_ACME_DNS_PROVIDER:-}}"
@@ -545,7 +545,7 @@ pre_install_setup() {
             HY2_HOP='true'
             HY2_RANGE_START=20000
             HY2_RANGE_END=25000
-            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) ]]; then
+            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) || ( "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ]]; then
                 HY2_HOP_IMPL='official'
                 HY2_URI_PORTS="${HY2_RANGE_START}-${HY2_RANGE_END}"
                 HY2_MONITOR_PORT="$HY2_RANGE_START"
@@ -693,7 +693,7 @@ build_xray_config() {
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --rawfile enc_dec <(printf '%s' "${VLESS_ENC_DECRYPTION:-}") \
-        --arg enc_enabled "${VLESS_ENC:-0}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" --arg ss_impl "${SS_IMPL:-}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -735,7 +735,7 @@ build_xray_config() {
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
-        | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
+        | if (($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") and $ss_impl != "native" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
     out_dir=$(dirname -- "$out")
@@ -2953,7 +2953,7 @@ build_singbox_config() {
         --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
-        --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
+        --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" --arg ss_impl "${SS_IMPL:-}" --arg hy2_impl "${HY2_IMPL:-}" '
         def vision($tag):
           ({tag:$tag, type:"vless", listen:$listen_addr, listen_port:$vport, tcp_fast_open:true,
             users:[{uuid:$uuid, flow:"xtls-rprx-vision"}],
@@ -2967,8 +2967,8 @@ build_singbox_config() {
             method:"2022-blake3-aes-128-gcm", password:$ss_pass} + $ka);
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision("vision")] else . end
-        | if ($mode|contains("HY2")) or ($mode|contains("ALL")) then . + [hy2("hy2")] else . end
-        | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss("ss")] else . end') || die "$(tr_msg bs2_inbounds)"
+        | if (($mode|contains("HY2")) or ($mode|contains("ALL"))) and $hy2_impl != "native" then . + [hy2("hy2")] else . end
+        | if (($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") and $ss_impl != "native" then . + [ss("ss")] else . end') || die "$(tr_msg bs2_inbounds)"
     local out_dir
     out_dir=$(dirname -- "$out")
     [[ ! -L "$out_dir" && ! -L "$out" ]] || die "$(tr_msg bs2_symlink)"
@@ -3483,6 +3483,145 @@ hy2_hop_xtables_lock_revoke() {
     # sees them again and can complete the reset.
     rm -f -- /usr/local/bin/abox-hy2-xtables-lock-grant /etc/tmpfiles.d/abox-xtables-lock.conf || return 1
     return 0
+}
+
+
+# Native Shadowsocks-2022 (shadowsocks-rust ssserver). Only SS2022 is
+# offered: classic AEAD/stream ciphers, SIP003 plugins and ssmanager
+# are deliberately not added (see release notes); multi-user uses the
+# native EIH users array, compatible with xray/sing-box EIH links.
+build_shadowsocks_config() {
+    local out="${1:-/etc/shadowsocks/config.json}" tmp_out listen_addr
+    listen_addr=$(wildcard_listen_address) || die 'Failed to determine the wildcard listen address.'
+    [[ -n "${SS_PORT:-}" && -n "${SS_PASS:-}" ]] || die 'Native Shadowsocks port/password not set.'
+    prepare_abox_runtime_config_dir shadowsocks /etc/shadowsocks || die 'Shadowsocks config directory preparation failed.'
+    tmp_out=$(mktemp /etc/shadowsocks/.A-Box-shadowsocks-config.XXXXXX) || die 'Shadowsocks config temp file failed.'
+    jq -n --arg server "$listen_addr" --argjson port "$SS_PORT" --rawfile password <(printf '%s' "$SS_PASS") \
+        '{server:$server, server_port:$port, password:$password, method:"2022-blake3-aes-128-gcm", mode:"tcp_and_udp", timeout:60}' \
+        > "$tmp_out" || { rm -f -- "$tmp_out"; die 'Shadowsocks config generation failed.'; }
+    chmod 600 "$tmp_out" || { rm -f -- "$tmp_out"; die 'Shadowsocks config permission hardening failed.'; }
+    ABOX_DEPLOY_TX_MUTATED=1
+    mv -f -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; die 'Shadowsocks config commit failed.'; }
+}
+
+# Companion half: SS_PORT/SS_PASS/firewall/transaction are already set
+# up by the caller (pre_install_setup opened tcp+udp or the whitelist).
+# Any failure dies, which rolls the caller's transaction back; there is
+# deliberately no fallback to a built-in inbound on download failure.
+deploy_native_ss_companion() {
+    local ss_tmp ss_tar ss_bin
+    msg "${BOLD}${GREEN}$(tr_msg ss_native_title)${NC}"
+    ss_tmp=$(abox_mktemp_exec_dir A-Box-shadowsocks) || die 'Shadowsocks temp directory failed.'
+    ABOX_DEPLOY_TX_TMP="$ss_tmp"
+    ss_tar="$ss_tmp/ss_core.tar.xz"
+    ss_bin="$ss_tmp/ssserver"
+    fetch_github_release shadowsocks/shadowsocks-rust ss_core.tar.xz "$ss_tar"
+    extract_tar_regular_basename_safely "$ss_tar" ssserver "$ss_bin" xz || die 'Shadowsocks archive extraction failed.'
+    [[ -f "$ss_bin" && ! -L "$ss_bin" ]] || die 'Shadowsocks staged binary missing.'
+    chmod 755 "$ss_bin" || die 'Shadowsocks staged binary chmod failed.'
+    "$ss_bin" --version >/dev/null 2>&1 || die 'Shadowsocks staged binary execution check failed.'
+    install_binary_atomically "$ss_bin" /usr/local/bin/ssserver || die 'Shadowsocks binary atomic install failed.'
+    rm -rf -- "$ss_tmp"
+    /usr/local/bin/ssserver --version >/dev/null 2>&1 || die 'Shadowsocks binary execution check failed.'
+    build_shadowsocks_config /etc/shadowsocks/config.json
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        write_file_atomically_from_stdin /etc/systemd/system/shadowsocks.service 644 <<'EOF_SVC' || die 'Shadowsocks systemd unit write failed.'
+# Managed by A-Box
+[Unit]
+Description=A-Box Shadowsocks Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=abox-shadowsocks
+Group=abox-shadowsocks
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/bin/sh -c 'exec /usr/local/bin/ssserver -c /etc/shadowsocks/config.json >>/var/log/A-Box-shadowsocks.log 2>&1'
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=10
+LimitNOFILE=1048576
+LimitNPROC=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+    else
+        path_parent_chain_safe /etc/conf.d/shadowsocks || die "$(tr_msg dp_orc_parent)"
+        [[ ! -L /etc/conf.d && (! -e /etc/conf.d || -d /etc/conf.d) ]] || die "$(tr_msg dp_orc_dir_unsafe)"
+        mkdir -p /etc/conf.d || die "$(tr_msg dp_orc_dir)"
+        write_file_atomically_from_stdin /etc/conf.d/shadowsocks 644 <<'EOF_SS_CONFD' || die 'Shadowsocks OpenRC conf.d write failed.'
+rc_ulimit="-n 1048576"
+EOF_SS_CONFD
+        write_file_atomically_from_stdin /etc/init.d/shadowsocks 755 <<'EOF_SVC' || die 'Shadowsocks OpenRC init script write failed.'
+#!/sbin/openrc-run
+# Managed by A-Box
+description="A-Box Shadowsocks Service"
+command="/usr/local/bin/ssserver"
+command_args="-c /etc/shadowsocks/config.json"
+command_background="yes"
+command_user="abox-shadowsocks:abox-shadowsocks"
+capabilities="^cap_net_bind_service"
+umask=077
+output_log="/var/log/A-Box-shadowsocks.log"
+error_log="/var/log/A-Box-shadowsocks.log"
+pidfile="/run/shadowsocks.pid"
+depend() { need net; }
+EOF_SVC
+        chmod +x /etc/init.d/shadowsocks || die 'Shadowsocks OpenRC init script chmod failed.'
+    fi
+    prepare_abox_runtime_permissions shadowsocks || die 'Shadowsocks runtime permission preparation failed.'
+    service_manager start shadowsocks
+}
+
+# Standalone native SS (menu 3/8 native choice and menu 18-9):
+# CORE=shadowsocks MODE=SS replaces the current main deployment,
+# mirroring deploy_official_hy2 NORMAL.
+deploy_native_ss_standalone() {
+    clear; msg "${BOLD}${GREEN}$(tr_msg ss_native_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+    SS_IMPL='native'; HY2_IMPL=''
+    residue_takeover_plan shadowsocks || return 1
+    assert_no_foreign_core_conflicts shadowsocks
+    confirm_deployment_replacement shadowsocks SS
+    begin_deployment_transaction 'native Shadowsocks deployment' shadowsocks || return 1
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
+    residue_takeover_clear || { deployment_transaction_rollback; return 1; }
+    clean_nat_rules || die "$(tr_msg cl_nat)"
+    clean_input_rules || die "$(tr_msg cl_input)"
+    save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    pre_install_setup shadowsocks SS || { deployment_transaction_rollback; return 1; }
+    abox_fetch_guard_start 'native Shadowsocks'
+    release_ports
+    get_architecture
+    SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
+    [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
+    deploy_native_ss_companion
+    setup_active_defense
+    setup_health_monitor
+    write_env shadowsocks SS
+    set_desired_state RUNNING || die 'Desired state write failed for Shadowsocks.'
+    prune_owned_core_families_except shadowsocks
+    _prune_standalone_links shadowsocks || true
+    setup_geo_cron
+    commit_deployment_transaction
+    users_reg_reconcile_after_deploy shadowsocks || true
+    users_reg_prune_stale_after_deploy shadowsocks || true
+    local _ss_c='' _ss_t='' _ss_p='' _ss_pt=''
+    while IFS=$'\t' read -r _ss_c _ss_t _ss_p _ss_pt; do
+        [[ "$_ss_c" == 'shadowsocks' ]] || continue
+        [[ -n "$_ss_t" ]] || continue
+        users_reg_ensure "$_ss_c" "$_ss_t" >/dev/null 2>&1 || true
+    done < <(protocol_inventory 2>/dev/null || true)
+    auto_backup_silent 'post-deployment snapshot: native Shadowsocks' || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    refresh_subscription_after_deploy || true
+    view_config deploy || true
 }
 
 deploy_official_hy2() {
@@ -4167,7 +4306,7 @@ _rollback_start_snapshot_services() {
     while IFS='|' read -r _srv _active _enabled _extra || [[ -n "$_srv" ]]; do
         [[ -n "$_srv" ]] || continue
         [[ "$_active" == 1 ]] || continue
-        case "$_srv" in xray|sing-box|hysteria|xray-latest) ;; *) continue ;; esac
+        case "$_srv" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) continue ;; esac
         abox_owns_service "$_srv" || { msg "[!] Rollback fallback: skipping ${_srv} from snapshot (not A-Box-owned)."; continue; }
         # q06-N5 (R-P): a failed start attempt counts. The old code
         # swallowed every start failure (|| true) and always returned
@@ -4894,7 +5033,7 @@ _tx_resume_establish_context() {
     _rb_pid=$(grep '^pid: ' "$state" 2>/dev/null | tail -1 | sed 's/^pid: //')
     if [[ "$_rb_pid" =~ ^[0-9]+$ && "$_rb_pid" != "$$" ]] && kill -0 "$_rb_pid" 2>/dev/null; then return 1; fi
     for _srv in $targets; do
-        case "$_srv" in xray|sing-box|hysteria) ;; *) return 1 ;; esac
+        case "$_srv" in xray|sing-box|hysteria|shadowsocks) ;; *) return 1 ;; esac
     done
     ABOX_DEPLOY_TX_ID="$tx_id"
     ABOX_DEPLOY_TX_BACKUP="$backup"

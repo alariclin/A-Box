@@ -98,6 +98,8 @@ parse_asset_name() {
     printf 'sing-box %s-%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "v${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^hysteria-app-(v[0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     printf 'Hysteria %s %s\n' "${BASH_REMATCH[2]}" "app/${BASH_REMATCH[1]}"
+  elif [[ "$name" =~ ^shadowsocks-(v[0-9]+\.[0-9]+\.[0-9]+)\.(x86_64|aarch64)-unknown-linux-(gnu|musl)\.tar\.xz$ ]]; then
+    printf 'Shadowsocks %s-%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^cloudflared-([0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     printf 'cloudflared %s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^wgcf_([0-9]+\.[0-9]+\.[0-9]+)_linux_(amd64|arm64)$ ]]; then
@@ -111,6 +113,7 @@ core_slots() {
   case "$1" in
     Xray) echo "amd64 arm64" ;;
     sing-box) echo "amd64-glibc amd64-musl arm64-glibc arm64-musl" ;;
+    Shadowsocks) echo "x86_64-gnu x86_64-musl aarch64-gnu aarch64-musl" ;;
     Hysteria|cloudflared|wgcf) echo "amd64 arm64" ;;
     *) return 1 ;;
   esac
@@ -121,6 +124,7 @@ slot_file() { # $1 = core, $2 = slot
     Xray) cv_get "Xray-$2" ;;
     sing-box) cv_get "sing-box-$2" ;;
     Hysteria) cv_get "Hysteria-$2" ;;
+    Shadowsocks) cv_get "Shadowsocks-$2" ;;
     cloudflared) cv_get "cloudflared-$2" ;;
     wgcf) cv_get "wgcf-$2" ;;
     *) return 1 ;;

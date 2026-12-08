@@ -366,6 +366,8 @@ ABOX_XRAY_MIRROR_VERSION='v26.11.9'
 ABOX_SINGBOX_MIRROR_VERSION='v1.14.4'
 ABOX_HYSTERIA_MIRROR_VERSION='app/v2.14.0'
 ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'
+ABOX_SHADOWSOCKS_DEFAULT_VERSION='v1.25.0'
+ABOX_SHADOWSOCKS_MIRROR_VERSION='v1.25.0'
 # Per-core update policy (2026-11-10, latest-first):
 #   xray:     auto-stable - track the latest official stable release
 #                           (draft/prerelease excluded).
@@ -386,6 +388,7 @@ ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'
 ABOX_XRAY_UPDATE_POLICY="${ABOX_XRAY_UPDATE_POLICY:-auto-stable}"
 ABOX_SINGBOX_UPDATE_POLICY="${ABOX_SINGBOX_UPDATE_POLICY:-auto-stable}"
 ABOX_HYSTERIA_UPDATE_POLICY="${ABOX_HYSTERIA_UPDATE_POLICY:-auto-stable}"
+ABOX_SHADOWSOCKS_UPDATE_POLICY="${ABOX_SHADOWSOCKS_UPDATE_POLICY:-auto-stable}"
 # Normal Xray slot paths. Moved here when the xray-latest coexistence block
 # was deleted (2026-11-09); generic code still addresses the slot through
 # these names. XRAY_SLOT_DIR was XL-only and is gone with the block.
@@ -428,9 +431,11 @@ ABOX_SIGNING_ENFORCE="${ABOX_SIGNING_ENFORCE:-1}"
 ABOX_RESOLVED_XRAY_VERSION=''
 ABOX_RESOLVED_SINGBOX_VERSION=''
 ABOX_RESOLVED_HYSTERIA_VERSION=''
+ABOX_RESOLVED_SHADOWSOCKS_VERSION=''
 ABOX_RESOLVED_XRAY_SOURCE=''
 ABOX_RESOLVED_SINGBOX_SOURCE=''
 ABOX_RESOLVED_HYSTERIA_SOURCE=''
+ABOX_RESOLVED_SHADOWSOCKS_SOURCE=''
 ABOX_LAST_CORE_RELEASE_REF=''
 ABOX_LAST_CORE_SOURCE=''
 # Candidate library sizing. 0 uses the hard ceiling instead of the historical
@@ -448,6 +453,8 @@ ABOX_RUNTIME_SINGBOX_USER='abox-singbox'
 ABOX_RUNTIME_SINGBOX_GROUP='abox-singbox'
 ABOX_RUNTIME_HYSTERIA_USER='abox-hysteria'
 ABOX_RUNTIME_HYSTERIA_GROUP='abox-hysteria'
+ABOX_RUNTIME_SHADOWSOCKS_USER='abox-shadowsocks'
+ABOX_RUNTIME_SHADOWSOCKS_GROUP='abox-shadowsocks'
 ABOX_DESIRED_STATE='/etc/ddr/.desired_state'
 ABOX_TRAFFIC_BLOCK_STATE='/etc/ddr/.traffic-block-state'
 ABOX_TRAFFIC_PAIR_STATE='/etc/ddr/.traffic-pair-state'
@@ -1231,7 +1238,7 @@ abox_dir_has_legacy_fingerprint() {
         return 0
     fi
     if [[ -f "$dir/.env" && ! -L "$dir/.env" ]]; then
-        if ( load_abox_env "$dir/.env" >/dev/null 2>&1 && [[ "${CORE:-}" =~ ^(xray|singbox|hysteria)$ ]] ); then
+        if ( load_abox_env "$dir/.env" >/dev/null 2>&1 && [[ "${CORE:-}" =~ ^(xray|singbox|hysteria|shadowsocks)$ ]] ); then
             return 0
         fi
     fi

@@ -523,7 +523,7 @@ _prune_family_cleanup_debt() {
 
 prune_owned_core_families_except() {
     local allowed=" $* " srv
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         [[ "$allowed" == *" $srv "* ]] && continue
         # M3-F13 (20261130): a family whose removal succeeded but
         # whose later cleanup step died must be re-opened on retry --
@@ -707,7 +707,7 @@ core_family_residue_known_only() {
     # when a trusted manifest exists, the manifest path is used instead.
     local srv="$1" path core_paths=''
     case "$srv" in
-        xray|sing-box|hysteria|xray-latest) ;;
+        xray|sing-box|hysteria|shadowsocks|xray-latest) ;;
         *) return 1 ;;
     esac
     core_paths=$(core_family_paths "$srv") || return 1
@@ -727,6 +727,8 @@ core_family_residue_known_only() {
                         _core_residue_dir_known_only "$path" config.json || return 1 ;;
                     xray:/usr/local/share/xray)
                         _core_residue_dir_known_only "$path" geoip.dat geosite.dat || return 1 ;;
+                    shadowsocks:/etc/shadowsocks)
+                        _core_residue_dir_known_only "$path" config.json || return 1 ;;
                     sing-box:/etc/sing-box)
                         _core_residue_dir_known_only "$path" config.json hy2.crt hy2.key tuic.crt tuic.key 'tuic-*.crt' 'tuic-*.key' || return 1 ;;
                     hysteria:/etc/hysteria)
@@ -753,6 +755,7 @@ abox_owns_config_only_core_dir() {
         xray) cfg_dir=/usr/local/etc/xray; bin=/usr/local/bin/xray ;;
         sing-box) cfg_dir=/etc/sing-box; bin=/usr/local/bin/sing-box ;;
         hysteria) cfg_dir=/etc/hysteria; bin=/usr/local/bin/hysteria ;;
+        shadowsocks) cfg_dir=/etc/shadowsocks; bin=/usr/local/bin/ssserver ;;
         # SYD-B5e R2: latest needs the same config-only branch, or a
         # unit-deleted latest stack is judged foreign and unrestorable.
         xray-latest) cfg_dir=/etc/ddr/xray-latest; bin=/usr/local/bin/xray-latest ;;
@@ -1266,6 +1269,7 @@ core_family_binary_orphaned() {
         xray) cfg_dir=/usr/local/etc/xray; bin=/usr/local/bin/xray ;;
         sing-box) cfg_dir=/etc/sing-box; bin=/usr/local/bin/sing-box ;;
         hysteria) cfg_dir=/etc/hysteria; bin=/usr/local/bin/hysteria ;;
+        shadowsocks) cfg_dir=/etc/shadowsocks; bin=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -x "$bin" && ! -L "$bin" ]] || return 1
@@ -1293,7 +1297,7 @@ core_family_binary_orphaned() {
 # resolve; if the service user/group is gone, refuse (fail closed).
 core_family_reregister_changed() {
     local srv="$1" _u='' _g='' _uid='' _gid='' _rereg_fmt=''
-    case "$srv" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+    case "$srv" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
     [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
     IFS=$'\t' read -r _u _g < <(abox_runtime_identity "$srv") || return 1
     _uid=$(id -u "$_u" 2>/dev/null || true)
@@ -1608,7 +1612,7 @@ remove_owned_core_families_for_restore() {
     local root="$1" srv failed=0 _latest_in_backup_rc=0
     # M3-F26 (20261130): the restore loop omitted xray-latest -- a
     # leftover latest family survived a restore that removed the rest.
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if backup_root_contains_service "$root" "$srv" && backup_root_service_is_config_only "$root" "$srv"; then
             continue
         fi
@@ -1701,7 +1705,7 @@ shortcut_lock_path() { printf '%s/.shortcut.lock' "${ABOX_DIR:-/etc/ddr}"; }
 # later core install can never collide) and commands the wrapper itself
 # depends on. ab/abox/sb are NOT reserved; they must pass the real
 # conflict checks below.
-SHORTCUT_RESERVED_NAMES='xray sing-box hysteria bash sh sudo env xray-latest'
+SHORTCUT_RESERVED_NAMES='xray sing-box hysteria shadowsocks ssserver bash sh sudo env xray-latest'
 
 # SHORTCUT_ERR: machine-readable reason set by the validators/checkers.
 SHORTCUT_ERR=''
@@ -3252,6 +3256,7 @@ stop_all_managed_services() {
     stop_abox_service xray || failed=1
     stop_abox_service sing-box || failed=1
     stop_abox_service hysteria || failed=1
+    stop_abox_service shadowsocks || failed=1
     # R17-M3: xray-latest needs the same service-level stop. Residual
     # pid cleanup alone cannot stop it: with Restart=always the
     # manager relaunches a fresh instance that no longer matches the
@@ -3273,6 +3278,7 @@ managed_service_pid() {
             xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
             sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
             hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+            shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
             xray-latest) pidfile=/run/xray-latest.pid; exe=/usr/local/bin/xray-latest ;;
             *) return 1 ;;
         esac
@@ -3334,7 +3340,7 @@ proc_starttime() {
 kill_managed_residual_pids() {
     local srv pid exe failed=0 i skip_srv="${1:-}" start _unverified=0
     local -a pids=() exes=() starts=()
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         [[ -n "$skip_srv" && "$srv" == "$skip_srv" ]] && continue
         abox_owns_service "$srv" || continue
         pid=$(managed_service_pid "$srv" 2>/dev/null || true)
@@ -3344,6 +3350,7 @@ kill_managed_residual_pids() {
             xray) exe='/usr/local/bin/xray' ;;
             sing-box) exe='/usr/local/bin/sing-box' ;;
             hysteria) exe='/usr/local/bin/hysteria' ;;
+            shadowsocks) exe='/usr/local/bin/ssserver' ;;
             xray-latest) exe='/usr/local/bin/xray-latest' ;;
             *) continue ;;
         esac
@@ -3438,8 +3445,8 @@ build_status_str() {
     # P1-1 (20261130): xray-latest is a managed service (see
     # stop_all_managed_services); omitting it made a running
     # xray-latest invisible in the status line.
-    batch_out=$(service_active_states_batch xray sing-box hysteria xray-latest 2>/dev/null) || batch_out=""
-    for srv in xray sing-box hysteria xray-latest; do
+    batch_out=$(service_active_states_batch xray sing-box hysteria shadowsocks xray-latest 2>/dev/null) || batch_out=""
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         abox_owns_service "$srv" || continue
         # Try batch result first, fall back to single query
         state=$(grep "^${srv}:" <<< "$batch_out" | cut -d: -f2)
@@ -3483,7 +3490,7 @@ managed_services_active() {
     local srv state unknown=0
     # P1-1 (20261130): xray-latest is a managed service; omitting
     # it made a running xray-latest invisible to callers.
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         abox_owns_service "$srv" || continue
         if state=$(service_active_state_value "$srv" 2>/dev/null); then
             # P1-2 (20261130): a successful query with an invalid
@@ -3508,6 +3515,7 @@ deployment_evidence_exists() {
     [[ -s /usr/local/etc/xray/config.json ]] && return 0
     [[ -s /etc/sing-box/config.json ]] && return 0
     [[ -s /etc/hysteria/config.yaml ]] && return 0
+    [[ -s /etc/shadowsocks/config.json ]] && return 0
     local _d="${ABOX_DIR:-/etc/ddr}"
     [[ -d "$_d/standalone-links.d" ]] && [[ -n "$(ls -A "$_d/standalone-links.d" 2>/dev/null)" ]] && return 0
     [[ -d "$_d/users.d" ]] && [[ -n "$(ls -A "$_d/users.d" 2>/dev/null)" ]] && return 0
@@ -3678,7 +3686,7 @@ confirm_deployment_replacement() {
             _other_stacks=''
             _next_norm="$next_core"
             [[ "$_next_norm" == singbox ]] && _next_norm='sing-box'
-            for _c in xray sing-box hysteria; do
+            for _c in xray sing-box hysteria shadowsocks; do
                 [[ "$_c" == "$_next_norm" ]] && continue
                 if abox_owns_service "$_c" || abox_owns_config_only_core_dir "$_c"; then
                     _other_stacks+="$_c "
@@ -4576,7 +4584,7 @@ service_report_state() {
 }
 
 show_status_report() {
-    local init='unknown' xray_state sing_state hy2_state xl_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
+    local init='unknown' xray_state sing_state hy2_state ss_state xl_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
     local _status_lock_held=0 _status_stderr_saved='' _status_lock_fd=''
     # Best-effort non-blocking exclusive snapshot lock; proceed unlocked if busy.
     if [[ ${EUID:-0} -eq 0 ]] && command -v flock >/dev/null 2>&1 && [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then
@@ -4603,6 +4611,7 @@ show_status_report() {
     xray_state=$(service_report_state xray)
     sing_state=$(service_report_state sing-box)
     hy2_state=$(service_report_state hysteria)
+    ss_state=$(service_report_state shadowsocks)
     # P1-1 (20261130): xray-latest is a managed service; report it.
     xl_state=$(service_report_state xray-latest)
     local _sc_path='' _sc_state=''
@@ -4616,7 +4625,7 @@ show_status_report() {
     done < <(shortcut_primary_paths)
     shortcut_state="${shortcut_state% }"
     [[ -n "$shortcut_state" ]] || shortcut_state='missing'
-    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria || abox_owns_service xray-latest; then
+    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria || abox_owns_service shadowsocks || abox_owns_service xray-latest; then
         desired=$(get_desired_state 2>/dev/null || printf 'invalid')
     fi
     period=$(get_traffic_block_period 2>/dev/null || true)
@@ -4627,7 +4636,7 @@ $(tr_msg dp_status_ip_pref): $(read_ip_pref 2>/dev/null || echo dual)
 Init: ${init}
 Config: CORE=${CORE:-} MODE=${MODE:-}
 $(tr_msg dp_status_desired): ${desired}${period:+ (traffic period ${period})}
-$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
+$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} shadowsocks=${ss_state} xray-latest=${xl_state}
 Shortcut: ${shortcut_state}
 Config file: ${ABOX_ENV}
 EOF_STATUS
@@ -6667,7 +6676,7 @@ EOF_ABOX_FW_RESTORE
 # OpenRC side has no drop-in mechanism and is unchanged (residual gap,
 # see the arb-a final report).
 __abox_fw_dropin_cores() {
-    printf '%s\n' xray sing-box hysteria xray-latest
+    printf '%s\n' xray sing-box hysteria shadowsocks xray-latest
 }
 
 # $1=tx_dir $2=unit dir (default /etc/systemd/system).
@@ -7103,7 +7112,7 @@ EOF_ABOX_FW_UNIT
 description="A-Box isolated firewall rule restore"
 command="$ABOX_DIR/firewall_restore.sh"
 command_background="no"
-depend() { need net; after iptables ip6tables nftables ufw firewalld; before xray sing-box hysteria; }
+depend() { need net; after iptables ip6tables nftables ufw firewalld; before xray sing-box hysteria shadowsocks; }
 EOF_ABOX_FW_OPENRC
         then
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1

@@ -3624,7 +3624,7 @@ add_port_pair() {
 hy2_http01_enabled() {
     local core="${1:-${CORE_IN:-${CORE:-}}}" mode="${2:-${MODE_IN:-${MODE:-}}}"
     [[ -n "${HY2_DOMAIN:-}" && "${HY2_ACME_TYPE:-http}" == http &&
-       ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) ) ]]
+       ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) || ( "$core" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ) ]]
 }
 
 # M3-B2 (P1-1/P1-4): canonicalize an enumerated proto/port list read on
@@ -3728,6 +3728,7 @@ ss_holder_is_abox_owned() {
                 /usr/local/bin/xray) srv=xray ;;
                 /usr/local/bin/sing-box) srv=sing-box ;;
                 /usr/local/bin/hysteria) srv=hysteria ;;
+                /usr/local/bin/ssserver) srv=shadowsocks ;;
                 /usr/local/bin/xray-latest) srv=xray-latest ;;
                 *) return 1 ;;
             esac
@@ -4045,7 +4046,7 @@ release_ports() {
     # must be re-deployed, not merely restarted. Read-only probe; a probe
     # failure simply omits that service from the list (no false warning).
     local _s1low2_stopped='' _s1low2_srv _s1low2_state
-    for _s1low2_srv in xray sing-box hysteria; do
+    for _s1low2_srv in xray sing-box hysteria shadowsocks; do
         abox_owns_service "$_s1low2_srv" 2>/dev/null || continue
         case " ${ABOX_DEPLOY_TX_TARGETS:-} " in *" $_s1low2_srv "*) continue ;; esac
         _s1low2_state=$(service_active_state_value "$_s1low2_srv" 2>/dev/null || true)
@@ -4322,6 +4323,16 @@ validate_downloaded_asset() {
         singbox_core.tar.gz)
             tar -tzf "$f" >/dev/null 2>&1 || { printf '%s\n' "$(tr_msg va_sb_tar)" >&2; return 1; }
             ;;
+        ss_core.tar.xz)
+            # python3 tarfile/lzma, not tar -J: xz-utils is not in
+            # ensure_commands, python3 is.
+            python3 -I - "$f" <<'PY_SS_TAR_CHECK' >/dev/null 2>&1 || { printf '%s\n' "$(tr_msg va_sb_tar)" >&2; return 1; }
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'r:xz') as tf:
+    names = [m.name for m in tf if m.isfile()]
+    assert names.count('ssserver') == 1
+PY_SS_TAR_CHECK
+            ;;
         hysteria_core)
             magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n' || true)
             [[ "$magic" == '7f454c46' ]] || { printf '%s\n' "$(tr_msg va_hy2_elf)" >&2; return 1; }
@@ -4463,6 +4474,42 @@ validate_core_asset_binary_version() {
             output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
+        ss_core.tar.xz)
+            binary="$workdir/ssserver"
+            if ! extract_tar_regular_basename_safely "$f" ssserver "$binary" xz; then rm -rf -- "$workdir"; return 1; fi
+            chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" --version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
+            [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
+            ;;
         hysteria_core)
             # R6-06: a bare $f with no '/' would resolve through PATH
             # instead of the downloaded file; pin it to this directory.
@@ -4557,9 +4604,10 @@ PY_ZIP_EXTRACT
 }
 
 extract_tar_regular_basename_safely() {
-    local archive="$1" basename="$2" dest="$3"
+    local archive="$1" basename="$2" dest="$3" _tar_mode="${4:-gz}"
     [[ -s "$archive" && "$basename" =~ ^[A-Za-z0-9._-]+$ && -n "$dest" ]] || return 1
-    python3 -I - "$archive" "$basename" "$dest" <<'PY_TAR_EXTRACT'
+    case "$_tar_mode" in gz|xz) ;; *) return 1 ;; esac
+    python3 -I - "$archive" "$basename" "$dest" "$_tar_mode" <<'PY_TAR_EXTRACT'
 import os, posixpath, sys, tarfile
 import resource
 # S6 (R51-M1 follow-up): bound this process's address space. tarfile
@@ -4578,13 +4626,14 @@ try:
     resource.setrlimit(resource.RLIMIT_AS, (_cap, _hard))
 except Exception:
     raise SystemExit(1)
-archive, wanted, dest = sys.argv[1:]
+archive, wanted, dest = sys.argv[1:4]
+tar_mode = sys.argv[4] if len(sys.argv) > 4 else 'gz'
 MAX_MEMBERS = 10000
 MAX_FILE = 512 * 1024 * 1024
 created = False
 try:
     if os.path.lexists(dest): raise ValueError('destination exists')
-    with tarfile.open(archive, 'r:gz') as tf:
+    with tarfile.open(archive, 'r:' + tar_mode) as tf:
         # Stream enumeration, bounded by MAX_MEMBERS: CPython caches
         # iterated TarInfo objects, so this is bounded-by-cap, not
         # constant memory. The count check runs before further
@@ -4730,7 +4779,7 @@ abox_fetch_guard_start() {
     # foreground stalls past the budget, the watchdog restarts exactly
     # these with their still-untouched configs.
     : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
-    for _srv in xray sing-box hysteria; do
+    for _srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
             printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
         fi
@@ -5429,6 +5478,23 @@ singbox_asset_regex() {
     fi
 }
 
+# shadowsocks-rust release asset: shadowsocks-<tag>.<arch>-unknown-linux-<libc>.tar.xz
+# (gnu on glibc distros, musl on Alpine; same libc fail-closed rule as sing-box).
+shadowsocks_asset_regex() {
+    if [[ "${release:-}" == 'alpine' ]]; then
+        printf '%s\n' "^shadowsocks-v[0-9]+\.[0-9]+\.[0-9]+\.${SS_ARCH}-unknown-linux-musl\.tar\.xz$"
+    else
+        printf '%s\n' "^shadowsocks-v[0-9]+\.[0-9]+\.[0-9]+\.${SS_ARCH}-unknown-linux-gnu\.tar\.xz$"
+    fi
+}
+shadowsocks_asset_leaf() { # $1=tag -> upstream/mirror asset filename
+    if [[ "${release:-}" == 'alpine' ]]; then
+        printf 'shadowsocks-%s.%s-unknown-linux-musl.tar.xz\n' "$1" "$SS_ARCH"
+    else
+        printf 'shadowsocks-%s.%s-unknown-linux-gnu.tar.xz\n' "$1" "$SS_ARCH"
+    fi
+}
+
 decimal_component_compare() {
     local a="${1:-}" b="${2:-}" LC_ALL=C
     [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 2
@@ -5598,7 +5664,7 @@ core_version_probe_safe() {
 core_release_ref_valid() {
     local repo="${1:-}" ref="${2:-}"
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box) [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
+        XTLS/Xray-core|SagerNet/sing-box|shadowsocks/shadowsocks-rust) [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
         HyNetworks/hysteria) [[ "$ref" =~ ^app/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
         *) return 1 ;;
     esac
@@ -5607,7 +5673,7 @@ core_release_ref_valid() {
 core_latest_stable_tag_from_json() {
     local repo="${1:-}" release_json="${2:-}" pattern tag
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box) pattern='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
+        XTLS/Xray-core|SagerNet/sing-box|shadowsocks/shadowsocks-rust) pattern='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
         HyNetworks/hysteria) pattern='^app/v[0-9]+\.[0-9]+\.[0-9]+$' ;;
         *) return 1 ;;
     esac
@@ -5643,7 +5709,7 @@ core_latest_stable_release_ref() {
     # is not a valid release list. Callers must not collapse these codes.
     local repo="${1:-}" json tag page=1 count
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;;
+        XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria|shadowsocks/shadowsocks-rust) ;;
         *) return 1 ;;
     esac
     # M3-B2 (P1-13): the release list is paginated (100 per page): a repo
@@ -5693,13 +5759,14 @@ core_release_mirror_version() {
         XTLS/Xray-core) printf '%s\n' "$ABOX_XRAY_MIRROR_VERSION" ;;
         SagerNet/sing-box) printf '%s\n' "$ABOX_SINGBOX_MIRROR_VERSION" ;;
         HyNetworks/hysteria) printf '%s\n' "$ABOX_HYSTERIA_MIRROR_VERSION" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "$ABOX_SHADOWSOCKS_MIRROR_VERSION" ;;
         *) return 1 ;;
     esac
 }
 
 core_latest_mirror_tag_from_text() {
     local repo="${1:-}" versions="${2:-}" key ref
-    case "$repo" in XTLS/Xray-core) key='Xray' ;; SagerNet/sing-box) key='sing-box' ;; HyNetworks/hysteria) key='Hysteria' ;; *) return 1 ;; esac
+    case "$repo" in XTLS/Xray-core) key='Xray' ;; SagerNet/sing-box) key='sing-box' ;; HyNetworks/hysteria) key='Hysteria' ;; shadowsocks/shadowsocks-rust) key='Shadowsocks' ;; *) return 1 ;; esac
     [[ -n "$versions" ]] || return 1
     ref=$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' <<< "$versions") || return 1
     core_release_ref_valid "$repo" "$ref" || return 1
@@ -5709,7 +5776,7 @@ core_latest_mirror_tag_from_text() {
 
 core_latest_mirror_release_ref() {
     local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts='' _m_max_time=15
-    case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;; *) return 1 ;; esac
+    case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria|shadowsocks/shadowsocks-rust) ;; *) return 1 ;; esac
     base="${ABOX_CORE_MIRROR_BASE:-$ABOX_CORE_MIRROR_BASE_DEFAULT}"
     [[ -n "$base" ]] || return 1
     case "$base" in
@@ -5801,6 +5868,9 @@ core_mirror_asset_leaf() {
                 printf 'hysteria-%s-linux-%s\n' "$hysteria_leaf" "$HY2_ARCH"
             fi
             ;;
+        shadowsocks/shadowsocks-rust:ss_core.tar.xz)
+            shadowsocks_asset_leaf "$version"
+            ;;
         *) return 1 ;;
     esac
 }
@@ -5810,6 +5880,7 @@ core_resolved_version() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_RESOLVED_XRAY_VERSION:-}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_RESOLVED_SINGBOX_VERSION:-}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_RESOLVED_HYSTERIA_VERSION:-}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_RESOLVED_SHADOWSOCKS_VERSION:-}" ;;
         *) return 1 ;;
     esac
 }
@@ -5819,6 +5890,7 @@ core_resolved_source() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_RESOLVED_XRAY_SOURCE:-}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_RESOLVED_SINGBOX_SOURCE:-}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_RESOLVED_HYSTERIA_SOURCE:-}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_RESOLVED_SHADOWSOCKS_SOURCE:-}" ;;
         *) return 1 ;;
     esac
 }
@@ -5831,6 +5903,7 @@ core_set_resolved_target() {
         XTLS/Xray-core) ABOX_RESOLVED_XRAY_VERSION="$ref"; ABOX_RESOLVED_XRAY_SOURCE="$source" ;;
         SagerNet/sing-box) ABOX_RESOLVED_SINGBOX_VERSION="$ref"; ABOX_RESOLVED_SINGBOX_SOURCE="$source" ;;
         HyNetworks/hysteria) ABOX_RESOLVED_HYSTERIA_VERSION="$ref"; ABOX_RESOLVED_HYSTERIA_SOURCE="$source" ;;
+        shadowsocks/shadowsocks-rust) ABOX_RESOLVED_SHADOWSOCKS_VERSION="$ref"; ABOX_RESOLVED_SHADOWSOCKS_SOURCE="$source" ;;
         *) return 1 ;;
     esac
 }
@@ -5840,6 +5913,7 @@ clear_core_release_resolution() {
         XTLS/Xray-core) ABOX_RESOLVED_XRAY_VERSION=''; ABOX_RESOLVED_XRAY_SOURCE='' ;;
         SagerNet/sing-box) ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE='' ;;
         HyNetworks/hysteria) ABOX_RESOLVED_HYSTERIA_VERSION=''; ABOX_RESOLVED_HYSTERIA_SOURCE='' ;;
+        shadowsocks/shadowsocks-rust) ABOX_RESOLVED_SHADOWSOCKS_VERSION=''; ABOX_RESOLVED_SHADOWSOCKS_SOURCE='' ;;
         *) return 1 ;;
     esac
 }
@@ -5853,6 +5927,7 @@ core_update_policy() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_XRAY_UPDATE_POLICY:-auto-stable}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_SINGBOX_UPDATE_POLICY:-auto-stable}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_HYSTERIA_UPDATE_POLICY:-auto-stable}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_SHADOWSOCKS_UPDATE_POLICY:-auto-stable}" ;;
         *) return 1 ;;
     esac
 }
@@ -5863,6 +5938,7 @@ resolve_core_release_target() {
         XTLS/Xray-core) override="${ABOX_XRAY_VERSION:-}"; default_ref="$ABOX_XRAY_DEFAULT_VERSION" ;;
         SagerNet/sing-box) override="${ABOX_SINGBOX_VERSION:-}"; default_ref="$ABOX_SINGBOX_DEFAULT_VERSION" ;;
         HyNetworks/hysteria) override="${ABOX_HYSTERIA_APP_VERSION:-}"; default_ref="$ABOX_HYSTERIA_DEFAULT_VERSION" ;;
+        shadowsocks/shadowsocks-rust) override="${ABOX_SHADOWSOCKS_VERSION:-}"; default_ref="$ABOX_SHADOWSOCKS_DEFAULT_VERSION" ;;
         *) return 1 ;;
     esac
     if [[ -n "$override" ]]; then
@@ -6081,7 +6157,7 @@ core_fetch_upstream_release_asset() {
 
 fetch_github_release() {
     local repo="${1:-}" output_file="${2:-}" dest_file="${3:-}" asset_re='' target_ref='' target_source='' mirror_ref='' _pin_ref=''
-    case "$repo:$output_file" in XTLS/Xray-core:xray_core.zip) asset_re="^Xray-linux-${XRAY_ARCH}[.]zip$" ;; SagerNet/sing-box:singbox_core.tar.gz) asset_re="$(singbox_asset_regex)" ;; HyNetworks/hysteria:hysteria_core) asset_re="^hysteria-linux-${HY2_ARCH}$" ;; *) die "$(tprintf fg_no_rule "$repo" "$output_file")" ;; esac
+    case "$repo:$output_file" in XTLS/Xray-core:xray_core.zip) asset_re="^Xray-linux-${XRAY_ARCH}[.]zip$" ;; SagerNet/sing-box:singbox_core.tar.gz) asset_re="$(singbox_asset_regex)" ;; HyNetworks/hysteria:hysteria_core) asset_re="^hysteria-linux-${HY2_ARCH}$" ;; shadowsocks/shadowsocks-rust:ss_core.tar.xz) asset_re="$(shadowsocks_asset_regex)" ;; *) die "$(tprintf fg_no_rule "$repo" "$output_file")" ;; esac
     resolve_core_release_target "$repo" || die "$(tprintf fg_resolve "$repo")"
     target_ref=$(core_resolved_version "$repo") || die "$(tprintf fg_read_ver "$repo")"
     target_source=$(core_resolved_source "$repo") || die "$(tprintf fg_read_src "$repo")"

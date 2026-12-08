@@ -5510,7 +5510,20 @@ deploy_xray() {
     init_system_environment
     load_optional_abox_env_or_die
     light_preflight_check
-    if [[ "$MODE_IN" == *'ALL'* ]]; then residue_takeover_plan xray hysteria || return 1; assert_no_foreign_core_conflicts xray hysteria; else residue_takeover_plan xray || return 1; assert_no_foreign_core_conflicts xray; fi
+    # Native-core impl choice, before residue/transaction so the
+    # family set is known up front. SS-only native is the standalone
+    # shadowsocks deployment; xray ALL Hy2 is always official.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'ALL'* ]]; then HY2_IMPL='native'; fi
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    local -a _dx_families=(xray)
+    [[ "$MODE_IN" == *'ALL'* ]] && _dx_families+=(hysteria)
+    [[ "$SS_IMPL" == 'native' ]] && _dx_families+=(shadowsocks)
+    residue_takeover_plan "${_dx_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_dx_families[@]}"
     # MENU-PORT fix1 (20261128): reset the conversion flag for this deploy;
     # only the removal confirmation inside confirm_deployment_replacement
     # may set it. When set, load the old .env wizard ports right here --
@@ -5525,7 +5538,7 @@ deploy_xray() {
     # them, like the pre_install_setup exit below does, or a later
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
-    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    begin_deployment_transaction "xray ${MODE_IN} deployment" "${_dx_families[@]}" || { _f3_clear_rebuild_wizard_defaults; return 1; }
     # Q4-1: the legacy retire runs INSIDE the transaction, right
     # after begin took the pre-deployment backup. The retire
     # registers its snapshot in the transaction, so a later commit
@@ -5677,6 +5690,9 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during Xray deploy.'
+    fi
     # FAIL-1: end-to-end Reality verification before this deploy may
     # report success. Auto-selected SNI that fails the real handshake
     # swaps candidates (config rewrite + restart + re-verify, <=3);
@@ -5702,7 +5718,7 @@ EOF_SVC
     fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
-    if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
+    prune_owned_core_families_except "${_dx_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -5755,6 +5771,7 @@ EOF_SVC
         case "$_s2n03_c" in
             xray) ;;
             hy2) [[ "$MODE_IN" == *'ALL'* ]] || continue ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
             *) continue ;;
         esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
@@ -5994,7 +6011,7 @@ singbox_orphan_rebuild_prompt() {
     # only on an explicit 'y'/'Y'. $1 = the MODE_IN that was asked
     # for (VISION or ALL).
     local _mode_in="$1" _other='' _c
-    for _c in xray hysteria; do
+    for _c in xray hysteria shadowsocks; do
         if abox_owns_service "$_c" || abox_owns_config_only_core_dir "$_c"; then
             _other+="$_c "
         fi
@@ -6124,11 +6141,26 @@ deploy_singbox() {
                 ;;
         esac
     fi
-    residue_takeover_plan sing-box || return 1
-    assert_no_foreign_core_conflicts sing-box
+    # Native-core impl choices, before residue/transaction (see
+    # deploy_xray). SS-only native and Hy2-only native are the
+    # standalone official deployments.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+        HY2_IMPL=$(prompt_impl_choice hy2 "${ABOX_HY2_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_HY2_IMPL=${ABOX_HY2_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'HY2' && "$HY2_IMPL" == 'native' ]]; then SS_IMPL=''; deploy_official_hy2 NORMAL; return $?; fi
+    fi
+    local -a _ds_families=(sing-box)
+    [[ "$SS_IMPL" == 'native' ]] && _ds_families+=(shadowsocks)
+    [[ "$HY2_IMPL" == 'native' ]] && _ds_families+=(hysteria)
+    residue_takeover_plan "${_ds_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_ds_families[@]}"
     confirm_deployment_replacement singbox "$MODE_IN"
     standalone_preserve_snapshot sing-box /etc/sing-box/config.json || return 1
-    begin_deployment_transaction "sing-box ${MODE_IN} deployment" sing-box || return 1
+    begin_deployment_transaction "sing-box ${MODE_IN} deployment" "${_ds_families[@]}" || return 1
     # N-2 follow-up (2026-12-02): the clean block below deletes live
     # owned firewall rules before the wizard prompts; set the flag
     # first so a prompt abort can restore them. The count is the
@@ -6183,7 +6215,7 @@ deploy_singbox() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+    if [[ ( "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ) && "$HY2_IMPL" != 'native' ]]; then
         HY2_PASS=$(rand_alnum 20) || die 'Hysteria 2 password generation failed.'
         HY2_OBFS=$(rand_alnum 16) || die 'Hysteria 2 obfuscation password generation failed.'
         [[ -n "${HY2_DOMAIN:-}" ]] && cert_cn="$HY2_DOMAIN"
@@ -6198,7 +6230,7 @@ deploy_singbox() {
     /usr/local/bin/sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1 || die "$(tr_msg dp_sb_check)"
     standalone_preserve_restore sing-box /etc/sing-box/config.json || { deployment_transaction_rollback; return 1; }
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' ]]; then
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' && "${HY2_HOP_IMPL:-}" == 'manual' ]]; then
         # A-02: CAP_NET_ADMIN removed (see HY2_CAPS).
         SB_CAPS='CAP_NET_BIND_SERVICE'
         SB_PRE_START="ExecStartPre=-+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true'
@@ -6282,6 +6314,12 @@ EOF_SVC
     fi
     prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
     service_manager start sing-box
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during sing-box deploy.'
+    fi
+    if [[ "$HY2_IMPL" == 'native' ]]; then
+        deploy_official_hy2 SILENT || die 'HY2 deployment failed during sing-box deploy.'
+    fi
     setup_active_defense
     setup_health_monitor
     # FAIL-1: end-to-end Reality verification (see deploy_xray).
@@ -6293,7 +6331,7 @@ EOF_SVC
     fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
-    prune_owned_core_families_except sing-box
+    prune_owned_core_families_except "${_ds_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -6364,7 +6402,12 @@ EOF_SVC
         # core's config left on disk belongs to a pruned stack --
         # adopting it here would resurrect its registry and export
         # dead links.
-        [[ "$_s2n03_c" == 'sing-box' ]] || continue
+        case "$_s2n03_c" in
+            sing-box) ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
+            hy2) [[ "$HY2_IMPL" == 'native' ]] || continue ;;
+            *) continue ;;
+        esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
@@ -6877,7 +6920,7 @@ PY_VNSTAT_TOTAL_MONITOR
 }
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -6908,7 +6951,7 @@ valid_monitor_interface_name() {
 }
 any_owned_service() {
     local srv
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         owned "$srv" 2>/dev/null && return 0
     done
     return 1
@@ -6919,6 +6962,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -6992,7 +7036,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -7068,6 +7112,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -7374,9 +7419,15 @@ expected_service_list() {
         xray)
             svcs+=(xray)
             if [[ "${MODE:-}" == *ALL* ]]; then svcs+=(hysteria); fi
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
             ;;
-        singbox) svcs+=(sing-box) ;;
+        singbox)
+            svcs+=(sing-box)
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
+            if [[ "${HY2_IMPL:-}" == 'native' ]]; then svcs+=(hysteria); fi
+            ;;
         hysteria) svcs+=(hysteria) ;;
+        shadowsocks) svcs+=(shadowsocks) ;;
         # R26-H-NF-04 (main side): no main pair is a legitimate
         # undeployed state, not unreadable state — fall through to the
         # owned-services mirror below, exactly like
@@ -7388,7 +7439,7 @@ expected_service_list() {
     # only when their unit is verifiably A-Box-owned; foreign services
     # are never touched.
     local srv _s dup
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         dup=0
         for _s in "${svcs[@]}"; do
             if [[ "$_s" == "$srv" ]]; then dup=1; break; fi
@@ -7670,7 +7721,7 @@ stop_all_owned_services() {
     # still attempted first in that case).
     local srv _rc=0 _list=''
     if ! _list=$(expected_service_list); then
-        for srv in xray sing-box hysteria; do
+        for srv in xray sing-box hysteria shadowsocks; do
             owned "$srv" || continue
             stop_owned "$srv" || _rc=1
         done

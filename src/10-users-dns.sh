@@ -388,6 +388,7 @@ users_cfg_of() {
         xray) printf '%s' "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" ;;
         sing-box) printf '%s' '/etc/sing-box/config.json' ;;
         hy2) printf '%s' '/etc/hysteria/config.yaml' ;;
+        shadowsocks) printf '%s' '/etc/shadowsocks/config.json' ;;
         *) return 1 ;;
     esac
 }
@@ -397,6 +398,7 @@ users_svc_of() {
         xray) printf '%s' 'xray' ;;
         sing-box) printf '%s' 'sing-box' ;;
         hy2) printf '%s' 'hysteria' ;;
+        shadowsocks) printf '%s' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -406,6 +408,7 @@ users_bin_of() {
         xray) printf '%s' "${XRAY_SLOT_BIN:-/usr/local/bin/xray}" ;;
         sing-box) printf '%s' '/usr/local/bin/sing-box' ;;
         hy2) printf '%s' '/usr/local/bin/hysteria' ;;
+        shadowsocks) printf '%s' '/usr/local/bin/ssserver' ;;
         *) return 1 ;;
     esac
 }
@@ -450,7 +453,7 @@ users_reg_write() {
     # function releases nothing on return.
     local core="$1" tag="$2" content="$3" dest='' ec='' et='' home=''
     local _reg_write_locked=0 _reg_write_caller_trap=''
-    case "$core" in xray|sing-box|hy2) ;; *) return 1 ;; esac
+    case "$core" in xray|sing-box|hy2|shadowsocks) ;; *) return 1 ;; esac
     dest=$(users_reg_file "$core" "$tag") || return 1
     mkdir_private "$(dirname -- "$dest")" 2>/dev/null || return 1
     if [[ "${ABOX_USERS_REG_LOCK_ID:-}" != "$core/$tag" ]]; then
@@ -534,7 +537,7 @@ users_commit_cfg() {
         sing-box)
             [[ -x "$bin" ]] || return 1
             "$bin" check -c "$newf" >/dev/null 2>&1 || return 1 ;;
-        hy2) : ;; # no offline checker; service restart is the validation
+        hy2|shadowsocks) : ;; # no offline checker; service restart is the validation
     esac
     install_file_atomically "$newf" "$cfg" 600 || return 1
     local _perm_ok=1
@@ -542,6 +545,7 @@ users_commit_cfg() {
         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || _perm_ok=0 ;;
         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || _perm_ok=0 ;;
         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || _perm_ok=0 ;;
+        shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || _perm_ok=0 ;;
     esac
     # 05g-M3: a failed permission prep used to be swallowed (|| true)
     # and the commit reported success -- with the service deliberately
@@ -562,6 +566,7 @@ users_commit_cfg() {
                     xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                     sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                     hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                 esac
                 return 1
             fi
@@ -590,6 +595,7 @@ users_commit_cfg() {
                         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                     esac
                     restart_service_soft "$svc" >/dev/null 2>&1 || return 2
                     return 1
@@ -737,7 +743,7 @@ users_adopt() {
     # JSONC-stripped view: a commented config makes raw jq fail and
     # the empty protocol below is misread as "no such protocol".
     # Hy2 keeps the raw file (YAML, not JSONC).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-adopt-json.XXXXXX) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -788,6 +794,13 @@ users_adopt() {
         hy2)
             proto='hysteria2'
             raw=$(users_hy2_read_users "$cfg") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            ;;
+        shadowsocks)
+            proto='shadowsocks'
+            raw=$(jq -c 'if ((.users // null) | type) == "array" and ((.users // []) | length) > 0 then [.users[] | {name: (.name // "main"), secret: (.password // "")}] else [{name: "main", secret: (.password // ""), password_only: true}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            if jq -e '((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
+                ssecret=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1)
+            fi
             ;;
         *) (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
@@ -2201,7 +2214,7 @@ users_sync() {
     # snapshot reads, config rewrite) go through the JSONC-stripped
     # view, like users_adopt: raw jq on a commented config fails and
     # sync misreads the live state. Hy2 keeps the raw file (YAML).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-usync-json.XXXXXX) || { msg "users_sync stage SYNC-09: stripped-view temp creation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC strip failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -2218,6 +2231,7 @@ users_sync() {
         case "$core" in
             xray) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .settings.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             sing-box) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
+            shadowsocks) eff_ss=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             hy2) : ;;
         esac
         [[ -n "$eff_ss" ]] && promote=1
@@ -2362,6 +2376,25 @@ users_sync() {
             ;;
         hy2)
             users_hy2_write_users "$cfg" "$enabled" "$tmp" || { msg "users_sync stage SYNC-17: hy2 users write failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            ;;
+        shadowsocks)
+            # Native SS2022 EIH: .password is the server key (iPSK),
+            # .users[] carry per-user keys. All-disabled flips to a
+            # random deny key with no users (never an empty/open
+            # password); re-enable rewrites from the registry.
+            local _ss_deny=''
+            if (( encount == 0 )); then
+                _ss_deny=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r')
+                [[ -n "$_ss_deny" ]] || { msg "users_sync stage SYNC-17: shadowsocks deny key generation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            fi
+            if ! jq --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --arg deny "$_ss_deny" '
+                if ($users[0] | length) == 0 then .password = $deny | del(.users)
+                elif $ss != "" then .password = $ss | .users = [$users[0][] | {name: .name, password: .secret}]
+                else .password = $users[0][0].secret | del(.users) end
+            ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
+                msg "users_sync stage SYNC-17: shadowsocks config rewrite failed" >&2
+                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
+            fi
             ;;
         *) msg "users_sync stage SYNC-18: unknown core" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
@@ -2645,6 +2678,14 @@ _users_live_inbound_exists() {
         [[ -e "$_cfg" ]] || return 1
         [[ -f "$_cfg" ]] || return 2
         [[ -s "$_cfg" ]] || return 2
+        return 0
+    fi
+    if [[ "$_core" == shadowsocks ]]; then
+        _cfg='/etc/shadowsocks/config.json'
+        [[ -L "$_cfg" ]] && return 2
+        [[ -e "$_cfg" ]] || return 1
+        [[ -f "$_cfg" && -s "$_cfg" ]] || return 2
+        jq -e '.server_port != null and (.password // "") != ""' "$_cfg" >/dev/null 2>&1 || return 2
         return 0
     fi
     _cfg=$(users_cfg_of "$_core" 2>/dev/null || echo '')

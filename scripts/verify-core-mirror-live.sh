@@ -42,7 +42,7 @@ DEFAULT_BASE_URL='https://github.com/alariclin/A-Box/releases/download/core-bina
 DEFAULT_REPO='alariclin/A-Box'
 DEFAULT_TAG='core-binaries'
 DEFAULT_API_BASE='https://api.github.com'
-REQUIRED_KEYS='schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64'
+REQUIRED_KEYS='schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 Shadowsocks Shadowsocks-x86_64-gnu Shadowsocks-x86_64-musl Shadowsocks-aarch64-gnu Shadowsocks-aarch64-musl cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64'
 
 FULL=0
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -168,12 +168,12 @@ for meta in CORE-VERSIONS SHA256SUMS; do
 done
 
 # --- CORE-VERSIONS compliance (signed bytes are now trusted to parse) ----
-# No duplicate keys, no unknown keys, all 19 required keys present and
+# No duplicate keys, no unknown keys, all 24 required keys present and
 # non-empty, schema == 1, updated_at_utc strictly parsed and >= floor.
 python3 -I - "$WORK/CORE-VERSIONS" "$MIN_TS" <<'PYEOF' || fail metadata 'CORE-VERSIONS compliance check failed (see above)'
 import sys
 path, floor = sys.argv[1], sys.argv[2]
-required = "schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64".split()
+required = "schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 Shadowsocks Shadowsocks-x86_64-gnu Shadowsocks-x86_64-musl Shadowsocks-aarch64-gnu Shadowsocks-aarch64-musl cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64".split()
 data = open(path, "rb").read()
 if b"\x00" in data:
     print("[FAIL] metadata: CORE-VERSIONS contains NUL", file=sys.stderr); sys.exit(1)
@@ -204,7 +204,7 @@ if not m:
 compact = "".join(m.groups())
 if compact < floor:
     print(f"[FAIL] metadata: updated_at_utc {ts} is older than trust floor {floor}", file=sys.stderr); sys.exit(1)
-print(f"[PASS] metadata: CORE-VERSIONS 19 keys, schema 1, updated_at_utc {ts} >= floor")
+print(f"[PASS] metadata: CORE-VERSIONS 24 keys, schema 1, updated_at_utc {ts} >= floor")
 PYEOF
 
 # --- SHA256SUMS format gate (publish-job F-12 + traversal hardening) -----

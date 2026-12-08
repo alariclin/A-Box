@@ -28,12 +28,13 @@ tag_of() { grep "^$1=" "$VERIFIED/CORE-VERSIONS" | cut -d= -f2; }
 
 # --- Tag formats (same regexes as the upload step; before any API use) ---
 XRAY_TAG="$(tag_of Xray)"; SB_TAG="$(tag_of sing-box)"; HY_TAG="$(tag_of Hysteria)"
-CF_TAG="$(tag_of cloudflared)"; WG_TAG="$(tag_of wgcf)"
+CF_TAG="$(tag_of cloudflared)"; WG_TAG="$(tag_of wgcf)"; SS_TAG="$(tag_of Shadowsocks)"
 [[ "$XRAY_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid Xray tag: $XRAY_TAG"; exit 1; }
 [[ "$SB_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid sing-box tag: $SB_TAG"; exit 1; }
 [[ "$HY_TAG" =~ ^app/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid Hysteria tag: $HY_TAG"; exit 1; }
 [[ "$CF_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid cloudflared tag: $CF_TAG"; exit 1; }
 [[ "$WG_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid wgcf tag: $WG_TAG"; exit 1; }
+[[ "$SS_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid Shadowsocks tag: $SS_TAG"; exit 1; }
 
 # --- R4N19-02: per-arch record filenames must carry the key's arch marker ---
 # A swapped mapping (Xray-amd64 -> arm64 file) passes every digest check
@@ -55,6 +56,10 @@ check_arch sing-box-arm64-glibc "linux-arm64-glibc" ""
 check_arch sing-box-arm64-musl "linux-arm64-musl" ""
 check_arch Hysteria-amd64 "linux-amd64" "arm64"
 check_arch Hysteria-arm64 "linux-arm64" ""
+check_arch Shadowsocks-x86_64-gnu "x86_64-unknown-linux-gnu" "aarch64"
+check_arch Shadowsocks-x86_64-musl "x86_64-unknown-linux-musl" "aarch64"
+check_arch Shadowsocks-aarch64-gnu "aarch64-unknown-linux-gnu" ""
+check_arch Shadowsocks-aarch64-musl "aarch64-unknown-linux-musl" ""
 check_arch cloudflared-amd64 "linux-amd64" "arm64"
 check_arch cloudflared-arm64 "linux-arm64" ""
 check_arch wgcf-amd64 "linux_amd64" "arm64"
@@ -103,6 +108,7 @@ check_stable_release() { # $1 = repo, $2 = tag for API, $3 = display tag
 check_stable_release "XTLS/Xray-core" "$XRAY_TAG" "$XRAY_TAG" || exit 1
 check_stable_release "SagerNet/sing-box" "$SB_TAG" "$SB_TAG" || exit 1
 check_stable_release "HyNetworks/hysteria" "$HY_TAG" "$HY_TAG" || exit 1
+check_stable_release "shadowsocks/shadowsocks-rust" "$SS_TAG" "$SS_TAG" || exit 1
 check_stable_release "cloudflare/cloudflared" "$CF_TAG" "$CF_TAG" || exit 1
 check_stable_release "ViRb3/wgcf" "v$WG_TAG" "$WG_TAG" || exit 1
 
@@ -121,7 +127,7 @@ for f in "$VERIFIED"/*; do
   [[ -f "$f" ]] || continue
   name="$(basename "$f")"
   case "$name" in
-    Xray-*.zip|sing-box-*.tar.gz|hysteria-*|cloudflared-*|wgcf_*) ;;
+    Xray-*.zip|sing-box-*.tar.gz|hysteria-*|shadowsocks-*.tar.xz|cloudflared-*|wgcf_*) ;;
     *) continue ;;
   esac
   gh_digest="$(jq -r --arg n "$name" '[.assets[]? | select(.name == $n)] | if length == 1 then .[0].digest // empty else empty end' <<< "$release_json")"
@@ -200,7 +206,7 @@ if [[ "$BASELINE_AUTH" -eq 1 ]]; then
   # R9C19-N2: no downgrade vs the authenticated current pins.
   if [[ -f "$TMPD/CORE-VERSIONS" ]]; then
     cur() { grep "^$1=" "$TMPD/CORE-VERSIONS" | cut -d= -f2; }
-    for key in Xray sing-box Hysteria cloudflared wgcf; do
+    for key in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
       old="$(cur "$key")"; new="$(tag_of "$key")"
       [[ -n "$old" && -n "$new" ]] || continue
       cmp="$(semver_cmp "$new" "$old")"

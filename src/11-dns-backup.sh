@@ -5567,7 +5567,7 @@ managed_service_state_value() {
 capture_managed_service_state() {
     local out="$1" srv _owns_rc=0
     : > "$out" || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # Audit 20261203 BKR-01: abox_owns_service is three-state
         # (0 owned / 1 not owned / >=2 query error, e.g. grep rc 2
         # on an unreadable unit file). The old `|| continue`
@@ -5630,7 +5630,7 @@ _apply_managed_service_state_file() {
         IFS='|' read -r srv active enabled extra <<< "$line"
         [[ -z "${extra:-}" ]] || return 1
         case "$srv" in
-            xray|sing-box|hysteria|xray-latest) ;;
+            xray|sing-box|hysteria|shadowsocks|xray-latest) ;;
             *) return 1 ;;
         esac
         [[ "$active" =~ ^[01]$ && "$enabled" =~ ^(enabled|enabled-runtime|indirect|disabled)$ ]] || return 1
@@ -7416,6 +7416,10 @@ backup_root_contains_service() {
             /usr/local/bin/hysteria /etc/hysteria
             /etc/systemd/system/hysteria.service /etc/init.d/hysteria /etc/conf.d/hysteria
         ) ;;
+        shadowsocks) paths=(
+            /usr/local/bin/ssserver /etc/shadowsocks
+            /etc/systemd/system/shadowsocks.service /etc/init.d/shadowsocks /etc/conf.d/shadowsocks
+        ) ;;
         xray-latest) paths=(
             /usr/local/bin/xray-latest /etc/ddr/xray-latest
             /etc/systemd/system/xray-latest.service /etc/init.d/xray-latest /etc/conf.d/xray-latest
@@ -7448,7 +7452,7 @@ validate_backup_core_init_compatibility() {
     local root="$1" srv backup_init current_init contains_rc
     current_init=$(effective_init_system) || return 1
     [[ "$current_init" == systemd || "$current_init" == openrc ]] || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv"
         contains_rc=$?
         case "$contains_rc" in
@@ -7542,7 +7546,7 @@ validate_managed_paths_file() {
     # their manifest. It is only tolerated here for validation of old
     # backups; it is never installed, managed, or restored.
     allowed_paths+=$'\n/usr/local/bin/sb'
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # G8-4 follow-up: on a host with no recognisable init system the
         # plain enumeration fails closed, which must not break offline
         # validation (backup/restore/convert on an Alpine container or
@@ -7567,7 +7571,7 @@ validate_services_state_file() {
     awk -F'|' '
       NF==0 {next}
       {n++}
-      NF!=3 || $1 !~ /^(xray|sing-box|hysteria|xray-latest)$/ || $2 !~ /^[01]$/ || $3 !~ /^(enabled|enabled-runtime|indirect|disabled)$/ {bad=1; exit}
+      NF!=3 || $1 !~ /^(xray|sing-box|hysteria|shadowsocks|xray-latest)$/ || $2 !~ /^[01]$/ || $3 !~ /^(enabled|enabled-runtime|indirect|disabled)$/ {bad=1; exit}
       seen[$1]++ {bad=1; exit}
       # R1-06c: a zero-row file is not a valid state file: without a
       # row count the empty input exited 0 (bad never set), so a
@@ -7631,7 +7635,7 @@ validate_extracted_backup_content() {
     # capture lost rows and the strict R1-06c rejection still applies.
     # Non-empty files are always strictly validated, as before.
     if [[ -f "$work/meta/services.state" && ! -L "$work/meta/services.state" && ! -s "$work/meta/services.state" ]]; then
-        for srv in xray sing-box hysteria xray-latest; do
+        for srv in xray sing-box hysteria shadowsocks xray-latest; do
             backup_root_contains_service "$root" "$srv" || continue
             backup_root_service_is_config_only "$root" "$srv" || return 1
         done
@@ -7665,7 +7669,7 @@ validate_extracted_backup_content() {
         _run_sha=$(sha256sum -- "$root$ABOX_DIR/user-guard-runner.sh" 2>/dev/null | awk '{print $1}')
         [[ "${_run_sha,,}" == "${_rec_sha,,}" ]] || return 1
     fi
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv" || continue
         if backup_root_service_is_config_only "$root" "$srv"; then
             # A-04: Config-only backup must NOT declare service as running,
@@ -7721,7 +7725,7 @@ validate_extracted_backup_content() {
     # in the loop; the G8-4 empty-file case has no rows at all,
     # so both directions are vacuous there.)
     local _bkr_row_srv=''
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if backup_root_contains_service "$root" "$srv" && ! backup_root_service_is_config_only "$root" "$srv"; then
             grep -Eq "^${srv}\|" "$work/meta/services.state" 2>/dev/null || return 1
         fi
@@ -7744,7 +7748,7 @@ assert_restore_target_safe() {
     local root="$1" srv path c=''
     validate_extracted_backup_content "$root" || { msg "${RED}[!] Backup content ownership markers are invalid.${NC}"; return 1; }
     local conflicts=''
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv" || continue
         conflicts=$(list_foreign_core_conflicts "$srv") || return 1
         c+="$conflicts"$'\n'
@@ -7807,7 +7811,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -7878,7 +7882,7 @@ _merge_retained_manifest_rows_inner() {
         _manifest_rows_valid "$live" || return 1
     fi
     rows_file=$(mktemp) || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # SYD-B7: containment is a trichotomy (0 contained / 1 absent /
         # anything else error), mirroring regen + manual-ownership loops;
         # a non-0/1 result must fail, never silently drop retained rows.
@@ -7960,6 +7964,7 @@ stop_managed_services_for_restore() {
         stop_abox_service xray || failed=1
         stop_abox_service sing-box || failed=1
         stop_abox_service hysteria || failed=1
+        stop_abox_service shadowsocks || failed=1
         kill_managed_residual_pids xray-latest >/dev/null 2>&1 || failed=1
         (( failed == 0 ))
     else
@@ -9071,7 +9076,7 @@ regenerate_runtime_assets_after_restore() {
     if [[ -e "$ABOX_ENV" || -L "$ABOX_ENV" ]]; then
         load_abox_env "$ABOX_ENV" || return 1
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         # Audit 20261203 BKR-01: same three-state fail-closed rule
         # as capture_managed_service_state above -- a query error
         # (>=2) must fail the restore, not silently skip the
@@ -9257,7 +9262,7 @@ backup_current_config() {
     path_mode_has_no_group_other_write "$backup_dir" || { rm -rf "$work"; die 'Backup directory permissions verification failed.'; }
     local managed_paths='' core_paths=''
     managed_paths=$(managed_auxiliary_paths) || { rm -rf "$work"; die 'Managed path list creation failed.'; }
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         core_paths=$(core_family_paths "$srv") || { rm -rf "$work"; die "Core path enumeration failed: $srv"; }
         managed_paths+=$'\n'"$core_paths"
     done
@@ -9296,7 +9301,7 @@ backup_current_config() {
     while IFS= read -r _sc_path; do
         shortcut_is_abox_managed "$_sc_path" && { __abox_backup_copy_path "$_sc_path" "$root" || backup_failed=1; }
     done < <(shortcut_primary_paths)
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if abox_owns_service "$srv"; then
             core_paths=$(core_family_paths "$srv") || { rm -rf "$work"; die "Core path enumeration failed during backup: $srv"; }
             while IFS= read -r path; do
@@ -9929,7 +9934,7 @@ PY_LATEST_BACKUP
     merge_retained_manifest_rows "$root" "$_manifest_snapshot"; _mrc=$?
     if [[ "$_mrc" == 1 ]]; then msg "restore gate failed: manifest-merge, rolled back (work preserved at $work; snapshot $_manifest_snapshot)" >&2; return 1; fi
     if [[ "$_mrc" != 0 ]]; then msg "restore gate failed: manifest-merge, rollback ALSO failed, live state undetermined (work preserved at $work; snapshot $_manifest_snapshot)" >&2; return 1; fi
-    for srv in xray sing-box hysteria; do restore_core_family_from_backup "$root" "$srv" || { msg "restore gate failed: restore-family (work preserved at $work)" >&2; return 1; }; done
+    for srv in xray sing-box hysteria shadowsocks; do restore_core_family_from_backup "$root" "$srv" || { msg "restore gate failed: restore-family (work preserved at $work)" >&2; return 1; }; done
     local aux_paths=''
     aux_paths=$(managed_auxiliary_paths) || { msg "restore gate failed: aux-enum (work preserved at $work)" >&2; return 1; }
     while IFS= read -r path; do
@@ -10146,7 +10151,7 @@ PY_RB_ENUM
         cp -a -- "$ABOX_CORE_OWNERSHIP" "$_manifest_snapshot" || { rm -rf "$work"; die 'Restore manifest snapshot failed; restore was not started.'; }
         chmod 600 "$_manifest_snapshot" || { rm -rf "$work"; die 'Restore manifest snapshot failed; restore was not started.'; }
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$srv" || backup_root_contains_service "$root" "$srv"; then
             targets+=" ${srv}"
         fi
@@ -10191,7 +10196,7 @@ PY_RB_ENUM
     merge_retained_manifest_rows "$root" "$_manifest_snapshot"; _mrc=$?
     if [[ "$_mrc" == 1 ]]; then die 'Restore manifest merge for preserved families failed; live manifest restored from snapshot, restore was not committed.'; fi
     if [[ "$_mrc" != 0 ]]; then die "Restore manifest merge for preserved families failed AND rollback failed; live manifest state undetermined (snapshot $_manifest_snapshot), restore was not committed."; fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         restore_core_family_from_backup "$root" "$srv" || die "Restore failed for core family: $srv"
     done
     local aux_paths=''
@@ -10238,7 +10243,7 @@ PY_RB_ENUM
     if abox_owns_service hysteria && [[ "${HY2_HOP:-}" == 'true' && "${HY2_HOP_IMPL:-none}" == 'official' ]] && ! command -v nft >/dev/null 2>&1 && [[ ! -f /usr/local/bin/abox-hy2-xtables-lock-grant || -L /usr/local/bin/abox-hy2-xtables-lock-grant ]]; then
         msg "${RED}[!] Restored Hysteria 2 port hopping is enabled but the xtables-lock grant script (/usr/local/bin/abox-hy2-xtables-lock-grant) is missing; on this host (no nft) the service user cannot open /run/xtables.lock, so hop rules will not be built. Redeploy official Hysteria 2 to restore the grant.${NC}"
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$srv"; then
             backup_root_contains_service "$root" "$srv"; _own_brc=$?
             if [[ "$_own_brc" == 0 ]]; then
@@ -10410,7 +10415,7 @@ export_diagnostic_bundle() {
 
     { uname -a 2>/dev/null; echo; cat /etc/os-release 2>/dev/null || true; echo; command -v systemctl >/dev/null 2>&1 && systemctl --version 2>/dev/null | head -n 3 || true; } > "$work/system.txt"
     { ip addr 2>/dev/null || true; echo; ip route 2>/dev/null || true; echo; ip -6 route 2>/dev/null || true; echo; ss -lntup 2>/dev/null || true; } > "$work/network.txt"
-    { show_status_report 2>/dev/null || true; echo; for c in xray sing-box hysteria; do command -v "$c" >/dev/null 2>&1 && "$c" version 2>/dev/null | head -n 5; done; } > "$work/status.txt"
+    { show_status_report 2>/dev/null || true; echo; for c in xray sing-box hysteria; do command -v "$c" >/dev/null 2>&1 && "$c" version 2>/dev/null | head -n 5; done; command -v ssserver >/dev/null 2>&1 && ssserver --version 2>/dev/null | head -n 5; } > "$work/status.txt"
     { iptables -S 2>/dev/null | grep 'A-Box' || true; echo; iptables -t nat -S 2>/dev/null | grep 'A-Box' || true; echo; ip6tables -S 2>/dev/null | grep 'A-Box' || true; echo; ip6tables -t nat -S 2>/dev/null | grep 'A-Box' || true; } > "$work/firewall.txt"
     collect_abox_cron > "$work/cron.txt" 2>/dev/null || true
     for _gf in summary.txt system.txt network.txt status.txt firewall.txt cron.txt; do
@@ -10429,7 +10434,7 @@ export_diagnostic_bundle() {
     fi
 
     if command -v journalctl >/dev/null 2>&1; then
-        for _unit in xray sing-box hysteria; do
+        for _unit in xray sing-box hysteria shadowsocks; do
             journalctl -u "$_unit" --no-pager -n 120 2>/dev/null | redact_secrets_stream > "$work/logs/${_unit}.journal.txt"
             _red_rcs=("${PIPESTATUS[@]}")
             _red_rc=${_red_rcs[1]:-1} _jrc=${_red_rcs[0]:-1}
@@ -10445,11 +10450,11 @@ export_diagnostic_bundle() {
             fi
         done
     else
-        for _unit in xray sing-box hysteria; do
+        for _unit in xray sing-box hysteria shadowsocks; do
             _diagnostic_record "$work/omissions.txt" "logs/${_unit}.journal.txt" 'absent' 'journalctl not available'
         done
     fi
-    for f in /var/log/A-Box-xray-error.log /var/log/A-Box-xray-access.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log; do
+    for f in /var/log/A-Box-xray-error.log /var/log/A-Box-xray-access.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-shadowsocks.log; do
         _rel="logs/$(basename "$f").tail.txt"
         if [[ -r "$f" ]]; then
             tail -n 200 "$f" 2>/dev/null | redact_secrets_stream > "$work/${_rel}"

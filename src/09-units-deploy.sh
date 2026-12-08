@@ -1270,7 +1270,7 @@ remove_abox_created_service_users() {
     local rec='' u='' shell='' _pu='' _rest='' _line='' _rec_uid='' _uid='' _safe_grp='' _g='' _kept='' _new='' _moved=0 _orig_gid=''
     rec="${ABOX_DIR:-/etc/ddr}/.created-service-users"
     if [[ ! -f "$rec" || -L "$rec" ]]; then
-        for u in abox-xray abox-singbox abox-hysteria; do
+        for u in abox-xray abox-singbox abox-hysteria abox-shadowsocks; do
             if getent passwd "$u" >/dev/null 2>&1; then
                 msg "${YELLOW}[!] Service user ${u} exists but is not recorded as created by this script; keeping it.${NC}" >&2
             fi
@@ -1284,7 +1284,7 @@ remove_abox_created_service_users() {
             *:* ) u="${_line%%:*}"; _rec_uid="${_line#*:}" ;;
             * ) u="$_line"; _rec_uid='' ;;
         esac
-        case "$u" in abox-xray|abox-singbox|abox-hysteria) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
+        case "$u" in abox-xray|abox-singbox|abox-hysteria|abox-shadowsocks) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
         if ! getent passwd "$u" >/dev/null 2>&1; then continue; fi
         # R14C10-02: an old name-only record cannot verify the UID;
         # keep it conservatively instead of deleting by name alone.
@@ -1510,7 +1510,7 @@ do_cleanup() {
         ABOX_DEPLOY_TX_EPHEMERAL_DIR="$uninstall_tx_dir"
         ABOX_DIE_HOOK='cleanup_ephemeral_deployment_transaction_dir'
     fi
-    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria || die 'Cleanup aborted: could not open the backup transaction.'
+    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria shadowsocks || die 'Cleanup aborted: could not open the backup transaction.'
     if [[ -n "$uninstall_tx_dir" ]]; then
         ensure_backup_auth_key || die "$(tr_msg cu_tx_key_new)"
         IFS= read -r uninstall_tx_value < "$ABOX_BACKUP_KEY" || die "$(tr_msg cu_tx_key_read)"
@@ -1973,7 +1973,7 @@ preflight_reset_ownership() {
         auxiliary_content_is_abox_managed "$runtime_file" "$runtime_file" || return 1
         path_tree_has_mountpoint "$runtime_file" && return 1
     done
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         abox_owns_service "$srv" || continue
         core_paths=$(core_family_paths "$srv") || return 1
         while IFS= read -r path; do
@@ -2071,6 +2071,16 @@ protocol_inventory() {
     if [[ -f /etc/hysteria/config.yaml && ! -L /etc/hysteria/config.yaml ]]; then
         printf 'hy2\thy2-official\thysteria2\t%s\n' "$(xl_hy2_port)"
     fi
+    cfg='/etc/shadowsocks/config.json'
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; _stripped=''; }
+        if [[ -n "${_stripped//[[:space:]]/}" ]]; then
+            printf '%s' "$_stripped" | jq -r 'select(.server_port != null) | "shadowsocks\tss\tshadowsocks\t\(.server_port)"' || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; }
+        elif (( failed == 0 )); then
+            echo "A-Box: protocol_inventory: $cfg is empty after stripping comments" >&2
+            failed=1
+        fi
+    fi
     return "$failed"
 }
 
@@ -2078,6 +2088,7 @@ _protocol_cfg_of() { # $1 = core -> cfg|bin|svc
     case "$1" in
         xray) printf '%s|%s|%s' "$XRAY_SLOT_CFG" '/usr/local/bin/xray' 'xray' ;;
         sing-box) printf '%s|%s|%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" '/usr/local/bin/sing-box' 'sing-box' ;;
+        shadowsocks) printf '%s|%s|%s' '/etc/shadowsocks/config.json' '/usr/local/bin/ssserver' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -5666,7 +5677,7 @@ clear_all_remove_sole_api_inbound() {
 
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -5685,6 +5696,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -5750,6 +5762,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -6037,7 +6050,7 @@ clear_all_protocols() {
     # `if (( wipe_ok == 1 ))`, so a partial wipe left a wiped core
     # still serving its OLD (in-memory) config while the desired state
     # was already MANUAL_STOPPED.
-    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _clr_stop_failed=0
+    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
     read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
@@ -6122,6 +6135,22 @@ clear_all_protocols() {
         _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
         _wiped_hy2=1
     fi
+    if [[ -f /etc/shadowsocks/config.json ]]; then
+        if abox_owns_service shadowsocks; then
+            stop_abox_service_soft shadowsocks >/dev/null 2>&1 || true
+            if remove_owned_core_family shadowsocks; then
+                _wiped_ss=1
+                _protocol_removed_side_effects shadowsocks ss
+            else
+                wipe_ok=0
+            fi
+        else
+            # Foreign shadowsocks install: never delete by name.
+            _wiped_ss=1
+        fi
+    else
+        _wiped_ss=1
+    fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an
     # empty stack that still listens (e.g. a self-heal-restored
     # dokodemo-door:10085). Remove it; the next deploy rebuilds it.
@@ -6142,11 +6171,12 @@ clear_all_protocols() {
     # failure is folded into the verdict at the end. It does gate the
     # WARP scrub (a core that keeps listening must not lose its WARP
     # routing).
-    for _clr_svc in xray sing-box hysteria; do
+    for _clr_svc in xray sing-box hysteria shadowsocks; do
         case "$_clr_svc" in
             xray) (( _wiped_xray == 1 )) || continue ;;
             sing-box) (( _wiped_singbox == 1 )) || continue ;;
             hysteria) (( _wiped_hy2 == 1 )) || continue ;;
+            shadowsocks) (( _wiped_ss == 1 )) || continue ;;
         esac
         # R3-NEW-04: a stop failure used to be swallowed by `|| true`
         # while the wipe still reported success, so a cleared stack
@@ -6337,7 +6367,7 @@ check_virgin_state() {
     [[ -n "$confirm_virgin" ]] || confirm_virgin='N'
     is_yes "$confirm_virgin" || { msg "${GREEN}$(tr_msg vg_cancelled)${NC}"; pause_return; return 0; }
     : "${ABOX_DIR:?$(tr_msg check_virgin_state_abox_dir_undefined)}"
-    begin_deployment_transaction 'environment reset' xray sing-box hysteria || die "$(tr_msg vg_tx_fail)"
+    begin_deployment_transaction 'environment reset' xray sing-box hysteria shadowsocks || die "$(tr_msg vg_tx_fail)"
     preflight_reset_ownership || die "$(tr_msg vg_preflight_fail)"
     stop_all_managed_services || die "$(tr_msg vg_stop)"
     # M-12(2): snapshot the Wallos ports before the input rules are

@@ -1002,6 +1002,34 @@ clear_abox_env_vars() {
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
     unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
+    # SS_IMPL/HY2_IMPL are read bare ("$SS_IMPL") in deploy paths after
+    # load_abox_env clears state mid-deploy; under set -u an unset here
+    # killed ALL deploys (S2 2026-12-07). Reset to empty, never unset.
+    # While a deploy choice is armed (impl_choice_arm) the armed values
+    # win over both this reset and any old .env load_abox_env reads
+    # mid-deploy (confirm_deployment_replacement, rebuild-default
+    # loaders): the user's prompt choice must survive until write_env
+    # persists it, or the native companion silently never deploys.
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
+    else
+        SS_IMPL='' HY2_IMPL=''
+    fi
+}
+
+# Arm the deploy-entry impl choice so mid-deploy load_abox_env /
+# clear_abox_env_vars cannot clobber it with the previous .env values.
+# $1 = SS_IMPL choice, $2 = HY2_IMPL choice (native|builtin|'').
+# Never exported: cron/OTA/uninstall processes must read .env, and the
+# main menu loop disarms before its per-iteration load, so a failed or
+# finished deploy can never pollute a later ordinary load.
+impl_choice_arm() {
+    ABOX_SS_IMPL_CHOICE="${1:-}" ABOX_HY2_IMPL_CHOICE="${2:-}" ABOX_IMPL_CHOICE_ARMED=1
+    SS_IMPL="$ABOX_SS_IMPL_CHOICE" HY2_IMPL="$ABOX_HY2_IMPL_CHOICE"
+}
+
+impl_choice_disarm() {
+    ABOX_IMPL_CHOICE_ARMED=0 ABOX_SS_IMPL_CHOICE='' ABOX_HY2_IMPL_CHOICE=''
 }
 
 validate_abox_env_semantics() {
@@ -1010,10 +1038,10 @@ validate_abox_env_semantics() {
     # deployed) has neither CORE nor MODE; accept it. A half-present pair
     # (one set, one empty/mismatched) is still rejected as corrupt.
     if [[ -n "${CORE:-}${MODE:-}" ]]; then
-        [[ "${CORE:-}" =~ ^(xray|singbox|hysteria)$ ]] || return 1
+        [[ "${CORE:-}" =~ ^(xray|singbox|hysteria|shadowsocks)$ ]] || return 1
         [[ "${MODE:-}" =~ ^(VISION|XHTTP|SS|ALL|VLESS_SS|HY2|SOCKS)$ ]] || return 1
         case "${CORE}:${MODE}" in
-            xray:VISION|xray:XHTTP|xray:SS|xray:ALL|xray:VLESS_SS|xray:SOCKS|singbox:VISION|singbox:SS|singbox:VLESS_SS|singbox:HY2|singbox:ALL|singbox:SOCKS|hysteria:HY2) ;;
+            xray:VISION|xray:XHTTP|xray:SS|xray:ALL|xray:VLESS_SS|xray:SOCKS|singbox:VISION|singbox:SS|singbox:VLESS_SS|singbox:HY2|singbox:ALL|singbox:SOCKS|hysteria:HY2|shadowsocks:SS) ;;
             *) return 1 ;;
         esac
     fi
@@ -1046,6 +1074,12 @@ validate_abox_env_semantics() {
     [[ -z "${ENABLE_KEEPALIVE:-}" || "${ENABLE_KEEPALIVE:-}" =~ ^(true|false)$ ]] || return 1
     # D-leg (VLESS native encryption, opt-in): flag is 0/1.
     [[ -z "${VLESS_ENC:-}" || "${VLESS_ENC:-}" =~ ^(0|1)$ ]] || return 1
+    # Native-core impl selection: empty = legacy topology (pre-feature
+    # .env: SS/Hy2 served by the main core, xray ALL Hy2 official).
+    [[ -z "${SS_IMPL:-}" || "${SS_IMPL:-}" =~ ^(native|builtin)$ ]] || return 1
+    [[ -z "${HY2_IMPL:-}" || "${HY2_IMPL:-}" =~ ^(native|builtin)$ ]] || return 1
+    if [[ "${CORE:-}" == 'shadowsocks' && "${SS_IMPL:-}" == 'builtin' ]]; then return 1; fi
+    if [[ "${CORE:-}" == 'hysteria' && "${HY2_IMPL:-}" == 'builtin' ]]; then return 1; fi
     [[ -z "${INGRESS_IF:-}" ]] || valid_interface_name "$INGRESS_IF" || return 1
     if [[ -n "${TRAFFIC_LIMIT_GB:-}" ]]; then
         valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || return 1
@@ -1103,6 +1137,52 @@ validate_abox_env_semantics() {
     fi
 }
 
+# Native-core impl resolution. SS_IMPL/HY2_IMPL in .env: native =
+# dedicated official core (shadowsocks-rust / hysteria), builtin =
+# main-core inbound, empty = legacy .env written before this feature
+# (SS and sing-box Hy2 were main-core inbounds; xray ALL Hy2 was
+# already the official hysteria service). New deploys always record
+# an explicit value; readers must never reinterpret a legacy empty
+# value as native, or an OTA/restore would silently change topology.
+ss_impl_effective() {
+    case "${SS_IMPL:-}" in
+        native|builtin) printf '%s' "$SS_IMPL" ;;
+        *) if [[ "${CORE:-}" == 'shadowsocks' ]]; then printf '%s' 'native'; else printf '%s' 'builtin'; fi ;;
+    esac
+}
+hy2_impl_effective() {
+    case "${HY2_IMPL:-}" in
+        native|builtin) printf '%s' "$HY2_IMPL" ;;
+        *) if [[ "${CORE:-}" == 'singbox' || "${CORE:-}" == 'sing-box' ]]; then printf '%s' 'builtin'; else printf '%s' 'native'; fi ;;
+    esac
+}
+# Prompt for an impl choice at deploy entry. $1 = ss|hy2, $2 = preset
+# env value (ABOX_SS_IMPL / ABOX_HY2_IMPL, may be empty). Prints
+# native|builtin. Enter, EOF and non-TTY stdin all take the native
+# default (non-interactive deploys must not hang or fail); an invalid
+# preset is a hard error (rc 1, nothing printed) so a typo can never
+# silently deploy the other topology. Interactive invalid input
+# re-prompts; EOF inside the loop still defaults native.
+prompt_impl_choice() {
+    local _kind="$1" _preset="${2:-}" _ans='' _prompt=''
+    case "$_preset" in
+        native|builtin) printf '%s' "$_preset"; return 0 ;;
+        '') ;;
+        *) return 1 ;;
+    esac
+    if [[ ! -t 0 ]]; then printf '%s' 'native'; return 0; fi
+    if [[ "$_kind" == 'ss' ]]; then _prompt="$(tr_msg ss_impl_prompt)"; else _prompt="$(tr_msg hy2_impl_prompt)"; fi
+    while true; do
+        if ! read -r -p "$_prompt" _ans; then printf '%s' 'native'; return 0; fi
+        _ans=$(normalize_fa_ar_digits "${_ans:-}")
+        case "$_ans" in
+            ''|1) printf '%s' 'native'; return 0 ;;
+            2) printf '%s' 'builtin'; return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_ans${NC}" >&2 ;;
+        esac
+    done
+}
+
 load_abox_env() {
     local file="${1:-$ABOX_ENV}" parsed key value uid gid mode i
     local -a staged_keys=() staged_values=()
@@ -1135,6 +1215,7 @@ allowed = {
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
     "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
+    "SS_IMPL", "HY2_IMPL",
 }
 seen = set()
 with open(sys.argv[1], "r", encoding="utf-8", errors="strict") as handle:
@@ -1179,6 +1260,11 @@ PY_ABOX_ENV
     if ! validate_abox_env_semantics; then
         clear_abox_env_vars
         return 1
+    fi
+    # Validate ran on the loaded .env values; only now restore an armed
+    # deploy choice over them (see clear_abox_env_vars).
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
     fi
 }
 
@@ -2061,10 +2147,10 @@ get_architecture() {
     local ARCH
     ARCH=$(uname -m)
     case "$ARCH" in
-        x86_64|amd64) XRAY_ARCH='64'; SB_ARCH='amd64'; HY2_ARCH='amd64' ;;
+        x86_64|amd64) XRAY_ARCH='64'; SB_ARCH='amd64'; HY2_ARCH='amd64'; SS_ARCH='x86_64' ;;
         # armv8l is a 32-bit ARMv8 target, not AArch64; fail closed rather than
         # installing 64-bit arm64/aarch64 binaries into a 32-bit userspace.
-        aarch64|arm64) XRAY_ARCH='arm64-v8a'; SB_ARCH='arm64'; HY2_ARCH='arm64' ;;
+        aarch64|arm64) XRAY_ARCH='arm64-v8a'; SB_ARCH='arm64'; HY2_ARCH='arm64'; SS_ARCH='aarch64' ;;
         *) die "$(tprintf ga_unknown "$ARCH")" ;;
     esac
 }
@@ -2284,6 +2370,10 @@ core_family_paths() {
         hysteria)
             printf '%s\n' /usr/local/bin/hysteria /etc/hysteria
             case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria /etc/conf.d/hysteria ;; esac
+            ;;
+        shadowsocks)
+            printf '%s\n' /usr/local/bin/ssserver /etc/shadowsocks
+            case "$init" in systemd) printf '%s\n' /etc/systemd/system/shadowsocks.service ;; openrc) printf '%s\n' /etc/init.d/shadowsocks /etc/conf.d/shadowsocks ;; esac
             ;;
         xray-latest)
             printf '%s\n' /usr/local/bin/xray-latest /etc/ddr/xray-latest

@@ -200,6 +200,8 @@ PY_WRITE_ENV_OLD
         printf 'HY2_DOWN=%s\n' "$(env_quote "${HY2_DOWN:-}")"
         printf 'HY2_MASQ_URL=%s\n' "$(env_quote "${HY2_MASQ_URL:-}")"
         printf 'SS_PORT=%s\n' "$(env_quote "${SS_PORT:-}")"
+        printf 'SS_IMPL=%s\n' "$(env_quote "${SS_IMPL:-}")"
+        printf 'HY2_IMPL=%s\n' "$(env_quote "${HY2_IMPL:-}")"
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
@@ -456,7 +458,7 @@ EOF_F2B_SAMPLE
 }
 
 abox_log_files() {
-    printf '%s\n' /var/log/A-Box-xray-access.log /var/log/A-Box-xray-error.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-traffic.log
+    printf '%s\n' /var/log/A-Box-xray-access.log /var/log/A-Box-xray-error.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-shadowsocks.log /var/log/A-Box-traffic.log
 }
 
 abox_runtime_identity() {
@@ -466,6 +468,7 @@ abox_runtime_identity() {
         xray-latest) printf '%s\t%s\n' "$ABOX_RUNTIME_XRAY_USER" "$ABOX_RUNTIME_XRAY_GROUP" ;;
         sing-box|singbox) printf '%s\t%s\n' "$ABOX_RUNTIME_SINGBOX_USER" "$ABOX_RUNTIME_SINGBOX_GROUP" ;;
         hysteria) printf '%s\t%s\n' "$ABOX_RUNTIME_HYSTERIA_USER" "$ABOX_RUNTIME_HYSTERIA_GROUP" ;;
+        shadowsocks) printf '%s\t%s\n' "$ABOX_RUNTIME_SHADOWSOCKS_USER" "$ABOX_RUNTIME_SHADOWSOCKS_GROUP" ;;
         *) return 1 ;;
     esac
 }
@@ -530,7 +533,7 @@ ensure_abox_runtime_identity() {
 prepare_abox_runtime_config_dir() {
     local family="$1" dir="$2" user group gid mode nlink
     case "$family:$dir" in
-        sing-box:/etc/sing-box|hysteria:/etc/hysteria|xray:/usr/local/etc/xray) ;;
+        sing-box:/etc/sing-box|hysteria:/etc/hysteria|xray:/usr/local/etc/xray|shadowsocks:/etc/shadowsocks) ;;
         *) return 1 ;;
     esac
     ensure_abox_runtime_identity "$family" || return 1
@@ -658,6 +661,11 @@ prepare_abox_runtime_permissions() {
             [[ ! -e /etc/hysteria/server.key ]] || prepare_abox_runtime_read_file /etc/hysteria/server.key hysteria || return 1
             prepare_abox_runtime_write_file /var/log/A-Box-hysteria.log hysteria || return 1
             ;;
+        shadowsocks)
+            prepare_abox_runtime_config_dir shadowsocks /etc/shadowsocks || return 1
+            prepare_abox_runtime_read_file /etc/shadowsocks/config.json shadowsocks || return 1
+            prepare_abox_runtime_write_file /var/log/A-Box-shadowsocks.log shadowsocks || return 1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -676,7 +684,7 @@ assert_abox_log_file_safe() {
     [[ "$nlink" == 1 ]] || return 1
     if [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^0?600$ ]]; then return 0; fi
     local _family _user
-    for _family in xray sing-box hysteria; do
+    for _family in xray sing-box hysteria shadowsocks; do
         IFS=$'\t' read -r _user _group < <(abox_runtime_identity "$_family") || continue
         [[ -n "${_group:-}" ]] || continue
         _gid=$(getent group "$_group" 2>/dev/null | awk -F: '{print $3}')
@@ -703,6 +711,7 @@ ensure_abox_log_file() {
         /var/log/A-Box-xray-*.log) family=xray ;;
         /var/log/A-Box-singbox.log) family=sing-box ;;
         /var/log/A-Box-hysteria.log) family=hysteria ;;
+        /var/log/A-Box-shadowsocks.log) family=shadowsocks ;;
         /var/log/A-Box-traffic.log) install -o root -g root -m 600 /dev/null "$path" || die "$(tprintf lg_create "$path")"; return 0 ;;
         *) return 1 ;;
     esac
@@ -1470,7 +1479,7 @@ _xrc_live_enc_leg() { # $1=tag $2=port
 _xrc_expected_ports() { # $1 = env file
     local _envf="$1" _var='' _val='' _core='' _enc_flag='' _unparseable=0
     local -A _raw=()
-    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         _val=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
         _raw["$_var"]="$_val"
     done
@@ -1479,8 +1488,11 @@ _xrc_expected_ports() { # $1 = env file
     # _xrc_ep_emit VAR: validate + print one recorded port.
     # (Inline via a helper would need dynamic scoping for
     # _unparseable; the loop below spells it out per group instead.)
-    if [[ "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+    if [[ "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         for _var in VLESS_PORT XHTTP_PORT SS_PORT; do
+            # Native SS is served by ssserver, not xray: its port is
+            # never an xray expectation.
+            if [[ "$_var" == 'SS_PORT' && "${_raw[SS_IMPL]:-}" == 'native' ]]; then continue; fi
             _val="${_raw[$_var]:-}"
             [[ -n "$_val" ]] || continue
             if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
@@ -1510,7 +1522,7 @@ _xrc_expected_ports() { # $1 = env file
         fi
         printf '%s\n' "$_val"
     done
-    if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+    if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
             _ordinary='VLESS_PORT'; _tag='vision-enc'
@@ -1780,6 +1792,10 @@ _xrc_restore_divergence_check() {
 # covers the stale .env ports would resurrect the deleted inbound
 # just as surely as the stale desired file. rc 0 = a todo is pending.
 _xrc_cleanup_todo_pending() {
+    # D2: the generic desired-publish todo blocks recovery sources
+    # exactly like a per-registry xray cleanup todo.
+    local _generic="${ABOX_DIR:-/etc/ddr}/.xray-desired-publish-pending"
+    [[ -f "$_generic" && ! -L "$_generic" ]] && return 0
     local _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _f=''
     [[ -d "$_dir" ]] || return 1
     for _f in "$_dir"/*.cleanup-pending; do
@@ -2426,7 +2442,7 @@ load_state() {
     parsed=$(umask 077; mktemp /tmp/A-Box-helper-env.XXXXXX) || return 1
     if ! python3 -I - "$ENV" > "$parsed" <<'PY_HELPER_ENV'; then
 import shlex,sys
-allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
+allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
 seen=set()
 with open(sys.argv[1],encoding="utf-8",errors="strict") as h:
     for raw in h:
@@ -2461,7 +2477,7 @@ service_is_abox_managed() {
     if is_systemd; then unit="/etc/systemd/system/${srv}.service"; else unit="/etc/init.d/${srv}"; fi
     [[ -f "$unit" && ! -L "$unit" ]] && grep -Fxq '# Managed by A-Box' "$unit" 2>/dev/null
 }
-expected_exe() { case "$1" in xray) echo /usr/local/bin/xray;; sing-box) echo /usr/local/bin/sing-box;; hysteria) echo /usr/local/bin/hysteria;; *) return 1;; esac; }
+expected_exe() { case "$1" in xray) echo /usr/local/bin/xray;; sing-box) echo /usr/local/bin/sing-box;; hysteria) echo /usr/local/bin/hysteria;; shadowsocks) echo /usr/local/bin/ssserver;; *) return 1;; esac; }
 service_active_owned() {
     local srv="$1" pid='' exe
     service_is_abox_managed "$srv" || return 1
@@ -2543,7 +2559,7 @@ _cmdline_config_value() {
             _exe="${_arg##*/}"
             case "$_exe" in
                 xray) _want='-config' ;;
-                sing-box|hysteria) _want='-c' ;;
+                sing-box|hysteria|ssserver) _want='-c' ;;
                 *) return 1 ;;
             esac
             continue
@@ -2716,12 +2732,13 @@ fi
 # itself (cloudflared) is not probed here: only the core service
 # liveness is supervised.
 if [[ -z "${CORE:-}" ]]; then
-    for _aux_srv in sing-box xray hysteria; do
+    for _aux_srv in sing-box xray hysteria shadowsocks; do
         if service_is_abox_managed "$_aux_srv"; then
             case "$_aux_srv" in
                 sing-box) CORE=singbox ;;
                 xray) CORE=xray ;;
                 hysteria) CORE=hysteria ;;
+                shadowsocks) CORE=shadowsocks ;;
             esac
             break
         fi
@@ -2789,7 +2806,7 @@ if [[ "$desired" != RUNNING ]]; then
             IFS= read -r desired < "$DESIRED" || exit 0
         fi
         [[ "$desired" == MANUAL_STOPPED ]] || exit 0
-        for _gs in xray sing-box hysteria; do stop_ghost_owned "$_gs" || true; done
+        for _gs in xray sing-box hysteria shadowsocks; do stop_ghost_owned "$_gs" || true; done
     fi
     exit 0
 fi
@@ -2955,7 +2972,7 @@ hysteria_official_hop_firewall_ok() {
     fi
     return 1
 }
-case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
+case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; shadowsocks) MAIN_SRV=shadowsocks;; *) exit 0;; esac
 failed_srv=''
 # R-N5 (20261201): the kind of the first failure, so the G1-01
 # re-verify below re-tests the SAME check that failed instead of only
@@ -2996,6 +3013,34 @@ if [[ "$CORE" == xray ]] && service_is_abox_managed hysteria; then
     if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
 fi
+if [[ "$CORE" == singbox && "${HY2_IMPL:-}" == native ]] && service_is_abox_managed hysteria; then
+    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
+    HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
+fi
+# M1 (final batch): an explicit native marker in .env is deployment
+# intent the unit-is-truth gate above must not blind: when HY2_IMPL /
+# SS_IMPL says native but the sidecar unit is gone (deleted unit,
+# partial restore), the stack is unhealthy -- the sidecar protocol is
+# down while .env still promises it. The H-probe/H2-probe unit gate
+# only covers the xray-ALL topology where MODE outlives a formal Hy2
+# delete (that delete clears HY2_IMPL too, see _clear_hy2_nonport_env_vars,
+# so it does not trip this check). Mark the missing sidecar failed so
+# autorecover/restart logic sees it instead of reporting healthy.
+if [[ -z "$failed_srv" && "${HY2_IMPL:-}" == native && ( "$CORE" == xray || "$CORE" == singbox ) ]] && ! service_is_abox_managed hysteria; then
+    failed_srv=hysteria; failed_kind=service
+    echo "health probe: native sidecar unit missing: hysteria (HY2_IMPL=native in .env)" >&2
+fi
+if [[ -z "$failed_srv" && "${SS_IMPL:-}" == native && "$CORE" != shadowsocks ]] && ! service_is_abox_managed shadowsocks; then
+    failed_srv=shadowsocks; failed_kind=service
+    echo "health probe: native sidecar unit missing: shadowsocks (SS_IMPL=native in .env)" >&2
+fi
+# Native SS sidecar (xray/singbox main + shadowsocks-rust): same
+# unit-is-truth gate as Hy2 above.
+SS_SRV="$MAIN_SRV"; SS_PID="$MAIN_PID"
+if [[ "${SS_IMPL:-}" == native || "$CORE" == shadowsocks ]] && service_is_abox_managed shadowsocks; then
+    if [[ "$CORE" != shadowsocks && -z "$failed_srv" ]]; then service_active_owned shadowsocks || { failed_srv=shadowsocks; failed_kind=service; }; fi
+    SS_SRV=shadowsocks; SS_PID=${SERVICE_PID:-$MAIN_PID}
+fi
 # H2-probe (2026-11-27): the hop-firewall and HY2_MONITOR_PORT checks
 # below are Hy2 checks, not xray checks. In xray mode Hy2 is the
 # separate A-Box-managed hysteria sidecar (H-probe gate above), so when
@@ -3008,6 +3053,7 @@ fi
 # key-gated exactly as before.
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
+if [[ "$CORE" == singbox && "${HY2_IMPL:-}" == native ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
 # q05-N2 (20261201): the Hy2 hop-firewall check, shared by the initial
 # detection below and the R-N5 re-verify in the probe tail. A firewall
 # failure must re-test the RULE, not the process: official impl runs
@@ -3040,7 +3086,14 @@ fi
 if [[ -z "$failed_srv" && -n "${SS_PORT:-}" ]]; then
     # H-04: skip when the running config no longer carries this
     # inbound (users_sync removed it); a silent port is expected then.
-    if config_has_inbound_port shadowsocks "$SS_PORT"; then
+    # Native SS lives in ssserver, not the main config: check its
+    # socket directly against the shadowsocks service.
+    if [[ "${SS_IMPL:-}" == native || "$CORE" == shadowsocks ]]; then
+        if service_is_abox_managed shadowsocks; then
+            check_socket_or_fail tcp "$SS_PORT" "$SS_PID" "$SS_SRV"
+            [[ -z "$failed_srv" ]] && check_socket_or_fail udp "$SS_PORT" "$SS_PID" "$SS_SRV"
+        fi
+    elif config_has_inbound_port shadowsocks "$SS_PORT"; then
         check_socket_or_fail tcp "$SS_PORT" "$MAIN_PID" "$MAIN_SRV"
         [[ -z "$failed_srv" ]] && check_socket_or_fail udp "$SS_PORT" "$MAIN_PID" "$MAIN_SRV"
     fi

@@ -57,6 +57,10 @@ if ! gh api repos/HyNetworks/hysteria/releases/latest > "$root/hysteria.json" 2>
   echo "::warning::Hysteria latest API request failed; using existing mirror tag"
   SKIP_CORES["Hysteria"]=1
 fi
+if ! gh api repos/shadowsocks/shadowsocks-rust/releases/latest > "$root/shadowsocks.json" 2>/dev/null; then
+  echo "::warning::Shadowsocks latest API request failed; using existing mirror tag"
+  SKIP_CORES["Shadowsocks"]=1
+fi
 
 # For skipped cores (upstream API failed), use the existing mirror tag.
 # Read a core's tag from existing CORE-VERSIONS for the API-failure /
@@ -78,7 +82,7 @@ existing_mirror_tag() {
 
 # API-failure fallback reads tags from existing CORE-VERSIONS; refuse when
 # the metadata hash check above found it untrusted (fail-closed, U56).
-if [[ -n "${SKIP_CORES[Xray]:-}${SKIP_CORES[sing-box]:-}${SKIP_CORES[Hysteria]:-}" && "${EXISTING_UNTRUSTED:-0}" == 1 ]]; then
+if [[ -n "${SKIP_CORES[Xray]:-}${SKIP_CORES[sing-box]:-}${SKIP_CORES[Hysteria]:-}${SKIP_CORES[Shadowsocks]:-}" && "${EXISTING_UNTRUSTED:-0}" == 1 ]]; then
   echo "::error::existing mirror metadata is untrusted; refusing to fall back to previous tags (repair the mirror manually)"
   exit 1
 fi
@@ -108,6 +112,16 @@ elif ! hysteria_tag="$(validate_release_tag "$root/hysteria.json" '^app/v[0-9]+\
   SKIP_CORES["Hysteria"]=1
   hysteria_tag="$(existing_mirror_tag Hysteria '^app/v[0-9]+\.[0-9]+\.[0-9]+$')" || exit 1
   echo "::notice::Using existing mirror Hysteria tag: $hysteria_tag (latest metadata invalid)"
+fi
+
+if [[ -n "${SKIP_CORES[Shadowsocks]:-}" ]]; then
+  shadowsocks_tag="$(existing_mirror_tag Shadowsocks '^v[0-9]+\.[0-9]+\.[0-9]+$')" || exit 1
+  echo "::notice::Using existing mirror Shadowsocks tag: $shadowsocks_tag (upstream unavailable)"
+elif ! shadowsocks_tag="$(validate_release_tag "$root/shadowsocks.json" '^v[0-9]+\.[0-9]+\.[0-9]+$')"; then
+  echo "::warning::Shadowsocks latest release metadata invalid; falling back to existing mirror tag"
+  SKIP_CORES["Shadowsocks"]=1
+  shadowsocks_tag="$(existing_mirror_tag Shadowsocks '^v[0-9]+\.[0-9]+\.[0-9]+$')" || exit 1
+  echo "::notice::Using existing mirror Shadowsocks tag: $shadowsocks_tag (latest metadata invalid)"
 fi
 
 # Pinned utilities: cloudflared (Argo) is pinned; the single source of
@@ -170,8 +184,8 @@ download_verified_asset() {
   }
   expected="${digest#sha256:}"
   path="$out/$mirror_name"
-  if [[ "$upstream_name" == *arm64* || "$mirror_name" == *arm64* ]]; then arch_kind="arm64"; else arch_kind="amd64"; fi
-  if [[ "$mirror_name" == *-musl.tar.gz ]]; then libc_kind="musl"; else libc_kind="glibc"; fi
+  if [[ "$upstream_name" == *arm64* || "$mirror_name" == *arm64* || "$upstream_name" == *aarch64* || "$mirror_name" == *aarch64* ]]; then arch_kind="arm64"; else arch_kind="amd64"; fi
+  if [[ "$mirror_name" == *-musl.tar.gz || "$mirror_name" == *-musl.tar.xz ]]; then libc_kind="musl"; else libc_kind="glibc"; fi
   curl -fL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 "$url" -o "$path"
   actual="$(sha256sum "$path" | awk '{print $1}')"
   [[ "${actual,,}" == "${expected,,}" ]] || {
@@ -288,6 +302,41 @@ download_verified_asset() {
         fi
       fi
       ;;
+    shadowsocks)
+      tar -tJf "$path" >/dev/null
+      member="$(tar -tJf "$path" | awk '$0 == "ssserver" {print; n++} END {if (n != 1) exit 1}')"
+      bin="$root/ssserver-check"
+      tar -xOJf "$path" -- "$member" > "$bin"
+      chmod 700 "$bin"
+      file_description="$(file -b "$bin")"
+      assert_elf_arch "$bin" "$arch_kind" || return 1
+      if [[ "$arch_kind" == "arm64" ]]; then
+        grep -Eqi 'ARM aarch64|ARM64' <<< "$file_description" || {
+          echo "::error::Shadowsocks archive does not contain an AArch64 binary: $mirror_name"
+          return 1
+        }
+      else
+        grep -Eqi 'x86-64' <<< "$file_description" || {
+          echo "::error::Shadowsocks archive does not contain an x86-64 binary: $mirror_name"
+          return 1
+        }
+        if [[ "$libc_kind" == "glibc" ]]; then
+          version_output="$("$bin" --version 2>&1)" || {
+            echo "::error::Shadowsocks binary failed its version probe: $mirror_name"
+            return 1
+          }
+          if [[ "$version_output" =~ ^shadowsocks\ ([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]]; then
+            [[ "${BASH_REMATCH[1]}" == "${tag#v}" ]] || {
+              echo "::error::Shadowsocks binary version does not match $tag (got ${BASH_REMATCH[1]})"
+              return 1
+            }
+          else
+            echo "::error::Could not parse Shadowsocks version from probe output"
+            return 1
+          fi
+        fi
+      fi
+      ;;
     cloudflared)
       chmod 700 "$path"
       file_description="$(file -b "$path")"
@@ -364,6 +413,12 @@ if [[ -n "${SKIP_CORES[Hysteria]:-}" ]]; then
   _b13_names+=("hysteria-$(tr '/' '-' <<< "$hysteria_tag" | tr -d '\n')-linux-amd64" \
     "hysteria-$(tr '/' '-' <<< "$hysteria_tag" | tr -d '\n')-linux-arm64")
 fi
+if [[ -n "${SKIP_CORES[Shadowsocks]:-}" ]]; then
+  _b13_names+=("shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-gnu.tar.xz" \
+    "shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-musl.tar.xz" \
+    "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-gnu.tar.xz" \
+    "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-musl.tar.xz")
+fi
 if (( ${#_b13_names[@]} > 0 )); then
   for _b13_name in "${_b13_names[@]}"; do
     grep -q "  $_b13_name$" "$existing/SHA256SUMS" || {
@@ -399,6 +454,15 @@ else
   echo "::notice::Skipping Hysteria downloads (using existing mirror version)"
 fi
 
+if [[ -z "${SKIP_CORES[Shadowsocks]:-}" ]]; then
+  download_verified_asset shadowsocks/shadowsocks-rust "$root/shadowsocks.json" "shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-gnu.tar.xz" "shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-gnu.tar.xz" shadowsocks
+  download_verified_asset shadowsocks/shadowsocks-rust "$root/shadowsocks.json" "shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-musl.tar.xz" "shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-musl.tar.xz" shadowsocks
+  download_verified_asset shadowsocks/shadowsocks-rust "$root/shadowsocks.json" "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-gnu.tar.xz" "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-gnu.tar.xz" shadowsocks
+  download_verified_asset shadowsocks/shadowsocks-rust "$root/shadowsocks.json" "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-musl.tar.xz" "shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-musl.tar.xz" shadowsocks
+else
+  echo "::notice::Skipping Shadowsocks downloads (using existing mirror version)"
+fi
+
 # Pinned utilities: cloudflared is always fetched at the install.sh pin;
 # wgcf is always fetched at the resolved latest release (no skip),
 # no skip). Already-mirrored identical bytes are not re-uploaded (the
@@ -422,6 +486,11 @@ sing-box-arm64-musl=sing-box-$singbox_version-linux-arm64-musl.tar.gz
 Hysteria=$hysteria_tag
 Hysteria-amd64=hysteria-$hysteria_leaf-linux-amd64
 Hysteria-arm64=hysteria-$hysteria_leaf-linux-arm64
+Shadowsocks=$shadowsocks_tag
+Shadowsocks-x86_64-gnu=shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-gnu.tar.xz
+Shadowsocks-x86_64-musl=shadowsocks-$shadowsocks_tag.x86_64-unknown-linux-musl.tar.xz
+Shadowsocks-aarch64-gnu=shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-gnu.tar.xz
+Shadowsocks-aarch64-musl=shadowsocks-$shadowsocks_tag.aarch64-unknown-linux-musl.tar.xz
 cloudflared=$CLOUDFLARED_VERSION
 cloudflared-amd64=cloudflared-$CLOUDFLARED_VERSION-linux-amd64
 cloudflared-arm64=cloudflared-$CLOUDFLARED_VERSION-linux-arm64
@@ -452,6 +521,9 @@ manifest_row_superseded() {
   elif [[ "$name" =~ ^hysteria-app-(v[0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     core='Hysteria'; ver="app/${BASH_REMATCH[1]}"; slot="${BASH_REMATCH[2]}"
     repl="$(awk -F= -v k="Hysteria-$slot" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$out/CORE-VERSIONS")"
+  elif [[ "$name" =~ ^shadowsocks-(v[0-9]+\.[0-9]+\.[0-9]+)\.(x86_64|aarch64)-unknown-linux-(gnu|musl)\.tar\.xz$ ]]; then
+    core='Shadowsocks'; ver="${BASH_REMATCH[1]}"; slot="${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+    repl="$(awk -F= -v k="Shadowsocks-$slot" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$out/CORE-VERSIONS")"
   elif [[ "$name" =~ ^cloudflared-([0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     core='cloudflared'; ver="${BASH_REMATCH[1]}"; slot="${BASH_REMATCH[2]}"
     repl="$(awk -F= -v k="cloudflared-$slot" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$out/CORE-VERSIONS")"
@@ -572,7 +644,7 @@ sort -k2,2 "$out/SHA256SUMS.incoming" -o "$out/SHA256SUMS.incoming"
 # before any Release mutation.
 if [[ "${CORE_MIRROR_DRY_RUN:-0}" == '1' ]]; then
   echo "Dry-run complete; no Release assets were changed."
-  printf 'Verified tags: Xray=%s sing-box=%s Hysteria=%s cloudflared=%s wgcf=%s\n' "$xray_tag" "$singbox_tag" "$hysteria_tag" "$CLOUDFLARED_VERSION" "$WGCF_VERSION"
+  printf 'Verified tags: Xray=%s sing-box=%s Hysteria=%s Shadowsocks=%s cloudflared=%s wgcf=%s\n' "$xray_tag" "$singbox_tag" "$hysteria_tag" "$shadowsocks_tag" "$CLOUDFLARED_VERSION" "$WGCF_VERSION"
   if (( ${#upload_paths[@]} )); then
     printf 'Would upload new versioned asset: %s\n' "${upload_paths[@]}"
   else
@@ -633,6 +705,6 @@ if ! bash scripts/prune-core-mirror.sh --repo "$GITHUB_REPOSITORY" --tag core-bi
 fi
 
 echo "Published latest official stable mirror versions:"
-printf '  Xray: %s\n  sing-box: %s\n  Hysteria: %s\n  cloudflared: %s\n  wgcf: %s\n' "$xray_tag" "$singbox_tag" "$hysteria_tag" "$CLOUDFLARED_VERSION" "$WGCF_VERSION"
+printf '  Xray: %s\n  sing-box: %s\n  Hysteria: %s\n  Shadowsocks: %s\n  cloudflared: %s\n  wgcf: %s\n' "$xray_tag" "$singbox_tag" "$hysteria_tag" "$shadowsocks_tag" "$CLOUDFLARED_VERSION" "$WGCF_VERSION"
 echo "Superseded old-version assets pruned after the new metadata was verified; no historical rollback assets are retained."
 

@@ -31,25 +31,25 @@
 追加のプロトコル（メニュー 18）：
 
 ![追加のプロトコル](docs/showcase-more-protocols-ja.png)
-選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality
+選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
 ## 概要
 
-A-Box は単一ファイルの Bash スクリプト（`install.sh`、約104,333行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2Ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box は単一ファイルの Bash スクリプト（`install.sh`、約106,387行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2Ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
 公式ソース（不変のコミットに固定）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 サードパーティミラー（同じ固定ファイルの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -68,7 +68,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 4 | Hysteria 2（公式サーバー） | 9 | Hysteria 2（sing-box） |
 | 5 | 全プロトコル・3-in-1（Xray+Hy2） | 10 | 全プロトコル・3-in-1（sing-box） |
 
-Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、Hysteria 2（UDP 443）の組み合わせです。sing-box の 3-in-1 は Vision、Shadowsocks-2022、Hysteria 2 の組み合わせで、XHTTP は含みません。XHTTP はメニュー 18（追加のプロトコル）の独立した項目として利用できます。
+Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、Hysteria 2（UDP 443）の組み合わせです。sing-box の 3-in-1 は Vision、Shadowsocks-2022、Hysteria 2 の組み合わせで、XHTTP は含みません。XHTTP はメニュー 18（追加のプロトコル）の独立した項目として利用できます。 Shadowsocks-2022 の導入（メニュー 2/3/5/7/8/10）では、ネイティブの shadowsocks-rust サーバーかコア内蔵実装かを選択でき、デフォルトはネイティブです。sing-box の Hysteria 2 導入（メニュー 9/10）でも公式 hysteria サーバーか sing-box 内蔵かを選択でき、デフォルトはネイティブです。非対話型の導入ではネイティブが既定値になります。
 
 | No. | ツールとシステム | No. | 運用 |
 |---:|---|---:|---|
@@ -93,6 +93,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 | 6 | Argo (CDN) | VMess / VLESS を WebSocket で Cloudflare トンネル経由にし、サーバー側のインバウンドポートを開きません。一時トンネルはランダムな `*.trycloudflare.com` アドレスで再起動ごとに変わります。固定トンネルは自分のドメインとトンネルトークンを使用します |
 | 7 | Snell-V6 | sing-box の Snell v6、TCP/UDP、デフォルトはランダムポート（20000–55000）、PSK は UUID。sing-box 1.14+ / Shadowrocket / Surge 5.20+ / 6.7+ / Throne が必要で、v1–v4 クライアントは v6 ノードに接続できません |
 | 8 | VLESS-XHTTP-Reality | Xray の VLESS + XHTTP + Reality、デフォルトポート 2053。直接導入（Reality SNI、mode auto、path /xhttp）。サブメニュー内の CDN 選択肢は構造上の項目のみで、実際には導入されません |
+| 9 | Shadowsocks-2022 (shadowsocks-rust) | shadowsocks-rust による単独のネイティブ Shadowsocks-2022、TCP/UDP、デフォルトポート 8443 |
 
 ## ステータスパネル
 
@@ -134,9 +135,11 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 
 **高速モード。** `ABOX_FAST=1` を設定すると、導入中の繰り返しの確認プロンプトが省略されます。
 
+**ネイティブコンパニオン選択。** `ABOX_SS_IMPL` と `ABOX_HY2_IMPL` は、コンボ導入における Shadowsocks / Hysteria の実装を事前選択します。`native` は独立コンパニオンコア（shadowsocks-rust / 公式 Hysteria）、`builtin` は sing-box 内蔵インバウンドを使います。空（デフォルト）の場合は対話で尋ね、端末がない場合は `native` がデフォルトです。無効な値はエラーになります。Wallos を私用で運用する場合は、ログインページを公開しないよう、トンネルホスト名の前に Cloudflare Access を置くことを推奨します。
+
 **バックアップ、アップグレード、OTA。** 設定のバックアップ/復元は、バージョン付きマニフェスト形式と復旧キー（`--export-backup-key`）を使います。コアのアップグレードでは既存のノードパラメータが保持されます。スクリプト自体の OTA 更新は SHA-256 を表示し、明示的な確認を求めます。Xray の Geo データは個別に更新できます。
 
-**コアバージョン。** Xray、sing-box、Hysteria はすべて、既定で最新の公式安定版に追随します（`auto-stable`。ドラフトとプレリリースのタグは除外）。クールダウン期間はありませんが、採用には引き続き SHA-256 マニフェスト照合、バイナリのバージョン確認、設定検査、ヘルスゲートの通過が必要です。上流からのダウンロードに失敗した場合、自動復旧ではまず同じタグのバージョン付きミラーアセットを試し、次にミラーの現在の検証済みバージョンを試します。後者は元の候補より古い場合があります。上流にもミラーにも利用可能な候補がなければ、インストールを拒否します。固定された互換バージョンへの自動フォールバックはありません。明示的な `pinned` ポリシーは `install.sh` に設定された既定の互換バージョンを選択します。一方、バージョンを明示的に指定すると、そのタグが要求され、ポリシーより優先されます。どちらの場合も、ミラーからの復旧は選択されたタグと完全に一致する必要があります。Xray >= `v26.9.8` には REALITY ClientHello の ML-KEM 要件があり、クライアントとの相互運用性を損なう可能性があるため、新しい Xray リリースの採用時には引き続きクライアントのハンドシェイクを検証する必要があります。Argo 用の cloudflared は `2026.10.2`、Wallos の HTTPS フロントエンド Caddy は `2.11.7` に固定され、いずれも SHA-256 で検証します。署名が公開されている場合は Ed25519 署名検証を強制します（`docs/SIGNING.md` 参照）。`core-binaries` の置き換え済みアセットはミラー更新時に削除されます。過去の互換固定版の対応表は、そのバージョンが引き続き利用可能であることを保証しないため、このリリースは複数バージョンのロールバック保管庫ではありません。
+**コアバージョン。** Xray、sing-box、Hysteria、shadowsocks-rust はすべて、既定で最新の公式安定版に追随します（`auto-stable`。ドラフトとプレリリースのタグは除外）。クールダウン期間はありませんが、採用には引き続き SHA-256 マニフェスト照合、バイナリのバージョン確認、設定検査、ヘルスゲートの通過が必要です。上流からのダウンロードに失敗した場合、自動復旧ではまず同じタグのバージョン付きミラーアセットを試し、次にミラーの現在の検証済みバージョンを試します。後者は元の候補より古い場合があります。上流にもミラーにも利用可能な候補がなければ、インストールを拒否します。固定された互換バージョンへの自動フォールバックはありません。明示的な `pinned` ポリシーは `install.sh` に設定された既定の互換バージョンを選択します。一方、バージョンを明示的に指定すると、そのタグが要求され、ポリシーより優先されます。どちらの場合も、ミラーからの復旧は選択されたタグと完全に一致する必要があります。Xray >= `v26.9.8` には REALITY ClientHello の ML-KEM 要件があり、クライアントとの相互運用性を損なう可能性があるため、新しい Xray リリースの採用時には引き続きクライアントのハンドシェイクを検証する必要があります。Argo 用 cloudflared と Wallos HTTPS フロントエンド用 Caddy は、digest/checksums の相互検証後に最新安定版をインストールし、失敗時は検証済み下限版 cloudflared `2026.12.0` と Caddy `2.11.9` にフォールバックします。署名が公開されている場合は Ed25519 署名検証を強制します（`docs/SIGNING.md` 参照）。`core-binaries` の置き換え済みアセットはミラー更新時に削除されます。過去の互換固定版の対応表は、そのバージョンが引き続き利用可能であることを保証しないため、このリリースは複数バージョンのロールバック保管庫ではありません。
 
 **SNI 候補。** リポジトリには 4,092 件の候補ドメインのシードリスト（`data/sni-candidates.txt`）が含まれます。ツールボックスで対象 VPS から実測して選定（フル版またはミニ版）し、結果を記録できます。リストに載っていることは候補であるという意味にすぎず、そのネットワークで使えることや、特定の REALITY 導入に適することを保証しません。有効なリストが得られない場合、この処理は失敗として終了します。
 

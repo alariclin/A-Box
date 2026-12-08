@@ -111,9 +111,9 @@ jobs:
           # no CRLF, exactly 2 fields, 64-hex hash, safe filename, no dupes.
           awk 'NF==0 || /\r$/ || NF != 2 || $1 !~ /^[A-Fa-f0-9]{64}$/ || $2 !~ /^[A-Za-z0-9._-]+$/ || seen[$2]++ { exit 1 }' current/SHA256SUMS \
             || { echo "::error::malformed SHA256SUMS"; exit 1; }
-          # (2) CORE-VERSIONS completeness: all 19 required keys present,
+          # (2) CORE-VERSIONS completeness: all 24 required keys present,
           # non-empty, schema == 1.
-          required='schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64'
+          required='schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 Shadowsocks Shadowsocks-x86_64-gnu Shadowsocks-x86_64-musl Shadowsocks-aarch64-gnu Shadowsocks-aarch64-musl cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64'
           for key in $required; do
             val="$(awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' current/CORE-VERSIONS)"
             [[ -n "$val" ]] || { echo "::error::CORE-VERSIONS missing or empty: $key"; exit 1; }

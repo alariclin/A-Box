@@ -386,8 +386,9 @@ users_normalize_all_default_names() {
 users_cfg_of() {
     case "$1" in
         xray) printf '%s' "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" ;;
-        sing-box) printf '%s' '/etc/sing-box/config.json' ;;
+        sing-box) printf '%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
         hy2) printf '%s' '/etc/hysteria/config.yaml' ;;
+        shadowsocks) printf '%s' "${ABOX_SS_CFG:-/etc/shadowsocks/config.json}" ;;
         *) return 1 ;;
     esac
 }
@@ -397,6 +398,7 @@ users_svc_of() {
         xray) printf '%s' 'xray' ;;
         sing-box) printf '%s' 'sing-box' ;;
         hy2) printf '%s' 'hysteria' ;;
+        shadowsocks) printf '%s' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -406,6 +408,7 @@ users_bin_of() {
         xray) printf '%s' "${XRAY_SLOT_BIN:-/usr/local/bin/xray}" ;;
         sing-box) printf '%s' '/usr/local/bin/sing-box' ;;
         hy2) printf '%s' '/usr/local/bin/hysteria' ;;
+        shadowsocks) printf '%s' '/usr/local/bin/ssserver' ;;
         *) return 1 ;;
     esac
 }
@@ -450,7 +453,7 @@ users_reg_write() {
     # function releases nothing on return.
     local core="$1" tag="$2" content="$3" dest='' ec='' et='' home=''
     local _reg_write_locked=0 _reg_write_caller_trap=''
-    case "$core" in xray|sing-box|hy2) ;; *) return 1 ;; esac
+    case "$core" in xray|sing-box|hy2|shadowsocks) ;; *) return 1 ;; esac
     dest=$(users_reg_file "$core" "$tag") || return 1
     mkdir_private "$(dirname -- "$dest")" 2>/dev/null || return 1
     if [[ "${ABOX_USERS_REG_LOCK_ID:-}" != "$core/$tag" ]]; then
@@ -534,7 +537,7 @@ users_commit_cfg() {
         sing-box)
             [[ -x "$bin" ]] || return 1
             "$bin" check -c "$newf" >/dev/null 2>&1 || return 1 ;;
-        hy2) : ;; # no offline checker; service restart is the validation
+        hy2|shadowsocks) : ;; # no offline checker; service restart is the validation
     esac
     install_file_atomically "$newf" "$cfg" 600 || return 1
     local _perm_ok=1
@@ -542,6 +545,7 @@ users_commit_cfg() {
         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || _perm_ok=0 ;;
         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || _perm_ok=0 ;;
         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || _perm_ok=0 ;;
+        shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || _perm_ok=0 ;;
     esac
     # 05g-M3: a failed permission prep used to be swallowed (|| true)
     # and the commit reported success -- with the service deliberately
@@ -562,6 +566,7 @@ users_commit_cfg() {
                     xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                     sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                     hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                 esac
                 return 1
             fi
@@ -590,6 +595,7 @@ users_commit_cfg() {
                         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                     esac
                     restart_service_soft "$svc" >/dev/null 2>&1 || return 2
                     return 1
@@ -737,7 +743,7 @@ users_adopt() {
     # JSONC-stripped view: a commented config makes raw jq fail and
     # the empty protocol below is misread as "no such protocol".
     # Hy2 keeps the raw file (YAML, not JSONC).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-adopt-json.XXXXXX) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -788,6 +794,13 @@ users_adopt() {
         hy2)
             proto='hysteria2'
             raw=$(users_hy2_read_users "$cfg") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            ;;
+        shadowsocks)
+            proto='shadowsocks'
+            raw=$(jq -c 'if ((.users // null) | type) == "array" and ((.users // []) | length) > 0 then [.users[] | {name: (.name // "main"), secret: (.password // "")}] else [{name: "main", secret: (.password // ""), password_only: true}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            if jq -e '((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
+                ssecret=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1)
+            fi
             ;;
         *) (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
@@ -2193,6 +2206,14 @@ users_sync() {
     [[ -n "$proto" ]] || { msg "users_sync stage SYNC-04: registry protocol empty" >&2; return 1; }
     ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null)
     enabled=$(jq -c '[.users[] | select(.disabled != true and ((.blocked // "") == ""))]' "$reg" 2>/dev/null) || { msg "users_sync stage SYNC-05: enabled-users filter failed" >&2; return 1; }
+    # D3 (final batch, plan A): Snell has ONE psk -- it is single-user
+    # by construction. Only main's secret may ever become the psk;
+    # legacy extra users are dead entries whose links never worked.
+    # Filtering enabled to main also refuses psk rotation: disabling
+    # main removes the inbound instead of promoting a guest secret.
+    if [[ "$proto" == 'snell' ]]; then
+        enabled=$(printf '%s' "$enabled" | jq -c '[.[] | select(.name == "main")]' 2>/dev/null) || { msg "users_sync stage SYNC-05: snell enabled filter failed" >&2; return 1; }
+    fi
     bak=$(mktemp /tmp/A-Box-usync-bak.XXXXXX) || { msg "users_sync stage SYNC-06: backup temp creation failed" >&2; return 1; }
     cp -f -- "$cfg" "$bak" || { msg "users_sync stage SYNC-07: config backup copy failed" >&2; rm -f "$bak"; return 1; }
     tmpd=$(mktemp -d /tmp/A-Box-usync.XXXXXX) || { msg "users_sync stage SYNC-08: work temp creation failed" >&2; rm -f "$bak"; return 1; }
@@ -2201,7 +2222,7 @@ users_sync() {
     # snapshot reads, config rewrite) go through the JSONC-stripped
     # view, like users_adopt: raw jq on a commented config fails and
     # sync misreads the live state. Hy2 keeps the raw file (YAML).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-usync-json.XXXXXX) || { msg "users_sync stage SYNC-09: stripped-view temp creation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC strip failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -2218,6 +2239,7 @@ users_sync() {
         case "$core" in
             xray) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .settings.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             sing-box) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
+            shadowsocks) eff_ss=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             hy2) : ;;
         esac
         [[ -n "$eff_ss" ]] && promote=1
@@ -2239,7 +2261,7 @@ users_sync() {
     local sb_snap='null' sb_snap_obj='' sb_will_delete=0 sb_will_rebuild=0 sb_snap_eligible=0
     if [[ "$proto" == 'shadowsocks' ]]; then
         case "$core" in xray|sing-box) sb_snap_eligible=1 ;; esac
-    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' ]]; then
+    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' || "$proto" == 'snell' ]]; then
         sb_snap_eligible=1
     fi
     if (( sb_snap_eligible == 1 )); then
@@ -2363,6 +2385,25 @@ users_sync() {
         hy2)
             users_hy2_write_users "$cfg" "$enabled" "$tmp" || { msg "users_sync stage SYNC-17: hy2 users write failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             ;;
+        shadowsocks)
+            # Native SS2022 EIH: .password is the server key (iPSK),
+            # .users[] carry per-user keys. All-disabled flips to a
+            # random deny key with no users (never an empty/open
+            # password); re-enable rewrites from the registry.
+            local _ss_deny=''
+            if (( encount == 0 )); then
+                _ss_deny=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r')
+                [[ -n "$_ss_deny" ]] || { msg "users_sync stage SYNC-17: shadowsocks deny key generation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            fi
+            if ! jq --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --arg deny "$_ss_deny" '
+                if ($users[0] | length) == 0 then .password = $deny | del(.users)
+                elif $ss != "" then .password = $ss | .users = [$users[0][] | {name: .name, password: .secret}]
+                else .password = $users[0][0].secret | del(.users) end
+            ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
+                msg "users_sync stage SYNC-17: shadowsocks config rewrite failed" >&2
+                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
+            fi
+            ;;
         *) msg "users_sync stage SYNC-18: unknown core" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
     # SS promotion persistence BEFORE the commit (see U65 precedent above):
@@ -2406,6 +2447,24 @@ users_sync() {
         _cleanup_kind='hy2-deny'
         _cleanup_steps='refresh-subscription,prune-link'
         _cleanup_needed=1
+    fi
+    # D2: an ordinary xray user add/remove/disable/enable rewrites the
+    # live config but planned no cleanup above, leaving the desired
+    # file carrying the pre-edit credential set (a deleted user would
+    # be resurrected by auto-recovery). Plan a publish-desired todo
+    # whenever the committed bytes will differ from the desired file.
+    if (( _cleanup_needed == 0 )) && [[ "$core" == 'xray' ]]; then
+        local _desired_f='' _desired_sha='' _tmp_sha=''
+        _desired_f=$(_xrc_desired_config_path 2>/dev/null || true)
+        _tmp_sha=$(sha256sum -- "$tmp" 2>/dev/null | awk '{print $1}')
+        if [[ -n "$_desired_f" && -f "$_desired_f" && ! -L "$_desired_f" ]]; then
+            _desired_sha=$(sha256sum -- "$_desired_f" 2>/dev/null | awk '{print $1}')
+        fi
+        if [[ -z "$_desired_sha" || "$_desired_sha" != "$_tmp_sha" ]]; then
+            _cleanup_kind='user-removed'
+            _cleanup_steps='publish-desired'
+            _cleanup_needed=1
+        fi
     fi
     if (( _cleanup_needed == 0 )) && (( encount == 0 )) && (( sb_will_delete == 0 )) && _users_sync_already_gone "$core" "$tag" "$proto"; then
         if _users_sync_removal_cleanup_needed "$core" "$tag" "$proto"; then
@@ -2647,6 +2706,14 @@ _users_live_inbound_exists() {
         [[ -s "$_cfg" ]] || return 2
         return 0
     fi
+    if [[ "$_core" == shadowsocks ]]; then
+        _cfg="${ABOX_SS_CFG:-/etc/shadowsocks/config.json}"
+        [[ -L "$_cfg" ]] && return 2
+        [[ -e "$_cfg" ]] || return 1
+        [[ -f "$_cfg" && -s "$_cfg" ]] || return 2
+        jq -e '.server_port != null and (.password // "") != ""' "$_cfg" >/dev/null 2>&1 || return 2
+        return 0
+    fi
     _cfg=$(users_cfg_of "$_core" 2>/dev/null || echo '')
     [[ -n "$_cfg" ]] || return 2
     [[ -L "$_cfg" ]] && return 2
@@ -2691,6 +2758,9 @@ users_link() {
     [[ -n "$user" && "$user" != 'null' ]] || return 1
     main=$(jq -c '.users[] | select(.name == "main")' "$reg" 2>/dev/null)
     proto=$(jq -r '.protocol // ""' "$reg" 2>/dev/null)
+    # D3: Snell non-main links are dead by construction (one psk);
+    # refuse to mint them so menus and exports cannot serve them.
+    if [[ "$proto" == 'snell' && "$name" != 'main' ]]; then return 1; fi
     # R41b-M2: keep trailing newlines (same sentinel idiom as
     # users_sync): plain command substitution strips them, so a
     # secret "p\n" became "p" in the link while the server config
@@ -2718,7 +2788,16 @@ users_link() {
         if [[ "$_live_rc" == 1 ]]; then return 1; fi
     fi
     # Combo inbounds (either core) build from .env + live config values.
-    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
+    # S1 F1/F3/F4: native SS (shadowsocks/ss) and the ShadowTLS inner
+    # registry (sing-box/shadowtls-ss) have no standalone .link file of
+    # their own stem, so the registered-link path below always failed
+    # and subscription export skipped them (zero-link export cleared
+    # the old subscription). Build both from the live config instead,
+    # like the combo tags; ShadowTLS then also carries the CURRENT
+    # handshake SNI, never the stale standalone link's.
+    if { [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; } \
+        || [[ "$core" == 'shadowsocks' && "$tag" == 'ss' ]] \
+        || { [[ "$core" == 'sing-box' ]] && [[ "$tag" =~ ^shadowtls(-in-[0-9]+)?-ss$ ]]; }; then
         users_link_combo "$core" "$tag" "$name" "$secret" "$ssecret" "$proto" "$enabled_count"
         return $?
     fi
@@ -2922,14 +3001,41 @@ users_link_combo() {
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
 
         ss)
-            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
-            method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            if [[ "$core" == 'shadowsocks' ]]; then
+                # Native ssserver config is flat (no .inbounds).
+                port=$(printf '%s' "$_jq_stripped" | jq -r '.server_port // ""' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r '.method // ""' 2>/dev/null | head -1)
+            else
+                port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            fi
             [[ -n "$method" ]] || method='2022-blake3-aes-128-gcm'
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
                 "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        shadowtls-ss|shadowtls-in-*-ss)
+            # S1 F3: build from the live outer+inner inbounds (same
+            # encoding as rebuild_standalone_links / deploy), so a
+            # handshake SNI changed after deploy is reflected at once
+            # instead of serving the stale standalone link.
+            local _st_outer='shadowtls-in' _st_pass='' _st_sni='' _st_method='' _st_eff='' _st_ub='' _st_pb='' _st_json=''
+            [[ "$tag" == 'shadowtls-ss' ]] || _st_outer="${tag%-ss}"
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.listen_port // "")' 2>/dev/null | head -1)
+            _st_pass=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.users[0].password // "")' 2>/dev/null | head -1)
+            _st_sni=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.handshake.server // "")' 2>/dev/null | head -1)
+            _st_method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // "")' 2>/dev/null | head -1)
+            [[ "$port" =~ ^[0-9]+$ && -n "$_st_pass" && -n "$_st_sni" ]] || return 1
+            [[ -n "$_st_method" ]] || _st_method='2022-blake3-aes-128-gcm'
+            if [[ -n "$ssecret" ]]; then _st_eff="${ssecret}:${secret}"; else _st_eff="$secret"; fi
+            _st_ub=$(set -o pipefail; printf '%s' "${_st_method}:${_st_eff}@$(uri_host "$ip"):${port}" | base64 | tr -d '\n\r') || _st_ub=''
+            _st_json=$(jq -cn --arg h "$_st_sni" --rawfile p <(printf '%s' "$_st_pass") '{version:"3", host:$h, password:$p}' 2>/dev/null) || _st_json=''
+            if [[ -n "$_st_json" ]]; then
+                _st_pb=$(set -o pipefail; printf '%s' "$_st_json" | base64 | tr -d '\n\r') || _st_pb=''
+            fi
+            [[ -n "$_st_ub" && -n "$_st_pb" ]] || return 1
+            printf 'ss://%s?shadow-tls=%s#%s-%s' "$_st_ub" "$_st_pb" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -3048,6 +3154,24 @@ users_link_combo() {
 # S2-NEW-03 follow-up: also called after a committed registry change
 # (users_apply_reg) and on a manual menu-12 reprint (view_config,
 # CALLER != deploy); the "after_deploy" name is historical.
+# F_IP derivation for rebuild_standalone_links callers outside
+# view_config (see refresh_subscription_after_deploy for the chain
+# rationale). Prints the bracketed-or-empty F_IP.
+_standalone_rebuild_fip() {
+    local _fip="${LINK_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip="${GLOBAL_PUBLIC_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    if [[ -z "$_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        _fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
+    fi
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ "$_fip" =~ : ]] && _fip="[$_fip]"
+    printf '%s' "$_fip"
+}
+
 refresh_subscription_after_deploy() {
     local _n
     # S2-NEW-12: the deploy-time export used to run before any
@@ -3074,23 +3198,8 @@ refresh_subscription_after_deploy() {
     # here: it clears every deploy variable on entry and wipes them
     # again on any validation failure), then the public-IP cache.
     # 'N/A' is treated as empty, like the view_config gate.
-    local _s2n12_fip="${LINK_IP:-}"
-    # 06a1-M3: normalize 'N/A' to empty at EACH step, not only at
-    # the end of the chain. 'N/A' is non-empty, so it used to block
-    # every later fallback (GLOBAL_PUBLIC_IP, .env, cache) and the
-    # final F_IP came out empty, even though the comment calls
-    # 'N/A' empty "like the view_config gate".
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip="${GLOBAL_PUBLIC_IP:-}"
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    if [[ -z "$_s2n12_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
-        _s2n12_fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
-    fi
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip=$(read_cached_public_ip 2>/dev/null || true)
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ "$_s2n12_fip" =~ : ]] && _s2n12_fip="[$_s2n12_fip]"
-    local F_IP="$_s2n12_fip"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
     rebuild_standalone_links || true
     _n=$(users_export_all || true)
     if [[ -n "$_n" ]]; then
@@ -3105,6 +3214,24 @@ refresh_subscription_after_deploy() {
 # file formats the legacy exporter produced.
 users_export_all() {
     local dir='' out='' count=0 reg='' core='' tag='' failed=0 skipped=0 seen=0
+    # S1 F3: a direct export (toolbox 14 E) used to read standalone
+    # .link files as-is; a handshake SNI changed after deploy left
+    # shadowtls.link stale and clients failed. Rebuild from the live
+    # configs first (best-effort, same as the deploy-time refresh).
+    # Capture export dirs BEFORE the rebuild: rebuild paths load
+    # .env, which clears SUBSCRIBE_DIR/ABOX_USERS_DIR shell vars, and
+    # the export would then fall back to the live tree.
+    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
+    local _users_dir="${ABOX_USERS_DIR:-$USERS_DIR}"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
+    # Only when the link dir already exists: with no standalone links
+    # there is nothing stale to refresh, and export must not create
+    # live state (self-test O6 exports against a fixture registry
+    # while ABOX_DIR still points at the live tree).
+    if [[ -d "${ABOX_DIR:-/etc/ddr}/standalone-links.d" ]]; then
+        rebuild_standalone_links || true
+    fi
     # ENC registries (vision-enc/xhttp-enc) are deliberately retained
     # while VLESS_ENC is disabled, so re-enable restores the same
     # users/links; their inbound is gone by design and users_link
@@ -3125,12 +3252,11 @@ users_export_all() {
     if [[ -z "$_enc_flag" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && declare -F _xrc_env_port_value >/dev/null 2>&1; then
         _enc_flag=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC 2>/dev/null || true)
     fi
-    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
     mkdir -p "$dir" 2>/dev/null || return 1
     chmod 700 "$dir" 2>/dev/null || true
     local tmp=''
     tmp=$(umask 077; mktemp "$dir/.uri-list.XXXXXX") || return 1
-    for reg in "${ABOX_USERS_DIR:-$USERS_DIR}"/*.json; do
+    for reg in "$_users_dir"/*.json; do
         [[ -f "$reg" ]] || continue
         seen=1
         core=$(jq -r '.core // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: core unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
@@ -3141,6 +3267,11 @@ users_export_all() {
         fi
         local uname='' link='' ulist=''
         ulist=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: users unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
+        # D3: Snell exports main only (single psk); legacy extra users
+        # are not counted as skipped -- they were never exportable.
+        if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+            ulist=$(printf '%s\n' "$ulist" | grep -Fx 'main' || true)
+        fi
         while IFS= read -r uname; do
             [[ -n "$uname" ]] || continue
             link=$(users_link "$core" "$tag" "$uname" 2>/dev/null) || { msg "${YELLOW}[!] Skipped user ${uname} (${core}/${tag}): link build failed.${NC}" >&2; skipped=$((skipped + 1)); continue; }
@@ -3395,6 +3526,10 @@ users_apply_reg() {
     # (a fresh deploy + add-user otherwise leaves 0-byte files).
     # Best-effort (helper warns on failure): the user change already
     # committed, so an export failure must not fail the apply.
+    # D2: SNI rotation rewrote the live config; republish xray desired.
+    if [[ "$core" == 'xray' ]]; then
+        _xrc_publish_desired_best_effort "$cfg" || true
+    fi
     refresh_subscription_after_deploy || true
     return 0
 }
@@ -3450,6 +3585,9 @@ users_inbound_menu() {
         if [[ "$core" == 'sing-box' || "$core" == 'hy2' ]]; then
             msg "${YELLOW}$(tr_msg mu_note_sb)${NC}"
         fi
+        if [[ "$proto" == 'snell' ]]; then
+            msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"
+        fi
         msg "--------------------------------------------------------------------------------"
         local line='' name='' dis='' blk='' qu='' exp='' win='' used=''
         local idx=0
@@ -3497,6 +3635,7 @@ users_inbound_menu() {
         now=$(date +%s)
         case "$c" in
             1)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 read -r -p "$(tr_msg mu_name_prompt)" nm || continue
                 users_valid_name "$nm" || { msg "${RED}$(tr_msg mu_name_bad)${NC}"; pause_return; continue; }
                 jq -e --arg n "$nm" '.users[] | select(.name == $n)' "$reg" >/dev/null 2>&1 && { msg "${RED}$(tr_msg mu_name_dup)${NC}"; pause_return; continue; }
@@ -3541,6 +3680,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_deleted): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_del_fail)${NC}"; fi
                 pause_return ;;
             3)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local gb=''
@@ -3561,6 +3701,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_quota_set): ${nm} = ${gb} GB${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             4)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local days=''
@@ -3575,6 +3716,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_expiry_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             5)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local w=''
@@ -3591,6 +3733,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_win_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             6)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local per=''
@@ -3607,11 +3750,15 @@ users_inbound_menu() {
                 pause_return ;;
             8)
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
+                if [[ "$proto" == 'snell' && "$nm" == 'main' ]] && [[ "$(printf '%s' "$old" | jq -r '.users[] | select(.name == "main") | .disabled // false' 2>/dev/null)" != 'true' ]]; then
+                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                fi
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '
                     .users |= map(if .name == $n then .disabled = (.disabled != true) | (if .disabled == false then .blocked = "" else . end) else . end)') || continue
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_toggled): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_op_fail)${NC}"; fi
                 pause_return ;;
             9)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 confirm_yes_no "$(tr_msg mu_reimport_confirm) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 local re_old='' re_new='' re_tmp=''
                 re_old=$(cat "$reg" 2>/dev/null) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
@@ -4060,6 +4207,14 @@ users_guard_eval() {
             _users_sync_complete_cleanup "$core" "$tag" >/dev/null 2>&1 || true
         fi
     fi
+    # D2: retry a generic desired-publish todo (file-only, no restart).
+    if [[ "$core" == 'xray' ]]; then
+        local _generic_pending=''
+        _generic_pending=$(_xrc_desired_publish_pending_path 2>/dev/null || true)
+        if [[ -n "$_generic_pending" && -f "$_generic_pending" && ! -L "$_generic_pending" ]]; then
+            _xrc_publish_desired_best_effort >/dev/null 2>&1 || true
+        fi
+    fi
     local old_json='' updated=''
     # Retry a previously failed config sync: its registry transition
     # was already committed, so no new transition would ever re-fire
@@ -4077,6 +4232,12 @@ users_guard_eval() {
                 return 0
             fi
         fi
+    fi
+    # D3: Snell is single-user; per-user quota/expiry/window
+    # enforcement does not apply (menu gates setting them, and a
+    # legacy value must not block main and drop the only psk inbound).
+    if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+        return 0
     fi
     old_json=$(jq -c . "$reg" 2>/dev/null) || return 0
     [[ -n "$old_json" ]] || return 0

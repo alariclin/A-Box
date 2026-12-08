@@ -408,15 +408,17 @@ ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT=30
 ABOX_XRAY_DEFAULT_VERSION='v26.11.9'
 # Stable sing-box compatibility pin; refresh and validate client/config
 # compatibility before changing the pinned version.
-ABOX_SINGBOX_DEFAULT_VERSION='v1.14.4'
+ABOX_SINGBOX_DEFAULT_VERSION='v1.14.8'
 # Historical mirror asset mapping, NOT a promise that the version is still in
 # the mirror: superseded mirror assets are pruned on update. Automatic
 # disaster recovery reads the current verified mirror version instead
 # (core_latest_mirror_release_ref). Recovery is refused for other pins.
 ABOX_XRAY_MIRROR_VERSION='v26.11.9'
-ABOX_SINGBOX_MIRROR_VERSION='v1.14.4'
+ABOX_SINGBOX_MIRROR_VERSION='v1.14.8'
 ABOX_HYSTERIA_MIRROR_VERSION='app/v2.14.0'
 ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'
+ABOX_SHADOWSOCKS_DEFAULT_VERSION='v1.25.0'
+ABOX_SHADOWSOCKS_MIRROR_VERSION='v1.25.0'
 # Per-core update policy (2026-11-10, latest-first):
 #   xray:     auto-stable - track the latest official stable release
 #                           (draft/prerelease excluded).
@@ -437,6 +439,7 @@ ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'
 ABOX_XRAY_UPDATE_POLICY="${ABOX_XRAY_UPDATE_POLICY:-auto-stable}"
 ABOX_SINGBOX_UPDATE_POLICY="${ABOX_SINGBOX_UPDATE_POLICY:-auto-stable}"
 ABOX_HYSTERIA_UPDATE_POLICY="${ABOX_HYSTERIA_UPDATE_POLICY:-auto-stable}"
+ABOX_SHADOWSOCKS_UPDATE_POLICY="${ABOX_SHADOWSOCKS_UPDATE_POLICY:-auto-stable}"
 # Normal Xray slot paths. Moved here when the xray-latest coexistence block
 # was deleted (2026-11-09); generic code still addresses the slot through
 # these names. XRAY_SLOT_DIR was XL-only and is gone with the block.
@@ -479,9 +482,11 @@ ABOX_SIGNING_ENFORCE="${ABOX_SIGNING_ENFORCE:-1}"
 ABOX_RESOLVED_XRAY_VERSION=''
 ABOX_RESOLVED_SINGBOX_VERSION=''
 ABOX_RESOLVED_HYSTERIA_VERSION=''
+ABOX_RESOLVED_SHADOWSOCKS_VERSION=''
 ABOX_RESOLVED_XRAY_SOURCE=''
 ABOX_RESOLVED_SINGBOX_SOURCE=''
 ABOX_RESOLVED_HYSTERIA_SOURCE=''
+ABOX_RESOLVED_SHADOWSOCKS_SOURCE=''
 ABOX_LAST_CORE_RELEASE_REF=''
 ABOX_LAST_CORE_SOURCE=''
 # Candidate library sizing. 0 uses the hard ceiling instead of the historical
@@ -499,6 +504,8 @@ ABOX_RUNTIME_SINGBOX_USER='abox-singbox'
 ABOX_RUNTIME_SINGBOX_GROUP='abox-singbox'
 ABOX_RUNTIME_HYSTERIA_USER='abox-hysteria'
 ABOX_RUNTIME_HYSTERIA_GROUP='abox-hysteria'
+ABOX_RUNTIME_SHADOWSOCKS_USER='abox-shadowsocks'
+ABOX_RUNTIME_SHADOWSOCKS_GROUP='abox-shadowsocks'
 ABOX_DESIRED_STATE='/etc/ddr/.desired_state'
 ABOX_TRAFFIC_BLOCK_STATE='/etc/ddr/.traffic-block-state'
 ABOX_TRAFFIC_PAIR_STATE='/etc/ddr/.traffic-pair-state'
@@ -1282,7 +1289,7 @@ abox_dir_has_legacy_fingerprint() {
         return 0
     fi
     if [[ -f "$dir/.env" && ! -L "$dir/.env" ]]; then
-        if ( load_abox_env "$dir/.env" >/dev/null 2>&1 && [[ "${CORE:-}" =~ ^(xray|singbox|hysteria)$ ]] ); then
+        if ( load_abox_env "$dir/.env" >/dev/null 2>&1 && [[ "${CORE:-}" =~ ^(xray|singbox|hysteria|shadowsocks)$ ]] ); then
             return 0
         fi
     fi
@@ -2892,12 +2899,12 @@ _TR_MSG['ru:wl_iu_cf_guide_2']='2) Добавьте в этот туннель P
 _TR_MSG['fa:wl_iu_cf_guide_2']='۲) در آن تونل یک Public Hostname اضافه کنید: نام میزبان شما (مثلاً wallos.example.com)، سرویس HTTP، نشانی 127.0.0.1:%s.'
 _TR_MSG['zh-tw:wl_iu_cf_guide_2']='2) 在該隧道新增 Public Hostname：域名填你想要的（如 wallos.example.com），Service 選 HTTP，URL 填 127.0.0.1:%s；'
 _TR_MSG['ja:wl_iu_cf_guide_2']='2) そのトンネルに Public Hostname を追加します: ホスト名（例 wallos.example.com）、Service は HTTP、URL は 127.0.0.1:%s。'
-_TR_MSG['zh:wl_iu_cf_guide_3']='3) 强烈建议：Zero Trust → Access → Applications 给该域名加策略，只允许你自己的邮箱。'
-_TR_MSG['en:wl_iu_cf_guide_3']='3) Strongly recommended: Zero Trust -> Access -> Applications - restrict that hostname to your own email.'
-_TR_MSG['ru:wl_iu_cf_guide_3']='3) Настоятельно рекомендуется: Zero Trust → Access → Applications - ограничить это имя только вашим email.'
-_TR_MSG['fa:wl_iu_cf_guide_3']='۳) اکیداً توصیه می‌شود: Zero Trust ← Access ← Applications - آن نام میزبان را فقط به ایمیل خودتان محدود کنید.'
-_TR_MSG['zh-tw:wl_iu_cf_guide_3']='3) 強烈建議：Zero Trust → Access → Applications 給該域名加策略，只允許你自己的信箱。'
-_TR_MSG['ja:wl_iu_cf_guide_3']='3) 強く推奨: Zero Trust → Access → Applications で、そのホスト名を自分のメールアドレスのみに制限してください。'
+_TR_MSG['zh:wl_iu_cf_guide_3']='3) 强烈建议启用 Cloudflare Access：Zero Trust → Access → Applications 为该域名建应用和策略，只允许你自己的邮箱/身份访问。'
+_TR_MSG['en:wl_iu_cf_guide_3']='3) Strongly recommended: enable Cloudflare Access (Zero Trust -> Access -> Applications) for that hostname and allow only your own email/identity.'
+_TR_MSG['ru:wl_iu_cf_guide_3']='3) Настоятельно рекомендуется включить Cloudflare Access (Zero Trust → Access → Applications) для этого имени и разрешить только ваш email/личность.'
+_TR_MSG['fa:wl_iu_cf_guide_3']='۳) اکیداً توصیه می‌شود Cloudflare Access را فعال کنید (Zero Trust ← Access ← Applications) و آن نام میزبان را فقط به ایمیل/هویت خودتان محدود کنید.'
+_TR_MSG['zh-tw:wl_iu_cf_guide_3']='3) 強烈建議啟用 Cloudflare Access：Zero Trust → Access → Applications 為該域名建應用程式和策略，只允許你自己的信箱/身分存取。'
+_TR_MSG['ja:wl_iu_cf_guide_3']='3) 強く推奨: Cloudflare Access を有効化し（Zero Trust → Access → Applications）、そのホスト名を自分のメールアドレス/ID のみに制限してください。'
 _TR_MSG['zh:wl_iu_host_prompt']='绑定的完整域名 [%s]: '
 _TR_MSG['en:wl_iu_host_prompt']='Public hostname [%s]: '
 _TR_MSG['ru:wl_iu_host_prompt']='Публичное имя хоста [%s]: '
@@ -5688,6 +5695,12 @@ _TR_MSG['ru:pi_acme_cf_only']='Сейчас встроена поддержка 
 _TR_MSG['fa:pi_acme_cf_only']='در حال حاضر فقط Cloudflare DNS-01 ACME به‌صورت داخلی پشتیبانی می‌شود.'
 _TR_MSG['zh-tw:pi_acme_cf_only']='目前僅內建支援 Cloudflare DNS-01 ACME。'
 _TR_MSG['ja:pi_acme_cf_only']='現在組み込まれているのは Cloudflare DNS-01 ACME のみです。'
+_TR_MSG['zh:pi_acme_cf_token_scope']='Token 最小权限：只给指定 Zone 的 Zone DNS Edit，并加必要的 Zone Read；不要用 Global API Key 或全账号权限。'
+_TR_MSG['en:pi_acme_cf_token_scope']='Least-privilege token: grant only Zone DNS Edit for the specified Zone, plus the required Zone Read; do not use a Global API Key or account-wide access.'
+_TR_MSG['ru:pi_acme_cf_token_scope']='Минимальные права токена: только Zone DNS Edit для указанной Zone и необходимый Zone Read; не используйте Global API Key или доступ ко всему аккаунту.'
+_TR_MSG['fa:pi_acme_cf_token_scope']='حداقل دسترسی توکن: فقط Zone DNS Edit برای Zone مشخص و Zone Read لازم؛ از Global API Key یا دسترسی کل حساب استفاده نکنید.'
+_TR_MSG['zh-tw:pi_acme_cf_token_scope']='Token 最小權限：只給指定 Zone 的 Zone DNS Edit，並加必要的 Zone Read；不要用 Global API Key 或全帳號權限。'
+_TR_MSG['ja:pi_acme_cf_token_scope']='最小権限トークン: 指定 Zone の Zone DNS Edit と必要な Zone Read のみを付与し、Global API Key やアカウント全体の権限は使わないでください。'
 _TR_MSG['zh:pi_acme_token_bad']='Cloudflare DNS-01 ACME Token 为空、过长或包含换行。'
 _TR_MSG['en:pi_acme_token_bad']='Cloudflare DNS-01 ACME token is empty, too long, or contains a newline.'
 _TR_MSG['ru:pi_acme_token_bad']='Токен Cloudflare DNS-01 ACME пуст, слишком длинный или содержит перевод строки.'
@@ -7404,6 +7417,24 @@ _TR_MSG['ru:invalid_input']='Неверный ввод'
 _TR_MSG['fa:invalid_input']='ورودی نامعتبر'
 _TR_MSG['zh-tw:invalid_input']='無效輸入'
 _TR_MSG['ja:invalid_input']='無効な入力'
+_TR_MSG['zh:ss_impl_prompt']='Shadowsocks-2022 实现：1) 原生 shadowsocks-rust（默认） 2) 核心内置，请输入 [1/2]（回车=1）：'
+_TR_MSG['en:ss_impl_prompt']='Shadowsocks-2022 implementation: 1) native shadowsocks-rust (default) 2) core built-in. Enter [1/2] (Enter=1): '
+_TR_MSG['ru:ss_impl_prompt']='Реализация Shadowsocks-2022: 1) нативный shadowsocks-rust (по умолчанию) 2) встроенная в ядро. Введите [1/2] (Enter=1): '
+_TR_MSG['fa:ss_impl_prompt']='پیاده‌سازی Shadowsocks-2022: 1) shadowsocks-rust بومی (پیش‌فرض) 2) داخلی هسته. [1/2] را وارد کنید (Enter=1): '
+_TR_MSG['zh-tw:ss_impl_prompt']='Shadowsocks-2022 實作：1) 原生 shadowsocks-rust（預設） 2) 核心內建，請輸入 [1/2]（Enter=1）：'
+_TR_MSG['ja:ss_impl_prompt']='Shadowsocks-2022 実装：1) ネイティブ shadowsocks-rust（既定） 2) コア内蔵。[1/2] を入力（Enter=1）: '
+_TR_MSG['zh:hy2_impl_prompt']='Hysteria2 实现：1) 官方 hysteria（默认） 2) sing-box 内置，请输入 [1/2]（回车=1）：'
+_TR_MSG['en:hy2_impl_prompt']='Hysteria2 implementation: 1) official hysteria (default) 2) sing-box built-in. Enter [1/2] (Enter=1): '
+_TR_MSG['ru:hy2_impl_prompt']='Реализация Hysteria2: 1) официальный hysteria (по умолчанию) 2) встроенная в sing-box. Введите [1/2] (Enter=1): '
+_TR_MSG['fa:hy2_impl_prompt']='پیاده‌سازی Hysteria2: 1) hysteria رسمی (پیش‌فرض) 2) داخلی sing-box. [1/2] را وارد کنید (Enter=1): '
+_TR_MSG['zh-tw:hy2_impl_prompt']='Hysteria2 實作：1) 官方 hysteria（預設） 2) sing-box 內建，請輸入 [1/2]（Enter=1）：'
+_TR_MSG['ja:hy2_impl_prompt']='Hysteria2 実装：1) 公式 hysteria（既定） 2) sing-box 内蔵。[1/2] を入力（Enter=1）: '
+_TR_MSG['zh:ss_native_title']='正在部署原生 Shadowsocks-2022 (shadowsocks-rust)...'
+_TR_MSG['en:ss_native_title']='Deploying native Shadowsocks-2022 (shadowsocks-rust)...'
+_TR_MSG['ru:ss_native_title']='Развёртывание нативного Shadowsocks-2022 (shadowsocks-rust)...'
+_TR_MSG['fa:ss_native_title']='در حال استقرار Shadowsocks-2022 بومی (shadowsocks-rust)...'
+_TR_MSG['zh-tw:ss_native_title']='正在部署原生 Shadowsocks-2022 (shadowsocks-rust)...'
+_TR_MSG['ja:ss_native_title']='ネイティブ Shadowsocks-2022 (shadowsocks-rust) をデプロイ中...'
 _TR_MSG['zh:invalid_choice']='无效选择'
 _TR_MSG['en:invalid_choice']='Invalid choice'
 _TR_MSG['ru:invalid_choice']='Неверный выбор'
@@ -7872,12 +7903,12 @@ _TR_MSG['ru:argo_cfproto_restart_fail']='Протокол туннеля сох�
 _TR_MSG['fa:argo_cfproto_restart_fail']='پروتکل تونل ذخیره شد، اما بازسازی برخی تونل‌های مدیریت‌شده ناموفق بود؛ وضعیت تونل را دستی بررسی کنید.'
 _TR_MSG['zh-tw:argo_cfproto_restart_fail']='隧道傳輸協定已儲存，但部分已管隧道重建失敗，請手動檢查隧道狀態。'
 _TR_MSG['ja:argo_cfproto_restart_fail']='トンネル転送プロトコルは保存されましたが、一部の管理対象トンネルの再作成に失敗しました。トンネルの状態を手動で確認してください。'
-_TR_MSG['zh:argo_cf_installing']='正在下载并校验 cloudflared (固定版本 + SHA256)...'
-_TR_MSG['en:argo_cf_installing']='Downloading and verifying cloudflared (pinned + SHA256)...'
-_TR_MSG['ru:argo_cf_installing']='Загрузка и проверка cloudflared (пин + SHA256)...'
-_TR_MSG['fa:argo_cf_installing']='در حال دانلود و بررسی cloudflared (نسخه ثابت + SHA256)...'
-_TR_MSG['zh-tw:argo_cf_installing']='正在下載並校驗 cloudflared (固定版本 + SHA256)...'
-_TR_MSG['ja:argo_cf_installing']='cloudflared をダウンロードして検証中 (固定版 + SHA256)...'
+_TR_MSG['zh:argo_cf_installing']='正在下载并校验 cloudflared (最新稳定版 + SHA256，失败回退已验版本)...'
+_TR_MSG['en:argo_cf_installing']='Downloading and verifying cloudflared (latest stable + SHA256, verified fallback on failure)...'
+_TR_MSG['ru:argo_cf_installing']='Загрузка и проверка cloudflared (последняя стабильная + SHA256, при сбое — проверенный запасной вариант)...'
+_TR_MSG['fa:argo_cf_installing']='در حال دانلود و بررسی cloudflared (آخرین نسخه پایدار + SHA256، در صورت شکست بازگشت به نسخه تأییدشده)...'
+_TR_MSG['zh-tw:argo_cf_installing']='正在下載並校驗 cloudflared (最新穩定版 + SHA256，失敗回退已驗版本)...'
+_TR_MSG['ja:argo_cf_installing']='cloudflared をダウンロードして検証中 (最新安定版 + SHA256、失敗時は検証済み版へフォールバック)...'
 _TR_MSG['zh:argo_domain_prompt']='请输入你的 Cloudflare 域名 (如 tunnel.example.com): '
 _TR_MSG['en:argo_domain_prompt']='Enter your Cloudflare domain (e.g. tunnel.example.com): '
 _TR_MSG['ru:argo_domain_prompt']='Ваш домен Cloudflare (например tunnel.example.com): '
@@ -8016,6 +8047,12 @@ _TR_MSG['ru:warp_register_fail']='Не удалось зарегистриров
 _TR_MSG['fa:warp_register_fail']='ثبت حساب WARP ناموفق بود.'
 _TR_MSG['zh-tw:warp_register_fail']='WARP 帳號註冊失敗。'
 _TR_MSG['ja:warp_register_fail']='WARP アカウントの登録に失敗しました。'
+_TR_MSG['zh:warp_register_confirm']='将向 Cloudflare 匿名注册 WARP 账号并保存本机凭据，确认启用？[Y/N]: '
+_TR_MSG['en:warp_register_confirm']='Register an anonymous Cloudflare WARP account and store its credentials locally? [Y/N]: '
+_TR_MSG['ru:warp_register_confirm']='Зарегистрировать анонимный аккаунт Cloudflare WARP и сохранить учётные данные локально? [Y/N]: '
+_TR_MSG['fa:warp_register_confirm']='حساب ناشناس Cloudflare WARP ثبت و اطلاعات آن محلی ذخیره شود؟ [Y/N]: '
+_TR_MSG['zh-tw:warp_register_confirm']='將向 Cloudflare 匿名註冊 WARP 帳號並保存本機憑證，確認啟用？[Y/N]: '
+_TR_MSG['ja:warp_register_confirm']='Cloudflare WARP の匿名アカウントを登録し、資格情報をローカルに保存しますか？[Y/N]: '
 _TR_MSG['zh:warp_profile_fail']='WARP 配置解析失败。'
 _TR_MSG['en:warp_profile_fail']='Failed to parse WARP profile.'
 _TR_MSG['ru:warp_profile_fail']='Не удалось разобрать профиль WARP.'
@@ -13410,6 +13447,210 @@ _TR_MSG['ru:mi_anycast']='Anycast'
 _TR_MSG['fa:mi_anycast']='Anycast'
 _TR_MSG['zh-tw:mi_anycast']='任播'
 _TR_MSG['ja:mi_anycast']='Anycast'
+_TR_MSG['zh:cf_latest_fallback_floor']='cloudflared 最新版 %s 下载或校验失败，回退到已验证版本 %s。'
+_TR_MSG['en:cf_latest_fallback_floor']='cloudflared latest %s could not be downloaded or verified; falling back to the verified version %s.'
+_TR_MSG['ru:cf_latest_fallback_floor']='Не удалось загрузить или проверить cloudflared %s; возврат к проверенной версии %s.'
+_TR_MSG['fa:cf_latest_fallback_floor']='دانلود یا بررسی cloudflared نسخه %s ناموفق بود؛ بازگشت به نسخه تأییدشده %s.'
+_TR_MSG['zh-tw:cf_latest_fallback_floor']='cloudflared 最新版 %s 下載或校驗失敗，回退到已驗證版本 %s。'
+_TR_MSG['ja:cf_latest_fallback_floor']='cloudflared 最新版 %s のダウンロードまたは検証に失敗しました。検証済み版 %s にフォールバックします。'
+_TR_MSG['zh:cf_latest_fallback_keep']='cloudflared 最新版 %s 下载或校验失败；保留已安装的已验证版本 %s（不降级）。'
+_TR_MSG['en:cf_latest_fallback_keep']='cloudflared latest %s could not be downloaded or verified; keeping the installed verified version %s (no downgrade).'
+_TR_MSG['ru:cf_latest_fallback_keep']='Не удалось загрузить или проверить cloudflared %s; сохраняется установленная проверенная версия %s (без понижения).'
+_TR_MSG['fa:cf_latest_fallback_keep']='دانلود یا بررسی cloudflared نسخه %s ناموفق بود؛ نسخه تأییدشده نصب‌شده %s حفظ می‌شود (بدون تنزل).'
+_TR_MSG['zh-tw:cf_latest_fallback_keep']='cloudflared 最新版 %s 下載或校驗失敗；保留已安裝的已驗證版本 %s（不降級）。'
+_TR_MSG['ja:cf_latest_fallback_keep']='cloudflared 最新版 %s のダウンロードまたは検証に失敗しました。インストール済みの検証済み版 %s を保持します（ダウングレードなし）。'
+_TR_MSG['zh:wl_caddy_owned_reinstall']='已安装的 Caddy 与 A-Box 所有权记录不一致（可能被替换）；将重装已验证版本，不会执行现有文件。'
+_TR_MSG['en:wl_caddy_owned_reinstall']='The installed Caddy does not match the A-Box ownership record (it may have been replaced); reinstalling the verified version without executing the existing file.'
+_TR_MSG['ru:wl_caddy_owned_reinstall']='Установленный Caddy не соответствует записи владения A-Box (возможно, заменён); переустановка проверенной версии без выполнения существующего файла.'
+_TR_MSG['fa:wl_caddy_owned_reinstall']='Caddy نصب‌شده با رکورد مالکیت A-Box مطابقت ندارد (ممکن است جایگزین شده باشد)؛ نسخه تأییدشده بدون اجرای فایل موجود دوباره نصب می‌شود.'
+_TR_MSG['zh-tw:wl_caddy_owned_reinstall']='已安裝的 Caddy 與 A-Box 所有權記錄不一致（可能被替換）；將重裝已驗證版本，不會執行現有檔案。'
+_TR_MSG['ja:wl_caddy_owned_reinstall']='インストール済み Caddy が A-Box の所有権記録と一致しません（置き換えられた可能性があります）。既存ファイルを実行せず、検証済み版を再インストールします。'
+_TR_MSG['zh:wgcf_foreign_conflict']='/usr/local/bin/wgcf 已存在但不属于 A-Box（无所有权记录或内容已被替换）；拒绝覆盖或执行。请先移走或删除该文件后重试。'
+_TR_MSG['en:wgcf_foreign_conflict']='/usr/local/bin/wgcf already exists but is not A-Box-owned (no ownership record, or its contents were replaced); refusing to overwrite or execute it. Move or remove it first, then retry.'
+_TR_MSG['ru:wgcf_foreign_conflict']='/usr/local/bin/wgcf уже существует, но не принадлежит A-Box (нет записи владения или содержимое заменено); перезапись и выполнение отклонены. Сначала переместите или удалите файл и повторите.'
+_TR_MSG['fa:wgcf_foreign_conflict']='/usr/local/bin/wgcf از قبل وجود دارد اما متعلق به A-Box نیست (رکورد مالکیت ندارد یا محتوایش جایگزین شده است)؛ از بازنویسی یا اجرای آن خودداری می‌شود. ابتدا آن را جابه‌جا یا حذف کنید و دوباره تلاش کنید.'
+_TR_MSG['zh-tw:wgcf_foreign_conflict']='/usr/local/bin/wgcf 已存在但不屬於 A-Box（無所有權記錄或內容已被替換）；拒絕覆蓋或執行。請先移走或刪除該檔案後重試。'
+_TR_MSG['ja:wgcf_foreign_conflict']='/usr/local/bin/wgcf は既に存在しますが A-Box の所有物ではありません（所有権記録がない、または内容が置き換えられています）。上書きも実行も拒否します。先に移動または削除して再試行してください。'
+_TR_MSG['zh:xrc_desired_publish_fail']='Xray 期望配置发布失败；已记录待办，用户守护进程将重试，期间自动恢复不会使用过期的期望配置。'
+_TR_MSG['en:xrc_desired_publish_fail']='Publishing the Xray desired config failed; a retry task was recorded for the user guard, and auto-recovery will not use the stale desired config meanwhile.'
+_TR_MSG['ru:xrc_desired_publish_fail']='Не удалось опубликовать желаемую конфигурацию Xray; задача повтора записана для стража пользователей, а автовосстановление пока не использует устаревшую конфигурацию.'
+_TR_MSG['fa:xrc_desired_publish_fail']='انتشار پیکربندی مطلوب Xray ناموفق بود؛ وظیفه تلاش مجدد برای نگهبان کاربران ثبت شد و بازیابی خودکار در این مدت از پیکربندی قدیمی استفاده نمی‌کند.'
+_TR_MSG['zh-tw:xrc_desired_publish_fail']='Xray 期望配置發布失敗；已記錄待辦，使用者守護程序將重試，期間自動恢復不會使用過期的期望配置。'
+_TR_MSG['ja:xrc_desired_publish_fail']='Xray の希望設定の公開に失敗しました。ユーザーガード用の再試行タスクを記録しました。その間、自動復旧は古い希望設定を使用しません。'
+_TR_MSG['zh:snell_single_user_note']='Snell 只有一个 psk，是单用户协议：不支持加用户、配额、到期、时间窗口或 psk 轮换；只有 main 用户的链接有效。'
+_TR_MSG['en:snell_single_user_note']='Snell has a single psk and is a single-user protocol: adding users, quotas, expiry, time windows and psk rotation are not supported; only the main user link works.'
+_TR_MSG['ru:snell_single_user_note']='У Snell один psk, это однопользовательский протокол: добавление пользователей, квоты, срок действия, временные окна и ротация psk не поддерживаются; работает только ссылка main.'
+_TR_MSG['fa:snell_single_user_note']='Snell فقط یک psk دارد و پروتکلی تک‌کاربره است: افزودن کاربر، سهمیه، انقضا، بازه زمانی و چرخش psk پشتیبانی نمی‌شود؛ فقط لینک کاربر main کار می‌کند.'
+_TR_MSG['zh-tw:snell_single_user_note']='Snell 只有一個 psk，是單使用者協定：不支援加使用者、配額、到期、時間窗口或 psk 輪換；只有 main 使用者的連結有效。'
+_TR_MSG['ja:snell_single_user_note']='Snell は psk が1つだけのシングルユーザープロトコルです。ユーザー追加、クォータ、有効期限、時間枠、psk ローテーションはサポートされません。有効なのは main ユーザーのリンクのみです。'
+_TR_MSG['zh:snell_main_disable_warn']='禁用 main 将移除 Snell 入站（单用户协议，没有其他用户可接替）。确认禁用？'
+_TR_MSG['en:snell_main_disable_warn']='Disabling main removes the Snell inbound (single-user protocol; no other user can take over). Disable anyway?'
+_TR_MSG['ru:snell_main_disable_warn']='Отключение main удалит вход Snell (однопользовательский протокол; заменить его некем). Всё равно отключить?'
+_TR_MSG['fa:snell_main_disable_warn']='غیرفعال کردن main ورودی Snell را حذف می‌کند (پروتکل تک‌کاربره؛ کاربر دیگری جایگزین نمی‌شود). با این حال غیرفعال شود؟'
+_TR_MSG['zh-tw:snell_main_disable_warn']='禁用 main 將移除 Snell 入站（單使用者協定，沒有其他使用者可接替）。確認禁用？'
+_TR_MSG['ja:snell_main_disable_warn']='main を無効化すると Snell インバウンドが削除されます（シングルユーザープロトコルで、代わりになるユーザーはいません）。無効化しますか？'
+_TR_MSG['zh:reality_probe_slow']='Reality 首连探测耗时 %s 秒（超过 2 秒）；连接可用但偏慢，可能与嗅探或目标站延迟有关。'
+_TR_MSG['en:reality_probe_slow']='Reality first-connection probe took %s seconds (over 2s); the connection works but is slow, possibly due to sniffing or dest latency.'
+_TR_MSG['ru:reality_probe_slow']='Проверка первого подключения Reality заняла %s с (более 2 с); соединение работает, но медленно, возможно из-за сниффинга или задержки назначения.'
+_TR_MSG['fa:reality_probe_slow']='بررسی اولین اتصال Reality %s ثانیه طول کشید (بیش از 2 ثانیه)؛ اتصال کار می‌کند اما کند است، شاید به دلیل اسنیفینگ یا تأخیر مقصد.'
+_TR_MSG['zh-tw:reality_probe_slow']='Reality 首連探測耗時 %s 秒（超過 2 秒）；連接可用但偏慢，可能與嗅探或目標站延遲有關。'
+_TR_MSG['ja:reality_probe_slow']='Reality 初回接続プローブに %s 秒かかりました（2秒超）。接続はできますが遅く、スニッフィングや宛先の遅延が原因の可能性があります。'
+_TR_MSG['en:ss_native_no_port_pass']='Native Shadowsocks port/password not set.'
+_TR_MSG['zh:ss_native_no_port_pass']='原生 Shadowsocks 端口/密码未设置。'
+_TR_MSG['ru:ss_native_no_port_pass']='Порт/пароль нативного Shadowsocks не заданы.'
+_TR_MSG['fa:ss_native_no_port_pass']='پورت/رمز Shadowsocks بومی تنظیم نشده است.'
+_TR_MSG['zh-tw:ss_native_no_port_pass']='原生 Shadowsocks 連接埠/密碼未設定。'
+_TR_MSG['ja:ss_native_no_port_pass']='ネイティブ Shadowsocks のポート/パスワードが未設定です。'
+_TR_MSG['en:ss_native_cfg_dir_fail']='Shadowsocks config directory preparation failed.'
+_TR_MSG['zh:ss_native_cfg_dir_fail']='Shadowsocks 配置目录准备失败。'
+_TR_MSG['ru:ss_native_cfg_dir_fail']='Не удалось подготовить каталог конфигурации Shadowsocks.'
+_TR_MSG['fa:ss_native_cfg_dir_fail']='آماده‌سازی دایرکتوری پیکربندی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_cfg_dir_fail']='Shadowsocks 配置目錄準備失敗。'
+_TR_MSG['ja:ss_native_cfg_dir_fail']='Shadowsocks 設定ディレクトリの準備に失敗しました。'
+_TR_MSG['en:ss_native_cfg_tmp_fail']='Shadowsocks config temp file failed.'
+_TR_MSG['zh:ss_native_cfg_tmp_fail']='Shadowsocks 配置临时文件创建失败。'
+_TR_MSG['ru:ss_native_cfg_tmp_fail']='Не удалось создать временный файл конфигурации Shadowsocks.'
+_TR_MSG['fa:ss_native_cfg_tmp_fail']='ایجاد فایل موقت پیکربندی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_cfg_tmp_fail']='Shadowsocks 配置暫存檔建立失敗。'
+_TR_MSG['ja:ss_native_cfg_tmp_fail']='Shadowsocks 設定一時ファイルの作成に失敗しました。'
+_TR_MSG['en:ss_native_cfg_gen_fail']='Shadowsocks config generation failed.'
+_TR_MSG['zh:ss_native_cfg_gen_fail']='Shadowsocks 配置生成失败。'
+_TR_MSG['ru:ss_native_cfg_gen_fail']='Не удалось сгенерировать конфигурацию Shadowsocks.'
+_TR_MSG['fa:ss_native_cfg_gen_fail']='تولید پیکربندی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_cfg_gen_fail']='Shadowsocks 配置生成失敗。'
+_TR_MSG['ja:ss_native_cfg_gen_fail']='Shadowsocks 設定の生成に失敗しました。'
+_TR_MSG['en:ss_native_cfg_perm_fail']='Shadowsocks config permission hardening failed.'
+_TR_MSG['zh:ss_native_cfg_perm_fail']='Shadowsocks 配置权限收紧失败。'
+_TR_MSG['ru:ss_native_cfg_perm_fail']='Не удалось ужесточить права конфигурации Shadowsocks.'
+_TR_MSG['fa:ss_native_cfg_perm_fail']='سخت‌گیری مجوز پیکربندی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_cfg_perm_fail']='Shadowsocks 配置權限收緊失敗。'
+_TR_MSG['ja:ss_native_cfg_perm_fail']='Shadowsocks 設定の権限強化に失敗しました。'
+_TR_MSG['en:ss_native_cfg_commit_fail']='Shadowsocks config commit failed.'
+_TR_MSG['zh:ss_native_cfg_commit_fail']='Shadowsocks 配置提交失败。'
+_TR_MSG['ru:ss_native_cfg_commit_fail']='Не удалось зафиксировать конфигурацию Shadowsocks.'
+_TR_MSG['fa:ss_native_cfg_commit_fail']='ثبت پیکربندی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_cfg_commit_fail']='Shadowsocks 配置提交失敗。'
+_TR_MSG['ja:ss_native_cfg_commit_fail']='Shadowsocks 設定のコミットに失敗しました。'
+_TR_MSG['en:ss_native_tmpdir_fail']='Shadowsocks temp directory failed.'
+_TR_MSG['zh:ss_native_tmpdir_fail']='Shadowsocks 临时目录创建失败。'
+_TR_MSG['ru:ss_native_tmpdir_fail']='Не удалось создать временный каталог Shadowsocks.'
+_TR_MSG['fa:ss_native_tmpdir_fail']='ایجاد دایرکتوری موقت Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_tmpdir_fail']='Shadowsocks 暫存目錄建立失敗。'
+_TR_MSG['ja:ss_native_tmpdir_fail']='Shadowsocks 一時ディレクトリの作成に失敗しました。'
+_TR_MSG['en:ss_native_extract_fail']='Shadowsocks archive extraction failed.'
+_TR_MSG['zh:ss_native_extract_fail']='Shadowsocks 压缩包解压失败。'
+_TR_MSG['ru:ss_native_extract_fail']='Не удалось распаковать архив Shadowsocks.'
+_TR_MSG['fa:ss_native_extract_fail']='استخراج بایگانی Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_extract_fail']='Shadowsocks 壓縮包解壓失敗。'
+_TR_MSG['ja:ss_native_extract_fail']='Shadowsocks アーカイブの展開に失敗しました。'
+_TR_MSG['en:ss_native_staged_missing']='Shadowsocks staged binary missing.'
+_TR_MSG['zh:ss_native_staged_missing']='Shadowsocks 待装二进制缺失。'
+_TR_MSG['ru:ss_native_staged_missing']='Подготовленный бинарный файл Shadowsocks отсутствует.'
+_TR_MSG['fa:ss_native_staged_missing']='باینری آماده‌سازی‌شده Shadowsocks وجود ندارد.'
+_TR_MSG['zh-tw:ss_native_staged_missing']='Shadowsocks 待裝二進位缺失。'
+_TR_MSG['ja:ss_native_staged_missing']='Shadowsocks のステージング済みバイナリがありません。'
+_TR_MSG['en:ss_native_staged_chmod_fail']='Shadowsocks staged binary chmod failed.'
+_TR_MSG['zh:ss_native_staged_chmod_fail']='Shadowsocks 待装二进制 chmod 失败。'
+_TR_MSG['ru:ss_native_staged_chmod_fail']='Не удалось выполнить chmod для бинарного файла Shadowsocks.'
+_TR_MSG['fa:ss_native_staged_chmod_fail']='chmod باینری آماده‌سازی‌شده Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_staged_chmod_fail']='Shadowsocks 待裝二進位 chmod 失敗。'
+_TR_MSG['ja:ss_native_staged_chmod_fail']='Shadowsocks ステージング済みバイナリの chmod に失敗しました。'
+_TR_MSG['en:ss_native_staged_exec_fail']='Shadowsocks staged binary execution check failed.'
+_TR_MSG['zh:ss_native_staged_exec_fail']='Shadowsocks 待装二进制执行检查失败。'
+_TR_MSG['ru:ss_native_staged_exec_fail']='Проверка запуска бинарного файла Shadowsocks не пройдена.'
+_TR_MSG['fa:ss_native_staged_exec_fail']='بررسی اجرای باینری آماده‌سازی‌شده Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_staged_exec_fail']='Shadowsocks 待裝二進位執行檢查失敗。'
+_TR_MSG['ja:ss_native_staged_exec_fail']='Shadowsocks ステージング済みバイナリの実行確認に失敗しました。'
+_TR_MSG['en:ss_native_install_fail']='Shadowsocks binary atomic install failed.'
+_TR_MSG['zh:ss_native_install_fail']='Shadowsocks 二进制原子安装失败。'
+_TR_MSG['ru:ss_native_install_fail']='Атомарная установка бинарного файла Shadowsocks не удалась.'
+_TR_MSG['fa:ss_native_install_fail']='نصب اتمی باینری Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_install_fail']='Shadowsocks 二進位原子安裝失敗。'
+_TR_MSG['ja:ss_native_install_fail']='Shadowsocks バイナリのアトミックインストールに失敗しました。'
+_TR_MSG['en:ss_native_exec_fail']='Shadowsocks binary execution check failed.'
+_TR_MSG['zh:ss_native_exec_fail']='Shadowsocks 二进制执行检查失败。'
+_TR_MSG['ru:ss_native_exec_fail']='Проверка запуска бинарного файла Shadowsocks не пройдена.'
+_TR_MSG['fa:ss_native_exec_fail']='بررسی اجرای باینری Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_exec_fail']='Shadowsocks 二進位執行檢查失敗。'
+_TR_MSG['ja:ss_native_exec_fail']='Shadowsocks バイナリの実行確認に失敗しました。'
+_TR_MSG['en:ss_native_unit_fail']='Shadowsocks systemd unit write failed.'
+_TR_MSG['zh:ss_native_unit_fail']='Shadowsocks systemd 单元写入失败。'
+_TR_MSG['ru:ss_native_unit_fail']='Не удалось записать юнит systemd для Shadowsocks.'
+_TR_MSG['fa:ss_native_unit_fail']='نوشتن یونیت systemd Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_unit_fail']='Shadowsocks systemd 單元寫入失敗。'
+_TR_MSG['ja:ss_native_unit_fail']='Shadowsocks systemd ユニットの書き込みに失敗しました。'
+_TR_MSG['en:ss_native_confd_fail']='Shadowsocks OpenRC conf.d write failed.'
+_TR_MSG['zh:ss_native_confd_fail']='Shadowsocks OpenRC conf.d 写入失败。'
+_TR_MSG['ru:ss_native_confd_fail']='Не удалось записать OpenRC conf.d для Shadowsocks.'
+_TR_MSG['fa:ss_native_confd_fail']='نوشتن OpenRC conf.d Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_confd_fail']='Shadowsocks OpenRC conf.d 寫入失敗。'
+_TR_MSG['ja:ss_native_confd_fail']='Shadowsocks OpenRC conf.d の書き込みに失敗しました。'
+_TR_MSG['en:ss_native_initd_fail']='Shadowsocks OpenRC init script write failed.'
+_TR_MSG['zh:ss_native_initd_fail']='Shadowsocks OpenRC init 脚本写入失败。'
+_TR_MSG['ru:ss_native_initd_fail']='Не удалось записать init-скрипт OpenRC для Shadowsocks.'
+_TR_MSG['fa:ss_native_initd_fail']='نوشتن اسکریپت init OpenRC Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_initd_fail']='Shadowsocks OpenRC init 腳本寫入失敗。'
+_TR_MSG['ja:ss_native_initd_fail']='Shadowsocks OpenRC init スクリプトの書き込みに失敗しました。'
+_TR_MSG['en:ss_native_initd_chmod_fail']='Shadowsocks OpenRC init script chmod failed.'
+_TR_MSG['zh:ss_native_initd_chmod_fail']='Shadowsocks OpenRC init 脚本 chmod 失败。'
+_TR_MSG['ru:ss_native_initd_chmod_fail']='Не удалось выполнить chmod init-скрипта OpenRC для Shadowsocks.'
+_TR_MSG['fa:ss_native_initd_chmod_fail']='chmod اسکریپت init OpenRC Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_initd_chmod_fail']='Shadowsocks OpenRC init 腳本 chmod 失敗。'
+_TR_MSG['ja:ss_native_initd_chmod_fail']='Shadowsocks OpenRC init スクリプトの chmod に失敗しました。'
+_TR_MSG['en:ss_native_runtime_perm_fail']='Shadowsocks runtime permission preparation failed.'
+_TR_MSG['zh:ss_native_runtime_perm_fail']='Shadowsocks 运行时权限准备失败。'
+_TR_MSG['ru:ss_native_runtime_perm_fail']='Не удалось подготовить права времени выполнения Shadowsocks.'
+_TR_MSG['fa:ss_native_runtime_perm_fail']='آماده‌سازی مجوزهای زمان اجرای Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_runtime_perm_fail']='Shadowsocks 執行時權限準備失敗。'
+_TR_MSG['ja:ss_native_runtime_perm_fail']='Shadowsocks ランタイム権限の準備に失敗しました。'
+_TR_MSG['en:ss_native_desired_fail']='Desired state write failed for Shadowsocks.'
+_TR_MSG['zh:ss_native_desired_fail']='Shadowsocks 期望状态写入失败。'
+_TR_MSG['ru:ss_native_desired_fail']='Не удалось записать желаемое состояние Shadowsocks.'
+_TR_MSG['fa:ss_native_desired_fail']='نوشتن وضعیت مطلوب Shadowsocks ناموفق بود.'
+_TR_MSG['zh-tw:ss_native_desired_fail']='Shadowsocks 期望狀態寫入失敗。'
+_TR_MSG['ja:ss_native_desired_fail']='Shadowsocks の希望状態の書き込みに失敗しました。'
+_TR_MSG['en:hy2_native_staged_chmod_fail']='Hysteria staged binary chmod failed.'
+_TR_MSG['zh:hy2_native_staged_chmod_fail']='Hysteria 待装二进制 chmod 失败。'
+_TR_MSG['ru:hy2_native_staged_chmod_fail']='Не удалось выполнить chmod для бинарного файла Hysteria.'
+_TR_MSG['fa:hy2_native_staged_chmod_fail']='chmod باینری آماده‌سازی‌شده Hysteria ناموفق بود.'
+_TR_MSG['zh-tw:hy2_native_staged_chmod_fail']='Hysteria 待裝二進位 chmod 失敗。'
+_TR_MSG['ja:hy2_native_staged_chmod_fail']='Hysteria ステージング済みバイナリの chmod に失敗しました。'
+_TR_MSG['en:hy2_native_staged_exec_fail']='Hysteria staged binary execution check failed.'
+_TR_MSG['zh:hy2_native_staged_exec_fail']='Hysteria 待装二进制执行检查失败。'
+_TR_MSG['ru:hy2_native_staged_exec_fail']='Проверка запуска бинарного файла Hysteria не пройдена.'
+_TR_MSG['fa:hy2_native_staged_exec_fail']='بررسی اجرای باینری آماده‌سازی‌شده Hysteria ناموفق بود.'
+_TR_MSG['zh-tw:hy2_native_staged_exec_fail']='Hysteria 待裝二進位執行檢查失敗。'
+_TR_MSG['ja:hy2_native_staged_exec_fail']='Hysteria ステージング済みバイナリの実行確認に失敗しました。'
+_TR_MSG['en:hy2_native_pass_gen_fail']='Hysteria 2 password generation failed.'
+_TR_MSG['zh:hy2_native_pass_gen_fail']='Hysteria 2 密码生成失败。'
+_TR_MSG['ru:hy2_native_pass_gen_fail']='Не удалось сгенерировать пароль Hysteria 2.'
+_TR_MSG['fa:hy2_native_pass_gen_fail']='تولید رمز Hysteria 2 ناموفق بود.'
+_TR_MSG['zh-tw:hy2_native_pass_gen_fail']='Hysteria 2 密碼生成失敗。'
+_TR_MSG['ja:hy2_native_pass_gen_fail']='Hysteria 2 パスワードの生成に失敗しました。'
+_TR_MSG['en:hy2_native_obfs_gen_fail']='Hysteria 2 obfuscation password generation failed.'
+_TR_MSG['zh:hy2_native_obfs_gen_fail']='Hysteria 2 混淆密码生成失败。'
+_TR_MSG['ru:hy2_native_obfs_gen_fail']='Не удалось сгенерировать пароль обфускации Hysteria 2.'
+_TR_MSG['fa:hy2_native_obfs_gen_fail']='تولید رمز مبهم‌سازی Hysteria 2 ناموفق بود.'
+_TR_MSG['zh-tw:hy2_native_obfs_gen_fail']='Hysteria 2 混淆密碼生成失敗。'
+_TR_MSG['ja:hy2_native_obfs_gen_fail']='Hysteria 2 難読化パスワードの生成に失敗しました。'
+_TR_MSG['en:ota_health_rollback']='New %s failed post-upgrade health checks. Rolling back binary...'
+_TR_MSG['zh:ota_health_rollback']='新 %s 未通过升级后健康检查，正在回滚二进制...'
+_TR_MSG['ru:ota_health_rollback']='Новый %s не прошёл проверки после обновления. Откат бинарного файла...'
+_TR_MSG['fa:ota_health_rollback']='%s جدید بررسی سلامت پس از ارتقا را رد نکرد. در حال بازگردانی باینری...'
+_TR_MSG['zh-tw:ota_health_rollback']='新 %s 未通過升級後健康檢查，正在回滾二進位...'
+_TR_MSG['ja:ota_health_rollback']='新しい %s がアップグレード後のヘルスチェックに失敗しました。バイナリをロールバックしています...'
+_TR_MSG['en:ota_rollback_restore_fail']='Rollback binary restore FAILED for %s (backup: %s).'
+_TR_MSG['zh:ota_rollback_restore_fail']='%s 回滚二进制恢复失败（备份：%s）。'
+_TR_MSG['ru:ota_rollback_restore_fail']='Восстановление бинарного файла при откате для %s НЕ УДАЛОСЬ (резервная копия: %s).'
+_TR_MSG['fa:ota_rollback_restore_fail']='بازیابی باینری بازگشتی برای %s ناموفق بود (پشتیبان: %s).'
+_TR_MSG['zh-tw:ota_rollback_restore_fail']='%s 回滾二進位恢復失敗（備份：%s）。'
+_TR_MSG['ja:ota_rollback_restore_fail']='%s のロールバック用バイナリ復元に失敗しました（バックアップ: %s）。'
+_TR_MSG['en:ota_rollback_restart_fail']='Service restart after rollback FAILED for %s.'
+_TR_MSG['zh:ota_rollback_restart_fail']='%s 回滚后服务重启失败。'
+_TR_MSG['ru:ota_rollback_restart_fail']='Перезапуск службы после отката для %s НЕ УДАЛСЯ.'
+_TR_MSG['fa:ota_rollback_restart_fail']='راه‌اندازی مجدد سرویس پس از بازگشت برای %s ناموفق بود.'
+_TR_MSG['zh-tw:ota_rollback_restart_fail']='%s 回滾後服務重啟失敗。'
+_TR_MSG['ja:ota_rollback_restart_fail']='%s のロールバック後のサービス再起動に失敗しました。'
 tr_msg() {
     local key="${1:-}" _lang="${ABOX_LANG:-zh}"
     # G11n I18N-01: a no-arg call used to hit `local key="$1"` under
@@ -14431,6 +14672,34 @@ clear_abox_env_vars() {
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
     unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
+    # SS_IMPL/HY2_IMPL are read bare ("$SS_IMPL") in deploy paths after
+    # load_abox_env clears state mid-deploy; under set -u an unset here
+    # killed ALL deploys (S2 2026-12-07). Reset to empty, never unset.
+    # While a deploy choice is armed (impl_choice_arm) the armed values
+    # win over both this reset and any old .env load_abox_env reads
+    # mid-deploy (confirm_deployment_replacement, rebuild-default
+    # loaders): the user's prompt choice must survive until write_env
+    # persists it, or the native companion silently never deploys.
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
+    else
+        SS_IMPL='' HY2_IMPL=''
+    fi
+}
+
+# Arm the deploy-entry impl choice so mid-deploy load_abox_env /
+# clear_abox_env_vars cannot clobber it with the previous .env values.
+# $1 = SS_IMPL choice, $2 = HY2_IMPL choice (native|builtin|'').
+# Never exported: cron/OTA/uninstall processes must read .env, and the
+# main menu loop disarms before its per-iteration load, so a failed or
+# finished deploy can never pollute a later ordinary load.
+impl_choice_arm() {
+    ABOX_SS_IMPL_CHOICE="${1:-}" ABOX_HY2_IMPL_CHOICE="${2:-}" ABOX_IMPL_CHOICE_ARMED=1
+    SS_IMPL="$ABOX_SS_IMPL_CHOICE" HY2_IMPL="$ABOX_HY2_IMPL_CHOICE"
+}
+
+impl_choice_disarm() {
+    ABOX_IMPL_CHOICE_ARMED=0 ABOX_SS_IMPL_CHOICE='' ABOX_HY2_IMPL_CHOICE=''
 }
 
 validate_abox_env_semantics() {
@@ -14439,10 +14708,10 @@ validate_abox_env_semantics() {
     # deployed) has neither CORE nor MODE; accept it. A half-present pair
     # (one set, one empty/mismatched) is still rejected as corrupt.
     if [[ -n "${CORE:-}${MODE:-}" ]]; then
-        [[ "${CORE:-}" =~ ^(xray|singbox|hysteria)$ ]] || return 1
+        [[ "${CORE:-}" =~ ^(xray|singbox|hysteria|shadowsocks)$ ]] || return 1
         [[ "${MODE:-}" =~ ^(VISION|XHTTP|SS|ALL|VLESS_SS|HY2|SOCKS)$ ]] || return 1
         case "${CORE}:${MODE}" in
-            xray:VISION|xray:XHTTP|xray:SS|xray:ALL|xray:VLESS_SS|xray:SOCKS|singbox:VISION|singbox:SS|singbox:VLESS_SS|singbox:HY2|singbox:ALL|singbox:SOCKS|hysteria:HY2) ;;
+            xray:VISION|xray:XHTTP|xray:SS|xray:ALL|xray:VLESS_SS|xray:SOCKS|singbox:VISION|singbox:SS|singbox:VLESS_SS|singbox:HY2|singbox:ALL|singbox:SOCKS|hysteria:HY2|shadowsocks:SS) ;;
             *) return 1 ;;
         esac
     fi
@@ -14475,6 +14744,12 @@ validate_abox_env_semantics() {
     [[ -z "${ENABLE_KEEPALIVE:-}" || "${ENABLE_KEEPALIVE:-}" =~ ^(true|false)$ ]] || return 1
     # D-leg (VLESS native encryption, opt-in): flag is 0/1.
     [[ -z "${VLESS_ENC:-}" || "${VLESS_ENC:-}" =~ ^(0|1)$ ]] || return 1
+    # Native-core impl selection: empty = legacy topology (pre-feature
+    # .env: SS/Hy2 served by the main core, xray ALL Hy2 official).
+    [[ -z "${SS_IMPL:-}" || "${SS_IMPL:-}" =~ ^(native|builtin)$ ]] || return 1
+    [[ -z "${HY2_IMPL:-}" || "${HY2_IMPL:-}" =~ ^(native|builtin)$ ]] || return 1
+    if [[ "${CORE:-}" == 'shadowsocks' && "${SS_IMPL:-}" == 'builtin' ]]; then return 1; fi
+    if [[ "${CORE:-}" == 'hysteria' && "${HY2_IMPL:-}" == 'builtin' ]]; then return 1; fi
     [[ -z "${INGRESS_IF:-}" ]] || valid_interface_name "$INGRESS_IF" || return 1
     if [[ -n "${TRAFFIC_LIMIT_GB:-}" ]]; then
         valid_traffic_limit_gb "$TRAFFIC_LIMIT_GB" || return 1
@@ -14532,6 +14807,52 @@ validate_abox_env_semantics() {
     fi
 }
 
+# Native-core impl resolution. SS_IMPL/HY2_IMPL in .env: native =
+# dedicated official core (shadowsocks-rust / hysteria), builtin =
+# main-core inbound, empty = legacy .env written before this feature
+# (SS and sing-box Hy2 were main-core inbounds; xray ALL Hy2 was
+# already the official hysteria service). New deploys always record
+# an explicit value; readers must never reinterpret a legacy empty
+# value as native, or an OTA/restore would silently change topology.
+ss_impl_effective() {
+    case "${SS_IMPL:-}" in
+        native|builtin) printf '%s' "$SS_IMPL" ;;
+        *) if [[ "${CORE:-}" == 'shadowsocks' ]]; then printf '%s' 'native'; else printf '%s' 'builtin'; fi ;;
+    esac
+}
+hy2_impl_effective() {
+    case "${HY2_IMPL:-}" in
+        native|builtin) printf '%s' "$HY2_IMPL" ;;
+        *) if [[ "${CORE:-}" == 'singbox' || "${CORE:-}" == 'sing-box' ]]; then printf '%s' 'builtin'; else printf '%s' 'native'; fi ;;
+    esac
+}
+# Prompt for an impl choice at deploy entry. $1 = ss|hy2, $2 = preset
+# env value (ABOX_SS_IMPL / ABOX_HY2_IMPL, may be empty). Prints
+# native|builtin. Enter, EOF and non-TTY stdin all take the native
+# default (non-interactive deploys must not hang or fail); an invalid
+# preset is a hard error (rc 1, nothing printed) so a typo can never
+# silently deploy the other topology. Interactive invalid input
+# re-prompts; EOF inside the loop still defaults native.
+prompt_impl_choice() {
+    local _kind="$1" _preset="${2:-}" _ans='' _prompt=''
+    case "$_preset" in
+        native|builtin) printf '%s' "$_preset"; return 0 ;;
+        '') ;;
+        *) return 1 ;;
+    esac
+    if [[ ! -t 0 ]]; then printf '%s' 'native'; return 0; fi
+    if [[ "$_kind" == 'ss' ]]; then _prompt="$(tr_msg ss_impl_prompt)"; else _prompt="$(tr_msg hy2_impl_prompt)"; fi
+    while true; do
+        if ! read -r -p "$_prompt" _ans; then printf '%s' 'native'; return 0; fi
+        _ans=$(normalize_fa_ar_digits "${_ans:-}")
+        case "$_ans" in
+            ''|1) printf '%s' 'native'; return 0 ;;
+            2) printf '%s' 'builtin'; return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_ans${NC}" >&2 ;;
+        esac
+    done
+}
+
 load_abox_env() {
     local file="${1:-$ABOX_ENV}" parsed key value uid gid mode i
     local -a staged_keys=() staged_values=()
@@ -14564,6 +14885,7 @@ allowed = {
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
     "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
+    "SS_IMPL", "HY2_IMPL",
 }
 seen = set()
 with open(sys.argv[1], "r", encoding="utf-8", errors="strict") as handle:
@@ -14608,6 +14930,11 @@ PY_ABOX_ENV
     if ! validate_abox_env_semantics; then
         clear_abox_env_vars
         return 1
+    fi
+    # Validate ran on the loaded .env values; only now restore an armed
+    # deploy choice over them (see clear_abox_env_vars).
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
     fi
 }
 
@@ -15490,10 +15817,10 @@ get_architecture() {
     local ARCH
     ARCH=$(uname -m)
     case "$ARCH" in
-        x86_64|amd64) XRAY_ARCH='64'; SB_ARCH='amd64'; HY2_ARCH='amd64' ;;
+        x86_64|amd64) XRAY_ARCH='64'; SB_ARCH='amd64'; HY2_ARCH='amd64'; SS_ARCH='x86_64' ;;
         # armv8l is a 32-bit ARMv8 target, not AArch64; fail closed rather than
         # installing 64-bit arm64/aarch64 binaries into a 32-bit userspace.
-        aarch64|arm64) XRAY_ARCH='arm64-v8a'; SB_ARCH='arm64'; HY2_ARCH='arm64' ;;
+        aarch64|arm64) XRAY_ARCH='arm64-v8a'; SB_ARCH='arm64'; HY2_ARCH='arm64'; SS_ARCH='aarch64' ;;
         *) die "$(tprintf ga_unknown "$ARCH")" ;;
     esac
 }
@@ -15713,6 +16040,10 @@ core_family_paths() {
         hysteria)
             printf '%s\n' /usr/local/bin/hysteria /etc/hysteria
             case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria /etc/conf.d/hysteria ;; esac
+            ;;
+        shadowsocks)
+            printf '%s\n' /usr/local/bin/ssserver /etc/shadowsocks
+            case "$init" in systemd) printf '%s\n' /etc/systemd/system/shadowsocks.service ;; openrc) printf '%s\n' /etc/init.d/shadowsocks /etc/conf.d/shadowsocks ;; esac
             ;;
         xray-latest)
             printf '%s\n' /usr/local/bin/xray-latest /etc/ddr/xray-latest
@@ -17746,7 +18077,7 @@ _prune_family_cleanup_debt() {
 
 prune_owned_core_families_except() {
     local allowed=" $* " srv
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         [[ "$allowed" == *" $srv "* ]] && continue
         # M3-F13 (20261130): a family whose removal succeeded but
         # whose later cleanup step died must be re-opened on retry --
@@ -17930,7 +18261,7 @@ core_family_residue_known_only() {
     # when a trusted manifest exists, the manifest path is used instead.
     local srv="$1" path core_paths=''
     case "$srv" in
-        xray|sing-box|hysteria|xray-latest) ;;
+        xray|sing-box|hysteria|shadowsocks|xray-latest) ;;
         *) return 1 ;;
     esac
     core_paths=$(core_family_paths "$srv") || return 1
@@ -17950,6 +18281,8 @@ core_family_residue_known_only() {
                         _core_residue_dir_known_only "$path" config.json || return 1 ;;
                     xray:/usr/local/share/xray)
                         _core_residue_dir_known_only "$path" geoip.dat geosite.dat || return 1 ;;
+                    shadowsocks:/etc/shadowsocks)
+                        _core_residue_dir_known_only "$path" config.json || return 1 ;;
                     sing-box:/etc/sing-box)
                         _core_residue_dir_known_only "$path" config.json hy2.crt hy2.key tuic.crt tuic.key 'tuic-*.crt' 'tuic-*.key' || return 1 ;;
                     hysteria:/etc/hysteria)
@@ -17976,6 +18309,7 @@ abox_owns_config_only_core_dir() {
         xray) cfg_dir=/usr/local/etc/xray; bin=/usr/local/bin/xray ;;
         sing-box) cfg_dir=/etc/sing-box; bin=/usr/local/bin/sing-box ;;
         hysteria) cfg_dir=/etc/hysteria; bin=/usr/local/bin/hysteria ;;
+        shadowsocks) cfg_dir=/etc/shadowsocks; bin=/usr/local/bin/ssserver ;;
         # SYD-B5e R2: latest needs the same config-only branch, or a
         # unit-deleted latest stack is judged foreign and unrestorable.
         xray-latest) cfg_dir=/etc/ddr/xray-latest; bin=/usr/local/bin/xray-latest ;;
@@ -18489,6 +18823,7 @@ core_family_binary_orphaned() {
         xray) cfg_dir=/usr/local/etc/xray; bin=/usr/local/bin/xray ;;
         sing-box) cfg_dir=/etc/sing-box; bin=/usr/local/bin/sing-box ;;
         hysteria) cfg_dir=/etc/hysteria; bin=/usr/local/bin/hysteria ;;
+        shadowsocks) cfg_dir=/etc/shadowsocks; bin=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -x "$bin" && ! -L "$bin" ]] || return 1
@@ -18516,7 +18851,7 @@ core_family_binary_orphaned() {
 # resolve; if the service user/group is gone, refuse (fail closed).
 core_family_reregister_changed() {
     local srv="$1" _u='' _g='' _uid='' _gid='' _rereg_fmt=''
-    case "$srv" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+    case "$srv" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
     [[ -f "$ABOX_CORE_OWNERSHIP" && ! -L "$ABOX_CORE_OWNERSHIP" ]] || return 1
     IFS=$'\t' read -r _u _g < <(abox_runtime_identity "$srv") || return 1
     _uid=$(id -u "$_u" 2>/dev/null || true)
@@ -18831,7 +19166,7 @@ remove_owned_core_families_for_restore() {
     local root="$1" srv failed=0 _latest_in_backup_rc=0
     # M3-F26 (20261130): the restore loop omitted xray-latest -- a
     # leftover latest family survived a restore that removed the rest.
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if backup_root_contains_service "$root" "$srv" && backup_root_service_is_config_only "$root" "$srv"; then
             continue
         fi
@@ -18924,7 +19259,7 @@ shortcut_lock_path() { printf '%s/.shortcut.lock' "${ABOX_DIR:-/etc/ddr}"; }
 # later core install can never collide) and commands the wrapper itself
 # depends on. ab/abox/sb are NOT reserved; they must pass the real
 # conflict checks below.
-SHORTCUT_RESERVED_NAMES='xray sing-box hysteria bash sh sudo env xray-latest'
+SHORTCUT_RESERVED_NAMES='xray sing-box hysteria shadowsocks ssserver bash sh sudo env xray-latest'
 
 # SHORTCUT_ERR: machine-readable reason set by the validators/checkers.
 SHORTCUT_ERR=''
@@ -20475,6 +20810,7 @@ stop_all_managed_services() {
     stop_abox_service xray || failed=1
     stop_abox_service sing-box || failed=1
     stop_abox_service hysteria || failed=1
+    stop_abox_service shadowsocks || failed=1
     # R17-M3: xray-latest needs the same service-level stop. Residual
     # pid cleanup alone cannot stop it: with Restart=always the
     # manager relaunches a fresh instance that no longer matches the
@@ -20496,6 +20832,7 @@ managed_service_pid() {
             xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
             sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
             hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+            shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
             xray-latest) pidfile=/run/xray-latest.pid; exe=/usr/local/bin/xray-latest ;;
             *) return 1 ;;
         esac
@@ -20557,7 +20894,7 @@ proc_starttime() {
 kill_managed_residual_pids() {
     local srv pid exe failed=0 i skip_srv="${1:-}" start _unverified=0
     local -a pids=() exes=() starts=()
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         [[ -n "$skip_srv" && "$srv" == "$skip_srv" ]] && continue
         abox_owns_service "$srv" || continue
         pid=$(managed_service_pid "$srv" 2>/dev/null || true)
@@ -20567,6 +20904,7 @@ kill_managed_residual_pids() {
             xray) exe='/usr/local/bin/xray' ;;
             sing-box) exe='/usr/local/bin/sing-box' ;;
             hysteria) exe='/usr/local/bin/hysteria' ;;
+            shadowsocks) exe='/usr/local/bin/ssserver' ;;
             xray-latest) exe='/usr/local/bin/xray-latest' ;;
             *) continue ;;
         esac
@@ -20661,8 +20999,8 @@ build_status_str() {
     # P1-1 (20261130): xray-latest is a managed service (see
     # stop_all_managed_services); omitting it made a running
     # xray-latest invisible in the status line.
-    batch_out=$(service_active_states_batch xray sing-box hysteria xray-latest 2>/dev/null) || batch_out=""
-    for srv in xray sing-box hysteria xray-latest; do
+    batch_out=$(service_active_states_batch xray sing-box hysteria shadowsocks xray-latest 2>/dev/null) || batch_out=""
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         abox_owns_service "$srv" || continue
         # Try batch result first, fall back to single query
         state=$(grep "^${srv}:" <<< "$batch_out" | cut -d: -f2)
@@ -20706,7 +21044,7 @@ managed_services_active() {
     local srv state unknown=0
     # P1-1 (20261130): xray-latest is a managed service; omitting
     # it made a running xray-latest invisible to callers.
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         abox_owns_service "$srv" || continue
         if state=$(service_active_state_value "$srv" 2>/dev/null); then
             # P1-2 (20261130): a successful query with an invalid
@@ -20731,6 +21069,7 @@ deployment_evidence_exists() {
     [[ -s /usr/local/etc/xray/config.json ]] && return 0
     [[ -s /etc/sing-box/config.json ]] && return 0
     [[ -s /etc/hysteria/config.yaml ]] && return 0
+    [[ -s /etc/shadowsocks/config.json ]] && return 0
     local _d="${ABOX_DIR:-/etc/ddr}"
     [[ -d "$_d/standalone-links.d" ]] && [[ -n "$(ls -A "$_d/standalone-links.d" 2>/dev/null)" ]] && return 0
     [[ -d "$_d/users.d" ]] && [[ -n "$(ls -A "$_d/users.d" 2>/dev/null)" ]] && return 0
@@ -20901,7 +21240,7 @@ confirm_deployment_replacement() {
             _other_stacks=''
             _next_norm="$next_core"
             [[ "$_next_norm" == singbox ]] && _next_norm='sing-box'
-            for _c in xray sing-box hysteria; do
+            for _c in xray sing-box hysteria shadowsocks; do
                 [[ "$_c" == "$_next_norm" ]] && continue
                 if abox_owns_service "$_c" || abox_owns_config_only_core_dir "$_c"; then
                     _other_stacks+="$_c "
@@ -21799,7 +22138,7 @@ service_report_state() {
 }
 
 show_status_report() {
-    local init='unknown' xray_state sing_state hy2_state xl_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
+    local init='unknown' xray_state sing_state hy2_state ss_state xl_state shortcut_state='' desired='UNINITIALIZED' period='' config_loaded=0
     local _status_lock_held=0 _status_stderr_saved='' _status_lock_fd=''
     # Best-effort non-blocking exclusive snapshot lock; proceed unlocked if busy.
     if [[ ${EUID:-0} -eq 0 ]] && command -v flock >/dev/null 2>&1 && [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then
@@ -21826,6 +22165,7 @@ show_status_report() {
     xray_state=$(service_report_state xray)
     sing_state=$(service_report_state sing-box)
     hy2_state=$(service_report_state hysteria)
+    ss_state=$(service_report_state shadowsocks)
     # P1-1 (20261130): xray-latest is a managed service; report it.
     xl_state=$(service_report_state xray-latest)
     local _sc_path='' _sc_state=''
@@ -21839,7 +22179,7 @@ show_status_report() {
     done < <(shortcut_primary_paths)
     shortcut_state="${shortcut_state% }"
     [[ -n "$shortcut_state" ]] || shortcut_state='missing'
-    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria || abox_owns_service xray-latest; then
+    if (( config_loaded == 1 )) || [[ -e "$ABOX_DESIRED_STATE" || -L "$ABOX_DESIRED_STATE" ]] || abox_owns_service xray || abox_owns_service sing-box || abox_owns_service hysteria || abox_owns_service shadowsocks || abox_owns_service xray-latest; then
         desired=$(get_desired_state 2>/dev/null || printf 'invalid')
     fi
     period=$(get_traffic_block_period 2>/dev/null || true)
@@ -21850,7 +22190,7 @@ $(tr_msg dp_status_ip_pref): $(read_ip_pref 2>/dev/null || echo dual)
 Init: ${init}
 Config: CORE=${CORE:-} MODE=${MODE:-}
 $(tr_msg dp_status_desired): ${desired}${period:+ (traffic period ${period})}
-$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} xray-latest=${xl_state}
+$(tr_msg dp_status_services): xray=${xray_state} sing-box=${sing_state} hysteria=${hy2_state} shadowsocks=${ss_state} xray-latest=${xl_state}
 Shortcut: ${shortcut_state}
 Config file: ${ABOX_ENV}
 EOF_STATUS
@@ -23284,6 +23624,7 @@ _fw_foreign_rules() {
     awk -v re="$_owned_re" -v clamp_re="$_clamp_re" '
         /^\*/ { print; next }
         /^COMMIT[ \t\r]*$/ { print "COMMIT"; next }
+        /^:(A-Box-boot-probe|AB-probe)-[0-9]+-[0-9]+-[0-9]+[ \t]/ { next }
         /^:INPUT[ \t]/ { print ":INPUT"; next }
         /^:/ {
             sub(/[ \t]+\[[0-9]+:[0-9]+\][ \t\r]*$/, "")
@@ -23379,9 +23720,35 @@ _fw_restore_leg() {
     # table already exists (save will emit it) and is not ours to
     # remove. Best-effort: if the prime fails, the save + policy
     # parse below still decide, fail-closed.
-    if _iptables_q "$cmd" -t filter -N A-Box-boot-probe >/dev/null 2>&1; then
-        _iptables_q "$cmd" -t filter -X A-Box-boot-probe >/dev/null 2>&1 || true
+    # D1 (final batch): sweep stale probe chains from crashed earlier
+    # runs before priming. Only EMPTY, unreferenced chains matching the
+    # probe grammar (legacy A-Box-boot-probe-* and current AB-probe-*)
+    # are deleted; a chain carrying rules or referenced by a jump is
+    # left alone. This leg runs under the whole-restore lock, so no
+    # concurrent restore can be mid-prime with a same-grammar chain.
+    local _sweep_list='' _sweep_chain=''
+    _sweep_list=$(_iptables_q "$cmd" -t filter -S 2>/dev/null || true)
+    if [[ -n "$_sweep_list" ]]; then
+        while IFS= read -r _sweep_chain; do
+            [[ "$_sweep_chain" =~ ^(A-Box-boot-probe|AB-probe)-[0-9]+-[0-9]+-[0-9]+$ ]] || continue
+            if grep -qE "^-A ${_sweep_chain}([[:space:]]|$)" <<< "$_sweep_list"; then continue; fi
+            if grep -qE "[[:space:]]-[jg][[:space:]]${_sweep_chain}([[:space:]]|$)" <<< "$_sweep_list"; then continue; fi
+            _iptables_q "$cmd" -t filter -X "$_sweep_chain" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd stale probe chain $_sweep_chain could not be deleted; leaving it." >&2
+        done < <(printf '%s\n' "$_sweep_list" | awk '$1 == "-N" {print $2}')
     fi
+    # Chain names are capped (28 chars): AB-probe-<pid>-<rand>-<try> is
+    # at most 9+7+1+5+1+1 = 24 even with a 7-digit pid and 5-digit
+    # RANDOM. The legacy A-Box-boot-probe- form could reach 33 and be
+    # rejected by iptables, silently losing the table prime.
+    local _probe_chain='' _probe_try=0
+    while (( _probe_try < 5 )); do
+        _probe_chain="AB-probe-$$-${RANDOM}-${_probe_try}"
+        if _iptables_q "$cmd" -t filter -N "$_probe_chain" >/dev/null 2>&1; then
+            _iptables_q "$cmd" -t filter -X "$_probe_chain" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd probe chain $_probe_chain could not be deleted after priming; a later restore sweeps it." >&2
+            break
+        fi
+        _probe_try=$((_probe_try + 1))
+    done
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
         return 1
@@ -23890,7 +24257,7 @@ EOF_ABOX_FW_RESTORE
 # OpenRC side has no drop-in mechanism and is unchanged (residual gap,
 # see the arb-a final report).
 __abox_fw_dropin_cores() {
-    printf '%s\n' xray sing-box hysteria xray-latest
+    printf '%s\n' xray sing-box hysteria shadowsocks xray-latest
 }
 
 # $1=tx_dir $2=unit dir (default /etc/systemd/system).
@@ -24326,7 +24693,7 @@ EOF_ABOX_FW_UNIT
 description="A-Box isolated firewall rule restore"
 command="$ABOX_DIR/firewall_restore.sh"
 command_background="no"
-depend() { need net; after iptables ip6tables nftables ufw firewalld; before xray sing-box hysteria; }
+depend() { need net; after iptables ip6tables nftables ufw firewalld; before xray sing-box hysteria shadowsocks; }
 EOF_ABOX_FW_OPENRC
         then
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
@@ -27966,7 +28333,7 @@ add_port_pair() {
 hy2_http01_enabled() {
     local core="${1:-${CORE_IN:-${CORE:-}}}" mode="${2:-${MODE_IN:-${MODE:-}}}"
     [[ -n "${HY2_DOMAIN:-}" && "${HY2_ACME_TYPE:-http}" == http &&
-       ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) ) ]]
+       ( "$core" == 'hysteria' || ( "$core" == 'xray' && "$mode" == *'ALL'* ) || ( "$core" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ) ]]
 }
 
 # M3-B2 (P1-1/P1-4): canonicalize an enumerated proto/port list read on
@@ -28070,6 +28437,7 @@ ss_holder_is_abox_owned() {
                 /usr/local/bin/xray) srv=xray ;;
                 /usr/local/bin/sing-box) srv=sing-box ;;
                 /usr/local/bin/hysteria) srv=hysteria ;;
+                /usr/local/bin/ssserver) srv=shadowsocks ;;
                 /usr/local/bin/xray-latest) srv=xray-latest ;;
                 *) return 1 ;;
             esac
@@ -28387,7 +28755,7 @@ release_ports() {
     # must be re-deployed, not merely restarted. Read-only probe; a probe
     # failure simply omits that service from the list (no false warning).
     local _s1low2_stopped='' _s1low2_srv _s1low2_state
-    for _s1low2_srv in xray sing-box hysteria; do
+    for _s1low2_srv in xray sing-box hysteria shadowsocks; do
         abox_owns_service "$_s1low2_srv" 2>/dev/null || continue
         case " ${ABOX_DEPLOY_TX_TARGETS:-} " in *" $_s1low2_srv "*) continue ;; esac
         _s1low2_state=$(service_active_state_value "$_s1low2_srv" 2>/dev/null || true)
@@ -28664,6 +29032,16 @@ validate_downloaded_asset() {
         singbox_core.tar.gz)
             tar -tzf "$f" >/dev/null 2>&1 || { printf '%s\n' "$(tr_msg va_sb_tar)" >&2; return 1; }
             ;;
+        ss_core.tar.xz)
+            # python3 tarfile/lzma, not tar -J: xz-utils is not in
+            # ensure_commands, python3 is.
+            python3 -I - "$f" <<'PY_SS_TAR_CHECK' >/dev/null 2>&1 || { printf '%s\n' "$(tr_msg va_sb_tar)" >&2; return 1; }
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'r:xz') as tf:
+    names = [m.name for m in tf if m.isfile()]
+    assert names.count('ssserver') == 1
+PY_SS_TAR_CHECK
+            ;;
         hysteria_core)
             magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n' || true)
             [[ "$magic" == '7f454c46' ]] || { printf '%s\n' "$(tr_msg va_hy2_elf)" >&2; return 1; }
@@ -28805,6 +29183,42 @@ validate_core_asset_binary_version() {
             output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
             [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
             ;;
+        ss_core.tar.xz)
+            binary="$workdir/ssserver"
+            if ! extract_tar_regular_basename_safely "$f" ssserver "$binary" xz; then rm -rf -- "$workdir"; return 1; fi
+            chmod 700 "$binary" || { rm -rf -- "$workdir"; return 1; }
+            # R-N11: -k forces a KILL one second after TERM: without it
+            # GNU timeout only sends TERM and then waits indefinitely for
+            # a probe that ignores TERM (or hangs in D-state), stalling
+            # the core download/install past its budget. The output goes
+            # to a file, not a command-substitution pipe, so a surviving
+            # descendant holding stdout cannot block the caller either.
+            _probe_out="$workdir/.probe.out"
+            # q04-N3(A) (20261201): cap probe output at 64 KiB
+            # (_probe_max_bytes). The probe runs in a subshell under
+            # `ulimit -f` (1024-byte blocks in this bash; a shell
+            # counting 512-byte blocks gets a tighter 32 KiB cap,
+            # still far above any real version output), so a spewing
+            # binary is killed with SIGXFSZ instead of filling the
+            # disk; SIGXFSZ is ignored in the subshell (trap '' XFSZ,
+            # inherited across exec) so the kill becomes a failed write
+            # (EFBIG) with no signal-death notice on the installer's
+            # stderr, and the cap still holds. Unlike a `head -c` pipe -- which a surviving
+            # descendant holding stdout open blocks until it exits
+            # (measured 8007 ms for an 8 s sleeper) -- the file
+            # redirect keeps the caller unblocked: cat reads to the
+            # current EOF (q04-N3(B) FALSIFIED, still unrepaired by
+            # design). The size check below is the second layer in
+            # case the ulimit did not take effect on some system.
+            ( trap '' XFSZ 2>/dev/null; ulimit -f 64 2>/dev/null; exec timeout -k 1 "$_probe_timeout" "$binary" --version >"$_probe_out" 2>&1 ) || { rm -rf -- "$workdir"; return 2; }
+            _probe_out_size=$(wc -c <"$_probe_out" 2>/dev/null || echo 0)
+            (( _probe_out_size <= _probe_max_bytes )) || { rm -rf -- "$workdir"; return 2; }
+            # q04-N4 (20261201): a failed cat must fail the probe,
+            # not silently feed a truncated prefix into version
+            # validation.
+            output=$(cat "$_probe_out" 2>/dev/null) || { rm -rf -- "$workdir"; return 2; }
+            [[ -n "$output" ]] || { rm -rf -- "$workdir"; return 2; }
+            ;;
         hysteria_core)
             # R6-06: a bare $f with no '/' would resolve through PATH
             # instead of the downloaded file; pin it to this directory.
@@ -28899,9 +29313,10 @@ PY_ZIP_EXTRACT
 }
 
 extract_tar_regular_basename_safely() {
-    local archive="$1" basename="$2" dest="$3"
+    local archive="$1" basename="$2" dest="$3" _tar_mode="${4:-gz}"
     [[ -s "$archive" && "$basename" =~ ^[A-Za-z0-9._-]+$ && -n "$dest" ]] || return 1
-    python3 -I - "$archive" "$basename" "$dest" <<'PY_TAR_EXTRACT'
+    case "$_tar_mode" in gz|xz) ;; *) return 1 ;; esac
+    python3 -I - "$archive" "$basename" "$dest" "$_tar_mode" <<'PY_TAR_EXTRACT'
 import os, posixpath, sys, tarfile
 import resource
 # S6 (R51-M1 follow-up): bound this process's address space. tarfile
@@ -28920,13 +29335,14 @@ try:
     resource.setrlimit(resource.RLIMIT_AS, (_cap, _hard))
 except Exception:
     raise SystemExit(1)
-archive, wanted, dest = sys.argv[1:]
+archive, wanted, dest = sys.argv[1:4]
+tar_mode = sys.argv[4] if len(sys.argv) > 4 else 'gz'
 MAX_MEMBERS = 10000
 MAX_FILE = 512 * 1024 * 1024
 created = False
 try:
     if os.path.lexists(dest): raise ValueError('destination exists')
-    with tarfile.open(archive, 'r:gz') as tf:
+    with tarfile.open(archive, 'r:' + tar_mode) as tf:
         # Stream enumeration, bounded by MAX_MEMBERS: CPython caches
         # iterated TarInfo objects, so this is bounded-by-cap, not
         # constant memory. The count check runs before further
@@ -29072,7 +29488,7 @@ abox_fetch_guard_start() {
     # foreground stalls past the budget, the watchdog restarts exactly
     # these with their still-untouched configs.
     : > "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
-    for _srv in xray sing-box hysteria; do
+    for _srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$_srv" 2>/dev/null && is_service_running "$_srv" 2>/dev/null; then
             printf '%s\n' "$_srv" >> "$ABOX_FETCH_WATCHDOG_DIR/services" 2>/dev/null || _snap_ok=0
         fi
@@ -29771,6 +30187,23 @@ singbox_asset_regex() {
     fi
 }
 
+# shadowsocks-rust release asset: shadowsocks-<tag>.<arch>-unknown-linux-<libc>.tar.xz
+# (gnu on glibc distros, musl on Alpine; same libc fail-closed rule as sing-box).
+shadowsocks_asset_regex() {
+    if [[ "${release:-}" == 'alpine' ]]; then
+        printf '%s\n' "^shadowsocks-v[0-9]+\.[0-9]+\.[0-9]+\.${SS_ARCH}-unknown-linux-musl\.tar\.xz$"
+    else
+        printf '%s\n' "^shadowsocks-v[0-9]+\.[0-9]+\.[0-9]+\.${SS_ARCH}-unknown-linux-gnu\.tar\.xz$"
+    fi
+}
+shadowsocks_asset_leaf() { # $1=tag -> upstream/mirror asset filename
+    if [[ "${release:-}" == 'alpine' ]]; then
+        printf 'shadowsocks-%s.%s-unknown-linux-musl.tar.xz\n' "$1" "$SS_ARCH"
+    else
+        printf 'shadowsocks-%s.%s-unknown-linux-gnu.tar.xz\n' "$1" "$SS_ARCH"
+    fi
+}
+
 decimal_component_compare() {
     local a="${1:-}" b="${2:-}" LC_ALL=C
     [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || return 2
@@ -29940,7 +30373,7 @@ core_version_probe_safe() {
 core_release_ref_valid() {
     local repo="${1:-}" ref="${2:-}"
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box) [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
+        XTLS/Xray-core|SagerNet/sing-box|shadowsocks/shadowsocks-rust) [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
         HyNetworks/hysteria) [[ "$ref" =~ ^app/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ;;
         *) return 1 ;;
     esac
@@ -29949,7 +30382,7 @@ core_release_ref_valid() {
 core_latest_stable_tag_from_json() {
     local repo="${1:-}" release_json="${2:-}" pattern tag
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box) pattern='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
+        XTLS/Xray-core|SagerNet/sing-box|shadowsocks/shadowsocks-rust) pattern='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
         HyNetworks/hysteria) pattern='^app/v[0-9]+\.[0-9]+\.[0-9]+$' ;;
         *) return 1 ;;
     esac
@@ -29985,7 +30418,7 @@ core_latest_stable_release_ref() {
     # is not a valid release list. Callers must not collapse these codes.
     local repo="${1:-}" json tag page=1 count
     case "$repo" in
-        XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;;
+        XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria|shadowsocks/shadowsocks-rust) ;;
         *) return 1 ;;
     esac
     # M3-B2 (P1-13): the release list is paginated (100 per page): a repo
@@ -30035,13 +30468,14 @@ core_release_mirror_version() {
         XTLS/Xray-core) printf '%s\n' "$ABOX_XRAY_MIRROR_VERSION" ;;
         SagerNet/sing-box) printf '%s\n' "$ABOX_SINGBOX_MIRROR_VERSION" ;;
         HyNetworks/hysteria) printf '%s\n' "$ABOX_HYSTERIA_MIRROR_VERSION" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "$ABOX_SHADOWSOCKS_MIRROR_VERSION" ;;
         *) return 1 ;;
     esac
 }
 
 core_latest_mirror_tag_from_text() {
     local repo="${1:-}" versions="${2:-}" key ref
-    case "$repo" in XTLS/Xray-core) key='Xray' ;; SagerNet/sing-box) key='sing-box' ;; HyNetworks/hysteria) key='Hysteria' ;; *) return 1 ;; esac
+    case "$repo" in XTLS/Xray-core) key='Xray' ;; SagerNet/sing-box) key='sing-box' ;; HyNetworks/hysteria) key='Hysteria' ;; shadowsocks/shadowsocks-rust) key='Shadowsocks' ;; *) return 1 ;; esac
     [[ -n "$versions" ]] || return 1
     ref=$(awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {if (!found) exit 1}' <<< "$versions") || return 1
     core_release_ref_valid "$repo" "$ref" || return 1
@@ -30051,7 +30485,7 @@ core_latest_mirror_tag_from_text() {
 
 core_latest_mirror_release_ref() {
     local repo="${1:-}" base='' workdir='' expected='' actual='' versions='' _f05_ts='' _m_max_time=15
-    case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria) ;; *) return 1 ;; esac
+    case "$repo" in XTLS/Xray-core|SagerNet/sing-box|HyNetworks/hysteria|shadowsocks/shadowsocks-rust) ;; *) return 1 ;; esac
     base="${ABOX_CORE_MIRROR_BASE:-$ABOX_CORE_MIRROR_BASE_DEFAULT}"
     [[ -n "$base" ]] || return 1
     case "$base" in
@@ -30143,6 +30577,9 @@ core_mirror_asset_leaf() {
                 printf 'hysteria-%s-linux-%s\n' "$hysteria_leaf" "$HY2_ARCH"
             fi
             ;;
+        shadowsocks/shadowsocks-rust:ss_core.tar.xz)
+            shadowsocks_asset_leaf "$version"
+            ;;
         *) return 1 ;;
     esac
 }
@@ -30152,6 +30589,7 @@ core_resolved_version() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_RESOLVED_XRAY_VERSION:-}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_RESOLVED_SINGBOX_VERSION:-}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_RESOLVED_HYSTERIA_VERSION:-}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_RESOLVED_SHADOWSOCKS_VERSION:-}" ;;
         *) return 1 ;;
     esac
 }
@@ -30161,6 +30599,7 @@ core_resolved_source() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_RESOLVED_XRAY_SOURCE:-}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_RESOLVED_SINGBOX_SOURCE:-}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_RESOLVED_HYSTERIA_SOURCE:-}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_RESOLVED_SHADOWSOCKS_SOURCE:-}" ;;
         *) return 1 ;;
     esac
 }
@@ -30173,6 +30612,7 @@ core_set_resolved_target() {
         XTLS/Xray-core) ABOX_RESOLVED_XRAY_VERSION="$ref"; ABOX_RESOLVED_XRAY_SOURCE="$source" ;;
         SagerNet/sing-box) ABOX_RESOLVED_SINGBOX_VERSION="$ref"; ABOX_RESOLVED_SINGBOX_SOURCE="$source" ;;
         HyNetworks/hysteria) ABOX_RESOLVED_HYSTERIA_VERSION="$ref"; ABOX_RESOLVED_HYSTERIA_SOURCE="$source" ;;
+        shadowsocks/shadowsocks-rust) ABOX_RESOLVED_SHADOWSOCKS_VERSION="$ref"; ABOX_RESOLVED_SHADOWSOCKS_SOURCE="$source" ;;
         *) return 1 ;;
     esac
 }
@@ -30182,6 +30622,7 @@ clear_core_release_resolution() {
         XTLS/Xray-core) ABOX_RESOLVED_XRAY_VERSION=''; ABOX_RESOLVED_XRAY_SOURCE='' ;;
         SagerNet/sing-box) ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE='' ;;
         HyNetworks/hysteria) ABOX_RESOLVED_HYSTERIA_VERSION=''; ABOX_RESOLVED_HYSTERIA_SOURCE='' ;;
+        shadowsocks/shadowsocks-rust) ABOX_RESOLVED_SHADOWSOCKS_VERSION=''; ABOX_RESOLVED_SHADOWSOCKS_SOURCE='' ;;
         *) return 1 ;;
     esac
 }
@@ -30195,6 +30636,7 @@ core_update_policy() {
         XTLS/Xray-core) printf '%s\n' "${ABOX_XRAY_UPDATE_POLICY:-auto-stable}" ;;
         SagerNet/sing-box) printf '%s\n' "${ABOX_SINGBOX_UPDATE_POLICY:-auto-stable}" ;;
         HyNetworks/hysteria) printf '%s\n' "${ABOX_HYSTERIA_UPDATE_POLICY:-auto-stable}" ;;
+        shadowsocks/shadowsocks-rust) printf '%s\n' "${ABOX_SHADOWSOCKS_UPDATE_POLICY:-auto-stable}" ;;
         *) return 1 ;;
     esac
 }
@@ -30205,6 +30647,7 @@ resolve_core_release_target() {
         XTLS/Xray-core) override="${ABOX_XRAY_VERSION:-}"; default_ref="$ABOX_XRAY_DEFAULT_VERSION" ;;
         SagerNet/sing-box) override="${ABOX_SINGBOX_VERSION:-}"; default_ref="$ABOX_SINGBOX_DEFAULT_VERSION" ;;
         HyNetworks/hysteria) override="${ABOX_HYSTERIA_APP_VERSION:-}"; default_ref="$ABOX_HYSTERIA_DEFAULT_VERSION" ;;
+        shadowsocks/shadowsocks-rust) override="${ABOX_SHADOWSOCKS_VERSION:-}"; default_ref="$ABOX_SHADOWSOCKS_DEFAULT_VERSION" ;;
         *) return 1 ;;
     esac
     if [[ -n "$override" ]]; then
@@ -30243,6 +30686,17 @@ resolve_core_release_target() {
                 esac
                 # No usable upstream candidate: try mirror-latest.
                 latest=$(core_latest_mirror_release_ref "$repo" || true)
+                # S1 F2: mirror metadata may not carry this core yet
+                # (ss-rust assets added after the other cores), so
+                # core_latest_mirror_release_ref fails on the missing
+                # CORE-VERSIONS line even though the pinned mirror
+                # asset is present and SHA/signature/version-verified
+                # by fetch_abox_mirror_asset. Fall back to the pinned
+                # mirror version instead of hard-failing the deploy
+                # (GitHub API rate limit + binary already installed).
+                if ! core_release_ref_valid "$repo" "$latest"; then
+                    latest=$(core_release_mirror_version "$repo" 2>/dev/null || true)
+                fi
                 if core_release_ref_valid "$repo" "$latest" && [[ "$latest" != *-* ]]; then
                     # No local cooling check (2026-11-10 policy): the current
                     # verified mirror version is adopted immediately.
@@ -30423,7 +30877,7 @@ core_fetch_upstream_release_asset() {
 
 fetch_github_release() {
     local repo="${1:-}" output_file="${2:-}" dest_file="${3:-}" asset_re='' target_ref='' target_source='' mirror_ref='' _pin_ref=''
-    case "$repo:$output_file" in XTLS/Xray-core:xray_core.zip) asset_re="^Xray-linux-${XRAY_ARCH}[.]zip$" ;; SagerNet/sing-box:singbox_core.tar.gz) asset_re="$(singbox_asset_regex)" ;; HyNetworks/hysteria:hysteria_core) asset_re="^hysteria-linux-${HY2_ARCH}$" ;; *) die "$(tprintf fg_no_rule "$repo" "$output_file")" ;; esac
+    case "$repo:$output_file" in XTLS/Xray-core:xray_core.zip) asset_re="^Xray-linux-${XRAY_ARCH}[.]zip$" ;; SagerNet/sing-box:singbox_core.tar.gz) asset_re="$(singbox_asset_regex)" ;; HyNetworks/hysteria:hysteria_core) asset_re="^hysteria-linux-${HY2_ARCH}$" ;; shadowsocks/shadowsocks-rust:ss_core.tar.xz) asset_re="$(shadowsocks_asset_regex)" ;; *) die "$(tprintf fg_no_rule "$repo" "$output_file")" ;; esac
     resolve_core_release_target "$repo" || die "$(tprintf fg_resolve "$repo")"
     target_ref=$(core_resolved_version "$repo") || die "$(tprintf fg_read_ver "$repo")"
     target_source=$(core_resolved_source "$repo") || die "$(tprintf fg_read_src "$repo")"
@@ -30528,6 +30982,11 @@ fetch_github_release() {
     # the fixed-name asset where it applies (R9 F06-4).
     if [[ "$target_source" == 'upstream' || "$target_source" == 'mirror-latest' ]]; then
         mirror_ref=$(core_latest_mirror_release_ref "$repo" || true)
+        # S1 F2: same missing-CORE-VERSIONS-line fallback as resolve:
+        # the pinned mirror version is a verified candidate.
+        if ! core_release_ref_valid "$repo" "$mirror_ref"; then
+            mirror_ref=$(core_release_mirror_version "$repo" 2>/dev/null || true)
+        fi
         if core_release_ref_valid "$repo" "$mirror_ref" && [[ "$mirror_ref" != *-* ]] && [[ "$mirror_ref" != "$target_ref" ]] && fetch_abox_mirror_asset "$repo" "$output_file" "$dest_file" "$mirror_ref"; then
             core_set_resolved_target "$repo" "$mirror_ref" mirror || die "$(tr_msg fg_record_pin)"
             ABOX_LAST_CORE_RELEASE_REF="$mirror_ref"; ABOX_LAST_CORE_SOURCE='mirror'
@@ -31683,6 +32142,8 @@ PY_WRITE_ENV_OLD
         printf 'HY2_DOWN=%s\n' "$(env_quote "${HY2_DOWN:-}")"
         printf 'HY2_MASQ_URL=%s\n' "$(env_quote "${HY2_MASQ_URL:-}")"
         printf 'SS_PORT=%s\n' "$(env_quote "${SS_PORT:-}")"
+        printf 'SS_IMPL=%s\n' "$(env_quote "${SS_IMPL:-}")"
+        printf 'HY2_IMPL=%s\n' "$(env_quote "${HY2_IMPL:-}")"
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
@@ -31939,7 +32400,7 @@ EOF_F2B_SAMPLE
 }
 
 abox_log_files() {
-    printf '%s\n' /var/log/A-Box-xray-access.log /var/log/A-Box-xray-error.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-traffic.log
+    printf '%s\n' /var/log/A-Box-xray-access.log /var/log/A-Box-xray-error.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-shadowsocks.log /var/log/A-Box-traffic.log
 }
 
 abox_runtime_identity() {
@@ -31949,6 +32410,7 @@ abox_runtime_identity() {
         xray-latest) printf '%s\t%s\n' "$ABOX_RUNTIME_XRAY_USER" "$ABOX_RUNTIME_XRAY_GROUP" ;;
         sing-box|singbox) printf '%s\t%s\n' "$ABOX_RUNTIME_SINGBOX_USER" "$ABOX_RUNTIME_SINGBOX_GROUP" ;;
         hysteria) printf '%s\t%s\n' "$ABOX_RUNTIME_HYSTERIA_USER" "$ABOX_RUNTIME_HYSTERIA_GROUP" ;;
+        shadowsocks) printf '%s\t%s\n' "$ABOX_RUNTIME_SHADOWSOCKS_USER" "$ABOX_RUNTIME_SHADOWSOCKS_GROUP" ;;
         *) return 1 ;;
     esac
 }
@@ -32013,7 +32475,7 @@ ensure_abox_runtime_identity() {
 prepare_abox_runtime_config_dir() {
     local family="$1" dir="$2" user group gid mode nlink
     case "$family:$dir" in
-        sing-box:/etc/sing-box|hysteria:/etc/hysteria|xray:/usr/local/etc/xray) ;;
+        sing-box:/etc/sing-box|hysteria:/etc/hysteria|xray:/usr/local/etc/xray|shadowsocks:/etc/shadowsocks) ;;
         *) return 1 ;;
     esac
     ensure_abox_runtime_identity "$family" || return 1
@@ -32141,6 +32603,11 @@ prepare_abox_runtime_permissions() {
             [[ ! -e /etc/hysteria/server.key ]] || prepare_abox_runtime_read_file /etc/hysteria/server.key hysteria || return 1
             prepare_abox_runtime_write_file /var/log/A-Box-hysteria.log hysteria || return 1
             ;;
+        shadowsocks)
+            prepare_abox_runtime_config_dir shadowsocks /etc/shadowsocks || return 1
+            prepare_abox_runtime_read_file /etc/shadowsocks/config.json shadowsocks || return 1
+            prepare_abox_runtime_write_file /var/log/A-Box-shadowsocks.log shadowsocks || return 1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -32159,7 +32626,7 @@ assert_abox_log_file_safe() {
     [[ "$nlink" == 1 ]] || return 1
     if [[ "$uid" == 0 && "$gid" == 0 && "$mode" =~ ^0?600$ ]]; then return 0; fi
     local _family _user
-    for _family in xray sing-box hysteria; do
+    for _family in xray sing-box hysteria shadowsocks; do
         IFS=$'\t' read -r _user _group < <(abox_runtime_identity "$_family") || continue
         [[ -n "${_group:-}" ]] || continue
         _gid=$(getent group "$_group" 2>/dev/null | awk -F: '{print $3}')
@@ -32186,6 +32653,7 @@ ensure_abox_log_file() {
         /var/log/A-Box-xray-*.log) family=xray ;;
         /var/log/A-Box-singbox.log) family=sing-box ;;
         /var/log/A-Box-hysteria.log) family=hysteria ;;
+        /var/log/A-Box-shadowsocks.log) family=shadowsocks ;;
         /var/log/A-Box-traffic.log) install -o root -g root -m 600 /dev/null "$path" || die "$(tprintf lg_create "$path")"; return 0 ;;
         *) return 1 ;;
     esac
@@ -32953,7 +33421,7 @@ _xrc_live_enc_leg() { # $1=tag $2=port
 _xrc_expected_ports() { # $1 = env file
     local _envf="$1" _var='' _val='' _core='' _enc_flag='' _unparseable=0
     local -A _raw=()
-    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
         _val=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
         _raw["$_var"]="$_val"
     done
@@ -32962,8 +33430,11 @@ _xrc_expected_ports() { # $1 = env file
     # _xrc_ep_emit VAR: validate + print one recorded port.
     # (Inline via a helper would need dynamic scoping for
     # _unparseable; the loop below spells it out per group instead.)
-    if [[ "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+    if [[ "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         for _var in VLESS_PORT XHTTP_PORT SS_PORT; do
+            # Native SS is served by ssserver, not xray: its port is
+            # never an xray expectation.
+            if [[ "$_var" == 'SS_PORT' && "${_raw[SS_IMPL]:-}" == 'native' ]]; then continue; fi
             _val="${_raw[$_var]:-}"
             [[ -n "$_val" ]] || continue
             if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
@@ -32993,7 +33464,7 @@ _xrc_expected_ports() { # $1 = env file
         fi
         printf '%s\n' "$_val"
     done
-    if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+    if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
             _ordinary='VLESS_PORT'; _tag='vision-enc'
@@ -33263,6 +33734,10 @@ _xrc_restore_divergence_check() {
 # covers the stale .env ports would resurrect the deleted inbound
 # just as surely as the stale desired file. rc 0 = a todo is pending.
 _xrc_cleanup_todo_pending() {
+    # D2: the generic desired-publish todo blocks recovery sources
+    # exactly like a per-registry xray cleanup todo.
+    local _generic="${ABOX_DIR:-/etc/ddr}/.xray-desired-publish-pending"
+    [[ -f "$_generic" && ! -L "$_generic" ]] && return 0
     local _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _f=''
     [[ -d "$_dir" ]] || return 1
     for _f in "$_dir"/*.cleanup-pending; do
@@ -33909,7 +34384,7 @@ load_state() {
     parsed=$(umask 077; mktemp /tmp/A-Box-helper-env.XXXXXX) || return 1
     if ! python3 -I - "$ENV" > "$parsed" <<'PY_HELPER_ENV'; then
 import shlex,sys
-allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
+allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
 seen=set()
 with open(sys.argv[1],encoding="utf-8",errors="strict") as h:
     for raw in h:
@@ -33944,7 +34419,7 @@ service_is_abox_managed() {
     if is_systemd; then unit="/etc/systemd/system/${srv}.service"; else unit="/etc/init.d/${srv}"; fi
     [[ -f "$unit" && ! -L "$unit" ]] && grep -Fxq '# Managed by A-Box' "$unit" 2>/dev/null
 }
-expected_exe() { case "$1" in xray) echo /usr/local/bin/xray;; sing-box) echo /usr/local/bin/sing-box;; hysteria) echo /usr/local/bin/hysteria;; *) return 1;; esac; }
+expected_exe() { case "$1" in xray) echo /usr/local/bin/xray;; sing-box) echo /usr/local/bin/sing-box;; hysteria) echo /usr/local/bin/hysteria;; shadowsocks) echo /usr/local/bin/ssserver;; *) return 1;; esac; }
 service_active_owned() {
     local srv="$1" pid='' exe
     service_is_abox_managed "$srv" || return 1
@@ -34026,7 +34501,7 @@ _cmdline_config_value() {
             _exe="${_arg##*/}"
             case "$_exe" in
                 xray) _want='-config' ;;
-                sing-box|hysteria) _want='-c' ;;
+                sing-box|hysteria|ssserver) _want='-c' ;;
                 *) return 1 ;;
             esac
             continue
@@ -34199,12 +34674,13 @@ fi
 # itself (cloudflared) is not probed here: only the core service
 # liveness is supervised.
 if [[ -z "${CORE:-}" ]]; then
-    for _aux_srv in sing-box xray hysteria; do
+    for _aux_srv in sing-box xray hysteria shadowsocks; do
         if service_is_abox_managed "$_aux_srv"; then
             case "$_aux_srv" in
                 sing-box) CORE=singbox ;;
                 xray) CORE=xray ;;
                 hysteria) CORE=hysteria ;;
+                shadowsocks) CORE=shadowsocks ;;
             esac
             break
         fi
@@ -34272,7 +34748,7 @@ if [[ "$desired" != RUNNING ]]; then
             IFS= read -r desired < "$DESIRED" || exit 0
         fi
         [[ "$desired" == MANUAL_STOPPED ]] || exit 0
-        for _gs in xray sing-box hysteria; do stop_ghost_owned "$_gs" || true; done
+        for _gs in xray sing-box hysteria shadowsocks; do stop_ghost_owned "$_gs" || true; done
     fi
     exit 0
 fi
@@ -34438,7 +34914,7 @@ hysteria_official_hop_firewall_ok() {
     fi
     return 1
 }
-case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; *) exit 0;; esac
+case "$CORE" in xray) MAIN_SRV=xray;; singbox) MAIN_SRV=sing-box;; hysteria) MAIN_SRV=hysteria;; shadowsocks) MAIN_SRV=shadowsocks;; *) exit 0;; esac
 failed_srv=''
 # R-N5 (20261201): the kind of the first failure, so the G1-01
 # re-verify below re-tests the SAME check that failed instead of only
@@ -34479,6 +34955,34 @@ if [[ "$CORE" == xray ]] && service_is_abox_managed hysteria; then
     if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
 fi
+if [[ "$CORE" == singbox && "${HY2_IMPL:-}" == native ]] && service_is_abox_managed hysteria; then
+    if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
+    HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
+fi
+# M1 (final batch): an explicit native marker in .env is deployment
+# intent the unit-is-truth gate above must not blind: when HY2_IMPL /
+# SS_IMPL says native but the sidecar unit is gone (deleted unit,
+# partial restore), the stack is unhealthy -- the sidecar protocol is
+# down while .env still promises it. The H-probe/H2-probe unit gate
+# only covers the xray-ALL topology where MODE outlives a formal Hy2
+# delete (that delete clears HY2_IMPL too, see _clear_hy2_nonport_env_vars,
+# so it does not trip this check). Mark the missing sidecar failed so
+# autorecover/restart logic sees it instead of reporting healthy.
+if [[ -z "$failed_srv" && "${HY2_IMPL:-}" == native && ( "$CORE" == xray || "$CORE" == singbox ) ]] && ! service_is_abox_managed hysteria; then
+    failed_srv=hysteria; failed_kind=service
+    echo "health probe: native sidecar unit missing: hysteria (HY2_IMPL=native in .env)" >&2
+fi
+if [[ -z "$failed_srv" && "${SS_IMPL:-}" == native && "$CORE" != shadowsocks ]] && ! service_is_abox_managed shadowsocks; then
+    failed_srv=shadowsocks; failed_kind=service
+    echo "health probe: native sidecar unit missing: shadowsocks (SS_IMPL=native in .env)" >&2
+fi
+# Native SS sidecar (xray/singbox main + shadowsocks-rust): same
+# unit-is-truth gate as Hy2 above.
+SS_SRV="$MAIN_SRV"; SS_PID="$MAIN_PID"
+if [[ "${SS_IMPL:-}" == native || "$CORE" == shadowsocks ]] && service_is_abox_managed shadowsocks; then
+    if [[ "$CORE" != shadowsocks && -z "$failed_srv" ]]; then service_active_owned shadowsocks || { failed_srv=shadowsocks; failed_kind=service; }; fi
+    SS_SRV=shadowsocks; SS_PID=${SERVICE_PID:-$MAIN_PID}
+fi
 # H2-probe (2026-11-27): the hop-firewall and HY2_MONITOR_PORT checks
 # below are Hy2 checks, not xray checks. In xray mode Hy2 is the
 # separate A-Box-managed hysteria sidecar (H-probe gate above), so when
@@ -34491,6 +34995,7 @@ fi
 # key-gated exactly as before.
 HY2_PROBE_GATE=1
 if [[ "$CORE" == xray ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
+if [[ "$CORE" == singbox && "${HY2_IMPL:-}" == native ]] && ! service_is_abox_managed hysteria; then HY2_PROBE_GATE=0; fi
 # q05-N2 (20261201): the Hy2 hop-firewall check, shared by the initial
 # detection below and the R-N5 re-verify in the probe tail. A firewall
 # failure must re-test the RULE, not the process: official impl runs
@@ -34523,7 +35028,14 @@ fi
 if [[ -z "$failed_srv" && -n "${SS_PORT:-}" ]]; then
     # H-04: skip when the running config no longer carries this
     # inbound (users_sync removed it); a silent port is expected then.
-    if config_has_inbound_port shadowsocks "$SS_PORT"; then
+    # Native SS lives in ssserver, not the main config: check its
+    # socket directly against the shadowsocks service.
+    if [[ "${SS_IMPL:-}" == native || "$CORE" == shadowsocks ]]; then
+        if service_is_abox_managed shadowsocks; then
+            check_socket_or_fail tcp "$SS_PORT" "$SS_PID" "$SS_SRV"
+            [[ -z "$failed_srv" ]] && check_socket_or_fail udp "$SS_PORT" "$SS_PID" "$SS_SRV"
+        fi
+    elif config_has_inbound_port shadowsocks "$SS_PORT"; then
         check_socket_or_fail tcp "$SS_PORT" "$MAIN_PID" "$MAIN_SRV"
         [[ -z "$failed_srv" ]] && check_socket_or_fail udp "$SS_PORT" "$MAIN_PID" "$MAIN_SRV"
     fi
@@ -36013,7 +36525,7 @@ pre_install_setup() {
     if [[ "$HAS_HY2" == 'true' ]]; then
         HY2_BASE_PORT=$(prompt_port_input "$L_HY2" "$DEF_H_PORT") || die "$(tprintf pi_port_closed "$L_HY2")"
 
-        if [[ "$CORE_IN" == 'singbox' ]]; then
+        if [[ "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" != 'native' ]]; then
             read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain_sb)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
         else
             read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
@@ -36025,7 +36537,7 @@ pre_install_setup() {
             HY2_ACME_TYPE='http'
             HY2_ACME_DNS_PROVIDER=''
             HY2_ACME_DNS_CF_API_TOKEN=''
-            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) ]]; then
+            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) || ( "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ]]; then
                 if [[ -n "${ABOX_HY2_ACME_DNS_PROVIDER:-${ABOX_ACME_DNS_PROVIDER:-}}" ]]; then
                     HY2_ACME_TYPE='dns'
                     HY2_ACME_DNS_PROVIDER="${ABOX_HY2_ACME_DNS_PROVIDER:-${ABOX_ACME_DNS_PROVIDER:-}}"
@@ -36055,6 +36567,7 @@ pre_install_setup() {
                     if is_yes "$INPUT_ACME_DNS"; then
                         HY2_ACME_TYPE='dns'
                         HY2_ACME_DNS_PROVIDER='cloudflare'
+                        msg "   ${L_HY2} $(tr_msg pi_acme_cf_token_scope)"
                         IFS= read -r -s -p "   ${L_HY2} Cloudflare API Token: " INPUT_CF_TOKEN || die "$(tr_msg pi_input_closed)"
                         echo
                         HY2_ACME_DNS_CF_API_TOKEN="$INPUT_CF_TOKEN"
@@ -36072,7 +36585,7 @@ pre_install_setup() {
             HY2_HOP='true'
             HY2_RANGE_START=20000
             HY2_RANGE_END=25000
-            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) ]]; then
+            if [[ "$CORE_IN" == 'hysteria' || ( "$CORE_IN" == 'xray' && "$MODE_IN" == *'ALL'* ) || ( "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" == 'native' ) ]]; then
                 HY2_HOP_IMPL='official'
                 HY2_URI_PORTS="${HY2_RANGE_START}-${HY2_RANGE_END}"
                 HY2_MONITOR_PORT="$HY2_RANGE_START"
@@ -36220,7 +36733,7 @@ build_xray_config() {
         --argjson evport "${VLESS_ENC_PORT:-0}" \
         --argjson encxport "${VLESS_ENC_XHTTP_PORT:-0}" \
         --rawfile enc_dec <(printf '%s' "${VLESS_ENC_DECRYPTION:-}") \
-        --arg enc_enabled "${VLESS_ENC:-0}" \
+        --arg enc_enabled "${VLESS_ENC:-0}" --arg ss_impl "${SS_IMPL:-}" \
         --argjson sock "$sockopt_json" '
         def maybe_sock: if $sock == null then {} else {sockopt:$sock} end;
         def vision:
@@ -36228,14 +36741,14 @@ build_xray_config() {
             listen:$listen_addr, port:$vport, protocol:"vless", tag:"vision",
             settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision", email:"vision/main"}], decryption:"none"},
             streamSettings:({network:"tcp", security:"reality", realitySettings:{target:($v_sni + ":443"), serverNames:[$v_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
-            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+            sniffing:{enabled:true, destOverride:["http","tls","quic"], routeOnly:true}
           };
         def xhttp:
           {
             listen:$listen_addr, port:$xport, protocol:"vless", tag:"xhttp",
             settings:{clients:[{id:$uuid, email:"xhttp/main"}], decryption:"none"},
             streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
-            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+            sniffing:{enabled:true, destOverride:["http","tls","quic"], routeOnly:true}
           };
         # D-leg (VLESS native encryption, opt-in): second inbounds on
         # distinct ports carrying the shared pair descriptor. Never
@@ -36245,14 +36758,14 @@ build_xray_config() {
             listen:$listen_addr, port:$evport, protocol:"vless", tag:"vision-enc",
             settings:{clients:[{id:$uuid, flow:"xtls-rprx-vision", email:"vision-enc/main"}], decryption:$enc_dec},
             streamSettings:({network:"tcp", security:"reality", realitySettings:{target:($v_sni + ":443"), serverNames:[$v_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
-            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+            sniffing:{enabled:true, destOverride:["http","tls","quic"], routeOnly:true}
           };
         def xhttp_enc:
           {
             listen:$listen_addr, port:$encxport, protocol:"vless", tag:"xhttp-enc",
             settings:{clients:[{id:$uuid, email:"xhttp-enc/main"}], decryption:$enc_dec},
             streamSettings:({network:"xhttp", security:"reality", xhttpSettings:{mode:"auto", path:"/xhttp"}, realitySettings:{target:($x_sni + ":443"), serverNames:[$x_sni], privateKey:$pk, shortIds:[$sid], minClientVer:"1.8.2"}} + maybe_sock),
-            sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+            sniffing:{enabled:true, destOverride:["http","tls","quic"], routeOnly:true}
           };
         def ss:
           ({listen:$listen_addr, port:$ssport, protocol:"shadowsocks", tag:"ss", settings:{method:"2022-blake3-aes-128-gcm", password:$ss_pass, network:"tcp,udp"}}
@@ -36262,7 +36775,7 @@ build_xray_config() {
         | if ($mode|contains("XHTTP")) then . + [xhttp] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($evport != 0) and (($mode|contains("VISION")) or ($mode|contains("ALL")) or ($mode == "VLESS_SS")) then . + [vision_enc] else . end
         | if ($enc_enabled == "1") and ($enc_dec != "") and ($encxport != 0) and ($mode|contains("XHTTP")) then . + [xhttp_enc] else . end
-        | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss] else . end
+        | if (($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") and $ss_impl != "native" then . + [ss] else . end
     ') || die "$(tr_msg bx_inbounds)"
     local out_dir
     out_dir=$(dirname -- "$out")
@@ -36591,7 +37104,7 @@ abox_render_xhttp_cdn_inbound() {
             xhttpSettings:{mode:"packet-up", path:$path},
             tlsSettings:{alpn:[$alpn], certificates:[{certificate:[$cert_pem], key:[$key_pem]}]}
           },
-          sniffing:{enabled:true, destOverride:["http","tls","quic"]}
+          sniffing:{enabled:true, destOverride:["http","tls","quic"], routeOnly:true}
         }' > "$tmp_out" || { rm -f "$tmp_out"; umask "$_umask"; printf 'xhttp-cdn: jq render failed\n' >&2; return 1; }
     # R4-23(a): a jq that exits 0 while emitting nothing must not publish
     # an empty file as a successful inbound.
@@ -38480,7 +38993,7 @@ build_singbox_config() {
         --argjson vport "${VLESS_PORT:-443}" --argjson hy2port "${HY2_BASE_PORT:-443}" --argjson ssport "${SS_PORT:-8443}" \
         --argjson hy2up "${HY2_DOWN:-1000}" --argjson hy2down "${HY2_UP:-100}" \
         --rawfile hy2pass <(printf '%s' "${HY2_PASS:-}") --rawfile hy2obfs <(printf '%s' "${HY2_OBFS:-}") --arg cert_cn "$cert_cn" \
-        --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" '
+        --arg masq "${HY2_MASQ_URL:-https://www.samsung.com/}" --rawfile ss_pass <(printf '%s' "${SS_PASS:-}") --argjson ka "$ka_obj" --arg ss_impl "${SS_IMPL:-}" --arg hy2_impl "${HY2_IMPL:-}" '
         def vision($tag):
           ({tag:$tag, type:"vless", listen:$listen_addr, listen_port:$vport, tcp_fast_open:true,
             users:[{uuid:$uuid, flow:"xtls-rprx-vision"}],
@@ -38494,8 +39007,8 @@ build_singbox_config() {
             method:"2022-blake3-aes-128-gcm", password:$ss_pass} + $ka);
         []
         | if ($mode|contains("VISION")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [vision("vision")] else . end
-        | if ($mode|contains("HY2")) or ($mode|contains("ALL")) then . + [hy2("hy2")] else . end
-        | if ($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS" then . + [ss("ss")] else . end') || die "$(tr_msg bs2_inbounds)"
+        | if (($mode|contains("HY2")) or ($mode|contains("ALL"))) and $hy2_impl != "native" then . + [hy2("hy2")] else . end
+        | if (($mode|contains("SS")) or ($mode|contains("ALL")) or $mode == "VLESS_SS") and $ss_impl != "native" then . + [ss("ss")] else . end') || die "$(tr_msg bs2_inbounds)"
     local out_dir
     out_dir=$(dirname -- "$out")
     [[ ! -L "$out_dir" && ! -L "$out" ]] || die "$(tr_msg bs2_symlink)"
@@ -39012,6 +39525,145 @@ hy2_hop_xtables_lock_revoke() {
     return 0
 }
 
+
+# Native Shadowsocks-2022 (shadowsocks-rust ssserver). Only SS2022 is
+# offered: classic AEAD/stream ciphers, SIP003 plugins and ssmanager
+# are deliberately not added (see release notes); multi-user uses the
+# native EIH users array, compatible with xray/sing-box EIH links.
+build_shadowsocks_config() {
+    local out="${1:-/etc/shadowsocks/config.json}" tmp_out listen_addr
+    listen_addr=$(wildcard_listen_address) || die 'Failed to determine the wildcard listen address.'
+    [[ -n "${SS_PORT:-}" && -n "${SS_PASS:-}" ]] || die "$(tr_msg ss_native_no_port_pass)"
+    prepare_abox_runtime_config_dir shadowsocks /etc/shadowsocks || die "$(tr_msg ss_native_cfg_dir_fail)"
+    tmp_out=$(mktemp /etc/shadowsocks/.A-Box-shadowsocks-config.XXXXXX) || die "$(tr_msg ss_native_cfg_tmp_fail)"
+    jq -n --arg server "$listen_addr" --argjson port "$SS_PORT" --rawfile password <(printf '%s' "$SS_PASS") \
+        '{server:$server, server_port:$port, password:$password, method:"2022-blake3-aes-128-gcm", mode:"tcp_and_udp", timeout:60}' \
+        > "$tmp_out" || { rm -f -- "$tmp_out"; die "$(tr_msg ss_native_cfg_gen_fail)"; }
+    chmod 600 "$tmp_out" || { rm -f -- "$tmp_out"; die "$(tr_msg ss_native_cfg_perm_fail)"; }
+    ABOX_DEPLOY_TX_MUTATED=1
+    mv -f -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; die "$(tr_msg ss_native_cfg_commit_fail)"; }
+}
+
+# Companion half: SS_PORT/SS_PASS/firewall/transaction are already set
+# up by the caller (pre_install_setup opened tcp+udp or the whitelist).
+# Any failure dies, which rolls the caller's transaction back; there is
+# deliberately no fallback to a built-in inbound on download failure.
+deploy_native_ss_companion() {
+    local ss_tmp ss_tar ss_bin
+    msg "${BOLD}${GREEN}$(tr_msg ss_native_title)${NC}"
+    ss_tmp=$(abox_mktemp_exec_dir A-Box-shadowsocks) || die "$(tr_msg ss_native_tmpdir_fail)"
+    ABOX_DEPLOY_TX_TMP="$ss_tmp"
+    ss_tar="$ss_tmp/ss_core.tar.xz"
+    ss_bin="$ss_tmp/ssserver"
+    fetch_github_release shadowsocks/shadowsocks-rust ss_core.tar.xz "$ss_tar"
+    extract_tar_regular_basename_safely "$ss_tar" ssserver "$ss_bin" xz || die "$(tr_msg ss_native_extract_fail)"
+    [[ -f "$ss_bin" && ! -L "$ss_bin" ]] || die "$(tr_msg ss_native_staged_missing)"
+    chmod 755 "$ss_bin" || die "$(tr_msg ss_native_staged_chmod_fail)"
+    "$ss_bin" --version >/dev/null 2>&1 || die "$(tr_msg ss_native_staged_exec_fail)"
+    install_binary_atomically "$ss_bin" /usr/local/bin/ssserver || die "$(tr_msg ss_native_install_fail)"
+    rm -rf -- "$ss_tmp"
+    /usr/local/bin/ssserver --version >/dev/null 2>&1 || die "$(tr_msg ss_native_exec_fail)"
+    build_shadowsocks_config /etc/shadowsocks/config.json
+    if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
+        write_file_atomically_from_stdin /etc/systemd/system/shadowsocks.service 644 <<'EOF_SVC' || die "$(tr_msg ss_native_unit_fail)"
+# Managed by A-Box
+[Unit]
+Description=A-Box Shadowsocks Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=abox-shadowsocks
+Group=abox-shadowsocks
+UMask=0077
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/bin/sh -c 'exec /usr/local/bin/ssserver -c /etc/shadowsocks/config.json >>/var/log/A-Box-shadowsocks.log 2>&1'
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=always
+RestartSec=10
+LimitNOFILE=1048576
+LimitNPROC=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+    else
+        path_parent_chain_safe /etc/conf.d/shadowsocks || die "$(tr_msg dp_orc_parent)"
+        [[ ! -L /etc/conf.d && (! -e /etc/conf.d || -d /etc/conf.d) ]] || die "$(tr_msg dp_orc_dir_unsafe)"
+        mkdir -p /etc/conf.d || die "$(tr_msg dp_orc_dir)"
+        write_file_atomically_from_stdin /etc/conf.d/shadowsocks 644 <<'EOF_SS_CONFD' || die "$(tr_msg ss_native_confd_fail)"
+rc_ulimit="-n 1048576"
+EOF_SS_CONFD
+        write_file_atomically_from_stdin /etc/init.d/shadowsocks 755 <<'EOF_SVC' || die "$(tr_msg ss_native_initd_fail)"
+#!/sbin/openrc-run
+# Managed by A-Box
+description="A-Box Shadowsocks Service"
+command="/usr/local/bin/ssserver"
+command_args="-c /etc/shadowsocks/config.json"
+command_background="yes"
+command_user="abox-shadowsocks:abox-shadowsocks"
+capabilities="^cap_net_bind_service"
+umask=077
+output_log="/var/log/A-Box-shadowsocks.log"
+error_log="/var/log/A-Box-shadowsocks.log"
+pidfile="/run/shadowsocks.pid"
+depend() { need net; }
+EOF_SVC
+        chmod +x /etc/init.d/shadowsocks || die "$(tr_msg ss_native_initd_chmod_fail)"
+    fi
+    prepare_abox_runtime_permissions shadowsocks || die "$(tr_msg ss_native_runtime_perm_fail)"
+    service_manager start shadowsocks
+}
+
+# Standalone native SS (menu 3/8 native choice and menu 18-9):
+# CORE=shadowsocks MODE=SS replaces the current main deployment,
+# mirroring deploy_official_hy2 NORMAL.
+deploy_native_ss_standalone() {
+    clear; msg "${BOLD}${GREEN}$(tr_msg ss_native_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+    impl_choice_arm native ''
+    residue_takeover_plan shadowsocks || return 1
+    assert_no_foreign_core_conflicts shadowsocks
+    confirm_deployment_replacement shadowsocks SS
+    begin_deployment_transaction 'native Shadowsocks deployment' shadowsocks || return 1
+    ABOX_DEPLOY_TX_FW_PRECLEANED=1
+    ABOX_DEPLOY_TX_FW_PRECLEANED_RULES="$(_tx_count_owned_fw_rules 2>/dev/null || echo -1)"
+    residue_takeover_clear || { deployment_transaction_rollback; return 1; }
+    clean_nat_rules || die "$(tr_msg cl_nat)"
+    clean_input_rules || die "$(tr_msg cl_input)"
+    save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    pre_install_setup shadowsocks SS || { deployment_transaction_rollback; return 1; }
+    abox_fetch_guard_start 'native Shadowsocks'
+    release_ports
+    get_architecture
+    SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
+    [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
+    deploy_native_ss_companion
+    setup_active_defense
+    setup_health_monitor
+    write_env shadowsocks SS
+    set_desired_state RUNNING || die "$(tr_msg ss_native_desired_fail)"
+    prune_owned_core_families_except shadowsocks
+    _prune_standalone_links shadowsocks || true
+    setup_geo_cron
+    commit_deployment_transaction
+    users_reg_reconcile_after_deploy shadowsocks || true
+    users_reg_prune_stale_after_deploy shadowsocks || true
+    local _ss_c='' _ss_t='' _ss_p='' _ss_pt=''
+    while IFS=$'\t' read -r _ss_c _ss_t _ss_p _ss_pt; do
+        [[ "$_ss_c" == 'shadowsocks' ]] || continue
+        [[ -n "$_ss_t" ]] || continue
+        users_reg_ensure "$_ss_c" "$_ss_t" >/dev/null 2>&1 || true
+    done < <(protocol_inventory 2>/dev/null || true)
+    auto_backup_silent 'post-deployment snapshot: native Shadowsocks' || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    refresh_subscription_after_deploy || true
+    view_config deploy || true
+}
+
 deploy_official_hy2() {
     local IS_SILENT=${1:-NORMAL} TLS_CONFIG HY2_LISTEN cert_cn HY2_CAPS='CAP_NET_BIND_SERVICE' hy2_tmp hy2_bin domain_yaml token_yaml SKIP_REPLACE_AND_PRUNE=${2:-0} _hy2_url='' _hy2_port=''
     if [[ "$IS_SILENT" != 'SILENT' ]]; then
@@ -39019,6 +39671,16 @@ deploy_official_hy2() {
         init_system_environment
         load_optional_abox_env_or_die
         light_preflight_check
+        # H1 (final batch): standalone official Hy2 is CORE=hysteria
+        # with HY2_IMPL=native and no SS sidecar. The loaded .env may
+        # carry HY2_IMPL=builtin (sing-box topology) or SS_IMPL=native
+        # from the previous deployment; write_env would persist them
+        # into the hysteria topology, which validate_abox_env_semantics
+        # rejects (hysteria + builtin) -- an illegal .env the next load
+        # refuses. Reset both impl markers for this topology, mirroring
+        # deploy_native_ss_standalone. SILENT sub-deploys keep the
+        # caller's markers (xray ALL / sing-box native set them).
+        impl_choice_arm '' native
         residue_takeover_plan hysteria || return 1
         assert_no_foreign_core_conflicts hysteria
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || confirm_deployment_replacement hysteria HY2
@@ -39048,16 +39710,16 @@ deploy_official_hy2() {
     clear_core_release_resolution HyNetworks/hysteria
     fetch_github_release HyNetworks/hysteria hysteria_core "$hy2_bin"
     abox_fetch_heartbeat
-    chmod 755 "$hy2_bin" || die 'Hysteria staged binary chmod failed.'
-    "$hy2_bin" version >/dev/null 2>&1 || die 'Hysteria staged binary execution check failed.'
+    chmod 755 "$hy2_bin" || die "$(tr_msg hy2_native_staged_chmod_fail)"
+    "$hy2_bin" version >/dev/null 2>&1 || die "$(tr_msg hy2_native_staged_exec_fail)"
     install_binary_atomically "$hy2_bin" /usr/local/bin/hysteria || die 'Hysteria binary atomic install failed.'
     rm -rf -- "$hy2_tmp"
     ABOX_DEPLOY_TX_TMP=''
     /usr/local/bin/hysteria version >/dev/null 2>&1 || die "$(tr_msg hy2b_exec)"
     abox_fetch_guard_stop
 
-    HY2_PASS=$(rand_alnum 20) || die 'Hysteria 2 password generation failed.'
-    HY2_OBFS=$(rand_alnum 16) || die 'Hysteria 2 obfuscation password generation failed.'
+    HY2_PASS=$(rand_alnum 20) || die "$(tr_msg hy2_native_pass_gen_fail)"
+    HY2_OBFS=$(rand_alnum 16) || die "$(tr_msg hy2_native_obfs_gen_fail)"
 
     if [[ -n "${HY2_DOMAIN:-}" ]]; then
         prepare_hysteria_acme_dir_ownership || die "$(tr_msg hy2b_acme)"
@@ -39399,11 +40061,11 @@ rollback_binary_install() {
 rollback_core_upgrade_verified() {
     local svc="$1" bin="$2" backup="${3:-}" tmp="${4:-}" was_active="${5:-1}"
     local rb_ok=0 rs_ok=0
-    msg "${RED}[!] New ${svc} failed post-upgrade health checks. Rolling back binary...${NC}"
+    msg "${RED}[!] $(tprintf ota_health_rollback "$svc")${NC}"
     if rollback_binary_install "$bin" "$backup" >/dev/null 2>&1; then
         rb_ok=1
     else
-        msg "${RED}[!] Rollback binary restore FAILED for ${svc} (backup: ${backup:-none}).${NC}" >&2
+        msg "${RED}[!] $(tprintf ota_rollback_restore_fail "$svc" "${backup:-none}")${NC}" >&2
     fi
     # X-06: do not start a service that was intentionally stopped (e.g.
     # MANUAL_STOPPED or TRAFFIC_BLOCKED); just restore the binary + ownership.
@@ -39412,7 +40074,7 @@ rollback_core_upgrade_verified() {
     elif restart_service_soft "$svc" >/dev/null 2>&1; then
         rs_ok=1
     else
-        msg "${RED}[!] Service restart after rollback FAILED for ${svc}.${NC}" >&2
+        msg "${RED}[!] $(tprintf ota_rollback_restart_fail "$svc")${NC}" >&2
     fi
     if (( rb_ok == 1 && rs_ok == 1 )); then
         [[ -n "$tmp" ]] && rm -rf -- "$tmp"
@@ -39694,7 +40356,7 @@ _rollback_start_snapshot_services() {
     while IFS='|' read -r _srv _active _enabled _extra || [[ -n "$_srv" ]]; do
         [[ -n "$_srv" ]] || continue
         [[ "$_active" == 1 ]] || continue
-        case "$_srv" in xray|sing-box|hysteria|xray-latest) ;; *) continue ;; esac
+        case "$_srv" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) continue ;; esac
         abox_owns_service "$_srv" || { msg "[!] Rollback fallback: skipping ${_srv} from snapshot (not A-Box-owned)."; continue; }
         # q06-N5 (R-P): a failed start attempt counts. The old code
         # swallowed every start failure (|| true) and always returned
@@ -40421,7 +41083,7 @@ _tx_resume_establish_context() {
     _rb_pid=$(grep '^pid: ' "$state" 2>/dev/null | tail -1 | sed 's/^pid: //')
     if [[ "$_rb_pid" =~ ^[0-9]+$ && "$_rb_pid" != "$$" ]] && kill -0 "$_rb_pid" 2>/dev/null; then return 1; fi
     for _srv in $targets; do
-        case "$_srv" in xray|sing-box|hysteria) ;; *) return 1 ;; esac
+        case "$_srv" in xray|sing-box|hysteria|shadowsocks) ;; *) return 1 ;; esac
     done
     ABOX_DEPLOY_TX_ID="$tx_id"
     ABOX_DEPLOY_TX_BACKUP="$backup"
@@ -40783,6 +41445,19 @@ _tx_count_owned_fw_rules() {
         [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "-1"; return 1; }
         total=$((total + n))
     done
+    # D4 (final batch, N-2): ufw/firewalld native records are owned
+    # rules too. The pre-clean deletes them (rule + record), so the
+    # expected count must include them or the post-restore accounting
+    # cannot see their loss. An unreadable/invalid state file is
+    # unknown (-1), never zero.
+    if [[ -e "${ABOX_FW_STATE:-}" || -L "${ABOX_FW_STATE:-}" ]]; then
+        if ! validate_native_firewall_state_file "$ABOX_FW_STATE" 2>/dev/null; then
+            printf '%s\n' "-1"; return 1
+        fi
+        n=$(grep -c . "$ABOX_FW_STATE" 2>/dev/null || true)
+        [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "-1"; return 1; }
+        total=$((total + n))
+    fi
     printf '%s\n' "$total"
     return 0
 }
@@ -40851,6 +41526,72 @@ _tx_restore_preclean_fw_rules() {
             [[ -s "$tmpdir/verify.$f" ]] && rc=1
         fi
     done
+    # D4 (N-2): restore the ufw/firewalld native records the
+    # pre-clean deleted and replay them. The records live in the
+    # backup at root/etc/ddr/.firewall-native.rules (older backups
+    # may lack the member: not a failure). Extracted records are
+    # validated one by one and unioned with the current state under
+    # the state lock -- never trusted as a file, never overwriting
+    # records written since the abort. Replay runs after unlocking
+    # (apply_native_firewall_rules_from_state takes the lock itself).
+    local _native_member='' _native_file='' _native_added=0 _native_rc=0
+    for _native_member in 'root/etc/ddr/.firewall-native.rules' './root/etc/ddr/.firewall-native.rules' 'etc/ddr/.firewall-native.rules'; do
+        if tar -tzf "$_priv" -- "$_native_member" >/dev/null 2>&1; then
+            if tar -xzf "$_priv" -C "$tmpdir" -- "$_native_member" 2>/dev/null; then
+                _native_file="$tmpdir/${_native_member#./}"
+                break
+            fi
+        fi
+    done
+    if [[ -n "$_native_file" && -f "$_native_file" && ! -L "$_native_file" ]]; then
+        local _nline='' _nvalid=1
+        declare -A _native_seen=()
+        while IFS= read -r _nline || [[ -n "$_nline" ]]; do
+            [[ -n "$_nline" ]] || continue
+            native_firewall_record_valid "$_nline" || { _nvalid=0; break; }
+            [[ -z "${_native_seen[$_nline]:-}" ]] || { _nvalid=0; break; }
+            _native_seen[$_nline]=1
+        done < "$_native_file"
+        if (( _nvalid == 0 )); then
+            rc=1
+        elif (( ${#_native_seen[@]} > 0 )); then
+            if _abox_fw_state_lock; then
+                local _merged='' _cline=''
+                if [[ -e "$ABOX_FW_STATE" || -L "$ABOX_FW_STATE" ]] && ! validate_native_firewall_state_file "$ABOX_FW_STATE" 2>/dev/null; then
+                    _native_rc=1
+                fi
+                _merged=$(mktemp "$(dirname -- "$ABOX_FW_STATE")/.firewall-native.merged.XXXXXX" 2>/dev/null) || _merged=''
+                if (( _native_rc == 0 )) && [[ -n "$_merged" ]]; then
+                    chmod 600 -- "$_merged" 2>/dev/null || true
+                    if [[ -f "$ABOX_FW_STATE" && ! -L "$ABOX_FW_STATE" ]]; then
+                        while IFS= read -r _cline || [[ -n "$_cline" ]]; do
+                            [[ -n "$_cline" ]] || continue
+                            printf '%s\n' "$_cline" >> "$_merged"
+                            unset '_native_seen[$_cline]'
+                        done < "$ABOX_FW_STATE"
+                    fi
+                    for _nline in "${!_native_seen[@]}"; do
+                        printf '%s\n' "$_nline" >> "$_merged"
+                        _native_added=$((_native_added + 1))
+                    done
+                    if (( _native_added > 0 )); then
+                        install_file_atomically "$_merged" "$ABOX_FW_STATE" 600 || _native_rc=1
+                    fi
+                    rm -f -- "$_merged"
+                else
+                    _native_rc=1
+                fi
+                _abox_fw_state_unlock
+            else
+                _native_rc=1
+            fi
+            if (( _native_rc == 0 && _native_added > 0 )); then
+                apply_native_firewall_rules_from_state 2>/dev/null || _native_rc=1
+            fi
+            (( _native_rc == 0 )) || rc=1
+            miss_n=$((miss_n + _native_added))
+        fi
+    fi
     rm -rf -- "$tmpdir"
     _TX_FW_RESTORED_COUNT="$miss_n"
     if (( rc != 0 )); then return 1; fi
@@ -43874,7 +44615,7 @@ EOF_SVC
     # before the config merge and restart.
     ensure_singbox_service_unit || die "$(tr_msg dp_sb_unit)"
     # Snell v6 inbound needs sing-box >= 1.14.0. A fresh install gets
-    # the pinned default (v1.14.4), but a box may already carry an
+    # the pinned default (v1.14.8), but a box may already carry an
     # older binary; refuse rather than install a config the core
     # cannot parse.
     local _sb_ver='' _sb_cmp=''
@@ -44589,40 +45330,125 @@ EOF_SVC
 }
 
 # ================= Argo / CDN front (sing-box WS + cloudflared) =================
-CLOUDFLARED_VERSION='2026.10.2'
-CLOUDFLARED_SHA256_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
-CLOUDFLARED_SHA256_ARM64='b7e55b4d9702c2ab5f8348f780bb1db044527fc555367714c78e0595750a4665'
-# Item 3 (Argo gate 3): the administrator-selected cloudflared target.
-# The version file records the target an administrator chose (via upa or
-# explicit registration); it is the ONLY override install_cloudflared
-# reads. A plain install never writes it (Q4). The override digests below
-# are the vetted list (Q2.3): each value is copied from the publisher's
-# release notes ("SHA256 Checksums" on the release page,
-# https://github.com/cloudflare/cloudflared/releases/tag/<ver>) and
-# cross-checked against a download of the release asset; the 2026.10.2
-# values reproduce the compile-time pin exactly, which validates the
-# method. A new entry needs both checks plus code review -- never copy a
-# digest from an unverified mirror or a single download.
+CLOUDFLARED_VERSION='2026.12.0'
+CLOUDFLARED_SHA256_AMD64='55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef'
+CLOUDFLARED_SHA256_ARM64='113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373'
+# CLOUDFLARED_VERSION is the verified fallback floor, not a cap: install
+# and upa resolve the latest stable release first and accept it only when
+# the GitHub API asset digest and the release-notes SHA256 checksum agree.
+# The version file records the last verified target installed/registered;
+# a recorded target above the latest stable result is retained (never a
+# silent downgrade), and a stale target below the floor is ignored. The
+# digests below are the vetted fallback/identification table: each value
+# was cross-checked between the publisher's release notes and the GitHub
+# API asset digest. Never copy a digest from an unverified mirror.
 ABOX_CF_VERSION_FILE='/etc/ddr/.abox-cloudflared-version'
 ABOX_CF_BIN='/usr/local/bin/cloudflared'
 ABOX_CF_OWNED_FILE='/etc/ddr/.abox-cloudflared-owned'
+CLOUDFLARED_OVERRIDE_SHA256_2026_10_2_AMD64='35fbdd2beb378436c7da377d7358cea8e33f9c94a6705d1d8036bf9b0d6d8005'
+CLOUDFLARED_OVERRIDE_SHA256_2026_10_2_ARM64='b7e55b4d9702c2ab5f8348f780bb1db044527fc555367714c78e0595750a4665'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281'
 # Versions with a vetted digest (Q4-4): _cf_identify_by_digest matches a
 # binary's bytes against this list. Keep in sync with _cf_trusted_sha256.
-CLOUDFLARED_KNOWN_VERSIONS='2026.10.2 2026.11.2'
+CLOUDFLARED_KNOWN_VERSIONS='2026.10.2 2026.11.2 2026.12.0'
 
 # Trusted SHA-256 for (version, arch). Prints the digest, rc 0; rc 1 when
 # the version has no vetted entry -- callers must refuse, never proceed
 # on TLS alone.
 _cf_trusted_sha256() { # $1=version $2=arch
     case "${1:-}:${2:-}" in
-        2026.10.2:amd64) printf '%s' "$CLOUDFLARED_SHA256_AMD64" ;;
-        2026.10.2:arm64) printf '%s' "$CLOUDFLARED_SHA256_ARM64" ;;
+        2026.10.2:amd64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_10_2_AMD64" ;;
+        2026.10.2:arm64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_10_2_ARM64" ;;
         2026.11.2:amd64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64" ;;
         2026.11.2:arm64) printf '%s' "$CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64" ;;
+        2026.12.0:amd64) printf '%s' "$CLOUDFLARED_SHA256_AMD64" ;;
+        2026.12.0:arm64) printf '%s' "$CLOUDFLARED_SHA256_ARM64" ;;
         *) return 1 ;;
     esac
+}
+
+# Parse one cloudflared release JSON object and print "<version> <sha256>".
+# The candidate is accepted only when all of these agree: stable X.Y.Z tag,
+# exactly one matching linux asset, a GitHub API sha256 asset digest, and
+# exactly one matching checksum in the release-notes body. Missing or
+# inconsistent metadata rejects the candidate; callers fall back to a
+# previously verified version and never proceed on TLS alone.
+_cf_release_metadata_digest() { # $1=release-json $2=arch [$3=expected-version]
+    local _json="${1:-}" _arch="${2:-}" _expected="${3:-}" _tag='' _asset='' _digest='' _notes='' _count=''
+    case "$_arch" in amd64|arm64) ;; *) return 1 ;; esac
+    [[ -n "$_json" ]] || return 1
+    jq -e 'type == "object" and .draft == false and .prerelease == false and (.tag_name | type == "string") and (.body | type == "string") and (.assets | type == "array")' <<< "$_json" >/dev/null 2>&1 || return 1
+    _tag=$(jq -er '.tag_name' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ -z "$_expected" || "$_tag" == "$_expected" ]] || return 1
+    _asset="cloudflared-linux-${_arch}"
+    _count=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name)] | length' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_count" == 1 ]] || return 1
+    _digest=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
+    _digest="${BASH_REMATCH[1],,}"
+    # mawk (the default awk on minimal Debian) has no regex interval
+    # expressions, so the 64-hex check is length + character class,
+    # never {64} inside the awk program.
+    _notes=$(jq -er '.body' <<< "$_json" 2>/dev/null | awk -v asset="$_asset" '
+        {
+            line=$0
+            sub(/\r$/, "", line)
+            if (line == asset ": " substr(line, length(asset) + 3)) {
+                value=substr(line, length(asset) + 3)
+                if (length(value) == 64 && value ~ /^[A-Fa-f0-9]+$/) { print tolower(value); n++ }
+            } else if ($2 == asset || $2 == "*" asset) {
+                if (length($1) == 64 && $1 ~ /^[A-Fa-f0-9]+$/) { print tolower($1); n++ }
+            }
+        }
+        END { if (n != 1) exit 1 }
+    ') || return 1
+    [[ "$_notes" =~ ^[0-9a-f]{64}$ && "$_notes" == "$_digest" ]] || return 1
+    printf '%s %s' "$_tag" "$_digest"
+}
+
+_cf_resolve_latest_stable() { # $1=arch -> "<version> <sha256>"
+    local _json=''
+    _json=$(github_api_get 'https://api.github.com/repos/cloudflare/cloudflared/releases/latest' 2>/dev/null) || return 1
+    _cf_release_metadata_digest "$_json" "${1:-}"
+}
+
+# Resolve one exact version. Vetted-table versions need no network; unknown
+# recorded versions must pass the same API-digest/release-notes cross-check.
+_cf_resolve_release() { # $1=version $2=arch -> "<version> <sha256>"
+    local _ver="${1:-}" _arch="${2:-}" _sha='' _json=''
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    if _sha=$(_cf_trusted_sha256 "$_ver" "$_arch" 2>/dev/null) && [[ "$_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s %s' "$_ver" "$_sha"
+        return 0
+    fi
+    _json=$(github_api_get "https://api.github.com/repos/cloudflare/cloudflared/releases/tags/${_ver}" 2>/dev/null) || return 1
+    _cf_release_metadata_digest "$_json" "$_arch" "$_ver"
+}
+
+# Choose the install/upa candidate: latest stable when it is at or above
+# the recorded/floor fallback; otherwise the verified fallback. Prints
+# "<version> <sha256> <source>" where source is latest|override|pin.
+_cf_candidate_for_install() { # $1=fallback-version $2=fallback-source $3=arch
+    local _fallback="${1:-}" _fallback_src="${2:-pin}" _arch="${3:-}" _latest='' _latest_ver='' _latest_sha='' _resolved='' _cmp=''
+    [[ "$_fallback" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    case "$_fallback_src" in pin|override) ;; *) return 1 ;; esac
+    if _latest=$(_cf_resolve_latest_stable "$_arch" 2>/dev/null); then
+        read -r _latest_ver _latest_sha <<< "$_latest"
+        _cmp=$(core_version_compare "$_latest_ver" "$_fallback" 2>/dev/null) || return 1
+        case "$_cmp" in
+            0|1)
+                [[ "$_latest_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+                printf '%s %s %s' "$_latest_ver" "$_latest_sha" latest
+                return 0
+                ;;
+            -1) ;;
+            *) return 1 ;;
+        esac
+    fi
+    _resolved=$(_cf_resolve_release "$_fallback" "$_arch" 2>/dev/null) || return 1
+    printf '%s %s' "$_resolved" "$_fallback_src"
 }
 
 # Prepare the state directory (dirname of ABOX_CF_VERSION_FILE): it must
@@ -44925,13 +45751,61 @@ _cf_staged_reports() { # $1=path $2=version
     [[ "$_self" == "$2" ]]
 }
 
+# M3 (final batch): one verified-download leg shared by install and
+# upa. Mirror first, upstream on miss/mismatch, then SHA-256, chmod
+# and staged version report -- every step bound to the SAME
+# (version, digest) the caller resolved. rc 0 = staged file at $4 is
+# verified; rc 1 with _CF_FETCH_FAIL=download|sha|chmod|verify.
+_CF_FETCH_FAIL=''
+_cf_download_verified() { # $1=version $2=sha256 $3=arch $4=dest-file
+    local _ver="$1" _want="$2" _arch="$3" _dest="$4" _url='' _got=''
+    _CF_FETCH_FAIL=''
+    _url="https://github.com/cloudflare/cloudflared/releases/download/${_ver}/cloudflared-linux-${_arch}"
+    if ! fetch_util_mirror_asset "cloudflared-${_ver}-linux-${_arch}" "$_dest" \
+        || [[ "$(_cf_sha256_file "$_dest" 2>/dev/null || true)" != "$_want" ]]; then
+        if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_dest" "$_url"; then
+            _CF_FETCH_FAIL='download'; return 1
+        fi
+    fi
+    _got=$(_cf_sha256_file "$_dest" 2>/dev/null || true)
+    if [[ -z "$_got" || "$_got" != "$_want" ]]; then
+        _CF_FETCH_FAIL='sha'; return 1
+    fi
+    chmod 755 "$_dest" || { _CF_FETCH_FAIL='chmod'; return 1; }
+    _cf_staged_reports "$_dest" "$_ver" || { _CF_FETCH_FAIL='verify'; return 1; }
+    return 0
+}
+
+# M3 fallback decision when the latest candidate cannot be fetched or
+# verified: prints install-fallback | keep-installed | fail.
+# $1=identified installed version (may be empty) $2=candidate version
+# $3=candidate source $4=fallback version. Only a latest candidate
+# above the fallback may fall back; an identified installed binary
+# newer than the fallback is kept (never downgraded to the floor),
+# and one already at the fallback is kept as-is.
+_cf_fallback_decision() {
+    local _installed="${1:-}" _cand="${2:-}" _src="${3:-}" _fallback="${4:-}" _cmp=''
+    [[ "$_src" == 'latest' && -n "$_cand" && -n "$_fallback" && "$_cand" != "$_fallback" ]] || { printf '%s' 'fail'; return 0; }
+    if [[ -n "$_installed" ]]; then
+        _cmp=$(core_version_compare "$_installed" "$_fallback" 2>/dev/null) || { printf '%s' 'fail'; return 0; }
+        case "$_cmp" in
+            0|1) printf '%s' 'keep-installed'; return 0 ;;
+            -1) ;;
+            *) printf '%s' 'fail'; return 0 ;;
+        esac
+    fi
+    printf '%s' 'install-fallback'
+}
+
 # Shared register step (caller holds the lock): verify the installed
 # binary's bytes against the trusted digest for its version, then record
 # it as the target. rc 0 ok; 1 no trusted digest; 2 digest mismatch;
 # 3 target write failed.
-_cf_register_current() { # $1=installed-version $2=arch
-    local _want='' _got=''
-    _want=$(_cf_trusted_sha256 "$1" "$2") || return 1
+_cf_register_current() { # $1=installed-version $2=arch [$3=verified-sha256]
+    local _want="${3:-}" _got=''
+    if [[ -z "$_want" ]]; then
+        _want=$(_cf_trusted_sha256 "$1" "$2") || return 1
+    fi
     # Q4-10: an empty digest never equals anything. With an empty
     # trusted constant AND a failing sha256sum, both sides were empty
     # and `[[ "$_got" == "$_want" ]]` succeeded, recording a target
@@ -44939,7 +45813,7 @@ _cf_register_current() { # $1=installed-version $2=arch
     # digest itself comes from _cf_sha256_file, which also refuses a
     # hash command that fails (even one that still emits a matching
     # field) or returns a malformed digest.
-    [[ -n "$_want" ]] || return 1
+    [[ "$_want" =~ ^[0-9a-f]{64}$ ]] || return 1
     _got=$(_cf_sha256_file "$ABOX_CF_BIN") || return 2
     [[ "$_got" == "$_want" ]] || return 2
     _cf_target_set "$1" || return 3
@@ -44952,10 +45826,14 @@ _cf_register_current() { # $1=installed-version $2=arch
 # registration (Q4-4). Prints the version, rc 0; rc 1 when no trusted
 # entry matches (unknown version or tampered bytes) or the digest
 # cannot be computed.
-_cf_identify_by_digest() { # $1=arch
+_cf_identify_by_digest() { # $1=arch [$2=candidate-version $3=candidate-sha256]
     local _digest='' _ver='' _want=''
     [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]] || return 1
     _digest=$(_cf_sha256_file "$ABOX_CF_BIN") || return 1
+    if [[ "${2:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "${3:-}" =~ ^[0-9a-f]{64}$ && "$_digest" == "$3" ]]; then
+        printf '%s' "$2"
+        return 0
+    fi
     for _ver in $CLOUDFLARED_KNOWN_VERSIONS; do
         _want=$(_cf_trusted_sha256 "$_ver" "$1" 2>/dev/null) || continue
         [[ -n "$_want" && "$_digest" == "$_want" ]] || continue
@@ -45100,12 +45978,18 @@ _cf_restart_managed_units() {
     (( _restarted == 1 )) && return 0
     return 2
 }
-# Wallos HTTPS front (Caddy). Tarball SHA256 pins; the tarballs were
-# cross-verified against Caddy's official SHA512 checksums file.
-WALLOS_CADDY_VERSION='2.11.7'
-WALLOS_CADDY_SHA256_AMD64='727b91701a392de6ebc5027509f548bf39979e5216340d0faed8fa5e69c84f8b'
-WALLOS_CADDY_SHA256_ARM64='d8fc6d179a5d283028a472a5618564f6ad8a86fed513e64f032b3b0b7cc45e42'
+# Wallos HTTPS front (Caddy). WALLOS_CADDY_VERSION is the verified
+# fallback floor; install resolves latest stable first and cross-checks
+# the GitHub API digest against Caddy's official SHA512 checksums file.
+# The fallback tarball SHA256 values were cross-verified the same way.
+WALLOS_CADDY_VERSION='2.11.9'
+WALLOS_CADDY_SHA256_AMD64='5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb'
+WALLOS_CADDY_SHA256_ARM64='5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165'
+WALLOS_CADDY_SHA512_AMD64='0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75'
+WALLOS_CADDY_SHA512_ARM64='9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0'
 WALLOS_CADDY_LOG='/var/log/A-Box-wallos-caddy.log'
+ABOX_CADDY_BIN='/usr/local/bin/caddy'
+ABOX_CADDY_OWNED_FILE='/etc/ddr/.abox-caddy-owned'
 WALLOS_CF_TOKEN_FILE='/etc/ddr/.wallos-cf-token'
 ARGO_STATE_FILE='/etc/ddr/.argo-state'
 ABOX_CF_PROTOCOL_FILE='/etc/ddr/.abox-cf-protocol'
@@ -45150,22 +46034,27 @@ _cf_protocol_set() { # $1 = quic|http2
 }
 
 install_cloudflared() {
-    # Item 3: the target is the recorded administrator choice, or the
-    # compile-time pin when nothing is recorded. The state lock is held
-    # for the whole install so a concurrent upa/register/cleanup cannot
-    # interleave; it is released on every return path, and die() exits
-    # the process (the kernel releases the lock with it). A plain install
-    # never records a target (Q4). A downgrade is refused with die():
+    # Resolve latest stable first; the recorded target / compile-time
+    # floor is only the verified fallback and downgrade guard. The state
+    # lock is held for the whole install so a concurrent upa/register/
+    # cleanup cannot interleave; it is released on every return path, and
+    # die() exits the process (the kernel releases the lock with it). A
+    # verified staged candidate records its target before the atomic swap
+    # so an interrupted swap resumes toward it. A downgrade is refused:
     # the callers invoke this bare and the script has no `set -e`, so a
     # plain `return 1` would be swallowed and the deploy would report
     # success on top of a refused install.
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _cf_eff_out='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' _cf_identified='' want='' url='' tmp='' got=''
+    local _cf_eff_out='' _cf_fallback='' _cf_fallback_src='' _cf_candidate='' _cf_want='' _cf_want_src='' _cf_installed='' _cf_installed_rc=0 _cf_cmp='' _cf_src_disp='' _cf_identified='' want='' url='' tmp='' got=''
     _cf_eff_out=$(_cf_effective_target) || die "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"
-    read -r _cf_want _cf_want_src <<< "$_cf_eff_out"
+    read -r _cf_fallback _cf_fallback_src <<< "$_cf_eff_out"
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
+    _cf_candidate=$(_cf_candidate_for_install "$_cf_fallback" "$_cf_fallback_src" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_fallback" "$SB_ARCH")"
+    read -r _cf_want want _cf_want_src <<< "$_cf_candidate"
+    [[ "$_cf_want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$want" =~ ^[0-9a-f]{64}$ ]] || die "$(tprintf cf_no_trusted_sha "$_cf_fallback" "$SB_ARCH")"
+    case "$_cf_want_src" in latest|override|pin) ;; *) die "$(tprintf cf_no_trusted_sha "$_cf_fallback" "$SB_ARCH")" ;; esac
     # G4-01 (arb-B): NEVER execute the installed binary to learn its
     # version -- a pre-verification execution with deploy privileges
     # is the defect. Identify it purely from its bytes (digest match
@@ -45180,7 +46069,7 @@ install_cloudflared() {
     # arbitration fixture requires the unidentified case to reach
     # the download path.
     if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
-        _cf_identified=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
+        _cf_identified=$(_cf_identify_by_digest "$SB_ARCH" "$_cf_want" "$want" 2>/dev/null || true)
     fi
     if [[ -x "$ABOX_CF_BIN" && -n "$_cf_identified" && "$_cf_identified" == "$_cf_want" ]]; then
         msg "$(tprintf cf_version "$_cf_identified")"
@@ -45197,7 +46086,11 @@ install_cloudflared() {
         case "$_cf_cmp" in
             -1|0) ;;
             1)
-                if [[ "$_cf_want_src" == 'override' ]]; then _cf_src_disp=$(tr_msg cf_src_override); else _cf_src_disp=$(tr_msg cf_src_pin); fi
+                case "$_cf_want_src" in
+                    latest) _cf_src_disp=$(tr_msg cf_src_latest) ;;
+                    override) _cf_src_disp=$(tr_msg cf_src_override) ;;
+                    *) _cf_src_disp=$(tr_msg cf_src_pin) ;;
+                esac
                 die "$(tprintf cf_downgrade_refuse "$_cf_identified" "$_cf_want" "$_cf_src_disp")"
                 ;;
             *) die "$(tprintf cf_compare_fail "$_cf_identified" "$_cf_want")" ;;
@@ -45205,12 +46098,8 @@ install_cloudflared() {
     elif [[ -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ]]; then
         msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_cf_want")${NC}" >&2
     fi
-    want=$(_cf_trusted_sha256 "$_cf_want" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
-    # Q4-10 (round 2): an empty trusted digest never equals anything.
-    # Without this, an empty pin digest AND a failing sha256sum left
-    # both sides empty and the final check passed, so unauthenticated
-    # staged bytes were executed and installed.
-    [[ -n "$want" ]] || die "$(tprintf cf_no_trusted_sha "$_cf_want" "$SB_ARCH")"
+    # Q4-10: candidate digest was format-checked above; an empty or
+    # malformed digest can never authorize staged bytes.
     url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
     tmp=$(abox_mktemp_exec_dir A-Box-cloudflared) || die "$(tr_msg cf_tmp)"
     # M-1: register the staging dir so die() cleans it if a later
@@ -45218,18 +46107,42 @@ install_cloudflared() {
     # branch below already removes "$tmp" explicitly).
     ABOX_DEPLOY_TX_TMP="$tmp"
     msg "$(tr_msg argo_cf_installing)"
-    if ! fetch_util_mirror_asset "cloudflared-${_cf_want}-linux-${SB_ARCH}" "$tmp/cloudflared" \
-        || [[ "$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)" != "$want" ]]; then
-        if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/cloudflared" "$url"; then
-            rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_download)"
+    if ! _cf_download_verified "$_cf_want" "$want" "$SB_ARCH" "$tmp/cloudflared"; then
+        # M3: latest download/SHA/staged failure falls back to the
+        # verified floor instead of dying with no cloudflared at all.
+        local _cf_decision='' _cf_fb_resolved=''
+        _cf_decision=$(_cf_fallback_decision "${_cf_identified:-}" "$_cf_want" "$_cf_want_src" "$_cf_fallback")
+        if [[ "$_cf_decision" == 'keep-installed' ]]; then
+            msg "${YELLOW}[!] $(tprintf cf_latest_fallback_keep "$_cf_want" "$_cf_identified")${NC}" >&2
+            rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''
+            _cf_lock_release
+            return 0
+        fi
+        if [[ "$_cf_decision" == 'install-fallback' ]] && _cf_fb_resolved=$(_cf_resolve_release "$_cf_fallback" "$SB_ARCH" 2>/dev/null); then
+            msg "${YELLOW}[!] $(tprintf cf_latest_fallback_floor "$_cf_want" "$_cf_fallback")${NC}" >&2
+            read -r _cf_want want <<< "$_cf_fb_resolved"
+            _cf_want_src="$_cf_fallback_src"
+            url="https://github.com/cloudflare/cloudflared/releases/download/${_cf_want}/cloudflared-linux-${SB_ARCH}"
+            if ! _cf_download_verified "$_cf_want" "$want" "$SB_ARCH" "$tmp/cloudflared"; then
+                rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''
+                case "$_CF_FETCH_FAIL" in
+                    sha) die "$(tr_msg cf_sha)" ;;
+                    chmod) die "$(tr_msg cf_chmod)" ;;
+                    verify) die "$(tr_msg cf_upa_verify)" ;;
+                    *) die "$(tr_msg cf_download)" ;;
+                esac
+            fi
+        else
+            rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''
+            case "$_CF_FETCH_FAIL" in
+                sha) die "$(tr_msg cf_sha)" ;;
+                chmod) die "$(tr_msg cf_chmod)" ;;
+                verify) die "$(tr_msg cf_upa_verify)" ;;
+                *) die "$(tr_msg cf_download)" ;;
+            esac
         fi
     fi
-    got=$(_cf_sha256_file "$tmp/cloudflared" 2>/dev/null || true)
-    if [[ -z "$got" || "$got" != "$want" ]]; then
-        rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_sha)"
-    fi
-    chmod 755 "$tmp/cloudflared" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_chmod)"; }
-    _cf_staged_reports "$tmp/cloudflared" "$_cf_want" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_upa_verify)"; }
+    _cf_target_set "$_cf_want" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tprintf cf_target_commit_fail "$_cf_want")"; }
     install_binary_atomically "$tmp/cloudflared" "$ABOX_CF_BIN" || { rm -rf "$tmp"; ABOX_DEPLOY_TX_TMP=''; die "$(tr_msg cf_install)"; }
     # R7C9-01: record A-Box ownership so uninstall can tell an
     # A-Box-installed binary from a foreign same-version one
@@ -45276,21 +46189,15 @@ _argo_upa_fail() {
 argo_update_cloudflared() {
     _cf_state_dir_prepare || { _argo_upa_fail "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"; return 1; }
     _cf_lock_acquire || { _argo_upa_fail "$(tr_msg cf_lock_busy)"; return 1; }
-    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
-    _upa_eff=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 -o /dev/null -w '%{url_effective}' 'https://github.com/cloudflare/cloudflared/releases/latest' 2>/dev/null)
-    _upa_latest="${_upa_eff##*/tag/}"
-    if [[ "$_upa_latest" != "$_upa_eff" ]]; then
-        _upa_latest="${_upa_latest#v}"
-    else
-        _upa_latest=''
-    fi
-    if [[ -z "$_upa_latest" ]]; then
-        _upa_latest=$(curl -fsSL --proto =https --proto-redir =https --max-time 20 'https://data.jsdelivr.com/v1/package/gh/cloudflare/cloudflared' 2>/dev/null | jq -r '.tags[0].name // empty' 2>/dev/null)
-        _upa_latest="${_upa_latest#v}"
-    fi
-    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1; }
+    local _upa_latest='' _upa_installed='' _upa_url='' _upa_tmp='' _upa_eff='' _upa_fallback='' _upa_fallback_src='' _upa_candidate='' _upa_src='' _upa_have='' _upa_reg_rc=0 _upa_cmp='' _upa_want='' _upa_got='' _upa_rw=0 _upa_want_digest='' _upa_got_digest='' _upa_digest_ok=1 _upa_digest_state='' _upa_pending=''
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) _argo_upa_fail "$(tprintf cf_arch "$SB_ARCH")"; return 1 ;; esac
+    _upa_eff=$(_cf_effective_target) || { _argo_upa_fail "$(tprintf cf_target_bad_file "$ABOX_CF_VERSION_FILE")"; return 1; }
+    read -r _upa_fallback _upa_fallback_src <<< "$_upa_eff"
+    _upa_candidate=$(_cf_candidate_for_install "$_upa_fallback" "$_upa_fallback_src" "$SB_ARCH") || { _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1; }
+    read -r _upa_latest _upa_want _upa_src <<< "$_upa_candidate"
+    [[ "$_upa_latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_upa_want" =~ ^[0-9a-f]{64}$ ]] || { _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1; }
+    case "$_upa_src" in latest|override|pin) ;; *) _argo_upa_fail "$(tr_msg cf_upa_latest)"; return 1 ;; esac
     # G4-01 (arb-B): NEVER execute the installed binary to learn its
     # version (same defect as install_cloudflared). Identify it
     # purely from its bytes; an unidentified binary is not trusted
@@ -45299,7 +46206,7 @@ argo_update_cloudflared() {
     # too: an old release and an unparsable binary are
     # indistinguishable without execution.)
     if [[ -f "$ABOX_CF_BIN" && ! -L "$ABOX_CF_BIN" ]]; then
-        _upa_installed=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null || true)
+        _upa_installed=$(_cf_identify_by_digest "$SB_ARCH" "$_upa_latest" "$_upa_want" 2>/dev/null || true)
     fi
     if [[ -z "$_upa_installed" && ( -e "$ABOX_CF_BIN" || -L "$ABOX_CF_BIN" ) ]]; then
         msg "${YELLOW}[!] $(tprintf cf_installed_unverified_replace "$_upa_latest")${NC}" >&2
@@ -45339,7 +46246,7 @@ argo_update_cloudflared() {
                 _cf_lock_release
                 return 0
             fi
-            _upa_want_digest=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH" 2>/dev/null || true)
+            _upa_want_digest="$_upa_want"
             if [[ -z "$_upa_want_digest" ]]; then
                 _upa_digest_ok=0; _upa_digest_state='unavailable'
             else
@@ -45373,7 +46280,7 @@ argo_update_cloudflared() {
             _cf_lock_release
             return 0
         fi
-        _cf_register_current "$_upa_latest" "$SB_ARCH"; _upa_reg_rc=$?
+        _cf_register_current "$_upa_latest" "$SB_ARCH" "$_upa_want"; _upa_reg_rc=$?
         case "$_upa_reg_rc" in
             0) msg "$(tprintf cf_register_done "$_upa_latest")"; _cf_lock_release; return 0 ;;
             1) _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1 ;;
@@ -45392,23 +46299,45 @@ argo_update_cloudflared() {
             *) _argo_upa_fail "$(tprintf cf_compare_fail "$_upa_installed" "$_upa_latest")"; return 1 ;;
         esac
     fi
-    _upa_want=$(_cf_trusted_sha256 "$_upa_latest" "$SB_ARCH") || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
-    # Q4-10 (round 2): an empty trusted digest never equals anything
-    # (see install_cloudflared above); a failing sha256sum must not
-    # read as a match either.
-    [[ -n "$_upa_want" ]] || { _argo_upa_fail "$(tprintf cf_no_trusted_sha "$_upa_latest" "$SB_ARCH")"; return 1; }
+    # Candidate digest was cross-checked and format-validated above.
     _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
     _upa_tmp=$(abox_mktemp_exec_dir A-Box-cloudflared-upa) || { _argo_upa_fail "$(tr_msg cf_tmp)"; return 1; }
     ABOX_DEPLOY_TX_TMP="$_upa_tmp"
-    if ! curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_upa_tmp/cloudflared" "$_upa_url"; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_download)"; return 1
+    if ! _cf_download_verified "$_upa_latest" "$_upa_want" "$SB_ARCH" "$_upa_tmp/cloudflared"; then
+        # M3: same floor fallback as install (never downgrade an
+        # identified newer installed binary to the floor).
+        local _upa_decision='' _upa_fb_resolved=''
+        _upa_decision=$(_cf_fallback_decision "${_upa_installed:-}" "$_upa_latest" "$_upa_src" "$_upa_fallback")
+        if [[ "$_upa_decision" == 'keep-installed' ]]; then
+            msg "${YELLOW}[!] $(tprintf cf_latest_fallback_keep "$_upa_latest" "$_upa_installed")${NC}" >&2
+            rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''
+            _cf_lock_release
+            return 0
+        fi
+        if [[ "$_upa_decision" == 'install-fallback' ]] && _upa_fb_resolved=$(_cf_resolve_release "$_upa_fallback" "$SB_ARCH" 2>/dev/null); then
+            msg "${YELLOW}[!] $(tprintf cf_latest_fallback_floor "$_upa_latest" "$_upa_fallback")${NC}" >&2
+            read -r _upa_latest _upa_want <<< "$_upa_fb_resolved"
+            _upa_src="$_upa_fallback_src"
+            _upa_url="https://github.com/cloudflare/cloudflared/releases/download/${_upa_latest}/cloudflared-linux-${SB_ARCH}"
+            if ! _cf_download_verified "$_upa_latest" "$_upa_want" "$SB_ARCH" "$_upa_tmp/cloudflared"; then
+                rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''
+                case "$_CF_FETCH_FAIL" in
+                    sha) _argo_upa_fail "$(tr_msg cf_sha)"; return 1 ;;
+                    chmod) _argo_upa_fail "$(tr_msg cf_chmod)"; return 1 ;;
+                    verify) _argo_upa_fail "$(tr_msg cf_upa_verify)"; return 1 ;;
+                    *) _argo_upa_fail "$(tr_msg cf_download)"; return 1 ;;
+                esac
+            fi
+        else
+            rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''
+            case "$_CF_FETCH_FAIL" in
+                sha) _argo_upa_fail "$(tr_msg cf_sha)"; return 1 ;;
+                chmod) _argo_upa_fail "$(tr_msg cf_chmod)"; return 1 ;;
+                verify) _argo_upa_fail "$(tr_msg cf_upa_verify)"; return 1 ;;
+                *) _argo_upa_fail "$(tr_msg cf_download)"; return 1 ;;
+            esac
+        fi
     fi
-    _upa_got=$(_cf_sha256_file "$_upa_tmp/cloudflared" 2>/dev/null || true)
-    if [[ -z "$_upa_got" || "$_upa_got" != "$_upa_want" ]]; then
-        rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_sha)"; return 1
-    fi
-    chmod 755 "$_upa_tmp/cloudflared" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_chmod)"; return 1; }
-    _cf_staged_reports "$_upa_tmp/cloudflared" "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tr_msg cf_upa_verify)"; return 1; }
     # Commit the target BEFORE swapping the binary; a failed commit aborts
     # with the old binary still in place.
     _cf_target_set "$_upa_latest" || { rm -rf "$_upa_tmp"; ABOX_DEPLOY_TX_TMP=''; _argo_upa_fail "$(tprintf cf_target_commit_fail "$_upa_latest")"; return 1; }
@@ -45477,12 +46406,18 @@ argo_update_cloudflared() {
 argo_register_cloudflared() {
     _cf_state_dir_prepare || die "$(tprintf cf_state_dir_unsafe "$(dirname -- "$ABOX_CF_VERSION_FILE")")"
     _cf_lock_acquire || die "$(tr_msg cf_lock_busy)"
-    local _cf_reg_installed='' _cf_reg_rc=0
+    local _cf_reg_installed='' _cf_reg_rc=0 _cf_reg_candidate='' _cf_reg_ver='' _cf_reg_sha='' _cf_reg_src=''
     get_architecture
     case "$SB_ARCH" in amd64|arm64) ;; *) die "$(tprintf cf_arch "$SB_ARCH")" ;; esac
     [[ -x "$ABOX_CF_BIN" ]] || die "$(tr_msg cf_register_no_binary)"
-    _cf_reg_installed=$(_cf_identify_by_digest "$SB_ARCH") || die "$(tr_msg cf_register_unknown)"
-    _cf_register_current "$_cf_reg_installed" "$SB_ARCH"; _cf_reg_rc=$?
+    if _cf_reg_installed=$(_cf_identify_by_digest "$SB_ARCH" 2>/dev/null); then
+        _cf_reg_sha=$(_cf_trusted_sha256 "$_cf_reg_installed" "$SB_ARCH") || die "$(tprintf cf_no_trusted_sha "$_cf_reg_installed" "$SB_ARCH")"
+    else
+        _cf_reg_candidate=$(_cf_candidate_for_install "$CLOUDFLARED_VERSION" pin "$SB_ARCH" 2>/dev/null) || die "$(tr_msg cf_register_unknown)"
+        read -r _cf_reg_ver _cf_reg_sha _cf_reg_src <<< "$_cf_reg_candidate"
+        _cf_reg_installed=$(_cf_identify_by_digest "$SB_ARCH" "$_cf_reg_ver" "$_cf_reg_sha") || die "$(tr_msg cf_register_unknown)"
+    fi
+    _cf_register_current "$_cf_reg_installed" "$SB_ARCH" "$_cf_reg_sha"; _cf_reg_rc=$?
     case "$_cf_reg_rc" in
         0) msg "$(tprintf cf_register_done "$_cf_reg_installed")" ;;
         1) die "$(tprintf cf_no_trusted_sha "$_cf_reg_installed" "$SB_ARCH")" ;;
@@ -47349,6 +48284,35 @@ _argo_uninstall_restore_cfg() { # $1 = cfg_bak, $2 = cfg [$3 = unit bak dir]
     return 0
 }
 
+# D5 (final batch, N-3): targeted removal of the Argo ws registries
+# (vmess-ws-in / vless-ws-in) including any inbound_snapshot they
+# carry. users_reg_prune_stale_after_deploy deliberately keeps
+# snapshot-carrying registries (a disabled inbound must be
+# rebuildable), so after a committed Argo uninstall the snapshot
+# would resurrect a tunnel-less dead node from the menu/guard.
+# A registry is removed only when its inbound is CONFIRMED absent
+# from the live sing-box config (or the config itself is absent);
+# a live inbound (admin-owned ws) or an unverifiable config keeps it.
+_argo_ws_registries_remove() {
+    local _cfg="${1:-/etc/sing-box/config.json}" _tag='' _rc=0
+    for _tag in vmess-ws-in vless-ws-in; do
+        if [[ ! -e "$_cfg" && ! -L "$_cfg" ]]; then
+            users_registry_remove sing-box "$_tag" || _rc=1
+            continue
+        fi
+        [[ -f "$_cfg" && ! -L "$_cfg" ]] || continue
+        if jsonc_strip_comments "$_cfg" 2>/dev/null | jq -e --arg t "$_tag" '.inbounds[]? | select(.tag == $t)' >/dev/null 2>&1; then
+            continue
+        fi
+        # Absent only when the config parses and carries an inbounds
+        # array without the tag; an unparseable config keeps it.
+        if jsonc_strip_comments "$_cfg" 2>/dev/null | jq -e '.inbounds | type == "array"' >/dev/null 2>&1; then
+            users_registry_remove sing-box "$_tag" || _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
 argo_uninstall() {
     local ans=''
     read -r -p "$(tr_msg argo_confirm_uninstall)" ans || ans=''
@@ -47609,6 +48573,10 @@ argo_uninstall() {
     # CONFIRMED absent from the live config, so running it
     # unconditionally is safe.
     users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
+    # D5: the prune keeps snapshot-carrying registries by design;
+    # the Argo ws pair is removed targetedly (snapshot included)
+    # once its inbounds are confirmed gone.
+    _argo_ws_registries_remove "$cfg" || msg "D5: Argo ws registry removal after uninstall failed; a snapshot-carrying registry may linger." >&2
     # R31-M3: credential cleanup must be verified: an unchecked rm
     # reports success while a token or UUID-bearing link survives
     # (read-only fs, immutable flag). Fail instead of printing success.
@@ -48762,6 +49730,9 @@ _menu_info_display() {
 # Builders (build_xray_config / build_singbox_config) merge this state in.
 ROUTING_STATE_FILE='/etc/ddr/.routing-state'
 WGCF_BIN='/usr/local/bin/wgcf'
+ABOX_WGCF_VERSION_FILE='/etc/ddr/.abox-wgcf-version'
+ABOX_WGCF_OWNED_FILE='/etc/ddr/.abox-wgcf-owned'
+ABOX_WARP_STATE_DIR='/etc/ddr/warp'
 
 routing_state_init() {
     if [[ -f "$ROUTING_STATE_FILE" && ! -L "$ROUTING_STATE_FILE" ]]; then
@@ -49137,6 +50108,11 @@ _routing_commit_applied_and_restart() {
         # are already committed on disk; just drop the
         # backup temp files instead of rolling back.
         rm -f -- "$live_bak" "$applied_bak"
+    fi
+    # D2: routing rewrote the live xray config; republish desired so
+    # auto-recovery cannot resurrect the pre-routing credential set.
+    if [[ "$core" == 'xray' ]]; then
+        _xrc_publish_desired_best_effort "$cfg" || true
     fi
 }
 routing_apply_live() {
@@ -49539,9 +50515,10 @@ warp_scrub_live_config() {
 # to a single resolution snapshot. Verification policy (A'): prefer the
 # GitHub API asset digest; fall back to the release's checksums.txt when
 # the digest is absent. No usable verification metadata => fail closed.
-# NOTE: the [[ -x $WGCF_BIN ]] early return in warp_fetch_wgcf is kept on
-# purpose: latest is resolved when a missing binary is fetched, not as a
-# background upgrade of an existing installation.
+# NOTE: warp_fetch_wgcf resolves latest on every call and upgrades an
+# A-Box-owned older binary in place (never downgrades). Ownership is
+# proven by $ABOX_WGCF_OWNED_FILE ("<version> <binary-sha256>"); a
+# foreign binary at $WGCF_BIN is never overwritten or executed.
 wgcf_resolve_latest() {
     local arch="${1:-}" release_json tag ver asset digest sums_url sums_tmp hex sums_size
     [[ "$arch" == 'amd64' || "$arch" == 'arm64' ]] || return 1
@@ -49567,24 +50544,157 @@ wgcf_resolve_latest() {
     printf '%s %s\n' "$ver" "$digest"
 }
 
+wgcf_installed_version() {
+    local _ver=''
+    [[ -f "$ABOX_WGCF_VERSION_FILE" && ! -L "$ABOX_WGCF_VERSION_FILE" ]] || return 1
+    _ver=$(head -c 64 -- "$ABOX_WGCF_VERSION_FILE" 2>/dev/null | tr -d '\r\n')
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s' "$_ver"
+}
+
+_wgcf_record_version() { # $1=version
+    local _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_WGCF_VERSION_FILE")
+    [[ ! -L "$_dir" ]] || return 1
+    mkdir -p -- "$_dir" || return 1
+    [[ -d "$_dir" && ! -L "$_dir" ]] || return 1
+    _tmp=$(umask 077; mktemp "$_dir/.abox-wgcf-version.XXXXXX") || return 1
+    printf '%s\n' "$1" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_WGCF_VERSION_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+}
+
+# M5 (final batch): wgcf ownership record "<version> <sha256>".
+_wgcf_owned_record_write() { # $1=version (binary already installed)
+    local _sha='' _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]] || return 1
+    _sha=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_WGCF_OWNED_FILE")
+    [[ ! -L "$_dir" ]] || return 1
+    mkdir -p -- "$_dir" || return 1
+    [[ -d "$_dir" && ! -L "$_dir" && ! -L "$ABOX_WGCF_OWNED_FILE" ]] || return 1
+    _tmp=$(umask 077; mktemp "$_dir/.abox-wgcf-owned.XXXXXX") || return 1
+    printf '%s %s\n' "$1" "$_sha" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_WGCF_OWNED_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+}
+
+_wgcf_owned_record() { # prints "<version> <sha256>" or rc 1
+    local _line='' _ver='' _sha='' _extra=''
+    [[ -f "$ABOX_WGCF_OWNED_FILE" && ! -L "$ABOX_WGCF_OWNED_FILE" ]] || return 1
+    IFS= read -r _line < "$ABOX_WGCF_OWNED_FILE" 2>/dev/null || return 1
+    read -r _ver _sha _extra <<< "$_line"
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_sha" =~ ^[0-9a-f]{64}$ && -z "$_extra" ]] || return 1
+    printf '%s %s' "$_ver" "$_sha"
+}
+
+# True only when the record exists and the binary bytes still match it.
+_wgcf_is_owned() {
+    local _rec='' _ver='' _sha='' _bin_sha=''
+    _rec=$(_wgcf_owned_record 2>/dev/null) || return 1
+    read -r _ver _sha <<< "$_rec"
+    [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]] || return 1
+    _bin_sha=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_bin_sha" == "$_sha" ]]
+}
+
+# Exact-version upstream digest for legacy adoption: prints
+# "sha256:hex" for wgcf $1 arch $2, or rc 1. Same verification policy
+# as wgcf_resolve_latest (API digest, checksums.txt fallback).
+wgcf_resolve_version() {
+    local ver="${1:-}" arch="${2:-}" release_json asset digest sums_url sums_tmp hex sums_size
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ "$arch" == 'amd64' || "$arch" == 'arm64' ]] || return 1
+    release_json=$(github_api_get "https://api.github.com/repos/ViRb3/wgcf/releases/tags/v${ver}" 2>/dev/null) || return 1
+    asset="wgcf_${ver}_linux_${arch}"
+    digest=$(jq -er --arg name "$asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$release_json" 2>/dev/null) || digest=''
+    if [[ -z "$digest" || "$digest" == 'null' ]]; then
+        sums_url="https://github.com/ViRb3/wgcf/releases/download/v${ver}/checksums.txt"
+        sums_tmp=$(umask 077; mktemp /tmp/A-Box-wgcf-sums.XXXXXX) || return 1
+        if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 30 "$sums_url" -o "$sums_tmp" 2>/dev/null; then rm -f -- "$sums_tmp"; return 1; fi
+        sums_size=$(wc -c < "$sums_tmp" 2>/dev/null | tr -d ' ') || sums_size=''
+        [[ "$sums_size" =~ ^[0-9]+$ ]] && (( sums_size <= 65536 )) || { rm -f -- "$sums_tmp"; return 1; }
+        hex=$(awk -v f="$asset" '{ g=$2; sub(/^\*/, "", g); if (g == f) { print $1; n++ } } END { if (n != 1) exit 1 }' "$sums_tmp" 2>/dev/null) || { rm -f -- "$sums_tmp"; return 1; }
+        rm -f -- "$sums_tmp"
+        [[ "$hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+        digest="sha256:$hex"
+    fi
+    [[ "$digest" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
 warp_fetch_wgcf() {
-    local arch resolved ver digest url tmp
-    [[ -x "$WGCF_BIN" ]] && return 0
+    local arch resolved ver digest url tmp installed='' installed_digest='' cmp=''
     case "$(uname -m)" in
         x86_64|amd64) arch='amd64' ;;
         aarch64|arm64) arch='arm64' ;;
         *) return 1 ;;
     esac
-    # Resolve latest once and bind every step to that release.
-    resolved=$(wgcf_resolve_latest "$arch") || return 1
+    # Resolve latest once and bind every step to that release. If upstream
+    # metadata is unavailable, an A-Box-owned executable is retained; a
+    # missing or foreign binary fails closed instead of installing or
+    # executing unverified bytes (M5).
+    if ! resolved=$(wgcf_resolve_latest "$arch"); then
+        _wgcf_is_owned && return 0
+        return 1
+    fi
     ver="${resolved%% *}"; digest="${resolved#* }"
     [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     [[ "$digest" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+    if [[ -e "$WGCF_BIN" || -L "$WGCF_BIN" ]]; then
+        installed_digest=''
+        if [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]]; then
+            installed_digest=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+        fi
+        if _wgcf_is_owned; then
+            local _rec='' _rec_ver='' _rec_sha=''
+            _rec=$(_wgcf_owned_record); read -r _rec_ver _rec_sha <<< "$_rec"
+            installed="$_rec_ver"
+            cmp=$(core_version_compare "$installed" "$ver" 2>/dev/null) || return 0
+            case "$cmp" in
+                0|1) _wgcf_record_version "$installed" || true; return 0 ;;
+                -1) ;;
+                *) return 0 ;;
+            esac
+        elif [[ -n "$installed_digest" && "$installed_digest" == "${digest#sha256:}" ]]; then
+            # Bytes are exactly the verified latest upstream asset:
+            # safe adoption without executing them.
+            _wgcf_record_version "$ver" || true
+            _wgcf_owned_record_write "$ver" || true
+            return 0
+        else
+            # Legacy adoption: an old A-Box wrote the version file but
+            # no ownership record. Adopt only when the binary digest
+            # matches the upstream digest of that exact recorded
+            # version; then fall through to the normal upgrade path.
+            installed=$(wgcf_installed_version 2>/dev/null || true)
+            local _legacy_digest=''
+            if [[ -n "$installed" && -n "$installed_digest" ]] \
+                && _legacy_digest=$(wgcf_resolve_version "$installed" "$arch" 2>/dev/null) \
+                && [[ "$installed_digest" == "${_legacy_digest#sha256:}" ]]; then
+                _wgcf_owned_record_write "$installed" || true
+                cmp=$(core_version_compare "$installed" "$ver" 2>/dev/null) || return 0
+                case "$cmp" in
+                    0|1) return 0 ;;
+                    -1) ;;
+                    *) return 0 ;;
+                esac
+            else
+                # Foreign or tampered binary: never overwrite, never
+                # execute (warp_register_profile would run it).
+                msg "${RED}$(tr_msg wgcf_foreign_conflict)${NC}" >&2
+                return 1
+            fi
+        fi
+    fi
     tmp=$(mktemp) || return 1
-    # Mirror first (best effort: the mirror only hosts the version its own
-    # refresh resolved). A mirror miss or hash mismatch falls through to
-    # upstream against the SAME expected hash -- never a downgrade, and the
-    # mirror never supplies its own verification anchor.
+    # Mirror first (best effort). A mirror miss/hash mismatch falls through
+    # to upstream against the SAME expected hash.
     if fetch_util_mirror_asset "wgcf_${ver}_linux_${arch}" "$tmp" 2>/dev/null \
         && verify_github_asset_digest "$tmp" "$digest" 2>/dev/null; then
         :
@@ -49595,27 +50705,59 @@ warp_fetch_wgcf() {
         if ! curl -fLsS --proto =https --proto-redir =https --retry 2 --retry-delay 2 --connect-timeout 10 -m 120 "$url" -o "$tmp" 2>/dev/null; then rm -f -- "$tmp"; return 1; fi
     fi
     [[ -s "$tmp" ]] || { rm -f -- "$tmp"; return 1; }
-    # sanity: must be an ELF binary
     head -c 4 "$tmp" | grep -q $'\x7fELF' || { rm -f -- "$tmp"; return 1; }
     verify_github_asset_digest "$tmp" "$digest" || { rm -f -- "$tmp"; return 1; }
-    install -m 755 "$tmp" "$WGCF_BIN" || { rm -f -- "$tmp"; return 1; }
+    chmod 755 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    # Atomic swap only after verification: any failure above leaves the
+    # old binary, account and profile untouched.
+    install_binary_atomically "$tmp" "$WGCF_BIN" || { rm -f -- "$tmp"; return 1; }
     rm -f -- "$tmp"
+    _wgcf_record_version "$ver" || true
+    _wgcf_owned_record_write "$ver" || true
 }
 
-# $1 = work dir. Outputs "OK" on success. Registers WARP account and generates profile.
+# Explicit-enable gate for anonymous WARP registration. Interactive use
+# requires an affirmative answer (EOF/no refuses); automation must set
+# ABOX_WARP_ENABLE=1. An existing persisted account needs no new consent
+# because no registration occurs.
+warp_confirm_explicit_enable() {
+    case "${ABOX_WARP_ENABLE:-}" in
+        1) return 0 ;;
+        '') ;;
+        *) return 1 ;;
+    esac
+    [[ -t 0 ]] || return 1
+    confirm_yes_no "$(tr_msg warp_register_confirm)"
+}
+
+# $1 = work dir. Outputs "OK" on success. Registers WARP account only
+# after explicit enable, persists account/profile for reuse, and copies
+# the generated profile into the caller's work dir.
 warp_register_profile() {
-    local workdir="$1" profile
+    local workdir="$1" profile state_dir account
     [[ -n "$workdir" && -d "$workdir" ]] || return 1
     warp_fetch_wgcf || return 1
-    cd "$workdir" || return 1
-    [[ -f wgcf-account.toml ]] || "$WGCF_BIN" register --accept-tos >/dev/null 2>&1 || return 1
-    "$WGCF_BIN" generate >/dev/null 2>&1 || return 1
-    profile="$workdir/wgcf-profile.conf"
-    [[ -f "$profile" ]] || return 1
+    state_dir="$ABOX_WARP_STATE_DIR"
+    [[ ! -L "$state_dir" ]] || return 1
+    mkdir -p -- "$state_dir" || return 1
+    [[ -d "$state_dir" && ! -L "$state_dir" ]] || return 1
+    chmod 700 "$state_dir" || return 1
+    account="$state_dir/wgcf-account.toml"
+    profile="$state_dir/wgcf-profile.conf"
+    if [[ ! -f "$account" || -L "$account" ]]; then
+        warp_confirm_explicit_enable || return 1
+        ( umask 077; cd "$state_dir" && "$WGCF_BIN" register --accept-tos >/dev/null 2>&1 ) || return 1
+        [[ -f "$account" && ! -L "$account" ]] || return 1
+    fi
+    chmod 600 "$account" || return 1
+    ( umask 077; cd "$state_dir" && "$WGCF_BIN" generate >/dev/null 2>&1 ) || return 1
+    [[ -f "$profile" && ! -L "$profile" ]] || return 1
+    chmod 600 "$profile" || return 1
     grep -q '^PrivateKey' "$profile" || return 1
+    cp -- "$profile" "$workdir/wgcf-profile.conf" || return 1
+    chmod 600 "$workdir/wgcf-profile.conf" || return 1
     echo 'OK'
 }
-
 # $1 = wgcf-profile.conf, $2 = output dir for xray/singbox JSON files
 warp_build_outbound_json() {
     local profile="$1" outdir="$2"
@@ -51272,7 +52414,21 @@ deploy_xray() {
     init_system_environment
     load_optional_abox_env_or_die
     light_preflight_check
-    if [[ "$MODE_IN" == *'ALL'* ]]; then residue_takeover_plan xray hysteria || return 1; assert_no_foreign_core_conflicts xray hysteria; else residue_takeover_plan xray || return 1; assert_no_foreign_core_conflicts xray; fi
+    # Native-core impl choice, before residue/transaction so the
+    # family set is known up front. SS-only native is the standalone
+    # shadowsocks deployment; xray ALL Hy2 is always official.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'ALL'* ]]; then HY2_IMPL='native'; fi
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
+    local -a _dx_families=(xray)
+    [[ "$MODE_IN" == *'ALL'* ]] && _dx_families+=(hysteria)
+    [[ "$SS_IMPL" == 'native' ]] && _dx_families+=(shadowsocks)
+    residue_takeover_plan "${_dx_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_dx_families[@]}"
     # MENU-PORT fix1 (20261128): reset the conversion flag for this deploy;
     # only the removal confirmation inside confirm_deployment_replacement
     # may set it. When set, load the old .env wizard ports right here --
@@ -51287,7 +52443,7 @@ deploy_xray() {
     # them, like the pre_install_setup exit below does, or a later
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
-    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    begin_deployment_transaction "xray ${MODE_IN} deployment" "${_dx_families[@]}" || { _f3_clear_rebuild_wizard_defaults; return 1; }
     # Q4-1: the legacy retire runs INSIDE the transaction, right
     # after begin took the pre-deployment backup. The retire
     # registers its snapshot in the transaction, so a later commit
@@ -51439,6 +52595,9 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during Xray deploy.'
+    fi
     # FAIL-1: end-to-end Reality verification before this deploy may
     # report success. Auto-selected SNI that fails the real handshake
     # swaps candidates (config rewrite + restart + re-verify, <=3);
@@ -51464,7 +52623,7 @@ EOF_SVC
     fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
-    if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
+    prune_owned_core_families_except "${_dx_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -51517,6 +52676,7 @@ EOF_SVC
         case "$_s2n03_c" in
             xray) ;;
             hy2) [[ "$MODE_IN" == *'ALL'* ]] || continue ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
             *) continue ;;
         esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
@@ -51756,7 +52916,7 @@ singbox_orphan_rebuild_prompt() {
     # only on an explicit 'y'/'Y'. $1 = the MODE_IN that was asked
     # for (VISION or ALL).
     local _mode_in="$1" _other='' _c
-    for _c in xray hysteria; do
+    for _c in xray hysteria shadowsocks; do
         if abox_owns_service "$_c" || abox_owns_config_only_core_dir "$_c"; then
             _other+="$_c "
         fi
@@ -51886,11 +53046,27 @@ deploy_singbox() {
                 ;;
         esac
     fi
-    residue_takeover_plan sing-box || return 1
-    assert_no_foreign_core_conflicts sing-box
+    # Native-core impl choices, before residue/transaction (see
+    # deploy_xray). SS-only native and Hy2-only native are the
+    # standalone official deployments.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+        HY2_IMPL=$(prompt_impl_choice hy2 "${ABOX_HY2_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_HY2_IMPL=${ABOX_HY2_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'HY2' && "$HY2_IMPL" == 'native' ]]; then SS_IMPL=''; deploy_official_hy2 NORMAL; return $?; fi
+    fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
+    local -a _ds_families=(sing-box)
+    [[ "$SS_IMPL" == 'native' ]] && _ds_families+=(shadowsocks)
+    [[ "$HY2_IMPL" == 'native' ]] && _ds_families+=(hysteria)
+    residue_takeover_plan "${_ds_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_ds_families[@]}"
     confirm_deployment_replacement singbox "$MODE_IN"
     standalone_preserve_snapshot sing-box /etc/sing-box/config.json || return 1
-    begin_deployment_transaction "sing-box ${MODE_IN} deployment" sing-box || return 1
+    begin_deployment_transaction "sing-box ${MODE_IN} deployment" "${_ds_families[@]}" || return 1
     # N-2 follow-up (2026-12-02): the clean block below deletes live
     # owned firewall rules before the wizard prompts; set the flag
     # first so a prompt abort can restore them. The count is the
@@ -51945,7 +53121,7 @@ deploy_singbox() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+    if [[ ( "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ) && "$HY2_IMPL" != 'native' ]]; then
         HY2_PASS=$(rand_alnum 20) || die 'Hysteria 2 password generation failed.'
         HY2_OBFS=$(rand_alnum 16) || die 'Hysteria 2 obfuscation password generation failed.'
         [[ -n "${HY2_DOMAIN:-}" ]] && cert_cn="$HY2_DOMAIN"
@@ -51960,7 +53136,7 @@ deploy_singbox() {
     /usr/local/bin/sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1 || die "$(tr_msg dp_sb_check)"
     standalone_preserve_restore sing-box /etc/sing-box/config.json || { deployment_transaction_rollback; return 1; }
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' ]]; then
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' && "${HY2_HOP_IMPL:-}" == 'manual' ]]; then
         # A-02: CAP_NET_ADMIN removed (see HY2_CAPS).
         SB_CAPS='CAP_NET_BIND_SERVICE'
         SB_PRE_START="ExecStartPre=-+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true'
@@ -52044,6 +53220,12 @@ EOF_SVC
     fi
     prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
     service_manager start sing-box
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during sing-box deploy.'
+    fi
+    if [[ "$HY2_IMPL" == 'native' ]]; then
+        deploy_official_hy2 SILENT || die 'HY2 deployment failed during sing-box deploy.'
+    fi
     setup_active_defense
     setup_health_monitor
     # FAIL-1: end-to-end Reality verification (see deploy_xray).
@@ -52055,7 +53237,7 @@ EOF_SVC
     fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
-    prune_owned_core_families_except sing-box
+    prune_owned_core_families_except "${_ds_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -52126,7 +53308,12 @@ EOF_SVC
         # core's config left on disk belongs to a pruned stack --
         # adopting it here would resurrect its registry and export
         # dead links.
-        [[ "$_s2n03_c" == 'sing-box' ]] || continue
+        case "$_s2n03_c" in
+            sing-box) ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
+            hy2) [[ "$HY2_IMPL" == 'native' ]] || continue ;;
+            *) continue ;;
+        esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
@@ -52639,7 +53826,7 @@ PY_VNSTAT_TOTAL_MONITOR
 }
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -52670,7 +53857,7 @@ valid_monitor_interface_name() {
 }
 any_owned_service() {
     local srv
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         owned "$srv" 2>/dev/null && return 0
     done
     return 1
@@ -52681,6 +53868,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -52754,7 +53942,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -52830,6 +54018,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -53136,9 +54325,15 @@ expected_service_list() {
         xray)
             svcs+=(xray)
             if [[ "${MODE:-}" == *ALL* ]]; then svcs+=(hysteria); fi
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
             ;;
-        singbox) svcs+=(sing-box) ;;
+        singbox)
+            svcs+=(sing-box)
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
+            if [[ "${HY2_IMPL:-}" == 'native' ]]; then svcs+=(hysteria); fi
+            ;;
         hysteria) svcs+=(hysteria) ;;
+        shadowsocks) svcs+=(shadowsocks) ;;
         # R26-H-NF-04 (main side): no main pair is a legitimate
         # undeployed state, not unreadable state — fall through to the
         # owned-services mirror below, exactly like
@@ -53150,7 +54345,7 @@ expected_service_list() {
     # only when their unit is verifiably A-Box-owned; foreign services
     # are never touched.
     local srv _s dup
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         dup=0
         for _s in "${svcs[@]}"; do
             if [[ "$_s" == "$srv" ]]; then dup=1; break; fi
@@ -53432,7 +54627,7 @@ stop_all_owned_services() {
     # still attempted first in that case).
     local srv _rc=0 _list=''
     if ! _list=$(expected_service_list); then
-        for srv in xray sing-box hysteria; do
+        for srv in xray sing-box hysteria shadowsocks; do
             owned "$srv" || continue
             stop_owned "$srv" || _rc=1
         done
@@ -54986,7 +56181,7 @@ remove_abox_created_service_users() {
     local rec='' u='' shell='' _pu='' _rest='' _line='' _rec_uid='' _uid='' _safe_grp='' _g='' _kept='' _new='' _moved=0 _orig_gid=''
     rec="${ABOX_DIR:-/etc/ddr}/.created-service-users"
     if [[ ! -f "$rec" || -L "$rec" ]]; then
-        for u in abox-xray abox-singbox abox-hysteria; do
+        for u in abox-xray abox-singbox abox-hysteria abox-shadowsocks; do
             if getent passwd "$u" >/dev/null 2>&1; then
                 msg "${YELLOW}[!] Service user ${u} exists but is not recorded as created by this script; keeping it.${NC}" >&2
             fi
@@ -55000,7 +56195,7 @@ remove_abox_created_service_users() {
             *:* ) u="${_line%%:*}"; _rec_uid="${_line#*:}" ;;
             * ) u="$_line"; _rec_uid='' ;;
         esac
-        case "$u" in abox-xray|abox-singbox|abox-hysteria) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
+        case "$u" in abox-xray|abox-singbox|abox-hysteria|abox-shadowsocks) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
         if ! getent passwd "$u" >/dev/null 2>&1; then continue; fi
         # R14C10-02: an old name-only record cannot verify the UID;
         # keep it conservatively instead of deleting by name alone.
@@ -55117,14 +56312,23 @@ remove_abox_created_service_users() {
 # conjunct below holds; any doubt keeps the binary. Fail closed.
 abox_caddy_owned() {
     local _unit='' _unit_found=0 _ref='' _dpkg_err='' _dpkg_rc=0 _rpm_err='' _rpm_rc=0
-    [[ -f /usr/local/bin/caddy && ! -L /usr/local/bin/caddy ]] || return 1
-    if [[ -f /etc/ddr/.abox-caddy-owned ]]; then
+    [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    if [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]]; then
+        # M4: a digest record binds ownership to the exact bytes we
+        # installed; replaced bytes at the owned path are not ours to
+        # delete. A legacy empty marker keeps the old verdict.
+        local _rec='' _rec_ver='' _rec_sha='' _bin_sha=''
+        if _rec=$(_wallos_caddy_owned_record 2>/dev/null); then
+            read -r _rec_ver _rec_sha <<< "$_rec"
+            _bin_sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+            [[ "$_bin_sha" == "$_rec_sha" ]] || return 1
+        fi
         return 0
     fi
     # Legacy: pinned version only. A-Box installs exactly
     # WALLOS_CADDY_VERSION; any other version was not put here by us.
     # A binary that cannot even report a version fails closed here.
-    [[ "$(/usr/local/bin/caddy version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" == "v${WALLOS_CADDY_VERSION}" ]] || return 1
+    [[ "$("$ABOX_CADDY_BIN" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" == "v${WALLOS_CADDY_VERSION}" ]] || return 1
     # Legacy: an A-Box-managed caddy front unit must exist, proving
     # A-Box set up the front that uses this binary.
     for _unit in /etc/systemd/system/abox-wallos-caddy.service /etc/init.d/abox-wallos-caddy; do
@@ -55139,14 +56343,14 @@ abox_caddy_owned() {
     # verdicts mean proceed, anything else (e.g. a database error)
     # means unknown, so keep the binary.
     if command -v dpkg >/dev/null 2>&1; then
-        _dpkg_err="$(dpkg -S /usr/local/bin/caddy 2>&1 >/dev/null)" || _dpkg_rc=$?
+        _dpkg_err="$(dpkg -S "$ABOX_CADDY_BIN" 2>&1 >/dev/null)" || _dpkg_rc=$?
         if (( _dpkg_rc == 0 )); then
             return 1
         fi
         grep -q 'no path found matching pattern' <<< "$_dpkg_err" 2>/dev/null || return 1
     fi
     if command -v rpm >/dev/null 2>&1; then
-        _rpm_err="$(rpm -qf /usr/local/bin/caddy 2>&1 >/dev/null)" || _rpm_rc=$?
+        _rpm_err="$(rpm -qf "$ABOX_CADDY_BIN" 2>&1 >/dev/null)" || _rpm_rc=$?
         if (( _rpm_rc == 0 )); then
             return 1
         fi
@@ -55162,7 +56366,7 @@ abox_caddy_owned() {
         case "$_ref" in
             /etc/systemd/system/abox-wallos-caddy.service|/etc/init.d/abox-wallos-caddy) continue ;;
         esac
-        if grep -qF '/usr/local/bin/caddy' "$_ref" 2>/dev/null; then
+        if grep -qF "$ABOX_CADDY_BIN" "$_ref" 2>/dev/null; then
             return 1
         fi
         # R37-02: a bare `ExecStart=caddy ...` is resolved by systemd
@@ -55212,7 +56416,11 @@ remove_ddr_runtime_state_files() {
         "$ABOX_DIR/.traffic-rollover-in-progress" \
         "$ABOX_DIR/.xray-cfg-autorecover" "$ABOX_DIR/.xray-cfg-autorecover.status" \
         "$ABOX_DIR/argo.log" "$ABOX_DIR/argo-vmess.log" "$ABOX_DIR/argo-vless.log" \
+        "$ABOX_WGCF_VERSION_FILE" "$ABOX_WGCF_OWNED_FILE" \
         2>/dev/null || true
+    if [[ -d "$ABOX_WARP_STATE_DIR" && ! -L "$ABOX_WARP_STATE_DIR" ]]; then
+        rm -rf -- "$ABOX_WARP_STATE_DIR" 2>/dev/null || true
+    fi
 }
 
 do_cleanup() {
@@ -55226,7 +56434,7 @@ do_cleanup() {
         ABOX_DEPLOY_TX_EPHEMERAL_DIR="$uninstall_tx_dir"
         ABOX_DIE_HOOK='cleanup_ephemeral_deployment_transaction_dir'
     fi
-    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria || die 'Cleanup aborted: could not open the backup transaction.'
+    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria shadowsocks || die 'Cleanup aborted: could not open the backup transaction.'
     if [[ -n "$uninstall_tx_dir" ]]; then
         ensure_backup_auth_key || die "$(tr_msg cu_tx_key_new)"
         IFS= read -r uninstall_tx_value < "$ABOX_BACKUP_KEY" || die "$(tr_msg cu_tx_key_read)"
@@ -55426,6 +56634,17 @@ do_cleanup() {
     # must never keep routing/traffic state behind, and the traffic
     # quartet must never be split, or a reset leaves "blocked, no
     # snapshot" behind (H-05). Best-effort, like the old rm line.
+    # M5: remove wgcf only when the ownership record proves the exact
+    # installed bytes are ours; a foreign/tampered binary stays. The
+    # verdict must run before remove_ddr_runtime_state_files drops
+    # the version record.
+    if _wgcf_is_owned; then
+        if rm -f -- "$WGCF_BIN"; then
+            rm -f -- "$ABOX_WGCF_OWNED_FILE" || true
+        else
+            msg "${YELLOW}[!] Failed to remove $WGCF_BIN; keeping the ownership record so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     remove_ddr_runtime_state_files
     # R12C10-01: refuse a mountpoint at or under standalone-links.d before
     # deleting, and propagate deletion failures instead of suppressing them.
@@ -55435,10 +56654,8 @@ do_cleanup() {
     for _wf in /etc/fail2ban/filter.d/A-Box-wallos.conf /etc/fail2ban/jail.d/A-Box-wallos.local /etc/fail2ban/action.d/A-Box-wallos-dockeruser.conf; do
         if [[ -f "$_wf" ]] && grep -Fxq '# Managed by A-Box' "$_wf" 2>/dev/null; then rm -f "$_wf" || true; fi
     done
-    # M-12(3): /usr/local/bin/wgcf is intentionally NOT removed here:
-    # no A-Box ownership marker exists for it, so deleting it could
-    # destroy a foreign binary. Removal waits for an unmarked-binary
-    # ownership rule (see arbitration).
+    # M5: /usr/local/bin/wgcf was handled above via its ownership
+    # record (deleted only when the record digest matches the bytes).
     # S-UNINSTALL-01: decide caddy ownership BEFORE wallos_https_teardown
     # deletes the front unit the legacy rule needs as evidence. The
     # binary itself is removed below, after the front is down.
@@ -55457,8 +56674,8 @@ do_cleanup() {
     if (( _caddy_owned == 1 )) && ! is_service_running abox-wallos-caddy 2>/dev/null; then
         # 05e1-M2: binary first, marker only once the binary is gone
         # (same reason as the cloudflared block above).
-        if rm -f /usr/local/bin/caddy; then
-            rm -f /etc/ddr/.abox-caddy-owned || true
+        if rm -f "$ABOX_CADDY_BIN"; then
+            rm -f "$ABOX_CADDY_OWNED_FILE" || true
         else
             msg "${YELLOW}[!] Failed to remove /usr/local/bin/caddy; keeping the ownership marker so the leftover binary can be removed later.${NC}"
         fi
@@ -55689,7 +56906,7 @@ preflight_reset_ownership() {
         auxiliary_content_is_abox_managed "$runtime_file" "$runtime_file" || return 1
         path_tree_has_mountpoint "$runtime_file" && return 1
     done
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         abox_owns_service "$srv" || continue
         core_paths=$(core_family_paths "$srv") || return 1
         while IFS= read -r path; do
@@ -55787,6 +57004,16 @@ protocol_inventory() {
     if [[ -f /etc/hysteria/config.yaml && ! -L /etc/hysteria/config.yaml ]]; then
         printf 'hy2\thy2-official\thysteria2\t%s\n' "$(xl_hy2_port)"
     fi
+    cfg='/etc/shadowsocks/config.json'
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; _stripped=''; }
+        if [[ -n "${_stripped//[[:space:]]/}" ]]; then
+            printf '%s' "$_stripped" | jq -r 'select(.server_port != null) | "shadowsocks\tss\tshadowsocks\t\(.server_port)"' || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; }
+        elif (( failed == 0 )); then
+            echo "A-Box: protocol_inventory: $cfg is empty after stripping comments" >&2
+            failed=1
+        fi
+    fi
     return "$failed"
 }
 
@@ -55794,6 +57021,7 @@ _protocol_cfg_of() { # $1 = core -> cfg|bin|svc
     case "$1" in
         xray) printf '%s|%s|%s' "$XRAY_SLOT_CFG" '/usr/local/bin/xray' 'xray' ;;
         sing-box) printf '%s|%s|%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" '/usr/local/bin/sing-box' 'sing-box' ;;
+        shadowsocks) printf '%s|%s|%s' '/etc/shadowsocks/config.json' '/usr/local/bin/ssserver' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -55825,6 +57053,46 @@ _xrc_publish_desired_config() {
     [[ "$_sz" =~ ^[0-9]+$ && "$_sz" -gt 0 && "$_sz" -le 1048576 ]] || return 1
     install_file_atomically "$cfg" "$dest" 600 || return 1
     return 0
+}
+
+# D2 (final batch): best-effort desired publish for every live-xray
+# rewrite path (users_sync ordinary edits, routing apply, SNI apply,
+# backup restore). A stale desired file still carries deleted users'
+# credentials, and xray_config_autorecover would resurrect them after
+# a config fault. Publish failure records a generic pending todo
+# ($ABOX_DIR/.xray-desired-publish-pending): src/06 refuses the stale
+# desired file and any backup as recovery source while it exists,
+# and the user guard retries the publish each tick. The committed
+# operation itself never rolls back for this.
+_xrc_desired_publish_pending_path() {
+    printf '%s' "${ABOX_DIR:-/etc/ddr}/.xray-desired-publish-pending"
+}
+_xrc_publish_desired_best_effort() { # [$1=live xray cfg path]
+    local cfg="${1:-${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}}" _pending='' _dest=''
+    _pending=$(_xrc_desired_publish_pending_path)
+    if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+        # No live xray config: a leftover desired file describes a
+        # topology that no longer exists; drop it and the todo.
+        _dest=$(_xrc_desired_config_path)
+        rm -f -- "$_dest" "$_pending" 2>/dev/null || true
+        return 0
+    fi
+    if XRAY_SLOT_CFG="$cfg" _xrc_publish_desired_config; then
+        rm -f -- "$_pending" 2>/dev/null || true
+        return 0
+    fi
+    local _dir='' _tmp=''
+    _dir=$(dirname -- "$_pending")
+    if [[ -d "$_dir" && ! -L "$_dir" && ! -L "$_pending" ]]; then
+        _tmp=$(umask 077; mktemp "$_dir/.xray-desired-publish-pending.XXXXXX" 2>/dev/null) || _tmp=''
+        if [[ -n "$_tmp" ]]; then
+            printf '%s\n' 'publish-desired' > "$_tmp" 2>/dev/null || true
+            install_file_atomically "$_tmp" "$_pending" 600 2>/dev/null || true
+            rm -f -- "$_tmp"
+        fi
+    fi
+    msg "${YELLOW}[!] $(tr_msg xrc_desired_publish_fail)${NC}" >&2
+    return 1
 }
 
 # _remove_inbounds_from_config CORE TAG...
@@ -55993,6 +57261,9 @@ users_registry_remove() { # $1 = core, $2 = tag
     # M-29(3): the guard's retry sidecar is part of the registry; leaving
     # it behind resurrects a sync debt for a registry that no longer exists.
     if [[ -f "${_f}.sync-pending" && ! -L "${_f}.sync-pending" ]]; then rm -f -- "${_f}.sync-pending" || return 1; fi
+    # D5: the cleanup todo is part of the registry too; leaving it
+    # blocks auto-recovery sources for a registry that no longer exists.
+    if [[ -f "${_f}.cleanup-pending" && ! -L "${_f}.cleanup-pending" ]]; then rm -f -- "${_f}.cleanup-pending" || return 1; fi
     return 0
 }
 
@@ -56335,7 +57606,7 @@ _clear_hy2_nonport_env_vars() {
             ;;
     esac
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
-    for _key in HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL HY2_PASS HY2_OBFS HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64 HY2_HOP HY2_HOP_IMPL HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END; do
+    for _key in HY2_IMPL HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL HY2_PASS HY2_OBFS HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64 HY2_HOP HY2_HOP_IMPL HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END; do
         if ! sed -i "s/^${_key}=.*/${_key}=\"\"/" "$envf" 2>/dev/null; then
             _failed=1
             continue
@@ -56384,7 +57655,7 @@ _clear_stale_nonport_env_vars() {
     local _xcfg="${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}"
     local _sbcfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
     local _stripped='' _jq_prog='' _labels='' _lab='' _key='' _failed=0
-    local _vision=0 _xhttp=0 _ss=0 _socks=0 _unverifiable=0
+    local _vision=0 _xhttp=0 _ss=0 _socks=0 _unverifiable=0 _ss_native=0
     local _core='' _cfg=''
     local -a _clear_keys=()
     for _core in xray sing-box; do
@@ -56421,9 +57692,22 @@ _clear_stale_nonport_env_vars() {
             esac
         done <<< "$_labels"
     done
+    # M2 (final batch): native SS lives in /etc/shadowsocks/config.json,
+    # outside the xray/sing-box scan above. A surviving native config
+    # keeps SS_PASS (deleting it would orphan the live ssserver
+    # credential); a confirmed-absent native config lets SS_IMPL clear
+    # with SS_PASS so a later topology never inherits a stale native
+    # marker. A symlinked/non-regular/empty native config is
+    # unverifiable: keep everything (same fail-closed rule as above).
+    local _sscfg="${ABOX_SS_CFG:-/etc/shadowsocks/config.json}"
+    if [[ -L "$_sscfg" ]]; then
+        _unverifiable=1
+    elif [[ -e "$_sscfg" ]]; then
+        if [[ -f "$_sscfg" && -s "$_sscfg" ]]; then _ss_native=1; _ss=1; else _unverifiable=1; fi
+    fi
     (( _unverifiable == 0 )) || return 0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
-    if (( _ss == 0 )); then _clear_keys+=(SS_PASS); fi
+    if (( _ss == 0 )); then _clear_keys+=(SS_PASS SS_IMPL); fi
     if (( _socks == 0 )); then _clear_keys+=(SOCKS_USER SOCKS_PASS); fi
     if (( _vision == 0 )); then _clear_keys+=(VISION_SNI); fi
     if (( _xhttp == 0 )); then _clear_keys+=(XHTTP_SNI); fi
@@ -59382,7 +60666,7 @@ clear_all_remove_sole_api_inbound() {
 
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -59401,6 +60685,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -59466,6 +60751,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -59753,7 +61039,7 @@ clear_all_protocols() {
     # `if (( wipe_ok == 1 ))`, so a partial wipe left a wiped core
     # still serving its OLD (in-memory) config while the desired state
     # was already MANUAL_STOPPED.
-    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _clr_stop_failed=0
+    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
     read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
@@ -59838,6 +61124,22 @@ clear_all_protocols() {
         _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
         _wiped_hy2=1
     fi
+    if [[ -f /etc/shadowsocks/config.json ]]; then
+        if abox_owns_service shadowsocks; then
+            stop_abox_service_soft shadowsocks >/dev/null 2>&1 || true
+            if remove_owned_core_family shadowsocks; then
+                _wiped_ss=1
+                _protocol_removed_side_effects shadowsocks ss
+            else
+                wipe_ok=0
+            fi
+        else
+            # Foreign shadowsocks install: never delete by name.
+            _wiped_ss=1
+        fi
+    else
+        _wiped_ss=1
+    fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an
     # empty stack that still listens (e.g. a self-heal-restored
     # dokodemo-door:10085). Remove it; the next deploy rebuilds it.
@@ -59858,11 +61160,12 @@ clear_all_protocols() {
     # failure is folded into the verdict at the end. It does gate the
     # WARP scrub (a core that keeps listening must not lose its WARP
     # routing).
-    for _clr_svc in xray sing-box hysteria; do
+    for _clr_svc in xray sing-box hysteria shadowsocks; do
         case "$_clr_svc" in
             xray) (( _wiped_xray == 1 )) || continue ;;
             sing-box) (( _wiped_singbox == 1 )) || continue ;;
             hysteria) (( _wiped_hy2 == 1 )) || continue ;;
+            shadowsocks) (( _wiped_ss == 1 )) || continue ;;
         esac
         # R3-NEW-04: a stop failure used to be swallowed by `|| true`
         # while the wipe still reported success, so a cleared stack
@@ -60053,7 +61356,7 @@ check_virgin_state() {
     [[ -n "$confirm_virgin" ]] || confirm_virgin='N'
     is_yes "$confirm_virgin" || { msg "${GREEN}$(tr_msg vg_cancelled)${NC}"; pause_return; return 0; }
     : "${ABOX_DIR:?$(tr_msg check_virgin_state_abox_dir_undefined)}"
-    begin_deployment_transaction 'environment reset' xray sing-box hysteria || die "$(tr_msg vg_tx_fail)"
+    begin_deployment_transaction 'environment reset' xray sing-box hysteria shadowsocks || die "$(tr_msg vg_tx_fail)"
     preflight_reset_ownership || die "$(tr_msg vg_preflight_fail)"
     stop_all_managed_services || die "$(tr_msg vg_stop)"
     # M-12(2): snapshot the Wallos ports before the input rules are
@@ -61052,8 +62355,9 @@ users_normalize_all_default_names() {
 users_cfg_of() {
     case "$1" in
         xray) printf '%s' "${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}" ;;
-        sing-box) printf '%s' '/etc/sing-box/config.json' ;;
+        sing-box) printf '%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
         hy2) printf '%s' '/etc/hysteria/config.yaml' ;;
+        shadowsocks) printf '%s' "${ABOX_SS_CFG:-/etc/shadowsocks/config.json}" ;;
         *) return 1 ;;
     esac
 }
@@ -61063,6 +62367,7 @@ users_svc_of() {
         xray) printf '%s' 'xray' ;;
         sing-box) printf '%s' 'sing-box' ;;
         hy2) printf '%s' 'hysteria' ;;
+        shadowsocks) printf '%s' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -61072,6 +62377,7 @@ users_bin_of() {
         xray) printf '%s' "${XRAY_SLOT_BIN:-/usr/local/bin/xray}" ;;
         sing-box) printf '%s' '/usr/local/bin/sing-box' ;;
         hy2) printf '%s' '/usr/local/bin/hysteria' ;;
+        shadowsocks) printf '%s' '/usr/local/bin/ssserver' ;;
         *) return 1 ;;
     esac
 }
@@ -61116,7 +62422,7 @@ users_reg_write() {
     # function releases nothing on return.
     local core="$1" tag="$2" content="$3" dest='' ec='' et='' home=''
     local _reg_write_locked=0 _reg_write_caller_trap=''
-    case "$core" in xray|sing-box|hy2) ;; *) return 1 ;; esac
+    case "$core" in xray|sing-box|hy2|shadowsocks) ;; *) return 1 ;; esac
     dest=$(users_reg_file "$core" "$tag") || return 1
     mkdir_private "$(dirname -- "$dest")" 2>/dev/null || return 1
     if [[ "${ABOX_USERS_REG_LOCK_ID:-}" != "$core/$tag" ]]; then
@@ -61200,7 +62506,7 @@ users_commit_cfg() {
         sing-box)
             [[ -x "$bin" ]] || return 1
             "$bin" check -c "$newf" >/dev/null 2>&1 || return 1 ;;
-        hy2) : ;; # no offline checker; service restart is the validation
+        hy2|shadowsocks) : ;; # no offline checker; service restart is the validation
     esac
     install_file_atomically "$newf" "$cfg" 600 || return 1
     local _perm_ok=1
@@ -61208,6 +62514,7 @@ users_commit_cfg() {
         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || _perm_ok=0 ;;
         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || _perm_ok=0 ;;
         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || _perm_ok=0 ;;
+        shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || _perm_ok=0 ;;
     esac
     # 05g-M3: a failed permission prep used to be swallowed (|| true)
     # and the commit reported success -- with the service deliberately
@@ -61228,6 +62535,7 @@ users_commit_cfg() {
                     xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                     sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                     hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                 esac
                 return 1
             fi
@@ -61256,6 +62564,7 @@ users_commit_cfg() {
                         xray) prepare_abox_runtime_permissions xray >/dev/null 2>&1 || return 2 ;;
                         sing-box) prepare_abox_runtime_permissions sing-box >/dev/null 2>&1 || return 2 ;;
                         hy2) prepare_abox_runtime_permissions hysteria >/dev/null 2>&1 || return 2 ;;
+                    shadowsocks) prepare_abox_runtime_permissions shadowsocks >/dev/null 2>&1 || return 2 ;;
                     esac
                     restart_service_soft "$svc" >/dev/null 2>&1 || return 2
                     return 1
@@ -61403,7 +62712,7 @@ users_adopt() {
     # JSONC-stripped view: a commented config makes raw jq fail and
     # the empty protocol below is misread as "no such protocol".
     # Hy2 keeps the raw file (YAML, not JSONC).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-adopt-json.XXXXXX) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -61454,6 +62763,13 @@ users_adopt() {
         hy2)
             proto='hysteria2'
             raw=$(users_hy2_read_users "$cfg") || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            ;;
+        shadowsocks)
+            proto='shadowsocks'
+            raw=$(jq -c 'if ((.users // null) | type) == "array" and ((.users // []) | length) > 0 then [.users[] | {name: (.name // "main"), secret: (.password // "")}] else [{name: "main", secret: (.password // ""), password_only: true}] end' "$_jq_cfg" 2>/dev/null) || { (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            if jq -e '((.users // []) | length) > 0' "$_jq_cfg" >/dev/null 2>&1; then
+                ssecret=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1)
+            fi
             ;;
         *) (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
@@ -62859,6 +64175,14 @@ users_sync() {
     [[ -n "$proto" ]] || { msg "users_sync stage SYNC-04: registry protocol empty" >&2; return 1; }
     ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null)
     enabled=$(jq -c '[.users[] | select(.disabled != true and ((.blocked // "") == ""))]' "$reg" 2>/dev/null) || { msg "users_sync stage SYNC-05: enabled-users filter failed" >&2; return 1; }
+    # D3 (final batch, plan A): Snell has ONE psk -- it is single-user
+    # by construction. Only main's secret may ever become the psk;
+    # legacy extra users are dead entries whose links never worked.
+    # Filtering enabled to main also refuses psk rotation: disabling
+    # main removes the inbound instead of promoting a guest secret.
+    if [[ "$proto" == 'snell' ]]; then
+        enabled=$(printf '%s' "$enabled" | jq -c '[.[] | select(.name == "main")]' 2>/dev/null) || { msg "users_sync stage SYNC-05: snell enabled filter failed" >&2; return 1; }
+    fi
     bak=$(mktemp /tmp/A-Box-usync-bak.XXXXXX) || { msg "users_sync stage SYNC-06: backup temp creation failed" >&2; return 1; }
     cp -f -- "$cfg" "$bak" || { msg "users_sync stage SYNC-07: config backup copy failed" >&2; rm -f "$bak"; return 1; }
     tmpd=$(mktemp -d /tmp/A-Box-usync.XXXXXX) || { msg "users_sync stage SYNC-08: work temp creation failed" >&2; rm -f "$bak"; return 1; }
@@ -62867,7 +64191,7 @@ users_sync() {
     # snapshot reads, config rewrite) go through the JSONC-stripped
     # view, like users_adopt: raw jq on a commented config fails and
     # sync misreads the live state. Hy2 keeps the raw file (YAML).
-    if [[ "$core" == xray || "$core" == sing-box ]]; then
+    if [[ "$core" == xray || "$core" == sing-box || "$core" == shadowsocks ]]; then
         _jq_cfg=$(mktemp /tmp/A-Box-usync-json.XXXXXX) || { msg "users_sync stage SYNC-09: stripped-view temp creation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
         _jq_tmp=1
         jsonc_strip_comments "$cfg" > "$_jq_cfg" 2>/dev/null || { msg "users_sync stage SYNC-09: JSONC strip failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
@@ -62884,6 +64208,7 @@ users_sync() {
         case "$core" in
             xray) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .settings.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             sing-box) eff_ss=$(jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
+            shadowsocks) eff_ss=$(jq -r '.password // ""' "$_jq_cfg" 2>/dev/null | head -1) ;;
             hy2) : ;;
         esac
         [[ -n "$eff_ss" ]] && promote=1
@@ -62905,7 +64230,7 @@ users_sync() {
     local sb_snap='null' sb_snap_obj='' sb_will_delete=0 sb_will_rebuild=0 sb_snap_eligible=0
     if [[ "$proto" == 'shadowsocks' ]]; then
         case "$core" in xray|sing-box) sb_snap_eligible=1 ;; esac
-    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' ]]; then
+    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' || "$proto" == 'snell' ]]; then
         sb_snap_eligible=1
     fi
     if (( sb_snap_eligible == 1 )); then
@@ -63029,6 +64354,25 @@ users_sync() {
         hy2)
             users_hy2_write_users "$cfg" "$enabled" "$tmp" || { msg "users_sync stage SYNC-17: hy2 users write failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
             ;;
+        shadowsocks)
+            # Native SS2022 EIH: .password is the server key (iPSK),
+            # .users[] carry per-user keys. All-disabled flips to a
+            # random deny key with no users (never an empty/open
+            # password); re-enable rewrites from the registry.
+            local _ss_deny=''
+            if (( encount == 0 )); then
+                _ss_deny=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r')
+                [[ -n "$_ss_deny" ]] || { msg "users_sync stage SYNC-17: shadowsocks deny key generation failed" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1; }
+            fi
+            if ! jq --slurpfile users <(printf '%s' "$enabled") --rawfile ss <(printf '%s' "$eff_ss") --arg deny "$_ss_deny" '
+                if ($users[0] | length) == 0 then .password = $deny | del(.users)
+                elif $ss != "" then .password = $ss | .users = [$users[0][] | {name: .name, password: .secret}]
+                else .password = $users[0][0].secret | del(.users) end
+            ' "$_jq_cfg" > "$tmp" 2>/dev/null; then
+                msg "users_sync stage SYNC-17: shadowsocks config rewrite failed" >&2
+                rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1
+            fi
+            ;;
         *) msg "users_sync stage SYNC-18: unknown core" >&2; rm -f "$tmp" "$bak"; rm -rf "$tmpd"; (( _jq_tmp == 1 )) && { rm -f -- "$_jq_cfg" 2>/dev/null; }; return 1 ;;
     esac
     # SS promotion persistence BEFORE the commit (see U65 precedent above):
@@ -63072,6 +64416,24 @@ users_sync() {
         _cleanup_kind='hy2-deny'
         _cleanup_steps='refresh-subscription,prune-link'
         _cleanup_needed=1
+    fi
+    # D2: an ordinary xray user add/remove/disable/enable rewrites the
+    # live config but planned no cleanup above, leaving the desired
+    # file carrying the pre-edit credential set (a deleted user would
+    # be resurrected by auto-recovery). Plan a publish-desired todo
+    # whenever the committed bytes will differ from the desired file.
+    if (( _cleanup_needed == 0 )) && [[ "$core" == 'xray' ]]; then
+        local _desired_f='' _desired_sha='' _tmp_sha=''
+        _desired_f=$(_xrc_desired_config_path 2>/dev/null || true)
+        _tmp_sha=$(sha256sum -- "$tmp" 2>/dev/null | awk '{print $1}')
+        if [[ -n "$_desired_f" && -f "$_desired_f" && ! -L "$_desired_f" ]]; then
+            _desired_sha=$(sha256sum -- "$_desired_f" 2>/dev/null | awk '{print $1}')
+        fi
+        if [[ -z "$_desired_sha" || "$_desired_sha" != "$_tmp_sha" ]]; then
+            _cleanup_kind='user-removed'
+            _cleanup_steps='publish-desired'
+            _cleanup_needed=1
+        fi
     fi
     if (( _cleanup_needed == 0 )) && (( encount == 0 )) && (( sb_will_delete == 0 )) && _users_sync_already_gone "$core" "$tag" "$proto"; then
         if _users_sync_removal_cleanup_needed "$core" "$tag" "$proto"; then
@@ -63313,6 +64675,14 @@ _users_live_inbound_exists() {
         [[ -s "$_cfg" ]] || return 2
         return 0
     fi
+    if [[ "$_core" == shadowsocks ]]; then
+        _cfg="${ABOX_SS_CFG:-/etc/shadowsocks/config.json}"
+        [[ -L "$_cfg" ]] && return 2
+        [[ -e "$_cfg" ]] || return 1
+        [[ -f "$_cfg" && -s "$_cfg" ]] || return 2
+        jq -e '.server_port != null and (.password // "") != ""' "$_cfg" >/dev/null 2>&1 || return 2
+        return 0
+    fi
     _cfg=$(users_cfg_of "$_core" 2>/dev/null || echo '')
     [[ -n "$_cfg" ]] || return 2
     [[ -L "$_cfg" ]] && return 2
@@ -63357,6 +64727,9 @@ users_link() {
     [[ -n "$user" && "$user" != 'null' ]] || return 1
     main=$(jq -c '.users[] | select(.name == "main")' "$reg" 2>/dev/null)
     proto=$(jq -r '.protocol // ""' "$reg" 2>/dev/null)
+    # D3: Snell non-main links are dead by construction (one psk);
+    # refuse to mint them so menus and exports cannot serve them.
+    if [[ "$proto" == 'snell' && "$name" != 'main' ]]; then return 1; fi
     # R41b-M2: keep trailing newlines (same sentinel idiom as
     # users_sync): plain command substitution strips them, so a
     # secret "p\n" became "p" in the link while the server config
@@ -63384,7 +64757,16 @@ users_link() {
         if [[ "$_live_rc" == 1 ]]; then return 1; fi
     fi
     # Combo inbounds (either core) build from .env + live config values.
-    if [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; then
+    # S1 F1/F3/F4: native SS (shadowsocks/ss) and the ShadowTLS inner
+    # registry (sing-box/shadowtls-ss) have no standalone .link file of
+    # their own stem, so the registered-link path below always failed
+    # and subscription export skipped them (zero-link export cleared
+    # the old subscription). Build both from the live config instead,
+    # like the combo tags; ShadowTLS then also carries the CURRENT
+    # handshake SNI, never the stale standalone link's.
+    if { [[ "$tag" == 'vision' || "$tag" == 'xhttp' || "$tag" == 'vision-enc' || "$tag" == 'xhttp-enc' || "$tag" == 'ss' || "$tag" == 'hy2' ]] && [[ "$core" == 'xray' || "$core" == 'sing-box' ]]; } \
+        || [[ "$core" == 'shadowsocks' && "$tag" == 'ss' ]] \
+        || { [[ "$core" == 'sing-box' ]] && [[ "$tag" =~ ^shadowtls(-in-[0-9]+)?-ss$ ]]; }; then
         users_link_combo "$core" "$tag" "$name" "$secret" "$ssecret" "$proto" "$enabled_count"
         return $?
     fi
@@ -63588,14 +64970,41 @@ users_link_combo() {
                 "$(urlencode "$secret")" "$(uri_host "$ip")" "$port" "$(urlencode "${VLESS_ENC_ENCRYPTION:-}")" "$sni" "$pbk" "$sid" "$sni" "$(urlencode "$xpath")" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
 
         ss)
-            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
             local method='' eff=''
-            method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            if [[ "$core" == 'shadowsocks' ]]; then
+                # Native ssserver config is flat (no .inbounds).
+                port=$(printf '%s' "$_jq_stripped" | jq -r '.server_port // ""' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r '.method // ""' 2>/dev/null | head -1)
+            else
+                port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.port // .listen_port // "")' 2>/dev/null | head -1)
+                method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // .settings.method // "")' 2>/dev/null | head -1)
+            fi
             [[ -n "$method" ]] || method='2022-blake3-aes-128-gcm'
             if [[ -n "$ssecret" ]]; then eff="${ssecret}:${secret}"; else eff="$secret"; fi
             printf 'ss://%s:%s@%s:%s#%s-%s' \
                 "$(urlencode "$method")" "$(urlencode "$eff")" \
                 "$(uri_host "$ip")" "${port:-${SS_PORT:-8443}}" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
+        shadowtls-ss|shadowtls-in-*-ss)
+            # S1 F3: build from the live outer+inner inbounds (same
+            # encoding as rebuild_standalone_links / deploy), so a
+            # handshake SNI changed after deploy is reflected at once
+            # instead of serving the stale standalone link.
+            local _st_outer='shadowtls-in' _st_pass='' _st_sni='' _st_method='' _st_eff='' _st_ub='' _st_pb='' _st_json=''
+            [[ "$tag" == 'shadowtls-ss' ]] || _st_outer="${tag%-ss}"
+            port=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.listen_port // "")' 2>/dev/null | head -1)
+            _st_pass=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.users[0].password // "")' 2>/dev/null | head -1)
+            _st_sni=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$_st_outer" '.inbounds[]? | select(.tag == $t) | (.handshake.server // "")' 2>/dev/null | head -1)
+            _st_method=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | (.method // "")' 2>/dev/null | head -1)
+            [[ "$port" =~ ^[0-9]+$ && -n "$_st_pass" && -n "$_st_sni" ]] || return 1
+            [[ -n "$_st_method" ]] || _st_method='2022-blake3-aes-128-gcm'
+            if [[ -n "$ssecret" ]]; then _st_eff="${ssecret}:${secret}"; else _st_eff="$secret"; fi
+            _st_ub=$(set -o pipefail; printf '%s' "${_st_method}:${_st_eff}@$(uri_host "$ip"):${port}" | base64 | tr -d '\n\r') || _st_ub=''
+            _st_json=$(jq -cn --arg h "$_st_sni" --rawfile p <(printf '%s' "$_st_pass") '{version:"3", host:$h, password:$p}' 2>/dev/null) || _st_json=''
+            if [[ -n "$_st_json" ]]; then
+                _st_pb=$(set -o pipefail; printf '%s' "$_st_json" | base64 | tr -d '\n\r') || _st_pb=''
+            fi
+            [[ -n "$_st_ub" && -n "$_st_pb" ]] || return 1
+            printf 'ss://%s?shadow-tls=%s#%s-%s' "$_st_ub" "$_st_pb" "$(urlencode "$tag")" "$(urlencode "$name")" ;;
         hy2)
             local obfs='' obfs_type='' sni='' cert_path='' acme_domain='' insecure=1 q='' pin='' _hy2_ep='' _hy2_qp='' _hy2_host=''
             obfs=$(printf '%s' "$_jq_stripped" | jq -r --arg t "$tag" '.inbounds[]? | select(.tag == $t) | .obfs.password // ""' 2>/dev/null | head -1)
@@ -63714,6 +65123,24 @@ users_link_combo() {
 # S2-NEW-03 follow-up: also called after a committed registry change
 # (users_apply_reg) and on a manual menu-12 reprint (view_config,
 # CALLER != deploy); the "after_deploy" name is historical.
+# F_IP derivation for rebuild_standalone_links callers outside
+# view_config (see refresh_subscription_after_deploy for the chain
+# rationale). Prints the bracketed-or-empty F_IP.
+_standalone_rebuild_fip() {
+    local _fip="${LINK_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip="${GLOBAL_PUBLIC_IP:-}"
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    if [[ -z "$_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        _fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
+    fi
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ -n "$_fip" ]] || _fip=$(read_cached_public_ip 2>/dev/null || true)
+    [[ "$_fip" == 'N/A' ]] && _fip=''
+    [[ "$_fip" =~ : ]] && _fip="[$_fip]"
+    printf '%s' "$_fip"
+}
+
 refresh_subscription_after_deploy() {
     local _n
     # S2-NEW-12: the deploy-time export used to run before any
@@ -63740,23 +65167,8 @@ refresh_subscription_after_deploy() {
     # here: it clears every deploy variable on entry and wipes them
     # again on any validation failure), then the public-IP cache.
     # 'N/A' is treated as empty, like the view_config gate.
-    local _s2n12_fip="${LINK_IP:-}"
-    # 06a1-M3: normalize 'N/A' to empty at EACH step, not only at
-    # the end of the chain. 'N/A' is non-empty, so it used to block
-    # every later fallback (GLOBAL_PUBLIC_IP, .env, cache) and the
-    # final F_IP came out empty, even though the comment calls
-    # 'N/A' empty "like the view_config gate".
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip="${GLOBAL_PUBLIC_IP:-}"
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    if [[ -z "$_s2n12_fip" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
-        _s2n12_fip=$(sed -n 's/^LINK_IP="\([^"]*\)"$/\1/p' "${ABOX_ENV}" 2>/dev/null | head -1)
-    fi
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ -n "$_s2n12_fip" ]] || _s2n12_fip=$(read_cached_public_ip 2>/dev/null || true)
-    [[ "$_s2n12_fip" == 'N/A' ]] && _s2n12_fip=''
-    [[ "$_s2n12_fip" =~ : ]] && _s2n12_fip="[$_s2n12_fip]"
-    local F_IP="$_s2n12_fip"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
     rebuild_standalone_links || true
     _n=$(users_export_all || true)
     if [[ -n "$_n" ]]; then
@@ -63771,6 +65183,24 @@ refresh_subscription_after_deploy() {
 # file formats the legacy exporter produced.
 users_export_all() {
     local dir='' out='' count=0 reg='' core='' tag='' failed=0 skipped=0 seen=0
+    # S1 F3: a direct export (toolbox 14 E) used to read standalone
+    # .link files as-is; a handshake SNI changed after deploy left
+    # shadowtls.link stale and clients failed. Rebuild from the live
+    # configs first (best-effort, same as the deploy-time refresh).
+    # Capture export dirs BEFORE the rebuild: rebuild paths load
+    # .env, which clears SUBSCRIBE_DIR/ABOX_USERS_DIR shell vars, and
+    # the export would then fall back to the live tree.
+    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
+    local _users_dir="${ABOX_USERS_DIR:-$USERS_DIR}"
+    local F_IP=''
+    F_IP=$(_standalone_rebuild_fip)
+    # Only when the link dir already exists: with no standalone links
+    # there is nothing stale to refresh, and export must not create
+    # live state (self-test O6 exports against a fixture registry
+    # while ABOX_DIR still points at the live tree).
+    if [[ -d "${ABOX_DIR:-/etc/ddr}/standalone-links.d" ]]; then
+        rebuild_standalone_links || true
+    fi
     # ENC registries (vision-enc/xhttp-enc) are deliberately retained
     # while VLESS_ENC is disabled, so re-enable restores the same
     # users/links; their inbound is gone by design and users_link
@@ -63791,12 +65221,11 @@ users_export_all() {
     if [[ -z "$_enc_flag" && -f "${ABOX_ENV:-/etc/ddr/.env}" ]] && declare -F _xrc_env_port_value >/dev/null 2>&1; then
         _enc_flag=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" VLESS_ENC 2>/dev/null || true)
     fi
-    dir="${SUBSCRIBE_DIR:-/etc/ddr/subscribe}"
     mkdir -p "$dir" 2>/dev/null || return 1
     chmod 700 "$dir" 2>/dev/null || true
     local tmp=''
     tmp=$(umask 077; mktemp "$dir/.uri-list.XXXXXX") || return 1
-    for reg in "${ABOX_USERS_DIR:-$USERS_DIR}"/*.json; do
+    for reg in "$_users_dir"/*.json; do
         [[ -f "$reg" ]] || continue
         seen=1
         core=$(jq -r '.core // ""' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: core unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
@@ -63807,6 +65236,11 @@ users_export_all() {
         fi
         local uname='' link='' ulist=''
         ulist=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: users unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
+        # D3: Snell exports main only (single psk); legacy extra users
+        # are not counted as skipped -- they were never exportable.
+        if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+            ulist=$(printf '%s\n' "$ulist" | grep -Fx 'main' || true)
+        fi
         while IFS= read -r uname; do
             [[ -n "$uname" ]] || continue
             link=$(users_link "$core" "$tag" "$uname" 2>/dev/null) || { msg "${YELLOW}[!] Skipped user ${uname} (${core}/${tag}): link build failed.${NC}" >&2; skipped=$((skipped + 1)); continue; }
@@ -64061,6 +65495,10 @@ users_apply_reg() {
     # (a fresh deploy + add-user otherwise leaves 0-byte files).
     # Best-effort (helper warns on failure): the user change already
     # committed, so an export failure must not fail the apply.
+    # D2: SNI rotation rewrote the live config; republish xray desired.
+    if [[ "$core" == 'xray' ]]; then
+        _xrc_publish_desired_best_effort "$cfg" || true
+    fi
     refresh_subscription_after_deploy || true
     return 0
 }
@@ -64116,6 +65554,9 @@ users_inbound_menu() {
         if [[ "$core" == 'sing-box' || "$core" == 'hy2' ]]; then
             msg "${YELLOW}$(tr_msg mu_note_sb)${NC}"
         fi
+        if [[ "$proto" == 'snell' ]]; then
+            msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"
+        fi
         msg "--------------------------------------------------------------------------------"
         local line='' name='' dis='' blk='' qu='' exp='' win='' used=''
         local idx=0
@@ -64163,6 +65604,7 @@ users_inbound_menu() {
         now=$(date +%s)
         case "$c" in
             1)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 read -r -p "$(tr_msg mu_name_prompt)" nm || continue
                 users_valid_name "$nm" || { msg "${RED}$(tr_msg mu_name_bad)${NC}"; pause_return; continue; }
                 jq -e --arg n "$nm" '.users[] | select(.name == $n)' "$reg" >/dev/null 2>&1 && { msg "${RED}$(tr_msg mu_name_dup)${NC}"; pause_return; continue; }
@@ -64207,6 +65649,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_deleted): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_del_fail)${NC}"; fi
                 pause_return ;;
             3)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local gb=''
@@ -64227,6 +65670,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_quota_set): ${nm} = ${gb} GB${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             4)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local days=''
@@ -64241,6 +65685,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_expiry_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             5)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local w=''
@@ -64257,6 +65702,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_win_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             6)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local per=''
@@ -64273,11 +65719,15 @@ users_inbound_menu() {
                 pause_return ;;
             8)
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
+                if [[ "$proto" == 'snell' && "$nm" == 'main' ]] && [[ "$(printf '%s' "$old" | jq -r '.users[] | select(.name == "main") | .disabled // false' 2>/dev/null)" != 'true' ]]; then
+                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                fi
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '
                     .users |= map(if .name == $n then .disabled = (.disabled != true) | (if .disabled == false then .blocked = "" else . end) else . end)') || continue
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_toggled): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_op_fail)${NC}"; fi
                 pause_return ;;
             9)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 confirm_yes_no "$(tr_msg mu_reimport_confirm) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 local re_old='' re_new='' re_tmp=''
                 re_old=$(cat "$reg" 2>/dev/null) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
@@ -64726,6 +66176,14 @@ users_guard_eval() {
             _users_sync_complete_cleanup "$core" "$tag" >/dev/null 2>&1 || true
         fi
     fi
+    # D2: retry a generic desired-publish todo (file-only, no restart).
+    if [[ "$core" == 'xray' ]]; then
+        local _generic_pending=''
+        _generic_pending=$(_xrc_desired_publish_pending_path 2>/dev/null || true)
+        if [[ -n "$_generic_pending" && -f "$_generic_pending" && ! -L "$_generic_pending" ]]; then
+            _xrc_publish_desired_best_effort >/dev/null 2>&1 || true
+        fi
+    fi
     local old_json='' updated=''
     # Retry a previously failed config sync: its registry transition
     # was already committed, so no new transition would ever re-fire
@@ -64743,6 +66201,12 @@ users_guard_eval() {
                 return 0
             fi
         fi
+    fi
+    # D3: Snell is single-user; per-user quota/expiry/window
+    # enforcement does not apply (menu gates setting them, and a
+    # legacy value must not block main and drop the only psk inbound).
+    if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+        return 0
     fi
     old_json=$(jq -c . "$reg" 2>/dev/null) || return 0
     [[ -n "$old_json" ]] || return 0
@@ -72928,8 +74392,20 @@ reality_e2e_probe() {
             # --noproxy '' plus cleared proxy/NO_PROXY env remove the
             # environment bypass. The request must go through the
             # temporary client or not at all.
-            _code=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u no_proxy curl -q -sS -o /dev/null -w '%{http_code}' --noproxy '' --connect-timeout 5 --max-time 8 \
-                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000')
+            # D6: record time_total alongside the status code. A
+            # verified-but-slow first connection (>2s) is the sniffing
+            # stall signature; warn without changing the classification.
+            local _probe_out='' _time_total=''
+            _probe_out=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u no_proxy curl -q -sS -o /dev/null -w '%{http_code} %{time_total}' --noproxy '' --connect-timeout 5 --max-time 8 \
+                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000 0')
+            _code="${_probe_out%% *}"; _time_total="${_probe_out##* }"
+            [[ "$_code" =~ ^[0-9]{3}$ ]] || _code='000'
+            if [[ "$_time_total" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+                ABOX_RV_PROBE_TIME_TOTAL="$_time_total"
+                if awk -v t="$_time_total" 'BEGIN { exit !(t > 2) }'; then
+                    msg "${YELLOW}[!] $(tprintf reality_probe_slow "$_time_total")${NC}" >&2
+                fi
+            fi
             _class=$(reality_probe_classify "$_log" "$_code")
             [[ "$_class" == 'network' ]] || break
         done
@@ -76134,7 +77610,7 @@ managed_service_state_value() {
 capture_managed_service_state() {
     local out="$1" srv _owns_rc=0
     : > "$out" || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # Audit 20261203 BKR-01: abox_owns_service is three-state
         # (0 owned / 1 not owned / >=2 query error, e.g. grep rc 2
         # on an unreadable unit file). The old `|| continue`
@@ -76197,7 +77673,7 @@ _apply_managed_service_state_file() {
         IFS='|' read -r srv active enabled extra <<< "$line"
         [[ -z "${extra:-}" ]] || return 1
         case "$srv" in
-            xray|sing-box|hysteria|xray-latest) ;;
+            xray|sing-box|hysteria|shadowsocks|xray-latest) ;;
             *) return 1 ;;
         esac
         [[ "$active" =~ ^[01]$ && "$enabled" =~ ^(enabled|enabled-runtime|indirect|disabled)$ ]] || return 1
@@ -77483,7 +78959,7 @@ def allowed(n):
  if n.startswith(prefix):
   rel=n[len(prefix):]
   if '/' in rel or not rel: return False
-  exact={'.env','.firewall-native.rules','.lang','.desired_state','.traffic-block-state','.A-Box-owner','.public_ip.cache','.backup-hmac.key','.runtime.lock','.managed-core-files.tsv','.hy2-hop-history.tsv','.ip-pref','.dns-state','.timezone-state','.fast-mode','.mirror-prefer','.extra-uuids','A-Box.sh','socket_probe.sh','geo_update.sh','traffic_monitor.sh','firewall_restore.sh','iptables.v4','iptables.v6','A-Box-sni-full.tsv','A-Box-sni-mini.tsv'}
+  exact={'.env','.firewall-native.rules','.lang','.desired_state','.traffic-pair-state','.traffic-block-state','.A-Box-owner','.public_ip.cache','.backup-hmac.key','.runtime.lock','.managed-core-files.tsv','.hy2-hop-history.tsv','.ip-pref','.dns-state','.timezone-state','.fast-mode','.mirror-prefer','.extra-uuids','A-Box.sh','socket_probe.sh','geo_update.sh','traffic_monitor.sh','firewall_restore.sh','iptables.v4','iptables.v6','A-Box-sni-full.tsv','A-Box-sni-mini.tsv'}
   return rel in exact or rel.startswith('.deps.v')
  return any(n==x or n.startswith(x+'/') for x in allowed_prefixes if x!='root/etc/ddr')
 try: tf=tarfile.open(fn,'r:gz')
@@ -77787,6 +79263,7 @@ MAX_MEMBERS=10000
 MAX_FILE=512*1024*1024
 MAX_TOTAL=1024*1024*1024
 SB_DIR='root/etc/sing-box'
+SS_DIR='root/etc/shadowsocks'
 HY_DIR='root/etc/hysteria'
 HY_ACME=HY_DIR + '/acme'
 XRAY_DIR='root/usr/local/etc/xray'
@@ -77796,6 +79273,7 @@ XL_DIR='root/etc/ddr/xray-latest'
 # config, under $ABOX_DIR (REQ_ROOT), not under the xray config dir.
 DDR_XRAY_DESIRED=REQ_ROOT + '/.xray-desired-config.json'
 sb_gid=None
+ss_gid=None
 hy_uid=None
 hy_gid=None
 xray_gid=None
@@ -77824,6 +79302,7 @@ for m in tf:
     # The sticky bit is validated per-branch (ACME dir allows 0o770/0o1770).
     if mode & 0o6000 or mode & 0o002: raise SystemExit(1)
     in_sb = n == SB_DIR or n.startswith(SB_DIR + '/')
+    in_ss = n == SS_DIR or n.startswith(SS_DIR + '/')
     in_hy = n == HY_DIR or n.startswith(HY_DIR + '/')
     in_hy_acme = n == HY_ACME or n.startswith(HY_ACME + '/')
     in_xray = n == XRAY_DIR or n.startswith(XRAY_DIR + '/')
@@ -77873,6 +79352,20 @@ for m in tf:
             if sb_gid is None: sb_gid=m.gid
             elif m.gid != sb_gid: raise SystemExit(1)
         if n == SB_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
+    elif in_ss:
+        # Native shadowsocks-rust config tree mirrors the sing-box
+        # shape (dir root:abox-shadowsocks 0750, config group-readable).
+        if m.uid != 0: raise SystemExit(1)
+        if m.gid == 0:
+            if m.isdir():
+                if mode & 0o022: raise SystemExit(1)
+            else:
+                if mode & 0o077: raise SystemExit(1)
+        else:
+            if mode & 0o020: raise SystemExit(1)
+            if ss_gid is None: ss_gid=m.gid
+            elif m.gid != ss_gid: raise SystemExit(1)
+        if n == SS_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
     elif in_hy_acme:
         # Hysteria ACME state is runtime-owned to allow non-root renewal. The
         # source UID/GID are portable metadata, but must remain internally
@@ -77983,6 +79476,10 @@ backup_root_contains_service() {
             /usr/local/bin/hysteria /etc/hysteria
             /etc/systemd/system/hysteria.service /etc/init.d/hysteria /etc/conf.d/hysteria
         ) ;;
+        shadowsocks) paths=(
+            /usr/local/bin/ssserver /etc/shadowsocks
+            /etc/systemd/system/shadowsocks.service /etc/init.d/shadowsocks /etc/conf.d/shadowsocks
+        ) ;;
         xray-latest) paths=(
             /usr/local/bin/xray-latest /etc/ddr/xray-latest
             /etc/systemd/system/xray-latest.service /etc/init.d/xray-latest /etc/conf.d/xray-latest
@@ -78015,7 +79512,7 @@ validate_backup_core_init_compatibility() {
     local root="$1" srv backup_init current_init contains_rc
     current_init=$(effective_init_system) || return 1
     [[ "$current_init" == systemd || "$current_init" == openrc ]] || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv"
         contains_rc=$?
         case "$contains_rc" in
@@ -78109,7 +79606,7 @@ validate_managed_paths_file() {
     # their manifest. It is only tolerated here for validation of old
     # backups; it is never installed, managed, or restored.
     allowed_paths+=$'\n/usr/local/bin/sb'
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # G8-4 follow-up: on a host with no recognisable init system the
         # plain enumeration fails closed, which must not break offline
         # validation (backup/restore/convert on an Alpine container or
@@ -78134,7 +79631,7 @@ validate_services_state_file() {
     awk -F'|' '
       NF==0 {next}
       {n++}
-      NF!=3 || $1 !~ /^(xray|sing-box|hysteria|xray-latest)$/ || $2 !~ /^[01]$/ || $3 !~ /^(enabled|enabled-runtime|indirect|disabled)$/ {bad=1; exit}
+      NF!=3 || $1 !~ /^(xray|sing-box|hysteria|shadowsocks|xray-latest)$/ || $2 !~ /^[01]$/ || $3 !~ /^(enabled|enabled-runtime|indirect|disabled)$/ {bad=1; exit}
       seen[$1]++ {bad=1; exit}
       # R1-06c: a zero-row file is not a valid state file: without a
       # row count the empty input exited 0 (bad never set), so a
@@ -78198,7 +79695,7 @@ validate_extracted_backup_content() {
     # capture lost rows and the strict R1-06c rejection still applies.
     # Non-empty files are always strictly validated, as before.
     if [[ -f "$work/meta/services.state" && ! -L "$work/meta/services.state" && ! -s "$work/meta/services.state" ]]; then
-        for srv in xray sing-box hysteria xray-latest; do
+        for srv in xray sing-box hysteria shadowsocks xray-latest; do
             backup_root_contains_service "$root" "$srv" || continue
             backup_root_service_is_config_only "$root" "$srv" || return 1
         done
@@ -78232,7 +79729,7 @@ validate_extracted_backup_content() {
         _run_sha=$(sha256sum -- "$root$ABOX_DIR/user-guard-runner.sh" 2>/dev/null | awk '{print $1}')
         [[ "${_run_sha,,}" == "${_rec_sha,,}" ]] || return 1
     fi
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv" || continue
         if backup_root_service_is_config_only "$root" "$srv"; then
             # A-04: Config-only backup must NOT declare service as running,
@@ -78288,7 +79785,7 @@ validate_extracted_backup_content() {
     # in the loop; the G8-4 empty-file case has no rows at all,
     # so both directions are vacuous there.)
     local _bkr_row_srv=''
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if backup_root_contains_service "$root" "$srv" && ! backup_root_service_is_config_only "$root" "$srv"; then
             grep -Eq "^${srv}\|" "$work/meta/services.state" 2>/dev/null || return 1
         fi
@@ -78311,7 +79808,7 @@ assert_restore_target_safe() {
     local root="$1" srv path c=''
     validate_extracted_backup_content "$root" || { msg "${RED}[!] Backup content ownership markers are invalid.${NC}"; return 1; }
     local conflicts=''
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         backup_root_contains_service "$root" "$srv" || continue
         conflicts=$(list_foreign_core_conflicts "$srv") || return 1
         c+="$conflicts"$'\n'
@@ -78346,7 +79843,7 @@ abox_restore_preserved_name() {
     # _hy2hop_restore_handle_history): the live ledger outlives every
     # restore, and a backup without the file must not clear it.
     case "$1" in
-        backups|diagnostics|preflight|.tz-rollback|.dns-backup|A-Box.sh|.backup-hmac.key|.runtime.lock|.runtime.lock.d|.hy2-hop-history.tsv|socket_probe.sh|geo_update.sh|traffic_monitor.sh|firewall_restore.sh|iptables.v4|iptables.v6|user-guard-runner.sh|zram.conf|zram.state|.swapfile.managed|.wallos-cf-token|wallos-caddy*|.abox-caddy-owned|wallos-images.txt|*.log) return 0 ;;
+        backups|diagnostics|preflight|.tz-rollback|.dns-backup|A-Box.sh|.backup-hmac.key|.runtime.lock|.runtime.lock.d|.hy2-hop-history.tsv|socket_probe.sh|geo_update.sh|traffic_monitor.sh|firewall_restore.sh|iptables.v4|iptables.v6|user-guard-runner.sh|zram.conf|zram.state|.swapfile.managed|.wallos-cf-token|wallos-caddy*|.abox-caddy-owned|wallos-images.txt|warp|.abox-wgcf-version|.abox-wgcf-owned|*.log) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -78374,7 +79871,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -78445,7 +79942,7 @@ _merge_retained_manifest_rows_inner() {
         _manifest_rows_valid "$live" || return 1
     fi
     rows_file=$(mktemp) || return 1
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         # SYD-B7: containment is a trichotomy (0 contained / 1 absent /
         # anything else error), mirroring regen + manual-ownership loops;
         # a non-0/1 result must fail, never silently drop retained rows.
@@ -78527,6 +80024,7 @@ stop_managed_services_for_restore() {
         stop_abox_service xray || failed=1
         stop_abox_service sing-box || failed=1
         stop_abox_service hysteria || failed=1
+        stop_abox_service shadowsocks || failed=1
         kill_managed_residual_pids xray-latest >/dev/null 2>&1 || failed=1
         (( failed == 0 ))
     else
@@ -79638,7 +81136,7 @@ regenerate_runtime_assets_after_restore() {
     if [[ -e "$ABOX_ENV" || -L "$ABOX_ENV" ]]; then
         load_abox_env "$ABOX_ENV" || return 1
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         # Audit 20261203 BKR-01: same three-state fail-closed rule
         # as capture_managed_service_state above -- a query error
         # (>=2) must fail the restore, not silently skip the
@@ -79824,7 +81322,7 @@ backup_current_config() {
     path_mode_has_no_group_other_write "$backup_dir" || { rm -rf "$work"; die 'Backup directory permissions verification failed.'; }
     local managed_paths='' core_paths=''
     managed_paths=$(managed_auxiliary_paths) || { rm -rf "$work"; die 'Managed path list creation failed.'; }
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         core_paths=$(core_family_paths "$srv") || { rm -rf "$work"; die "Core path enumeration failed: $srv"; }
         managed_paths+=$'\n'"$core_paths"
     done
@@ -79855,7 +81353,7 @@ backup_current_config() {
                 --exclude='./.shortcut-migrate' --exclude='./.shortcut.lock' \
                 --exclude='./user-guard-runner.sh' --exclude='./zram.conf' --exclude='./zram.state' \
                 --exclude='./.swapfile.managed' --exclude='./.wallos-cf-token' --exclude='./wallos-caddy*' \
-                --exclude='./.abox-caddy-owned' --exclude='./wallos-images.txt' --exclude='./*.log' \
+                --exclude='./.abox-caddy-owned' --exclude='./wallos-images.txt' --exclude='./warp' --exclude='./.abox-wgcf-version' --exclude='./.abox-wgcf-owned' --exclude='./*.log' \
                 "${backup_extra_excludes[@]}" \
                 -cpf - . | tar -C "$root$ABOX_DIR" -xpf -) || backup_failed=1
         fi
@@ -79863,7 +81361,7 @@ backup_current_config() {
     while IFS= read -r _sc_path; do
         shortcut_is_abox_managed "$_sc_path" && { __abox_backup_copy_path "$_sc_path" "$root" || backup_failed=1; }
     done < <(shortcut_primary_paths)
-    for srv in xray sing-box hysteria xray-latest; do
+    for srv in xray sing-box hysteria shadowsocks xray-latest; do
         if abox_owns_service "$srv"; then
             core_paths=$(core_family_paths "$srv") || { rm -rf "$work"; die "Core path enumeration failed during backup: $srv"; }
             while IFS= read -r path; do
@@ -80496,7 +81994,7 @@ PY_LATEST_BACKUP
     merge_retained_manifest_rows "$root" "$_manifest_snapshot"; _mrc=$?
     if [[ "$_mrc" == 1 ]]; then msg "restore gate failed: manifest-merge, rolled back (work preserved at $work; snapshot $_manifest_snapshot)" >&2; return 1; fi
     if [[ "$_mrc" != 0 ]]; then msg "restore gate failed: manifest-merge, rollback ALSO failed, live state undetermined (work preserved at $work; snapshot $_manifest_snapshot)" >&2; return 1; fi
-    for srv in xray sing-box hysteria; do restore_core_family_from_backup "$root" "$srv" || { msg "restore gate failed: restore-family (work preserved at $work)" >&2; return 1; }; done
+    for srv in xray sing-box hysteria shadowsocks; do restore_core_family_from_backup "$root" "$srv" || { msg "restore gate failed: restore-family (work preserved at $work)" >&2; return 1; }; done
     local aux_paths=''
     aux_paths=$(managed_auxiliary_paths) || { msg "restore gate failed: aux-enum (work preserved at $work)" >&2; return 1; }
     while IFS= read -r path; do
@@ -80713,7 +82211,7 @@ PY_RB_ENUM
         cp -a -- "$ABOX_CORE_OWNERSHIP" "$_manifest_snapshot" || { rm -rf "$work"; die 'Restore manifest snapshot failed; restore was not started.'; }
         chmod 600 "$_manifest_snapshot" || { rm -rf "$work"; die 'Restore manifest snapshot failed; restore was not started.'; }
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$srv" || backup_root_contains_service "$root" "$srv"; then
             targets+=" ${srv}"
         fi
@@ -80758,7 +82256,7 @@ PY_RB_ENUM
     merge_retained_manifest_rows "$root" "$_manifest_snapshot"; _mrc=$?
     if [[ "$_mrc" == 1 ]]; then die 'Restore manifest merge for preserved families failed; live manifest restored from snapshot, restore was not committed.'; fi
     if [[ "$_mrc" != 0 ]]; then die "Restore manifest merge for preserved families failed AND rollback failed; live manifest state undetermined (snapshot $_manifest_snapshot), restore was not committed."; fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         restore_core_family_from_backup "$root" "$srv" || die "Restore failed for core family: $srv"
     done
     local aux_paths=''
@@ -80805,7 +82303,7 @@ PY_RB_ENUM
     if abox_owns_service hysteria && [[ "${HY2_HOP:-}" == 'true' && "${HY2_HOP_IMPL:-none}" == 'official' ]] && ! command -v nft >/dev/null 2>&1 && [[ ! -f /usr/local/bin/abox-hy2-xtables-lock-grant || -L /usr/local/bin/abox-hy2-xtables-lock-grant ]]; then
         msg "${RED}[!] Restored Hysteria 2 port hopping is enabled but the xtables-lock grant script (/usr/local/bin/abox-hy2-xtables-lock-grant) is missing; on this host (no nft) the service user cannot open /run/xtables.lock, so hop rules will not be built. Redeploy official Hysteria 2 to restore the grant.${NC}"
     fi
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         if abox_owns_service "$srv"; then
             backup_root_contains_service "$root" "$srv"; _own_brc=$?
             if [[ "$_own_brc" == 0 ]]; then
@@ -80826,6 +82324,9 @@ PY_RB_ENUM
     # is committed, so a bad mode cannot be reported as restored.
     ensure_abox_dir_owned "$ABOX_DIR" || die 'Restored A-Box directory ownership verification failed; restore was not committed.'
     commit_deployment_transaction
+    # D2: the restored live xray config is the new desired state; a
+    # pre-restore desired file would resurrect the old topology.
+    _xrc_publish_desired_best_effort || true
     rm -rf "$work"
     report_restore_cron_status
     report_restore_fail2ban_status
@@ -80977,7 +82478,7 @@ export_diagnostic_bundle() {
 
     { uname -a 2>/dev/null; echo; cat /etc/os-release 2>/dev/null || true; echo; command -v systemctl >/dev/null 2>&1 && systemctl --version 2>/dev/null | head -n 3 || true; } > "$work/system.txt"
     { ip addr 2>/dev/null || true; echo; ip route 2>/dev/null || true; echo; ip -6 route 2>/dev/null || true; echo; ss -lntup 2>/dev/null || true; } > "$work/network.txt"
-    { show_status_report 2>/dev/null || true; echo; for c in xray sing-box hysteria; do command -v "$c" >/dev/null 2>&1 && "$c" version 2>/dev/null | head -n 5; done; } > "$work/status.txt"
+    { show_status_report 2>/dev/null || true; echo; for c in xray sing-box hysteria; do command -v "$c" >/dev/null 2>&1 && "$c" version 2>/dev/null | head -n 5; done; command -v ssserver >/dev/null 2>&1 && ssserver --version 2>/dev/null | head -n 5; } > "$work/status.txt"
     { iptables -S 2>/dev/null | grep 'A-Box' || true; echo; iptables -t nat -S 2>/dev/null | grep 'A-Box' || true; echo; ip6tables -S 2>/dev/null | grep 'A-Box' || true; echo; ip6tables -t nat -S 2>/dev/null | grep 'A-Box' || true; } > "$work/firewall.txt"
     collect_abox_cron > "$work/cron.txt" 2>/dev/null || true
     for _gf in summary.txt system.txt network.txt status.txt firewall.txt cron.txt; do
@@ -80996,7 +82497,7 @@ export_diagnostic_bundle() {
     fi
 
     if command -v journalctl >/dev/null 2>&1; then
-        for _unit in xray sing-box hysteria; do
+        for _unit in xray sing-box hysteria shadowsocks; do
             journalctl -u "$_unit" --no-pager -n 120 2>/dev/null | redact_secrets_stream > "$work/logs/${_unit}.journal.txt"
             _red_rcs=("${PIPESTATUS[@]}")
             _red_rc=${_red_rcs[1]:-1} _jrc=${_red_rcs[0]:-1}
@@ -81012,11 +82513,11 @@ export_diagnostic_bundle() {
             fi
         done
     else
-        for _unit in xray sing-box hysteria; do
+        for _unit in xray sing-box hysteria shadowsocks; do
             _diagnostic_record "$work/omissions.txt" "logs/${_unit}.journal.txt" 'absent' 'journalctl not available'
         done
     fi
-    for f in /var/log/A-Box-xray-error.log /var/log/A-Box-xray-access.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log; do
+    for f in /var/log/A-Box-xray-error.log /var/log/A-Box-xray-access.log /var/log/A-Box-singbox.log /var/log/A-Box-hysteria.log /var/log/A-Box-shadowsocks.log; do
         _rel="logs/$(basename "$f").tail.txt"
         if [[ -r "$f" ]]; then
             tail -n 200 "$f" 2>/dev/null | redact_secrets_stream > "$work/${_rel}"
@@ -85169,55 +86670,215 @@ wallos_public_urls() {
 }
 
 
-install_wallos_caddy() {
-    # R55b-M3: exact version comparison: a substring grep accepts
-    # v2.11.70 as pinned v2.11.7, and `.` in the pattern is a regex
-    # wildcard. Compare the first field of `caddy version` as a
-    # plain string.
-    if [[ -x /usr/local/bin/caddy ]] && [[ "$(/usr/local/bin/caddy version 2>/dev/null | awk '{print $1}')" == "v${WALLOS_CADDY_VERSION}" ]]; then
-        return 0
+# Resolve latest stable Caddy and print "<version> <sha256> <sha512>".
+# Acceptance requires the GitHub API asset digest, the checksums asset's
+# own API digest, and the SHA512 entry inside that checksums file to all
+# agree. Any missing/inconsistent metadata rejects the latest candidate;
+# install_wallos_caddy then uses the verified fallback floor.
+_wallos_caddy_resolve_latest() { # $1=arch
+    local _arch="${1:-}" _json='' _tag='' _ver='' _asset='' _sums_asset='' _digest='' _sums_digest='' _url='' _sums_url='' _tmp='' _sums_sha='' _sha512='' _count=''
+    case "$_arch" in amd64|arm64) ;; *) return 1 ;; esac
+    _json=$(github_api_get 'https://api.github.com/repos/caddyserver/caddy/releases/latest' 2>/dev/null) || return 1
+    jq -e 'type == "object" and .draft == false and .prerelease == false and (.tag_name | type == "string") and (.assets | type == "array")' <<< "$_json" >/dev/null 2>&1 || return 1
+    _tag=$(jq -er '.tag_name' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    _ver="${BASH_REMATCH[1]}"
+    _asset="caddy_${_ver}_linux_${_arch}.tar.gz"
+    _sums_asset="caddy_${_ver}_checksums.txt"
+    _count=$(jq -er --arg a "$_asset" --arg s "$_sums_asset" '([.assets[]? | select(.name == $a)] | length) + ([.assets[]? | select(.name == $s)] | length)' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_count" == 2 ]] || return 1
+    _digest=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _sums_digest=$(jq -er --arg name "$_sums_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _url=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .browser_download_url] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _sums_url=$(jq -er --arg name "$_sums_asset" '[.assets[]? | select(.name == $name) | .browser_download_url] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
+    _digest="${BASH_REMATCH[1],,}"
+    [[ "$_sums_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
+    _sums_digest="${BASH_REMATCH[1],,}"
+    [[ "$_url" == "https://github.com/caddyserver/caddy/releases/download/v${_ver}/${_asset}" ]] || return 1
+    [[ "$_sums_url" == "https://github.com/caddyserver/caddy/releases/download/v${_ver}/${_sums_asset}" ]] || return 1
+    _tmp=$(umask 077; mktemp /tmp/A-Box-caddy-sums.XXXXXX) || return 1
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 30 "$_sums_url" -o "$_tmp" 2>/dev/null; then
+        rm -f -- "$_tmp"; return 1
     fi
-    # R7-F15-5: refuse to overwrite a foreign caddy binary. The early
-    # return above only recognizes a same-version binary; a
-    # different-version (or non-executable, or dangling-link) foreign
-    # binary would otherwise be replaced by the pinned download and
-    # then marked A-Box-owned. Only a valid ownership marker proves
-    # the binary is ours. (A dangling link is already refused by the
-    # atomic installer, but this gate refuses before any download.)
-    if [[ -e /usr/local/bin/caddy || -L /usr/local/bin/caddy ]] && [[ ! -f /etc/ddr/.abox-caddy-owned || -L /etc/ddr/.abox-caddy-owned ]]; then
+    _sums_sha=$(sha256sum "$_tmp" 2>/dev/null | awk '{print $1}')
+    if [[ "$_sums_sha" != "$_sums_digest" ]]; then
+        rm -f -- "$_tmp"; return 1
+    fi
+    _sha512=$(awk -v f="$_asset" '{ g=$2; sub(/^\*/, "", g); if (g == f) { print tolower($1); n++ } } END { if (n != 1) exit 1 }' "$_tmp" 2>/dev/null) || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    [[ "$_sha512" =~ ^[0-9a-f]{128}$ ]] || return 1
+    printf '%s %s %s' "$_ver" "$_digest" "$_sha512"
+}
+
+_wallos_caddy_fallback() { # $1=arch -> "<version> <sha256> <sha512>"
+    case "${1:-}" in
+        amd64) printf '%s %s %s' "$WALLOS_CADDY_VERSION" "$WALLOS_CADDY_SHA256_AMD64" "$WALLOS_CADDY_SHA512_AMD64" ;;
+        arm64) printf '%s %s %s' "$WALLOS_CADDY_VERSION" "$WALLOS_CADDY_SHA256_ARM64" "$WALLOS_CADDY_SHA512_ARM64" ;;
+        *) return 1 ;;
+    esac
+}
+
+_wallos_caddy_installed_version() {
+    local _first=''
+    [[ -x "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    _first=$("$ABOX_CADDY_BIN" version 2>/dev/null | awk '{print $1; exit}')
+    [[ "$_first" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+_wallos_caddy_install_candidate() { # $1=version $2=sha256 $3=sha512 $4=arch
+    local _ver="${1:-}" _want256="${2:-}" _want512="${3:-}" _arch="${4:-}" _url='' _tmp='' _got256='' _got512='' _staged=''
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_want256" =~ ^[0-9a-f]{64}$ && "$_want512" =~ ^[0-9a-f]{128}$ ]] || return 1
+    case "$_arch" in amd64|arm64) ;; *) return 1 ;; esac
+    _url="https://github.com/caddyserver/caddy/releases/download/v${_ver}/caddy_${_ver}_linux_${_arch}.tar.gz"
+    _tmp=$(mktemp -d /tmp/A-Box-caddy.XXXXXX) || return 1
+    if ! abox_run_wait 'Caddy download' curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_tmp/caddy.tgz" "$_url"; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_download)${NC}"; return 1
+    fi
+    _got256=$(sha256sum "$_tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
+    if [[ "$_got256" != "$_want256" ]]; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+    fi
+    if command -v sha512sum >/dev/null 2>&1; then
+        _got512=$(sha512sum "$_tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
+        if [[ "$_got512" != "$_want512" ]]; then
+            rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+        fi
+    fi
+    tar -xzf "$_tmp/caddy.tgz" -C "$_tmp" caddy 2>/dev/null || { rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_unpack)${NC}"; return 1; }
+    chmod 755 "$_tmp/caddy" || { rm -rf -- "$_tmp"; return 1; }
+    _staged=$("$_tmp/caddy" version 2>/dev/null | awk '{print $1; exit}')
+    if [[ "$_staged" != "v${_ver}" ]]; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_exec)${NC}"; return 1
+    fi
+    install_binary_atomically "$_tmp/caddy" "$ABOX_CADDY_BIN" || { rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_install)${NC}"; return 1; }
+    # M4: ownership record carries "<version> <binary-sha256>" so a
+    # later run can prove the installed bytes are the ones we verified
+    # without executing them. Best-effort like the old marker touch:
+    # a failed record leaves the binary foreign-looking next time
+    # (conflict error), never silently trusted.
+    _wallos_caddy_owned_record_write "$_ver" || true
+    rm -rf -- "$_tmp"
+    return 0
+}
+
+# M4 (final batch): Caddy ownership record helpers. The record file
+# ($ABOX_CADDY_OWNED_FILE) holds "<version> <sha256-of-binary>".
+# Legacy records are empty files (marker only, no digest): owned, but
+# the bytes are unverified, so install reinstalls the verified
+# candidate instead of executing/trusting them.
+_wallos_caddy_owned_record_write() { # $1=version
+    local _sha='' _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    _sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_CADDY_OWNED_FILE")
+    mkdir -p -- "$_dir" 2>/dev/null || return 1
+    [[ ! -L "$_dir" && ! -L "$ABOX_CADDY_OWNED_FILE" ]] || return 1
+    _tmp=$(mktemp "$_dir/.abox-caddy-owned.XXXXXX" 2>/dev/null) || return 1
+    printf '%s %s\n' "$1" "$_sha" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 -- "$_tmp" 2>/dev/null || true
+    install_file_atomically "$_tmp" "$ABOX_CADDY_OWNED_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    return 0
+}
+
+# Prints "<version> <sha256>" for a well-formed record; rc 1 when the
+# record is absent, a symlink, empty (legacy marker) or malformed.
+_wallos_caddy_owned_record() {
+    local _line='' _ver='' _sha='' _extra=''
+    [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]] || return 1
+    IFS= read -r _line < "$ABOX_CADDY_OWNED_FILE" 2>/dev/null || return 1
+    read -r _ver _sha _extra <<< "$_line"
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_sha" =~ ^[0-9a-f]{64}$ && -z "$_extra" ]] || return 1
+    printf '%s %s' "$_ver" "$_sha"
+}
+
+install_wallos_caddy() {
+    local _installed='' _candidate='' _ver='' _sha256='' _sha512='' _fallback='' _fb_ver='' _fb_sha256='' _fb_sha512='' _cmp='' _owned=0
+    get_architecture
+    case "$SB_ARCH" in
+        amd64|arm64) ;;
+        *) msg "${RED}$(tprintf wl_caddy_arch "$SB_ARCH")${NC}"; return 1 ;;
+    esac
+    _fallback=$(_wallos_caddy_fallback "$SB_ARCH") || return 1
+    read -r _fb_ver _fb_sha256 _fb_sha512 <<< "$_fallback"
+    _candidate="$_fallback"
+    if _candidate=$(_wallos_caddy_resolve_latest "$SB_ARCH" 2>/dev/null); then
+        read -r _ver _sha256 _sha512 <<< "$_candidate"
+        _cmp=$(core_version_compare "$_ver" "$_fb_ver" 2>/dev/null) || _cmp=''
+        case "$_cmp" in
+            0|1) ;;
+            *) _candidate="$_fallback" ;;
+        esac
+    else
+        _candidate="$_fallback"
+    fi
+    read -r _ver _sha256 _sha512 <<< "$_candidate"
+    # M4: NEVER execute the installed binary to learn its version, and
+    # never accept a foreign binary as the Wallos front -- at any
+    # version. Ownership is proven only by the record file; the bytes
+    # are trusted only when their SHA-256 matches the record. A
+    # foreign binary (no record) is a hard conflict: not executed,
+    # not overwritten, not deleted, and the caller fails loudly so
+    # the operator resolves it (move it aside or remove it).
+    if [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]]; then
+        _owned=1
+    fi
+    if [[ -e "$ABOX_CADDY_BIN" || -L "$ABOX_CADDY_BIN" ]] && (( _owned == 0 )); then
         msg "${RED}$(tr_msg wl_caddy_external_conflict)${NC}"
         return 1
     fi
-    get_architecture
-    local want='' url='' tmp got
-    case "$SB_ARCH" in
-        amd64) want="$WALLOS_CADDY_SHA256_AMD64" ;;
-        arm64) want="$WALLOS_CADDY_SHA256_ARM64" ;;
-        *) msg "${RED}$(tprintf wl_caddy_arch "$SB_ARCH")${NC}"; return 1 ;;
-    esac
-    url="https://github.com/caddyserver/caddy/releases/download/v${WALLOS_CADDY_VERSION}/caddy_${WALLOS_CADDY_VERSION}_linux_${SB_ARCH}.tar.gz"
-    tmp=$(mktemp -d /tmp/A-Box-caddy.XXXXXX) || return 1
-    abox_run_wait 'Caddy download' curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/caddy.tgz" "$url" || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_download)${NC}"; return 1; }
-    got=$(sha256sum "$tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
-        rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+    if (( _owned == 1 )) && [[ -e "$ABOX_CADDY_BIN" || -L "$ABOX_CADDY_BIN" ]]; then
+        local _rec='' _rec_ver='' _rec_sha='' _bin_sha=''
+        if _rec=$(_wallos_caddy_owned_record 2>/dev/null) && [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]]; then
+            read -r _rec_ver _rec_sha <<< "$_rec"
+            _bin_sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+            if [[ "$_bin_sha" == "$_rec_sha" ]]; then
+                _installed="$_rec_ver"
+                _cmp=$(core_version_compare "$_installed" "$_ver" 2>/dev/null) || return 1
+                case "$_cmp" in
+                    0|1) return 0 ;;
+                    -1) ;;
+                    *) return 1 ;;
+                esac
+            else
+                # Owned path, tampered/replaced bytes: reinstall the
+                # verified candidate below, never execute these bytes.
+                msg "${YELLOW}[!] $(tr_msg wl_caddy_owned_reinstall)${NC}" >&2
+                _installed=''
+            fi
+        else
+            # Legacy empty marker or symlink binary: owned path but
+            # unverified bytes. Reinstall the verified candidate; a
+            # symlink is removed first so the atomic install cannot
+            # follow it (the path is ours by record).
+            msg "${YELLOW}[!] $(tr_msg wl_caddy_owned_reinstall)${NC}" >&2
+            if [[ -L "$ABOX_CADDY_BIN" ]]; then
+                rm -f -- "$ABOX_CADDY_BIN" || return 1
+            fi
+            _installed=''
+        fi
     fi
-    tar -xzf "$tmp/caddy.tgz" -C "$tmp" caddy 2>/dev/null || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_unpack)${NC}"; return 1; }
-    chmod 755 "$tmp/caddy" || { rm -rf "$tmp"; return 1; }
-    "$tmp/caddy" version >/dev/null 2>&1 || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_exec)${NC}"; return 1; }
-    install_binary_atomically "$tmp/caddy" /usr/local/bin/caddy || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_install)${NC}"; return 1; }
-    # S-UNINSTALL-01 (cf. R7C9-01 for cloudflared): record A-Box
-    # ownership so uninstall can tell an A-Box-installed binary from
-    # a foreign same-version one that install_wallos_caddy
-    # early-returned on. Best-effort: if the marker cannot be written,
-    # uninstall conservatively keeps the binary instead of deleting a
-    # possibly foreign one. The early return above deliberately
-    # writes no marker.
-    # R7-F15-5: the refusal gate above (before the download) already
-    # rejects a foreign binary, so this marker is only ever written
-    # for a binary this function installed.
-    touch /etc/ddr/.abox-caddy-owned 2>/dev/null || true
-    rm -rf "$tmp"
+    if _wallos_caddy_install_candidate "$_ver" "$_sha256" "$_sha512" "$SB_ARCH"; then
+        return 0
+    fi
+    # Latest failed after verification/staging: fall back to the floor
+    # only when that is not a downgrade of the installed owned binary.
+    if [[ "$_ver" == "$_fb_ver" ]]; then
+        return 1
+    fi
+    if [[ -n "$_installed" ]]; then
+        _cmp=$(core_version_compare "$_installed" "$_fb_ver" 2>/dev/null) || return 1
+        case "$_cmp" in
+            0|1) return 0 ;;
+            -1) ;;
+            *) return 1 ;;
+        esac
+    fi
+    _wallos_caddy_install_candidate "$_fb_ver" "$_fb_sha256" "$_fb_sha512" "$SB_ARCH"
 }
 
 wallos_https_write_unit() {
@@ -91175,8 +92836,10 @@ wallos_menu() {
     done
 }
 other_protocols_menu() {
-    # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
+    # Other protocols submenu (main menu 18): standalone deployments
+    # (Trojan-Reality, TUIC, AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6,
+    # VLESS-XHTTP-Reality, Shadowsocks-2022 native) that used to live in
+    # the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -91192,6 +92855,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -91204,6 +92868,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -91216,6 +92881,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -91228,6 +92894,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -91240,6 +92907,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -91252,11 +92920,12 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt _xhttp_choice _xhttp_needs_pause
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-9]: ' ;; ru) select_prompt='Выберите [0–9]: ' ;; fa) select_prompt='انتخاب [۰ تا ۹]: ' ;; ja) select_prompt='選択してください [0-9]: ' ;; zh-tw) select_prompt='請選擇 [0-9]：' ;; *) select_prompt='请选择 [0-9]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -91295,6 +92964,7 @@ other_protocols_menu() {
            esac
            done
            if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
+        9) deploy_native_ss_standalone; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -91599,6 +93269,9 @@ _ss_live_server_key_matches() {
                   elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__")
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
             ;;
+        shadowsocks)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__") else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
+            ;;
         *) return 0 ;;
     esac
     case "$probe" in
@@ -91633,6 +93306,9 @@ _ss_live_clients_form() {
                   elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__"
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
             ;;
+        shadowsocks)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__" else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
         *) return 2 ;;
     esac
     case "$probe" in
@@ -91663,6 +93339,9 @@ _ss_live_client_key() {
                 [.inbounds[]? | select(.tag == $t)][0].users[]?
                 | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
             ;;
+        shadowsocks)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg n "$name" '.users[]? | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
         *) return 2 ;;
     esac
     [[ -n "$key" ]] || return 1
@@ -91687,8 +93366,10 @@ ss_effective_password() {
     local want="${1:-}" core='' reg='' ssecret='' main_secret='' main_name='' _live_key='' _lrc=0 _main_pair=''
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     if [[ -f "$reg" && ! -L "$reg" ]]; then
         ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null || true)
@@ -91778,8 +93459,10 @@ ss_effective_password_for_user() {
     [[ -n "$name" ]] || return 1
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     [[ -f "$reg" && ! -L "$reg" ]] || return 1
     secret=$(jq -r --arg n "$name" '.users[] | select(.name == $n and .disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)
@@ -92817,7 +94500,8 @@ _xhttp_plain_live_port() {
 # one can serve it.
 _ss_node_publishable() {
     local _core='' _rc=0 _reg='' _enabled=0 _cfg=''
-    case "${CORE:-}" in sing-box|singbox) _core='sing-box' ;; *) _core='xray' ;; esac
+    case "${CORE:-}" in sing-box|singbox) _core='sing-box' ;; shadowsocks) _core='shadowsocks' ;; *) _core='xray' ;; esac
+    if [[ "$(ss_impl_effective)" == 'native' ]]; then _core='shadowsocks'; fi
     # L6 regression guard (self-test 2026-11-27): a MISSING live config
     # file is not a deleted inbound -- the core is simply not deployed
     # (yet), e.g. a fresh deploy or the self-test's synthetic env
@@ -92859,8 +94543,9 @@ _ss_node_publishable() {
 # at least one usable user, 1 it exists but has no usable user, 2 it
 # is absent/unreadable (a pure .env-driven context).
 _hy2_other_impl_users() {
-    local _cfg='' _users='' _stripped='' _read_rc=0 _jq_rc=0 _hy2_inbounds=0 _hy2_users=0 _hy2_port=''
-    case "${CORE:-}" in
+    local _cfg='' _users='' _stripped='' _read_rc=0 _jq_rc=0 _hy2_inbounds=0 _hy2_users=0 _hy2_port='' _eff_core="${CORE:-}"
+    if [[ "$(hy2_impl_effective)" == 'native' ]]; then _eff_core='hysteria'; fi
+    case "$_eff_core" in
         sing-box|singbox)
             _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
             [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 2
@@ -92922,8 +94607,9 @@ _hy2_node_publishable() {
     # the all-skipped path then replaced a valid stale subscription
     # with an empty render); only a config that parses and yields no
     # usable credential refuses.
-    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0 _read_rc=0 _jq_rc=0 _hy2_port=''
-    case "${CORE:-}" in
+    local _cfg='' _users='' _rc=0 _stripped='' _other_rc=0 _read_rc=0 _jq_rc=0 _hy2_port='' _eff_core="${CORE:-}"
+    if [[ "$(hy2_impl_effective)" == 'native' ]]; then _eff_core='hysteria'; fi
+    case "$_eff_core" in
         sing-box|singbox)
             _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
             if [[ ! -f "$_cfg" || -L "$_cfg" ]]; then
@@ -93003,14 +94689,14 @@ write_clash_yaml() {
     fi
     [[ -n "${HY2_DOMAIN:-}" ]] && S_IP="${HY2_DOMAIN:-}"
     clash_hop_port="${HY2_BASE_PORT:-443}"
-    if [[ "${CORE:-}" != singbox && "${HY2_HOP:-}" == true ]]; then
+    if [[ ( "${CORE:-}" != singbox || "$(hy2_impl_effective)" == 'native' ) && "${HY2_HOP:-}" == true ]]; then
         if [[ "${HY2_RANGE_START:-}" =~ ^[0-9]+$ ]]; then
             clash_hop_port="${HY2_RANGE_START:-}"
         elif [[ "${HY2_CLASH_PORTS:-}" =~ ^([0-9]+)(-|$) ]]; then
             clash_hop_port="${BASH_REMATCH[1]}"
         fi
     fi
-    [[ -n "${HY2_DOMAIN:-}" && "${CORE:-}" != 'singbox' ]] && hy2_name='Hy2'
+    [[ -n "${HY2_DOMAIN:-}" && ( "${CORE:-}" != 'singbox' || "$(hy2_impl_effective)" == 'native' ) ]] && hy2_name='Hy2'
     ensure_abox_dir_owned "$ABOX_DIR" || return 1
     command -v python3 >/dev/null 2>&1 || return 1
     base_real=$(python3 -I - "$ABOX_DIR" <<'PY_CLASH_REALPATH'
@@ -93114,7 +94800,7 @@ PY_CLASH_REALPATH
     # to check, and must not disappear because of this gate.
     local hy2_pin_colon hy2_fp_yaml hy2_yaml_emit=false
     local _hy2_sb_live=1 _hy2_sb_state=0
-    if [[ "${CORE:-}" == 'singbox' && ( "${MODE:-}" == *'HY2'* || "${MODE:-}" == *'ALL'* ) ]]; then
+    if [[ "${CORE:-}" == 'singbox' && "$(hy2_impl_effective)" != 'native' && ( "${MODE:-}" == *'HY2'* || "${MODE:-}" == *'ALL'* ) ]]; then
         _singbox_hy2_inbound_state; _hy2_sb_state=$?
         if (( _hy2_sb_state != 0 )); then
             _hy2_sb_live=0
@@ -93142,7 +94828,7 @@ PY_CLASH_REALPATH
         hy2_fp_yaml=''
     fi
     if [[ "${MODE:-}" == *'HY2'* || "${MODE:-}" == *'ALL'* ]]; then
-        if [[ -n "${HY2_DOMAIN:-}" && "${CORE:-}" != 'singbox' ]]; then
+        if [[ -n "${HY2_DOMAIN:-}" && ( "${CORE:-}" != 'singbox' || "$(hy2_impl_effective)" == 'native' ) ]]; then
             hy2_yaml_emit=true
         elif [[ -n "$hy2_fp_yaml" ]]; then
             hy2_yaml_emit=true
@@ -93275,6 +94961,8 @@ PY_CLASH_REALPATH
     local _hy2_users_json='' _ss_users_json=''
     local _hy2_multi=0 _ss_multi=0 _hy2_count=0 _ss_count=0
     if [[ "${CORE:-}" == 'singbox' ]]; then _hy2_core='sing-box'; _hy2_tag='hy2'; _ss_core='sing-box'; fi
+    if [[ "$(hy2_impl_effective)" == 'native' ]]; then _hy2_core='hy2'; _hy2_tag='hy2-official'; fi
+    if [[ "$(ss_impl_effective)" == 'native' ]]; then _ss_core='shadowsocks'; fi
     _hy2_reg=$(users_reg_file "$_hy2_core" "$_hy2_tag")
     _ss_reg=$(users_reg_file "$_ss_core" 'ss')
     # G10a CL-18: only open the Hy2 registry when this export can
@@ -93425,7 +95113,7 @@ EOF_CLASH
                     }
                     _hy2_emit=1
                     _hy2_emit_names+=("$hy2_name")
-                    if [[ -n "${HY2_DOMAIN:-}" && "${CORE:-}" != 'singbox' ]]; then
+                    if [[ -n "${HY2_DOMAIN:-}" && ( "${CORE:-}" != 'singbox' || "$(hy2_impl_effective)" == 'native' ) ]]; then
                         if [[ "${HY2_HOP:-}" == 'true' ]]; then
                             cat <<EOF_CLASH
   - name: "$hy2_name"
@@ -93988,13 +95676,13 @@ hy2_standalone_url() {
     _pe=$(urlencode "$_pin")
     # SYD-B4 A3 (same rule as view_config): a pin branch with no usable
     # pin refuses this link only.
-    if [[ -z "$_pe" ]] && [[ -z "${HY2_DOMAIN:-}" || "${CORE:-}" == 'singbox' ]]; then return 1; fi
+    if [[ -z "$_pe" ]] && [[ -z "${HY2_DOMAIN:-}" || ( "${CORE:-}" == 'singbox' && "$(hy2_impl_effective)" != 'native' ) ]]; then return 1; fi
     _he=$(urlencode "$_pass"); _oe=$(urlencode "$_obfs"); _de=$(urlencode "${HY2_DOMAIN:-}")
     # FUP4: userpass auth needs the composite userinfo; password auth
     # (and every pre-existing 3-arg caller) keeps the bare password.
     _ui="$_he"
     [[ -n "$_user" ]] && _ui="$(urlencode "$_user"):$_he"
-    if [[ -n "${HY2_DOMAIN:-}" && "${CORE:-}" != 'singbox' ]]; then
+    if [[ -n "${HY2_DOMAIN:-}" && ( "${CORE:-}" != 'singbox' || "$(hy2_impl_effective)" == 'native' ) ]]; then
         printf 'hysteria2://%s@%s:%s/?%ssni=%s&obfs=salamander&obfs-password=%s#Hy2' "$_ui" "$_host" "$_port" "$_qp" "$_de" "$_oe"
     elif [[ -n "${HY2_DOMAIN:-}" ]]; then
         printf 'hysteria2://%s@%s:%s/?%sinsecure=1&pinSHA256=%s&obfs=salamander&obfs-password=%s#Hy2' "$_ui" "$_host" "$_port" "$_qp" "$_pe" "$_oe"
@@ -94036,10 +95724,11 @@ show_standalone_links() {
 hy2_cert_pin_colon() {
     local crt="${1:-}"
     if [[ -z "$crt" ]]; then
-        case "${CORE:-}" in
-            singbox) crt='/etc/sing-box/hy2.crt' ;;
-            *) crt='/etc/hysteria/server.crt' ;;
-        esac
+        if [[ "${CORE:-}" == 'singbox' && "$(hy2_impl_effective)" != 'native' ]]; then
+            crt='/etc/sing-box/hy2.crt'
+        else
+            crt='/etc/hysteria/server.crt'
+        fi
     fi
     [[ -f "$crt" && ! -L "$crt" ]] || return 1
     local fp
@@ -94244,10 +95933,10 @@ view_config() {
         # SYD-B4 A3: a pin branch with no usable pin refuses this link
         # only; the rest of view_config continues. Never emit an insecure
         # link with an empty pinSHA256.
-        if [[ -z "$HY2_PIN_E" ]] && [[ -z "${HY2_DOMAIN:-}" || "${CORE:-}" == 'singbox' ]]; then
+        if [[ -z "$HY2_PIN_E" ]] && [[ -z "${HY2_DOMAIN:-}" || ( "${CORE:-}" == 'singbox' && "$(hy2_impl_effective)" != 'native' ) ]]; then
             msg "${RED}[!] $(tr_msg view_config_hy2_fingerprint_unavailable)${NC}"
         else
-        if [[ -n "${HY2_DOMAIN:-}" && "${CORE:-}" != 'singbox' ]]; then
+        if [[ -n "${HY2_DOMAIN:-}" && ( "${CORE:-}" != 'singbox' || "$(hy2_impl_effective)" == 'native' ) ]]; then
             HY2_URL="hysteria2://$HY2_PASS_E@${HY2_DOMAIN:-}:$HY2_URI_PORT/?${HY2_QUERY_PREFIX}sni=$HY2_DOMAIN_E&obfs=salamander&obfs-password=$HY2_OBFS_E#Hy2"
         elif [[ -n "${HY2_DOMAIN:-}" ]]; then
             HY2_URL="hysteria2://$HY2_PASS_E@${HY2_DOMAIN:-}:$HY2_URI_PORT/?${HY2_QUERY_PREFIX}insecure=1&pinSHA256=$HY2_PIN_E&obfs=salamander&obfs-password=$HY2_OBFS_E#Hy2"
@@ -94622,7 +96311,7 @@ show_usage() {
 15 One-click VPS optimization.
 16 Remove nodes and reinitialize the environment.
 17 Monthly vnStat traffic limits; opening the menu shows usage up to now.
-18 More protocols.
+18 More protocols (incl. standalone native Shadowsocks-2022 via shadowsocks-rust). SS-2022/Hysteria 2 deploys ask native vs core built-in; native is the default.
 19 Language selection: Simplified Chinese, Traditional Chinese, English, Japanese, Russian, Persian.
 20 Full uninstall of the script and cores.
 r/R One-click Reality.
@@ -94656,7 +96345,7 @@ EOF_USAGE
 15 Оптимизация VPS в один клик.
 16 Удаление узлов и повторная инициализация окружения.
 17 Месячный лимит трафика vnStat; меню показывает расход на текущий момент.
-18 Дополнительные протоколы.
+18 Дополнительные протоколы (включая отдельный нативный Shadowsocks-2022 через shadowsocks-rust). При установке SS-2022/Hysteria 2 выбирается нативная или встроенная реализация; по умолчанию нативная.
 19 Выбор языка: упрощённый китайский, традиционный китайский, английский, японский, русский, персидский.
 20 Полное удаление скрипта и ядер.
 r/R Reality в один клик.
@@ -94690,7 +96379,7 @@ EOF_USAGE
 15 بهینه‌سازی VPS با یک کلیک.
 16 حذف نودها و راه‌اندازی مجدد محیط.
 17 محدودیت ماهانه ترافیک vnStat؛ منو مصرف تا همین لحظه را نشان می‌دهد.
-18 پروتکل‌های بیشتر.
+18 پروتکل‌های بیشتر (از جمله Shadowsocks-2022 بومی مستقل با shadowsocks-rust). هنگام نصب SS-2022/Hysteria 2 پیاده‌سازی بومی یا داخلی انتخاب می‌شود؛ پیش‌فرض بومی است.
 19 انتخاب زبان: چینی ساده‌شده، چینی سنتی، انگلیسی، ژاپنی، روسی، فارسی.
 20 حذف کامل اسکریپت و هسته‌ها.
 r/R Reality با یک کلیک.
@@ -94724,7 +96413,7 @@ EOF_USAGE
 15 VPS 一鍵優化。
 16 刪除節點並重新初始化環境。
 17 vnStat 月流量限制；開啟後顯示截至當前用量。
-18 更多協議。
+18 更多協議（含獨立原生 Shadowsocks-2022，shadowsocks-rust）。SS-2022/Hysteria 2 部署時可選原生或核心內建，預設原生。
 19 語言設定：簡體中文、繁體中文、English、日本語、Русский、فارسی。
 20 徹底解除安裝指令碼與核心。
 r/R 一鍵 Reality。
@@ -94758,7 +96447,7 @@ EOF_USAGE
 15 VPS ワンクリック最適化。
 16 ノードを削除し、環境を再初期化します。
 17 vnStat 月間トラフィック制限；メニューを開くと現在の使用量が表示されます。
-18 その他のプロトコル。
+18 その他のプロトコル（独立したネイティブ Shadowsocks-2022、shadowsocks-rust を含む）。SS-2022/Hysteria 2 のデプロイではネイティブかコア内蔵かを選択でき、既定はネイティブです。
 19 言語選択：簡体字中国語、繁体字中国語、English、日本語、Русский、فارسی。
 20 スクリプトとコアの完全アンインストール。
 r/R ワンクリック Reality。
@@ -94792,7 +96481,7 @@ EOF_USAGE
 15 VPS 一键优化。
 16 删除节点并重新初始化环境。
 17 vnStat 月流量限制；打开后显示截至当前用量。
-18 更多协议。
+18 更多协议（含独立原生 Shadowsocks-2022，shadowsocks-rust）。SS-2022/Hysteria 2 部署时可选原生或核心内置，默认原生。
 19 语言设置：简体中文、繁体中文、English、日本語、Русский、فارسی。
 20 彻底卸载脚本与核心。
 r/R 一键 Reality。
@@ -95472,7 +97161,7 @@ core_expected_listen_ports() {
 # address (or another process on the same port) from the core's own.
 # Address defaults mirror the binaries: xray binds 0.0.0.0 when
 # listen is omitted, sing-box binds 127.0.0.1 (verified against the
-# pinned sing-box 1.14.4 binary), hysteria defaults to :443 (all
+# pinned sing-box 1.14.8 binary), hysteria defaults to :443 (all
 # interfaces). Brackets are stripped so "[::1]" and "::1" compare
 # equal. A listen that is a Unix path (or "@abstract") with a port
 # is not a TCP/UDP listener: only the unix target is emitted (the
@@ -95707,7 +97396,7 @@ core_expected_tls_tcp_targets() {
     # skipped: non-scalar port, hostname listen (listen accepts an IP or
     # a Unix socket, not a hostname), unclassified transport. An omitted
     # sing-box listen binds 127.0.0.1 (verified by running the pinned
-    # sing-box 1.14.4 binary; the docs mark listen Required but the
+    # sing-box 1.14.8 binary; the docs mark listen Required but the
     # binary does not enforce it). Dedup is on host+port
     # (same port on different addresses is legitimate). Unix listeners
     # (path or abstract "@name") are not TCP targets. Xray: any protocol
@@ -97009,11 +98698,61 @@ commit_core_upgrade_transaction() {
 
 # M-11: dispatch one core's upgrade-only step by tag (shared by the
 # two core-upgrade loops so the per-core command cannot drift).
+
+upgrade_shadowsocks_core_only() {
+    local was_active=0 active_state='' tmp ss_tar ss_bin old_ver new_ver
+    abox_owns_service shadowsocks || die 'Shadowsocks service is not A-Box-owned; refusing core-only upgrade.'
+    msg "${YELLOW}[*] Upgrading shadowsocks-rust binary only; node parameters will be preserved.${NC}"
+    get_architecture
+    active_state=$(service_active_state_value shadowsocks 2>/dev/null) || die 'Shadowsocks service state unknown.'
+    case "$active_state" in 1) was_active=1 ;; 0) was_active=0 ;; *) die 'Shadowsocks service state invalid.' ;; esac
+    [[ -x /usr/local/bin/ssserver ]] && old_ver=$(/usr/local/bin/ssserver --version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    core_version_probe_safe /usr/local/bin/ssserver "${old_ver:-}" "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" || die 'Shadowsocks current version unreadable.'
+    local target_ref='' current_tag='' decision=0
+    [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" == '1' ]] || clear_core_release_resolution shadowsocks/shadowsocks-rust
+    resolve_core_release_target shadowsocks/shadowsocks-rust || die 'Shadowsocks target version unresolvable.'
+    target_ref="$ABOX_RESOLVED_SHADOWSOCKS_VERSION"
+    if [[ -n "${old_ver:-}" ]]; then
+        current_tag=$(core_version_from_output "$old_ver" || true)
+        if [[ -z "$current_tag" ]]; then
+            [[ "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" == 1 ]] || die 'Shadowsocks current version unparseable.'
+        else
+            _core_upgrade_version_direction "$current_tag" "$target_ref" "${ABOX_SHADOWSOCKS_VERSION:+1}" "${ABOX_ALLOW_CORE_DOWNGRADE:-0}" \
+                "Shadowsocks downgrade refused: ${current_tag} -> ${target_ref}." \
+                'Shadowsocks version incomparable.' \
+                "Shadowsocks ${current_tag} is above pinned ${target_ref}; skipping." \
+                "Shadowsocks already at ${current_tag}." \
+                'Shadowsocks version-direction guard returned an unexpected status.' \
+                ''
+            decision=$?
+            case "$decision" in
+                0) ;;
+                3|4) return 0 ;;
+                *) die 'Shadowsocks version-direction guard returned an unexpected status.' ;;
+            esac
+        fi
+    fi
+    tmp=$(abox_mktemp_exec_dir A-Box-core-shadowsocks) || die 'Shadowsocks core upgrade temp directory failed.'
+    ABOX_CORE_UPGRADE_TMP="$tmp"
+    ss_tar="$tmp/ss_core.tar.xz"
+    ss_bin="$tmp/ssserver"
+    fetch_github_release shadowsocks/shadowsocks-rust ss_core.tar.xz "$ss_tar"
+    extract_tar_regular_basename_safely "$ss_tar" ssserver "$ss_bin" xz || { rm -rf "$tmp"; die 'Shadowsocks archive extraction failed.'; }
+    chmod 755 "$ss_bin" || { rm -rf "$tmp"; die 'Shadowsocks staged binary chmod failed.'; }
+    new_ver=$("$ss_bin" --version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    [[ -n "$new_ver" ]] || { rm -rf "$tmp"; die 'Shadowsocks staged binary execution check failed.'; }
+    core_binary_matches_release_ref "$ABOX_LAST_CORE_RELEASE_REF" "$new_ver" || { rm -rf "$tmp"; die "Shadowsocks staged version does not match ${ABOX_LAST_CORE_RELEASE_REF}."; }
+    _core_upgrade_commit_install shadowsocks shadowsocks /usr/local/bin/ssserver "$ss_bin" "$tmp" "$was_active" "${old_ver:-}" "${new_ver:-}" \
+        'Shadowsocks binary backup failed.' 'Shadowsocks binary atomic install failed.' \
+        'upgrade_hysteria_core_only_ownership_update_fail' 'Shadowsocks upgraded.' ''
+}
+
 upgrade_core_only_by_tag() {
     case "$1" in
         xray) upgrade_xray_core_only ;;
         singbox) upgrade_singbox_core_only ;;
         hysteria) upgrade_hysteria_core_only ;;
+        shadowsocks) upgrade_shadowsocks_core_only ;;
         *) return 1 ;;
     esac
 }
@@ -97074,6 +98813,16 @@ try_latest_upgrade_one() {
             core_set_resolved_target HyNetworks/hysteria "$latest" "$_tl_src" || die "$(tr_msg tl_cand_hy)"
             msg "${YELLOW}$(tprintf tl_try_hy "$latest")${NC}"
             ABOX_TRY_LATEST_CORE_STABLE=1 upgrade_hysteria_core_only ;;
+        shadowsocks)
+            if latest=$(core_latest_stable_release_ref shadowsocks/shadowsocks-rust 2>/dev/null); then
+                _tl_src='upstream'
+            else
+                latest=$(core_release_mirror_version shadowsocks/shadowsocks-rust) || die 'Shadowsocks latest candidate unresolvable.'
+                _tl_src='mirror'
+            fi
+            core_set_resolved_target shadowsocks/shadowsocks-rust "$latest" "$_tl_src" || die 'Shadowsocks latest candidate unresolvable.'
+            msg "${YELLOW}[!] Trying Shadowsocks ${latest} (auto-rollback on failure).${NC}"
+            ABOX_TRY_LATEST_CORE_STABLE=1 upgrade_shadowsocks_core_only ;;
     esac
 }
 
@@ -97085,6 +98834,7 @@ upgrade_current_cores_only() {
     if abox_owns_service xray && { [[ -x /usr/local/bin/xray || -f /usr/local/etc/xray/config.json ]] || service_unit_exists xray; }; then targets+=(xray); fi
     if abox_owns_service sing-box && { [[ -x /usr/local/bin/sing-box || -f /etc/sing-box/config.json ]] || service_unit_exists sing-box; }; then targets+=(singbox); fi
     if abox_owns_service hysteria && { [[ -x /usr/local/bin/hysteria || -f /etc/hysteria/config.yaml ]] || service_unit_exists hysteria; }; then targets+=(hysteria); fi
+    if abox_owns_service shadowsocks && { [[ -x /usr/local/bin/ssserver || -f /etc/shadowsocks/config.json ]] || service_unit_exists shadowsocks; }; then targets+=(shadowsocks); fi
     if (( ${#targets[@]} == 0 )); then
         msg "${YELLOW}[!] No A-Box-owned proxy cores detected; foreign same-name installations are intentionally ignored.${NC}"
         pause_return; return 0
@@ -97846,9 +99596,10 @@ expected_managed_services() {
     fi
     local -a _svcs=()
     case "${CORE:-}" in
-        xray) _svcs+=(xray); [[ "${MODE:-}" == *ALL* ]] && _svcs+=(hysteria) ;;
-        singbox) _svcs+=(sing-box) ;;
+        xray) _svcs+=(xray); [[ "${MODE:-}" == *ALL* ]] && _svcs+=(hysteria); [[ "${SS_IMPL:-}" == 'native' ]] && _svcs+=(shadowsocks) ;;
+        singbox) _svcs+=(sing-box); [[ "${SS_IMPL:-}" == 'native' ]] && _svcs+=(shadowsocks); [[ "${HY2_IMPL:-}" == 'native' ]] && _svcs+=(hysteria) ;;
         hysteria) _svcs+=(hysteria) ;;
+        shadowsocks) _svcs+=(shadowsocks) ;;
         # R26-H-NF-04: no main pair (both-empty after a clear-all) is a
         # legitimate undeployed state, not unreadable state: fall through
         # to the owned-services mirror below. The env has already passed
@@ -97870,7 +99621,7 @@ expected_managed_services() {
     # whole owned set (stop_all_owned_services fallback), so widening
     # the unblock/start side to match it is the consistent behavior.
     local _srv _s _dup
-    for _srv in xray sing-box hysteria; do
+    for _srv in xray sing-box hysteria shadowsocks; do
         _dup=0
         for _s in "${_svcs[@]}"; do
             if [[ "$_s" == "$_srv" ]]; then _dup=1; break; fi
@@ -99103,7 +100854,7 @@ PY_SELFTEST_TAR
     grep -Fq 'sni_probe_candidate_tier() {' "$source_body_file" || { echo 'FAIL: custom REALITY SNI probe helper missing'; failures=$((failures + 1)); }
     grep -Fq 'custom_tier=$(sni_probe_candidate_tier "$input"' "$source_body_file" || { echo 'FAIL: custom REALITY SNI must be re-probed before acceptance'; failures=$((failures + 1)); }
     grep -Fq 'core_latest_stable_release_ref() {' "$source_body_file" || { echo 'FAIL: dynamic stable Release resolver missing'; failures=$((failures + 1)); }
-    grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.4'" "$source_body_file" || { echo 'FAIL: sing-box stable pin missing'; failures=$((failures + 1)); }
+    grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.8'" "$source_body_file" || { echo 'FAIL: sing-box stable pin missing'; failures=$((failures + 1)); }
     grep -Fq 'core_fetch_upstream_release_asset() {' "$source_body_file" || { echo 'FAIL: upstream-first fetch state machine missing'; failures=$((failures + 1)); }
     [[ "$(awk '/^# Operations helpers$/ { exit } /^core_fetch_upstream_release_asset\(\) \{/ { count++ } END { print count+0 }' "$0")" == '1' ]] || { echo 'FAIL: core asset fetcher must have exactly one live implementation'; failures=$((failures + 1)); }
     # F-06 fix: default-value assertions must not fail when the user legally
@@ -99127,9 +100878,9 @@ PY_SELFTEST_TAR
         unset ABOX_SINGBOX_VERSION ABOX_SINGBOX_UPDATE_POLICY ABOX_TRY_LATEST_CORE_STABLE
         ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''
         core_latest_stable_release_ref() { return 3; }
-        core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.4'; }
+        core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.8'; }
         resolve_core_release_target SagerNet/sing-box || exit 1
-        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|mirror-latest' ]]
+        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|mirror-latest' ]]
     ) || { echo 'FAIL: ordinary no-candidate path must fall back to mirror-latest'; failures=$((failures + 1)); }
     (
         unset ABOX_HYSTERIA_APP_VERSION
@@ -99166,9 +100917,9 @@ PY_SELFTEST_TAR
         unset ABOX_SINGBOX_VERSION
         ABOX_TRY_LATEST_CORE_STABLE=1
         ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''
-        core_latest_stable_release_ref() { printf '%s\n' 'v1.14.4'; }
+        core_latest_stable_release_ref() { printf '%s\n' 'v1.14.8'; }
         resolve_core_release_target SagerNet/sing-box || exit 1
-        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|upstream' ]]
+        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|upstream' ]]
     ) || { echo 'FAIL: explicit latest action must select stable upstream candidate'; failures=$((failures + 1)); }
     local mock_release_json=''
     mock_release_json='[{"tag_name":"v1.17.0-rc.1","draft":false,"prerelease":true,"published_at":"2026-10-12T06:13:25Z"},{"tag_name":"v1.14.2","draft":false,"prerelease":false,"published_at":"2026-10-10T11:47:08Z"},{"tag_name":"v1.14.3","draft":false,"prerelease":false,"published_at":"2026-10-09T05:35:00Z"},{"tag_name":"v1.15.0","draft":false,"prerelease":false,"published_at":"2026-09-01T00:00:00Z"},{"tag_name":"v1.16.0","draft":true,"prerelease":false,"published_at":"2026-10-13T00:00:00Z"}]'
@@ -99199,7 +100950,7 @@ PY_SELFTEST_TAR
     ( HY2_ARCH=arm64; [[ "$(core_mirror_asset_leaf HyNetworks/hysteria hysteria_core app/v2.12.5)" == 'hysteria-app-v2.12.5-linux-arm64' ]] ) || { echo 'FAIL: non-pin Hysteria mirror should use versioned asset name when version does not match pin'; failures=$((failures + 1)); }
     ( HY2_ARCH=arm64; [[ "$(core_mirror_asset_leaf HyNetworks/hysteria hysteria_core app/v2.12.5 1)" == 'hysteria-app-v2.12.5-linux-arm64' ]] ) || { echo 'FAIL: non-pin Hysteria mirror should use versioned asset name with prefer set to 1'; failures=$((failures + 1)); }
     ( ABOX_RESOLVED_XRAY_VERSION=''; ABOX_RESOLVED_XRAY_SOURCE=''; core_set_resolved_target XTLS/Xray-core v26.3.27 mirror-exact && [[ "$ABOX_RESOLVED_XRAY_VERSION|$ABOX_RESOLVED_XRAY_SOURCE" == 'v26.3.27|mirror-exact' ]] ) || { echo 'FAIL: exact-tag mirror source must preserve the requested version'; failures=$((failures + 1)); }
-    ( unset ABOX_SINGBOX_VERSION; ABOX_TRY_LATEST_CORE_STABLE=1; ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''; core_latest_stable_release_ref() { return 2; }; core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.4'; }; resolve_core_release_target SagerNet/sing-box || exit 1; [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|mirror-latest' ]] ) || { echo 'FAIL: latest mirror metadata must be used when upstream API fails'; failures=$((failures + 1)); }
+    ( unset ABOX_SINGBOX_VERSION; ABOX_TRY_LATEST_CORE_STABLE=1; ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''; core_latest_stable_release_ref() { return 2; }; core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.8'; }; resolve_core_release_target SagerNet/sing-box || exit 1; [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|mirror-latest' ]] ) || { echo 'FAIL: latest mirror metadata must be used when upstream API fails'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.9.8 xray_reality_requires_mlkem ) || { echo 'FAIL: Xray 26.9.8 must require REALITY ML-KEM'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.7.28 xray_reality_requires_mlkem ) && { echo 'FAIL: Xray 26.7.28 must not require REALITY ML-KEM'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.9.8-rc.1 xray_reality_requires_mlkem ) && { echo 'FAIL: Xray 26.9.8 prerelease must not require REALITY ML-KEM'; failures=$((failures + 1)); }
@@ -99270,6 +101021,41 @@ PY_SELFTEST_TAR
       ! wgcf_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: wgcf resolver must fail closed on API failure'; failures=$((failures + 1)); }
     ( github_api_get() { printf '%s' '{"tag_name":"v2.3.1","draft":true,"prerelease":false,"assets":[]}'; }
       ! wgcf_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: wgcf resolver must reject draft releases'; failures=$((failures + 1)); }
+    # Final batch: Caddy latest/fallback + ownership, wgcf update, WARP explicit enable.
+    [[ "$WALLOS_CADDY_VERSION" == '2.11.9' ]] || { echo 'FAIL: Caddy fallback floor must be 2.11.9'; failures=$((failures + 1)); }
+    ( github_api_get() { return 1; }; ! _wallos_caddy_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: Caddy resolver must fail closed on API failure'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-unit"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf '%s\n' '#!/bin/sh' 'echo "v2.11.8 h1:fake"' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      _wallos_caddy_resolve_latest() { printf '%s %s %s' '2.11.10' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; }
+      _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+      ! install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" ]] ) || { echo 'FAIL: Caddy foreign older binary must not be overwritten'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-unit2"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"; : > "$ABOX_CADDY_OWNED_FILE"
+      printf '%s\n' '#!/bin/sh' 'echo "v2.11.8 h1:fake"' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { [[ "$1" == '2.11.9' ]] || return 1; echo "$1" > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ "$(cat "$_caddy_dir/called")" == '2.11.9' ]] ) || { echo 'FAIL: Caddy owned older binary must fall back to verified floor when latest fails'; failures=$((failures + 1)); }
+    ( _wgcf_dir="$tmp/wgcf-unit"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"; ABOX_WARP_STATE_DIR="$_wgcf_dir/warp"; mkdir -p "$ABOX_WARP_STATE_DIR"
+      printf 'old-binary' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"; printf '2.3.0\n' > "$ABOX_WGCF_VERSION_FILE"; printf 'account-keep' > "$ABOX_WARP_STATE_DIR/wgcf-account.toml"
+      printf '\177ELFnew-wgcf' > "$_wgcf_dir/new"; _wgcf_new_sha=$(command sha256sum "$_wgcf_dir/new" | awk '{print $1}')
+      _wgcf_old_sha=$(command sha256sum "$WGCF_BIN" | awk '{print $1}')
+      wgcf_resolve_version() { printf 'sha256:%s\n' "$_wgcf_old_sha"; }
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' "$_wgcf_new_sha"; }
+      fetch_util_mirror_asset() { cp -- "$_wgcf_dir/new" "$2"; }
+      warp_fetch_wgcf && [[ "$(wgcf_installed_version)" == '2.3.1' ]] && [[ "$(sha256sum "$WGCF_BIN" | awk '{print $1}')" == "$(sha256sum "$_wgcf_dir/new" | awk '{print $1}')" ]] && [[ "$(cat "$ABOX_WARP_STATE_DIR/wgcf-account.toml")" == 'account-keep' ]] && _wgcf_is_owned ) || { echo 'FAIL: wgcf legacy binary must adopt by exact-version digest, update, record ownership, keep account'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE='' warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP non-interactive registration must require explicit enable'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE=1 warp_confirm_explicit_enable </dev/null ) || { echo 'FAIL: WARP explicit enable must pass'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE=yes warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP invalid explicit enable must fail'; failures=$((failures + 1)); }
+    ( _warp_dir="$tmp/warp-unit"; mkdir -p "$_warp_dir/work" "$_warp_dir/state"
+      ABOX_WARP_STATE_DIR="$_warp_dir/state"; ABOX_WARP_ENABLE=''; WGCF_BIN="$_warp_dir/wgcf"
+      printf 'account' > "$ABOX_WARP_STATE_DIR/wgcf-account.toml"
+      { printf '%s\n' '#!/bin/sh' 'if [ "$1" = register ]; then echo registered >> "'$_warp_dir'/log"; exit 9; fi' 'printf "PrivateKey = fake\n" > wgcf-profile.conf'; } > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      warp_fetch_wgcf() { return 0; }
+      [[ "$(warp_register_profile "$_warp_dir/work")" == 'OK' && ! -e "$_warp_dir/log" && -f "$_warp_dir/work/wgcf-profile.conf" ]] ) || { echo 'FAIL: WARP existing account must not re-register'; failures=$((failures + 1)); }
+    grep -Fq 'pi_acme_cf_token_scope' "$source_body_file" || { echo 'FAIL: Hy2 DNS-01 least-privilege guide missing'; failures=$((failures + 1)); }
+    grep -Fq 'Cloudflare Access' "$source_body_file" || { echo 'FAIL: Wallos Cloudflare Access guide missing'; failures=$((failures + 1)); }
     # C2 (Q3/Q8): xray-latest is retired -- the menu/install/deploy
     # functions must NOT exist; the legacy layer must exist instead.
     declare -F xray_latest_menu >/dev/null 2>&1 && { echo 'FAIL: retired xray-latest menu still exists'; failures=$((failures + 1)); } || true
@@ -99443,11 +101229,11 @@ PY_SELFTEST_TAR
     INIT_SYS='systemd'
     get_architecture
     case "$SB_ARCH" in
-        amd64) _cf_pin_sha="$CLOUDFLARED_SHA256_AMD64"; _cf_112_sha='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' ;;
-        arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
+        amd64) _cf_pin_sha="$CLOUDFLARED_SHA256_AMD64"; _cf_112_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
+        arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
         *) echo 'FAIL: cf test arch unsupported'; failures=$((failures + 1)) ;;
     esac
-    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
+    _CF_STUB_LATEST='2026.12.0' _CF_STUB_API_SHA='' _CF_STUB_API_FAIL='' _CF_STUB_API_MISMATCH='' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
     _cf_make_fake_bin() { # $1=path $2=version
         { printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1" || return 1
         chmod 755 "$1" || return 1
@@ -99461,7 +101247,7 @@ PY_SELFTEST_TAR
         for _a in "$@"; do
             case "$_a" in
                 https://github.com/cloudflare/cloudflared/releases/latest)
-                    printf '%s' "https://github.com/cloudflare/cloudflared/releases/tag/${_CF_STUB_LATEST:-2026.11.2}"
+                    printf '%s' "https://github.com/cloudflare/cloudflared/releases/tag/${_CF_STUB_LATEST:-2026.12.0}"
                     return 0 ;;
             esac
         done
@@ -99476,6 +101262,30 @@ PY_SELFTEST_TAR
             return 0
         fi
         return 1
+    }
+    local _cf_saved_github_api=''
+    _cf_saved_github_api=$(declare -f github_api_get)
+    github_api_get() {
+        local _url="${1:-}" _ver="${_CF_STUB_LATEST:-2026.12.0}" _sha="${_CF_STUB_API_SHA:-}" _body_sha=''
+        [[ -z "${_CF_STUB_API_FAIL:-}" ]] || return 1
+        case "$_url" in
+            */releases/latest) ;;
+            */releases/tags/*)
+                _ver="${_url##*/tags/}"
+                if [[ "$_ver" != '2026.12.1' && "$_ver" != "${_CF_STUB_LATEST:-}" ]]; then
+                    _sha=$(_cf_trusted_sha256 "$_ver" "$SB_ARCH" 2>/dev/null) || return 1
+                fi
+                ;;
+            *) return 1 ;;
+        esac
+        if [[ -z "$_sha" ]]; then
+            if [[ "$_ver" == '2026.12.1' ]]; then _sha="$_cf_112_sha";
+            elif [[ "$_ver" == '2026.12.2' ]]; then _sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+            else _sha=$(_cf_trusted_sha256 "$_ver" "$SB_ARCH" 2>/dev/null) || return 1; fi
+        fi
+        _body_sha="$_sha"
+        [[ -z "${_CF_STUB_API_MISMATCH:-}" ]] || _body_sha='cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+        jq -nc --arg tag "$_ver" --arg arch "$SB_ARCH" --arg sha "$_sha" --arg body_sha "$_body_sha" '{tag_name:$tag,draft:false,prerelease:false,body:("SHA256 Checksums\ncloudflared-linux-"+$arch+": "+$body_sha+"\n"),assets:[{name:("cloudflared-linux-"+$arch),digest:("sha256:"+$sha),browser_download_url:("https://github.com/cloudflare/cloudflared/releases/download/"+$tag+"/cloudflared-linux-"+$arch)}]}'
     }
     _cf_saved_fetch=$(declare -f fetch_util_mirror_asset)
     fetch_util_mirror_asset() { # $1=leaf $2=dest
@@ -99550,11 +101360,11 @@ PY_SELFTEST_TAR
         return 0
     }
     # S1: the trusted-digest lookup maps version+arch to the vetted value.
-    [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" == "$CLOUDFLARED_SHA256_AMD64" ]] || { echo 'FAIL: cf trusted sha must return the pin amd64 digest'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.10.2 arm64)" == "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must return the pin arm64 digest'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" == "$_cf_112_sha" ]] || { echo 'FAIL: cf trusted sha must return the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
-    { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a version with no vetted digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 amd64)" == "$CLOUDFLARED_SHA256_AMD64" ]] || { echo 'FAIL: cf trusted sha must return the pin amd64 digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 arm64)" == "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must return the pin arm64 digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf trusted sha must retain the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
+    { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a dynamic latest with no vetted digest'; failures=$((failures + 1)); }
     # Round 2 (Q4-4): the digest-identified version list must stay in
     # sync with the trusted table -- every listed version needs a
     # non-empty trusted digest for both architectures, or the next pin
@@ -99582,13 +101392,13 @@ PY_SELFTEST_TAR
     # S2: the target file is parsed strictly: one X.Y.Z line, nothing else.
     rm -f "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf read target must report absent (rc 1) with no file'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_read_target)" == '2026.11.2' ]] || { echo 'FAIL: cf read target must return the single-line version'; failures=$((failures + 1)); }
-    printf '%s' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_read_target)" == '2026.11.2' ]] || { echo 'FAIL: cf read target must accept a version without trailing newline'; failures=$((failures + 1)); }
-    printf '%s\n%s\n' '2026.11.2' '2026.10.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_read_target)" == '2026.12.1' ]] || { echo 'FAIL: cf read target must return the single-line version'; failures=$((failures + 1)); }
+    printf '%s' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_read_target)" == '2026.12.1' ]] || { echo 'FAIL: cf read target must accept a version without trailing newline'; failures=$((failures + 1)); }
+    printf '%s\n%s\n' '2026.12.1' '2026.12.0' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a multi-line file (rc 2)'; failures=$((failures + 1)); }
-    printf '%s\n' ' 2026.11.2 ' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' ' 2026.12.1 ' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject padded whitespace (rc 2)'; failures=$((failures + 1)); }
     : > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject an empty file (rc 2)'; failures=$((failures + 1)); }
@@ -99598,7 +101408,7 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_VERSION_FILE"
     # Q4-9: the reader validates file bytes, not Bash's decoded string
     # (read -r drops NULs, so a NUL-padded file used to decode clean).
-    printf '2026.11.2\0\n' > "$ABOX_CF_VERSION_FILE"
+    printf '2026.12.1\0\n' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a NUL-containing file (rc 2)'; failures=$((failures + 1)); }
     # Round 4 (GPT round 3): the 1 KiB bound is enforced on the bytes
     # actually read, not on a separate size check -- a 1025-byte
@@ -99615,13 +101425,13 @@ PY_SELFTEST_TAR
     { _cf_state_dir_prepare; } || { echo 'FAIL: cf state dir prepare must create a missing dir'; failures=$((failures + 1)); }
     [[ -d "$_cf_missing_dir" ]] || { echo 'FAIL: cf state dir must exist after prepare'; failures=$((failures + 1)); }
     rm -rf "$_cf_missing_dir"
-    { _cf_target_set 2026.11.2; } || { echo 'FAIL: cf target set must create a missing state dir'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE")" == '2026.11.2' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf target file must hold exactly one version line'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; } || { echo 'FAIL: cf target set must create a missing state dir'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE")" == '2026.12.1' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf target file must hold exactly one version line'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf target file must be 0600'; failures=$((failures + 1)); }
     { _cf_target_set bogus; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must reject a malformed version'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr/nope" "$ABOX_CF_VERSION_FILE"
-    { _cf_target_set 2026.11.2; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must refuse a symlinked target file'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must refuse a symlinked target file'; failures=$((failures + 1)); }
     [[ -L "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf target set must leave a refused symlink alone'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr" "$tmp/cf-ddr-link"
@@ -99637,7 +101447,7 @@ PY_SELFTEST_TAR
     ( _cf_lock_release ) >/dev/null 2>&1 || true
     rm -f "$_cf_ddr/.abox-cloudflared.lock"
     mkdir -p "$tmp/cf-realdir"
-    printf '%s\n' '2026.11.2' > "$tmp/cf-realdir/.abox-cloudflared-version"
+    printf '%s\n' '2026.12.1' > "$tmp/cf-realdir/.abox-cloudflared-version"
     ln -sfn "$tmp/cf-realdir" "$tmp/cf-linkdir"
     ABOX_CF_VERSION_FILE="$tmp/cf-linkdir/.abox-cloudflared-version"
     ( _cf_target_clear >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf target clear must refuse a symlinked state dir'; failures=$((failures + 1)); }
@@ -99645,41 +101455,48 @@ PY_SELFTEST_TAR
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
     # S4: effective-target resolution (override wins; stale override falls back to pin).
     rm -f "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.10.2 pin' ]] || { echo 'FAIL: cf effective target must be the pin with no override'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.11.2 override' ]] || { echo 'FAIL: cf effective target must prefer a valid override'; failures=$((failures + 1)); }
+    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.12.0 pin' ]] || { echo 'FAIL: cf effective target must be the pin with no override'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.12.1 override' ]] || { echo 'FAIL: cf effective target must prefer a valid override'; failures=$((failures + 1)); }
     printf '%s\n' '2026.9.9' > "$ABOX_CF_VERSION_FILE"
     _cf_eff_out="$(_cf_effective_target 2>/dev/null)"
-    [[ "$_cf_eff_out" == '2026.10.2 pin' ]] || { echo 'FAIL: cf effective target must fall back to the pin for an override below the pin'; failures=$((failures + 1)); }
+    [[ "$_cf_eff_out" == '2026.12.0 pin' ]] || { echo 'FAIL: cf effective target must fall back to the pin for an override below the pin'; failures=$((failures + 1)); }
     _cf_eff_out="$(_cf_effective_target 2>&1 >/dev/null)"
     [[ "$_cf_eff_out" == *'2026.9.9'* ]] || { echo 'FAIL: cf effective target must warn about an override below the pin'; failures=$((failures + 1)); }
-    printf '%s\n%s\n' '2026.11.2' '2026.10.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n%s\n' '2026.12.1' '2026.12.0' > "$ABOX_CF_VERSION_FILE"
     { _cf_effective_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf effective target must fail on a malformed file'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    # S5: no override -> install the pin; a plain install never self-records.
+    _CF_STUB_LATEST='2026.12.1'; _CF_STUB_API_MISMATCH=1
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf digest mismatch must fall back to the verified floor'; failures=$((failures + 1)); }
+    _CF_STUB_API_MISMATCH=''; _CF_STUB_API_FAIL=1
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf API failure must fall back to the verified floor'; failures=$((failures + 1)); }
+    _CF_STUB_API_FAIL=''; _CF_STUB_LATEST='2026.11.2'
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf latest below floor must not downgrade'; failures=$((failures + 1)); }
+    _CF_STUB_LATEST='2026.12.0'
+    # S5: no override -> install the pin; a plain install records the verified candidate.
     # Q6-S5: the install must prove byte integrity, not just plumbing.
     # The trust entry is fixture A's REAL digest (computed with the real
     # sha256sum), the sha stub is unset so the real sha256sum runs, and a
     # second fixture B printing the same version must then fail at cf_sha
     # without touching the installed binary or target.
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
-    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.0" '2026.12.0' || { echo 'FAIL: cf fixture 2026.12.0'; failures=$((failures + 1)); }
+    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.12.0" | awk '{print $1}')
     [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
     eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
     _cf_trusted_sha256() {
-        if [[ "${1:-}:${2:-}" == "2026.10.2:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
+        if [[ "${1:-}:${2:-}" == "2026.12.0:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
         _cf_trusted_sha256_prod "$1" "$2"
     }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA=''; _CF_STUB_MIRROR_SERVE=''
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SHA=''; _CF_STUB_API_SHA="$_cf_fixture_a_sha"; _CF_STUB_MIRROR_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install of the pin must succeed'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary'; failures=$((failures + 1)); }
-    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf plain install must not self-record a target'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the pin binary'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.0' ]] || { echo 'FAIL: cf plain install must record the verified candidate target'; failures=$((failures + 1)); }
     [[ -f "$ABOX_CF_OWNED_FILE" ]] || { echo 'FAIL: cf install must record the ownership marker'; failures=$((failures + 1)); }
-    grep -Fq '2026.10.2' "$_cf_log" || { echo 'FAIL: cf install must request the pin version'; failures=$((failures + 1)); }
+    grep -Fq '2026.12.0' "$_cf_log" || { echo 'FAIL: cf install must request the pin version'; failures=$((failures + 1)); }
     _cf_n=$(wc -l < "$_cf_log")
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall at the pin must succeed'; failures=$((failures + 1)); }
@@ -99690,46 +101507,46 @@ PY_SELFTEST_TAR
     # (An older binary is staged first so the install actually
     # downloads B: with the pin already installed, install_cloudflared
     # early-returns and B would never reach the sha gate.)
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2-B" '2026.10.2' || { echo 'FAIL: cf fixture B 2026.10.2'; failures=$((failures + 1)); }
-    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.0-B" '2026.12.0' || { echo 'FAIL: cf fixture B 2026.12.0'; failures=$((failures + 1)); }
+    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.12.0-B"
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     : > "$_cf_log"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0-B"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
-    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.0' ]] || { echo 'FAIL: cf refused fixture B install must keep the prior target'; failures=$((failures + 1)); }
     # Restore the production trust table before the mirror/upgrade tests
     # below, which rely on the vetted pin/112 digests.
     eval "$_cf_saved_trusted"
     unset -f _cf_trusted_sha256_prod
-    _CF_STUB_SHA="$_cf_pin_sha"
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_API_SHA=''
     # S5b: a mirror asset that passes the SHA gate is used without a direct download.
     rm -f "$ABOX_CF_BIN"
-    _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SERVE=''
+    _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install from the mirror must succeed'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf mirror install must place the pin binary'; failures=$((failures + 1)); }
-    grep -Fq 'mirror:cloudflared-2026.10.2-linux-' "$_cf_log" || { echo 'FAIL: cf mirror install must use the mirror asset'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf mirror install must place the pin binary'; failures=$((failures + 1)); }
+    grep -Fq 'mirror:cloudflared-2026.12.0-linux-' "$_cf_log" || { echo 'FAIL: cf mirror install must use the mirror asset'; failures=$((failures + 1)); }
     grep -Fq 'download/' "$_cf_log" && { echo 'FAIL: cf mirror install must not fall back to a direct download'; failures=$((failures + 1)); } || true
     _CF_STUB_MIRROR_SERVE=''
     # S6: upa upgrades from the pin, records the target, restarts managed tunnels.
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.11.2" '2026.11.2' || { echo 'FAIL: cf fixture 2026.11.2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.1" '2026.12.1' || { echo 'FAIL: cf fixture 2026.12.1'; failures=$((failures + 1)); }
     printf '# Managed by A-Box\n' > "$_cf_units/argo-vmess"
     printf '# Managed by A-Box\n' > "$_cf_units/argo-vless"
     _CF_STUB_ACTIVE='argo-vmess argo-vless argo'
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa from the pin must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf upa must record the target as one line'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf upa must record the target as one line'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf upa must record the target 0600'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf upa must install the new binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf upa must install the new binary'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa must restart the managed vmess tunnel'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf upa must restart the managed vless tunnel'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo' "$_cf_restart_log" && { echo 'FAIL: cf upa must not restart a tunnel with no unit file'; failures=$((failures + 1)); } || true
@@ -99751,9 +101568,9 @@ PY_SELFTEST_TAR
     # Q4-6 (round 3): a restart failure is RECORDED; the next
     # already-current upa retries exactly the pending units, and a
     # retry with nothing pending restarts nothing at all.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with a failing restart must still succeed'; failures=$((failures + 1)); }
@@ -99774,24 +101591,24 @@ PY_SELFTEST_TAR
     # Q4-6 (round 3): a pending restart for a binary that cannot be
     # verified against the trusted table is refused, not restarted,
     # and the update fails visibly (rc 1).
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.2' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.2' > "$ABOX_CF_VERSION_FILE"
     printf '%s\n' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_LATEST='2026.12.1'
+    _CF_STUB_LATEST='2026.12.2'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a pending restart it cannot verify'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf unverified pending restart must not restart any tunnel'; failures=$((failures + 1)); }
     [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf failed verification must keep the pending restart'; failures=$((failures + 1)); }
     rm -f "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_LATEST='2026.12.1'
     # Q4-6 (round 4, GPT round 3): a malformed pending record (here 9
     # lines) fails visibly -- no restarts are attempted and the record
     # is kept, instead of silently restarting the first eight names.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
     printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a malformed pending restart record'; failures=$((failures + 1)); }
@@ -99824,44 +101641,44 @@ PY_SELFTEST_TAR
     # S7: a kept override drives reinstall; missing digest, bad digest
     # and a lying staging binary all refuse without installing.
     rm -f "$ABOX_CF_BIN"
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall with a valid override must succeed'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.11.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf reinstall must request the override version'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/' "$_cf_log" && { echo 'FAIL: cf reinstall must not request the pin when an override stands'; failures=$((failures + 1)); } || true
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf reinstall must install the override binary'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.1/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf reinstall must request the override version'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/' "$_cf_log" && { echo 'FAIL: cf reinstall must not request the pin when an override stands'; failures=$((failures + 1)); } || true
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf reinstall must install the override binary'; failures=$((failures + 1)); }
     # no trusted digest for the override
     rm -f "$ABOX_CF_BIN"
-    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.2' > "$ABOX_CF_VERSION_FILE"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse an override with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf refused install must leave no binary'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'2026.12.1'* ]] || { echo 'FAIL: cf no-digest refusal must name the version'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'2026.12.2'* ]] || { echo 'FAIL: cf no-digest refusal must name the version'; failures=$((failures + 1)); }
     # digest mismatch (real sha256sum: the fixture bytes are not the release)
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA=''
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse a digest mismatch'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf digest refusal must leave no binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'SHA256'* ]] || { echo 'FAIL: cf digest refusal must name the check'; failures=$((failures + 1)); }
     # staging self-report mismatch (digest faked through, version lies)
-    _cf_make_fake_bin "$tmp/cf-fixture-lying" '2026.10.2' || { echo 'FAIL: cf lying fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$tmp/cf-fixture-lying" '2026.12.0' || { echo 'FAIL: cf lying fixture'; failures=$((failures + 1)); }
     _CF_STUB_SERVE="$tmp/cf-fixture-lying"; _CF_STUB_SHA="$_cf_112_sha"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse a staging binary that misreports its version'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf version-mismatch refusal must leave no binary'; failures=$((failures + 1)); }
     # S8: a committed target with the old binary still installed resumes
     # toward the new target; unsafe state paths fail before any swap.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf old binary fixture'; failures=$((failures + 1)); }
-    { _cf_target_set 2026.11.2; } || { echo 'FAIL: cf target set for the resume case'; failures=$((failures + 1)); }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf old binary fixture'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; } || { echo 'FAIL: cf target set for the resume case'; failures=$((failures + 1)); }
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall must resume toward a committed target'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf resume must install the committed target'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf resume must install the committed target'; failures=$((failures + 1)); }
     # unsafe state dir (symlink): install must fail with the binary untouched
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf old binary fixture 2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf old binary fixture 2'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     ABOX_CF_VERSION_FILE="$tmp/cf-ddr-link/.abox-cloudflared-version"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
@@ -99875,69 +101692,73 @@ PY_SELFTEST_TAR
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail when the target cannot be recorded'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf failed upa must keep the old binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf failed upa must keep the old binary'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf failed upa must not restart tunnels'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S9: an override below the pin cannot hold the pin back; a newer
     # installed binary is never silently downgraded.
     rm -f "$ABOX_CF_BIN"
+    _CF_STUB_LATEST='2026.12.0'
     printf '%s\n' '2026.9.9' > "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA="$_cf_pin_sha"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SHA="$_cf_pin_sha"
     : > "$_cf_log"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install with an override below the pin must succeed'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.9.9'* ]] || { echo 'FAIL: cf install must warn about an override below the pin'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf install must fall back to the pin for a stale override'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary for a stale override'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf install must fall back to the pin for a stale override'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the pin binary for a stale override'; failures=$((failures + 1)); }
     # installed newer than the target: refuse, change nothing
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf newer binary fixture'; failures=$((failures + 1)); }
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_SHA_PATHS=''; _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"
     rm -f "$ABOX_CF_VERSION_FILE"
-    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
-    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unregistered dynamic binary it cannot authenticate'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf unregistered dynamic replacement must warn loudly'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf unregistered dynamic replacement must place the verified floor binary'; failures=$((failures + 1)); }
     # G4-01 (arb-B): an unauthenticated installed binary is NEVER
     # executed; it is replaced by the verified pin release, loudly.
     # Q4-5's refusal is superseded -- no execution can distinguish
     # "old release" from "unparsable", and the arbitration fixture
     # requires the unidentified case to reach the download path.
     # (Behaviour change for coordinator adjudication: see G4-01.)
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_SHA_PATHS=''
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unauthenticated installed binary with the verified pin'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf install must warn loudly when replacing an unauthenticated binary'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
     # Q4-5: a comparator error must fail closed, never install over
     # the newer binary (the old `|| _cmp=''` read every error as
     # "not a downgrade").
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture 2'; failures=$((failures + 1)); }
+    _CF_STUB_SHA=$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH"); _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"; _CF_STUB_API_FAIL=1
     rm -f "$ABOX_CF_VERSION_FILE"
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _CF_STUB_CMP_FAIL=1
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse when the version comparison fails'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf comparator-failure refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    _CF_STUB_CMP_FAIL=''
+    _CF_STUB_CMP_FAIL=''; _CF_STUB_SHA_PATHS=''; _CF_STUB_API_FAIL=''
     # S10: explicit registration only writes state; upa registers an
     # already-current binary instead of reinstalling it.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
+    _CF_STUB_LATEST='2026.12.1'
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SHA="$_cf_112_sha"
+    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of the installed version must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' && "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf register must write the target 0600'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' && "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf register must write the target 0600'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf register must not download'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf register must not restart tunnels'; failures=$((failures + 1)); }
     # digest mismatch: the installed bytes are not the trusted release
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SHA=''
+    _CF_STUB_SHA=''; _CF_STUB_SHA_PATHS=''
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a digest mismatch'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target'; failures=$((failures + 1)); }
     # no trusted digest for the installed version
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture 2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.2' || { echo 'FAIL: cf register fixture 2'; failures=$((failures + 1)); }
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a version with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (2)'; failures=$((failures + 1)); }
@@ -99945,7 +101766,7 @@ PY_SELFTEST_TAR
     # whose bytes match no trusted digest must never be executed, even
     # though its --version output looks plausible.
     : > "$tmp/cf-exec.log"
-    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.11.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.12.1 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA=''
@@ -99958,48 +101779,49 @@ PY_SELFTEST_TAR
     # digest table alone. A digest-matching binary whose --version
     # lies is still registered, and the exec log stays empty.
     : > "$tmp/cf-exec.log"
-    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.10.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.12.0 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA="$_cf_112_sha"
     # G4-01 (arb-B): this logging binary's bytes match no fixture,
     # so the content-aware sha stub needs the explicit path
-    # designation to fake its digest as the 2026.11.2 release.
+    # designation to fake its digest as the 2026.12.1 release.
     _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
     [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
     _CF_STUB_SHA_PATHS=''
     # Q4-10: an empty trusted digest never equals anything, even when
     # the digest computation itself fails with no output.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     case "$SB_ARCH" in
-        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='' ;;
-        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='' ;;
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_AMD64='' ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_ARM64='' ;;
     esac
     _CF_STUB_SHA_FAIL=1
-    ( _cf_register_current 2026.11.2 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
+    ( _cf_register_current 2026.12.1 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an empty trusted digest with a failing sha256sum'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf empty-digest refusal must write no target'; failures=$((failures + 1)); }
     _CF_STUB_SHA_FAIL=''
     case "$SB_ARCH" in
-        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_cf_112_sha" ;;
-        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64="$_cf_112_sha" ;;
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_AMD64="$_cf_112_sha" ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_ARM64="$_cf_112_sha" ;;
     esac
     # upa, already at latest but unregistered: register in place, no download/restart
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
-    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
+    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa already current and unregistered must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf upa already current must register the target'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' ]] || { echo 'FAIL: cf upa already current must register the target'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf upa already current must not download'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf upa already current must not restart tunnels'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_PATHS=''
     # S11: a held state lock blocks install/upa/cleanup from interleaving.
     rm -f "$ABOX_CF_VERSION_FILE"
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf lock fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf lock fixture'; failures=$((failures + 1)); }
     # The sleep child must not inherit the lock fd (8<&-): on bash <= 5.1
     # killing the holder orphans the sleep, and an inherited fd 8 keeps
     # the flock alive after the holder is dead, so the acquire-after-
@@ -100055,6 +101877,7 @@ PY_SELFTEST_TAR
     if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
     if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"
+    eval "$_cf_saved_github_api"
     eval "$_cf_saved_cmp"
     unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin _core_version_compare_real
     ABOX_CF_VERSION_FILE="$_cf_old_version_file"
@@ -100063,7 +101886,7 @@ PY_SELFTEST_TAR
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
+    unset _CF_STUB_LATEST _CF_STUB_API_SHA _CF_STUB_API_FAIL _CF_STUB_API_MISMATCH _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }
@@ -104039,6 +105862,234 @@ EOF_L2
         g2_func_contains clear_all_protocols '_clear_stale_nonport_env_vars' || { echo 'FAIL: L2 clear_all_protocols must call the non-port cleanup'; failures=$((failures + 1)); }
         XRAY_SLOT_CFG="$_l2_old_slot"; ABOX_DIR="$_l2_old_dir"; ABOX_ENV="$_l2_old_env"; ABOX_SB_CFG="$_l2_old_sb"; ABOX_HY2_CFG="$_l2_old_hy2"
     }
+    # Native-core impl selection (shadowsocks-rust / official hysteria):
+    # legacy empty impl must keep the old topology (never silently
+    # switch on OTA/restore), non-TTY/EOF prompts default native, an
+    # invalid preset is a hard error, and the shadowsocks family is
+    # enumerated with its real paths.
+    {
+        local _nc_old_core="${CORE:-}" _nc_old_ss="${SS_IMPL:-}" _nc_old_hy2="${HY2_IMPL:-}" _nc_old_arch="${SS_ARCH:-}" _nc_old_rel="${release:-}" _nc_out=''
+        CORE='singbox'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'builtin' && "$(hy2_impl_effective)" == 'builtin' ]] || { echo 'FAIL: legacy singbox empty impl must stay builtin/builtin'; failures=$((failures + 1)); }
+        CORE='xray'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'builtin' && "$(hy2_impl_effective)" == 'native' ]] || { echo 'FAIL: legacy xray empty impl must stay SS builtin + Hy2 native'; failures=$((failures + 1)); }
+        CORE='shadowsocks'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(ss_impl_effective)" == 'native' ]] || { echo 'FAIL: shadowsocks core empty impl must be native'; failures=$((failures + 1)); }
+        CORE='hysteria'; SS_IMPL=''; HY2_IMPL=''
+        [[ "$(hy2_impl_effective)" == 'native' ]] || { echo 'FAIL: hysteria core empty impl must be native'; failures=$((failures + 1)); }
+        SS_IMPL='native'; HY2_IMPL='builtin'; CORE='singbox'
+        [[ "$(ss_impl_effective)" == 'native' && "$(hy2_impl_effective)" == 'builtin' ]] || { echo 'FAIL: explicit impl must win over legacy default'; failures=$((failures + 1)); }
+        _nc_out=$(prompt_impl_choice ss '' </dev/null) || _nc_out='ERR'
+        [[ "$_nc_out" == 'native' ]] || { echo 'FAIL: non-TTY SS impl prompt must default native'; failures=$((failures + 1)); }
+        _nc_out=$(prompt_impl_choice hy2 builtin </dev/null) || _nc_out='ERR'
+        [[ "$_nc_out" == 'builtin' ]] || { echo 'FAIL: valid impl preset must be honoured without prompting'; failures=$((failures + 1)); }
+        if _nc_out=$(prompt_impl_choice ss bogus </dev/null); then
+            echo 'FAIL: invalid impl preset must be a hard error'; failures=$((failures + 1))
+        fi
+        [[ -z "$_nc_out" ]] || { echo 'FAIL: invalid impl preset must print nothing'; failures=$((failures + 1)); }
+        _nc_out=$(core_family_paths shadowsocks systemd) || _nc_out=''
+        [[ "$_nc_out" == *'/usr/local/bin/ssserver'* && "$_nc_out" == *'/etc/shadowsocks'* && "$_nc_out" == *'/etc/systemd/system/shadowsocks.service'* ]] || { echo 'FAIL: shadowsocks family paths (systemd) incomplete'; failures=$((failures + 1)); }
+        _nc_out=$(core_family_paths shadowsocks openrc) || _nc_out=''
+        [[ "$_nc_out" == *'/etc/init.d/shadowsocks'* && "$_nc_out" == *'/etc/conf.d/shadowsocks'* ]] || { echo 'FAIL: shadowsocks family paths (openrc) incomplete'; failures=$((failures + 1)); }
+        SS_ARCH='x86_64'; release='debian'
+        [[ "$(shadowsocks_asset_leaf v1.25.0)" == 'shadowsocks-v1.25.0.x86_64-unknown-linux-gnu.tar.xz' ]] || { echo 'FAIL: shadowsocks gnu asset leaf mismatch'; failures=$((failures + 1)); }
+        release='alpine'
+        [[ "$(shadowsocks_asset_leaf v1.25.0)" == 'shadowsocks-v1.25.0.x86_64-unknown-linux-musl.tar.xz' ]] || { echo 'FAIL: shadowsocks musl asset leaf mismatch'; failures=$((failures + 1)); }
+        CORE='shadowsocks'; MODE='SS'; SS_IMPL='native'; HY2_IMPL=''
+        validate_abox_env_semantics || { echo 'FAIL: shadowsocks:SS native env semantics must validate'; failures=$((failures + 1)); }
+        SS_IMPL='builtin'
+        if validate_abox_env_semantics; then echo 'FAIL: shadowsocks core with SS_IMPL=builtin must be rejected'; failures=$((failures + 1)); fi
+        CORE='hysteria'; MODE='HY2'; SS_IMPL=''; HY2_IMPL='builtin'
+        if validate_abox_env_semantics; then echo 'FAIL: hysteria core with HY2_IMPL=builtin must be rejected'; failures=$((failures + 1)); fi
+        SS_IMPL='bogus'; CORE='singbox'; MODE='ALL'; HY2_IMPL='native'
+        if validate_abox_env_semantics; then echo 'FAIL: bogus SS_IMPL must be rejected'; failures=$((failures + 1)); fi
+        # Armed deploy choice must survive mid-deploy load_abox_env of
+        # the old .env (S2 2026-12-07: confirm_deployment_replacement
+        # load unset/clobbered SS_IMPL/HY2_IMPL, set -u killed menus
+        # 5/10 and native companions never deployed). Disarmed loads
+        # must still read .env verbatim (OTA/uninstall/menu).
+        local _nc_env_tmp=''
+        _nc_env_tmp=$(mktemp /tmp/A-Box-impl-choice.XXXXXX 2>/dev/null || true)
+        if [[ -n "$_nc_env_tmp" ]]; then
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='builtin'\nHY2_IMPL='builtin'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            impl_choice_arm native native
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: armed load of old .env must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'native' && "$HY2_IMPL" == 'native' ]] || { echo 'FAIL: armed native choice clobbered by old .env load'; failures=$((failures + 1)); }
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='native'\nHY2_IMPL='native'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            impl_choice_arm builtin builtin
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: armed builtin load of old .env must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'builtin' && "$HY2_IMPL" == 'builtin' ]] || { echo 'FAIL: armed builtin choice clobbered by old .env load'; failures=$((failures + 1)); }
+            impl_choice_arm native ''
+            if load_abox_env "$_nc_env_tmp.missing" >/dev/null 2>&1; then echo 'FAIL: missing .env load must fail'; failures=$((failures + 1)); fi
+            [[ "$SS_IMPL" == 'native' && "$HY2_IMPL" == '' ]] || { echo 'FAIL: armed choice lost on load failure'; failures=$((failures + 1)); }
+            impl_choice_disarm
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='builtin'\nHY2_IMPL='native'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: disarmed load must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'builtin' && "$HY2_IMPL" == 'native' ]] || { echo 'FAIL: disarmed load must read .env impl values'; failures=$((failures + 1)); }
+            clear_abox_env_vars
+            [[ "$SS_IMPL" == '' && "$HY2_IMPL" == '' ]] || { echo 'FAIL: disarmed clear must reset impl to empty (bare refs, set -u)'; failures=$((failures + 1)); }
+            rm -f "$_nc_env_tmp"
+        else
+            echo 'FAIL: impl-choice fixture temp file'; failures=$((failures + 1))
+        fi
+        grep -q 'deploy_native_ss_standalone' "$0" || { echo 'FAIL: native SS standalone entry missing'; failures=$((failures + 1)); }
+        grep -q '9) deploy_native_ss_standalone' "$0" || { echo 'FAIL: menu 18-9 must dispatch native SS standalone'; failures=$((failures + 1)); }
+        grep -q 'shadowsocks/shadowsocks-rust:ss_core.tar.xz' "$0" || { echo 'FAIL: ss-rust fetch rule missing'; failures=$((failures + 1)); }
+        CORE="$_nc_old_core"; SS_IMPL="$_nc_old_ss"; HY2_IMPL="$_nc_old_hy2"; SS_ARCH="$_nc_old_arch"; release="$_nc_old_rel"
+    }
+
+    # S1 findings (2026-12-08): F1 native SS link must enter the
+    # subscription, F3 ShadowTLS link must carry the live handshake
+    # SNI (not the stale standalone link), F4 export must not skip
+    # shadowsocks/ss or sing-box/shadowtls-ss, F2 mirror resolution
+    # must fall back to the pinned mirror version when CORE-VERSIONS
+    # has no line for the core yet (ss-rust) and upstream API is down.
+    {
+        local _s1_d="$tmp/s1-links" _s1_link='' _s1_host='' _s1_n=''
+        mkdir -p "$_s1_d/users" "$_s1_d/sub" "$_s1_d/ddr/standalone-links.d"
+        printf "CORE='shadowsocks'\nMODE='SS'\nSS_IMPL='native'\nSS_PORT='8443'\nLINK_IP='203.0.113.10'\n" > "$_s1_d/.env"
+        printf '%s' '{"server":"::","server_port":8443,"password":"c2VydmVyc2VjcmV0MTIzNA==","method":"2022-blake3-aes-128-gcm","mode":"tcp_and_udp"}' > "$_s1_d/ss.json"
+        printf '%s' '{"inbounds":[{"type":"shadowtls","tag":"shadowtls-in","listen":"::","listen_port":10443,"version":3,"users":[{"password":"outerpass"}],"handshake":{"server":"www.sydney.edu.au","server_port":443},"detour":"shadowtls-ss"},{"type":"shadowsocks","tag":"shadowtls-ss","listen":"127.0.0.1","method":"2022-blake3-aes-128-gcm","password":"aW5uZXJzZWNyZXQxMjM0"}]}' > "$_s1_d/sb.json"
+        printf '%s' '{"core":"shadowsocks","tag":"ss","protocol":"shadowsocks","server_secret":"","users":[{"name":"main","secret":"c2VydmVyc2VjcmV0MTIzNA=="}]}' > "$_s1_d/users/shadowsocks__ss.json"
+        printf '%s' '{"core":"sing-box","tag":"shadowtls-ss","protocol":"shadowsocks","server_secret":"","users":[{"name":"main","secret":"aW5uZXJzZWNyZXQxMjM0"}]}' > "$_s1_d/users/sing-box__shadowtls-ss.json"
+        _s1_link=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_link shadowsocks ss main 2>/dev/null) || _s1_link=''
+        [[ "$_s1_link" == ss://*':8443#ss-main' ]] || { echo 'FAIL: S1 F1 native SS users_link must build ss://...:8443#ss-main'; failures=$((failures + 1)); }
+        _s1_link=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_link sing-box shadowtls-ss main 2>/dev/null) || _s1_link=''
+        _s1_host=$(printf '%s' "${_s1_link##*shadow-tls=}" | cut -d'#' -f1 | base64 -d 2>/dev/null | jq -r '.host // ""' 2>/dev/null)
+        [[ "$_s1_link" == ss://*'?shadow-tls='* && "$_s1_host" == 'www.sydney.edu.au' ]] || { echo 'FAIL: S1 F3 ShadowTLS users_link must carry the live handshake SNI'; failures=$((failures + 1)); }
+        _s1_n=$(ABOX_DIR="$_s1_d/ddr" ABOX_USERS_DIR="$_s1_d/users" SUBSCRIBE_DIR="$_s1_d/sub" ABOX_ENV="$_s1_d/.env" ABOX_SS_CFG="$_s1_d/ss.json" ABOX_SB_CFG="$_s1_d/sb.json" LINK_IP='203.0.113.10' users_export_all 2>"$_s1_d/err") || _s1_n=''
+        [[ "$_s1_n" == '2' ]] || { echo 'FAIL: S1 F4 export must export native SS + ShadowTLS (2 links)'; failures=$((failures + 1)); }
+        ! grep -q 'link build failed' "$_s1_d/err" || { echo 'FAIL: S1 F4 export must not skip shadowsocks/ss or shadowtls-ss'; failures=$((failures + 1)); }
+        grep -q ':8443#ss-main' "$_s1_d/sub/uri-list.txt" || { echo 'FAIL: S1 F1 uri-list.txt must hold the native SS link'; failures=$((failures + 1)); }
+        [[ -s "$_s1_d/sub/subscription.base64" ]] || { echo 'FAIL: S1 F1 subscription.base64 must be written'; failures=$((failures + 1)); }
+        mkdir -p "$_s1_d/mirror"
+        printf 'updated_at_utc=%s\nXray=v26.11.9\nsing-box=v1.14.8\nHysteria=app/v2.14.0\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$_s1_d/mirror/CORE-VERSIONS"
+        ( cd "$_s1_d/mirror" && sha256sum CORE-VERSIONS > SHA256SUMS )
+        _s1_link=$(
+            ABOX_CORE_MIRROR_BASE='https://mirror.example.invalid/core-binaries'
+            ABOX_SIGNING_ENFORCE=0
+            _s1_mirror="$_s1_d/mirror"
+            curl() {
+                local _out='' _url='' _prev='' _a=''
+                for _a in "$@"; do [[ "$_prev" == '-o' ]] && _out="$_a"; _prev="$_a"; _url="$_a"; done
+                case "$_url" in
+                    */CORE-VERSIONS) cp "$_s1_mirror/CORE-VERSIONS" "$_out" ;;
+                    */SHA256SUMS) cp "$_s1_mirror/SHA256SUMS" "$_out" ;;
+                    *) return 22 ;;
+                esac
+            }
+            github_api_get() { return 1; }
+            clear_core_release_resolution shadowsocks/shadowsocks-rust
+            resolve_core_release_target shadowsocks/shadowsocks-rust 2>/dev/null \
+                && printf '%s %s' "$(core_resolved_version shadowsocks/shadowsocks-rust)" "$(core_resolved_source shadowsocks/shadowsocks-rust)"
+        ) || _s1_link=''
+        [[ "$_s1_link" == "$ABOX_SHADOWSOCKS_MIRROR_VERSION mirror"* ]] || { echo 'FAIL: S1 F2 resolve must fall back to pinned mirror version when CORE-VERSIONS lacks Shadowsocks'; failures=$((failures + 1)); }
+    }
+    # ===== Final batch (20261207) regression block =====
+    # H1: standalone Hy2 resets impl markers after loading old .env;
+    # menu 4/9 native topologies validate.
+    g2_func_contains deploy_official_hy2 "impl_choice_arm '' native" || { echo 'FAIL: H1 deploy_official_hy2 must arm impl markers'; failures=$((failures + 1)); }
+    {
+        local _h1_core="${CORE:-}" _h1_mode="${MODE:-}" _h1_ss="${SS_IMPL:-}" _h1_hy2="${HY2_IMPL:-}"
+        CORE='hysteria'; MODE='HY2'; SS_IMPL=''; HY2_IMPL='native'
+        validate_abox_env_semantics || { echo 'FAIL: H1 menu4 hysteria native topology must validate'; failures=$((failures + 1)); }
+        CORE='singbox'; MODE='ALL'; SS_IMPL='native'; HY2_IMPL='native'
+        validate_abox_env_semantics || { echo 'FAIL: H1 menu9 singbox native/native topology must validate'; failures=$((failures + 1)); }
+        CORE="$_h1_core"; MODE="$_h1_mode"; SS_IMPL="$_h1_ss"; HY2_IMPL="$_h1_hy2"
+    }
+    # M1: health probe source carries the native sidecar missing-unit gate.
+    grep -Fq 'native sidecar unit missing' "$source_body_file" || { echo 'FAIL: M1 health probe native sidecar gate missing'; failures=$((failures + 1)); }
+    # M3: cloudflared fallback decision matrix.
+    [[ "$(_cf_fallback_decision '' 2027.1.0 latest 2026.12.0)" == 'install-fallback' ]] || { echo 'FAIL: M3 no installed + latest fail must install floor'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2026.11.2 2027.1.0 latest 2026.12.0)" == 'install-fallback' ]] || { echo 'FAIL: M3 older installed + latest fail must install floor'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2026.12.0 2027.1.0 latest 2026.12.0)" == 'keep-installed' ]] || { echo 'FAIL: M3 installed at floor must keep'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2027.0.0 2027.1.0 latest 2026.12.0)" == 'keep-installed' ]] || { echo 'FAIL: M3 installed newer than floor must not downgrade'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision '' 2026.12.0 fallback 2026.12.0)" == 'fail' ]] || { echo 'FAIL: M3 floor candidate failure must fail'; failures=$((failures + 1)); }
+    g2_func_contains install_cloudflared '_cf_download_verified' || { echo 'FAIL: M3 install must use verified download helper'; failures=$((failures + 1)); }
+    g2_func_contains argo_update_cloudflared '_cf_fallback_decision' || { echo 'FAIL: M3 upa must use fallback decision'; failures=$((failures + 1)); }
+    # M4: Caddy foreign newer/equal refused without execution or install;
+    # owned digest match skips, mismatch reinstalls.
+    for _caddy_fake_ver in 2.11.10 2.11.9; do
+        ( _caddy_dir="$tmp/caddy-foreign-$_caddy_fake_ver"; mkdir -p "$_caddy_dir"
+          ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+          printf '%s\n' '#!/bin/sh' "echo ran >> $_caddy_dir/ran" "echo \"v$_caddy_fake_ver h1:fake\"" > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+          _wallos_caddy_resolve_latest() { printf '%s %s %s' '2.11.9' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; }
+          _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+          ! install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" && ! -e "$_caddy_dir/ran" ]] ) || { echo "FAIL: M4 Caddy foreign $_caddy_fake_ver must be refused unexecuted"; failures=$((failures + 1)); }
+    done
+    ( _caddy_dir="$tmp/caddy-owned-match"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf 'owned-bytes' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      printf '2.11.9 %s\n' "$(command sha256sum "$ABOX_CADDY_BIN" | awk '{print $1}')" > "$ABOX_CADDY_OWNED_FILE"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" ]] ) || { echo 'FAIL: M4 Caddy owned digest match at floor must skip install'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-owned-tamper"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf 'tampered' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      printf '2.11.9 %s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' > "$ABOX_CADDY_OWNED_FILE"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { [[ "$1" == '2.11.9' ]] && echo "$1" > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ "$(cat "$_caddy_dir/called" 2>/dev/null)" == '2.11.9' ]] ) || { echo 'FAIL: M4 Caddy owned digest mismatch must reinstall verified floor'; failures=$((failures + 1)); }
+    # M5: wgcf foreign refused; latest-digest adoption; owned check.
+    ( _wgcf_dir="$tmp/wgcf-foreign"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"
+      printf 'foreign' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
+      wgcf_resolve_version() { return 1; }
+      ! warp_fetch_wgcf >/dev/null 2>&1 && [[ "$(cat "$WGCF_BIN")" == 'foreign' ]] ) || { echo 'FAIL: M5 wgcf foreign binary must not be overwritten'; failures=$((failures + 1)); }
+    ( _wgcf_dir="$tmp/wgcf-adopt"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"
+      printf 'latest-bytes' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      _wgcf_sha=$(command sha256sum "$WGCF_BIN" | awk '{print $1}')
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' "$_wgcf_sha"; }
+      warp_fetch_wgcf >/dev/null 2>&1 && _wgcf_is_owned && [[ "$(wgcf_installed_version)" == '2.3.1' ]] ) || { echo 'FAIL: M5 wgcf latest-digest adoption must record ownership'; failures=$((failures + 1)); }
+    # D1: probe chain name length cap + sweep + foreign exclusion.
+    _probe_worst="AB-probe-1234567-32767-4"
+    (( ${#_probe_worst} <= 28 )) || { echo 'FAIL: D1 probe chain worst-case name exceeds 28'; failures=$((failures + 1)); }
+    grep -Fq 'AB-probe-$$-${RANDOM}-${_probe_try}' "$source_body_file" || { echo 'FAIL: D1 short probe chain name missing'; failures=$((failures + 1)); }
+    grep -Fq 'stale probe chain' "$source_body_file" || { echo 'FAIL: D1 stale probe sweep missing'; failures=$((failures + 1)); }
+    # D2: desired publish wiring on all rewrite paths.
+    g2_func_contains users_sync "publish-desired" || { echo 'FAIL: D2 users_sync publish-desired missing'; failures=$((failures + 1)); }
+    g2_func_contains _routing_commit_applied_and_restart '_xrc_publish_desired_best_effort' || { echo 'FAIL: D2 routing desired publish missing'; failures=$((failures + 1)); }
+    grep -Fq '_xrc_publish_desired_best_effort "$cfg"' "$source_body_file" || { echo 'FAIL: D2 nsni desired publish missing'; failures=$((failures + 1)); }
+    g2_func_contains restore_from_backup '_xrc_publish_desired_best_effort' || { echo 'FAIL: D2 restore desired publish missing'; failures=$((failures + 1)); }
+    ( _d2_dir="$tmp/d2-desired"; mkdir -p "$_d2_dir"
+      ABOX_DIR="$_d2_dir"; XRAY_SLOT_CFG="$_d2_dir/xray.json"
+      printf '{"inbounds":[]}' > "$XRAY_SLOT_CFG"
+      _xrc_publish_desired_best_effort && [[ "$(cat "$XRAY_SLOT_CFG")" == "$(cat "$_d2_dir/.xray-desired-config.json")" ]] && [[ ! -e "$_d2_dir/.xray-desired-publish-pending" ]] ) || { echo 'FAIL: D2 desired publish helper must publish live config'; failures=$((failures + 1)); }
+    # D3: Snell single-user gates.
+    g2_func_contains users_link "snell" || { echo 'FAIL: D3 users_link snell gate missing'; failures=$((failures + 1)); }
+    grep -Fq 'snell_single_user_note' "$source_body_file" || { echo 'FAIL: D3 snell single-user note missing'; failures=$((failures + 1)); }
+    for _lang in zh en ru fa zh-tw ja; do
+        [[ -n "${_TR_MSG[${_lang}:snell_single_user_note]:-}" ]] || { echo "FAIL: D3 snell note missing lang $_lang"; failures=$((failures + 1)); }
+    done
+    # D4: native firewall record restore wiring.
+    g2_func_contains _tx_restore_preclean_fw_rules '.firewall-native.rules' || { echo 'FAIL: D4 native record restore missing'; failures=$((failures + 1)); }
+    g2_func_contains _tx_count_owned_fw_rules 'ABOX_FW_STATE' || { echo 'FAIL: D4 native count missing'; failures=$((failures + 1)); }
+    # D5: Argo ws registry targeted removal keeps live inbound registry.
+    ( _d5_dir="$tmp/d5-argo"; mkdir -p "$_d5_dir/users.d"
+      ABOX_USERS_DIR="$_d5_dir/users.d"; USERS_DIR="$_d5_dir/users.d"
+      printf '{"core":"sing-box","tag":"vmess-ws-in","inbound_snapshot":{"tag":"vmess-ws-in"}}' > "$_d5_dir/users.d/sing-box__vmess-ws-in.json"
+      printf '{"core":"sing-box","tag":"vless-ws-in","inbound_snapshot":{"tag":"vless-ws-in"}}' > "$_d5_dir/users.d/sing-box__vless-ws-in.json"
+      printf '{"inbounds":[{"tag":"vless-ws-in"}]}' > "$_d5_dir/sb.json"
+      _argo_ws_registries_remove "$_d5_dir/sb.json" && [[ ! -e "$_d5_dir/users.d/sing-box__vmess-ws-in.json" && -e "$_d5_dir/users.d/sing-box__vless-ws-in.json" ]] ) || { echo 'FAIL: D5 ws registry removal must drop absent, keep live'; failures=$((failures + 1)); }
+    # D6: routeOnly sniffing + probe timing.
+    _routeonly_n=$(grep -c 'routeOnly:true' "$source_body_file" || true)
+    (( _routeonly_n >= 4 )) || { echo 'FAIL: D6 sniffing routeOnly missing'; failures=$((failures + 1)); }
+    grep -Fq 'time_total' "$source_body_file" || { echo 'FAIL: D6 probe time_total missing'; failures=$((failures + 1)); }
+    # M2: native SS config keeps SS_PASS; absent clears SS_PASS+SS_IMPL.
+    ( _m2_dir="$tmp/m2-native-ss"; mkdir -p "$_m2_dir"
+      ABOX_ENV="$_m2_dir/.env"; ABOX_DIR="$_m2_dir"
+      XRAY_SLOT_CFG="$_m2_dir/no-xray.json"; ABOX_SB_CFG="$_m2_dir/no-sb.json"; ABOX_SS_CFG="$_m2_dir/ss.json"
+      printf 'SS_PASS=keepme\nSS_IMPL=native\n' > "$ABOX_ENV"
+      printf '{"password":"x"}' > "$ABOX_SS_CFG"
+      _clear_stale_nonport_env_vars >/dev/null 2>&1 && grep -q '^SS_PASS=keepme$' "$ABOX_ENV" ) || { echo 'FAIL: M2 native SS alive must keep SS_PASS'; failures=$((failures + 1)); }
+    ( _m2_dir="$tmp/m2-native-ss2"; mkdir -p "$_m2_dir"
+      ABOX_ENV="$_m2_dir/.env"; ABOX_DIR="$_m2_dir"
+      XRAY_SLOT_CFG="$_m2_dir/no-xray.json"; ABOX_SB_CFG="$_m2_dir/no-sb.json"; ABOX_SS_CFG="$_m2_dir/no-ss.json"
+      printf 'SS_PASS=gone\nSS_IMPL=native\nHY2_IMPL=native\n' > "$ABOX_ENV"
+      _clear_stale_nonport_env_vars >/dev/null 2>&1 && grep -q '^SS_PASS=""$' "$ABOX_ENV" && grep -q '^SS_IMPL=""$' "$ABOX_ENV" ) || { echo 'FAIL: M2 native SS gone must clear SS_PASS and SS_IMPL'; failures=$((failures + 1)); }
     # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the
@@ -104142,6 +106193,9 @@ main_loop() {
         # never displayed (build_status_str cost a systemctl batch for
         # nothing). load_abox_env stays: it refreshes the CORE/MODE
         # globals the menu display and deploy branches read.
+        # A finished/failed deploy's armed impl choice ends here: this
+        # ordinary load must read .env, never resurrect the choice.
+        impl_choice_disarm
         load_abox_env "$ABOX_ENV" 2>/dev/null || true
         clear
         _menu_banner

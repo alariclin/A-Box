@@ -31,25 +31,25 @@
 更多协议（菜单 18）：
 
 ![更多协议](docs/showcase-more-protocols-zh.png)
-选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality
+选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
 ## 这是什么
 
-A-Box 是一个单文件 Bash 脚本（`install.sh`，约 104,333 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2Ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
+A-Box 是一个单文件 Bash 脚本（`install.sh`，约 106,387 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2Ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
 
 ## 快速开始
 
 官方来源，命令已锁定到不可变的提交：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方镜像（与上面是同一个锁定文件，仅作传输通道，不是官方入口）。不要直接运行：先下载，再与官方来源逐字节比对，通过后才运行。仅在信任该代理时使用镜像；未经核对的镜像文件不得用于生产：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/3e3be9517295104773d68cf48d889268aa324fc6/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cd32df7f27a67db069b9c64618266c81c19fa72d/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -68,7 +68,7 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 | 4 | Hysteria 2（官方服务端） | 9 | Hysteria 2（sing-box） |
 | 5 | 全协议三合一（Xray+Hy2） | 10 | 全协议三合一（sing-box） |
 
-Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 与 Hysteria 2，不含 XHTTP。XHTTP 已移至菜单 18（更多协议）作为独立入口。
+Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 与 Hysteria 2，不含 XHTTP。XHTTP 已移至菜单 18（更多协议）作为独立入口。 Shadowsocks-2022 部署（菜单 2/3/5/7/8/10）会询问使用原生 shadowsocks-rust 服务端还是核心内置实现，默认原生；sing-box 的 Hysteria 2 部署（菜单 9/10）同样询问官方 hysteria 服务端还是 sing-box 内置，默认原生。非交互部署取原生默认。
 
 | 编号 | 工具与系统 | 编号 | 运维与策略 |
 |---:|---|---:|---|
@@ -93,6 +93,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | 6 | Argo (CDN) | VMess / VLESS 经 WebSocket 走 Cloudflare 隧道，服务器不开任何入站端口。临时隧道是随机 `*.trycloudflare.com` 地址，重启即变；固定隧道用你自己的域名和隧道令牌 |
 | 7 | Snell-V6 | sing-box 的 Snell v6，TCP/UDP，默认随机端口（20000–55000），UUID 作 PSK；需 sing-box 1.14+ / Shadowrocket / Surge 5.20+/6.7+ / Throne，v1–v4 客户端无法连接 v6 节点 |
 | 8 | VLESS-XHTTP-Reality | Xray 的 VLESS + XHTTP + Reality，默认端口 2053；直连部署（Reality SNI，mode auto，path /xhttp）。其子菜单里的 CDN 选项仅为结构入口，不会实际部署 |
+| 9 | Shadowsocks-2022 (shadowsocks-rust) | 独立原生 Shadowsocks-2022（shadowsocks-rust），TCP/UDP，默认端口 8443 |
 
 ## 状态面板
 
@@ -134,9 +135,11 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **快速模式。** 设置 `ABOX_FAST=1` 后，部署过程中的重复确认提示会被跳过。
 
+**原生伴随核心选择。** `ABOX_SS_IMPL` 与 `ABOX_HY2_IMPL` 预选组合部署中 Shadowsocks / Hysteria 的实现：`native` 使用独立伴随核心（shadowsocks-rust / 官方 Hysteria），`builtin` 使用 sing-box 内置入站。留空（默认）时交互询问，无终端时默认 `native`；非法值直接报错。Wallos 私用部署建议在隧道域名前加 Cloudflare Access，避免登录页公开可达。
+
 **备份、升级与 OTA。** 配置备份/恢复使用带版本号的清单格式与恢复密钥（`--export-backup-key`）。核心升级保留现有节点参数；脚本自身的 OTA 更新会显示 SHA-256 并要求明确确认。Xray Geo 数据可单独更新。
 
-**核心版本。** Xray、sing-box 与 Hysteria 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。上游下载失败后，自动恢复先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式 `pinned` 策略选择 `install.sh` 中配置的默认兼容版本；显式版本覆盖则请求其指定标签，并优先于更新策略。两者通过镜像恢复时都必须匹配所选标签。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 锁定为 `2026.10.2`，Wallos 的 HTTPS 前端 Caddy 锁定为 `2.11.7`，两者均带 SHA-256 校验。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
+**核心版本。** Xray、sing-box、Hysteria 与 shadowsocks-rust 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。上游下载失败后，自动恢复先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式 `pinned` 策略选择 `install.sh` 中配置的默认兼容版本；显式版本覆盖则请求其指定标签，并优先于更新策略。两者通过镜像恢复时都必须匹配所选标签。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 与 Wallos 的 HTTPS 前端 Caddy 均在 digest/checksums 交叉校验后安装最新稳定版，失败时回退到已验地板版 cloudflared `2026.12.0` 与 Caddy `2.11.9`。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
 
 **SNI 候选。** 仓库自带 4,092 条候选域名种子列表（`data/sni-candidates.txt`）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
 

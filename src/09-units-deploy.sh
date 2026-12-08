@@ -1270,7 +1270,7 @@ remove_abox_created_service_users() {
     local rec='' u='' shell='' _pu='' _rest='' _line='' _rec_uid='' _uid='' _safe_grp='' _g='' _kept='' _new='' _moved=0 _orig_gid=''
     rec="${ABOX_DIR:-/etc/ddr}/.created-service-users"
     if [[ ! -f "$rec" || -L "$rec" ]]; then
-        for u in abox-xray abox-singbox abox-hysteria; do
+        for u in abox-xray abox-singbox abox-hysteria abox-shadowsocks; do
             if getent passwd "$u" >/dev/null 2>&1; then
                 msg "${YELLOW}[!] Service user ${u} exists but is not recorded as created by this script; keeping it.${NC}" >&2
             fi
@@ -1284,7 +1284,7 @@ remove_abox_created_service_users() {
             *:* ) u="${_line%%:*}"; _rec_uid="${_line#*:}" ;;
             * ) u="$_line"; _rec_uid='' ;;
         esac
-        case "$u" in abox-xray|abox-singbox|abox-hysteria) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
+        case "$u" in abox-xray|abox-singbox|abox-hysteria|abox-shadowsocks) ;; *) msg "${YELLOW}[!] Ignoring unexpected recorded service user ${u}.${NC}" >&2; printf '%s\n' "$_line" >> "$_kept"; continue ;; esac
         if ! getent passwd "$u" >/dev/null 2>&1; then continue; fi
         # R14C10-02: an old name-only record cannot verify the UID;
         # keep it conservatively instead of deleting by name alone.
@@ -1401,14 +1401,23 @@ remove_abox_created_service_users() {
 # conjunct below holds; any doubt keeps the binary. Fail closed.
 abox_caddy_owned() {
     local _unit='' _unit_found=0 _ref='' _dpkg_err='' _dpkg_rc=0 _rpm_err='' _rpm_rc=0
-    [[ -f /usr/local/bin/caddy && ! -L /usr/local/bin/caddy ]] || return 1
-    if [[ -f /etc/ddr/.abox-caddy-owned ]]; then
+    [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    if [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]]; then
+        # M4: a digest record binds ownership to the exact bytes we
+        # installed; replaced bytes at the owned path are not ours to
+        # delete. A legacy empty marker keeps the old verdict.
+        local _rec='' _rec_ver='' _rec_sha='' _bin_sha=''
+        if _rec=$(_wallos_caddy_owned_record 2>/dev/null); then
+            read -r _rec_ver _rec_sha <<< "$_rec"
+            _bin_sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+            [[ "$_bin_sha" == "$_rec_sha" ]] || return 1
+        fi
         return 0
     fi
     # Legacy: pinned version only. A-Box installs exactly
     # WALLOS_CADDY_VERSION; any other version was not put here by us.
     # A binary that cannot even report a version fails closed here.
-    [[ "$(/usr/local/bin/caddy version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" == "v${WALLOS_CADDY_VERSION}" ]] || return 1
+    [[ "$("$ABOX_CADDY_BIN" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" == "v${WALLOS_CADDY_VERSION}" ]] || return 1
     # Legacy: an A-Box-managed caddy front unit must exist, proving
     # A-Box set up the front that uses this binary.
     for _unit in /etc/systemd/system/abox-wallos-caddy.service /etc/init.d/abox-wallos-caddy; do
@@ -1423,14 +1432,14 @@ abox_caddy_owned() {
     # verdicts mean proceed, anything else (e.g. a database error)
     # means unknown, so keep the binary.
     if command -v dpkg >/dev/null 2>&1; then
-        _dpkg_err="$(dpkg -S /usr/local/bin/caddy 2>&1 >/dev/null)" || _dpkg_rc=$?
+        _dpkg_err="$(dpkg -S "$ABOX_CADDY_BIN" 2>&1 >/dev/null)" || _dpkg_rc=$?
         if (( _dpkg_rc == 0 )); then
             return 1
         fi
         grep -q 'no path found matching pattern' <<< "$_dpkg_err" 2>/dev/null || return 1
     fi
     if command -v rpm >/dev/null 2>&1; then
-        _rpm_err="$(rpm -qf /usr/local/bin/caddy 2>&1 >/dev/null)" || _rpm_rc=$?
+        _rpm_err="$(rpm -qf "$ABOX_CADDY_BIN" 2>&1 >/dev/null)" || _rpm_rc=$?
         if (( _rpm_rc == 0 )); then
             return 1
         fi
@@ -1446,7 +1455,7 @@ abox_caddy_owned() {
         case "$_ref" in
             /etc/systemd/system/abox-wallos-caddy.service|/etc/init.d/abox-wallos-caddy) continue ;;
         esac
-        if grep -qF '/usr/local/bin/caddy' "$_ref" 2>/dev/null; then
+        if grep -qF "$ABOX_CADDY_BIN" "$_ref" 2>/dev/null; then
             return 1
         fi
         # R37-02: a bare `ExecStart=caddy ...` is resolved by systemd
@@ -1496,7 +1505,11 @@ remove_ddr_runtime_state_files() {
         "$ABOX_DIR/.traffic-rollover-in-progress" \
         "$ABOX_DIR/.xray-cfg-autorecover" "$ABOX_DIR/.xray-cfg-autorecover.status" \
         "$ABOX_DIR/argo.log" "$ABOX_DIR/argo-vmess.log" "$ABOX_DIR/argo-vless.log" \
+        "$ABOX_WGCF_VERSION_FILE" "$ABOX_WGCF_OWNED_FILE" \
         2>/dev/null || true
+    if [[ -d "$ABOX_WARP_STATE_DIR" && ! -L "$ABOX_WARP_STATE_DIR" ]]; then
+        rm -rf -- "$ABOX_WARP_STATE_DIR" 2>/dev/null || true
+    fi
 }
 
 do_cleanup() {
@@ -1510,7 +1523,7 @@ do_cleanup() {
         ABOX_DEPLOY_TX_EPHEMERAL_DIR="$uninstall_tx_dir"
         ABOX_DIE_HOOK='cleanup_ephemeral_deployment_transaction_dir'
     fi
-    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria || die 'Cleanup aborted: could not open the backup transaction.'
+    begin_deployment_transaction 'full A-Box cleanup' xray sing-box hysteria shadowsocks || die 'Cleanup aborted: could not open the backup transaction.'
     if [[ -n "$uninstall_tx_dir" ]]; then
         ensure_backup_auth_key || die "$(tr_msg cu_tx_key_new)"
         IFS= read -r uninstall_tx_value < "$ABOX_BACKUP_KEY" || die "$(tr_msg cu_tx_key_read)"
@@ -1710,6 +1723,17 @@ do_cleanup() {
     # must never keep routing/traffic state behind, and the traffic
     # quartet must never be split, or a reset leaves "blocked, no
     # snapshot" behind (H-05). Best-effort, like the old rm line.
+    # M5: remove wgcf only when the ownership record proves the exact
+    # installed bytes are ours; a foreign/tampered binary stays. The
+    # verdict must run before remove_ddr_runtime_state_files drops
+    # the version record.
+    if _wgcf_is_owned; then
+        if rm -f -- "$WGCF_BIN"; then
+            rm -f -- "$ABOX_WGCF_OWNED_FILE" || true
+        else
+            msg "${YELLOW}[!] Failed to remove $WGCF_BIN; keeping the ownership record so the leftover binary can be removed later.${NC}"
+        fi
+    fi
     remove_ddr_runtime_state_files
     # R12C10-01: refuse a mountpoint at or under standalone-links.d before
     # deleting, and propagate deletion failures instead of suppressing them.
@@ -1719,10 +1743,8 @@ do_cleanup() {
     for _wf in /etc/fail2ban/filter.d/A-Box-wallos.conf /etc/fail2ban/jail.d/A-Box-wallos.local /etc/fail2ban/action.d/A-Box-wallos-dockeruser.conf; do
         if [[ -f "$_wf" ]] && grep -Fxq '# Managed by A-Box' "$_wf" 2>/dev/null; then rm -f "$_wf" || true; fi
     done
-    # M-12(3): /usr/local/bin/wgcf is intentionally NOT removed here:
-    # no A-Box ownership marker exists for it, so deleting it could
-    # destroy a foreign binary. Removal waits for an unmarked-binary
-    # ownership rule (see arbitration).
+    # M5: /usr/local/bin/wgcf was handled above via its ownership
+    # record (deleted only when the record digest matches the bytes).
     # S-UNINSTALL-01: decide caddy ownership BEFORE wallos_https_teardown
     # deletes the front unit the legacy rule needs as evidence. The
     # binary itself is removed below, after the front is down.
@@ -1741,8 +1763,8 @@ do_cleanup() {
     if (( _caddy_owned == 1 )) && ! is_service_running abox-wallos-caddy 2>/dev/null; then
         # 05e1-M2: binary first, marker only once the binary is gone
         # (same reason as the cloudflared block above).
-        if rm -f /usr/local/bin/caddy; then
-            rm -f /etc/ddr/.abox-caddy-owned || true
+        if rm -f "$ABOX_CADDY_BIN"; then
+            rm -f "$ABOX_CADDY_OWNED_FILE" || true
         else
             msg "${YELLOW}[!] Failed to remove /usr/local/bin/caddy; keeping the ownership marker so the leftover binary can be removed later.${NC}"
         fi
@@ -1973,7 +1995,7 @@ preflight_reset_ownership() {
         auxiliary_content_is_abox_managed "$runtime_file" "$runtime_file" || return 1
         path_tree_has_mountpoint "$runtime_file" && return 1
     done
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         abox_owns_service "$srv" || continue
         core_paths=$(core_family_paths "$srv") || return 1
         while IFS= read -r path; do
@@ -2071,6 +2093,16 @@ protocol_inventory() {
     if [[ -f /etc/hysteria/config.yaml && ! -L /etc/hysteria/config.yaml ]]; then
         printf 'hy2\thy2-official\thysteria2\t%s\n' "$(xl_hy2_port)"
     fi
+    cfg='/etc/shadowsocks/config.json'
+    if [[ -f "$cfg" && ! -L "$cfg" ]]; then
+        _stripped=$(jsonc_strip_comments "$cfg" 2>/dev/null) || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; _stripped=''; }
+        if [[ -n "${_stripped//[[:space:]]/}" ]]; then
+            printf '%s' "$_stripped" | jq -r 'select(.server_port != null) | "shadowsocks\tss\tshadowsocks\t\(.server_port)"' || { echo "A-Box: protocol_inventory: cannot parse $cfg" >&2; failed=1; }
+        elif (( failed == 0 )); then
+            echo "A-Box: protocol_inventory: $cfg is empty after stripping comments" >&2
+            failed=1
+        fi
+    fi
     return "$failed"
 }
 
@@ -2078,6 +2110,7 @@ _protocol_cfg_of() { # $1 = core -> cfg|bin|svc
     case "$1" in
         xray) printf '%s|%s|%s' "$XRAY_SLOT_CFG" '/usr/local/bin/xray' 'xray' ;;
         sing-box) printf '%s|%s|%s' "${ABOX_SB_CFG:-/etc/sing-box/config.json}" '/usr/local/bin/sing-box' 'sing-box' ;;
+        shadowsocks) printf '%s|%s|%s' '/etc/shadowsocks/config.json' '/usr/local/bin/ssserver' 'shadowsocks' ;;
         *) return 1 ;;
     esac
 }
@@ -2109,6 +2142,46 @@ _xrc_publish_desired_config() {
     [[ "$_sz" =~ ^[0-9]+$ && "$_sz" -gt 0 && "$_sz" -le 1048576 ]] || return 1
     install_file_atomically "$cfg" "$dest" 600 || return 1
     return 0
+}
+
+# D2 (final batch): best-effort desired publish for every live-xray
+# rewrite path (users_sync ordinary edits, routing apply, SNI apply,
+# backup restore). A stale desired file still carries deleted users'
+# credentials, and xray_config_autorecover would resurrect them after
+# a config fault. Publish failure records a generic pending todo
+# ($ABOX_DIR/.xray-desired-publish-pending): src/06 refuses the stale
+# desired file and any backup as recovery source while it exists,
+# and the user guard retries the publish each tick. The committed
+# operation itself never rolls back for this.
+_xrc_desired_publish_pending_path() {
+    printf '%s' "${ABOX_DIR:-/etc/ddr}/.xray-desired-publish-pending"
+}
+_xrc_publish_desired_best_effort() { # [$1=live xray cfg path]
+    local cfg="${1:-${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}}" _pending='' _dest=''
+    _pending=$(_xrc_desired_publish_pending_path)
+    if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+        # No live xray config: a leftover desired file describes a
+        # topology that no longer exists; drop it and the todo.
+        _dest=$(_xrc_desired_config_path)
+        rm -f -- "$_dest" "$_pending" 2>/dev/null || true
+        return 0
+    fi
+    if XRAY_SLOT_CFG="$cfg" _xrc_publish_desired_config; then
+        rm -f -- "$_pending" 2>/dev/null || true
+        return 0
+    fi
+    local _dir='' _tmp=''
+    _dir=$(dirname -- "$_pending")
+    if [[ -d "$_dir" && ! -L "$_dir" && ! -L "$_pending" ]]; then
+        _tmp=$(umask 077; mktemp "$_dir/.xray-desired-publish-pending.XXXXXX" 2>/dev/null) || _tmp=''
+        if [[ -n "$_tmp" ]]; then
+            printf '%s\n' 'publish-desired' > "$_tmp" 2>/dev/null || true
+            install_file_atomically "$_tmp" "$_pending" 600 2>/dev/null || true
+            rm -f -- "$_tmp"
+        fi
+    fi
+    msg "${YELLOW}[!] $(tr_msg xrc_desired_publish_fail)${NC}" >&2
+    return 1
 }
 
 # _remove_inbounds_from_config CORE TAG...
@@ -2277,6 +2350,9 @@ users_registry_remove() { # $1 = core, $2 = tag
     # M-29(3): the guard's retry sidecar is part of the registry; leaving
     # it behind resurrects a sync debt for a registry that no longer exists.
     if [[ -f "${_f}.sync-pending" && ! -L "${_f}.sync-pending" ]]; then rm -f -- "${_f}.sync-pending" || return 1; fi
+    # D5: the cleanup todo is part of the registry too; leaving it
+    # blocks auto-recovery sources for a registry that no longer exists.
+    if [[ -f "${_f}.cleanup-pending" && ! -L "${_f}.cleanup-pending" ]]; then rm -f -- "${_f}.cleanup-pending" || return 1; fi
     return 0
 }
 
@@ -2619,7 +2695,7 @@ _clear_hy2_nonport_env_vars() {
             ;;
     esac
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
-    for _key in HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL HY2_PASS HY2_OBFS HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64 HY2_HOP HY2_HOP_IMPL HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END; do
+    for _key in HY2_IMPL HY2_DOMAIN HY2_UP HY2_DOWN HY2_MASQ_URL HY2_PASS HY2_OBFS HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64 HY2_HOP HY2_HOP_IMPL HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END; do
         if ! sed -i "s/^${_key}=.*/${_key}=\"\"/" "$envf" 2>/dev/null; then
             _failed=1
             continue
@@ -2668,7 +2744,7 @@ _clear_stale_nonport_env_vars() {
     local _xcfg="${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}"
     local _sbcfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}"
     local _stripped='' _jq_prog='' _labels='' _lab='' _key='' _failed=0
-    local _vision=0 _xhttp=0 _ss=0 _socks=0 _unverifiable=0
+    local _vision=0 _xhttp=0 _ss=0 _socks=0 _unverifiable=0 _ss_native=0
     local _core='' _cfg=''
     local -a _clear_keys=()
     for _core in xray sing-box; do
@@ -2705,9 +2781,22 @@ _clear_stale_nonport_env_vars() {
             esac
         done <<< "$_labels"
     done
+    # M2 (final batch): native SS lives in /etc/shadowsocks/config.json,
+    # outside the xray/sing-box scan above. A surviving native config
+    # keeps SS_PASS (deleting it would orphan the live ssserver
+    # credential); a confirmed-absent native config lets SS_IMPL clear
+    # with SS_PASS so a later topology never inherits a stale native
+    # marker. A symlinked/non-regular/empty native config is
+    # unverifiable: keep everything (same fail-closed rule as above).
+    local _sscfg="${ABOX_SS_CFG:-/etc/shadowsocks/config.json}"
+    if [[ -L "$_sscfg" ]]; then
+        _unverifiable=1
+    elif [[ -e "$_sscfg" ]]; then
+        if [[ -f "$_sscfg" && -s "$_sscfg" ]]; then _ss_native=1; _ss=1; else _unverifiable=1; fi
+    fi
     (( _unverifiable == 0 )) || return 0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
-    if (( _ss == 0 )); then _clear_keys+=(SS_PASS); fi
+    if (( _ss == 0 )); then _clear_keys+=(SS_PASS SS_IMPL); fi
     if (( _socks == 0 )); then _clear_keys+=(SOCKS_USER SOCKS_PASS); fi
     if (( _vision == 0 )); then _clear_keys+=(VISION_SNI); fi
     if (( _xhttp == 0 )); then _clear_keys+=(XHTTP_SNI); fi
@@ -5666,7 +5755,7 @@ clear_all_remove_sole_api_inbound() {
 
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -5685,6 +5774,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -5750,6 +5840,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -6037,7 +6128,7 @@ clear_all_protocols() {
     # `if (( wipe_ok == 1 ))`, so a partial wipe left a wiped core
     # still serving its OLD (in-memory) config while the desired state
     # was already MANUAL_STOPPED.
-    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _clr_stop_failed=0
+    local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
     read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
@@ -6122,6 +6213,22 @@ clear_all_protocols() {
         _hy2_heal_stale_manifest_rows >/dev/null 2>&1 || true
         _wiped_hy2=1
     fi
+    if [[ -f /etc/shadowsocks/config.json ]]; then
+        if abox_owns_service shadowsocks; then
+            stop_abox_service_soft shadowsocks >/dev/null 2>&1 || true
+            if remove_owned_core_family shadowsocks; then
+                _wiped_ss=1
+                _protocol_removed_side_effects shadowsocks ss
+            else
+                wipe_ok=0
+            fi
+        else
+            # Foreign shadowsocks install: never delete by name.
+            _wiped_ss=1
+        fi
+    else
+        _wiped_ss=1
+    fi
     # R26-H-NF-04: a lone api inbound left by the clear above is an
     # empty stack that still listens (e.g. a self-heal-restored
     # dokodemo-door:10085). Remove it; the next deploy rebuilds it.
@@ -6142,11 +6249,12 @@ clear_all_protocols() {
     # failure is folded into the verdict at the end. It does gate the
     # WARP scrub (a core that keeps listening must not lose its WARP
     # routing).
-    for _clr_svc in xray sing-box hysteria; do
+    for _clr_svc in xray sing-box hysteria shadowsocks; do
         case "$_clr_svc" in
             xray) (( _wiped_xray == 1 )) || continue ;;
             sing-box) (( _wiped_singbox == 1 )) || continue ;;
             hysteria) (( _wiped_hy2 == 1 )) || continue ;;
+            shadowsocks) (( _wiped_ss == 1 )) || continue ;;
         esac
         # R3-NEW-04: a stop failure used to be swallowed by `|| true`
         # while the wipe still reported success, so a cleared stack
@@ -6337,7 +6445,7 @@ check_virgin_state() {
     [[ -n "$confirm_virgin" ]] || confirm_virgin='N'
     is_yes "$confirm_virgin" || { msg "${GREEN}$(tr_msg vg_cancelled)${NC}"; pause_return; return 0; }
     : "${ABOX_DIR:?$(tr_msg check_virgin_state_abox_dir_undefined)}"
-    begin_deployment_transaction 'environment reset' xray sing-box hysteria || die "$(tr_msg vg_tx_fail)"
+    begin_deployment_transaction 'environment reset' xray sing-box hysteria shadowsocks || die "$(tr_msg vg_tx_fail)"
     preflight_reset_ownership || die "$(tr_msg vg_preflight_fail)"
     stop_all_managed_services || die "$(tr_msg vg_stop)"
     # M-12(2): snapshot the Wallos ports before the input rules are

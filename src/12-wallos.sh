@@ -3894,55 +3894,215 @@ wallos_public_urls() {
 }
 
 
-install_wallos_caddy() {
-    # R55b-M3: exact version comparison: a substring grep accepts
-    # v2.11.70 as pinned v2.11.7, and `.` in the pattern is a regex
-    # wildcard. Compare the first field of `caddy version` as a
-    # plain string.
-    if [[ -x /usr/local/bin/caddy ]] && [[ "$(/usr/local/bin/caddy version 2>/dev/null | awk '{print $1}')" == "v${WALLOS_CADDY_VERSION}" ]]; then
-        return 0
+# Resolve latest stable Caddy and print "<version> <sha256> <sha512>".
+# Acceptance requires the GitHub API asset digest, the checksums asset's
+# own API digest, and the SHA512 entry inside that checksums file to all
+# agree. Any missing/inconsistent metadata rejects the latest candidate;
+# install_wallos_caddy then uses the verified fallback floor.
+_wallos_caddy_resolve_latest() { # $1=arch
+    local _arch="${1:-}" _json='' _tag='' _ver='' _asset='' _sums_asset='' _digest='' _sums_digest='' _url='' _sums_url='' _tmp='' _sums_sha='' _sha512='' _count=''
+    case "$_arch" in amd64|arm64) ;; *) return 1 ;; esac
+    _json=$(github_api_get 'https://api.github.com/repos/caddyserver/caddy/releases/latest' 2>/dev/null) || return 1
+    jq -e 'type == "object" and .draft == false and .prerelease == false and (.tag_name | type == "string") and (.assets | type == "array")' <<< "$_json" >/dev/null 2>&1 || return 1
+    _tag=$(jq -er '.tag_name' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    _ver="${BASH_REMATCH[1]}"
+    _asset="caddy_${_ver}_linux_${_arch}.tar.gz"
+    _sums_asset="caddy_${_ver}_checksums.txt"
+    _count=$(jq -er --arg a "$_asset" --arg s "$_sums_asset" '([.assets[]? | select(.name == $a)] | length) + ([.assets[]? | select(.name == $s)] | length)' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_count" == 2 ]] || return 1
+    _digest=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _sums_digest=$(jq -er --arg name "$_sums_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _url=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .browser_download_url] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    _sums_url=$(jq -er --arg name "$_sums_asset" '[.assets[]? | select(.name == $name) | .browser_download_url] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
+    [[ "$_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
+    _digest="${BASH_REMATCH[1],,}"
+    [[ "$_sums_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
+    _sums_digest="${BASH_REMATCH[1],,}"
+    [[ "$_url" == "https://github.com/caddyserver/caddy/releases/download/v${_ver}/${_asset}" ]] || return 1
+    [[ "$_sums_url" == "https://github.com/caddyserver/caddy/releases/download/v${_ver}/${_sums_asset}" ]] || return 1
+    _tmp=$(umask 077; mktemp /tmp/A-Box-caddy-sums.XXXXXX) || return 1
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 30 "$_sums_url" -o "$_tmp" 2>/dev/null; then
+        rm -f -- "$_tmp"; return 1
     fi
-    # R7-F15-5: refuse to overwrite a foreign caddy binary. The early
-    # return above only recognizes a same-version binary; a
-    # different-version (or non-executable, or dangling-link) foreign
-    # binary would otherwise be replaced by the pinned download and
-    # then marked A-Box-owned. Only a valid ownership marker proves
-    # the binary is ours. (A dangling link is already refused by the
-    # atomic installer, but this gate refuses before any download.)
-    if [[ -e /usr/local/bin/caddy || -L /usr/local/bin/caddy ]] && [[ ! -f /etc/ddr/.abox-caddy-owned || -L /etc/ddr/.abox-caddy-owned ]]; then
+    _sums_sha=$(sha256sum "$_tmp" 2>/dev/null | awk '{print $1}')
+    if [[ "$_sums_sha" != "$_sums_digest" ]]; then
+        rm -f -- "$_tmp"; return 1
+    fi
+    _sha512=$(awk -v f="$_asset" '{ g=$2; sub(/^\*/, "", g); if (g == f) { print tolower($1); n++ } } END { if (n != 1) exit 1 }' "$_tmp" 2>/dev/null) || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    [[ "$_sha512" =~ ^[0-9a-f]{128}$ ]] || return 1
+    printf '%s %s %s' "$_ver" "$_digest" "$_sha512"
+}
+
+_wallos_caddy_fallback() { # $1=arch -> "<version> <sha256> <sha512>"
+    case "${1:-}" in
+        amd64) printf '%s %s %s' "$WALLOS_CADDY_VERSION" "$WALLOS_CADDY_SHA256_AMD64" "$WALLOS_CADDY_SHA512_AMD64" ;;
+        arm64) printf '%s %s %s' "$WALLOS_CADDY_VERSION" "$WALLOS_CADDY_SHA256_ARM64" "$WALLOS_CADDY_SHA512_ARM64" ;;
+        *) return 1 ;;
+    esac
+}
+
+_wallos_caddy_installed_version() {
+    local _first=''
+    [[ -x "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    _first=$("$ABOX_CADDY_BIN" version 2>/dev/null | awk '{print $1; exit}')
+    [[ "$_first" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+_wallos_caddy_install_candidate() { # $1=version $2=sha256 $3=sha512 $4=arch
+    local _ver="${1:-}" _want256="${2:-}" _want512="${3:-}" _arch="${4:-}" _url='' _tmp='' _got256='' _got512='' _staged=''
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_want256" =~ ^[0-9a-f]{64}$ && "$_want512" =~ ^[0-9a-f]{128}$ ]] || return 1
+    case "$_arch" in amd64|arm64) ;; *) return 1 ;; esac
+    _url="https://github.com/caddyserver/caddy/releases/download/v${_ver}/caddy_${_ver}_linux_${_arch}.tar.gz"
+    _tmp=$(mktemp -d /tmp/A-Box-caddy.XXXXXX) || return 1
+    if ! abox_run_wait 'Caddy download' curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$_tmp/caddy.tgz" "$_url"; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_download)${NC}"; return 1
+    fi
+    _got256=$(sha256sum "$_tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
+    if [[ "$_got256" != "$_want256" ]]; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+    fi
+    if command -v sha512sum >/dev/null 2>&1; then
+        _got512=$(sha512sum "$_tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
+        if [[ "$_got512" != "$_want512" ]]; then
+            rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+        fi
+    fi
+    tar -xzf "$_tmp/caddy.tgz" -C "$_tmp" caddy 2>/dev/null || { rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_unpack)${NC}"; return 1; }
+    chmod 755 "$_tmp/caddy" || { rm -rf -- "$_tmp"; return 1; }
+    _staged=$("$_tmp/caddy" version 2>/dev/null | awk '{print $1; exit}')
+    if [[ "$_staged" != "v${_ver}" ]]; then
+        rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_exec)${NC}"; return 1
+    fi
+    install_binary_atomically "$_tmp/caddy" "$ABOX_CADDY_BIN" || { rm -rf -- "$_tmp"; msg "${RED}$(tr_msg wl_caddy_install)${NC}"; return 1; }
+    # M4: ownership record carries "<version> <binary-sha256>" so a
+    # later run can prove the installed bytes are the ones we verified
+    # without executing them. Best-effort like the old marker touch:
+    # a failed record leaves the binary foreign-looking next time
+    # (conflict error), never silently trusted.
+    _wallos_caddy_owned_record_write "$_ver" || true
+    rm -rf -- "$_tmp"
+    return 0
+}
+
+# M4 (final batch): Caddy ownership record helpers. The record file
+# ($ABOX_CADDY_OWNED_FILE) holds "<version> <sha256-of-binary>".
+# Legacy records are empty files (marker only, no digest): owned, but
+# the bytes are unverified, so install reinstalls the verified
+# candidate instead of executing/trusting them.
+_wallos_caddy_owned_record_write() { # $1=version
+    local _sha='' _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]] || return 1
+    _sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_CADDY_OWNED_FILE")
+    mkdir -p -- "$_dir" 2>/dev/null || return 1
+    [[ ! -L "$_dir" && ! -L "$ABOX_CADDY_OWNED_FILE" ]] || return 1
+    _tmp=$(mktemp "$_dir/.abox-caddy-owned.XXXXXX" 2>/dev/null) || return 1
+    printf '%s %s\n' "$1" "$_sha" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 -- "$_tmp" 2>/dev/null || true
+    install_file_atomically "$_tmp" "$ABOX_CADDY_OWNED_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+    return 0
+}
+
+# Prints "<version> <sha256>" for a well-formed record; rc 1 when the
+# record is absent, a symlink, empty (legacy marker) or malformed.
+_wallos_caddy_owned_record() {
+    local _line='' _ver='' _sha='' _extra=''
+    [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]] || return 1
+    IFS= read -r _line < "$ABOX_CADDY_OWNED_FILE" 2>/dev/null || return 1
+    read -r _ver _sha _extra <<< "$_line"
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_sha" =~ ^[0-9a-f]{64}$ && -z "$_extra" ]] || return 1
+    printf '%s %s' "$_ver" "$_sha"
+}
+
+install_wallos_caddy() {
+    local _installed='' _candidate='' _ver='' _sha256='' _sha512='' _fallback='' _fb_ver='' _fb_sha256='' _fb_sha512='' _cmp='' _owned=0
+    get_architecture
+    case "$SB_ARCH" in
+        amd64|arm64) ;;
+        *) msg "${RED}$(tprintf wl_caddy_arch "$SB_ARCH")${NC}"; return 1 ;;
+    esac
+    _fallback=$(_wallos_caddy_fallback "$SB_ARCH") || return 1
+    read -r _fb_ver _fb_sha256 _fb_sha512 <<< "$_fallback"
+    _candidate="$_fallback"
+    if _candidate=$(_wallos_caddy_resolve_latest "$SB_ARCH" 2>/dev/null); then
+        read -r _ver _sha256 _sha512 <<< "$_candidate"
+        _cmp=$(core_version_compare "$_ver" "$_fb_ver" 2>/dev/null) || _cmp=''
+        case "$_cmp" in
+            0|1) ;;
+            *) _candidate="$_fallback" ;;
+        esac
+    else
+        _candidate="$_fallback"
+    fi
+    read -r _ver _sha256 _sha512 <<< "$_candidate"
+    # M4: NEVER execute the installed binary to learn its version, and
+    # never accept a foreign binary as the Wallos front -- at any
+    # version. Ownership is proven only by the record file; the bytes
+    # are trusted only when their SHA-256 matches the record. A
+    # foreign binary (no record) is a hard conflict: not executed,
+    # not overwritten, not deleted, and the caller fails loudly so
+    # the operator resolves it (move it aside or remove it).
+    if [[ -f "$ABOX_CADDY_OWNED_FILE" && ! -L "$ABOX_CADDY_OWNED_FILE" ]]; then
+        _owned=1
+    fi
+    if [[ -e "$ABOX_CADDY_BIN" || -L "$ABOX_CADDY_BIN" ]] && (( _owned == 0 )); then
         msg "${RED}$(tr_msg wl_caddy_external_conflict)${NC}"
         return 1
     fi
-    get_architecture
-    local want='' url='' tmp got
-    case "$SB_ARCH" in
-        amd64) want="$WALLOS_CADDY_SHA256_AMD64" ;;
-        arm64) want="$WALLOS_CADDY_SHA256_ARM64" ;;
-        *) msg "${RED}$(tprintf wl_caddy_arch "$SB_ARCH")${NC}"; return 1 ;;
-    esac
-    url="https://github.com/caddyserver/caddy/releases/download/v${WALLOS_CADDY_VERSION}/caddy_${WALLOS_CADDY_VERSION}_linux_${SB_ARCH}.tar.gz"
-    tmp=$(mktemp -d /tmp/A-Box-caddy.XXXXXX) || return 1
-    abox_run_wait 'Caddy download' curl -fL --proto =https --proto-redir =https --retry 2 --connect-timeout 15 -o "$tmp/caddy.tgz" "$url" || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_download)${NC}"; return 1; }
-    got=$(sha256sum "$tmp/caddy.tgz" 2>/dev/null | awk '{print $1}')
-    if [[ "$got" != "$want" ]]; then
-        rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_sha)${NC}"; return 1
+    if (( _owned == 1 )) && [[ -e "$ABOX_CADDY_BIN" || -L "$ABOX_CADDY_BIN" ]]; then
+        local _rec='' _rec_ver='' _rec_sha='' _bin_sha=''
+        if _rec=$(_wallos_caddy_owned_record 2>/dev/null) && [[ -f "$ABOX_CADDY_BIN" && ! -L "$ABOX_CADDY_BIN" ]]; then
+            read -r _rec_ver _rec_sha <<< "$_rec"
+            _bin_sha=$(sha256sum "$ABOX_CADDY_BIN" 2>/dev/null | awk '{print $1}')
+            if [[ "$_bin_sha" == "$_rec_sha" ]]; then
+                _installed="$_rec_ver"
+                _cmp=$(core_version_compare "$_installed" "$_ver" 2>/dev/null) || return 1
+                case "$_cmp" in
+                    0|1) return 0 ;;
+                    -1) ;;
+                    *) return 1 ;;
+                esac
+            else
+                # Owned path, tampered/replaced bytes: reinstall the
+                # verified candidate below, never execute these bytes.
+                msg "${YELLOW}[!] $(tr_msg wl_caddy_owned_reinstall)${NC}" >&2
+                _installed=''
+            fi
+        else
+            # Legacy empty marker or symlink binary: owned path but
+            # unverified bytes. Reinstall the verified candidate; a
+            # symlink is removed first so the atomic install cannot
+            # follow it (the path is ours by record).
+            msg "${YELLOW}[!] $(tr_msg wl_caddy_owned_reinstall)${NC}" >&2
+            if [[ -L "$ABOX_CADDY_BIN" ]]; then
+                rm -f -- "$ABOX_CADDY_BIN" || return 1
+            fi
+            _installed=''
+        fi
     fi
-    tar -xzf "$tmp/caddy.tgz" -C "$tmp" caddy 2>/dev/null || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_unpack)${NC}"; return 1; }
-    chmod 755 "$tmp/caddy" || { rm -rf "$tmp"; return 1; }
-    "$tmp/caddy" version >/dev/null 2>&1 || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_exec)${NC}"; return 1; }
-    install_binary_atomically "$tmp/caddy" /usr/local/bin/caddy || { rm -rf "$tmp"; msg "${RED}$(tr_msg wl_caddy_install)${NC}"; return 1; }
-    # S-UNINSTALL-01 (cf. R7C9-01 for cloudflared): record A-Box
-    # ownership so uninstall can tell an A-Box-installed binary from
-    # a foreign same-version one that install_wallos_caddy
-    # early-returned on. Best-effort: if the marker cannot be written,
-    # uninstall conservatively keeps the binary instead of deleting a
-    # possibly foreign one. The early return above deliberately
-    # writes no marker.
-    # R7-F15-5: the refusal gate above (before the download) already
-    # rejects a foreign binary, so this marker is only ever written
-    # for a binary this function installed.
-    touch /etc/ddr/.abox-caddy-owned 2>/dev/null || true
-    rm -rf "$tmp"
+    if _wallos_caddy_install_candidate "$_ver" "$_sha256" "$_sha512" "$SB_ARCH"; then
+        return 0
+    fi
+    # Latest failed after verification/staging: fall back to the floor
+    # only when that is not a downgrade of the installed owned binary.
+    if [[ "$_ver" == "$_fb_ver" ]]; then
+        return 1
+    fi
+    if [[ -n "$_installed" ]]; then
+        _cmp=$(core_version_compare "$_installed" "$_fb_ver" 2>/dev/null) || return 1
+        case "$_cmp" in
+            0|1) return 0 ;;
+            -1) ;;
+            *) return 1 ;;
+        esac
+    fi
+    _wallos_caddy_install_candidate "$_fb_ver" "$_fb_sha256" "$_fb_sha512" "$SB_ARCH"
 }
 
 wallos_https_write_unit() {
@@ -9900,8 +10060,10 @@ wallos_menu() {
     done
 }
 other_protocols_menu() {
-    # Other protocols submenu: standalone deployments (Trojan-Reality, TUIC,
-    # AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6) that used to live in the toolbox. Self-looping like the
+    # Other protocols submenu (main menu 18): standalone deployments
+    # (Trojan-Reality, TUIC, AnyTLS, SOCKS5, ShadowTLS, Argo, Snell-V6,
+    # VLESS-XHTTP-Reality, Shadowsocks-2022 native) that used to live in
+    # the toolbox. Self-looping like the
     # other submenus; 0/Enter returns to the main menu.
     while true; do
     clear
@@ -9917,6 +10079,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -9929,6 +10092,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -9941,6 +10105,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -9953,6 +10118,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -9965,6 +10131,7 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -9977,11 +10144,12 @@ other_protocols_menu() {
             msg "${CYAN}6.${NC}  Argo (CDN)"
             msg "${CYAN}7.${NC}  Snell-V6 (sing-box)"
             msg "${CYAN}8.${NC}  VLESS-XHTTP-Reality"
+            msg "${CYAN}9.${NC}  Shadowsocks-2022 (shadowsocks-rust)"
             msg "${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local op_choice select_prompt _xhttp_choice _xhttp_needs_pause
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-8]: ' ;; ru) select_prompt='Выберите [0–8]: ' ;; fa) select_prompt='انتخاب [۰ تا ۸]: ' ;; ja) select_prompt='選択してください [0-8]: ' ;; zh-tw) select_prompt='請選擇 [0-8]：' ;; *) select_prompt='请选择 [0-8]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-9]: ' ;; ru) select_prompt='Выберите [0–9]: ' ;; fa) select_prompt='انتخاب [۰ تا ۹]: ' ;; ja) select_prompt='選択してください [0-9]: ' ;; zh-tw) select_prompt='請選擇 [0-9]：' ;; *) select_prompt='请选择 [0-9]：' ;; esac
     read -r -p "$select_prompt" op_choice || return 0
     op_choice=$(normalize_fa_ar_digits "${op_choice:-}")
     case "$op_choice" in
@@ -10020,6 +10188,7 @@ other_protocols_menu() {
            esac
            done
            if [[ "$_xhttp_needs_pause" == 1 ]]; then pause_return; fi ;;
+        9) deploy_native_ss_standalone; pause_return ;;
         0|"") return 0 ;;
         *) msg "${RED}$(tr_msg invalid_input): $op_choice${NC}"; sleep 1 ;;
     esac
@@ -10324,6 +10493,9 @@ _ss_live_server_key_matches() {
                   elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__")
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
             ;;
+        shadowsocks)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then (.password // "__ABOX_NO_KEY__") else "__ABOX_LEGACY__" end' 2>/dev/null) || return 0
+            ;;
         *) return 0 ;;
     esac
     case "$probe" in
@@ -10358,6 +10530,9 @@ _ss_live_clients_form() {
                   elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__"
                   else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
             ;;
+        shadowsocks)
+            probe=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r 'if .server_port == null then "__ABOX_NO_INBOUND__" elif ((.users // []) | length) > 0 then "__ABOX_CLIENTS__" else "__ABOX_LEGACY__" end' 2>/dev/null) || return 2
+            ;;
         *) return 2 ;;
     esac
     case "$probe" in
@@ -10388,6 +10563,9 @@ _ss_live_client_key() {
                 [.inbounds[]? | select(.tag == $t)][0].users[]?
                 | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
             ;;
+        shadowsocks)
+            key=$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r --arg n "$name" '.users[]? | select(.name == $n) | .password // ""' 2>/dev/null | head -1 || true)
+            ;;
         *) return 2 ;;
     esac
     [[ -n "$key" ]] || return 1
@@ -10412,8 +10590,10 @@ ss_effective_password() {
     local want="${1:-}" core='' reg='' ssecret='' main_secret='' main_name='' _live_key='' _lrc=0 _main_pair=''
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     if [[ -f "$reg" && ! -L "$reg" ]]; then
         ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null || true)
@@ -10503,8 +10683,10 @@ ss_effective_password_for_user() {
     [[ -n "$name" ]] || return 1
     case "${want:-${CORE:-}}" in
         sing-box|singbox) core='sing-box' ;;
+        shadowsocks) core='shadowsocks' ;;
         *) core='xray' ;;
     esac
+    if [[ -z "$want" && "$(ss_impl_effective)" == 'native' ]]; then core='shadowsocks'; fi
     reg=$(users_reg_file "$core" 'ss')
     [[ -f "$reg" && ! -L "$reg" ]] || return 1
     secret=$(jq -r --arg n "$name" '.users[] | select(.name == $n and .disabled != true and ((.blocked // "") == "")) | .secret // ""' "$reg" 2>/dev/null | head -1 || true)

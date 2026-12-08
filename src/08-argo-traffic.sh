@@ -1587,6 +1587,35 @@ _argo_uninstall_restore_cfg() { # $1 = cfg_bak, $2 = cfg [$3 = unit bak dir]
     return 0
 }
 
+# D5 (final batch, N-3): targeted removal of the Argo ws registries
+# (vmess-ws-in / vless-ws-in) including any inbound_snapshot they
+# carry. users_reg_prune_stale_after_deploy deliberately keeps
+# snapshot-carrying registries (a disabled inbound must be
+# rebuildable), so after a committed Argo uninstall the snapshot
+# would resurrect a tunnel-less dead node from the menu/guard.
+# A registry is removed only when its inbound is CONFIRMED absent
+# from the live sing-box config (or the config itself is absent);
+# a live inbound (admin-owned ws) or an unverifiable config keeps it.
+_argo_ws_registries_remove() {
+    local _cfg="${1:-/etc/sing-box/config.json}" _tag='' _rc=0
+    for _tag in vmess-ws-in vless-ws-in; do
+        if [[ ! -e "$_cfg" && ! -L "$_cfg" ]]; then
+            users_registry_remove sing-box "$_tag" || _rc=1
+            continue
+        fi
+        [[ -f "$_cfg" && ! -L "$_cfg" ]] || continue
+        if jsonc_strip_comments "$_cfg" 2>/dev/null | jq -e --arg t "$_tag" '.inbounds[]? | select(.tag == $t)' >/dev/null 2>&1; then
+            continue
+        fi
+        # Absent only when the config parses and carries an inbounds
+        # array without the tag; an unparseable config keeps it.
+        if jsonc_strip_comments "$_cfg" 2>/dev/null | jq -e '.inbounds | type == "array"' >/dev/null 2>&1; then
+            users_registry_remove sing-box "$_tag" || _rc=1
+        fi
+    done
+    return "$_rc"
+}
+
 argo_uninstall() {
     local ans=''
     read -r -p "$(tr_msg argo_confirm_uninstall)" ans || ans=''
@@ -1847,6 +1876,10 @@ argo_uninstall() {
     # CONFIRMED absent from the live config, so running it
     # unconditionally is safe.
     users_reg_prune_stale_after_deploy sing-box || msg "S1-O1: stale user registry prune after Argo uninstall failed; registries of removed WS inbounds may linger until the next user-management visit." >&2
+    # D5: the prune keeps snapshot-carrying registries by design;
+    # the Argo ws pair is removed targetedly (snapshot included)
+    # once its inbounds are confirmed gone.
+    _argo_ws_registries_remove "$cfg" || msg "D5: Argo ws registry removal after uninstall failed; a snapshot-carrying registry may linger." >&2
     # R31-M3: credential cleanup must be verified: an unchecked rm
     # reports success while a token or UUID-bearing link survives
     # (read-only fs, immutable flag). Fail instead of printing success.
@@ -3000,6 +3033,9 @@ _menu_info_display() {
 # Builders (build_xray_config / build_singbox_config) merge this state in.
 ROUTING_STATE_FILE='/etc/ddr/.routing-state'
 WGCF_BIN='/usr/local/bin/wgcf'
+ABOX_WGCF_VERSION_FILE='/etc/ddr/.abox-wgcf-version'
+ABOX_WGCF_OWNED_FILE='/etc/ddr/.abox-wgcf-owned'
+ABOX_WARP_STATE_DIR='/etc/ddr/warp'
 
 routing_state_init() {
     if [[ -f "$ROUTING_STATE_FILE" && ! -L "$ROUTING_STATE_FILE" ]]; then
@@ -3375,6 +3411,11 @@ _routing_commit_applied_and_restart() {
         # are already committed on disk; just drop the
         # backup temp files instead of rolling back.
         rm -f -- "$live_bak" "$applied_bak"
+    fi
+    # D2: routing rewrote the live xray config; republish desired so
+    # auto-recovery cannot resurrect the pre-routing credential set.
+    if [[ "$core" == 'xray' ]]; then
+        _xrc_publish_desired_best_effort "$cfg" || true
     fi
 }
 routing_apply_live() {
@@ -3777,9 +3818,10 @@ warp_scrub_live_config() {
 # to a single resolution snapshot. Verification policy (A'): prefer the
 # GitHub API asset digest; fall back to the release's checksums.txt when
 # the digest is absent. No usable verification metadata => fail closed.
-# NOTE: the [[ -x $WGCF_BIN ]] early return in warp_fetch_wgcf is kept on
-# purpose: latest is resolved when a missing binary is fetched, not as a
-# background upgrade of an existing installation.
+# NOTE: warp_fetch_wgcf resolves latest on every call and upgrades an
+# A-Box-owned older binary in place (never downgrades). Ownership is
+# proven by $ABOX_WGCF_OWNED_FILE ("<version> <binary-sha256>"); a
+# foreign binary at $WGCF_BIN is never overwritten or executed.
 wgcf_resolve_latest() {
     local arch="${1:-}" release_json tag ver asset digest sums_url sums_tmp hex sums_size
     [[ "$arch" == 'amd64' || "$arch" == 'arm64' ]] || return 1
@@ -3805,24 +3847,157 @@ wgcf_resolve_latest() {
     printf '%s %s\n' "$ver" "$digest"
 }
 
+wgcf_installed_version() {
+    local _ver=''
+    [[ -f "$ABOX_WGCF_VERSION_FILE" && ! -L "$ABOX_WGCF_VERSION_FILE" ]] || return 1
+    _ver=$(head -c 64 -- "$ABOX_WGCF_VERSION_FILE" 2>/dev/null | tr -d '\r\n')
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s' "$_ver"
+}
+
+_wgcf_record_version() { # $1=version
+    local _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_WGCF_VERSION_FILE")
+    [[ ! -L "$_dir" ]] || return 1
+    mkdir -p -- "$_dir" || return 1
+    [[ -d "$_dir" && ! -L "$_dir" ]] || return 1
+    _tmp=$(umask 077; mktemp "$_dir/.abox-wgcf-version.XXXXXX") || return 1
+    printf '%s\n' "$1" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_WGCF_VERSION_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+}
+
+# M5 (final batch): wgcf ownership record "<version> <sha256>".
+_wgcf_owned_record_write() { # $1=version (binary already installed)
+    local _sha='' _dir='' _tmp=''
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]] || return 1
+    _sha=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+    _dir=$(dirname -- "$ABOX_WGCF_OWNED_FILE")
+    [[ ! -L "$_dir" ]] || return 1
+    mkdir -p -- "$_dir" || return 1
+    [[ -d "$_dir" && ! -L "$_dir" && ! -L "$ABOX_WGCF_OWNED_FILE" ]] || return 1
+    _tmp=$(umask 077; mktemp "$_dir/.abox-wgcf-owned.XXXXXX") || return 1
+    printf '%s %s\n' "$1" "$_sha" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    install_file_atomically "$_tmp" "$ABOX_WGCF_OWNED_FILE" 600 || { rm -f -- "$_tmp"; return 1; }
+    rm -f -- "$_tmp"
+}
+
+_wgcf_owned_record() { # prints "<version> <sha256>" or rc 1
+    local _line='' _ver='' _sha='' _extra=''
+    [[ -f "$ABOX_WGCF_OWNED_FILE" && ! -L "$ABOX_WGCF_OWNED_FILE" ]] || return 1
+    IFS= read -r _line < "$ABOX_WGCF_OWNED_FILE" 2>/dev/null || return 1
+    read -r _ver _sha _extra <<< "$_line"
+    [[ "$_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$_sha" =~ ^[0-9a-f]{64}$ && -z "$_extra" ]] || return 1
+    printf '%s %s' "$_ver" "$_sha"
+}
+
+# True only when the record exists and the binary bytes still match it.
+_wgcf_is_owned() {
+    local _rec='' _ver='' _sha='' _bin_sha=''
+    _rec=$(_wgcf_owned_record 2>/dev/null) || return 1
+    read -r _ver _sha <<< "$_rec"
+    [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]] || return 1
+    _bin_sha=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+    [[ "$_bin_sha" == "$_sha" ]]
+}
+
+# Exact-version upstream digest for legacy adoption: prints
+# "sha256:hex" for wgcf $1 arch $2, or rc 1. Same verification policy
+# as wgcf_resolve_latest (API digest, checksums.txt fallback).
+wgcf_resolve_version() {
+    local ver="${1:-}" arch="${2:-}" release_json asset digest sums_url sums_tmp hex sums_size
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    [[ "$arch" == 'amd64' || "$arch" == 'arm64' ]] || return 1
+    release_json=$(github_api_get "https://api.github.com/repos/ViRb3/wgcf/releases/tags/v${ver}" 2>/dev/null) || return 1
+    asset="wgcf_${ver}_linux_${arch}"
+    digest=$(jq -er --arg name "$asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$release_json" 2>/dev/null) || digest=''
+    if [[ -z "$digest" || "$digest" == 'null' ]]; then
+        sums_url="https://github.com/ViRb3/wgcf/releases/download/v${ver}/checksums.txt"
+        sums_tmp=$(umask 077; mktemp /tmp/A-Box-wgcf-sums.XXXXXX) || return 1
+        if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 30 "$sums_url" -o "$sums_tmp" 2>/dev/null; then rm -f -- "$sums_tmp"; return 1; fi
+        sums_size=$(wc -c < "$sums_tmp" 2>/dev/null | tr -d ' ') || sums_size=''
+        [[ "$sums_size" =~ ^[0-9]+$ ]] && (( sums_size <= 65536 )) || { rm -f -- "$sums_tmp"; return 1; }
+        hex=$(awk -v f="$asset" '{ g=$2; sub(/^\*/, "", g); if (g == f) { print $1; n++ } } END { if (n != 1) exit 1 }' "$sums_tmp" 2>/dev/null) || { rm -f -- "$sums_tmp"; return 1; }
+        rm -f -- "$sums_tmp"
+        [[ "$hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+        digest="sha256:$hex"
+    fi
+    [[ "$digest" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
+
 warp_fetch_wgcf() {
-    local arch resolved ver digest url tmp
-    [[ -x "$WGCF_BIN" ]] && return 0
+    local arch resolved ver digest url tmp installed='' installed_digest='' cmp=''
     case "$(uname -m)" in
         x86_64|amd64) arch='amd64' ;;
         aarch64|arm64) arch='arm64' ;;
         *) return 1 ;;
     esac
-    # Resolve latest once and bind every step to that release.
-    resolved=$(wgcf_resolve_latest "$arch") || return 1
+    # Resolve latest once and bind every step to that release. If upstream
+    # metadata is unavailable, an A-Box-owned executable is retained; a
+    # missing or foreign binary fails closed instead of installing or
+    # executing unverified bytes (M5).
+    if ! resolved=$(wgcf_resolve_latest "$arch"); then
+        _wgcf_is_owned && return 0
+        return 1
+    fi
     ver="${resolved%% *}"; digest="${resolved#* }"
     [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
     [[ "$digest" =~ ^sha256:[A-Fa-f0-9]{64}$ ]] || return 1
+    if [[ -e "$WGCF_BIN" || -L "$WGCF_BIN" ]]; then
+        installed_digest=''
+        if [[ -f "$WGCF_BIN" && ! -L "$WGCF_BIN" ]]; then
+            installed_digest=$(sha256sum "$WGCF_BIN" 2>/dev/null | awk '{print $1}')
+        fi
+        if _wgcf_is_owned; then
+            local _rec='' _rec_ver='' _rec_sha=''
+            _rec=$(_wgcf_owned_record); read -r _rec_ver _rec_sha <<< "$_rec"
+            installed="$_rec_ver"
+            cmp=$(core_version_compare "$installed" "$ver" 2>/dev/null) || return 0
+            case "$cmp" in
+                0|1) _wgcf_record_version "$installed" || true; return 0 ;;
+                -1) ;;
+                *) return 0 ;;
+            esac
+        elif [[ -n "$installed_digest" && "$installed_digest" == "${digest#sha256:}" ]]; then
+            # Bytes are exactly the verified latest upstream asset:
+            # safe adoption without executing them.
+            _wgcf_record_version "$ver" || true
+            _wgcf_owned_record_write "$ver" || true
+            return 0
+        else
+            # Legacy adoption: an old A-Box wrote the version file but
+            # no ownership record. Adopt only when the binary digest
+            # matches the upstream digest of that exact recorded
+            # version; then fall through to the normal upgrade path.
+            installed=$(wgcf_installed_version 2>/dev/null || true)
+            local _legacy_digest=''
+            if [[ -n "$installed" && -n "$installed_digest" ]] \
+                && _legacy_digest=$(wgcf_resolve_version "$installed" "$arch" 2>/dev/null) \
+                && [[ "$installed_digest" == "${_legacy_digest#sha256:}" ]]; then
+                _wgcf_owned_record_write "$installed" || true
+                cmp=$(core_version_compare "$installed" "$ver" 2>/dev/null) || return 0
+                case "$cmp" in
+                    0|1) return 0 ;;
+                    -1) ;;
+                    *) return 0 ;;
+                esac
+            else
+                # Foreign or tampered binary: never overwrite, never
+                # execute (warp_register_profile would run it).
+                msg "${RED}$(tr_msg wgcf_foreign_conflict)${NC}" >&2
+                return 1
+            fi
+        fi
+    fi
     tmp=$(mktemp) || return 1
-    # Mirror first (best effort: the mirror only hosts the version its own
-    # refresh resolved). A mirror miss or hash mismatch falls through to
-    # upstream against the SAME expected hash -- never a downgrade, and the
-    # mirror never supplies its own verification anchor.
+    # Mirror first (best effort). A mirror miss/hash mismatch falls through
+    # to upstream against the SAME expected hash.
     if fetch_util_mirror_asset "wgcf_${ver}_linux_${arch}" "$tmp" 2>/dev/null \
         && verify_github_asset_digest "$tmp" "$digest" 2>/dev/null; then
         :
@@ -3833,27 +4008,59 @@ warp_fetch_wgcf() {
         if ! curl -fLsS --proto =https --proto-redir =https --retry 2 --retry-delay 2 --connect-timeout 10 -m 120 "$url" -o "$tmp" 2>/dev/null; then rm -f -- "$tmp"; return 1; fi
     fi
     [[ -s "$tmp" ]] || { rm -f -- "$tmp"; return 1; }
-    # sanity: must be an ELF binary
     head -c 4 "$tmp" | grep -q $'\x7fELF' || { rm -f -- "$tmp"; return 1; }
     verify_github_asset_digest "$tmp" "$digest" || { rm -f -- "$tmp"; return 1; }
-    install -m 755 "$tmp" "$WGCF_BIN" || { rm -f -- "$tmp"; return 1; }
+    chmod 755 "$tmp" || { rm -f -- "$tmp"; return 1; }
+    # Atomic swap only after verification: any failure above leaves the
+    # old binary, account and profile untouched.
+    install_binary_atomically "$tmp" "$WGCF_BIN" || { rm -f -- "$tmp"; return 1; }
     rm -f -- "$tmp"
+    _wgcf_record_version "$ver" || true
+    _wgcf_owned_record_write "$ver" || true
 }
 
-# $1 = work dir. Outputs "OK" on success. Registers WARP account and generates profile.
+# Explicit-enable gate for anonymous WARP registration. Interactive use
+# requires an affirmative answer (EOF/no refuses); automation must set
+# ABOX_WARP_ENABLE=1. An existing persisted account needs no new consent
+# because no registration occurs.
+warp_confirm_explicit_enable() {
+    case "${ABOX_WARP_ENABLE:-}" in
+        1) return 0 ;;
+        '') ;;
+        *) return 1 ;;
+    esac
+    [[ -t 0 ]] || return 1
+    confirm_yes_no "$(tr_msg warp_register_confirm)"
+}
+
+# $1 = work dir. Outputs "OK" on success. Registers WARP account only
+# after explicit enable, persists account/profile for reuse, and copies
+# the generated profile into the caller's work dir.
 warp_register_profile() {
-    local workdir="$1" profile
+    local workdir="$1" profile state_dir account
     [[ -n "$workdir" && -d "$workdir" ]] || return 1
     warp_fetch_wgcf || return 1
-    cd "$workdir" || return 1
-    [[ -f wgcf-account.toml ]] || "$WGCF_BIN" register --accept-tos >/dev/null 2>&1 || return 1
-    "$WGCF_BIN" generate >/dev/null 2>&1 || return 1
-    profile="$workdir/wgcf-profile.conf"
-    [[ -f "$profile" ]] || return 1
+    state_dir="$ABOX_WARP_STATE_DIR"
+    [[ ! -L "$state_dir" ]] || return 1
+    mkdir -p -- "$state_dir" || return 1
+    [[ -d "$state_dir" && ! -L "$state_dir" ]] || return 1
+    chmod 700 "$state_dir" || return 1
+    account="$state_dir/wgcf-account.toml"
+    profile="$state_dir/wgcf-profile.conf"
+    if [[ ! -f "$account" || -L "$account" ]]; then
+        warp_confirm_explicit_enable || return 1
+        ( umask 077; cd "$state_dir" && "$WGCF_BIN" register --accept-tos >/dev/null 2>&1 ) || return 1
+        [[ -f "$account" && ! -L "$account" ]] || return 1
+    fi
+    chmod 600 "$account" || return 1
+    ( umask 077; cd "$state_dir" && "$WGCF_BIN" generate >/dev/null 2>&1 ) || return 1
+    [[ -f "$profile" && ! -L "$profile" ]] || return 1
+    chmod 600 "$profile" || return 1
     grep -q '^PrivateKey' "$profile" || return 1
+    cp -- "$profile" "$workdir/wgcf-profile.conf" || return 1
+    chmod 600 "$workdir/wgcf-profile.conf" || return 1
     echo 'OK'
 }
-
 # $1 = wgcf-profile.conf, $2 = output dir for xray/singbox JSON files
 warp_build_outbound_json() {
     local profile="$1" outdir="$2"
@@ -5510,7 +5717,21 @@ deploy_xray() {
     init_system_environment
     load_optional_abox_env_or_die
     light_preflight_check
-    if [[ "$MODE_IN" == *'ALL'* ]]; then residue_takeover_plan xray hysteria || return 1; assert_no_foreign_core_conflicts xray hysteria; else residue_takeover_plan xray || return 1; assert_no_foreign_core_conflicts xray; fi
+    # Native-core impl choice, before residue/transaction so the
+    # family set is known up front. SS-only native is the standalone
+    # shadowsocks deployment; xray ALL Hy2 is always official.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'ALL'* ]]; then HY2_IMPL='native'; fi
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
+    local -a _dx_families=(xray)
+    [[ "$MODE_IN" == *'ALL'* ]] && _dx_families+=(hysteria)
+    [[ "$SS_IMPL" == 'native' ]] && _dx_families+=(shadowsocks)
+    residue_takeover_plan "${_dx_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_dx_families[@]}"
     # MENU-PORT fix1 (20261128): reset the conversion flag for this deploy;
     # only the removal confirmation inside confirm_deployment_replacement
     # may set it. When set, load the old .env wizard ports right here --
@@ -5525,7 +5746,7 @@ deploy_xray() {
     # them, like the pre_install_setup exit below does, or a later
     # wizard in the same shell inherits the stale conversion ports.
     standalone_preserve_snapshot xray /usr/local/etc/xray/config.json || { _f3_clear_rebuild_wizard_defaults; return 1; }
-    if [[ "$MODE_IN" == *'ALL'* ]]; then begin_deployment_transaction "xray ${MODE_IN} deployment" xray hysteria || { _f3_clear_rebuild_wizard_defaults; return 1; }; else begin_deployment_transaction "xray ${MODE_IN} deployment" xray || { _f3_clear_rebuild_wizard_defaults; return 1; }; fi
+    begin_deployment_transaction "xray ${MODE_IN} deployment" "${_dx_families[@]}" || { _f3_clear_rebuild_wizard_defaults; return 1; }
     # Q4-1: the legacy retire runs INSIDE the transaction, right
     # after begin took the pre-deployment backup. The retire
     # registers its snapshot in the transaction, so a later commit
@@ -5677,6 +5898,9 @@ EOF_SVC
     if [[ "$MODE_IN" == *'ALL'* ]]; then
         deploy_official_hy2 SILENT || die 'HY2 deployment failed during Xray ALL.'
     fi
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during Xray deploy.'
+    fi
     # FAIL-1: end-to-end Reality verification before this deploy may
     # report success. Auto-selected SNI that fails the real handshake
     # swaps candidates (config rewrite + restart + re-verify, <=3);
@@ -5702,7 +5926,7 @@ EOF_SVC
     fi
     write_env xray "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
-    if [[ "$MODE_IN" == *ALL* ]]; then prune_owned_core_families_except xray hysteria; else prune_owned_core_families_except xray; fi
+    prune_owned_core_families_except "${_dx_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -5755,6 +5979,7 @@ EOF_SVC
         case "$_s2n03_c" in
             xray) ;;
             hy2) [[ "$MODE_IN" == *'ALL'* ]] || continue ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
             *) continue ;;
         esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
@@ -5994,7 +6219,7 @@ singbox_orphan_rebuild_prompt() {
     # only on an explicit 'y'/'Y'. $1 = the MODE_IN that was asked
     # for (VISION or ALL).
     local _mode_in="$1" _other='' _c
-    for _c in xray hysteria; do
+    for _c in xray hysteria shadowsocks; do
         if abox_owns_service "$_c" || abox_owns_config_only_core_dir "$_c"; then
             _other+="$_c "
         fi
@@ -6124,11 +6349,27 @@ deploy_singbox() {
                 ;;
         esac
     fi
-    residue_takeover_plan sing-box || return 1
-    assert_no_foreign_core_conflicts sing-box
+    # Native-core impl choices, before residue/transaction (see
+    # deploy_xray). SS-only native and Hy2-only native are the
+    # standalone official deployments.
+    SS_IMPL=''; HY2_IMPL=''
+    if [[ "$MODE_IN" == *'SS'* || "$MODE_IN" == *'ALL'* ]]; then
+        SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
+    fi
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+        HY2_IMPL=$(prompt_impl_choice hy2 "${ABOX_HY2_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_HY2_IMPL=${ABOX_HY2_IMPL:-}${NC}" >&2; return 1; }
+        if [[ "$MODE_IN" == 'HY2' && "$HY2_IMPL" == 'native' ]]; then SS_IMPL=''; deploy_official_hy2 NORMAL; return $?; fi
+    fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
+    local -a _ds_families=(sing-box)
+    [[ "$SS_IMPL" == 'native' ]] && _ds_families+=(shadowsocks)
+    [[ "$HY2_IMPL" == 'native' ]] && _ds_families+=(hysteria)
+    residue_takeover_plan "${_ds_families[@]}" || return 1
+    assert_no_foreign_core_conflicts "${_ds_families[@]}"
     confirm_deployment_replacement singbox "$MODE_IN"
     standalone_preserve_snapshot sing-box /etc/sing-box/config.json || return 1
-    begin_deployment_transaction "sing-box ${MODE_IN} deployment" sing-box || return 1
+    begin_deployment_transaction "sing-box ${MODE_IN} deployment" "${_ds_families[@]}" || return 1
     # N-2 follow-up (2026-12-02): the clean block below deletes live
     # owned firewall rules before the wizard prompts; set the flag
     # first so a prompt abort can restore them. The count is the
@@ -6183,7 +6424,7 @@ deploy_singbox() {
     SS_PASS=$(openssl rand -base64 16 | tr -d '\n\r')
     [[ -n "$SS_PASS" ]] || die "$(tr_msg dp_ss_keygen)"
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]]; then
+    if [[ ( "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ) && "$HY2_IMPL" != 'native' ]]; then
         HY2_PASS=$(rand_alnum 20) || die 'Hysteria 2 password generation failed.'
         HY2_OBFS=$(rand_alnum 16) || die 'Hysteria 2 obfuscation password generation failed.'
         [[ -n "${HY2_DOMAIN:-}" ]] && cert_cn="$HY2_DOMAIN"
@@ -6198,7 +6439,7 @@ deploy_singbox() {
     /usr/local/bin/sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1 || die "$(tr_msg dp_sb_check)"
     standalone_preserve_restore sing-box /etc/sing-box/config.json || { deployment_transaction_rollback; return 1; }
 
-    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' ]]; then
+    if [[ "$MODE_IN" == *'HY2'* || "$MODE_IN" == *'ALL'* ]] && [[ "${HY2_HOP:-}" == 'true' && "${HY2_HOP_IMPL:-}" == 'manual' ]]; then
         # A-02: CAP_NET_ADMIN removed (see HY2_CAPS).
         SB_CAPS='CAP_NET_BIND_SERVICE'
         SB_PRE_START="ExecStartPre=-+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true'
@@ -6282,6 +6523,12 @@ EOF_SVC
     fi
     prepare_abox_runtime_permissions sing-box || die "$(tr_msg dp_sb_runtime)"
     service_manager start sing-box
+    if [[ "$SS_IMPL" == 'native' ]]; then
+        deploy_native_ss_companion || die 'Native Shadowsocks deployment failed during sing-box deploy.'
+    fi
+    if [[ "$HY2_IMPL" == 'native' ]]; then
+        deploy_official_hy2 SILENT || die 'HY2 deployment failed during sing-box deploy.'
+    fi
     setup_active_defense
     setup_health_monitor
     # FAIL-1: end-to-end Reality verification (see deploy_xray).
@@ -6293,7 +6540,7 @@ EOF_SVC
     fi
     write_env singbox "$MODE_IN"
     set_desired_state RUNNING || die "$(tr_msg dp_desired_sb)"
-    prune_owned_core_families_except sing-box
+    prune_owned_core_families_except "${_ds_families[@]}"
     # F-NEW-01 (final-round): the cross-core prune above self-skips
     # the core being deployed, so a same-core overwrite never cleaned
     # this core's own standalone links and menu 12 reprinted them as
@@ -6364,7 +6611,12 @@ EOF_SVC
         # core's config left on disk belongs to a pruned stack --
         # adopting it here would resurrect its registry and export
         # dead links.
-        [[ "$_s2n03_c" == 'sing-box' ]] || continue
+        case "$_s2n03_c" in
+            sing-box) ;;
+            shadowsocks) [[ "$SS_IMPL" == 'native' ]] || continue ;;
+            hy2) [[ "$HY2_IMPL" == 'native' ]] || continue ;;
+            *) continue ;;
+        esac
         [[ -n "$_s2n03_t" && "$_s2n03_p" != 'shadowtls' ]] || continue
         users_reg_ensure "$_s2n03_c" "$_s2n03_t" >/dev/null 2>&1 || true
     done < <(protocol_inventory 2>/dev/null || true)
@@ -6877,7 +7129,7 @@ PY_VNSTAT_TOTAL_MONITOR
 }
 managed_unit_path() {
     case "$1" in
-        xray|sing-box|hysteria)
+        xray|sing-box|hysteria|shadowsocks)
             if is_systemd; then printf '/etc/systemd/system/%s.service\n' "$1"; else printf '/etc/init.d/%s\n' "$1"; fi
             ;;
         *) return 1 ;;
@@ -6908,7 +7160,7 @@ valid_monitor_interface_name() {
 }
 any_owned_service() {
     local srv
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         owned "$srv" 2>/dev/null && return 0
     done
     return 1
@@ -6919,6 +7171,7 @@ force_stop_owned_openrc() {
         xray) pidfile=/run/xray.pid; exe=/usr/local/bin/xray ;;
         sing-box) pidfile=/run/sing-box.pid; exe=/usr/local/bin/sing-box ;;
         hysteria) pidfile=/run/hysteria.pid; exe=/usr/local/bin/hysteria ;;
+        shadowsocks) pidfile=/run/shadowsocks.pid; exe=/usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
     [[ -f "$pidfile" && ! -L "$pidfile" ]] || return 1
@@ -6992,7 +7245,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -7068,6 +7321,7 @@ _core_exe_and_config() {
             printf '%s\n%s\n' /usr/local/bin/xray /usr/local/etc/xray/config.json ;;
         sing-box) printf '%s\n%s\n' /usr/local/bin/sing-box /etc/sing-box/config.json ;;
         hysteria) printf '%s\n%s\n' /usr/local/bin/hysteria /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n%s\n' /usr/local/bin/ssserver /etc/shadowsocks/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -7374,9 +7628,15 @@ expected_service_list() {
         xray)
             svcs+=(xray)
             if [[ "${MODE:-}" == *ALL* ]]; then svcs+=(hysteria); fi
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
             ;;
-        singbox) svcs+=(sing-box) ;;
+        singbox)
+            svcs+=(sing-box)
+            if [[ "${SS_IMPL:-}" == 'native' ]]; then svcs+=(shadowsocks); fi
+            if [[ "${HY2_IMPL:-}" == 'native' ]]; then svcs+=(hysteria); fi
+            ;;
         hysteria) svcs+=(hysteria) ;;
+        shadowsocks) svcs+=(shadowsocks) ;;
         # R26-H-NF-04 (main side): no main pair is a legitimate
         # undeployed state, not unreadable state — fall through to the
         # owned-services mirror below, exactly like
@@ -7388,7 +7648,7 @@ expected_service_list() {
     # only when their unit is verifiably A-Box-owned; foreign services
     # are never touched.
     local srv _s dup
-    for srv in xray sing-box hysteria; do
+    for srv in xray sing-box hysteria shadowsocks; do
         dup=0
         for _s in "${svcs[@]}"; do
             if [[ "$_s" == "$srv" ]]; then dup=1; break; fi
@@ -7670,7 +7930,7 @@ stop_all_owned_services() {
     # still attempted first in that case).
     local srv _rc=0 _list=''
     if ! _list=$(expected_service_list); then
-        for srv in xray sing-box hysteria; do
+        for srv in xray sing-box hysteria shadowsocks; do
             owned "$srv" || continue
             stop_owned "$srv" || _rc=1
         done

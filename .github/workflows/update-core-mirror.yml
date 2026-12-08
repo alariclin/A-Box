@@ -256,8 +256,9 @@ jobs:
           singbox_tag="$(grep '^sing-box=' verified/CORE-VERSIONS | cut -d= -f2)"
           hysteria_tag="$(grep '^Hysteria=' verified/CORE-VERSIONS | cut -d= -f2)"
           cloudflared_tag="$(grep '^cloudflared=' verified/CORE-VERSIONS | cut -d= -f2)"
+          shadowsocks_tag="$(grep '^Shadowsocks=' verified/CORE-VERSIONS | cut -d= -f2)"
           wgcf_tag="$(grep '^wgcf=' verified/CORE-VERSIONS | cut -d= -f2)"
-          [[ -n "$xray_tag" && -n "$singbox_tag" && -n "$hysteria_tag" && -n "$cloudflared_tag" && -n "$wgcf_tag" ]] || {
+          [[ -n "$xray_tag" && -n "$singbox_tag" && -n "$hysteria_tag" && -n "$shadowsocks_tag" && -n "$cloudflared_tag" && -n "$wgcf_tag" ]] || {
             echo "ERROR: CORE-VERSIONS missing core tags; aborting"
             exit 1
           }
@@ -278,6 +279,10 @@ jobs:
           }
           [[ "$cloudflared_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
             echo "ERROR: invalid cloudflared tag format: $cloudflared_tag; aborting"
+            exit 1
+          }
+          [[ "$shadowsocks_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "ERROR: invalid Shadowsocks tag format: $shadowsocks_tag; aborting"
             exit 1
           }
           [[ "$wgcf_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
@@ -320,6 +325,9 @@ jobs:
                 ;;
               cloudflared-*)
                 verify_upstream_digest "$name" "cloudflare/cloudflared" "$cloudflared_tag" "cloudflared-${name#cloudflared-"$cloudflared_tag"-}"
+                ;;
+              shadowsocks-*.tar.xz)
+                verify_upstream_digest "$name" "shadowsocks/shadowsocks-rust" "$shadowsocks_tag" "$name"
                 ;;
               wgcf_*)
                 verify_upstream_digest "$name" "ViRb3/wgcf" "v$wgcf_tag" "$name"
@@ -386,7 +394,7 @@ jobs:
             [[ -f "$f" ]] || continue
             name=$(basename "$f")
             case "$name" in SHA256SUMS|SHA256SUMS.incoming|CORE-VERSIONS|CORE-VERSIONS.sig|SHA256SUMS.sig) continue ;; esac
-            case "$name" in Xray-*.zip|sing-box-*.tar.gz|hysteria-*|cloudflared-*|wgcf_*) ;; *) continue ;; esac
+            case "$name" in Xray-*.zip|sing-box-*.tar.gz|hysteria-*|shadowsocks-*.tar.xz|cloudflared-*|wgcf_*) ;; *) continue ;; esac
             rec_count=$(awk -v n="$name" '$2 == n' verified/SHA256SUMS | wc -l)
             [[ "$rec_count" -eq 1 ]] || { echo "ERROR: $name has $rec_count records in SHA256SUMS (expected exactly 1); aborting"; exit 1; }
             rec_sum=$(awk -v n="$name" '$2 == n {print $1}' verified/SHA256SUMS)
@@ -412,7 +420,7 @@ jobs:
             esac
             # Improvement 2026-10-14: whitelist known binary patterns.
             case "$name" in
-              Xray-*.zip|sing-box-*.tar.gz|hysteria-*|cloudflared-*|wgcf_*) ;;
+              Xray-*.zip|sing-box-*.tar.gz|hysteria-*|shadowsocks-*.tar.xz|cloudflared-*|wgcf_*) ;;
               *) echo "ERROR: unknown file in artifact: $name; aborting"; exit 1 ;;
             esac
             if [[ -n "${release_json:-}" ]]; then
@@ -457,7 +465,24 @@ jobs:
           cmp verified/SHA256SUMS "$verify_dir/SHA256SUMS" || { echo "ERROR: published SHA256SUMS differs from the verified file"; exit 1; }
           cmp verified/CORE-VERSIONS.sig "$verify_dir/CORE-VERSIONS.sig" || { echo "ERROR: published CORE-VERSIONS.sig differs"; exit 1; }
           cmp verified/SHA256SUMS.sig "$verify_dir/SHA256SUMS.sig" || { echo "ERROR: published SHA256SUMS.sig differs"; exit 1; }
-          echo "Published metadata pair verified (exactly the planned version)."
+          python3 -c 'import base64,sys;raw=base64.b64decode("7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=",validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' > "$verify_dir/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$verify_dir/pub.pem" -rawin -in "$verify_dir/CORE-VERSIONS" -sigfile <(base64 -d "$verify_dir/CORE-VERSIONS.sig") >/dev/null || { echo "ERROR: published CORE-VERSIONS signature does not verify"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey "$verify_dir/pub.pem" -rawin -in "$verify_dir/SHA256SUMS" -sigfile <(base64 -d "$verify_dir/SHA256SUMS.sig") >/dev/null || { echo "ERROR: published SHA256SUMS signature does not verify"; exit 1; }
+          ss_asset="$(grep '^Shadowsocks-x86_64-gnu=' "$verify_dir/CORE-VERSIONS" | cut -d= -f2)"
+          [[ "$ss_asset" =~ ^shadowsocks-v[0-9]+\.[0-9]+\.[0-9]+\.x86_64-unknown-linux-gnu\.tar\.xz$ ]] || { echo "ERROR: invalid Shadowsocks fallback asset: $ss_asset"; exit 1; }
+          gh release download core-binaries --pattern "$ss_asset" --dir "$verify_dir"
+          (cd "$verify_dir" && grep -E "  ${ss_asset}$" SHA256SUMS | sha256sum -c -) || { echo "ERROR: Shadowsocks fallback fetch hash mismatch"; exit 1; }
+          # cloudflared floor fallback readback: both arch assets the
+          # install/upa floor path would fetch must download from the
+          # published Release and hash-match SHA256SUMS.
+          for cf_slot in amd64 arm64; do
+            cf_asset="$(grep "^cloudflared-${cf_slot}=" "$verify_dir/CORE-VERSIONS" | cut -d= -f2)"
+            [[ "$cf_asset" =~ ^cloudflared-[0-9]+\.[0-9]+\.[0-9]+-linux-${cf_slot}$ ]] || { echo "ERROR: invalid cloudflared fallback asset: $cf_asset"; exit 1; }
+            gh release download core-binaries --pattern "$cf_asset" --dir "$verify_dir"
+            (cd "$verify_dir" && grep -E "  ${cf_asset}$" SHA256SUMS | sha256sum -c -) || { echo "ERROR: cloudflared fallback fetch hash mismatch: $cf_asset"; exit 1; }
+            echo "cloudflared fallback asset fetched and verified: $cf_asset"
+          done
+          echo "Published metadata pair verified (exactly the planned version); signatures verify and Shadowsocks fallback asset fetched: $ss_asset"
       # C2 (Q6, steps 7-9): delete superseded old-version assets, then
       # verify the final set. A prune failure does NOT roll the manifest
       # back: the new version stays published; re-run to finish cleanup.

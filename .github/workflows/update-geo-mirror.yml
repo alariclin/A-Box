@@ -306,24 +306,36 @@ jobs:
           fi
           sha256sum -c SHA256SUMS
           echo "Published geo-mirror round-trip verified on attempt $attempt/7 (signature + all asset hashes + generation copies)."
-          # Prune generation copies older than the previous generation
-          # (keep current + previous as the rollback pair). Only when
-          # the previous generation is known; a prune failure warns
-          # but does not fail a verified publish.
-          if [[ -n "${GEO_PREV_TAG:-}" && "$GEO_PREV_TAG" != "$GEO_UPSTREAM_TAG" ]]; then
-            while IFS= read -r asset; do
-              case "$asset" in
-                geoip.*.dat|geosite.*.dat|geo-manifest.*.txt|SHA256SUMS.*)
-                  gen="${asset#geoip.}"; gen="${gen#geosite.}"; gen="${gen#geo-manifest.}"; gen="${gen#SHA256SUMS.}"
-                  gen="${gen%.dat}"; gen="${gen%.txt}"; gen="${gen%.sig}"
-                  if [[ "$gen" =~ ^[0-9]{12}$ && "$gen" != "$GEO_UPSTREAM_TAG" && "$gen" != "$GEO_PREV_TAG" ]]; then
-                    gh release delete-asset geo-mirror "$asset" --yes \
-                      || echo "::warning::Could not prune old generation asset $asset"
-                  fi
-                  ;;
-              esac
-            done < <(gh release view geo-mirror --json assets --jq '.assets[].name')
-          fi
+          # Iron order: generation + fixed assets uploaded, SHA/manifest
+          # published, signature + round-trip fallback fetch verified
+          # above; only now prune. Keep current + newest other generation,
+          # independent of whether the previous manifest was readable.
+          mapfile -t _assets < <(gh release view geo-mirror --json assets --jq '.assets[].name')
+          mapfile -t _gens < <(printf '%s\n' "${_assets[@]}" | sed -nE 's/^geoip\.([0-9]{12})\.dat$/\1/p' | sort -u -r)
+          keep_gens=("$GEO_UPSTREAM_TAG")
+          for _g in "${_gens[@]}"; do
+            [[ "$_g" == "$GEO_UPSTREAM_TAG" ]] && continue
+            keep_gens+=("$_g"); break
+          done
+          echo "Geo generations present: ${_gens[*]:-none}; keeping: ${keep_gens[*]}"
+          for asset in "${_assets[@]}"; do
+            gen=''
+            case "$asset" in
+              geoip.*.dat) gen="${asset#geoip.}"; gen="${gen%.dat}" ;;
+              geosite.*.dat) gen="${asset#geosite.}"; gen="${gen%.dat}" ;;
+              geo-manifest.*.txt) gen="${asset#geo-manifest.}"; gen="${gen%.txt}" ;;
+              SHA256SUMS.*.sig) gen="${asset#SHA256SUMS.}"; gen="${gen%.sig}" ;;
+              SHA256SUMS.*) gen="${asset#SHA256SUMS.}" ;;
+              *) continue ;;
+            esac
+            [[ "$gen" =~ ^[0-9]{12}$ ]] || continue
+            keep=0; for _g in "${keep_gens[@]}"; do [[ "$gen" == "$_g" ]] && keep=1; done
+            if (( keep == 0 )); then echo "Pruning old Geo generation asset: $asset"; gh release delete-asset geo-mirror "$asset" --yes; fi
+          done
+          final_count="$(gh release view geo-mirror --json assets --jq '.assets | length')"
+          expected_count=$((5 + 5 * ${#keep_gens[@]}))
+          [[ "$final_count" == "$expected_count" ]] || { echo "::error::Geo final asset count $final_count != $expected_count"; gh release view geo-mirror --json assets --jq '.assets[].name'; exit 1; }
+          echo "Geo prune complete; final asset count $final_count (fixed 5 + ${#keep_gens[@]} generations x 5)."
 
   dry-run-validate:
     if: ${{ github.event_name == 'pull_request' }}

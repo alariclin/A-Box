@@ -12,6 +12,14 @@
 # current; the run reports "new version published, cleanup incomplete"
 # and a re-run continues deleting from the current list.
 #
+# Self-healing (final batch): in real mode the delete plan is driven
+# by the LIVE asset list, not the old manifest. If a first run already
+# published the pruned manifest but died mid-prune, a re-run sees an
+# old manifest with nothing left to plan -- the live list still holds
+# the superseded assets, so they are planned and deleted then. An
+# empty plan still runs verify_final: "nothing planned" is never
+# reported as success without checking the final set.
+#
 # Delete rule -- an old asset is deleted only when ALL hold:
 #   * its name fully matches a known versioned-asset syntax, and its
 #     core, slot and version parse unambiguously;
@@ -98,6 +106,8 @@ parse_asset_name() {
     printf 'sing-box %s-%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "v${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^hysteria-app-(v[0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     printf 'Hysteria %s %s\n' "${BASH_REMATCH[2]}" "app/${BASH_REMATCH[1]}"
+  elif [[ "$name" =~ ^shadowsocks-(v[0-9]+\.[0-9]+\.[0-9]+)\.(x86_64|aarch64)-unknown-linux-(gnu|musl)\.tar\.xz$ ]]; then
+    printf 'Shadowsocks %s-%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^cloudflared-([0-9]+\.[0-9]+\.[0-9]+)-linux-(amd64|arm64)$ ]]; then
     printf 'cloudflared %s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
   elif [[ "$name" =~ ^wgcf_([0-9]+\.[0-9]+\.[0-9]+)_linux_(amd64|arm64)$ ]]; then
@@ -111,6 +121,7 @@ core_slots() {
   case "$1" in
     Xray) echo "amd64 arm64" ;;
     sing-box) echo "amd64-glibc amd64-musl arm64-glibc arm64-musl" ;;
+    Shadowsocks) echo "x86_64-gnu x86_64-musl aarch64-gnu aarch64-musl" ;;
     Hysteria|cloudflared|wgcf) echo "amd64 arm64" ;;
     *) return 1 ;;
   esac
@@ -121,6 +132,7 @@ slot_file() { # $1 = core, $2 = slot
     Xray) cv_get "Xray-$2" ;;
     sing-box) cv_get "sing-box-$2" ;;
     Hysteria) cv_get "Hysteria-$2" ;;
+    Shadowsocks) cv_get "Shadowsocks-$2" ;;
     cloudflared) cv_get "cloudflared-$2" ;;
     wgcf) cv_get "wgcf-$2" ;;
     *) return 1 ;;
@@ -165,7 +177,7 @@ plan_deletes() {
   # unverified or missing).
   declare -A COMPLETE_CORES=()
   local c s ok
-  for c in Xray sing-box Hysteria cloudflared wgcf; do
+  for c in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
     ok=1
     for s in $(core_slots "$c"); do
       repl="$(slot_file "$c" "$s")"
@@ -173,7 +185,16 @@ plan_deletes() {
     done
     (( ok == 1 )) && COMPLETE_CORES["$c"]=1
   done
-  while read -r _sum name _extra || [[ -n "${name:-}" ]]; do
+  # Candidate set: real mode iterates the live asset list (fetched
+  # before planning); dry-run has no live list and plans from the old
+  # manifest (publish-gate R14 comparison use only).
+  local -a _candidates=()
+  if (( DRY_RUN == 0 )) && [[ -f "$WORK/assets.json" ]]; then
+    mapfile -t _candidates < <(jq -r '.[].name' "$WORK/assets.json" 2>/dev/null)
+  else
+    mapfile -t _candidates < <(awk 'NF >= 2 {print $2}' "$OLD_MANIFEST" 2>/dev/null)
+  fi
+  for name in "${_candidates[@]}"; do
     [[ -n "${name:-}" ]] || continue
     case "$name" in
       CORE-VERSIONS|SHA256SUMS|*.sig) continue ;;  # protected, never delete
@@ -202,7 +223,7 @@ plan_deletes() {
       fi
     fi
     DELETE_NAMES+=("$name")
-  done < "$OLD_MANIFEST"
+  done
   if (( ${#kept_unknown[@]} > 0 )); then
     echo "Unknown/unparseable old assets (kept, never guessed-deleted):" >&2
     printf '  %s\n' "${kept_unknown[@]}" >&2
@@ -241,7 +262,7 @@ verify_final() {
       echo "ERROR: deleted asset still present: $name" >&2; return 1; }
   done
   # Current slot set complete + digests match the new manifest.
-  for c in Xray sing-box Hysteria cloudflared wgcf; do
+  for c in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
     for s in $(core_slots "$c"); do
       repl="$(slot_file "$c" "$s")"
       [[ -n "$repl" ]] || { echo "ERROR: missing slot record: $c/$s" >&2; return 1; }
@@ -260,7 +281,28 @@ verify_final() {
     [[ -n "$(asset_field "$name" id)" ]] || {
       echo "ERROR: retained asset missing from Release: $name" >&2; return 1; }
   done < "$OLD_MANIFEST"
-  echo "Final set verified: delete set empty, current slots complete, retained assets present." >&2
+  # No superseded versioned asset may remain live (the self-healing
+  # invariant): a parseable asset whose core slot set is complete,
+  # whose version is not current and which the new manifest does not
+  # retain is residue a prune should have deleted.
+  local -a _live_names=()
+  mapfile -t _live_names < <(jq -r '.[].name' "$WORK/assets.json" 2>/dev/null)
+  for name in "${_live_names[@]}"; do
+    case "$name" in CORE-VERSIONS|SHA256SUMS|*.sig) continue ;; esac
+    parsed="$(parse_asset_name "$name" 2>/dev/null)" || continue
+    read -r core slot ver <<< "$parsed"
+    local _slot_ok=1 _s2='' _repl2=''
+    for _s2 in $(core_slots "$core"); do
+      _repl2="$(slot_file "$core" "$_s2")"
+      if [[ -z "$_repl2" ]] || ! manifest_has "$NEW_MANIFEST" "$_repl2"; then _slot_ok=0; break; fi
+    done
+    (( _slot_ok == 1 )) || continue
+    [[ "$(norm_ver "$ver")" != "$(norm_ver "$(cv_get "$core")")" ]] || continue
+    manifest_has "$NEW_MANIFEST" "$name" && continue
+    echo "ERROR: superseded asset still present in Release: $name" >&2
+    return 1
+  done
+  echo "Final set verified: delete set empty, current slots complete, retained assets present, no superseded residue." >&2
   return 0
 }
 
@@ -289,11 +331,16 @@ fi
 
 fetch_assets || exit 1
 plan_deletes
+check_pointer || exit 1
 if (( ${#DELETE_NAMES[@]} == 0 )); then
-  echo "Nothing to prune: no superseded old-version assets." >&2
+  echo "Nothing to prune: no superseded old-version assets in the live list; running final verification." >&2
+  verify_final || {
+    echo "ERROR: final verification failed with an empty prune plan; cleanup incomplete" >&2
+    exit 1
+  }
+  echo "Prune complete: nothing to delete; final set verified." >&2
   exit 0
 fi
-check_pointer || exit 1
 # Delete by asset ID (not by replaceable name). Stop at the first
 # failure: the new version stays published; cleanup is incomplete and
 # a re-run continues from the current list. Never roll the manifest back.

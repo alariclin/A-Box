@@ -247,10 +247,25 @@ PY_WRITE_ENV_OLD
 # (replace-or-append) so a standalone deploy never rewrites the whole
 # .env the way write_env does. Best-effort for callers: rc 0 recorded,
 # rc 1 not recorded (missing/symlink .env, invalid port, write failure).
-env_set_trojan_port() {
-    local _port="${1:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}"
+env_set_trojan_port() { # $1=port $2=core (xray|singbox, optional)
+    local _port="${1:-}" _core="${2:-}" _envf="${ABOX_ENV:-/etc/ddr/.env}" _cur=''
     valid_canonical_port "$_port" || return 1
     [[ -f "$_envf" && ! -L "$_envf" ]] || return 1
+    # CONF-17: the single TROJAN_PORT key is the xray self-heal
+    # expectation. A sing-box standalone deploy must not steal it
+    # from a live xray trojan (the recorded xray port would be lost
+    # and the desired-config equality poisoned); the sing-box port
+    # stays unrecorded, which the _xrc readers already handle via
+    # sing-box ownership proof. An xray deploy always records: it is
+    # the consumer that breaks when the key points elsewhere.
+    if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
+        _cur=$(_xrc_env_port_value "$_envf" TROJAN_PORT 2>/dev/null || true)
+        if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
+            _xrc_cfg_has_proto_port xray trojan "$_cur"; then
+            TROJAN_PORT="$_cur"
+            return 0
+        fi
+    fi
     if grep -q '^TROJAN_PORT=' "$_envf" 2>/dev/null; then
         sed -i "s/^TROJAN_PORT=.*/TROJAN_PORT='$_port'/" "$_envf" 2>/dev/null || return 1
     else
@@ -273,9 +288,18 @@ env_set_trojan_port() {
 # rc 1 not recorded (invalid port, missing/symlink .env, write
 # failure). With several SOCKS5 instances the last deploy wins,
 # same single-key limitation as TROJAN_PORT.
-env_set_socks_port() {
-    local _port="${1:-}"
+env_set_socks_port() { # $1=port $2=core (xray|singbox, optional)
+    local _port="${1:-}" _core="${2:-}" _cur=''
     valid_canonical_port "$_port" || return 1
+    # CONF-17: same anti-steal as env_set_trojan_port.
+    if [[ "$_core" == 'singbox' || "$_core" == 'sing-box' ]]; then
+        _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" SOCKS_PORT 2>/dev/null || true)
+        if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
+            _xrc_cfg_has_proto_port xray socks "$_cur"; then
+            SOCKS_PORT="$_cur"
+            return 0
+        fi
+    fi
     env_set_value SOCKS_PORT "$_port" || return 1
     SOCKS_PORT="$_port"
     return 0

@@ -6826,7 +6826,7 @@ EOF_SVC
     # Record the SOCKS5 port in .env, same as the Xray standalone
     # deployer (trojan precedent, both cores); best-effort, the
     # deploy already committed.
-    env_set_socks_port "$port" || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
+    env_set_socks_port "$port" singbox || msg "${YELLOW}[!] $(tprintf socks_env_port_fail "$port")${NC}"
 
     local pub_ip
     pub_ip=$(read_cached_public_ip 2>/dev/null || true)
@@ -7573,7 +7573,7 @@ deploy_xray_trojan_landing() {
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
-    env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    env_set_trojan_port "$port" xray || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
     # C12: refresh the auto-recovery desired config now that the
     # live config and .env agree; best-effort, never fails the deploy.
     _xrc_publish_desired_config >/dev/null 2>&1 || true
@@ -7856,7 +7856,7 @@ EOF_SVC
     # F-NEW-04/CD (U5/NF-06(a)): record the Trojan port so self-heal
     # expects it, then snapshot so the newest trusted backup carries
     # this inbound. Best-effort: the deploy already committed.
-    env_set_trojan_port "$port" || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
+    env_set_trojan_port "$port" singbox || msg "${YELLOW}[!] $(tprintf trojan_env_port_fail "$port")${NC}"
     # O6 (final round): adopt this standalone node into users.d
     # before the snapshot + subscription refresh below (same
     # D1/S2-NEW-03 pattern as the combo deployers): the export

@@ -3998,7 +3998,13 @@ standalone_preserve_snapshot() { # $1 = core, $2 = config path
 # variable untouched and the deploy continues exactly as before.
 # $1 = core (xray|sing-box), $2 = merged config path.
 _preserve_sync_env_ports() {
-    local _cfg="$2" _tag _var _port
+    local _core="${1:-}" _cfg="$2" _tag _var _port _cur='' _proto=''
+    # CONF-17: $1 was previously ignored. Only the two known cores
+    # may fill, and a sing-box preserve must not steal the shared
+    # key from a live xray standalone (env_set anti-steal mirror):
+    # write_env would otherwise persist the sing-box port over the
+    # recorded xray expectation.
+    [[ "$_core" == 'xray' || "$_core" == 'sing-box' ]] || return 0
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
     command -v jq >/dev/null 2>&1 || return 0
     for _tag in trojan-landing socks5-landing; do
@@ -4010,6 +4016,15 @@ _preserve_sync_env_ports() {
         _port=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r --arg tag "$_tag" '[.inbounds[]? | select(.tag == $tag) | (.port // .listen_port // empty)] | first // empty' 2>/dev/null) || continue
         [[ -n "$_port" ]] || continue
         valid_canonical_port "$_port" || continue
+        if [[ "$_core" == 'sing-box' ]]; then
+            _proto='socks'
+            [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
+            _cur=$(_xrc_env_port_value "${ABOX_ENV:-/etc/ddr/.env}" "$_var" 2>/dev/null || true)
+            if [[ -n "$_cur" && "$_cur" != "$_port" ]] &&
+                _xrc_cfg_has_proto_port xray "$_proto" "$_cur"; then
+                continue
+            fi
+        fi
         declare -g "${_var}=${_port}"
     done
     return 0

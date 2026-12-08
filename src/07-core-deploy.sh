@@ -9349,15 +9349,18 @@ _cf_release_metadata_digest() { # $1=release-json $2=arch [$3=expected-version]
     _digest=$(jq -er --arg name "$_asset" '[.assets[]? | select(.name == $name) | .digest] | if length == 1 then .[0] else empty end' <<< "$_json" 2>/dev/null) || return 1
     [[ "$_digest" =~ ^sha256:([A-Fa-f0-9]{64})$ ]] || return 1
     _digest="${BASH_REMATCH[1],,}"
+    # mawk (the default awk on minimal Debian) has no regex interval
+    # expressions, so the 64-hex check is length + character class,
+    # never {64} inside the awk program.
     _notes=$(jq -er '.body' <<< "$_json" 2>/dev/null | awk -v asset="$_asset" '
         {
             line=$0
             sub(/\r$/, "", line)
             if (line == asset ": " substr(line, length(asset) + 3)) {
                 value=substr(line, length(asset) + 3)
-                if (value ~ /^[A-Fa-f0-9]{64}$/) { print tolower(value); n++ }
+                if (length(value) == 64 && value ~ /^[A-Fa-f0-9]+$/) { print tolower(value); n++ }
             } else if ($2 == asset || $2 == "*" asset) {
-                if ($1 ~ /^[A-Fa-f0-9]{64}$/) { print tolower($1); n++ }
+                if (length($1) == 64 && $1 ~ /^[A-Fa-f0-9]+$/) { print tolower($1); n++ }
             }
         }
         END { if (n != 1) exit 1 }

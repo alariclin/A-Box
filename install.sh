@@ -100938,7 +100938,7 @@ PY_SELFTEST_TAR
       wgcf_resolve_version() { printf 'sha256:%s\n' "$_wgcf_old_sha"; }
       wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' "$_wgcf_new_sha"; }
       fetch_util_mirror_asset() { cp -- "$_wgcf_dir/new" "$2"; }
-      warp_fetch_wgcf && [[ "$(wgcf_installed_version)" == '2.3.1' ]] && cmp -s "$WGCF_BIN" "$_wgcf_dir/new" && [[ "$(cat "$ABOX_WARP_STATE_DIR/wgcf-account.toml")" == 'account-keep' ]] && _wgcf_is_owned ) || { echo 'FAIL: wgcf legacy binary must adopt by exact-version digest, update, record ownership, keep account'; failures=$((failures + 1)); }
+      warp_fetch_wgcf && [[ "$(wgcf_installed_version)" == '2.3.1' ]] && [[ "$(sha256sum "$WGCF_BIN" | awk '{print $1}')" == "$(sha256sum "$_wgcf_dir/new" | awk '{print $1}')" ]] && [[ "$(cat "$ABOX_WARP_STATE_DIR/wgcf-account.toml")" == 'account-keep' ]] && _wgcf_is_owned ) || { echo 'FAIL: wgcf legacy binary must adopt by exact-version digest, update, record ownership, keep account'; failures=$((failures + 1)); }
     ( ABOX_WARP_ENABLE='' warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP non-interactive registration must require explicit enable'; failures=$((failures + 1)); }
     ( ABOX_WARP_ENABLE=1 warp_confirm_explicit_enable </dev/null ) || { echo 'FAIL: WARP explicit enable must pass'; failures=$((failures + 1)); }
     ( ABOX_WARP_ENABLE=yes warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP invalid explicit enable must fail'; failures=$((failures + 1)); }
@@ -105875,7 +105875,7 @@ EOF_L2
     ( _d2_dir="$tmp/d2-desired"; mkdir -p "$_d2_dir"
       ABOX_DIR="$_d2_dir"; XRAY_SLOT_CFG="$_d2_dir/xray.json"
       printf '{"inbounds":[]}' > "$XRAY_SLOT_CFG"
-      _xrc_publish_desired_best_effort && cmp -s "$XRAY_SLOT_CFG" "$_d2_dir/.xray-desired-config.json" && [[ ! -e "$_d2_dir/.xray-desired-publish-pending" ]] ) || { echo 'FAIL: D2 desired publish helper must publish live config'; failures=$((failures + 1)); }
+      _xrc_publish_desired_best_effort && [[ "$(cat "$XRAY_SLOT_CFG")" == "$(cat "$_d2_dir/.xray-desired-config.json")" ]] && [[ ! -e "$_d2_dir/.xray-desired-publish-pending" ]] ) || { echo 'FAIL: D2 desired publish helper must publish live config'; failures=$((failures + 1)); }
     # D3: Snell single-user gates.
     g2_func_contains users_link "snell" || { echo 'FAIL: D3 users_link snell gate missing'; failures=$((failures + 1)); }
     grep -Fq 'snell_single_user_note' "$source_body_file" || { echo 'FAIL: D3 snell single-user note missing'; failures=$((failures + 1)); }

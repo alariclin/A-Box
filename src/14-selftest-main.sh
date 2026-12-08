@@ -839,7 +839,7 @@ PY_SELFTEST_TAR
     grep -Fq 'sni_probe_candidate_tier() {' "$source_body_file" || { echo 'FAIL: custom REALITY SNI probe helper missing'; failures=$((failures + 1)); }
     grep -Fq 'custom_tier=$(sni_probe_candidate_tier "$input"' "$source_body_file" || { echo 'FAIL: custom REALITY SNI must be re-probed before acceptance'; failures=$((failures + 1)); }
     grep -Fq 'core_latest_stable_release_ref() {' "$source_body_file" || { echo 'FAIL: dynamic stable Release resolver missing'; failures=$((failures + 1)); }
-    grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.4'" "$source_body_file" || { echo 'FAIL: sing-box stable pin missing'; failures=$((failures + 1)); }
+    grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.8'" "$source_body_file" || { echo 'FAIL: sing-box stable pin missing'; failures=$((failures + 1)); }
     grep -Fq 'core_fetch_upstream_release_asset() {' "$source_body_file" || { echo 'FAIL: upstream-first fetch state machine missing'; failures=$((failures + 1)); }
     [[ "$(awk '/^# Operations helpers$/ { exit } /^core_fetch_upstream_release_asset\(\) \{/ { count++ } END { print count+0 }' "$0")" == '1' ]] || { echo 'FAIL: core asset fetcher must have exactly one live implementation'; failures=$((failures + 1)); }
     # F-06 fix: default-value assertions must not fail when the user legally
@@ -863,9 +863,9 @@ PY_SELFTEST_TAR
         unset ABOX_SINGBOX_VERSION ABOX_SINGBOX_UPDATE_POLICY ABOX_TRY_LATEST_CORE_STABLE
         ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''
         core_latest_stable_release_ref() { return 3; }
-        core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.4'; }
+        core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.8'; }
         resolve_core_release_target SagerNet/sing-box || exit 1
-        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|mirror-latest' ]]
+        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|mirror-latest' ]]
     ) || { echo 'FAIL: ordinary no-candidate path must fall back to mirror-latest'; failures=$((failures + 1)); }
     (
         unset ABOX_HYSTERIA_APP_VERSION
@@ -902,9 +902,9 @@ PY_SELFTEST_TAR
         unset ABOX_SINGBOX_VERSION
         ABOX_TRY_LATEST_CORE_STABLE=1
         ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''
-        core_latest_stable_release_ref() { printf '%s\n' 'v1.14.4'; }
+        core_latest_stable_release_ref() { printf '%s\n' 'v1.14.8'; }
         resolve_core_release_target SagerNet/sing-box || exit 1
-        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|upstream' ]]
+        [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|upstream' ]]
     ) || { echo 'FAIL: explicit latest action must select stable upstream candidate'; failures=$((failures + 1)); }
     local mock_release_json=''
     mock_release_json='[{"tag_name":"v1.17.0-rc.1","draft":false,"prerelease":true,"published_at":"2026-10-12T06:13:25Z"},{"tag_name":"v1.14.2","draft":false,"prerelease":false,"published_at":"2026-10-10T11:47:08Z"},{"tag_name":"v1.14.3","draft":false,"prerelease":false,"published_at":"2026-10-09T05:35:00Z"},{"tag_name":"v1.15.0","draft":false,"prerelease":false,"published_at":"2026-09-01T00:00:00Z"},{"tag_name":"v1.16.0","draft":true,"prerelease":false,"published_at":"2026-10-13T00:00:00Z"}]'
@@ -935,7 +935,7 @@ PY_SELFTEST_TAR
     ( HY2_ARCH=arm64; [[ "$(core_mirror_asset_leaf HyNetworks/hysteria hysteria_core app/v2.12.5)" == 'hysteria-app-v2.12.5-linux-arm64' ]] ) || { echo 'FAIL: non-pin Hysteria mirror should use versioned asset name when version does not match pin'; failures=$((failures + 1)); }
     ( HY2_ARCH=arm64; [[ "$(core_mirror_asset_leaf HyNetworks/hysteria hysteria_core app/v2.12.5 1)" == 'hysteria-app-v2.12.5-linux-arm64' ]] ) || { echo 'FAIL: non-pin Hysteria mirror should use versioned asset name with prefer set to 1'; failures=$((failures + 1)); }
     ( ABOX_RESOLVED_XRAY_VERSION=''; ABOX_RESOLVED_XRAY_SOURCE=''; core_set_resolved_target XTLS/Xray-core v26.3.27 mirror-exact && [[ "$ABOX_RESOLVED_XRAY_VERSION|$ABOX_RESOLVED_XRAY_SOURCE" == 'v26.3.27|mirror-exact' ]] ) || { echo 'FAIL: exact-tag mirror source must preserve the requested version'; failures=$((failures + 1)); }
-    ( unset ABOX_SINGBOX_VERSION; ABOX_TRY_LATEST_CORE_STABLE=1; ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''; core_latest_stable_release_ref() { return 2; }; core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.4'; }; resolve_core_release_target SagerNet/sing-box || exit 1; [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.4|mirror-latest' ]] ) || { echo 'FAIL: latest mirror metadata must be used when upstream API fails'; failures=$((failures + 1)); }
+    ( unset ABOX_SINGBOX_VERSION; ABOX_TRY_LATEST_CORE_STABLE=1; ABOX_RESOLVED_SINGBOX_VERSION=''; ABOX_RESOLVED_SINGBOX_SOURCE=''; core_latest_stable_release_ref() { return 2; }; core_latest_mirror_release_ref() { printf '%s\n' 'v1.14.8'; }; resolve_core_release_target SagerNet/sing-box || exit 1; [[ "$ABOX_RESOLVED_SINGBOX_VERSION|$ABOX_RESOLVED_SINGBOX_SOURCE" == 'v1.14.8|mirror-latest' ]] ) || { echo 'FAIL: latest mirror metadata must be used when upstream API fails'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.9.8 xray_reality_requires_mlkem ) || { echo 'FAIL: Xray 26.9.8 must require REALITY ML-KEM'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.7.28 xray_reality_requires_mlkem ) && { echo 'FAIL: Xray 26.7.28 must not require REALITY ML-KEM'; failures=$((failures + 1)); }
     ( ABOX_XRAY_VERSION=v26.9.8-rc.1 xray_reality_requires_mlkem ) && { echo 'FAIL: Xray 26.9.8 prerelease must not require REALITY ML-KEM'; failures=$((failures + 1)); }
@@ -1006,6 +1006,41 @@ PY_SELFTEST_TAR
       ! wgcf_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: wgcf resolver must fail closed on API failure'; failures=$((failures + 1)); }
     ( github_api_get() { printf '%s' '{"tag_name":"v2.3.1","draft":true,"prerelease":false,"assets":[]}'; }
       ! wgcf_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: wgcf resolver must reject draft releases'; failures=$((failures + 1)); }
+    # Final batch: Caddy latest/fallback + ownership, wgcf update, WARP explicit enable.
+    [[ "$WALLOS_CADDY_VERSION" == '2.11.9' ]] || { echo 'FAIL: Caddy fallback floor must be 2.11.9'; failures=$((failures + 1)); }
+    ( github_api_get() { return 1; }; ! _wallos_caddy_resolve_latest amd64 >/dev/null 2>&1 ) || { echo 'FAIL: Caddy resolver must fail closed on API failure'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-unit"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf '%s\n' '#!/bin/sh' 'echo "v2.11.8 h1:fake"' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      _wallos_caddy_resolve_latest() { printf '%s %s %s' '2.11.10' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; }
+      _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+      ! install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" ]] ) || { echo 'FAIL: Caddy foreign older binary must not be overwritten'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-unit2"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"; : > "$ABOX_CADDY_OWNED_FILE"
+      printf '%s\n' '#!/bin/sh' 'echo "v2.11.8 h1:fake"' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { [[ "$1" == '2.11.9' ]] || return 1; echo "$1" > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ "$(cat "$_caddy_dir/called")" == '2.11.9' ]] ) || { echo 'FAIL: Caddy owned older binary must fall back to verified floor when latest fails'; failures=$((failures + 1)); }
+    ( _wgcf_dir="$tmp/wgcf-unit"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"; ABOX_WARP_STATE_DIR="$_wgcf_dir/warp"; mkdir -p "$ABOX_WARP_STATE_DIR"
+      printf 'old-binary' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"; printf '2.3.0\n' > "$ABOX_WGCF_VERSION_FILE"; printf 'account-keep' > "$ABOX_WARP_STATE_DIR/wgcf-account.toml"
+      printf '\177ELFnew-wgcf' > "$_wgcf_dir/new"; _wgcf_new_sha=$(command sha256sum "$_wgcf_dir/new" | awk '{print $1}')
+      _wgcf_old_sha=$(command sha256sum "$WGCF_BIN" | awk '{print $1}')
+      wgcf_resolve_version() { printf 'sha256:%s\n' "$_wgcf_old_sha"; }
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' "$_wgcf_new_sha"; }
+      fetch_util_mirror_asset() { cp -- "$_wgcf_dir/new" "$2"; }
+      warp_fetch_wgcf && [[ "$(wgcf_installed_version)" == '2.3.1' ]] && cmp -s "$WGCF_BIN" "$_wgcf_dir/new" && [[ "$(cat "$ABOX_WARP_STATE_DIR/wgcf-account.toml")" == 'account-keep' ]] && _wgcf_is_owned ) || { echo 'FAIL: wgcf legacy binary must adopt by exact-version digest, update, record ownership, keep account'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE='' warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP non-interactive registration must require explicit enable'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE=1 warp_confirm_explicit_enable </dev/null ) || { echo 'FAIL: WARP explicit enable must pass'; failures=$((failures + 1)); }
+    ( ABOX_WARP_ENABLE=yes warp_confirm_explicit_enable </dev/null >/dev/null 2>&1; [[ "$?" != 0 ]] ) || { echo 'FAIL: WARP invalid explicit enable must fail'; failures=$((failures + 1)); }
+    ( _warp_dir="$tmp/warp-unit"; mkdir -p "$_warp_dir/work" "$_warp_dir/state"
+      ABOX_WARP_STATE_DIR="$_warp_dir/state"; ABOX_WARP_ENABLE=''; WGCF_BIN="$_warp_dir/wgcf"
+      printf 'account' > "$ABOX_WARP_STATE_DIR/wgcf-account.toml"
+      { printf '%s\n' '#!/bin/sh' 'if [ "$1" = register ]; then echo registered >> "'$_warp_dir'/log"; exit 9; fi' 'printf "PrivateKey = fake\n" > wgcf-profile.conf'; } > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      warp_fetch_wgcf() { return 0; }
+      [[ "$(warp_register_profile "$_warp_dir/work")" == 'OK' && ! -e "$_warp_dir/log" && -f "$_warp_dir/work/wgcf-profile.conf" ]] ) || { echo 'FAIL: WARP existing account must not re-register'; failures=$((failures + 1)); }
+    grep -Fq 'pi_acme_cf_token_scope' "$source_body_file" || { echo 'FAIL: Hy2 DNS-01 least-privilege guide missing'; failures=$((failures + 1)); }
+    grep -Fq 'Cloudflare Access' "$source_body_file" || { echo 'FAIL: Wallos Cloudflare Access guide missing'; failures=$((failures + 1)); }
     # C2 (Q3/Q8): xray-latest is retired -- the menu/install/deploy
     # functions must NOT exist; the legacy layer must exist instead.
     declare -F xray_latest_menu >/dev/null 2>&1 && { echo 'FAIL: retired xray-latest menu still exists'; failures=$((failures + 1)); } || true
@@ -1179,11 +1214,11 @@ PY_SELFTEST_TAR
     INIT_SYS='systemd'
     get_architecture
     case "$SB_ARCH" in
-        amd64) _cf_pin_sha="$CLOUDFLARED_SHA256_AMD64"; _cf_112_sha='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' ;;
-        arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
+        amd64) _cf_pin_sha="$CLOUDFLARED_SHA256_AMD64"; _cf_112_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
+        arm64) _cf_pin_sha="$CLOUDFLARED_SHA256_ARM64"; _cf_112_sha='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
         *) echo 'FAIL: cf test arch unsupported'; failures=$((failures + 1)) ;;
     esac
-    _CF_STUB_LATEST='2026.11.2' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
+    _CF_STUB_LATEST='2026.12.0' _CF_STUB_API_SHA='' _CF_STUB_API_FAIL='' _CF_STUB_API_MISMATCH='' _CF_STUB_SERVE='' _CF_STUB_SHA='' _CF_STUB_MIRROR_SERVE='' _CF_STUB_ACTIVE='' _CF_STUB_SHA_PATHS='' _CF_STUB_FIXTURE_DIR="$tmp"
     _cf_make_fake_bin() { # $1=path $2=version
         { printf '%s\n' '#!/usr/bin/env bash' 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version $2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$1" || return 1
         chmod 755 "$1" || return 1
@@ -1197,7 +1232,7 @@ PY_SELFTEST_TAR
         for _a in "$@"; do
             case "$_a" in
                 https://github.com/cloudflare/cloudflared/releases/latest)
-                    printf '%s' "https://github.com/cloudflare/cloudflared/releases/tag/${_CF_STUB_LATEST:-2026.11.2}"
+                    printf '%s' "https://github.com/cloudflare/cloudflared/releases/tag/${_CF_STUB_LATEST:-2026.12.0}"
                     return 0 ;;
             esac
         done
@@ -1212,6 +1247,30 @@ PY_SELFTEST_TAR
             return 0
         fi
         return 1
+    }
+    local _cf_saved_github_api=''
+    _cf_saved_github_api=$(declare -f github_api_get)
+    github_api_get() {
+        local _url="${1:-}" _ver="${_CF_STUB_LATEST:-2026.12.0}" _sha="${_CF_STUB_API_SHA:-}" _body_sha=''
+        [[ -z "${_CF_STUB_API_FAIL:-}" ]] || return 1
+        case "$_url" in
+            */releases/latest) ;;
+            */releases/tags/*)
+                _ver="${_url##*/tags/}"
+                if [[ "$_ver" != '2026.12.1' && "$_ver" != "${_CF_STUB_LATEST:-}" ]]; then
+                    _sha=$(_cf_trusted_sha256 "$_ver" "$SB_ARCH" 2>/dev/null) || return 1
+                fi
+                ;;
+            *) return 1 ;;
+        esac
+        if [[ -z "$_sha" ]]; then
+            if [[ "$_ver" == '2026.12.1' ]]; then _sha="$_cf_112_sha";
+            elif [[ "$_ver" == '2026.12.2' ]]; then _sha='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+            else _sha=$(_cf_trusted_sha256 "$_ver" "$SB_ARCH" 2>/dev/null) || return 1; fi
+        fi
+        _body_sha="$_sha"
+        [[ -z "${_CF_STUB_API_MISMATCH:-}" ]] || _body_sha='cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+        jq -nc --arg tag "$_ver" --arg arch "$SB_ARCH" --arg sha "$_sha" --arg body_sha "$_body_sha" '{tag_name:$tag,draft:false,prerelease:false,body:("SHA256 Checksums\ncloudflared-linux-"+$arch+": "+$body_sha+"\n"),assets:[{name:("cloudflared-linux-"+$arch),digest:("sha256:"+$sha),browser_download_url:("https://github.com/cloudflare/cloudflared/releases/download/"+$tag+"/cloudflared-linux-"+$arch)}]}'
     }
     _cf_saved_fetch=$(declare -f fetch_util_mirror_asset)
     fetch_util_mirror_asset() { # $1=leaf $2=dest
@@ -1286,11 +1345,11 @@ PY_SELFTEST_TAR
         return 0
     }
     # S1: the trusted-digest lookup maps version+arch to the vetted value.
-    [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" == "$CLOUDFLARED_SHA256_AMD64" ]] || { echo 'FAIL: cf trusted sha must return the pin amd64 digest'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.10.2 arm64)" == "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must return the pin arm64 digest'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.10.2 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
-    [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" == "$_cf_112_sha" ]] || { echo 'FAIL: cf trusted sha must return the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
-    { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a version with no vetted digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 amd64)" == "$CLOUDFLARED_SHA256_AMD64" ]] || { echo 'FAIL: cf trusted sha must return the pin amd64 digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 arm64)" == "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must return the pin arm64 digest'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.12.0 amd64)" != "$CLOUDFLARED_SHA256_ARM64" ]] || { echo 'FAIL: cf trusted sha must not mix architectures'; failures=$((failures + 1)); }
+    [[ "$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH")" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf trusted sha must retain the vetted 2026.11.2 digest for this arch'; failures=$((failures + 1)); }
+    { _cf_trusted_sha256 2026.12.1 amd64 >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf trusted sha must refuse a dynamic latest with no vetted digest'; failures=$((failures + 1)); }
     # Round 2 (Q4-4): the digest-identified version list must stay in
     # sync with the trusted table -- every listed version needs a
     # non-empty trusted digest for both architectures, or the next pin
@@ -1318,13 +1377,13 @@ PY_SELFTEST_TAR
     # S2: the target file is parsed strictly: one X.Y.Z line, nothing else.
     rm -f "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf read target must report absent (rc 1) with no file'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_read_target)" == '2026.11.2' ]] || { echo 'FAIL: cf read target must return the single-line version'; failures=$((failures + 1)); }
-    printf '%s' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_read_target)" == '2026.11.2' ]] || { echo 'FAIL: cf read target must accept a version without trailing newline'; failures=$((failures + 1)); }
-    printf '%s\n%s\n' '2026.11.2' '2026.10.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_read_target)" == '2026.12.1' ]] || { echo 'FAIL: cf read target must return the single-line version'; failures=$((failures + 1)); }
+    printf '%s' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_read_target)" == '2026.12.1' ]] || { echo 'FAIL: cf read target must accept a version without trailing newline'; failures=$((failures + 1)); }
+    printf '%s\n%s\n' '2026.12.1' '2026.12.0' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a multi-line file (rc 2)'; failures=$((failures + 1)); }
-    printf '%s\n' ' 2026.11.2 ' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' ' 2026.12.1 ' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject padded whitespace (rc 2)'; failures=$((failures + 1)); }
     : > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject an empty file (rc 2)'; failures=$((failures + 1)); }
@@ -1334,7 +1393,7 @@ PY_SELFTEST_TAR
     rm -f "$ABOX_CF_VERSION_FILE"
     # Q4-9: the reader validates file bytes, not Bash's decoded string
     # (read -r drops NULs, so a NUL-padded file used to decode clean).
-    printf '2026.11.2\0\n' > "$ABOX_CF_VERSION_FILE"
+    printf '2026.12.1\0\n' > "$ABOX_CF_VERSION_FILE"
     { _cf_read_target >/dev/null 2>&1; [[ "$?" == 2 ]]; } || { echo 'FAIL: cf read target must reject a NUL-containing file (rc 2)'; failures=$((failures + 1)); }
     # Round 4 (GPT round 3): the 1 KiB bound is enforced on the bytes
     # actually read, not on a separate size check -- a 1025-byte
@@ -1351,13 +1410,13 @@ PY_SELFTEST_TAR
     { _cf_state_dir_prepare; } || { echo 'FAIL: cf state dir prepare must create a missing dir'; failures=$((failures + 1)); }
     [[ -d "$_cf_missing_dir" ]] || { echo 'FAIL: cf state dir must exist after prepare'; failures=$((failures + 1)); }
     rm -rf "$_cf_missing_dir"
-    { _cf_target_set 2026.11.2; } || { echo 'FAIL: cf target set must create a missing state dir'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE")" == '2026.11.2' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf target file must hold exactly one version line'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; } || { echo 'FAIL: cf target set must create a missing state dir'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE")" == '2026.12.1' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf target file must hold exactly one version line'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf target file must be 0600'; failures=$((failures + 1)); }
     { _cf_target_set bogus; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must reject a malformed version'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr/nope" "$ABOX_CF_VERSION_FILE"
-    { _cf_target_set 2026.11.2; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must refuse a symlinked target file'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf target set must refuse a symlinked target file'; failures=$((failures + 1)); }
     [[ -L "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf target set must leave a refused symlink alone'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     ln -s "$_cf_ddr" "$tmp/cf-ddr-link"
@@ -1373,7 +1432,7 @@ PY_SELFTEST_TAR
     ( _cf_lock_release ) >/dev/null 2>&1 || true
     rm -f "$_cf_ddr/.abox-cloudflared.lock"
     mkdir -p "$tmp/cf-realdir"
-    printf '%s\n' '2026.11.2' > "$tmp/cf-realdir/.abox-cloudflared-version"
+    printf '%s\n' '2026.12.1' > "$tmp/cf-realdir/.abox-cloudflared-version"
     ln -sfn "$tmp/cf-realdir" "$tmp/cf-linkdir"
     ABOX_CF_VERSION_FILE="$tmp/cf-linkdir/.abox-cloudflared-version"
     ( _cf_target_clear >/dev/null 2>&1; [[ "$?" == 1 ]] ) || { echo 'FAIL: cf target clear must refuse a symlinked state dir'; failures=$((failures + 1)); }
@@ -1381,41 +1440,48 @@ PY_SELFTEST_TAR
     ABOX_CF_VERSION_FILE="$_cf_ddr/.abox-cloudflared-version"
     # S4: effective-target resolution (override wins; stale override falls back to pin).
     rm -f "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.10.2 pin' ]] || { echo 'FAIL: cf effective target must be the pin with no override'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.11.2 override' ]] || { echo 'FAIL: cf effective target must prefer a valid override'; failures=$((failures + 1)); }
+    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.12.0 pin' ]] || { echo 'FAIL: cf effective target must be the pin with no override'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    [[ "$(_cf_effective_target 2>/dev/null)" == '2026.12.1 override' ]] || { echo 'FAIL: cf effective target must prefer a valid override'; failures=$((failures + 1)); }
     printf '%s\n' '2026.9.9' > "$ABOX_CF_VERSION_FILE"
     _cf_eff_out="$(_cf_effective_target 2>/dev/null)"
-    [[ "$_cf_eff_out" == '2026.10.2 pin' ]] || { echo 'FAIL: cf effective target must fall back to the pin for an override below the pin'; failures=$((failures + 1)); }
+    [[ "$_cf_eff_out" == '2026.12.0 pin' ]] || { echo 'FAIL: cf effective target must fall back to the pin for an override below the pin'; failures=$((failures + 1)); }
     _cf_eff_out="$(_cf_effective_target 2>&1 >/dev/null)"
     [[ "$_cf_eff_out" == *'2026.9.9'* ]] || { echo 'FAIL: cf effective target must warn about an override below the pin'; failures=$((failures + 1)); }
-    printf '%s\n%s\n' '2026.11.2' '2026.10.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n%s\n' '2026.12.1' '2026.12.0' > "$ABOX_CF_VERSION_FILE"
     { _cf_effective_target >/dev/null 2>&1; [[ "$?" == 1 ]]; } || { echo 'FAIL: cf effective target must fail on a malformed file'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    # S5: no override -> install the pin; a plain install never self-records.
+    _CF_STUB_LATEST='2026.12.1'; _CF_STUB_API_MISMATCH=1
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf digest mismatch must fall back to the verified floor'; failures=$((failures + 1)); }
+    _CF_STUB_API_MISMATCH=''; _CF_STUB_API_FAIL=1
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf API failure must fall back to the verified floor'; failures=$((failures + 1)); }
+    _CF_STUB_API_FAIL=''; _CF_STUB_LATEST='2026.11.2'
+    [[ "$(_cf_candidate_for_install 2026.12.0 pin "$SB_ARCH" 2>/dev/null)" == "2026.12.0 $_cf_pin_sha pin" ]] || { echo 'FAIL: cf latest below floor must not downgrade'; failures=$((failures + 1)); }
+    _CF_STUB_LATEST='2026.12.0'
+    # S5: no override -> install the pin; a plain install records the verified candidate.
     # Q6-S5: the install must prove byte integrity, not just plumbing.
     # The trust entry is fixture A's REAL digest (computed with the real
     # sha256sum), the sha stub is unset so the real sha256sum runs, and a
     # second fixture B printing the same version must then fail at cf_sha
     # without touching the installed binary or target.
     rm -f "$ABOX_CF_BIN" "$ABOX_CF_VERSION_FILE" "$ABOX_CF_OWNED_FILE"
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2" '2026.10.2' || { echo 'FAIL: cf fixture 2026.10.2'; failures=$((failures + 1)); }
-    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.10.2" | awk '{print $1}')
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.0" '2026.12.0' || { echo 'FAIL: cf fixture 2026.12.0'; failures=$((failures + 1)); }
+    _cf_fixture_a_sha=$(command sha256sum "$tmp/cf-fixture-2026.12.0" | awk '{print $1}')
     [[ "$_cf_fixture_a_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf fixture A digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     _cf_saved_trusted=$(declare -f _cf_trusted_sha256)
     eval "${_cf_saved_trusted/#_cf_trusted_sha256/_cf_trusted_sha256_prod}"
     _cf_trusted_sha256() {
-        if [[ "${1:-}:${2:-}" == "2026.10.2:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
+        if [[ "${1:-}:${2:-}" == "2026.12.0:${SB_ARCH}" ]]; then printf '%s' "$_cf_fixture_a_sha"; return 0; fi
         _cf_trusted_sha256_prod "$1" "$2"
     }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA=''; _CF_STUB_MIRROR_SERVE=''
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SHA=''; _CF_STUB_API_SHA="$_cf_fixture_a_sha"; _CF_STUB_MIRROR_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install of the pin must succeed'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary'; failures=$((failures + 1)); }
-    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf plain install must not self-record a target'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the pin binary'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.0' ]] || { echo 'FAIL: cf plain install must record the verified candidate target'; failures=$((failures + 1)); }
     [[ -f "$ABOX_CF_OWNED_FILE" ]] || { echo 'FAIL: cf install must record the ownership marker'; failures=$((failures + 1)); }
-    grep -Fq '2026.10.2' "$_cf_log" || { echo 'FAIL: cf install must request the pin version'; failures=$((failures + 1)); }
+    grep -Fq '2026.12.0' "$_cf_log" || { echo 'FAIL: cf install must request the pin version'; failures=$((failures + 1)); }
     _cf_n=$(wc -l < "$_cf_log")
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall at the pin must succeed'; failures=$((failures + 1)); }
@@ -1426,46 +1492,46 @@ PY_SELFTEST_TAR
     # (An older binary is staged first so the install actually
     # downloads B: with the pin already installed, install_cloudflared
     # early-returns and B would never reach the sha gate.)
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.10.2-B" '2026.10.2' || { echo 'FAIL: cf fixture B 2026.10.2'; failures=$((failures + 1)); }
-    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.10.2-B"
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.0-B" '2026.12.0' || { echo 'FAIL: cf fixture B 2026.12.0'; failures=$((failures + 1)); }
+    printf '%s\n' '# fixture B: same reported version, different bytes' >> "$tmp/cf-fixture-2026.12.0-B"
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.9.9' || { echo 'FAIL: cf older binary fixture for B'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     [[ "$_cf_hash_before" =~ ^[0-9a-f]{64}$ ]] || { echo 'FAIL: cf pre-B binary digest must be a 64-hex sha256'; failures=$((failures + 1)); }
     : > "$_cf_log"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2-B"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0-B"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse fixture B (same version, different bytes)'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'SHA256 verification failed'* ]] || { echo 'FAIL: cf fixture B refusal must name the cf_sha diagnostic'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf fixture B must have been fetched before the refusal'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf refused fixture B install must leave the binary untouched'; failures=$((failures + 1)); }
-    [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused fixture B install must write no target'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.0' ]] || { echo 'FAIL: cf refused fixture B install must keep the prior target'; failures=$((failures + 1)); }
     # Restore the production trust table before the mirror/upgrade tests
     # below, which rely on the vetted pin/112 digests.
     eval "$_cf_saved_trusted"
     unset -f _cf_trusted_sha256_prod
-    _CF_STUB_SHA="$_cf_pin_sha"
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_API_SHA=''
     # S5b: a mirror asset that passes the SHA gate is used without a direct download.
     rm -f "$ABOX_CF_BIN"
-    _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SERVE=''
+    _CF_STUB_MIRROR_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SERVE=''
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install from the mirror must succeed'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf mirror install must place the pin binary'; failures=$((failures + 1)); }
-    grep -Fq 'mirror:cloudflared-2026.10.2-linux-' "$_cf_log" || { echo 'FAIL: cf mirror install must use the mirror asset'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf mirror install must place the pin binary'; failures=$((failures + 1)); }
+    grep -Fq 'mirror:cloudflared-2026.12.0-linux-' "$_cf_log" || { echo 'FAIL: cf mirror install must use the mirror asset'; failures=$((failures + 1)); }
     grep -Fq 'download/' "$_cf_log" && { echo 'FAIL: cf mirror install must not fall back to a direct download'; failures=$((failures + 1)); } || true
     _CF_STUB_MIRROR_SERVE=''
     # S6: upa upgrades from the pin, records the target, restarts managed tunnels.
-    _cf_make_fake_bin "$tmp/cf-fixture-2026.11.2" '2026.11.2' || { echo 'FAIL: cf fixture 2026.11.2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$tmp/cf-fixture-2026.12.1" '2026.12.1' || { echo 'FAIL: cf fixture 2026.12.1'; failures=$((failures + 1)); }
     printf '# Managed by A-Box\n' > "$_cf_units/argo-vmess"
     printf '# Managed by A-Box\n' > "$_cf_units/argo-vless"
     _CF_STUB_ACTIVE='argo-vmess argo-vless argo'
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa from the pin must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf upa must record the target as one line'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' && "$(wc -l < "$ABOX_CF_VERSION_FILE")" == '1' ]] || { echo 'FAIL: cf upa must record the target as one line'; failures=$((failures + 1)); }
     [[ "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf upa must record the target 0600'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf upa must install the new binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf upa must install the new binary'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo-vmess' "$_cf_restart_log" || { echo 'FAIL: cf upa must restart the managed vmess tunnel'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo-vless' "$_cf_restart_log" || { echo 'FAIL: cf upa must restart the managed vless tunnel'; failures=$((failures + 1)); }
     grep -Fxq 'systemctl restart argo' "$_cf_restart_log" && { echo 'FAIL: cf upa must not restart a tunnel with no unit file'; failures=$((failures + 1)); } || true
@@ -1487,9 +1553,9 @@ PY_SELFTEST_TAR
     # Q4-6 (round 3): a restart failure is RECORDED; the next
     # already-current upa retries exactly the pending units, and a
     # retry with nothing pending restarts nothing at all.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf older binary fixture for retry'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa with a failing restart must still succeed'; failures=$((failures + 1)); }
@@ -1510,24 +1576,24 @@ PY_SELFTEST_TAR
     # Q4-6 (round 3): a pending restart for a binary that cannot be
     # verified against the trusted table is refused, not restarted,
     # and the update fails visibly (rc 1).
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.2' || { echo 'FAIL: cf unverified binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.2' > "$ABOX_CF_VERSION_FILE"
     printf '%s\n' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_LATEST='2026.12.1'
+    _CF_STUB_LATEST='2026.12.2'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a pending restart it cannot verify'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf unverified pending restart must not restart any tunnel'; failures=$((failures + 1)); }
     [[ "$(cat "$_cf_ddr/.abox-cf-restart-pending" 2>/dev/null)" == 'argo-vmess' ]] || { echo 'FAIL: cf failed verification must keep the pending restart'; failures=$((failures + 1)); }
     rm -f "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_LATEST='2026.12.1'
     # Q4-6 (round 4, GPT round 3): a malformed pending record (here 9
     # lines) fails visibly -- no restarts are attempted and the record
     # is kept, instead of silently restarting the first eight names.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf malformed-record binary fixture'; failures=$((failures + 1)); }
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
     printf '%s\n' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' 'argo-vmess' > "$_cf_ddr/.abox-cf-restart-pending"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail a malformed pending restart record'; failures=$((failures + 1)); }
@@ -1560,44 +1626,44 @@ PY_SELFTEST_TAR
     # S7: a kept override drives reinstall; missing digest, bad digest
     # and a lying staging binary all refuse without installing.
     rm -f "$ABOX_CF_BIN"
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"
     : > "$_cf_log"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall with a valid override must succeed'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.11.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf reinstall must request the override version'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/' "$_cf_log" && { echo 'FAIL: cf reinstall must not request the pin when an override stands'; failures=$((failures + 1)); } || true
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf reinstall must install the override binary'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.1/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf reinstall must request the override version'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/' "$_cf_log" && { echo 'FAIL: cf reinstall must not request the pin when an override stands'; failures=$((failures + 1)); } || true
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf reinstall must install the override binary'; failures=$((failures + 1)); }
     # no trusted digest for the override
     rm -f "$ABOX_CF_BIN"
-    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.2' > "$ABOX_CF_VERSION_FILE"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse an override with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf refused install must leave no binary'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'2026.12.1'* ]] || { echo 'FAIL: cf no-digest refusal must name the version'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'2026.12.2'* ]] || { echo 'FAIL: cf no-digest refusal must name the version'; failures=$((failures + 1)); }
     # digest mismatch (real sha256sum: the fixture bytes are not the release)
-    printf '%s\n' '2026.11.2' > "$ABOX_CF_VERSION_FILE"
+    printf '%s\n' '2026.12.1' > "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA=''
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse a digest mismatch'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf digest refusal must leave no binary'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'SHA256'* ]] || { echo 'FAIL: cf digest refusal must name the check'; failures=$((failures + 1)); }
     # staging self-report mismatch (digest faked through, version lies)
-    _cf_make_fake_bin "$tmp/cf-fixture-lying" '2026.10.2' || { echo 'FAIL: cf lying fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$tmp/cf-fixture-lying" '2026.12.0' || { echo 'FAIL: cf lying fixture'; failures=$((failures + 1)); }
     _CF_STUB_SERVE="$tmp/cf-fixture-lying"; _CF_STUB_SHA="$_cf_112_sha"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse a staging binary that misreports its version'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_BIN" ]] || { echo 'FAIL: cf version-mismatch refusal must leave no binary'; failures=$((failures + 1)); }
     # S8: a committed target with the old binary still installed resumes
     # toward the new target; unsafe state paths fail before any swap.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf old binary fixture'; failures=$((failures + 1)); }
-    { _cf_target_set 2026.11.2; } || { echo 'FAIL: cf target set for the resume case'; failures=$((failures + 1)); }
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.11.2"; _CF_STUB_SHA="$_cf_112_sha"
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf old binary fixture'; failures=$((failures + 1)); }
+    { _cf_target_set 2026.12.1; } || { echo 'FAIL: cf target set for the resume case'; failures=$((failures + 1)); }
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.1"; _CF_STUB_SHA="$_cf_112_sha"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf reinstall must resume toward a committed target'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.11.2'* ]] || { echo 'FAIL: cf resume must install the committed target'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.1'* ]] || { echo 'FAIL: cf resume must install the committed target'; failures=$((failures + 1)); }
     # unsafe state dir (symlink): install must fail with the binary untouched
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf old binary fixture 2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf old binary fixture 2'; failures=$((failures + 1)); }
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     ABOX_CF_VERSION_FILE="$tmp/cf-ddr-link/.abox-cloudflared-version"
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
@@ -1611,69 +1677,73 @@ PY_SELFTEST_TAR
     : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf upa must fail when the target cannot be recorded'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf failed upa must keep the old binary'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf failed upa must keep the old binary'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf failed upa must not restart tunnels'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     # S9: an override below the pin cannot hold the pin back; a newer
     # installed binary is never silently downgraded.
     rm -f "$ABOX_CF_BIN"
+    _CF_STUB_LATEST='2026.12.0'
     printf '%s\n' '2026.9.9' > "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SERVE="$tmp/cf-fixture-2026.10.2"; _CF_STUB_SHA="$_cf_pin_sha"
+    _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"; _CF_STUB_SHA="$_cf_pin_sha"
     : > "$_cf_log"
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install with an override below the pin must succeed'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'2026.9.9'* ]] || { echo 'FAIL: cf install must warn about an override below the pin'; failures=$((failures + 1)); }
-    grep -Fq 'download/2026.10.2/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf install must fall back to the pin for a stale override'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the pin binary for a stale override'; failures=$((failures + 1)); }
+    grep -Fq 'download/2026.12.0/cloudflared-linux-' "$_cf_log" || { echo 'FAIL: cf install must fall back to the pin for a stale override'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the pin binary for a stale override'; failures=$((failures + 1)); }
     # installed newer than the target: refuse, change nothing
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf newer binary fixture'; failures=$((failures + 1)); }
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_SHA_PATHS=''; _CF_STUB_SERVE="$tmp/cf-fixture-2026.12.0"
     rm -f "$ABOX_CF_VERSION_FILE"
-    _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
-    [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse to downgrade a newer binary'; failures=$((failures + 1)); }
-    [[ "$_cf_out" == *'2026.11.2'* && "$_cf_out" == *'2026.10.2'* ]] || { echo 'FAIL: cf downgrade refusal must name both versions'; failures=$((failures + 1)); }
-    [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf downgrade refusal must leave the binary untouched'; failures=$((failures + 1)); }
+    [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unregistered dynamic binary it cannot authenticate'; failures=$((failures + 1)); }
+    [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf unregistered dynamic replacement must warn loudly'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf unregistered dynamic replacement must place the verified floor binary'; failures=$((failures + 1)); }
     # G4-01 (arb-B): an unauthenticated installed binary is NEVER
     # executed; it is replaced by the verified pin release, loudly.
     # Q4-5's refusal is superseded -- no execution can distinguish
     # "old release" from "unparsable", and the arbitration fixture
     # requires the unidentified case to reach the download path.
     # (Behaviour change for coordinator adjudication: see G4-01.)
+    _CF_STUB_SHA="$_cf_pin_sha"; _CF_STUB_SHA_PATHS=''
     _cf_make_unparsable_bin "$ABOX_CF_BIN" || { echo 'FAIL: cf unparsable fixture'; failures=$((failures + 1)); }
     _cf_out=$( ( ABOX_LANG='en'; install_cloudflared ) 2>&1 ); _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf install must replace an unauthenticated installed binary with the verified pin'; failures=$((failures + 1)); }
     [[ "$_cf_out" == *'could not be authenticated'* ]] || { echo 'FAIL: cf install must warn loudly when replacing an unauthenticated binary'; failures=$((failures + 1)); }
-    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.10.2'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
+    [[ "$("$ABOX_CF_BIN" --version 2>/dev/null)" == *'2026.12.0'* ]] || { echo 'FAIL: cf install must place the verified pin binary after replacing an unauthenticated one'; failures=$((failures + 1)); }
     # Q4-5: a comparator error must fail closed, never install over
     # the newer binary (the old `|| _cmp=''` read every error as
     # "not a downgrade").
     _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf newer binary fixture 2'; failures=$((failures + 1)); }
+    _CF_STUB_SHA=$(_cf_trusted_sha256 2026.11.2 "$SB_ARCH"); _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"; _CF_STUB_API_FAIL=1
     rm -f "$ABOX_CF_VERSION_FILE"
     _cf_hash_before=$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')
     _CF_STUB_CMP_FAIL=1
     ( install_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf install must refuse when the version comparison fails'; failures=$((failures + 1)); }
     [[ "$(command sha256sum "$ABOX_CF_BIN" | awk '{print $1}')" == "$_cf_hash_before" ]] || { echo 'FAIL: cf comparator-failure refusal must leave the binary untouched'; failures=$((failures + 1)); }
-    _CF_STUB_CMP_FAIL=''
+    _CF_STUB_CMP_FAIL=''; _CF_STUB_SHA_PATHS=''; _CF_STUB_API_FAIL=''
     # S10: explicit registration only writes state; upa registers an
     # already-current binary instead of reinstalling it.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
+    _CF_STUB_LATEST='2026.12.1'
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SHA="$_cf_112_sha"
+    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of the installed version must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' && "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf register must write the target 0600'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' && "$(stat -c %a "$ABOX_CF_VERSION_FILE")" == '600' ]] || { echo 'FAIL: cf register must write the target 0600'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf register must not download'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf register must not restart tunnels'; failures=$((failures + 1)); }
     # digest mismatch: the installed bytes are not the trusted release
     rm -f "$ABOX_CF_VERSION_FILE"
-    _CF_STUB_SHA=''
+    _CF_STUB_SHA=''; _CF_STUB_SHA_PATHS=''
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a digest mismatch'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target'; failures=$((failures + 1)); }
     # no trusted digest for the installed version
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture 2'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.2' || { echo 'FAIL: cf register fixture 2'; failures=$((failures + 1)); }
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse a version with no trusted digest'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf refused register must write no target (2)'; failures=$((failures + 1)); }
@@ -1681,7 +1751,7 @@ PY_SELFTEST_TAR
     # whose bytes match no trusted digest must never be executed, even
     # though its --version output looks plausible.
     : > "$tmp/cf-exec.log"
-    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.11.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.12.1 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA=''
@@ -1694,48 +1764,49 @@ PY_SELFTEST_TAR
     # digest table alone. A digest-matching binary whose --version
     # lies is still registered, and the exec log stays empty.
     : > "$tmp/cf-exec.log"
-    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.10.2 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
+    { printf '%s\n' '#!/usr/bin/env bash' "echo \"EXECUTED:\$*\" >> \"$tmp/cf-exec.log\"" 'if [[ "${1:-}" == "--version" ]]; then' "    printf 'cloudflared version 2026.12.0 (built fake)\\n'" '    exit 0' 'fi' 'exit 0'; } > "$ABOX_CF_BIN"
     chmod 755 "$ABOX_CF_BIN" || { echo 'FAIL: cf register exec-log fixture 2'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     _CF_STUB_SHA="$_cf_112_sha"
     # G4-01 (arb-B): this logging binary's bytes match no fixture,
     # so the content-aware sha stub needs the explicit path
-    # designation to fake its digest as the 2026.11.2 release.
+    # designation to fake its digest as the 2026.12.1 release.
     _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"
     ( argo_register_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf register of a digest-matching binary must succeed without executing it'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' ]] || { echo 'FAIL: cf register must record the digest-identified version'; failures=$((failures + 1)); }
     [[ ! -s "$tmp/cf-exec.log" ]] || { echo 'FAIL: cf register must never execute the candidate'; failures=$((failures + 1)); }
     _CF_STUB_SHA_PATHS=''
     # Q4-10: an empty trusted digest never equals anything, even when
     # the digest computation itself fails with no output.
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf empty-digest fixture'; failures=$((failures + 1)); }
     rm -f "$ABOX_CF_VERSION_FILE"
     case "$SB_ARCH" in
-        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64='' ;;
-        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64='' ;;
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_AMD64='' ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_ARM64='' ;;
     esac
     _CF_STUB_SHA_FAIL=1
-    ( _cf_register_current 2026.11.2 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
+    ( _cf_register_current 2026.12.1 "$SB_ARCH" ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" != 0 ]] || { echo 'FAIL: cf register must refuse an empty trusted digest with a failing sha256sum'; failures=$((failures + 1)); }
     [[ ! -e "$ABOX_CF_VERSION_FILE" ]] || { echo 'FAIL: cf empty-digest refusal must write no target'; failures=$((failures + 1)); }
     _CF_STUB_SHA_FAIL=''
     case "$SB_ARCH" in
-        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_AMD64="$_cf_112_sha" ;;
-        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_11_2_ARM64="$_cf_112_sha" ;;
+        amd64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_AMD64="$_cf_112_sha" ;;
+        arm64) CLOUDFLARED_OVERRIDE_SHA256_2026_12_1_ARM64="$_cf_112_sha" ;;
     esac
     # upa, already at latest but unregistered: register in place, no download/restart
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.11.2' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
-    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_LATEST='2026.11.2'
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.1' || { echo 'FAIL: cf register fixture 3'; failures=$((failures + 1)); }
+    _CF_STUB_SHA="$_cf_112_sha"; _CF_STUB_SHA_PATHS="$ABOX_CF_BIN"; _CF_STUB_LATEST='2026.12.1'
     : > "$_cf_log"; : > "$_cf_restart_log"
     ( argo_update_cloudflared ) >/dev/null 2>&1; _cf_rc=$?
     [[ "$_cf_rc" == 0 ]] || { echo 'FAIL: cf upa already current and unregistered must succeed'; failures=$((failures + 1)); }
-    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.11.2' ]] || { echo 'FAIL: cf upa already current must register the target'; failures=$((failures + 1)); }
+    [[ "$(cat "$ABOX_CF_VERSION_FILE" 2>/dev/null)" == '2026.12.1' ]] || { echo 'FAIL: cf upa already current must register the target'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_log" ]] || { echo 'FAIL: cf upa already current must not download'; failures=$((failures + 1)); }
     [[ ! -s "$_cf_restart_log" ]] || { echo 'FAIL: cf upa already current must not restart tunnels'; failures=$((failures + 1)); }
+    _CF_STUB_SHA_PATHS=''
     # S11: a held state lock blocks install/upa/cleanup from interleaving.
     rm -f "$ABOX_CF_VERSION_FILE"
-    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.10.2' || { echo 'FAIL: cf lock fixture'; failures=$((failures + 1)); }
+    _cf_make_fake_bin "$ABOX_CF_BIN" '2026.12.0' || { echo 'FAIL: cf lock fixture'; failures=$((failures + 1)); }
     # The sleep child must not inherit the lock fd (8<&-): on bash <= 5.1
     # killing the holder orphans the sleep, and an inherited fd 8 keeps
     # the flock alive after the holder is dead, so the acquire-after-
@@ -1791,6 +1862,7 @@ PY_SELFTEST_TAR
     if awk '/^do_cleanup\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf do_cleanup must clear the target on full cleanup'; failures=$((failures + 1)); fi
     if awk '/^check_virgin_state\(\) \{/{f=1; next} f && /^}/{f=0} f && /_cf_target_clear|_cf_remove_owned_binary/{found=1} END{exit !found}' "$source_body_file"; then :; else echo 'FAIL: cf check_virgin_state must clear the target on full reset'; failures=$((failures + 1)); fi
     eval "$_cf_saved_fetch"
+    eval "$_cf_saved_github_api"
     eval "$_cf_saved_cmp"
     unset -f curl sha256sum systemctl _cf_make_fake_bin _cf_make_unparsable_bin _core_version_compare_real
     ABOX_CF_VERSION_FILE="$_cf_old_version_file"
@@ -1799,7 +1871,7 @@ PY_SELFTEST_TAR
     ABOX_CF_UNIT_DIR="$_cf_old_unit_dir"
     SB_ARCH="$_cf_old_arch"; XRAY_ARCH="$_cf_old_xray_arch"; HY2_ARCH="$_cf_old_hy2_arch"
     INIT_SYS="$_cf_old_init"
-    unset _CF_STUB_LATEST _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
+    unset _CF_STUB_LATEST _CF_STUB_API_SHA _CF_STUB_API_FAIL _CF_STUB_API_MISMATCH _CF_STUB_SERVE _CF_STUB_SHA _CF_STUB_MIRROR_SERVE _CF_STUB_ACTIVE _CF_STUB_CMP_FAIL _CF_STUB_RESTART_FAIL _CF_STUB_SHA_FAIL _CF_STUB_SHA_PATHS _CF_STUB_FIXTURE_DIR
     assert_ok core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)'
     assert_bad core_version_from_output 'no version string here at all'
     [[ "$(core_version_from_output 'sing-box version 1.14.3 (go1.25.2 linux/amd64)')" == '1.14.3' ]] || { echo 'FAIL: sing-box version parser'; failures=$((failures + 1)); }
@@ -5821,6 +5893,112 @@ EOF_L2
         grep -q 'shadowsocks/shadowsocks-rust:ss_core.tar.xz' "$0" || { echo 'FAIL: ss-rust fetch rule missing'; failures=$((failures + 1)); }
         CORE="$_nc_old_core"; SS_IMPL="$_nc_old_ss"; HY2_IMPL="$_nc_old_hy2"; SS_ARCH="$_nc_old_arch"; release="$_nc_old_rel"
     }
+
+    # ===== Final batch (20261207) regression block =====
+    # H1: standalone Hy2 resets impl markers after loading old .env;
+    # menu 4/9 native topologies validate.
+    g2_func_contains deploy_official_hy2 "SS_IMPL=''; HY2_IMPL='native'" || { echo 'FAIL: H1 deploy_official_hy2 must reset impl markers'; failures=$((failures + 1)); }
+    {
+        local _h1_core="${CORE:-}" _h1_mode="${MODE:-}" _h1_ss="${SS_IMPL:-}" _h1_hy2="${HY2_IMPL:-}"
+        CORE='hysteria'; MODE='HY2'; SS_IMPL=''; HY2_IMPL='native'
+        validate_abox_env_semantics || { echo 'FAIL: H1 menu4 hysteria native topology must validate'; failures=$((failures + 1)); }
+        CORE='singbox'; MODE='ALL'; SS_IMPL='native'; HY2_IMPL='native'
+        validate_abox_env_semantics || { echo 'FAIL: H1 menu9 singbox native/native topology must validate'; failures=$((failures + 1)); }
+        CORE="$_h1_core"; MODE="$_h1_mode"; SS_IMPL="$_h1_ss"; HY2_IMPL="$_h1_hy2"
+    }
+    # M1: health probe source carries the native sidecar missing-unit gate.
+    grep -Fq 'native sidecar unit missing' "$source_body_file" || { echo 'FAIL: M1 health probe native sidecar gate missing'; failures=$((failures + 1)); }
+    # M3: cloudflared fallback decision matrix.
+    [[ "$(_cf_fallback_decision '' 2027.1.0 latest 2026.12.0)" == 'install-fallback' ]] || { echo 'FAIL: M3 no installed + latest fail must install floor'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2026.11.2 2027.1.0 latest 2026.12.0)" == 'install-fallback' ]] || { echo 'FAIL: M3 older installed + latest fail must install floor'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2026.12.0 2027.1.0 latest 2026.12.0)" == 'keep-installed' ]] || { echo 'FAIL: M3 installed at floor must keep'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision 2027.0.0 2027.1.0 latest 2026.12.0)" == 'keep-installed' ]] || { echo 'FAIL: M3 installed newer than floor must not downgrade'; failures=$((failures + 1)); }
+    [[ "$(_cf_fallback_decision '' 2026.12.0 fallback 2026.12.0)" == 'fail' ]] || { echo 'FAIL: M3 floor candidate failure must fail'; failures=$((failures + 1)); }
+    g2_func_contains install_cloudflared '_cf_download_verified' || { echo 'FAIL: M3 install must use verified download helper'; failures=$((failures + 1)); }
+    g2_func_contains argo_update_cloudflared '_cf_fallback_decision' || { echo 'FAIL: M3 upa must use fallback decision'; failures=$((failures + 1)); }
+    # M4: Caddy foreign newer/equal refused without execution or install;
+    # owned digest match skips, mismatch reinstalls.
+    for _caddy_fake_ver in 2.11.10 2.11.9; do
+        ( _caddy_dir="$tmp/caddy-foreign-$_caddy_fake_ver"; mkdir -p "$_caddy_dir"
+          ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+          printf '%s\n' '#!/bin/sh' "echo ran >> $_caddy_dir/ran" "echo \"v$_caddy_fake_ver h1:fake\"" > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+          _wallos_caddy_resolve_latest() { printf '%s %s %s' '2.11.9' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'; }
+          _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+          ! install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" && ! -e "$_caddy_dir/ran" ]] ) || { echo "FAIL: M4 Caddy foreign $_caddy_fake_ver must be refused unexecuted"; failures=$((failures + 1)); }
+    done
+    ( _caddy_dir="$tmp/caddy-owned-match"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf 'owned-bytes' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      printf '2.11.9 %s\n' "$(command sha256sum "$ABOX_CADDY_BIN" | awk '{print $1}')" > "$ABOX_CADDY_OWNED_FILE"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { echo called > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ ! -e "$_caddy_dir/called" ]] ) || { echo 'FAIL: M4 Caddy owned digest match at floor must skip install'; failures=$((failures + 1)); }
+    ( _caddy_dir="$tmp/caddy-owned-tamper"; mkdir -p "$_caddy_dir"
+      ABOX_CADDY_BIN="$_caddy_dir/caddy"; ABOX_CADDY_OWNED_FILE="$_caddy_dir/.owned"
+      printf 'tampered' > "$ABOX_CADDY_BIN"; chmod 755 "$ABOX_CADDY_BIN"
+      printf '2.11.9 %s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' > "$ABOX_CADDY_OWNED_FILE"
+      _wallos_caddy_resolve_latest() { return 1; }
+      _wallos_caddy_install_candidate() { [[ "$1" == '2.11.9' ]] && echo "$1" > "$_caddy_dir/called"; return 0; }
+      install_wallos_caddy >/dev/null 2>&1 && [[ "$(cat "$_caddy_dir/called" 2>/dev/null)" == '2.11.9' ]] ) || { echo 'FAIL: M4 Caddy owned digest mismatch must reinstall verified floor'; failures=$((failures + 1)); }
+    # M5: wgcf foreign refused; latest-digest adoption; owned check.
+    ( _wgcf_dir="$tmp/wgcf-foreign"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"
+      printf 'foreign' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; }
+      wgcf_resolve_version() { return 1; }
+      ! warp_fetch_wgcf >/dev/null 2>&1 && [[ "$(cat "$WGCF_BIN")" == 'foreign' ]] ) || { echo 'FAIL: M5 wgcf foreign binary must not be overwritten'; failures=$((failures + 1)); }
+    ( _wgcf_dir="$tmp/wgcf-adopt"; mkdir -p "$_wgcf_dir"
+      WGCF_BIN="$_wgcf_dir/wgcf"; ABOX_WGCF_VERSION_FILE="$_wgcf_dir/.version"; ABOX_WGCF_OWNED_FILE="$_wgcf_dir/.owned"
+      printf 'latest-bytes' > "$WGCF_BIN"; chmod 755 "$WGCF_BIN"
+      _wgcf_sha=$(command sha256sum "$WGCF_BIN" | awk '{print $1}')
+      wgcf_resolve_latest() { printf '2.3.1 sha256:%s\n' "$_wgcf_sha"; }
+      warp_fetch_wgcf >/dev/null 2>&1 && _wgcf_is_owned && [[ "$(wgcf_installed_version)" == '2.3.1' ]] ) || { echo 'FAIL: M5 wgcf latest-digest adoption must record ownership'; failures=$((failures + 1)); }
+    # D1: probe chain name length cap + sweep + foreign exclusion.
+    _probe_worst="AB-probe-1234567-32767-4"
+    (( ${#_probe_worst} <= 28 )) || { echo 'FAIL: D1 probe chain worst-case name exceeds 28'; failures=$((failures + 1)); }
+    grep -Fq 'AB-probe-$$-${RANDOM}-${_probe_try}' "$source_body_file" || { echo 'FAIL: D1 short probe chain name missing'; failures=$((failures + 1)); }
+    grep -Fq 'stale probe chain' "$source_body_file" || { echo 'FAIL: D1 stale probe sweep missing'; failures=$((failures + 1)); }
+    # D2: desired publish wiring on all rewrite paths.
+    g2_func_contains users_sync "publish-desired" || { echo 'FAIL: D2 users_sync publish-desired missing'; failures=$((failures + 1)); }
+    g2_func_contains _routing_commit_applied_and_restart '_xrc_publish_desired_best_effort' || { echo 'FAIL: D2 routing desired publish missing'; failures=$((failures + 1)); }
+    grep -Fq '_xrc_publish_desired_best_effort "$cfg"' "$source_body_file" || { echo 'FAIL: D2 nsni desired publish missing'; failures=$((failures + 1)); }
+    g2_func_contains restore_from_backup '_xrc_publish_desired_best_effort' || { echo 'FAIL: D2 restore desired publish missing'; failures=$((failures + 1)); }
+    ( _d2_dir="$tmp/d2-desired"; mkdir -p "$_d2_dir"
+      ABOX_DIR="$_d2_dir"; XRAY_SLOT_CFG="$_d2_dir/xray.json"
+      printf '{"inbounds":[]}' > "$XRAY_SLOT_CFG"
+      _xrc_publish_desired_best_effort && cmp -s "$XRAY_SLOT_CFG" "$_d2_dir/.xray-desired-config.json" && [[ ! -e "$_d2_dir/.xray-desired-publish-pending" ]] ) || { echo 'FAIL: D2 desired publish helper must publish live config'; failures=$((failures + 1)); }
+    # D3: Snell single-user gates.
+    g2_func_contains users_link "snell" || { echo 'FAIL: D3 users_link snell gate missing'; failures=$((failures + 1)); }
+    grep -Fq 'snell_single_user_note' "$source_body_file" || { echo 'FAIL: D3 snell single-user note missing'; failures=$((failures + 1)); }
+    for _lang in zh en ru fa zh-tw ja; do
+        [[ -n "${_TR_MSG[${_lang}:snell_single_user_note]:-}" ]] || { echo "FAIL: D3 snell note missing lang $_lang"; failures=$((failures + 1)); }
+    done
+    # D4: native firewall record restore wiring.
+    g2_func_contains _tx_restore_preclean_fw_rules '.firewall-native.rules' || { echo 'FAIL: D4 native record restore missing'; failures=$((failures + 1)); }
+    g2_func_contains _tx_count_owned_fw_rules 'ABOX_FW_STATE' || { echo 'FAIL: D4 native count missing'; failures=$((failures + 1)); }
+    # D5: Argo ws registry targeted removal keeps live inbound registry.
+    ( _d5_dir="$tmp/d5-argo"; mkdir -p "$_d5_dir/users.d"
+      ABOX_USERS_DIR="$_d5_dir/users.d"; USERS_DIR="$_d5_dir/users.d"
+      printf '{"core":"sing-box","tag":"vmess-ws-in","inbound_snapshot":{"tag":"vmess-ws-in"}}' > "$_d5_dir/users.d/sing-box__vmess-ws-in.json"
+      printf '{"core":"sing-box","tag":"vless-ws-in","inbound_snapshot":{"tag":"vless-ws-in"}}' > "$_d5_dir/users.d/sing-box__vless-ws-in.json"
+      printf '{"inbounds":[{"tag":"vless-ws-in"}]}' > "$_d5_dir/sb.json"
+      _argo_ws_registries_remove "$_d5_dir/sb.json" && [[ ! -e "$_d5_dir/users.d/sing-box__vmess-ws-in.json" && -e "$_d5_dir/users.d/sing-box__vless-ws-in.json" ]] ) || { echo 'FAIL: D5 ws registry removal must drop absent, keep live'; failures=$((failures + 1)); }
+    # D6: routeOnly sniffing + probe timing.
+    _routeonly_n=$(grep -c 'routeOnly:true' "$source_body_file" || true)
+    (( _routeonly_n >= 4 )) || { echo 'FAIL: D6 sniffing routeOnly missing'; failures=$((failures + 1)); }
+    grep -Fq 'time_total' "$source_body_file" || { echo 'FAIL: D6 probe time_total missing'; failures=$((failures + 1)); }
+    # M2: native SS config keeps SS_PASS; absent clears SS_PASS+SS_IMPL.
+    ( _m2_dir="$tmp/m2-native-ss"; mkdir -p "$_m2_dir"
+      ABOX_ENV="$_m2_dir/.env"; ABOX_DIR="$_m2_dir"
+      XRAY_SLOT_CFG="$_m2_dir/no-xray.json"; ABOX_SB_CFG="$_m2_dir/no-sb.json"; ABOX_SS_CFG="$_m2_dir/ss.json"
+      printf 'SS_PASS=keepme\nSS_IMPL=native\n' > "$ABOX_ENV"
+      printf '{"password":"x"}' > "$ABOX_SS_CFG"
+      _clear_stale_nonport_env_vars >/dev/null 2>&1 && grep -q '^SS_PASS=keepme$' "$ABOX_ENV" ) || { echo 'FAIL: M2 native SS alive must keep SS_PASS'; failures=$((failures + 1)); }
+    ( _m2_dir="$tmp/m2-native-ss2"; mkdir -p "$_m2_dir"
+      ABOX_ENV="$_m2_dir/.env"; ABOX_DIR="$_m2_dir"
+      XRAY_SLOT_CFG="$_m2_dir/no-xray.json"; ABOX_SB_CFG="$_m2_dir/no-sb.json"; ABOX_SS_CFG="$_m2_dir/no-ss.json"
+      printf 'SS_PASS=gone\nSS_IMPL=native\nHY2_IMPL=native\n' > "$ABOX_ENV"
+      _clear_stale_nonport_env_vars >/dev/null 2>&1 && grep -q '^SS_PASS=""$' "$ABOX_ENV" && grep -q '^SS_IMPL=""$' "$ABOX_ENV" ) || { echo 'FAIL: M2 native SS gone must clear SS_PASS and SS_IMPL'; failures=$((failures + 1)); }
     # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the

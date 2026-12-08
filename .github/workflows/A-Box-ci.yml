@@ -29,6 +29,9 @@ jobs:
           bash -n scripts/verify-core-mirror-live.sh
           bash -n scripts/verify-core-versions-gate.sh
           bash -n scripts/verify-publish-gate.sh
+          bash -n scripts/test-prune-core-mirror.sh
+      - name: Prune self-healing fixture
+        run: bash scripts/test-prune-core-mirror.sh
       - name: Verify install.sh matches modular build
         # Roadmap step 3 (split leg): install.sh is a build artifact
         # assembled by build.sh from src/ modules. Rebuild to a temp
@@ -88,7 +91,7 @@ jobs:
           grep -Fq "ABOX_XRAY_UPDATE_POLICY=\"\${ABOX_XRAY_UPDATE_POLICY:-auto-stable}\"" install.sh
           grep -Fq "ABOX_XRAY_REALITY_MLKEM_MIN_VERSION='v26.9.8'" install.sh
           grep -Fq "ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'" install.sh
-          grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.4'" install.sh
+          grep -Fq "ABOX_SINGBOX_DEFAULT_VERSION='v1.14.8'" install.sh
           if grep -Fq 'EOF_SNI_CANDIDATES' install.sh; then echo 'legacy embedded SNI candidate block found' >&2; exit 1; fi
           grep -Fq 'ABOX_SNI_CANDIDATE_URL_DEFAULT=' install.sh
           test -s data/sni-candidates.txt

@@ -2361,8 +2361,20 @@ reality_e2e_probe() {
             # --noproxy '' plus cleared proxy/NO_PROXY env remove the
             # environment bypass. The request must go through the
             # temporary client or not at all.
-            _code=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u no_proxy curl -q -sS -o /dev/null -w '%{http_code}' --noproxy '' --connect-timeout 5 --max-time 8 \
-                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000')
+            # D6: record time_total alongside the status code. A
+            # verified-but-slow first connection (>2s) is the sniffing
+            # stall signature; warn without changing the classification.
+            local _probe_out='' _time_total=''
+            _probe_out=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u no_proxy curl -q -sS -o /dev/null -w '%{http_code} %{time_total}' --noproxy '' --connect-timeout 5 --max-time 8 \
+                --socks5-hostname "127.0.0.1:${_sport}" "$_target" 2>/dev/null || printf '000 0')
+            _code="${_probe_out%% *}"; _time_total="${_probe_out##* }"
+            [[ "$_code" =~ ^[0-9]{3}$ ]] || _code='000'
+            if [[ "$_time_total" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+                ABOX_RV_PROBE_TIME_TOTAL="$_time_total"
+                if awk -v t="$_time_total" 'BEGIN { exit !(t > 2) }'; then
+                    msg "${YELLOW}[!] $(tprintf reality_probe_slow "$_time_total")${NC}" >&2
+                fi
+            fi
             _class=$(reality_probe_classify "$_log" "$_code")
             [[ "$_class" == 'network' ]] || break
         done
@@ -6916,7 +6928,7 @@ def allowed(n):
  if n.startswith(prefix):
   rel=n[len(prefix):]
   if '/' in rel or not rel: return False
-  exact={'.env','.firewall-native.rules','.lang','.desired_state','.traffic-block-state','.A-Box-owner','.public_ip.cache','.backup-hmac.key','.runtime.lock','.managed-core-files.tsv','.hy2-hop-history.tsv','.ip-pref','.dns-state','.timezone-state','.fast-mode','.mirror-prefer','.extra-uuids','A-Box.sh','socket_probe.sh','geo_update.sh','traffic_monitor.sh','firewall_restore.sh','iptables.v4','iptables.v6','A-Box-sni-full.tsv','A-Box-sni-mini.tsv'}
+  exact={'.env','.firewall-native.rules','.lang','.desired_state','.traffic-pair-state','.traffic-block-state','.A-Box-owner','.public_ip.cache','.backup-hmac.key','.runtime.lock','.managed-core-files.tsv','.hy2-hop-history.tsv','.ip-pref','.dns-state','.timezone-state','.fast-mode','.mirror-prefer','.extra-uuids','A-Box.sh','socket_probe.sh','geo_update.sh','traffic_monitor.sh','firewall_restore.sh','iptables.v4','iptables.v6','A-Box-sni-full.tsv','A-Box-sni-mini.tsv'}
   return rel in exact or rel.startswith('.deps.v')
  return any(n==x or n.startswith(x+'/') for x in allowed_prefixes if x!='root/etc/ddr')
 try: tf=tarfile.open(fn,'r:gz')
@@ -7800,7 +7812,7 @@ abox_restore_preserved_name() {
     # _hy2hop_restore_handle_history): the live ledger outlives every
     # restore, and a backup without the file must not clear it.
     case "$1" in
-        backups|diagnostics|preflight|.tz-rollback|.dns-backup|A-Box.sh|.backup-hmac.key|.runtime.lock|.runtime.lock.d|.hy2-hop-history.tsv|socket_probe.sh|geo_update.sh|traffic_monitor.sh|firewall_restore.sh|iptables.v4|iptables.v6|user-guard-runner.sh|zram.conf|zram.state|.swapfile.managed|.wallos-cf-token|wallos-caddy*|.abox-caddy-owned|wallos-images.txt|*.log) return 0 ;;
+        backups|diagnostics|preflight|.tz-rollback|.dns-backup|A-Box.sh|.backup-hmac.key|.runtime.lock|.runtime.lock.d|.hy2-hop-history.tsv|socket_probe.sh|geo_update.sh|traffic_monitor.sh|firewall_restore.sh|iptables.v4|iptables.v6|user-guard-runner.sh|zram.conf|zram.state|.swapfile.managed|.wallos-cf-token|wallos-caddy*|.abox-caddy-owned|wallos-images.txt|warp|.abox-wgcf-version|.abox-wgcf-owned|*.log) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -9310,7 +9322,7 @@ backup_current_config() {
                 --exclude='./.shortcut-migrate' --exclude='./.shortcut.lock' \
                 --exclude='./user-guard-runner.sh' --exclude='./zram.conf' --exclude='./zram.state' \
                 --exclude='./.swapfile.managed' --exclude='./.wallos-cf-token' --exclude='./wallos-caddy*' \
-                --exclude='./.abox-caddy-owned' --exclude='./wallos-images.txt' --exclude='./*.log' \
+                --exclude='./.abox-caddy-owned' --exclude='./wallos-images.txt' --exclude='./warp' --exclude='./.abox-wgcf-version' --exclude='./.abox-wgcf-owned' --exclude='./*.log' \
                 "${backup_extra_excludes[@]}" \
                 -cpf - . | tar -C "$root$ABOX_DIR" -xpf -) || backup_failed=1
         fi
@@ -10281,6 +10293,9 @@ PY_RB_ENUM
     # is committed, so a bad mode cannot be reported as restored.
     ensure_abox_dir_owned "$ABOX_DIR" || die 'Restored A-Box directory ownership verification failed; restore was not committed.'
     commit_deployment_transaction
+    # D2: the restored live xray config is the new desired state; a
+    # pre-restore desired file would resurrect the old topology.
+    _xrc_publish_desired_best_effort || true
     rm -rf "$work"
     report_restore_cron_status
     report_restore_fail2ban_status

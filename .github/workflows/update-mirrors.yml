@@ -189,8 +189,9 @@ jobs:
           # wallos-linux-$arch-vX.Y.Z.tar.gz; the single unversioned asset
           # set above cannot serve a multi-version list, so a mirror that
           # only publishes it makes every rollback 404 (L3-11-15).
-          # Retained set = latest 3 stable upstream releases + any version
-          # already published as a per-version manifest (never drop one).
+          # Retained set = latest 2 stable upstream releases only (current +
+          # one rollback). Published older versions are pruned only after
+          # the new manifest/SHA/signature publish and round-trip verify.
           # Builds are incremental: a version whose manifest + 3 archives
           # are already on the release, with SHA256SUMS records, is skipped
           # and its records are carried over verbatim.
@@ -203,16 +204,11 @@ jobs:
           # No `head -n 3` in the pipeline: a closed pipe can SIGPIPE the
           # producer under pipefail. Slice the array instead.
           mapfile -t _all_stable_tags < <(gh api repos/ellite/Wallos/releases --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$')
-          ((${#_all_stable_tags[@]} >= 3)) || { echo "::error::expected at least 3 stable Wallos releases, got ${#_all_stable_tags[@]}"; exit 1; }
-          _latest_tags=("${_all_stable_tags[@]:0:3}")
+          ((${#_all_stable_tags[@]} >= 2)) || { echo "::error::expected at least 2 stable Wallos releases, got ${#_all_stable_tags[@]}"; exit 1; }
+          _latest_tags=("${_all_stable_tags[@]:0:2}")
           mapfile -t _published_tags < <(printf '%s\n' "$_existing_assets" | grep -oE '^wallos-manifest-v[0-9]+[.][0-9]+[.][0-9]+[.]txt$' | sed -E 's/^wallos-manifest-//; s/[.]txt$//' | sort -u || true)
-          _retained_input=()
-          _retained_input+=("${_latest_tags[@]}")
-          if ((${#_published_tags[@]} > 0)); then
-            _retained_input+=("${_published_tags[@]}")
-          fi
-          mapfile -t _retained_tags < <(printf '%s\n' "${_retained_input[@]}" | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sort -u | sort -rV)
-          ((${#_retained_tags[@]} >= 1)) || { echo "::error::no retained Wallos versions"; exit 1; }
+          mapfile -t _retained_tags < <(printf '%s\n' "${_latest_tags[@]}" | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sort -u | sort -rV)
+          ((${#_retained_tags[@]} == 2)) || { echo "::error::retained Wallos versions must be exactly current + rollback"; exit 1; }
           # Only a release that already carries per-version manifests needs
           # its SHA256SUMS carried over; verify its signature first
           # (R11C19-01 pattern) before trusting any carried record.
@@ -525,6 +521,34 @@ jobs:
             [[ -f "$_sig" ]] || { echo "::error::$_sig missing; refusing to publish unsigned manifests"; exit 1; }
           done
           publish_release wallos-mirror "Wallos Recovery Mirror" "$notes" "$GITHUB_WORKSPACE/dist/wallos"
+          # Iron order: new assets -> manifest/SHA -> signature verify ->
+          # fallback fetch of retained versions -> only then delete old.
+          verify_dir="$RUNNER_TEMP/wallos-verify"; mkdir -p "$verify_dir"; cd "$verify_dir"
+          gh release download wallos-mirror --pattern SHA256SUMS --pattern SHA256SUMS.sig --pattern wallos-manifest.txt --pattern wallos-manifest.txt.sig --pattern wallos-versions.txt --clobber
+          cmp SHA256SUMS "$GITHUB_WORKSPACE/dist/wallos/SHA256SUMS" || { echo "::error::published Wallos SHA256SUMS differs"; exit 1; }
+          cmp wallos-versions.txt "$GITHUB_WORKSPACE/dist/wallos/wallos-versions.txt" || { echo "::error::published Wallos versions differ"; exit 1; }
+          python3 -c 'import base64,sys;raw=base64.b64decode("7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=",validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' > pub.pem
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile <(base64 -d SHA256SUMS.sig) >/dev/null || { echo "::error::published Wallos SHA256SUMS signature does not verify"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in wallos-manifest.txt -sigfile <(base64 -d wallos-manifest.txt.sig) >/dev/null || { echo "::error::published Wallos manifest signature does not verify"; exit 1; }
+          mapfile -t retained < wallos-versions.txt
+          ((${#retained[@]} == 2)) || { echo "::error::Wallos retained set is not exactly 2"; exit 1; }
+          for vtag in "${retained[@]}"; do
+            gh release download wallos-mirror --pattern "wallos-manifest-${vtag}.txt" --pattern "wallos-linux-amd64-${vtag}.tar.gz" --clobber
+            grep -E "  (wallos-manifest-${vtag}\.txt|wallos-linux-amd64-${vtag}\.tar\.gz)$" SHA256SUMS | sha256sum -c - || { echo "::error::Wallos fallback fetch mismatch for $vtag"; exit 1; }
+          done
+          echo "Wallos publish verified before prune: retained ${retained[*]}"
+          while IFS= read -r asset; do
+            case "$asset" in
+              wallos-manifest-v*.txt|wallos-linux-*-v*.tar.gz)
+                vtag="$(printf '%s' "$asset" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+                keep=0; for r in "${retained[@]}"; do [[ "$vtag" == "$r" ]] && keep=1; done
+                if (( keep == 0 )); then echo "Pruning old Wallos asset: $asset"; gh release delete-asset wallos-mirror "$asset" --yes; fi
+                ;;
+            esac
+          done < <(gh release view wallos-mirror --json assets --jq '.assets[].name')
+          final_count="$(gh release view wallos-mirror --json assets --jq '.assets | length')"
+          [[ "$final_count" == 17 ]] || { echo "::error::Wallos final asset count $final_count != 17"; gh release view wallos-mirror --json assets --jq '.assets[].name'; exit 1; }
+          echo "Wallos prune complete; final asset count 17."
 
       - name: Publish test-tool stable recovery Release
         if: always() && github.event_name == 'workflow_dispatch' && inputs.refresh_test_tool_mirror && steps.test_tool_assets.outcome == 'success'

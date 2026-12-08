@@ -3524,7 +3524,7 @@ core_expected_listen_ports() {
 # address (or another process on the same port) from the core's own.
 # Address defaults mirror the binaries: xray binds 0.0.0.0 when
 # listen is omitted, sing-box binds 127.0.0.1 (verified against the
-# pinned sing-box 1.14.4 binary), hysteria defaults to :443 (all
+# pinned sing-box 1.14.8 binary), hysteria defaults to :443 (all
 # interfaces). Brackets are stripped so "[::1]" and "::1" compare
 # equal. A listen that is a Unix path (or "@abstract") with a port
 # is not a TCP/UDP listener: only the unix target is emitted (the
@@ -3759,7 +3759,7 @@ core_expected_tls_tcp_targets() {
     # skipped: non-scalar port, hostname listen (listen accepts an IP or
     # a Unix socket, not a hostname), unclassified transport. An omitted
     # sing-box listen binds 127.0.0.1 (verified by running the pinned
-    # sing-box 1.14.4 binary; the docs mark listen Required but the
+    # sing-box 1.14.8 binary; the docs mark listen Required but the
     # binary does not enforce it). Dedup is on host+port
     # (same port on different addresses is legitimate). Unix listeners
     # (path or abstract "@name") are not TCP targets. Xray: any protocol

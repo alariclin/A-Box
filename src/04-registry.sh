@@ -6070,6 +6070,7 @@ _fw_foreign_rules() {
     awk -v re="$_owned_re" -v clamp_re="$_clamp_re" '
         /^\*/ { print; next }
         /^COMMIT[ \t\r]*$/ { print "COMMIT"; next }
+        /^:(A-Box-boot-probe|AB-probe)-[0-9]+-[0-9]+-[0-9]+[ \t]/ { next }
         /^:INPUT[ \t]/ { print ":INPUT"; next }
         /^:/ {
             sub(/[ \t]+\[[0-9]+:[0-9]+\][ \t\r]*$/, "")
@@ -6165,9 +6166,35 @@ _fw_restore_leg() {
     # table already exists (save will emit it) and is not ours to
     # remove. Best-effort: if the prime fails, the save + policy
     # parse below still decide, fail-closed.
-    if _iptables_q "$cmd" -t filter -N A-Box-boot-probe >/dev/null 2>&1; then
-        _iptables_q "$cmd" -t filter -X A-Box-boot-probe >/dev/null 2>&1 || true
+    # D1 (final batch): sweep stale probe chains from crashed earlier
+    # runs before priming. Only EMPTY, unreferenced chains matching the
+    # probe grammar (legacy A-Box-boot-probe-* and current AB-probe-*)
+    # are deleted; a chain carrying rules or referenced by a jump is
+    # left alone. This leg runs under the whole-restore lock, so no
+    # concurrent restore can be mid-prime with a same-grammar chain.
+    local _sweep_list='' _sweep_chain=''
+    _sweep_list=$(_iptables_q "$cmd" -t filter -S 2>/dev/null || true)
+    if [[ -n "$_sweep_list" ]]; then
+        while IFS= read -r _sweep_chain; do
+            [[ "$_sweep_chain" =~ ^(A-Box-boot-probe|AB-probe)-[0-9]+-[0-9]+-[0-9]+$ ]] || continue
+            if grep -qE "^-A ${_sweep_chain}([[:space:]]|$)" <<< "$_sweep_list"; then continue; fi
+            if grep -qE "[[:space:]]-[jg][[:space:]]${_sweep_chain}([[:space:]]|$)" <<< "$_sweep_list"; then continue; fi
+            _iptables_q "$cmd" -t filter -X "$_sweep_chain" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd stale probe chain $_sweep_chain could not be deleted; leaving it." >&2
+        done < <(printf '%s\n' "$_sweep_list" | awk '$1 == "-N" {print $2}')
     fi
+    # Chain names are capped (28 chars): AB-probe-<pid>-<rand>-<try> is
+    # at most 9+7+1+5+1+1 = 24 even with a 7-digit pid and 5-digit
+    # RANDOM. The legacy A-Box-boot-probe- form could reach 33 and be
+    # rejected by iptables, silently losing the table prime.
+    local _probe_chain='' _probe_try=0
+    while (( _probe_try < 5 )); do
+        _probe_chain="AB-probe-$$-${RANDOM}-${_probe_try}"
+        if _iptables_q "$cmd" -t filter -N "$_probe_chain" >/dev/null 2>&1; then
+            _iptables_q "$cmd" -t filter -X "$_probe_chain" >/dev/null 2>&1 || echo "A-Box firewall restore: $cmd probe chain $_probe_chain could not be deleted after priming; a later restore sweeps it." >&2
+            break
+        fi
+        _probe_try=$((_probe_try + 1))
+    done
     "$save_cmd" > "$backup" 2>/dev/null || {
         rm -f -- "$backup"
         return 1

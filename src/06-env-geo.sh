@@ -1792,6 +1792,10 @@ _xrc_restore_divergence_check() {
 # covers the stale .env ports would resurrect the deleted inbound
 # just as surely as the stale desired file. rc 0 = a todo is pending.
 _xrc_cleanup_todo_pending() {
+    # D2: the generic desired-publish todo blocks recovery sources
+    # exactly like a per-registry xray cleanup todo.
+    local _generic="${ABOX_DIR:-/etc/ddr}/.xray-desired-publish-pending"
+    [[ -f "$_generic" && ! -L "$_generic" ]] && return 0
     local _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _f=''
     [[ -d "$_dir" ]] || return 1
     for _f in "$_dir"/*.cleanup-pending; do
@@ -3012,6 +3016,23 @@ fi
 if [[ "$CORE" == singbox && "${HY2_IMPL:-}" == native ]] && service_is_abox_managed hysteria; then
     if [[ -z "$failed_srv" ]]; then service_active_owned hysteria || { failed_srv=hysteria; failed_kind=service; }; fi
     HY2_SRV=hysteria; HY2_PID=${SERVICE_PID:-}
+fi
+# M1 (final batch): an explicit native marker in .env is deployment
+# intent the unit-is-truth gate above must not blind: when HY2_IMPL /
+# SS_IMPL says native but the sidecar unit is gone (deleted unit,
+# partial restore), the stack is unhealthy -- the sidecar protocol is
+# down while .env still promises it. The H-probe/H2-probe unit gate
+# only covers the xray-ALL topology where MODE outlives a formal Hy2
+# delete (that delete clears HY2_IMPL too, see _clear_hy2_nonport_env_vars,
+# so it does not trip this check). Mark the missing sidecar failed so
+# autorecover/restart logic sees it instead of reporting healthy.
+if [[ -z "$failed_srv" && "${HY2_IMPL:-}" == native && ( "$CORE" == xray || "$CORE" == singbox ) ]] && ! service_is_abox_managed hysteria; then
+    failed_srv=hysteria; failed_kind=service
+    echo "health probe: native sidecar unit missing: hysteria (HY2_IMPL=native in .env)" >&2
+fi
+if [[ -z "$failed_srv" && "${SS_IMPL:-}" == native && "$CORE" != shadowsocks ]] && ! service_is_abox_managed shadowsocks; then
+    failed_srv=shadowsocks; failed_kind=service
+    echo "health probe: native sidecar unit missing: shadowsocks (SS_IMPL=native in .env)" >&2
 fi
 # Native SS sidecar (xray/singbox main + shadowsocks-rust): same
 # unit-is-truth gate as Hy2 above.

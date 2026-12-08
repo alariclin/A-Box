@@ -2206,6 +2206,14 @@ users_sync() {
     [[ -n "$proto" ]] || { msg "users_sync stage SYNC-04: registry protocol empty" >&2; return 1; }
     ssecret=$(jq -r '.server_secret // ""' "$reg" 2>/dev/null)
     enabled=$(jq -c '[.users[] | select(.disabled != true and ((.blocked // "") == ""))]' "$reg" 2>/dev/null) || { msg "users_sync stage SYNC-05: enabled-users filter failed" >&2; return 1; }
+    # D3 (final batch, plan A): Snell has ONE psk -- it is single-user
+    # by construction. Only main's secret may ever become the psk;
+    # legacy extra users are dead entries whose links never worked.
+    # Filtering enabled to main also refuses psk rotation: disabling
+    # main removes the inbound instead of promoting a guest secret.
+    if [[ "$proto" == 'snell' ]]; then
+        enabled=$(printf '%s' "$enabled" | jq -c '[.[] | select(.name == "main")]' 2>/dev/null) || { msg "users_sync stage SYNC-05: snell enabled filter failed" >&2; return 1; }
+    fi
     bak=$(mktemp /tmp/A-Box-usync-bak.XXXXXX) || { msg "users_sync stage SYNC-06: backup temp creation failed" >&2; return 1; }
     cp -f -- "$cfg" "$bak" || { msg "users_sync stage SYNC-07: config backup copy failed" >&2; rm -f "$bak"; return 1; }
     tmpd=$(mktemp -d /tmp/A-Box-usync.XXXXXX) || { msg "users_sync stage SYNC-08: work temp creation failed" >&2; rm -f "$bak"; return 1; }
@@ -2253,7 +2261,7 @@ users_sync() {
     local sb_snap='null' sb_snap_obj='' sb_will_delete=0 sb_will_rebuild=0 sb_snap_eligible=0
     if [[ "$proto" == 'shadowsocks' ]]; then
         case "$core" in xray|sing-box) sb_snap_eligible=1 ;; esac
-    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' ]]; then
+    elif [[ "$core" == 'sing-box' ]] && [[ "$proto" == 'mixed' || "$proto" == 'socks' || "$proto" == 'snell' ]]; then
         sb_snap_eligible=1
     fi
     if (( sb_snap_eligible == 1 )); then
@@ -2439,6 +2447,24 @@ users_sync() {
         _cleanup_kind='hy2-deny'
         _cleanup_steps='refresh-subscription,prune-link'
         _cleanup_needed=1
+    fi
+    # D2: an ordinary xray user add/remove/disable/enable rewrites the
+    # live config but planned no cleanup above, leaving the desired
+    # file carrying the pre-edit credential set (a deleted user would
+    # be resurrected by auto-recovery). Plan a publish-desired todo
+    # whenever the committed bytes will differ from the desired file.
+    if (( _cleanup_needed == 0 )) && [[ "$core" == 'xray' ]]; then
+        local _desired_f='' _desired_sha='' _tmp_sha=''
+        _desired_f=$(_xrc_desired_config_path 2>/dev/null || true)
+        _tmp_sha=$(sha256sum -- "$tmp" 2>/dev/null | awk '{print $1}')
+        if [[ -n "$_desired_f" && -f "$_desired_f" && ! -L "$_desired_f" ]]; then
+            _desired_sha=$(sha256sum -- "$_desired_f" 2>/dev/null | awk '{print $1}')
+        fi
+        if [[ -z "$_desired_sha" || "$_desired_sha" != "$_tmp_sha" ]]; then
+            _cleanup_kind='user-removed'
+            _cleanup_steps='publish-desired'
+            _cleanup_needed=1
+        fi
     fi
     if (( _cleanup_needed == 0 )) && (( encount == 0 )) && (( sb_will_delete == 0 )) && _users_sync_already_gone "$core" "$tag" "$proto"; then
         if _users_sync_removal_cleanup_needed "$core" "$tag" "$proto"; then
@@ -2732,6 +2758,9 @@ users_link() {
     [[ -n "$user" && "$user" != 'null' ]] || return 1
     main=$(jq -c '.users[] | select(.name == "main")' "$reg" 2>/dev/null)
     proto=$(jq -r '.protocol // ""' "$reg" 2>/dev/null)
+    # D3: Snell non-main links are dead by construction (one psk);
+    # refuse to mint them so menus and exports cannot serve them.
+    if [[ "$proto" == 'snell' && "$name" != 'main' ]]; then return 1; fi
     # R41b-M2: keep trailing newlines (same sentinel idiom as
     # users_sync): plain command substitution strips them, so a
     # secret "p\n" became "p" in the link while the server config
@@ -3182,6 +3211,11 @@ users_export_all() {
         fi
         local uname='' link='' ulist=''
         ulist=$(jq -r '.users[] | select(.disabled != true and ((.blocked // "") == "")) | .name' "$reg" 2>/dev/null) || { msg "${YELLOW}[!] Skipped registry $reg: users unreadable.${NC}" >&2; skipped=$((skipped + 1)); continue; }
+        # D3: Snell exports main only (single psk); legacy extra users
+        # are not counted as skipped -- they were never exportable.
+        if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+            ulist=$(printf '%s\n' "$ulist" | grep -Fx 'main' || true)
+        fi
         while IFS= read -r uname; do
             [[ -n "$uname" ]] || continue
             link=$(users_link "$core" "$tag" "$uname" 2>/dev/null) || { msg "${YELLOW}[!] Skipped user ${uname} (${core}/${tag}): link build failed.${NC}" >&2; skipped=$((skipped + 1)); continue; }
@@ -3436,6 +3470,10 @@ users_apply_reg() {
     # (a fresh deploy + add-user otherwise leaves 0-byte files).
     # Best-effort (helper warns on failure): the user change already
     # committed, so an export failure must not fail the apply.
+    # D2: SNI rotation rewrote the live config; republish xray desired.
+    if [[ "$core" == 'xray' ]]; then
+        _xrc_publish_desired_best_effort "$cfg" || true
+    fi
     refresh_subscription_after_deploy || true
     return 0
 }
@@ -3491,6 +3529,9 @@ users_inbound_menu() {
         if [[ "$core" == 'sing-box' || "$core" == 'hy2' ]]; then
             msg "${YELLOW}$(tr_msg mu_note_sb)${NC}"
         fi
+        if [[ "$proto" == 'snell' ]]; then
+            msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"
+        fi
         msg "--------------------------------------------------------------------------------"
         local line='' name='' dis='' blk='' qu='' exp='' win='' used=''
         local idx=0
@@ -3538,6 +3579,7 @@ users_inbound_menu() {
         now=$(date +%s)
         case "$c" in
             1)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 read -r -p "$(tr_msg mu_name_prompt)" nm || continue
                 users_valid_name "$nm" || { msg "${RED}$(tr_msg mu_name_bad)${NC}"; pause_return; continue; }
                 jq -e --arg n "$nm" '.users[] | select(.name == $n)' "$reg" >/dev/null 2>&1 && { msg "${RED}$(tr_msg mu_name_dup)${NC}"; pause_return; continue; }
@@ -3582,6 +3624,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_deleted): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_del_fail)${NC}"; fi
                 pause_return ;;
             3)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local gb=''
@@ -3602,6 +3645,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_quota_set): ${nm} = ${gb} GB${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             4)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local days=''
@@ -3616,6 +3660,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_expiry_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             5)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local w=''
@@ -3632,6 +3677,7 @@ users_inbound_menu() {
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_win_set): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_set_fail)${NC}"; fi
                 pause_return ;;
             6)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 user_guard_installed || { msg "${RED}$(tr_msg mu_set_fail)${NC}"; pause_return; continue; }
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 local per=''
@@ -3648,11 +3694,15 @@ users_inbound_menu() {
                 pause_return ;;
             8)
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
+                if [[ "$proto" == 'snell' && "$nm" == 'main' ]] && [[ "$(printf '%s' "$old" | jq -r '.users[] | select(.name == "main") | .disabled // false' 2>/dev/null)" != 'true' ]]; then
+                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                fi
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '
                     .users |= map(if .name == $n then .disabled = (.disabled != true) | (if .disabled == false then .blocked = "" else . end) else . end)') || continue
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_toggled): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_op_fail)${NC}"; fi
                 pause_return ;;
             9)
+                if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
                 confirm_yes_no "$(tr_msg mu_reimport_confirm) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 local re_old='' re_new='' re_tmp=''
                 re_old=$(cat "$reg" 2>/dev/null) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
@@ -4101,6 +4151,14 @@ users_guard_eval() {
             _users_sync_complete_cleanup "$core" "$tag" >/dev/null 2>&1 || true
         fi
     fi
+    # D2: retry a generic desired-publish todo (file-only, no restart).
+    if [[ "$core" == 'xray' ]]; then
+        local _generic_pending=''
+        _generic_pending=$(_xrc_desired_publish_pending_path 2>/dev/null || true)
+        if [[ -n "$_generic_pending" && -f "$_generic_pending" && ! -L "$_generic_pending" ]]; then
+            _xrc_publish_desired_best_effort >/dev/null 2>&1 || true
+        fi
+    fi
     local old_json='' updated=''
     # Retry a previously failed config sync: its registry transition
     # was already committed, so no new transition would ever re-fire
@@ -4118,6 +4176,12 @@ users_guard_eval() {
                 return 0
             fi
         fi
+    fi
+    # D3: Snell is single-user; per-user quota/expiry/window
+    # enforcement does not apply (menu gates setting them, and a
+    # legacy value must not block main and drop the only psk inbound).
+    if [[ "$(jq -r '.protocol // ""' "$reg" 2>/dev/null)" == 'snell' ]]; then
+        return 0
     fi
     old_json=$(jq -c . "$reg" 2>/dev/null) || return 0
     [[ -n "$old_json" ]] || return 0

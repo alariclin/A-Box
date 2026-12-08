@@ -357,13 +357,13 @@ ABOX_GEO_MIRROR_MAX_AGE_DAYS_DEFAULT=30
 ABOX_XRAY_DEFAULT_VERSION='v26.11.9'
 # Stable sing-box compatibility pin; refresh and validate client/config
 # compatibility before changing the pinned version.
-ABOX_SINGBOX_DEFAULT_VERSION='v1.14.4'
+ABOX_SINGBOX_DEFAULT_VERSION='v1.14.8'
 # Historical mirror asset mapping, NOT a promise that the version is still in
 # the mirror: superseded mirror assets are pruned on update. Automatic
 # disaster recovery reads the current verified mirror version instead
 # (core_latest_mirror_release_ref). Recovery is refused for other pins.
 ABOX_XRAY_MIRROR_VERSION='v26.11.9'
-ABOX_SINGBOX_MIRROR_VERSION='v1.14.4'
+ABOX_SINGBOX_MIRROR_VERSION='v1.14.8'
 ABOX_HYSTERIA_MIRROR_VERSION='app/v2.14.0'
 ABOX_HYSTERIA_DEFAULT_VERSION='app/v2.14.0'
 ABOX_SHADOWSOCKS_DEFAULT_VERSION='v1.25.0'

@@ -5726,6 +5726,7 @@ deploy_xray() {
         SS_IMPL=$(prompt_impl_choice ss "${ABOX_SS_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_SS_IMPL=${ABOX_SS_IMPL:-}${NC}" >&2; return 1; }
         if [[ "$MODE_IN" == 'SS' && "$SS_IMPL" == 'native' ]]; then deploy_native_ss_standalone; return $?; fi
     fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
     local -a _dx_families=(xray)
     [[ "$MODE_IN" == *'ALL'* ]] && _dx_families+=(hysteria)
     [[ "$SS_IMPL" == 'native' ]] && _dx_families+=(shadowsocks)
@@ -6360,6 +6361,7 @@ deploy_singbox() {
         HY2_IMPL=$(prompt_impl_choice hy2 "${ABOX_HY2_IMPL:-}") || { msg "${RED}$(tr_msg invalid_input): ABOX_HY2_IMPL=${ABOX_HY2_IMPL:-}${NC}" >&2; return 1; }
         if [[ "$MODE_IN" == 'HY2' && "$HY2_IMPL" == 'native' ]]; then SS_IMPL=''; deploy_official_hy2 NORMAL; return $?; fi
     fi
+    impl_choice_arm "$SS_IMPL" "$HY2_IMPL"
     local -a _ds_families=(sing-box)
     [[ "$SS_IMPL" == 'native' ]] && _ds_families+=(shadowsocks)
     [[ "$HY2_IMPL" == 'native' ]] && _ds_families+=(hysteria)

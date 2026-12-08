@@ -5888,6 +5888,35 @@ EOF_L2
         if validate_abox_env_semantics; then echo 'FAIL: hysteria core with HY2_IMPL=builtin must be rejected'; failures=$((failures + 1)); fi
         SS_IMPL='bogus'; CORE='singbox'; MODE='ALL'; HY2_IMPL='native'
         if validate_abox_env_semantics; then echo 'FAIL: bogus SS_IMPL must be rejected'; failures=$((failures + 1)); fi
+        # Armed deploy choice must survive mid-deploy load_abox_env of
+        # the old .env (S2 2026-12-07: confirm_deployment_replacement
+        # load unset/clobbered SS_IMPL/HY2_IMPL, set -u killed menus
+        # 5/10 and native companions never deployed). Disarmed loads
+        # must still read .env verbatim (OTA/uninstall/menu).
+        local _nc_env_tmp=''
+        _nc_env_tmp=$(mktemp /tmp/A-Box-impl-choice.XXXXXX 2>/dev/null || true)
+        if [[ -n "$_nc_env_tmp" ]]; then
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='builtin'\nHY2_IMPL='builtin'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            impl_choice_arm native native
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: armed load of old .env must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'native' && "$HY2_IMPL" == 'native' ]] || { echo 'FAIL: armed native choice clobbered by old .env load'; failures=$((failures + 1)); }
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='native'\nHY2_IMPL='native'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            impl_choice_arm builtin builtin
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: armed builtin load of old .env must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'builtin' && "$HY2_IMPL" == 'builtin' ]] || { echo 'FAIL: armed builtin choice clobbered by old .env load'; failures=$((failures + 1)); }
+            impl_choice_arm native ''
+            if load_abox_env "$_nc_env_tmp.missing" >/dev/null 2>&1; then echo 'FAIL: missing .env load must fail'; failures=$((failures + 1)); fi
+            [[ "$SS_IMPL" == 'native' && "$HY2_IMPL" == '' ]] || { echo 'FAIL: armed choice lost on load failure'; failures=$((failures + 1)); }
+            impl_choice_disarm
+            printf "CORE='singbox'\nMODE='ALL'\nSS_IMPL='builtin'\nHY2_IMPL='native'\n" > "$_nc_env_tmp"; chmod 600 "$_nc_env_tmp"
+            load_abox_env "$_nc_env_tmp" >/dev/null 2>&1 || { echo 'FAIL: disarmed load must succeed'; failures=$((failures + 1)); }
+            [[ "$SS_IMPL" == 'builtin' && "$HY2_IMPL" == 'native' ]] || { echo 'FAIL: disarmed load must read .env impl values'; failures=$((failures + 1)); }
+            clear_abox_env_vars
+            [[ "$SS_IMPL" == '' && "$HY2_IMPL" == '' ]] || { echo 'FAIL: disarmed clear must reset impl to empty (bare refs, set -u)'; failures=$((failures + 1)); }
+            rm -f "$_nc_env_tmp"
+        else
+            echo 'FAIL: impl-choice fixture temp file'; failures=$((failures + 1))
+        fi
         grep -q 'deploy_native_ss_standalone' "$0" || { echo 'FAIL: native SS standalone entry missing'; failures=$((failures + 1)); }
         grep -q '9) deploy_native_ss_standalone' "$0" || { echo 'FAIL: menu 18-9 must dispatch native SS standalone'; failures=$((failures + 1)); }
         grep -q 'shadowsocks/shadowsocks-rust:ss_core.tar.xz' "$0" || { echo 'FAIL: ss-rust fetch rule missing'; failures=$((failures + 1)); }
@@ -5897,7 +5926,7 @@ EOF_L2
     # ===== Final batch (20261207) regression block =====
     # H1: standalone Hy2 resets impl markers after loading old .env;
     # menu 4/9 native topologies validate.
-    g2_func_contains deploy_official_hy2 "SS_IMPL=''; HY2_IMPL='native'" || { echo 'FAIL: H1 deploy_official_hy2 must reset impl markers'; failures=$((failures + 1)); }
+    g2_func_contains deploy_official_hy2 "impl_choice_arm '' native" || { echo 'FAIL: H1 deploy_official_hy2 must arm impl markers'; failures=$((failures + 1)); }
     {
         local _h1_core="${CORE:-}" _h1_mode="${MODE:-}" _h1_ss="${SS_IMPL:-}" _h1_hy2="${HY2_IMPL:-}"
         CORE='hysteria'; MODE='HY2'; SS_IMPL=''; HY2_IMPL='native'
@@ -6102,6 +6131,9 @@ main_loop() {
         # never displayed (build_status_str cost a systemctl batch for
         # nothing). load_abox_env stays: it refreshes the CORE/MODE
         # globals the menu display and deploy branches read.
+        # A finished/failed deploy's armed impl choice ends here: this
+        # ordinary load must read .env, never resurrect the choice.
+        impl_choice_disarm
         load_abox_env "$ABOX_ENV" 2>/dev/null || true
         clear
         _menu_banner

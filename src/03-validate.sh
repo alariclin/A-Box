@@ -1002,7 +1002,34 @@ clear_abox_env_vars() {
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
     unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
-    unset SS_IMPL HY2_IMPL
+    # SS_IMPL/HY2_IMPL are read bare ("$SS_IMPL") in deploy paths after
+    # load_abox_env clears state mid-deploy; under set -u an unset here
+    # killed ALL deploys (S2 2026-12-07). Reset to empty, never unset.
+    # While a deploy choice is armed (impl_choice_arm) the armed values
+    # win over both this reset and any old .env load_abox_env reads
+    # mid-deploy (confirm_deployment_replacement, rebuild-default
+    # loaders): the user's prompt choice must survive until write_env
+    # persists it, or the native companion silently never deploys.
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
+    else
+        SS_IMPL='' HY2_IMPL=''
+    fi
+}
+
+# Arm the deploy-entry impl choice so mid-deploy load_abox_env /
+# clear_abox_env_vars cannot clobber it with the previous .env values.
+# $1 = SS_IMPL choice, $2 = HY2_IMPL choice (native|builtin|'').
+# Never exported: cron/OTA/uninstall processes must read .env, and the
+# main menu loop disarms before its per-iteration load, so a failed or
+# finished deploy can never pollute a later ordinary load.
+impl_choice_arm() {
+    ABOX_SS_IMPL_CHOICE="${1:-}" ABOX_HY2_IMPL_CHOICE="${2:-}" ABOX_IMPL_CHOICE_ARMED=1
+    SS_IMPL="$ABOX_SS_IMPL_CHOICE" HY2_IMPL="$ABOX_HY2_IMPL_CHOICE"
+}
+
+impl_choice_disarm() {
+    ABOX_IMPL_CHOICE_ARMED=0 ABOX_SS_IMPL_CHOICE='' ABOX_HY2_IMPL_CHOICE=''
 }
 
 validate_abox_env_semantics() {
@@ -1233,6 +1260,11 @@ PY_ABOX_ENV
     if ! validate_abox_env_semantics; then
         clear_abox_env_vars
         return 1
+    fi
+    # Validate ran on the loaded .env values; only now restore an armed
+    # deploy choice over them (see clear_abox_env_vars).
+    if [[ "${ABOX_IMPL_CHOICE_ARMED:-0}" == '1' ]]; then
+        SS_IMPL="${ABOX_SS_IMPL_CHOICE:-}" HY2_IMPL="${ABOX_HY2_IMPL_CHOICE:-}"
     fi
 }
 

@@ -3586,7 +3586,7 @@ deploy_native_ss_standalone() {
     init_system_environment
     load_optional_abox_env_or_die
     light_preflight_check
-    SS_IMPL='native'; HY2_IMPL=''
+    impl_choice_arm native ''
     residue_takeover_plan shadowsocks || return 1
     assert_no_foreign_core_conflicts shadowsocks
     confirm_deployment_replacement shadowsocks SS
@@ -3641,7 +3641,7 @@ deploy_official_hy2() {
         # refuses. Reset both impl markers for this topology, mirroring
         # deploy_native_ss_standalone. SILENT sub-deploys keep the
         # caller's markers (xray ALL / sing-box native set them).
-        SS_IMPL=''; HY2_IMPL='native'
+        impl_choice_arm '' native
         residue_takeover_plan hysteria || return 1
         assert_no_foreign_core_conflicts hysteria
         [[ "$SKIP_REPLACE_AND_PRUNE" == '1' ]] || confirm_deployment_replacement hysteria HY2

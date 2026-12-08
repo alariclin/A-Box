@@ -2340,14 +2340,15 @@ sync_env_ports_after_removal() {
     # the var loop below.
     local envf="${ABOX_ENV:-/etc/ddr/.env}" var='' val='' cleared='' info='' cfg='' hy2p='' core='' p='' _ports='' _stripped='' _read_failed=0 _write_failed=0 _keep=0 _vp='' _lp='' _rlo='' _rhi='' _vlo='' _vhi='' _lrlo='' _lrhi='' _hy2line=''
     local -a live_ports=()
-    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=()
+    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=()
     local -a _val_parts=()
-    local _jq_prog='' _cv='' _cp=''
+    local _jq_prog='' _cv='' _cp='' _xray_cfg_seen=0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
     for core in xray sing-box; do
         info=$(_protocol_cfg_of "$core" 2>/dev/null) || continue
         IFS='|' read -r cfg _ _ <<< "$info"
         [[ -f "$cfg" && ! -L "$cfg" ]] || continue
+        [[ "$core" == 'xray' ]] && _xray_cfg_seen=1
         # 05e2-M3: the live config may carry // or /* */ comments
         # (Xray/sing-box accept JSONC); strip them before jq, like
         # the inbound-removal path does. A strip failure, or a
@@ -2366,7 +2367,10 @@ sync_env_ports_after_removal() {
         # vless-ws-in carries no vision flow/tag and never lands in
         # VLESS_PORT.
         if [[ "$core" == 'xray' ]]; then
-            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
+            # CONF-16: enc legs classify FIRST (xhttp-enc also matches
+            # the xhttp tag test, and used to keep XHTTP_PORT alive
+            # while its own VLESS_ENC_XHTTP_PORT was never reconciled).
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
             _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
@@ -2382,6 +2386,8 @@ sync_env_ports_after_removal() {
                 SS) _live_ss+=("$_cp") ;;
                 SOCKS) _live_socks+=("$_cp") ;;
                 TROJAN) _live_trojan+=("$_cp") ;;
+                ENCV) _live_enc_v+=("$_cp") ;;
+                ENCX) _live_enc_x+=("$_cp") ;;
                 # W7-OBS-4: the sing-box hysteria2 inbound listens on
                 # HY2_BASE_PORT (build_singbox_config, src/07), so it
                 # is a live Hy2 port source exactly like the official
@@ -2433,7 +2439,15 @@ sync_env_ports_after_removal() {
     if (( _read_failed == 1 )); then
         return 1
     fi
-    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS; do
+    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+        # CONF-16: ENC state is xray-only saved state. With no xray
+        # config at all (core switched away, stack pruned) the saved
+        # flag/ports are the auto-restore record for switching back;
+        # a sing-box-side removal must not clear them. The _xrc
+        # readers already ignore them while CORE is not xray.
+        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] && (( _xray_cfg_seen == 0 )); then
+            continue
+        fi
         val=$(sed -n "s/^${var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         [[ -n "$val" ]] || continue
         # W2-FAIL-1: each var is kept only by a live inbound of its
@@ -2447,6 +2461,8 @@ sync_env_ports_after_removal() {
             SS_PORT) live_ports=("${_live_ss[@]}") ;;
             SOCKS_PORT) live_ports=("${_live_socks[@]}") ;;
             TROJAN_PORT) live_ports=("${_live_trojan[@]}") ;;
+            VLESS_ENC_PORT) live_ports=("${_live_enc_v[@]}") ;;
+            VLESS_ENC_XHTTP_PORT) live_ports=("${_live_enc_x[@]}") ;;
             *) live_ports=("${_live_hy2[@]}") ;;
         esac
         # R6C11-02: evaluate numeric/range/list specs, not literal
@@ -2515,6 +2531,22 @@ sync_env_ports_after_removal() {
         unset "$var" 2>/dev/null || true
         cleared+="${var} "
     done
+    # CONF-16: no enc leg remains live, so ENC is off in fact. Flip
+    # the flag to 0 (disable semantics; the keypair on disk is kept)
+    # instead of leaving VLESS_ENC=1 to re-arm expectations against
+    # saved ports. A surviving leg keeps flag and its port above.
+    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )); then
+        local _enc_cur=''
+        _enc_cur=$(sed -n 's/^VLESS_ENC=//p' "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ -n "$_enc_cur" && "$_enc_cur" != '0' ]]; then
+            if sed -i 's/^VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
+                VLESS_ENC=0
+                cleared+="VLESS_ENC "
+            else
+                _write_failed=1
+            fi
+        fi
+    fi
     [[ -n "$cleared" ]] && msg "${YELLOW}$(tprintf cl_env_ports_cleared "${cleared% }")${NC}"
     if (( _write_failed == 1 )); then
         return 1

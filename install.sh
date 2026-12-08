@@ -32817,6 +32817,123 @@ _xrc_stop_xray() {
     return 0
 }
 
+# CONF-16/17/18 (20261207): does a core's LIVE config serve proto
+# (trojan|socks) on exactly this port? Ownership proof for the shared
+# TROJAN_PORT/SOCKS_PORT .env keys: the single legacy key cannot say
+# which core recorded it, and a per-core key would break downgrade
+# (load_abox_env's whitelist rejects unknown keys, so an old version
+# would refuse the whole .env). rc 0 = proven owner; rc 1 = not
+# proven (absent, unreadable, unparseable -- callers fail closed and
+# keep the old expectation).
+_xrc_cfg_has_proto_port() { # $1=xray|sing-box $2=trojan|socks $3=port
+    local _core="$1" _proto="$2" _port="$3" _cfg='' _stripped='' _prog=''
+    [[ "$_port" =~ ^[0-9]+$ ]] || return 1
+    case "$_core" in
+        xray) _cfg="${XRAY_CFG:-/usr/local/etc/xray/config.json}" ;;
+        sing-box) _cfg="${ABOX_SB_CFG:-/etc/sing-box/config.json}" ;;
+        *) return 1 ;;
+    esac
+    [[ -f "$_cfg" && ! -L "$_cfg" && -r "$_cfg" ]] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    _stripped=$(jsonc_strip_comments "$_cfg" 2>/dev/null) || return 1
+    [[ -n "${_stripped//[[:space:]]/}" ]] || return 1
+    if [[ "$_core" == 'xray' ]]; then
+        _prog='.inbounds[]? | select(.protocol == $p) | .port // empty'
+    elif [[ "$_proto" == 'trojan' ]]; then
+        _prog='.inbounds[]? | select(.type == "trojan") | .listen_port // empty'
+    else
+        _prog='.inbounds[]? | select(.type == "socks" or .type == "mixed") | .listen_port // empty'
+    fi
+    printf '%s' "$_stripped" | jq -r --arg p "$_proto" "$_prog" 2>/dev/null | grep -qx "$_port"
+}
+
+# CONF-16/17/18 (20261207): the xray expected-port set, shared by the
+# three _xrc readers below (coverage, divergence, desired equality).
+# Prints one port per line. rc 0 = every consulted value parsed;
+# rc 2 = a consulted value was present but unparseable (the parseable
+# ports are still printed; each caller keeps its own rc-2 policy).
+# Ownership rules -- .env records ONE port per protocol, but two cores
+# can coexist (main stack + other-core standalone), so a recorded port is an
+# xray expectation only when xray owns it:
+#   * VLESS/XHTTP/SS are main-stack ports: owned by CORE. When CORE is
+#     singbox/hysteria they belong to that core, never to a standalone
+#     xray. CORE absent/unknown keeps the old presence behaviour.
+#   * TROJAN/SOCKS are standalone ports either core can serve: the
+#     recorded port is excluded only when the sing-box live config
+#     proves it serves that port and the xray live config does not.
+#     Unprovable ownership keeps the expectation (fail closed, so a
+#     pre-Trojan xray backup is still rejected).
+#   * VLESS_ENC legs (CONF-16): a leg is expected only while ENC is
+#     enabled, CORE is not singbox/hysteria (CONF-18: the flag and the
+#     saved ports survive a core switch for auto-restore, but they are
+#     not xray expectations on a non-xray main), AND the leg's ordinary
+#     counterpart port is recorded (vision-enc iff VLESS_PORT,
+#     xhttp-enc iff XHTTP_PORT). A saved port for a leg that was never
+#     built in this mode (VISION after XHTTP history, ALL, SS-only) is
+#     a ghost, not an expectation. G1-06 is preserved: with the
+#     ordinary leg recorded, a pre-ENC backup missing the enc leg is
+#     still rejected. Deleting an enc inbound is handled by
+#     sync_env_ports_after_removal clearing that leg's port (and the
+#     flag when no enc leg remains), so a deleted leg is not confused
+#     with a lost one here.
+_xrc_expected_ports() { # $1 = env file
+    local _envf="$1" _var='' _val='' _core='' _enc_flag='' _unparseable=0
+    local -A _raw=()
+    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+        _val=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
+        _raw["$_var"]="$_val"
+    done
+    _core="${_raw[CORE]:-}"
+    _enc_flag="${_raw[VLESS_ENC]:-}"
+    # _xrc_ep_emit VAR: validate + print one recorded port.
+    # (Inline via a helper would need dynamic scoping for
+    # _unparseable; the loop below spells it out per group instead.)
+    if [[ "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+        for _var in VLESS_PORT XHTTP_PORT SS_PORT; do
+            _val="${_raw[$_var]:-}"
+            [[ -n "$_val" ]] || continue
+            if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
+                printf '%s\n' "$((10#$_val))"
+            else
+                _unparseable=1
+            fi
+        done
+    fi
+    for _var in SOCKS_PORT TROJAN_PORT; do
+        _val="${_raw[$_var]:-}"
+        [[ -n "$_val" ]] || continue
+        if ! { [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); }; then
+            _unparseable=1
+            continue
+        fi
+        _val="$((10#$_val))"
+        local _proto='socks'
+        [[ "$_var" == 'TROJAN_PORT' ]] && _proto='trojan'
+        if _xrc_cfg_has_proto_port sing-box "$_proto" "$_val" &&
+            ! _xrc_cfg_has_proto_port xray "$_proto" "$_val"; then
+            continue
+        fi
+        printf '%s\n' "$_val"
+    done
+    if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' ]]; then
+        local _leg='' _ordinary=''
+        for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+            _ordinary='VLESS_PORT'
+            [[ "$_leg" == 'VLESS_ENC_XHTTP_PORT' ]] && _ordinary='XHTTP_PORT'
+            [[ -n "${_raw[$_ordinary]:-}" ]] || continue
+            _val="${_raw[$_leg]:-}"
+            [[ -n "$_val" ]] || continue
+            if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
+                printf '%s\n' "$((10#$_val))"
+            else
+                _unparseable=1
+            fi
+        done
+    fi
+    (( _unparseable == 0 )) || return 2
+    return 0
+}
+
 # R27-H-NF-06 (GPT-arbitrated A), F-NEW-04/CD: tri-state coverage check
 # for an xray config against the currently expected data inbounds (.env
 # listener ports). Set comparison, not existential: EVERY expected port
@@ -32845,39 +32962,15 @@ _xrc_config_has_expected_data_inbound() {
     # -e is false for a dangling link, so test -L as well.
     [[ -e "$envf" || -L "$envf" ]] || return 0
     [[ -f "$envf" && ! -L "$envf" && -r "$envf" ]] || return 2
-    for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-        # NEW-01: parse like the shell does (export prefix, trailing
-        # comment); a present-but-unparseable line is recorded, not
-        # silently dropped. An EMPTY value is the syncer's "cleared"
-        # state (same as absent): only a non-empty unparseable value
-        # makes the expected set unknown.
-        if _val=$(_xrc_env_port_value "$envf" "$_var"); then
-            [[ -n "$_val" ]] || continue
-            [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
-            [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
-            (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
-            _expected+=("$((10#$_val))")
-        fi
-    done
-    # G1-06 (20261201): the two VLESS native-encryption ports are real
-    # listeners when ENC is enabled (07-core-deploy allowPort/jq/ready
-    # checks), so a pre-ENC backup must not count as covering. The ports
-    # stay saved in .env after a disable (VLESS_ENC='0', ports kept for
-    # re-enable), so gate on the flag, not on presence alone: include
-    # them unless ENC is explicitly '0'. An absent flag (old/minimal
-    # .env) keeps the old presence-based behaviour.
-    _enc_flag=$(_xrc_env_port_value "$envf" VLESS_ENC 2>/dev/null || true)
-    if [[ "$_enc_flag" != '0' ]]; then
-        for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-            if _val=$(_xrc_env_port_value "$envf" "$_var"); then
-                [[ -n "$_val" ]] || continue
-                [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
-                [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
-                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
-                _expected+=("$((10#$_val))")
-            fi
-        done
-    fi
+    # CONF-16/17/18: ownership-scoped expected set (see
+    # _xrc_expected_ports). NEW-01 parsing lives there now.
+    local _exp_out='' _exp_rc=0
+    _exp_out=$(_xrc_expected_ports "$envf"); _exp_rc=$?
+    while IFS= read -r _p; do
+        [[ -n "$_p" ]] && _expected+=("$_p")
+    done <<< "$_exp_out"
+    _unparseable=0
+    (( _exp_rc == 2 )) && _unparseable=1
     # NEW-01: an empty expected set is a vacuous pass ONLY when .env
     # defines no port vars at all (fresh host). When a port var is
     # present but none parsed, the expectation is unknown, not covered.
@@ -33035,30 +33128,13 @@ _xrc_restore_divergence_check() {
     [[ -n "$_statusf" ]] || return 2
     command -v jq >/dev/null 2>&1 || return 2
     if [[ -f "$_envf" && ! -L "$_envf" && -r "$_envf" ]]; then
-        for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-            # NEW-01/02: same shell-faithful parse and range handling as
-            # _xrc_config_has_expected_data_inbound.
-            if _val=$(_xrc_env_port_value "$_envf" "$_var"); then
-                [[ "$_val" =~ ^[0-9]+$ ]] || continue
-                [[ "${#_val}" -le 5 ]] || continue
-                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-                _expected+=("$((10#$_val))")
-            fi
-        done
-        # G1-06 (20261201): ENC ports are expected listeners when ENC
-        # is enabled; see _xrc_config_has_expected_data_inbound for
-        # why the gate is "flag != '0'" and not presence alone.
-        _enc_flag=$(_xrc_env_port_value "$_envf" VLESS_ENC 2>/dev/null || true)
-        if [[ "$_enc_flag" != '0' ]]; then
-            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-                if _val=$(_xrc_env_port_value "$_envf" "$_var"); then
-                    [[ "$_val" =~ ^[0-9]+$ ]] || continue
-                    [[ "${#_val}" -le 5 ]] || continue
-                    (( 10#$_val >= 1 && 10#$_val <= 65535 )) || continue
-                    _expected+=("$((10#$_val))")
-                fi
-            done
-        fi
+        # CONF-16/17/18: same ownership-scoped set as the coverage
+        # gate; unparseable values are skipped here as before.
+        local _exp_out=''
+        _exp_out=$(_xrc_expected_ports "$_envf" || true)
+        while IFS= read -r _p; do
+            [[ -n "$_p" ]] && _expected+=("$_p")
+        done <<< "$_exp_out"
     fi
     _ports=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tag != "api") | .port // empty' 2>/dev/null) || return 2
     while IFS= read -r _p; do
@@ -33147,36 +33223,15 @@ _xrc_desired_config_usable() {
         XRAY_LOCATION_ASSET=/usr/local/share/xray "$bin" run -test -config "$dest" >/dev/null 2>&1; _test_rc=$?
     fi
     (( _test_rc == 0 )) || return 1
-    # Expected set: same var list and parsing as
-    # _xrc_config_has_expected_data_inbound (NEW-01 shell-faithful parse).
+    # Expected set: CONF-16/17/18 ownership-scoped set, shared with
+    # _xrc_config_has_expected_data_inbound (see _xrc_expected_ports).
     if [[ -f "$envf" && ! -L "$envf" && -r "$envf" ]]; then
-        for _var in VLESS_PORT XHTTP_PORT SS_PORT SOCKS_PORT TROJAN_PORT; do
-            if _val=$(_xrc_env_port_value "$envf" "$_var"); then
-                # An empty value is the syncer's "cleared" state (same
-                # as absent); only a non-empty unparseable value makes
-                # the expected set unknown.
-                [[ -n "$_val" ]] || continue
-                [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
-                [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
-                (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
-                _expected+="$((10#$_val))"$'\n'
-            fi
-        done
-        # G1-06 (20261201): ENC ports are expected listeners when ENC
-        # is enabled; see _xrc_config_has_expected_data_inbound for
-        # why the gate is "flag != '0'" and not presence alone.
-        _enc_flag=$(_xrc_env_port_value "$envf" VLESS_ENC 2>/dev/null || true)
-        if [[ "$_enc_flag" != '0' ]]; then
-            for _var in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
-                if _val=$(_xrc_env_port_value "$envf" "$_var"); then
-                    [[ -n "$_val" ]] || continue
-                    [[ "$_val" =~ ^[0-9]+$ ]] || { _unparseable=1; continue; }
-                    [[ "${#_val}" -le 5 ]] || { _unparseable=1; continue; }
-                    (( 10#$_val >= 1 && 10#$_val <= 65535 )) || { _unparseable=1; continue; }
-                    _expected+="$((10#$_val))"$'\n'
-                fi
-            done
-        fi
+        local _exp_out='' _exp_rc=0
+        _exp_out=$(_xrc_expected_ports "$envf"); _exp_rc=$?
+        (( _exp_rc == 2 )) && _unparseable=1
+        while IFS= read -r _hp; do
+            [[ -n "$_hp" ]] && _expected+="$_hp"$'\n'
+        done <<< "$_exp_out"
     fi
     # NEW-01: a port var that is present but unparseable makes the
     # expected set unknown; a stale file must not be adopted on a guess.
@@ -55909,14 +55964,15 @@ sync_env_ports_after_removal() {
     # the var loop below.
     local envf="${ABOX_ENV:-/etc/ddr/.env}" var='' val='' cleared='' info='' cfg='' hy2p='' core='' p='' _ports='' _stripped='' _read_failed=0 _write_failed=0 _keep=0 _vp='' _lp='' _rlo='' _rhi='' _vlo='' _vhi='' _lrlo='' _lrhi='' _hy2line=''
     local -a live_ports=()
-    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=()
+    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=()
     local -a _val_parts=()
-    local _jq_prog='' _cv='' _cp=''
+    local _jq_prog='' _cv='' _cp='' _xray_cfg_seen=0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
     for core in xray sing-box; do
         info=$(_protocol_cfg_of "$core" 2>/dev/null) || continue
         IFS='|' read -r cfg _ _ <<< "$info"
         [[ -f "$cfg" && ! -L "$cfg" ]] || continue
+        [[ "$core" == 'xray' ]] && _xray_cfg_seen=1
         # 05e2-M3: the live config may carry // or /* */ comments
         # (Xray/sing-box accept JSONC); strip them before jq, like
         # the inbound-removal path does. A strip failure, or a
@@ -55935,7 +55991,10 @@ sync_env_ports_after_removal() {
         # vless-ws-in carries no vision flow/tag and never lands in
         # VLESS_PORT.
         if [[ "$core" == 'xray' ]]; then
-            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
+            # CONF-16: enc legs classify FIRST (xhttp-enc also matches
+            # the xhttp tag test, and used to keep XHTTP_PORT alive
+            # while its own VLESS_ENC_XHTTP_PORT was never reconciled).
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
             _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
@@ -55951,6 +56010,8 @@ sync_env_ports_after_removal() {
                 SS) _live_ss+=("$_cp") ;;
                 SOCKS) _live_socks+=("$_cp") ;;
                 TROJAN) _live_trojan+=("$_cp") ;;
+                ENCV) _live_enc_v+=("$_cp") ;;
+                ENCX) _live_enc_x+=("$_cp") ;;
                 # W7-OBS-4: the sing-box hysteria2 inbound listens on
                 # HY2_BASE_PORT (build_singbox_config, src/07), so it
                 # is a live Hy2 port source exactly like the official
@@ -56002,7 +56063,15 @@ sync_env_ports_after_removal() {
     if (( _read_failed == 1 )); then
         return 1
     fi
-    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS; do
+    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+        # CONF-16: ENC state is xray-only saved state. With no xray
+        # config at all (core switched away, stack pruned) the saved
+        # flag/ports are the auto-restore record for switching back;
+        # a sing-box-side removal must not clear them. The _xrc
+        # readers already ignore them while CORE is not xray.
+        if [[ "$var" == 'VLESS_ENC_PORT' || "$var" == 'VLESS_ENC_XHTTP_PORT' ]] && (( _xray_cfg_seen == 0 )); then
+            continue
+        fi
         val=$(sed -n "s/^${var}=//p" "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
         [[ -n "$val" ]] || continue
         # W2-FAIL-1: each var is kept only by a live inbound of its
@@ -56016,6 +56085,8 @@ sync_env_ports_after_removal() {
             SS_PORT) live_ports=("${_live_ss[@]}") ;;
             SOCKS_PORT) live_ports=("${_live_socks[@]}") ;;
             TROJAN_PORT) live_ports=("${_live_trojan[@]}") ;;
+            VLESS_ENC_PORT) live_ports=("${_live_enc_v[@]}") ;;
+            VLESS_ENC_XHTTP_PORT) live_ports=("${_live_enc_x[@]}") ;;
             *) live_ports=("${_live_hy2[@]}") ;;
         esac
         # R6C11-02: evaluate numeric/range/list specs, not literal
@@ -56084,6 +56155,22 @@ sync_env_ports_after_removal() {
         unset "$var" 2>/dev/null || true
         cleared+="${var} "
     done
+    # CONF-16: no enc leg remains live, so ENC is off in fact. Flip
+    # the flag to 0 (disable semantics; the keypair on disk is kept)
+    # instead of leaving VLESS_ENC=1 to re-arm expectations against
+    # saved ports. A surviving leg keeps flag and its port above.
+    if (( _xray_cfg_seen == 1 && ${#_live_enc_v[@]} == 0 && ${#_live_enc_x[@]} == 0 )); then
+        local _enc_cur=''
+        _enc_cur=$(sed -n 's/^VLESS_ENC=//p' "$envf" 2>/dev/null | head -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
+        if [[ -n "$_enc_cur" && "$_enc_cur" != '0' ]]; then
+            if sed -i 's/^VLESS_ENC=.*/VLESS_ENC="0"/' "$envf" 2>/dev/null; then
+                VLESS_ENC=0
+                cleared+="VLESS_ENC "
+            else
+                _write_failed=1
+            fi
+        fi
+    fi
     [[ -n "$cleared" ]] && msg "${YELLOW}$(tprintf cl_env_ports_cleared "${cleared% }")${NC}"
     if (( _write_failed == 1 )); then
         return 1

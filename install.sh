@@ -78248,6 +78248,7 @@ MAX_MEMBERS=10000
 MAX_FILE=512*1024*1024
 MAX_TOTAL=1024*1024*1024
 SB_DIR='root/etc/sing-box'
+SS_DIR='root/etc/shadowsocks'
 HY_DIR='root/etc/hysteria'
 HY_ACME=HY_DIR + '/acme'
 XRAY_DIR='root/usr/local/etc/xray'
@@ -78257,6 +78258,7 @@ XL_DIR='root/etc/ddr/xray-latest'
 # config, under $ABOX_DIR (REQ_ROOT), not under the xray config dir.
 DDR_XRAY_DESIRED=REQ_ROOT + '/.xray-desired-config.json'
 sb_gid=None
+ss_gid=None
 hy_uid=None
 hy_gid=None
 xray_gid=None
@@ -78285,6 +78287,7 @@ for m in tf:
     # The sticky bit is validated per-branch (ACME dir allows 0o770/0o1770).
     if mode & 0o6000 or mode & 0o002: raise SystemExit(1)
     in_sb = n == SB_DIR or n.startswith(SB_DIR + '/')
+    in_ss = n == SS_DIR or n.startswith(SS_DIR + '/')
     in_hy = n == HY_DIR or n.startswith(HY_DIR + '/')
     in_hy_acme = n == HY_ACME or n.startswith(HY_ACME + '/')
     in_xray = n == XRAY_DIR or n.startswith(XRAY_DIR + '/')
@@ -78334,6 +78337,20 @@ for m in tf:
             if sb_gid is None: sb_gid=m.gid
             elif m.gid != sb_gid: raise SystemExit(1)
         if n == SB_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
+    elif in_ss:
+        # Native shadowsocks-rust config tree mirrors the sing-box
+        # shape (dir root:abox-shadowsocks 0750, config group-readable).
+        if m.uid != 0: raise SystemExit(1)
+        if m.gid == 0:
+            if m.isdir():
+                if mode & 0o022: raise SystemExit(1)
+            else:
+                if mode & 0o077: raise SystemExit(1)
+        else:
+            if mode & 0o020: raise SystemExit(1)
+            if ss_gid is None: ss_gid=m.gid
+            elif m.gid != ss_gid: raise SystemExit(1)
+        if n == SS_DIR and not ((m.gid != 0 and mode == 0o750) or (m.gid == 0 and (mode & 0o022) == 0)): raise SystemExit(1)
     elif in_hy_acme:
         # Hysteria ACME state is runtime-owned to allow non-root renewal. The
         # source UID/GID are portable metadata, but must remain internally

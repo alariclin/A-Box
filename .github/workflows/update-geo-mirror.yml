@@ -310,6 +310,7 @@ jobs:
           # published, signature + round-trip fallback fetch verified
           # above; only now prune. Keep current + newest other generation,
           # independent of whether the previous manifest was readable.
+          export GH_REPO="$GITHUB_REPOSITORY" # verify dir is not a git repo; gh needs explicit repo
           mapfile -t _assets < <(gh release view geo-mirror --json assets --jq '.assets[].name')
           mapfile -t _gens < <(printf '%s\n' "${_assets[@]}" | sed -nE 's/^geoip\.([0-9]{12})\.dat$/\1/p' | sort -u -r)
           keep_gens=("$GEO_UPSTREAM_TAG")

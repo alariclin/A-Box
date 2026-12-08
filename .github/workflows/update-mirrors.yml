@@ -523,6 +523,7 @@ jobs:
           publish_release wallos-mirror "Wallos Recovery Mirror" "$notes" "$GITHUB_WORKSPACE/dist/wallos"
           # Iron order: new assets -> manifest/SHA -> signature verify ->
           # fallback fetch of retained versions -> only then delete old.
+          export GH_REPO="$GITHUB_REPOSITORY" # cd below leaves the git repo; gh needs explicit repo
           verify_dir="$RUNNER_TEMP/wallos-verify"; mkdir -p "$verify_dir"; cd "$verify_dir"
           gh release download wallos-mirror --pattern SHA256SUMS --pattern SHA256SUMS.sig --pattern wallos-manifest.txt --pattern wallos-manifest.txt.sig --pattern wallos-versions.txt --clobber
           cmp SHA256SUMS "$GITHUB_WORKSPACE/dist/wallos/SHA256SUMS" || { echo "::error::published Wallos SHA256SUMS differs"; exit 1; }

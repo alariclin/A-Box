@@ -100661,6 +100661,7 @@ cn_block_menu() {
         msg "${BOLD}${GREEN}$(tr_msg cn_block_title)${NC}"
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
         cn_block_status
+        msg "$(tr_msg cn_block_explain)"
         msg "${CYAN}1.${NC} $(tr_msg cn_block_enable_item)"
         msg "${CYAN}2.${NC} $(tr_msg cn_block_disable_item)"
         msg "${CYAN}3.${NC} $(tr_msg cn_block_refresh_item)"
@@ -100685,6 +100686,7 @@ cn_block_menu() {
 cn_block_deploy_prompt() {
     [[ -t 0 ]] || return 0
     [[ -f "$(cn_policy_file)" ]] && return 0
+    msg "$(tr_msg cn_block_explain)"
     if confirm_yes_no "$(tr_msg cn_block_deploy_ask)"; then
         # Record only: geo data may not be installed yet at wizard time.
         # Builders derive artifacts before injecting (cn_sync_json_config),
@@ -100906,6 +100908,7 @@ routing_preview() {
 routing_editor_menu() {
     while true; do
         clear
+        msg "$(tr_msg routing_editor_explain)"
         routing_preview
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
         msg "a. $(tr_msg split_rule_add)"
@@ -101098,6 +101101,7 @@ core_rollback_menu() {
     while true; do
         clear
         msg "${BOLD}${GREEN}$(tr_msg core_rollback_title)${NC}"
+        msg "$(tr_msg core_rollback_explain)"
         local _core _path _cur _pin
         for _core in xray sing-box hysteria shadowsocks; do
             _path=$(core_path_for_name "$_core")
@@ -101518,12 +101522,6 @@ _TR_MSG['ru:cn_block_conflict_cn_direct']='Конфликт: пресет cn-dir
 _TR_MSG['fa:cn_block_conflict_cn_direct']='تعارض: پیش‌تنظیم cn-direct و مسدودسازی سرزمین اصلی ناسازگارند؛ ابتدا پیش‌تنظیم را عوض یا مسدودسازی را خاموش کنید.'
 _TR_MSG['zh-tw:cn_block_conflict_cn_direct']='衝突：cn-direct 預設（大陸直連）與大陸黑名單互斥，請先切換預設或關閉黑名單。'
 _TR_MSG['ja:cn_block_conflict_cn_direct']='競合: cn-direct プリセットと本土ブラックリストは排他的です。先にプリセット切替か無効化をしてください。'
-_TR_MSG['zh:cn_block_ss_weaker']='注意：Shadowsocks-2022 的 ACL 弱一档——白名单域名在该协议上无法豁免，可能一并被拦截。'
-_TR_MSG['en:cn_block_ss_weaker']='Note: the Shadowsocks-2022 ACL is one tier weaker -- whitelist domains cannot be exempted on that protocol and may be blocked too.'
-_TR_MSG['ru:cn_block_ss_weaker']='Примечание: ACL Shadowsocks-2022 на уровень слабее -- белые домены на этом протоколе не освобождаются и могут блокироваться.'
-_TR_MSG['fa:cn_block_ss_weaker']='توجه: ACL در Shadowsocks-2022 یک سطح ضعیف‌تر است؛ دامنه‌های سفید در این پروتکل معاف نمی‌شوند و ممکن است مسدود شوند.'
-_TR_MSG['zh-tw:cn_block_ss_weaker']='注意：Shadowsocks-2022 的 ACL 弱一檔——白名單域名在該協議上無法豁免，可能一併被攔截。'
-_TR_MSG['ja:cn_block_ss_weaker']='注意: Shadowsocks-2022 の ACL は一段弱く、ホワイトリストは免除されず遮断される場合があります。'
 _TR_MSG['zh:routing_editor_title']='分流规则编辑器'
 _TR_MSG['en:routing_editor_title']='Split-routing rule editor'
 _TR_MSG['ru:routing_editor_title']='Редактор правил разделения'
@@ -101614,6 +101612,30 @@ _TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова об
 _TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
 _TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
 _TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
+_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新这几个必要域名已放行，不受影响。默认关闭，关掉后配置原样恢复。'
+_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. A few essential domains (connectivity checks, push, system updates) are let through and keep working. Off by default; turning it off restores your configs exactly.'
+_TR_MSG['ru:cn_block_explain']='Функция: когда приложение на мобильном телефоне или компьютере тайно отправляет информацию (о местоположении, устройстве, объеме трафика) на серверы в материковом Китае, соединение с ними блокируется непосредственно на стороне сервера. Недостаток: сайты и приложения материкового Китая, проходящие через этот узел, не будут открываться. Необходимые домены для проверки подключения, push-уведомлений и обновлений системы уже разрешены и не затронуты. По умолчанию функция отключена; после отключения настройки восстанавливаются в исходное состояние.'
+_TR_MSG['fa:cn_block_explain']='عملکرد: وقتی یک برنامه روی تلفن همراه یا کامپیوتر به‌طور مخفیانه اطلاعاتی (موقعیت مکانی، جزئیات دستگاه، میزان مصرف داده) را به سرورهای سرزمین اصلی چین ارسال می‌کند، این قابلیت اتصال را مستقیماً در سمت سرور مسدود می‌کند و از برقراری ارتباط جلوگیری می‌کند.   نقطه‌ضعف: وب‌سایت‌ها و برنامه‌های مستقر در سرزمین اصلی چین از طریق این گره قابل دسترسی نیستند.   دامنه‌های ضروری مانند بررسی‌های اتصال، اعلان‌های پوش و به‌روزرسانی‌های سیستم در لیست سفید قرار گرفته‌اند و بدون تأثیر باقی می‌مانند.   این قابلیت به‌صورت پیش‌فرض غیرفعال است؛ پس از غیرفعال‌سازی، پیکربندی به وضعیت اولیه خود بازمی‌گردد.'
+_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新這幾個必要域名已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
+_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやパソコン上のアプリが、中国本土のサーバーへこっそりと情報（位置情報、端末情報、データ使用量）を送信しようとした際、サーバー側で直接遮断し、接続を許可しません。代償：このノードを経由すると、中国本土のウェブサイトやアプリにアクセスできなくなります。接続性チェック、プッシュ通知、システムアップデートに必要なドメインについては既に許可されており、影響を受けません。デフォルトでは無効になっており、無効にしても設定は元の状態に戻ります。'
+_TR_MSG['zh:routing_editor_explain']='把某类网站指定走哪条路：直连、WARP、落地机，或直接拦掉。预设只动自己加的规则，你手加的不会被清掉；保存前能预览冲突和没覆盖到的协议。'
+_TR_MSG['en:routing_editor_explain']='Send a kind of website down a chosen path: direct, WARP, a landing server, or block it outright. Presets only touch the rules they added; rules you added by hand are never wiped. Before saving you can preview conflicts and which protocols are not covered.'
+_TR_MSG['ru:routing_editor_explain']='Укажите, каким путем должны проходить запросы к определенному типу сайтов: прямое соединение, WARP, промежуточный сервер или полный блокировка. По умолчанию применяются только добавленные вами правила, а добавленные вручную не будут удалены; перед сохранением можно просмотреть конфликты и протоколы, на которые не распространяются правила.'
+_TR_MSG['fa:routing_editor_explain']='مشخص کنید که یک نوع خاص از وب‌سایت باید از کدام مسیر استفاده کند: اتصال مستقیم، WARP، سرور محلی یا مسدودسازی کامل. به‌طور پیش‌فرض، تنها قوانینی که خودتان اضافه کرده‌اید اعمال می‌شوند؛ هیچ‌یک از قوانینی که به‌صورت دستی اضافه کرده‌اید، بازنویسی نخواهند شد. می‌توانید قبل از ذخیره، هرگونه تداخل و پروتکلی را که قبلاً پوشش داده نشده‌اند، پیش‌نمایش کنید.'
+_TR_MSG['zh-tw:routing_editor_explain']='把某類網站指定走哪條路：直連、WARP、落地機，或直接攔掉。預設只動自己加的規則，你手加的不會被清掉；儲存前能預覽衝突和沒覆蓋到的協議。'
+_TR_MSG['ja:routing_editor_explain']='特定の種類のウェブサイトを、どの経路（ダイレクト接続、WARP、ローカルサーバー経由、またはブロック）で通過させるかを指定します。デフォルトでは、自分で追加したルールのみが適用され、手動で追加したルールは削除されません。保存前に、競合するルールや適用対象外のプロトコルをプレビューできます。'
+_TR_MSG['zh:core_rollback_explain']='升级后不好用时，一键退回上一个版本（本机留了两代，不用联网）。退回后会钉住这个版本，不会又被自动升级回去；想恢复升级时清除钉版即可。'
+_TR_MSG['en:core_rollback_explain']='If an upgrade misbehaves, roll back to the previous version in one step (two generations are kept on this machine; no network needed). The rolled-back version is pinned so OTA will not upgrade it again; clear the pin when you want upgrades back.'
+_TR_MSG['ru:core_rollback_explain']='Если после обновления приложение работает некорректно, можно одним нажатием вернуться к предыдущей версии (на устройстве сохраняются две версии, подключение к Интернету не требуется). После возврата эта версия будет зафиксирована, и автоматическое обновление к ней больше не произойдет; чтобы возобновить обновление, достаточно отменить фиксацию версии.'
+_TR_MSG['fa:core_rollback_explain']='اگر پس از به‌روزرسانی اپلیکیشن به‌درستی کار نکرد، می‌توانید با یک کلیک به نسخه قبلی بازگردید (دستگاه دو نسخه آخر را نگه می‌دارد؛ نیازی به اتصال اینترنت نیست). پس از بازگشت، این نسخه پین می‌شود و به‌طور خودکار دوباره به‌روزرسانی نخواهد شد؛ برای از سرگیری به‌روزرسانی‌ها، کافی است نسخه را از پین خارج کنید.'
+_TR_MSG['zh-tw:core_rollback_explain']='升級後不好用時，一鍵退回上一個版本（本機留了兩代，不用聯網）。退回後會釘住這個版本，不會又被自動升級回去；想恢復升級時清除釘版即可。'
+_TR_MSG['ja:core_rollback_explain']='アップデート後に正常に動作しない場合は、ワンクリックで前のバージョンに戻せます（端末には2世代分のバージョンが保存されており、インターネット接続は不要です）。戻した後はそのバージョンが固定され、自動的に元のバージョンに更新されることはありません。アップデートを再開したい場合は、バージョンの固定を解除してください。'
+_TR_MSG['zh:cn_block_ss_weaker']='注意 Shadowsocks-2022 弱一档：放行名单在这个协议上做不到，推送、更新等域名走它时也可能被拦；其他协议不受影响。'
+_TR_MSG['en:cn_block_ss_weaker']='Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Other protocols are unaffected.'
+_TR_MSG['ru:cn_block_ss_weaker']='Обратите внимание: Shadowsocks-2022 имеет более низкий уровень безопасности: в этом протоколе невозможно создать список разрешенных адресов, и домены, используемые для push-уведомлений, обновлений и т. п., также могут быть заблокированы; другие протоколы не затронуты.'
+_TR_MSG['fa:cn_block_ss_weaker']='لطفاً توجه داشته باشید که Shadowsocks-2022 یک سطح امنیت کمتری دارد: لیست‌های سفید با این پروتکل قابل پیاده‌سازی نیستند و دامنه‌های مورد استفاده برای اعلان‌های پوش، به‌روزرسانی‌ها و اهداف مشابه نیز ممکن است هنگام استفاده از آن مسدود شوند؛ سایر پروتکل‌ها تحت تأثیر قرار نمی‌گیرند.'
+_TR_MSG['zh-tw:cn_block_ss_weaker']='注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。'
+_TR_MSG['ja:cn_block_ss_weaker']='注意：Shadowsocks-2022はセキュリティレベルが1段階低い：このプロトコルではホワイトリストの設定が不可能であり、プッシュ通知や更新などのドメインがこのプロトコルを経由する場合、ブロックされる可能性があります。他のプロトコルには影響ありません。'
 # FUSION-END
 # a21-N4 (audit-20261201): kill a C-1 fake core AND its children. The
 # fake core runs `-c 'sleep 120; :'`, which forks a `sleep 120` child

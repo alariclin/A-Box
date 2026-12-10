@@ -34,6 +34,10 @@
 ![更多协议](docs/showcase-more-protocols-zh.png)
 选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
+大陆黑名单（工具箱第 5 项）：
+
+![cn-block](docs/showcase-cn-block-zh.png)
+
 ## 这是什么
 
 A-Box 是一个单文件 Bash 脚本（`install.sh`，约 106,387 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
@@ -130,6 +134,10 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **WARP 与分流。** 一键把 Cloudflare WARP 作为原生 WireGuard 出站部署，带流媒体、CN 直连与全局三种预设，外加自定义域名分流规则和多主机 SOCKS5 出站。匿名 WARP 注册须显式启用：交互使用时先询问确认，自动化须设置 `ABOX_WARP_ENABLE=1`（已有持久化账号无需再次同意）。
 
+**大陆黑名单（可选，默认关闭）。** 手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新这几个必要域名已放行，不受影响。它覆盖全部协议（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 数据、每周更新；关掉后配置原样恢复。注意 Shadowsocks-2022 弱一档：放行名单在这个协议上做不到，推送、更新等域名走它时也可能被拦；其他协议不受影响。在工具箱第 5 项管理，或部署时回答询问。它与 CN 直连预设互斥。
+
+**分流编辑器、核心回退与脚本化部署。** 编辑器（工具箱第 5 项）把某类网站指定走哪条路——直连、WARP、落地机，或直接拦掉——规则带类型、可排序，保存前能预览冲突和没覆盖到的协议；预设只动自己加的规则。核心升级会在本机留两代旧版本，升级不好用时一键离线退回并钉版，不会又被自动升级回去（菜单 14，清除钉版后恢复）。自动化可用 `deploy`/`policy`/`upgrade` 加 JSON 清单：`--plan` 只读预览、`--apply` 幂等执行、`--json` 机器输出，退出码 0/2/3/4/5；密钥放单独的 0600 文件，绝不写进清单。
+
 **DNS 设置。** 自动实测优选会用真实查询分别测出最快的明文 DNS、DoT 与 DoH；另有自定义填写、Cloudflare / Quad9 预置、改动前的配置快照回滚，以及三模式设置（仅 IPv4 / 仅 IPv6 / 双栈）。DoT 经 systemd-resolved 生效；DoH 经本地 dnscrypt-proxy 转发。
 
 **Wallos。** 可选的自托管订阅管理器（Docker）。安装时选择访问方式：公网 HTTPS（Caddy 终结 Let's Encrypt 的 IP 证书，自动续期；失败时经你确认才回退到下一种方式）、仅本机 + SSH 隧道、用自己域名的 Cloudflare 隧道，或公网明文 HTTP 容灾。带状态页、数据库健康检查与 tar 备份。
@@ -158,6 +166,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | `sudo bash A-Box.sh --start` / `--stop` | 启动或停止受管服务 |
 | `sudo bash A-Box.sh --version` | 显示脚本构建标识 |
 | `sudo bash A-Box.sh --vless-enc enable|disable|status` | 管理 VLESS 原生加密（独立 opt-in 入站，仅 Xray 客户端） |
+| `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | 用 JSON 清单脚本化部署/策略/升级（密钥放单独 0600 文件） |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | 导出备份恢复密钥 |
 | `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 把旧格式备份转换为现行格式 |
 

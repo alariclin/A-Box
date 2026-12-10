@@ -39,6 +39,12 @@ apnic|CN|ipv4|59.192.0.0|4194304|20200101|allocated
 apnic|CN|ipv6|2400:3200::|32|20200101|allocated
 EOF_APNIC
 export ABOX_APNIC_FILE="$WORK/apnic-fake.txt"
+printf '17.0.0.0\t17.255.255.255\t714\tUS\tApple\n' > "$WORK/ip2asn-fake.tsv"
+export ABOX_IP2ASN_FILE="$WORK/ip2asn-fake.tsv"
+mkdir -p "$WORK/mm"
+printf 'geoname_id,country_iso_code\n1814991,CN\n' > "$WORK/mm/GeoLite2-Country-Locations-en.csv"
+printf 'network,geoname_id\n17.0.0.0/8,1814991\n43.0.0.0/8,1814991\n' > "$WORK/mm/GeoLite2-Country-Blocks-IPv4.csv"
+export ABOX_MAXMIND_CSV="$WORK/mm"
 
 # extract routing state functions from src/08
 python3 - "$REPO" "$WORK/routing.sh" <<'PY'
@@ -102,7 +108,7 @@ jq -e '.rules[0].domain_suffix | index("baidu.com")' "$WORK/cn-block/abox-cn.jso
 jq -e '.rules[0].domain | index("www.gstatic.com") != null' "$WORK/cn-block/abox-cn.json" >/dev/null \
   && ok derive-whitelist-in-set || bad derive-whitelist-in-set
 grep -q '^\[outbound_block_list\]' "$WORK/cn-block/ss-cn.acl" && grep -q '^||baidu.com' "$WORK/cn-block/ss-cn.acl" \
-  && grep -q '^1.2.3.0/24' "$WORK/cn-block/ss-cn.acl" && ok derive-ss-acl || bad derive-ss-acl
+  && grep -q '^59.192.0.0/10' "$WORK/cn-block/ss-cn.acl" && ok derive-ss-acl || bad derive-ss-acl
 [[ -f "$WORK/cn-block/abox-hktwmo.json" && -f "$WORK/cn-block/ss-cn-hktwmo.acl" && -f "$WORK/cn-block/full.txt" ]] \
   && ok derive-artifacts || bad derive-artifacts
 # derivation failure keeps old generation
@@ -457,10 +463,20 @@ ABOX_APNIC_FILE="$WORK/apnic.txt" cn_derive_artifacts >/dev/null 2>&1 \
   && ok ip-merge-artifacts || bad ip-merge-artifacts
 grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && ok ip-merge-ss-acl || bad ip-merge-ss-acl
 grep -q '^1.32.205.0/24' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-no-hk || ok ip-merge-no-hk
+grep -q '^43.0.0.0/8' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && ok fusion-c-geo-fill || bad fusion-c-geo-fill
+grep -q '^17.0.0.0/8' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad fusion-c-cloud-exempt || ok fusion-c-cloud-exempt
+grep -q '"mode": "fusion-c"' "$ABOX_CN_BLOCK_DIR/ip-merge-stats.json" && ok fusion-c-mode || bad fusion-c-mode
 cn_policy_set_bool ip_merge_apnic false
 cn_derive_artifacts
 grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-off-restores || ok ip-merge-off-restores
 
+# --- whitelist is ONE rule with a domain array (cold-start red line) ---
+printf '{"routing":{"rules":[]}}' > "$WORK/xray-wl.json"
+cn_policy_write true
+cn_inject_xray "$WORK/xray-wl.json" on
+_wl_rules=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))] | length' "$WORK/xray-wl.json")
+_wl_len=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))][0].domain | length' "$WORK/xray-wl.json")
+[[ "$_wl_rules" == '1' && "$_wl_len" -gt 198 ]] && ok whitelist-single-rule-array || bad "whitelist-single-rule-array rules=$_wl_rules len=$_wl_len"
 # --- y/n input cases (extract is_yes/is_no from install.sh) ---
 eval "$(sed -n '/^is_yes()/,/^is_no()/p' "$REPO/install.sh")"
 for _v in y Y yes YES Yes; do is_yes "$_v" && ok "is-yes-$_v" || bad "is-yes-$_v"; done

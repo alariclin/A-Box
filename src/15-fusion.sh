@@ -371,10 +371,52 @@ cn_derive_artifacts() {
         fi
         [[ -s "$_apnic" ]] || { rm -rf -- "$_stage"; return 1; }
     fi
+    # IP fusion C: MaxMind GeoLite2-Country CSV is downloaded at deploy
+    # time with the operator's own license key (never redistributed);
+    # without a key the derive degrades to Loyalsoldier+APNIC and the
+    # status line says so. ip2asn feeds the overseas-cloud exemption.
+    local _mm_csv="${ABOX_MAXMIND_CSV:-}" _ip2asn="${ABOX_IP2ASN_FILE:-}"
+    if cn_ip_merge_enabled; then
+        if [[ -z "$_mm_csv" ]]; then
+            local _mm_key="${MAXMIND_LICENSE_KEY:-}"
+            if [[ -z "$_mm_key" && -f "$ABOX_ENV" ]]; then
+                _mm_key=$(sed -n 's/^MAXMIND_LICENSE_KEY=//p' "$ABOX_ENV" | tail -n 1 | tr -d '"'"'"'')
+            fi
+            if [[ -n "$_mm_key" ]] && curl -fsSL --max-time 120 -o "$_stage/mm.zip" \
+                    "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country-CSV&license_key=$_mm_key&suffix=zip" 2>/dev/null; then
+                if python3 -I - "$_stage/mm.zip" "$_stage/mm" <<'PY_MM_UNZIP'
+import os, sys, zipfile
+os.makedirs(sys.argv[2], exist_ok=True)
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for name in z.namelist():
+        base = os.path.basename(name)
+        if base in ('GeoLite2-Country-Blocks-IPv4.csv',
+                    'GeoLite2-Country-Locations-en.csv'):
+            with open(os.path.join(sys.argv[2], base), 'wb') as fh:
+                fh.write(z.read(name))
+PY_MM_UNZIP
+                then _mm_csv="$_stage/mm"; fi
+                rm -f -- "$_stage/mm.zip"
+            fi
+        fi
+        if [[ -z "$_ip2asn" ]]; then
+            _ip2asn="$_stage/ip2asn-v4.tsv"
+            if ! curl -fsSL --max-time 60 'https://iptoasn.com/data/ip2asn-v4.tsv.gz' 2>/dev/null \
+                    | gzip -dc > "$_ip2asn" 2>/dev/null || [[ ! -s "$_ip2asn" ]]; then
+                if [[ -s "$_dir/ip2asn-v4.tsv" ]]; then
+                    cp -- "$_dir/ip2asn-v4.tsv" "$_ip2asn" || _ip2asn=''
+                else
+                    _ip2asn=''
+                fi
+            fi
+        fi
+    fi
     if ! python3 -I - "$_geo/geosite.dat" "$_geo/geoip.dat" "$_stage" \
-            "$ABOX_CN_PRIVATE_CIDRS" "$_apnic" <<'PY_CN_DERIVE'
+            "$ABOX_CN_PRIVATE_CIDRS" "$_apnic" "$_mm_csv" "$_ip2asn" <<'PY_CN_DERIVE'
 import ipaddress, json, os, re, sys
 geosite_path, geoip_path, stage, private, apnic_path = sys.argv[1:6]
+mm_csv = sys.argv[6] if len(sys.argv) > 6 else ''
+ip2asn_path = sys.argv[7] if len(sys.argv) > 7 else ''
 
 def varint(buf, pos):
     result = shift = 0
@@ -458,39 +500,122 @@ for entry in entries(geoip_path):
     if code:
         geoip[code.upper()] = nets
 cidrs = geoip.get('CN', [])
-apnic_cidrs = []
 if apnic_path:
+    # IP fusion C: registration (APNIC CN) + MaxMind geography fill,
+    # minus auto-exemptions (HK/MO/TW-registered and overseas-cloud ASN
+    # ranges inside the geography-only part). v6: registration only.
+    # Without MaxMind data: Loyalsoldier union APNIC (degraded mode).
+    def to_ranges(nets):
+        out = []
+        for n in nets:
+            net = ipaddress.ip_network(n)
+            out.append((int(net.network_address), int(net.broadcast_address)))
+        return out
+    def merge_ranges(ranges):
+        out = []
+        for a, b in sorted(ranges):
+            if out and a <= out[-1][1] + 1:
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        return out
+    def subtract_ranges(base, cut):
+        out = []
+        cut = merge_ranges(cut)
+        for a, b in merge_ranges(base):
+            cur = a
+            for ca, cb in cut:
+                if cb < cur or ca > b:
+                    continue
+                if ca > cur:
+                    out.append((cur, min(ca - 1, b)))
+                cur = max(cur, cb + 1)
+                if cur > b:
+                    break
+            if cur <= b:
+                out.append((cur, b))
+        return out
+    def ranges_to_cidrs(ranges, version=4):
+        out = []
+        cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+        for a, b in merge_ranges(ranges):
+            out += [str(n) for n in ipaddress.summarize_address_range(cls(a), cls(b))]
+        return out
+    reg_v4, reg_v6, hktwmo_reg = [], [], []
     with open(apnic_path, encoding='utf-8', errors='replace') as fh:
         for line in fh:
             parts = line.strip().split('|')
-            if len(parts) < 7 or parts[1] != 'CN' or parts[6] not in ('allocated', 'assigned'):
+            if len(parts) < 7 or parts[6] not in ('allocated', 'assigned'):
                 continue
-            if parts[2] == 'ipv4':
-                start = ipaddress.ip_address(parts[3])
-                count = int(parts[4])
-                apnic_cidrs += [str(n) for n in ipaddress.summarize_address_range(
-                    start, start + count - 1)]
-            elif parts[2] == 'ipv6':
-                apnic_cidrs.append(str(ipaddress.ip_network(
-                    (ipaddress.ip_address(parts[3]), int(parts[4])), strict=False)))
-    if not apnic_cidrs:
+            cc, typ = parts[1], parts[2]
+            if typ == 'ipv4' and cc in ('CN', 'HK', 'MO', 'TW'):
+                start = int(ipaddress.ip_address(parts[3]))
+                rng = (start, start + int(parts[4]) - 1)
+                (reg_v4 if cc == 'CN' else hktwmo_reg).append(rng)
+            elif typ == 'ipv6' and cc == 'CN':
+                net = ipaddress.ip_network(
+                    (ipaddress.ip_address(parts[3]), int(parts[4])), strict=False)
+                reg_v6.append((int(net.network_address), int(net.broadcast_address)))
+    if not reg_v4:
         sys.exit('cn derivation: APNIC merge produced no CN ranges')
-    merged = sorted(set(cidrs) | set(apnic_cidrs))
-    # Jump validation against the previous generation's stats.
+    loy_v4 = to_ranges([c for c in cidrs if ':' not in c])
+    geo_v4 = []
+    if mm_csv:
+        import csv
+        loc = {}
+        try:
+            with open(os.path.join(mm_csv, 'GeoLite2-Country-Locations-en.csv'),
+                      newline='', encoding='utf-8', errors='replace') as fh:
+                for row in csv.DictReader(fh):
+                    if row.get('country_iso_code') == 'CN':
+                        loc[row['geoname_id']] = True
+            with open(os.path.join(mm_csv, 'GeoLite2-Country-Blocks-IPv4.csv'),
+                      newline='', encoding='utf-8', errors='replace') as fh:
+                for row in csv.DictReader(fh):
+                    gid = row.get('geoname_id') or row.get('registered_country_geoname_id')
+                    if gid in loc and row.get('network'):
+                        geo_v4 += to_ranges([row['network']])
+        except Exception:
+            geo_v4 = []
+    if geo_v4:
+        mode = 'fusion-c'
+        overseas_asn = {714, 16509, 14618, 20473, 13335, 15169, 8075,
+                        20940, 54113}
+        cloud_ranges = []
+        if ip2asn_path and os.path.isfile(ip2asn_path):
+            with open(ip2asn_path, encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    f = line.rstrip('\n').split('\t')
+                    if len(f) >= 3 and f[2].isdigit() and int(f[2]) in overseas_asn:
+                        cloud_ranges.append((int(ipaddress.ip_address(f[0])),
+                                             int(ipaddress.ip_address(f[1]))))
+        geo_only = subtract_ranges(geo_v4, reg_v4)
+        exempt = []
+        for a, b in geo_only:
+            for ca, cb in merge_ranges(hktwmo_reg + cloud_ranges):
+                lo, hi = max(a, ca), min(b, cb)
+                if lo <= hi:
+                    exempt.append((lo, hi))
+        merged_v4_ranges = subtract_ranges(
+            merge_ranges(reg_v4 + geo_v4), exempt)
+    else:
+        mode = 'loyalsoldier+apnic'
+        merged_v4_ranges = merge_ranges(reg_v4 + loy_v4)
+    merged = ranges_to_cidrs(merged_v4_ranges) + ranges_to_cidrs(reg_v6, 6)
+    coverage = sum(b - a + 1 for a, b in merged_v4_ranges)
     stats_path = os.path.join(os.path.dirname(stage), 'cn-block', 'ip-merge-stats.json')
-    coverage = sum(ipaddress.ip_network(c).num_addresses
-                   for c in merged if ':' not in c)
     try:
         with open(stats_path) as fh:
             prev = json.load(fh).get('v4_coverage', 0)
     except Exception:
         prev = 0
-    if prev and abs(coverage - prev) / prev > 0.10:
+    # Coverage definition changed when collapsing landed; only compare
+    # like-for-like magnitudes (previous inflated sums exceed 400M).
+    if prev and prev < 400_000_000 and abs(coverage - prev) / prev > 0.10:
         sys.exit('cn derivation: merged coverage jump >10%%, keeping previous')
     with open(os.path.join(stage, 'ip-merge-stats.json'), 'w') as fh:
         json.dump({'v4_coverage': coverage, 'cidrs': len(merged),
-                   'apnic_cidrs': len(set(apnic_cidrs))}, fh)
-    # Self-built geoip.dat: every entry copied, CN replaced by merged.
+                   'mode': mode}, fh)
     def enc_varint(n):
         out = b''
         while True:
@@ -601,7 +726,7 @@ PY_CN_DERIVE
     chmod 755 "$_stage" || { rm -rf -- "$_stage"; return 1; }
     # Preserve cross-generation state the switch would otherwise delete.
     local _keep
-    for _keep in geoip-official.dat apnic-delegated.txt ip-merge-stats.json; do
+    for _keep in geoip-official.dat apnic-delegated.txt ip-merge-stats.json ip2asn-v4.tsv; do
         if [[ -f "$_dir/$_keep" && ! -f "$_stage/$_keep" ]]; then
             cp -- "$_dir/$_keep" "$_stage/$_keep" 2>/dev/null || true
         fi
@@ -915,6 +1040,7 @@ cn_packs_menu() {
             3) cn_pack_toggle hoyoverse || true ;;
             4) cn_pack_toggle geetest || true ;;
             5) cn_pack_toggle cnai || true ;;
+            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -934,9 +1060,10 @@ cn_block_menu() {
         msg "${CYAN}4.${NC} $(tr_msg cn_block_tier_toggle_item)"
         msg "${CYAN}5.${NC} $(tr_msg cn_block_hktwmo_toggle_item)"
         msg "${CYAN}6.${NC} $(tr_msg cn_block_ip_merge_toggle_item)"
+        msg "${CYAN}7.${NC} $(tr_msg cn_block_threat_intel_item)"
         msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
         local _choice
-        read -r -p "$(tr_msg select_prompt) [0-6]: " _choice || return 0
+        read -r -p "$(tr_msg select_prompt) [0-7]: " _choice || return 0
         _choice=$(normalize_fa_ar_digits "${_choice:-}")
         case "$_choice" in
             1) cn_block_enable || true; pause_return ;;
@@ -945,6 +1072,7 @@ cn_block_menu() {
             4) cn_whitelist_tier_cycle || true; pause_return ;;
             5) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
             6) if cn_block_enabled; then cn_policy_toggle ip_merge_apnic >/dev/null && cn_derive_artifacts && cn_block_sync_live && cn_restart_affected || true; else cn_policy_toggle ip_merge_apnic >/dev/null || true; fi; pause_return ;;
+            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1202,6 +1330,7 @@ routing_editor_menu() {
                 fi
                 pause_return ;;
             p|P) pause_return ;;
+            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1409,6 +1538,7 @@ core_rollback_menu() {
                 local _c
                 for _c in xray sing-box hysteria shadowsocks; do core_pin_clear "$_c"; done
                 msg "${GREEN}$(tr_msg core_pin_cleared)${NC}"; pause_return ;;
+            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -2096,22 +2226,22 @@ _TR_MSG['ja:cn_block_packs_title']='オプションのホワイトリストパ�
 _TR_MSG['ja:cn_block_packs_explain']='必要に応じて有効にしてください：カスペルスキーのアップデート、レノボ、HoYoverseのゲーム、Geetestのキャプチャ、中国本土のAI。有効化されたパックのドメインは、中国本土のIPアドレスにアクセスする場合があります。'
 _TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
 _TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
-_TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单合并 APNIC 大陆注册段（默认关）'
-_TR_MSG['en:cn_block_ip_merge_toggle_item']='Toggle merging APNIC mainland-registered IP ranges into the IP blacklist (off by default)'
-_TR_MSG['zh-tw:cn_block_ip_merge_toggle_item']='開關 IP 名單合併 APNIC 大陸註冊段（預設關）'
+_TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单融合（APNIC 注册 + 地理补漏，默认开）'
+_TR_MSG['en:cn_block_ip_merge_toggle_item']='Toggle IP list fusion (APNIC registration + geography fill, on by default)'
+_TR_MSG['zh-tw:cn_block_ip_merge_toggle_item']='開關 IP 名單融合（APNIC 註冊 + 地理補漏，預設開）'
 _TR_MSG['zh:cn_block_ip_merge_state_on']='IP 名单：Loyalsoldier + APNIC 大陆注册段合并'
 _TR_MSG['en:cn_block_ip_merge_state_on']='IP list: Loyalsoldier + APNIC mainland-registered ranges merged'
 _TR_MSG['zh-tw:cn_block_ip_merge_state_on']='IP 名單：Loyalsoldier + APNIC 大陸註冊段合併'
 _TR_MSG['zh:cn_block_ip_merge_state_off']='IP 名单：仅 Loyalsoldier（默认）'
 _TR_MSG['en:cn_block_ip_merge_state_off']='IP list: Loyalsoldier only (default)'
 _TR_MSG['zh-tw:cn_block_ip_merge_state_off']='IP 名單：僅 Loyalsoldier（預設）'
-_TR_MSG['ru:cn_block_ip_merge_toggle_item']='Включить/выключить добавление диапазонов IP-адресов, зарегистрированных APNIC на материковой части, в черный список IP-адресов (по умолчанию выключено)'
+_TR_MSG['ru:cn_block_ip_merge_toggle_item']='Включить/выключить объединение списков IP-адресов (регистрация в APNIC + географическое заполнение, включено по умолчанию)'
 _TR_MSG['ru:cn_block_ip_merge_state_on']='Список IP-адресов: объединены диапазоны Loyalsoldier и зарегистрированные APNIC на материковой части'
 _TR_MSG['ru:cn_block_ip_merge_state_off']='Список IP-адресов: только Loyalsoldier (по умолчанию)'
-_TR_MSG['fa:cn_block_ip_merge_toggle_item']='فعال‌سازی ادغام محدوده‌های IP ثبت‌شده در سرزمین اصلی در APNIC به لیست سیاه IP (به‌طور پیش‌فرض غیرفعال است)'
+_TR_MSG['fa:cn_block_ip_merge_toggle_item']='فعال‌سازی ادغام لیست IP (ثبت‌نام APNIC + تکمیل جغرافیایی، به‌صورت پیش‌فرض فعال است)'
 _TR_MSG['fa:cn_block_ip_merge_state_on']='فهرست IP: Loyalsoldier + محدوده‌های ثبت‌شده در سرزمین اصلی APNIC ادغام شدند'
 _TR_MSG['fa:cn_block_ip_merge_state_off']='فهرست IP: فقط Loyalsoldier (پیش‌فرض)'
-_TR_MSG['ja:cn_block_ip_merge_toggle_item']='APNICの本土登録IP範囲をIPブラックリストに統合する機能を有効／無効にする（デフォルトでは無効）'
+_TR_MSG['ja:cn_block_ip_merge_toggle_item']='IPリストの統合を切り替える（APNIC登録＋地理情報の補完、デフォルトでオン）'
 _TR_MSG['ja:cn_block_ip_merge_state_on']='IPリスト：Loyalsoldier および APNIC の中国本土登録範囲を統合'
 _TR_MSG['ja:cn_block_ip_merge_state_off']='IPリスト：Loyalsoldierのみ（デフォルト）'
 _TR_MSG['zh:cn_block_tier_toggle_item']='切换白名单档位（必需档/大全档/关闭预置）'
@@ -2138,6 +2268,12 @@ _TR_MSG['ja:cn_block_tier_toggle_item']='サイクルホワイトリストのレ
 _TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメインを通過させ、リスクが最小限）'
 _TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋オプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
 _TR_MSG['ja:cn_block_tier_state_off']='ホワイトリストのレベル：プリセットオフ（すべてを厳格にブロック。接続チェック、プッシュ通知、システムアップデートが正常に動作しない場合があります）'
+_TR_MSG['zh:cn_block_threat_intel_item']='威胁情报拦截（后续功能，尚未开放，默认关）'
+_TR_MSG['en:cn_block_threat_intel_item']='Threat-intelligence blocking (coming later, not available yet, off by default)'
+_TR_MSG['zh-tw:cn_block_threat_intel_item']='威脅情報攔截（後續功能，尚未開放，預設關）'
+_TR_MSG['ru:cn_block_threat_intel_item']='Блокировка на основе аналитики угроз (будет доступна позже, пока недоступна, по умолчанию отключена)'
+_TR_MSG['fa:cn_block_threat_intel_item']='مسدودسازی اطلاعات تهدید (در آینده عرضه می‌شود، فعلاً در دسترس نیست، به‌صورت پیش‌فرض غیرفعال است)'
+_TR_MSG['ja:cn_block_threat_intel_item']='脅威インテリジェンスによるブロック機能（今後実装予定、現在は利用不可、デフォルトでは無効）'
 _TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
 _TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'
 _TR_MSG['zh-tw:cn_block_unmanaged_acl']='偵測到 Hysteria 2 或 Shadowsocks-2022 設定裡已有手工 ACL，未開啟大陸黑名單，以免覆蓋你的規則；請先移除手工 ACL 再開啟。'

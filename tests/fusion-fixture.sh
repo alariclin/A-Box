@@ -477,6 +477,12 @@ cn_inject_xray "$WORK/xray-wl.json" on
 _wl_rules=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))] | length' "$WORK/xray-wl.json")
 _wl_len=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))][0].domain | length' "$WORK/xray-wl.json")
 [[ "$_wl_rules" == '1' && "$_wl_len" -gt 198 ]] && ok whitelist-single-rule-array || bad "whitelist-single-rule-array rules=$_wl_rules len=$_wl_len"
+# --- fail2ban hardening ---
+grep -q 'bantime.factor = 1' "$REPO/install.sh" && ok f2b-factor1 || bad f2b-factor1
+grep -q 'bantime.factor = 2' "$REPO/install.sh" && bad f2b-no-factor2 || ok f2b-no-factor2
+grep -q '\[sshd\]' "$REPO/install.sh" && grep -q 'maxretry = 5' "$REPO/install.sh" && grep -q 'bantime.maxtime = 604800' "$REPO/install.sh" && ok f2b-sshd-jail || bad f2b-sshd-jail
+grep -q 'nftables\[type=multiport' "$REPO/install.sh" && ok f2b-nftables-first || bad f2b-nftables-first
+grep -q 'SSH_CLIENT' "$REPO/install.sh" && ok f2b-ignoreip-source || bad f2b-ignoreip-source
 # --- y/n input cases (extract is_yes/is_no from install.sh) ---
 eval "$(sed -n '/^is_yes()/,/^is_no()/p' "$REPO/install.sh")"
 for _v in y Y yes YES Yes; do is_yes "$_v" && ok "is-yes-$_v" || bad "is-yes-$_v"; done

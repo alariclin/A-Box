@@ -3725,6 +3725,9 @@ backend = polling
 maxretry = 10
 findtime = 600
 bantime = 86400
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
 action = ${action}
 EOF_WF2B_JAIL
     if ! validate_fail2ban_config >/dev/null 2>&1; then
@@ -10287,6 +10290,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 IP whitelist"
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -10303,6 +10307,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP (SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -10319,6 +10324,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید آی‌پی SS-2022"
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -10335,6 +10341,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 訪問白名單"
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -10351,6 +10358,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 IPホワイトリスト"
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -10367,10 +10375,11 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 访问白名单"
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
     esac
     local bench_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-17]: ' ;; ru) select_prompt='Выберите [0–17]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-17]: ' ;; zh-tw) select_prompt='請選擇 [0-17]：' ;; *) select_prompt='请选择 [0-17]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-18]: ' ;; ru) select_prompt='Выберите [0–18]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-18]: ' ;; zh-tw) select_prompt='請選擇 [0-18]：' ;; *) select_prompt='请选择 [0-18]：' ;; esac
     read -r -p "$select_prompt" bench_choice || return 0
     bench_choice=$(normalize_fa_ar_digits "${bench_choice:-}")
     case "$bench_choice" in
@@ -10391,6 +10400,7 @@ vps_benchmark_menu() {
         15) wallos_menu ;;
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
+        18) ssh_key_only_guide; pause_return ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
         # falling into `*)` as "invalid input".

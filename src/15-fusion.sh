@@ -1937,7 +1937,83 @@ fusion_cli() {
         upgrade) fusion_cli_apply_upgrade "$_manifest" ;;
     esac
 }
+
+# SSH key-only hardening guide: verify a working key login exists
+# before disabling password auth; never lock the operator out.
+ssh_key_only_guide() {
+    msg "$(tr_msg ssh_key_only_explain)"
+    local _ak='' _u _home
+    for _u in "${SUDO_USER:-}" root; do
+        [[ -n "$_u" ]] || continue
+        _home=$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)
+        if [[ -n "$_home" && -s "$_home/.ssh/authorized_keys" ]]; then
+            _ak="$_home/.ssh/authorized_keys"; break
+        fi
+    done
+    if [[ -z "$_ak" ]] || ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+        msg "${RED}$(tr_msg ssh_key_only_no_key)${NC}"
+        return 1
+    fi
+    msg "$(tr_msg ssh_key_only_key_found)"
+    confirm_yes_no "$(tr_msg ssh_key_only_confirm)" || return 0
+    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
+    install -d -m 755 /etc/ssh/sshd_config.d || return 1
+    printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" || return 1
+    chmod 644 "$_drop" || return 1
+    if ! sshd -t 2>/dev/null; then
+        rm -f -- "$_drop"
+        msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
+        return 1
+    fi
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
+        || service ssh reload 2>/dev/null || true
+    msg "${GREEN}$(tr_msg ssh_key_only_done)${NC}"
+}
+
 # Fusion i18n (six languages, protocol names untranslated)
+_TR_MSG['zh:ssh_key_only_item']='SSH 只用密钥登录（关密码）'
+_TR_MSG['en:ssh_key_only_item']='SSH key-only login (disable password)'
+_TR_MSG['zh-tw:ssh_key_only_item']='SSH 只用金鑰登入（關密碼）'
+_TR_MSG['zh:ssh_key_only_explain']='关掉 SSH 密码登录后，只有密钥能登，别人猜密码也进不来。关之前先确认你的密钥能正常登录，并保持当前连接不要断开。'
+_TR_MSG['en:ssh_key_only_explain']='With SSH password login off, only your key can log in and password guessing is useless. First make sure your key login works, and keep this session open.'
+_TR_MSG['zh-tw:ssh_key_only_explain']='關掉 SSH 密碼登入後，只有金鑰能登，別人猜密碼也進不來。關之前先確認你的金鑰能正常登入，並保持目前連線不要斷開。'
+_TR_MSG['zh:ssh_key_only_no_key']='没找到可用的 SSH 公钥，已取消，没有改任何设置。先把公钥加到 authorized_keys 并测试能登录，再来关密码。'
+_TR_MSG['en:ssh_key_only_no_key']='No usable SSH public key found; cancelled, nothing was changed. Add your public key to authorized_keys, test key login, then disable passwords.'
+_TR_MSG['zh-tw:ssh_key_only_no_key']='沒找到可用的 SSH 公鑰，已取消，沒有改任何設定。先把公鑰加到 authorized_keys 並測試能登入，再來關密碼。'
+_TR_MSG['zh:ssh_key_only_key_found']='已找到公钥。请先在新窗口用密钥登录一次确认能进，再继续。'
+_TR_MSG['en:ssh_key_only_key_found']='Public key found. Please confirm key login works in a new window before continuing.'
+_TR_MSG['zh-tw:ssh_key_only_key_found']='已找到公鑰。請先在新視窗用金鑰登入一次確認能進，再繼續。'
+_TR_MSG['zh:ssh_key_only_confirm']='确认密钥能登录并关闭 SSH 密码登录？[y/n] （直接回车=否）：'
+_TR_MSG['en:ssh_key_only_confirm']='Confirm key login works and disable SSH password login? [y/n] (Enter = No): '
+_TR_MSG['zh-tw:ssh_key_only_confirm']='確認金鑰能登入並關閉 SSH 密碼登入？[y/n] （直接回車=否）：'
+_TR_MSG['zh:ssh_key_only_failed']='SSH 配置校验失败，已撤销，没有改动生效。'
+_TR_MSG['en:ssh_key_only_failed']='SSH config validation failed; rolled back, nothing took effect.'
+_TR_MSG['zh-tw:ssh_key_only_failed']='SSH 設定校驗失敗，已撤銷，沒有改動生效。'
+_TR_MSG['zh:ssh_key_only_done']='已关闭 SSH 密码登录，只保留密钥登录。当前连接不受影响。'
+_TR_MSG['en:ssh_key_only_done']='SSH password login is off; key login only. This session is unaffected.'
+_TR_MSG['zh-tw:ssh_key_only_done']='已關閉 SSH 密碼登入，只保留金鑰登入。目前連線不受影響。'
+_TR_MSG['ru:ssh_key_only_item']='Вход только с помощью SSH-ключа (отключение пароля)'
+_TR_MSG['ru:ssh_key_only_explain']='Если вход по паролю через SSH отключен, войти в систему можно только с помощью ключа, и подбор пароля бесполезен. Сначала убедитесь, что вход с помощью ключа работает, и оставьте этот сеанс открытым.'
+_TR_MSG['ru:ssh_key_only_no_key']='Не найден подходящий открытый ключ SSH; операция отменена, изменения не внесены. Добавьте свой открытый ключ в файл `authorized_keys`, проверьте вход с помощью ключа, а затем отключите пароли.'
+_TR_MSG['ru:ssh_key_only_key_found']='Общедоступный ключ найден. Перед тем как продолжить, пожалуйста, убедитесь, что вход с помощью ключа работает в новом окне.'
+_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [да/нет] (Enter = «Нет»): '
+_TR_MSG['ru:ssh_key_only_failed']='Проверка конфигурации SSH завершилась неудачно; изменения отменены, ничего не вступило в силу.'
+_TR_MSG['ru:ssh_key_only_done']='Вход по паролю через SSH отключен; возможен только вход с помощью ключа. Это не затрагивает данный сеанс.'
+_TR_MSG['fa:ssh_key_only_item']='ورود تنها با کلید SSH (غیرفعال کردن رمز عبور)'
+_TR_MSG['fa:ssh_key_only_explain']='با غیرفعال کردن ورود با رمز عبور SSH، تنها کلید شما می‌تواند وارد شود و حدس زدن رمز عبور بی‌فایده است. ابتدا مطمئن شوید ورود با کلیدتان کار می‌کند و این جلسه را باز نگه دارید.'
+_TR_MSG['fa:ssh_key_only_no_key']='هیچ کلید عمومی SSH قابل استفاده‌ای یافت نشد؛ لغو شد، هیچ تغییری اعمال نشد. کلید عمومی خود را به فایل authorized_keys اضافه کنید، ورود با کلید را آزمایش کنید، سپس رمزهای عبور را غیرفعال کنید.'
+_TR_MSG['fa:ssh_key_only_key_found']='کلید عمومی یافت شد. لطفاً قبل از ادامه، تأیید کنید که ورود با کلید در پنجره‌ای جدید کار می‌کند.'
+_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [b/n] (Enter = خیر): '
+_TR_MSG['fa:ssh_key_only_failed']='اعتبارسنجی پیکربندی SSH ناموفق بود؛ بازگشت به حالت اولیه، هیچ تغییری اعمال نشد.'
+_TR_MSG['fa:ssh_key_only_done']='ورود با رمز عبور SSH غیرفعال است؛ فقط ورود با کلید مجاز است. این جلسه تحت تأثیر قرار نمی‌گیرد.'
+_TR_MSG['ja:ssh_key_only_item']='SSHキーのみによるログイン（パスワードを無効化）'
+_TR_MSG['ja:ssh_key_only_explain']='SSHのパスワードログインを無効にすると、自分の鍵でのみログインできるようになり、パスワードの推測は無意味になります。まず、鍵によるログインが正常に機能することを確認し、このセッションを開いたままにしておいてください。'
+_TR_MSG['ja:ssh_key_only_no_key']='使用可能なSSH公開鍵が見つかりませんでした。処理は中止され、変更は一切行われませんでした。公開鍵を`authorized_keys`に追加し、鍵によるログインをテストしてから、パスワード認証を無効にしてください。'
+_TR_MSG['ja:ssh_key_only_key_found']='公開鍵が見つかりました。続行する前に、新しいウィンドウで鍵によるログインが正常に機能するかご確認ください。'
+_TR_MSG['ja:ssh_key_only_confirm']='キーベースのログインが機能することを確認し、SSHのパスワードログインを無効にしますか？ [y/n] (Enter = いいえ): '
+_TR_MSG['ja:ssh_key_only_failed']='SSHの設定検証に失敗しました。ロールバックされたため、変更は一切反映されませんでした。'
+_TR_MSG['ja:ssh_key_only_done']='SSHのパスワードログインは無効になっており、鍵によるログインのみ可能です。このセッションには影響ありません。'
 _TR_MSG['zh:cn_block_title']='大陆黑名单（全协议）'
 _TR_MSG['en:cn_block_title']='Mainland blacklist (all protocols)'
 _TR_MSG['ru:cn_block_title']='Блокировка материкового Китая (все протоколы)'

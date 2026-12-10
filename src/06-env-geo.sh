@@ -1002,7 +1002,7 @@ EOF_F2B_FILTER
         f2b_ver=$(fail2ban-client --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
         if [[ -n "$f2b_ver" ]] && awk -v v="$f2b_ver" 'BEGIN { split(v, a, "."); exit !(a[1] > 0 || (a[1] == 0 && a[2] >= 11)) }'; then
             f2b_inc='bantime.increment = true
-bantime.factor = 2
+bantime.factor = 1
 bantime.maxtime = 86400'
         fi
         tcp_ports="${tcp_ports%,}"; udp_ports="${udp_ports%,}"
@@ -1022,7 +1022,14 @@ bantime.maxtime = 86400'
                     f2b_action='firewallcmd-multiport'
                     ;;
                 ufw) f2b_action='ufw' ;;
-                iptables) f2b_action='iptables-multiport' ;;
+                iptables)
+                    # nftables first when available, iptables fallback.
+                    if command -v nft >/dev/null 2>&1 && [[ -r /etc/fail2ban/action.d/nftables.conf ]]; then
+                        f2b_action='nftables'
+                    else
+                        f2b_action='iptables-multiport'
+                    fi
+                    ;;
                 *) _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tprintf ad_backend_unsupported "$f2b_backend")" ;;
             esac
             [[ -r "/etc/fail2ban/action.d/${f2b_action}.conf" ]] || {
@@ -1064,7 +1071,11 @@ EOF_F2B_DEFAULT
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_tcp_action="ufw[name=${tcp_jail}]"
                 else
-                    f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_tcp_action="nftables[type=multiport, name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    else
+                        f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    fi
                 fi
                 cat >> "$jail_tmp" <<EOF_F2B_TCP || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
 [${tcp_jail}]
@@ -1096,7 +1107,11 @@ EOF_F2B_TCP
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_udp_action="ufw[name=${udp_jail}]"
                 else
-                    f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_udp_action="nftables[type=multiport, name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    else
+                        f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    fi
                 fi
                 # S44 (GPT-19 + argon P1-5): the UDP jail reads xray-error.log
                 # too -- Xray SS/SOCKS dual-stack ports land here, but Xray UDP
@@ -1120,6 +1135,39 @@ ${f2b_inc}
 action = ${f2b_udp_action}
 EOF_F2B_UDP
             done
+        fi
+        # Explicit sshd jail: 5 tries / 10 min -> 1 h ban, doubling to
+        # a 1-week cap; port from the live SSH listener; the current
+        # SSH source IP is whitelisted so the operator cannot lock
+        # themselves out.
+        if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
+            local _ssh_ports='' _ssh_ignore='127.0.0.1/8 ::1' _ssh_action=''
+            _ssh_ports=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports='22'
+            if [[ -n "${SSH_CLIENT:-}" ]]; then
+                local _src_ip="${SSH_CLIENT%% *}"
+                [[ "$_src_ip" =~ ^[0-9a-fA-F.:]+$ ]] && _ssh_ignore="$_ssh_ignore $_src_ip"
+            fi
+            case "$f2b_action" in
+                ufw) _ssh_action='ufw[name=sshd]' ;;
+                nftables) _ssh_action="nftables[type=multiport, name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+                *) _ssh_action="${f2b_action}[name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+            esac
+            cat >> "$jail_tmp" <<EOF_F2B_SSHD || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
+[sshd]
+enabled = true
+ignoreip = ${_ssh_ignore}
+port = ${_ssh_ports}
+filter = sshd
+maxretry = 5
+findtime = 600
+bantime = 3600
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
+action = ${_ssh_action}
+EOF_F2B_SSHD
         fi
         if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
             chmod 644 "$jail_tmp" || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg ad_jail_chmod)"; }

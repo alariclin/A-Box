@@ -32963,7 +32963,7 @@ EOF_F2B_FILTER
         f2b_ver=$(fail2ban-client --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
         if [[ -n "$f2b_ver" ]] && awk -v v="$f2b_ver" 'BEGIN { split(v, a, "."); exit !(a[1] > 0 || (a[1] == 0 && a[2] >= 11)) }'; then
             f2b_inc='bantime.increment = true
-bantime.factor = 2
+bantime.factor = 1
 bantime.maxtime = 86400'
         fi
         tcp_ports="${tcp_ports%,}"; udp_ports="${udp_ports%,}"
@@ -32983,7 +32983,14 @@ bantime.maxtime = 86400'
                     f2b_action='firewallcmd-multiport'
                     ;;
                 ufw) f2b_action='ufw' ;;
-                iptables) f2b_action='iptables-multiport' ;;
+                iptables)
+                    # nftables first when available, iptables fallback.
+                    if command -v nft >/dev/null 2>&1 && [[ -r /etc/fail2ban/action.d/nftables.conf ]]; then
+                        f2b_action='nftables'
+                    else
+                        f2b_action='iptables-multiport'
+                    fi
+                    ;;
                 *) _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tprintf ad_backend_unsupported "$f2b_backend")" ;;
             esac
             [[ -r "/etc/fail2ban/action.d/${f2b_action}.conf" ]] || {
@@ -33025,7 +33032,11 @@ EOF_F2B_DEFAULT
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_tcp_action="ufw[name=${tcp_jail}]"
                 else
-                    f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_tcp_action="nftables[type=multiport, name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    else
+                        f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    fi
                 fi
                 cat >> "$jail_tmp" <<EOF_F2B_TCP || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
 [${tcp_jail}]
@@ -33057,7 +33068,11 @@ EOF_F2B_TCP
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_udp_action="ufw[name=${udp_jail}]"
                 else
-                    f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_udp_action="nftables[type=multiport, name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    else
+                        f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    fi
                 fi
                 # S44 (GPT-19 + argon P1-5): the UDP jail reads xray-error.log
                 # too -- Xray SS/SOCKS dual-stack ports land here, but Xray UDP
@@ -33081,6 +33096,39 @@ ${f2b_inc}
 action = ${f2b_udp_action}
 EOF_F2B_UDP
             done
+        fi
+        # Explicit sshd jail: 5 tries / 10 min -> 1 h ban, doubling to
+        # a 1-week cap; port from the live SSH listener; the current
+        # SSH source IP is whitelisted so the operator cannot lock
+        # themselves out.
+        if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
+            local _ssh_ports='' _ssh_ignore='127.0.0.1/8 ::1' _ssh_action=''
+            _ssh_ports=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports='22'
+            if [[ -n "${SSH_CLIENT:-}" ]]; then
+                local _src_ip="${SSH_CLIENT%% *}"
+                [[ "$_src_ip" =~ ^[0-9a-fA-F.:]+$ ]] && _ssh_ignore="$_ssh_ignore $_src_ip"
+            fi
+            case "$f2b_action" in
+                ufw) _ssh_action='ufw[name=sshd]' ;;
+                nftables) _ssh_action="nftables[type=multiport, name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+                *) _ssh_action="${f2b_action}[name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+            esac
+            cat >> "$jail_tmp" <<EOF_F2B_SSHD || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
+[sshd]
+enabled = true
+ignoreip = ${_ssh_ignore}
+port = ${_ssh_ports}
+filter = sshd
+maxretry = 5
+findtime = 600
+bantime = 3600
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
+action = ${_ssh_action}
+EOF_F2B_SSHD
         fi
         if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
             chmod 644 "$jail_tmp" || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg ad_jail_chmod)"; }
@@ -86623,6 +86671,9 @@ backend = polling
 maxretry = 10
 findtime = 600
 bantime = 86400
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
 action = ${action}
 EOF_WF2B_JAIL
     if ! validate_fail2ban_config >/dev/null 2>&1; then
@@ -93185,6 +93236,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 IP whitelist"
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -93201,6 +93253,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP (SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -93217,6 +93270,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید آی‌پی SS-2022"
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -93233,6 +93287,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 訪問白名單"
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -93249,6 +93304,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 IPホワイトリスト"
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -93265,10 +93321,11 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 访问白名单"
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
     esac
     local bench_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-17]: ' ;; ru) select_prompt='Выберите [0–17]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-17]: ' ;; zh-tw) select_prompt='請選擇 [0-17]：' ;; *) select_prompt='请选择 [0-17]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-18]: ' ;; ru) select_prompt='Выберите [0–18]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-18]: ' ;; zh-tw) select_prompt='請選擇 [0-18]：' ;; *) select_prompt='请选择 [0-18]：' ;; esac
     read -r -p "$select_prompt" bench_choice || return 0
     bench_choice=$(normalize_fa_ar_digits "${bench_choice:-}")
     case "$bench_choice" in
@@ -93289,6 +93346,7 @@ vps_benchmark_menu() {
         15) wallos_menu ;;
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
+        18) ssh_key_only_guide; pause_return ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
         # falling into `*)` as "invalid input".
@@ -102101,7 +102159,83 @@ fusion_cli() {
         upgrade) fusion_cli_apply_upgrade "$_manifest" ;;
     esac
 }
+
+# SSH key-only hardening guide: verify a working key login exists
+# before disabling password auth; never lock the operator out.
+ssh_key_only_guide() {
+    msg "$(tr_msg ssh_key_only_explain)"
+    local _ak='' _u _home
+    for _u in "${SUDO_USER:-}" root; do
+        [[ -n "$_u" ]] || continue
+        _home=$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)
+        if [[ -n "$_home" && -s "$_home/.ssh/authorized_keys" ]]; then
+            _ak="$_home/.ssh/authorized_keys"; break
+        fi
+    done
+    if [[ -z "$_ak" ]] || ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+        msg "${RED}$(tr_msg ssh_key_only_no_key)${NC}"
+        return 1
+    fi
+    msg "$(tr_msg ssh_key_only_key_found)"
+    confirm_yes_no "$(tr_msg ssh_key_only_confirm)" || return 0
+    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
+    install -d -m 755 /etc/ssh/sshd_config.d || return 1
+    printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" || return 1
+    chmod 644 "$_drop" || return 1
+    if ! sshd -t 2>/dev/null; then
+        rm -f -- "$_drop"
+        msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
+        return 1
+    fi
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
+        || service ssh reload 2>/dev/null || true
+    msg "${GREEN}$(tr_msg ssh_key_only_done)${NC}"
+}
+
 # Fusion i18n (six languages, protocol names untranslated)
+_TR_MSG['zh:ssh_key_only_item']='SSH 只用密钥登录（关密码）'
+_TR_MSG['en:ssh_key_only_item']='SSH key-only login (disable password)'
+_TR_MSG['zh-tw:ssh_key_only_item']='SSH 只用金鑰登入（關密碼）'
+_TR_MSG['zh:ssh_key_only_explain']='关掉 SSH 密码登录后，只有密钥能登，别人猜密码也进不来。关之前先确认你的密钥能正常登录，并保持当前连接不要断开。'
+_TR_MSG['en:ssh_key_only_explain']='With SSH password login off, only your key can log in and password guessing is useless. First make sure your key login works, and keep this session open.'
+_TR_MSG['zh-tw:ssh_key_only_explain']='關掉 SSH 密碼登入後，只有金鑰能登，別人猜密碼也進不來。關之前先確認你的金鑰能正常登入，並保持目前連線不要斷開。'
+_TR_MSG['zh:ssh_key_only_no_key']='没找到可用的 SSH 公钥，已取消，没有改任何设置。先把公钥加到 authorized_keys 并测试能登录，再来关密码。'
+_TR_MSG['en:ssh_key_only_no_key']='No usable SSH public key found; cancelled, nothing was changed. Add your public key to authorized_keys, test key login, then disable passwords.'
+_TR_MSG['zh-tw:ssh_key_only_no_key']='沒找到可用的 SSH 公鑰，已取消，沒有改任何設定。先把公鑰加到 authorized_keys 並測試能登入，再來關密碼。'
+_TR_MSG['zh:ssh_key_only_key_found']='已找到公钥。请先在新窗口用密钥登录一次确认能进，再继续。'
+_TR_MSG['en:ssh_key_only_key_found']='Public key found. Please confirm key login works in a new window before continuing.'
+_TR_MSG['zh-tw:ssh_key_only_key_found']='已找到公鑰。請先在新視窗用金鑰登入一次確認能進，再繼續。'
+_TR_MSG['zh:ssh_key_only_confirm']='确认密钥能登录并关闭 SSH 密码登录？[y/n] （直接回车=否）：'
+_TR_MSG['en:ssh_key_only_confirm']='Confirm key login works and disable SSH password login? [y/n] (Enter = No): '
+_TR_MSG['zh-tw:ssh_key_only_confirm']='確認金鑰能登入並關閉 SSH 密碼登入？[y/n] （直接回車=否）：'
+_TR_MSG['zh:ssh_key_only_failed']='SSH 配置校验失败，已撤销，没有改动生效。'
+_TR_MSG['en:ssh_key_only_failed']='SSH config validation failed; rolled back, nothing took effect.'
+_TR_MSG['zh-tw:ssh_key_only_failed']='SSH 設定校驗失敗，已撤銷，沒有改動生效。'
+_TR_MSG['zh:ssh_key_only_done']='已关闭 SSH 密码登录，只保留密钥登录。当前连接不受影响。'
+_TR_MSG['en:ssh_key_only_done']='SSH password login is off; key login only. This session is unaffected.'
+_TR_MSG['zh-tw:ssh_key_only_done']='已關閉 SSH 密碼登入，只保留金鑰登入。目前連線不受影響。'
+_TR_MSG['ru:ssh_key_only_item']='Вход только с помощью SSH-ключа (отключение пароля)'
+_TR_MSG['ru:ssh_key_only_explain']='Если вход по паролю через SSH отключен, войти в систему можно только с помощью ключа, и подбор пароля бесполезен. Сначала убедитесь, что вход с помощью ключа работает, и оставьте этот сеанс открытым.'
+_TR_MSG['ru:ssh_key_only_no_key']='Не найден подходящий открытый ключ SSH; операция отменена, изменения не внесены. Добавьте свой открытый ключ в файл `authorized_keys`, проверьте вход с помощью ключа, а затем отключите пароли.'
+_TR_MSG['ru:ssh_key_only_key_found']='Общедоступный ключ найден. Перед тем как продолжить, пожалуйста, убедитесь, что вход с помощью ключа работает в новом окне.'
+_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [да/нет] (Enter = «Нет»): '
+_TR_MSG['ru:ssh_key_only_failed']='Проверка конфигурации SSH завершилась неудачно; изменения отменены, ничего не вступило в силу.'
+_TR_MSG['ru:ssh_key_only_done']='Вход по паролю через SSH отключен; возможен только вход с помощью ключа. Это не затрагивает данный сеанс.'
+_TR_MSG['fa:ssh_key_only_item']='ورود تنها با کلید SSH (غیرفعال کردن رمز عبور)'
+_TR_MSG['fa:ssh_key_only_explain']='با غیرفعال کردن ورود با رمز عبور SSH، تنها کلید شما می‌تواند وارد شود و حدس زدن رمز عبور بی‌فایده است. ابتدا مطمئن شوید ورود با کلیدتان کار می‌کند و این جلسه را باز نگه دارید.'
+_TR_MSG['fa:ssh_key_only_no_key']='هیچ کلید عمومی SSH قابل استفاده‌ای یافت نشد؛ لغو شد، هیچ تغییری اعمال نشد. کلید عمومی خود را به فایل authorized_keys اضافه کنید، ورود با کلید را آزمایش کنید، سپس رمزهای عبور را غیرفعال کنید.'
+_TR_MSG['fa:ssh_key_only_key_found']='کلید عمومی یافت شد. لطفاً قبل از ادامه، تأیید کنید که ورود با کلید در پنجره‌ای جدید کار می‌کند.'
+_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [b/n] (Enter = خیر): '
+_TR_MSG['fa:ssh_key_only_failed']='اعتبارسنجی پیکربندی SSH ناموفق بود؛ بازگشت به حالت اولیه، هیچ تغییری اعمال نشد.'
+_TR_MSG['fa:ssh_key_only_done']='ورود با رمز عبور SSH غیرفعال است؛ فقط ورود با کلید مجاز است. این جلسه تحت تأثیر قرار نمی‌گیرد.'
+_TR_MSG['ja:ssh_key_only_item']='SSHキーのみによるログイン（パスワードを無効化）'
+_TR_MSG['ja:ssh_key_only_explain']='SSHのパスワードログインを無効にすると、自分の鍵でのみログインできるようになり、パスワードの推測は無意味になります。まず、鍵によるログインが正常に機能することを確認し、このセッションを開いたままにしておいてください。'
+_TR_MSG['ja:ssh_key_only_no_key']='使用可能なSSH公開鍵が見つかりませんでした。処理は中止され、変更は一切行われませんでした。公開鍵を`authorized_keys`に追加し、鍵によるログインをテストしてから、パスワード認証を無効にしてください。'
+_TR_MSG['ja:ssh_key_only_key_found']='公開鍵が見つかりました。続行する前に、新しいウィンドウで鍵によるログインが正常に機能するかご確認ください。'
+_TR_MSG['ja:ssh_key_only_confirm']='キーベースのログインが機能することを確認し、SSHのパスワードログインを無効にしますか？ [y/n] (Enter = いいえ): '
+_TR_MSG['ja:ssh_key_only_failed']='SSHの設定検証に失敗しました。ロールバックされたため、変更は一切反映されませんでした。'
+_TR_MSG['ja:ssh_key_only_done']='SSHのパスワードログインは無効になっており、鍵によるログインのみ可能です。このセッションには影響ありません。'
 _TR_MSG['zh:cn_block_title']='大陆黑名单（全协议）'
 _TR_MSG['en:cn_block_title']='Mainland blacklist (all protocols)'
 _TR_MSG['ru:cn_block_title']='Блокировка материкового Китая (все протоколы)'

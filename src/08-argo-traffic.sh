@@ -3153,31 +3153,69 @@ routing_outbound_del() {
 
 # $1=comma-separated domains (geosite:xxx or plain), $2=outbound tag
 routing_rule_add() {
-    local domains_csv="$1" outbound="$2" tmp rc
+    local domains_csv="$1" outbound="$2" tmp rc owner="${ABOX_RULE_OWNER:-custom}"
     [[ -n "$domains_csv" && -n "$outbound" ]] || return 1
     # U41: a commas-only list parses to an empty domain array, which sing-box
     # treats as an unconditional rule; reject it so no caller can create one.
     [[ -n "${domains_csv//,/}" ]] || return 1
-    routing_outbound_has "$outbound" || return 1
+    # Editor v2: typed-match validation before anything is persisted, so a
+    # malformed domain/geosite/geoip/CIDR fails here instead of at core
+    # check time after the state already changed.
+    routing_validate_match_csv "$domains_csv" || return 1
+    # block is a first-class pseudo-outbound (editor v2): Xray blackhole,
+    # sing-box reject action. It is never registered in the state file.
+    if [[ "$outbound" != 'block' ]]; then
+        routing_outbound_has "$outbound" || return 1
+    fi
     routing_state_init || return 1
+    routing_state_migrate_v2 >/dev/null 2>&1 || true
     tmp=$(mktemp) || return 1
-    jq --arg d "$domains_csv" --arg o "$outbound" '
+    jq --arg d "$domains_csv" --arg o "$outbound" --arg owner "$owner" '
+        def typed: map(
+            if . == "all" then {type:"all", value:.}
+            elif startswith("geosite:") then {type:"geosite", value:ltrimstr("geosite:")}
+            elif startswith("geoip:") then {type:"geoip", value:ltrimstr("geoip:")}
+            elif startswith("full:") then {type:"domain_full", value:ltrimstr("full:")}
+            elif startswith("keyword:") then {type:"domain_keyword", value:ltrimstr("keyword:")}
+            elif test("/") then {type:"ip_cidr", value:.}
+            else {type:"domain_suffix", value:.} end);
         ($d | split(",") | map(select(length > 0))) as $doms
+        | (.rule_seq // 0) as $seq
+        | .rule_seq = ($seq + 1)
+        | (.rules | length) as $ord
+        | {id:("r" + (($seq + 1) | tostring)), owner:$owner,
+           match:($doms | typed), action:$o, order:$ord,
+           domains:$doms, outbound:$o} as $meta
         | if $doms == ["all"] then
-            .rules += [{
-                domains: $doms, outbound: $o,
+            .rules += [$meta + {
                 xray_rule: {type:"field", network:"tcp,udp", outboundTag:$o},
-                singbox_rule: {outbound:$o, network:["tcp","udp"]}
+                singbox_rule: (if $o == "block" then {action:"reject", network:["tcp","udp"]}
+                               else {outbound:$o, network:["tcp","udp"]} end)
             }]
           else
             ($doms | map(select(startswith("geosite:")) | ltrimstr("geosite:"))) as $geo
-            | ($doms | map(select(startswith("geosite:") | not))) as $plain
-            | .rules += [{
-                domains: $doms, outbound: $o,
-                xray_rule: {type:"field", domain: ($doms | map(if startswith("geosite:") then . else "domain:" + . end)), outboundTag:$o},
-                singbox_rule: ({outbound:$o}
-                    + (if ($geo|length) > 0 then {rule_set: ($geo | map("geosite-" + .))} else {} end)
-                    + (if ($plain|length) > 0 then {domain_suffix:$plain} else {} end))
+            | ($doms | map(select(startswith("geoip:")) | ltrimstr("geoip:"))) as $gip
+            | ($doms | map(select(startswith("full:")) | ltrimstr("full:"))) as $full
+            | ($doms | map(select(startswith("keyword:")) | ltrimstr("keyword:"))) as $kw
+            | ($doms | map(select(test("/")))) as $cidr
+            | ($doms | map(select((startswith("geosite:") or startswith("geoip:")
+                or startswith("full:") or startswith("keyword:") or test("/")) | not))) as $plain
+            | .rules += [$meta + {
+                xray_rule: ({type:"field", outboundTag:$o}
+                    + (if (($geo + $full + $kw + $plain) | length) > 0 then
+                         {domain: (($geo | map("geosite:" + .))
+                                   + ($full | map("full:" + .))
+                                   + ($kw | map("keyword:" + .))
+                                   + ($plain | map("domain:" + .)))} else {} end)
+                    + (if (($gip + $cidr) | length) > 0 then
+                         {ip: (($gip | map("geoip:" + .)) + $cidr)} else {} end)),
+                singbox_rule: ((if $o == "block" then {action:"reject"} else {outbound:$o} end)
+                    + (if (($geo + $gip) | length) > 0 then
+                         {rule_set: (($geo | map("geosite-" + .)) + ($gip | map("geoip-" + .)))} else {} end)
+                    + (if ($plain | length) > 0 then {domain_suffix:$plain} else {} end)
+                    + (if ($full | length) > 0 then {domain:$full} else {} end)
+                    + (if ($kw | length) > 0 then {domain_keyword:$kw} else {} end)
+                    + (if ($cidr | length) > 0 then {ip_cidr:$cidr} else {} end))
               }]
           end
     ' "$ROUTING_STATE_FILE" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
@@ -3577,6 +3615,7 @@ routing_apply_live() {
                         | $kept[0:$splice] + [$st[0].rules[]? | (.xray_rule // empty) | select(. as $r | (($kept | index($r)) | not))] + $kept[$splice:])))
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             jq empty "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
+            cn_sync_json_config xray "$tmp" || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
             if [[ -x /usr/local/bin/xray ]]; then
                 local _xray_check_err=''
                 if ! _xray_check_err=$(XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp" 2>&1 >/dev/null); then
@@ -3671,7 +3710,7 @@ routing_apply_live() {
                 | ($prevr | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $prevtags
                 | (.route.rules | [.. | objects | .rule_set[]? | select(type == "string")] | unique) as $refd
                 | .route.rule_set = (((.route.rule_set // []) | map(select(.tag as $t | (($tags | index($t)) | not) and ((($prevtags | index($t)) | not) or (($refd | index($t)) | . != null))))) + ($tags | map({type:"remote", tag:., format:"binary",
-                    url:("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/" + . + ".srs"),
+                    url:(if startswith("geoip-") then "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/" + . + ".srs" else "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/" + . + ".srs" end),
                     http_client:"abox-dl"})))
                 | (if ($tags | length) > 0 then .http_clients = (((.http_clients // []) | map(select(.tag != "abox-dl"))) + [{tag:"abox-dl"}]) else . end)
             ' "$_jq_cfg" > "$tmp" 2>/dev/null || { rm -f "$tmp"; rm -rf -- "$_routing_d"; return 1; }
@@ -4311,29 +4350,36 @@ warp_apply_preset() {
     # Validate every outbound the preset needs before clearing the
     # current rules, so a preset can never half-apply.
     case "$preset" in
-        cn-direct) routing_outbound_has 'direct' || { msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; } ;;
+        cn-direct)
+            if cn_block_enabled; then msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"; return 1; fi
+            routing_outbound_has 'direct' || { msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; } ;;
     esac
     # Snapshot the whole state file: any failed add rolls back to this
     # instead of leaving a half-applied rule set behind.
     local snap='' _preset_rc=0
     snap=$(mktemp) || { msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; }
     cp -- "$ROUTING_STATE_FILE" "$snap" 2>/dev/null || { rm -f "$snap"; msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; }
-    routing_rules_clear || { rm -f "$snap"; msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; }
+    # Editor v2: a preset replaces only the rules it owns; custom and
+    # split-preset rules survive a WARP preset switch.
+    routing_rules_del_owner 'preset:warp' || { rm -f "$snap"; msg "${RED}$(tr_msg warp_apply_fail)${NC}"; return 1; }
     case "$preset" in
         streaming)
-            routing_rule_add 'geosite:netflix,geosite:disney,geosite:youtube,geosite:primevideo,geosite:hbo' 'warp-out' || _preset_rc=1
+            ABOX_RULE_OWNER='preset:warp' routing_rule_add 'geosite:netflix,geosite:disney,geosite:youtube,geosite:primevideo,geosite:hbo' 'warp-out' || _preset_rc=1
             ;;
         cn-direct)
-            routing_rule_add 'geosite:netflix,geosite:disney,geosite:youtube' 'warp-out' || _preset_rc=1
+            ABOX_RULE_OWNER='preset:warp' routing_rule_add 'geosite:netflix,geosite:disney,geosite:youtube' 'warp-out' || _preset_rc=1
             if (( _preset_rc == 0 )); then
-                routing_rule_add 'geosite:cn' 'direct' || _preset_rc=1
+                ABOX_RULE_OWNER='preset:warp' routing_rule_add 'geosite:cn' 'direct' || _preset_rc=1
             fi
             ;;
         global)
-            routing_rule_add 'all' 'warp-out' || _preset_rc=1
+            ABOX_RULE_OWNER='preset:warp' routing_rule_add 'all' 'warp-out' || _preset_rc=1
             ;;
         *) _preset_rc=1 ;;
     esac
+    if (( _preset_rc == 0 )); then
+        routing_preset_record warp "$preset" || _preset_rc=1
+    fi
     if (( _preset_rc != 0 )); then
         if routing_state_put < "$snap" > /dev/null 2>&1; then
             rm -f "$snap"
@@ -4392,25 +4438,34 @@ split_apply_preset() {
         ai)        domains='geosite:openai' ;;
         *) return 1 ;;
     esac
-    routing_rule_add "$domains" "$outbound" || return 1
-    local n_rules=0 _apply_rc=0
-    n_rules=$(jq '.rules | length' "$ROUTING_STATE_FILE" 2>/dev/null || echo 0)
+    # Editor v2: re-applying a split preset replaces its own previous rule
+    # instead of stacking duplicates; other owners are untouched.
+    local _split_snap=''
+    _split_snap=$(mktemp) || return 1
+    cp -- "$ROUTING_STATE_FILE" "$_split_snap" 2>/dev/null || { rm -f "$_split_snap"; return 1; }
+    routing_rules_del_owner "preset:split:$preset" || { rm -f "$_split_snap"; return 1; }
+    if ! ABOX_RULE_OWNER="preset:split:$preset" routing_rule_add "$domains" "$outbound"; then
+        routing_state_put < "$_split_snap" >/dev/null 2>&1 || true
+        rm -f "$_split_snap"; return 1
+    fi
+    routing_preset_record "split:$preset" "$outbound" || true
+    local _apply_rc=0
     # M-20: apply to every managed core that can carry routing, not
     # just the .env CORE (routing_apply_all_managed). A failure rolls
     # the just-added rule back, as before.
     routing_apply_all_managed
     _apply_rc=$?
     if (( _apply_rc != 0 )); then
-        routing_rule_del "$((n_rules - 1))" >/dev/null 2>&1 || true
+        routing_state_put < "$_split_snap" >/dev/null 2>&1 || true
+        rm -f "$_split_snap"
         case "$_apply_rc" in
             1) msg "${RED}[!] $(tr_msg warp_no_core)${NC}" ;;
             2) msg "${RED}[!] $(tr_msg warp_core_unsupported)${NC}" ;;
         esac
-        # H1 (05a): re-push the rolled-back state so live converges back
-        # too (same pattern as split_rule_add_interactive).
         routing_apply_all_managed >/dev/null 2>&1 || true
         return 1
     fi
+    rm -f "$_split_snap"
     msg "$(tr_msg warp_preset_done)"
 }
 
@@ -4464,13 +4519,17 @@ warp_split_menu() {
     msg "${CYAN}3.${NC} $(tr_msg split_add_socks_item)"
     msg "${CYAN}4.${NC} $(tr_msg split_rules_item)"
     msg "${CYAN}5.${NC} $(tr_msg warp_uninstall_item)"
+    msg "${CYAN}6.${NC} $(tr_msg cn_block_title)"
+    msg "${CYAN}7.${NC} $(tr_msg routing_editor_title)"
     msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
     msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
     local choice
-    read -r -p "$(tr_msg select_prompt) [0-5]: " choice || return 0
+    read -r -p "$(tr_msg select_prompt) [0-7]: " choice || return 0
     choice=$(normalize_fa_ar_digits "${choice:-}")
     case "$choice" in
         1) warp_deploy; pause_return ;;
+        6) cn_block_menu ;;
+        7) routing_editor_menu ;;
         2) warp_preset_menu ;;
         3) split_add_socks_interactive ;;
         4) split_rules_menu ;;
@@ -4587,6 +4646,7 @@ split_rule_add_interactive() {
     if [[ -z "${domains//,/}" ]]; then msg "${RED}$(tr_msg split_domains_empty)${NC}"; return 1; fi
     msg "$(tr_msg split_outbound_hint)"
     jq -r '.outbounds[]? | .tag' "$ROUTING_STATE_FILE" 2>/dev/null | while IFS= read -r t; do msg " - $t"; done
+    msg " - direct"; msg " - block"
     read -r -p "$(tr_msg split_outbound_prompt): " outbound || return 0
     [[ -n "$outbound" ]] || return 1
     if routing_rule_add "$domains" "$outbound"; then

@@ -1955,6 +1955,9 @@ do_cleanup() {
         msg "${GREEN}$(tr_msg cu_full_done)${NC}"
         exit 0
     fi
+    # Fusion: policy, derived artifacts and core history go with the stack.
+    rm -f -- "$ABOX_DIR/.cn-block-policy.json" 2>/dev/null || true
+    rm -rf -- "$ABOX_DIR/cn-block" "$ABOX_DIR/core-history" 2>/dev/null || true
     remove_abox_env_file || die "$(tr_msg cl_env_clean)"
     for runtime_file in "$ABOX_DIR/traffic_monitor.sh" "$ABOX_DIR/geo_update.sh" "$ABOX_DIR/socket_probe.sh"; do
         remove_owned_runtime_helper "$runtime_file" || die "$(tprintf cl_runtime_clean "$runtime_file")"

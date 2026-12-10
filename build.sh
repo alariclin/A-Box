@@ -35,6 +35,7 @@ MODULES=(
     src/11-dns-backup.sh
     src/12-wallos.sh
     src/13-clients.sh
+    src/15-fusion.sh
     src/14-selftest-main.sh
 )
 

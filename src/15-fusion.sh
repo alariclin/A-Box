@@ -1,0 +1,1461 @@
+# ABOX-MODULE-BEGIN 15-fusion cn-block/editor-v2/core-history/parameterized-cli
+#   Fusion batch 2026-12-09: mainland blacklist for every protocol,
+#   routing editor v2, core rollback history, non-interactive CLI.
+#   NOTE: this header is stripped by build.sh; it is NOT part of install.sh.
+# ABOX-MODULE-END
+# FUSION-BEGIN
+# ================= fusion: mainland (CN) blacklist, all protocols =================
+# Policy truth lives ONLY in the policy file below (independent of .env and
+# of .routing-state). Every core artifact is derived from the same
+# Loyalsoldier geoip.dat/geosite.dat pair: Xray references geosite:cn and
+# geoip:cn as two separate rules, sing-box gets a locally derived rule-set,
+# official Hysteria 2 gets ACL rules pointing at the same .dat files, and
+# shadowsocks-rust gets an ACL exported from the same .dat pair (CIDR list
+# plus domain regexes -- one tier weaker, stated to the user, because the
+# SS ACL has no geosite concept and cannot exempt the whitelist).
+# Rule order everywhere: private ranges -> bittorrent -> exact whitelist
+# (exempts only the CN gate) -> CN block -> user split-routing rules.
+# Default off; enabling is an explicit opt-in (deploy prompt or toolbox 5).
+
+cn_policy_file() { printf '%s' "${ABOX_CN_POLICY_FILE:-/etc/ddr/.cn-block-policy.json}"; }
+cn_block_dir() { printf '%s' "${ABOX_CN_BLOCK_DIR:-/etc/ddr/cn-block}"; }
+cn_geo_dir() { printf '%s' "${ABOX_FUSION_GEO_DIR:-/usr/local/share/xray}"; }
+
+# Exact-match whitelist: connectivity checks and push/update endpoints that
+# Loyalsoldier lists under cn but that clients need reachable. These exempt
+# only the CN gate, never the private-range or bittorrent guards.
+ABOX_CN_WHITELIST='www.gstatic.com connectivitycheck.gstatic.com captive.apple.com www.apple.com push.apple.com fonts.googleapis.com dl.google.com www.icloud.com'
+ABOX_CN_PRIVATE_CIDRS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 ::1/128 fc00::/7 fe80::/10'
+
+cn_block_enabled() {
+    local _f; _f=$(cn_policy_file)
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    jq -e '.version == 1 and .cn_block == true' "$_f" >/dev/null 2>&1
+}
+
+# Write the policy file atomically (0600). $1 = true|false
+cn_policy_write() {
+    local _on="$1" _f _dir _tmp
+    _f=$(cn_policy_file); _dir=$(dirname -- "$_f")
+    [[ -d "$_dir" ]] || install -d -m 755 -- "$_dir" || return 1
+    [[ ! -L "$_f" ]] || return 1
+    _tmp=$(mktemp "$_dir/.cn-block-policy.XXXXXX") || return 1
+    if ! jq -n --argjson on "$_on" --arg wl "$ABOX_CN_WHITELIST" \
+        '{version:1, cn_block:$on, source:"Loyalsoldier/v2ray-rules-dat",
+          whitelist:($wl | split(" ")), updated_at:(now | floor)}' > "$_tmp" 2>/dev/null; then
+        rm -f -- "$_tmp"; return 1
+    fi
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_f" || { rm -f -- "$_tmp"; return 1; }
+}
+
+# --- Xray segment -----------------------------------------------------------
+# Canonical segment objects; strip removes exactly these, so disabling
+# restores a jq-formatted config byte for byte.
+cn_xray_segment_jq() {
+    cat <<'JQ_CN_XRAY'
+def cn_wl: ["www.gstatic.com","connectivitycheck.gstatic.com","captive.apple.com","www.apple.com","push.apple.com","fonts.googleapis.com","dl.google.com","www.icloud.com"];
+def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
+def cn_seg: [
+  {type:"field", ip:cn_priv, outboundTag:"block"},
+  {type:"field", domain:(cn_wl | map("full:" + .)), outboundTag:"direct"},
+  {type:"field", domain:["geosite:cn"], outboundTag:"block"},
+  {type:"field", ip:["geoip:cn"], outboundTag:"block"}
+];
+JQ_CN_XRAY
+}
+
+# $1 = config file, $2 = on|off. In-place, atomic, jq-formatted.
+cn_inject_xray() {
+    local _cfg="$1" _mode="$2" _tmp _dir
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _dir=$(dirname -- "$_cfg")
+    _tmp=$(mktemp "$_dir/.A-Box-cn-xray.XXXXXX") || return 1
+    if ! jq --arg mode "$_mode" "$(cn_xray_segment_jq)"'
+        if type != "object" then error("xray config must be an object") else . end
+        | .routing = (.routing // {domainStrategy:"IPOnDemand", rules:[]})
+        | if (.routing.rules | type) != "array" then .routing.rules = [] else . end
+        | (.routing.rules | map(select(. as $r | (cn_seg | index($r)) == null))) as $rest
+        | if $mode == "on" then
+            # Insert after the canonical guard head (api control, loopback,
+            # bittorrent, ads) when present; otherwise at the front. The
+            # private-range rule of the segment then still precedes every
+            # user rule, and the loopback guard head precedes it.
+            # Order: api/loopback head, private ranges, bittorrent, ads,
+            # exact whitelist, CN domain, CN ip, then user rules.
+            ($rest | map(
+               . == {type:"field", ip:["127.0.0.0/8","::1/128"], outboundTag:"block"}
+               or ((.inboundTag // null) != null and .outboundTag == (.inboundTag[0] // ""))
+             ) | index(false) // ($rest | length)) as $priv_at
+            | ($rest[$priv_at:] | map(
+               . == {type:"field", protocol:["bittorrent"], outboundTag:"block"}
+               or . == {type:"field", domain:["geosite:category-ads-all"], outboundTag:"block"}
+             ) | index(false) // ($rest[$priv_at:] | length)) as $head_len
+            | .routing.rules = ($rest[0:$priv_at] + [cn_seg[0]]
+                + $rest[$priv_at:($priv_at + $head_len)] + cn_seg[1:]
+                + $rest[($priv_at + $head_len):])
+            | .routing.domainStrategy = "IPOnDemand"
+            | if ([.outbounds[]? | select(.tag == "direct")] | length) == 0
+              then .outbounds = ([{protocol:"freedom", tag:"direct"}] + (.outbounds // [])) else . end
+            | if ([.outbounds[]? | select(.tag == "block")] | length) == 0
+              then .outbounds = ((.outbounds // []) + [{protocol:"blackhole", tag:"block"}]) else . end
+          else
+            .routing.rules = $rest
+          end
+    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
+    jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+}
+
+# --- sing-box segment -------------------------------------------------------
+# Local rule-set derived from the same .dat pair (cn_derive_artifacts).
+# Binary .srs when the sing-box binary can compile it, source JSON
+# otherwise; the policy records which form is live via the file present.
+cn_singbox_ruleset_ref() {
+    local _d; _d=$(cn_block_dir)
+    if [[ -f "$_d/abox-cn.srs" ]]; then
+        jq -n --arg p "$_d/abox-cn.srs" '{type:"local", tag:"abox-cn", format:"binary", path:$p}'
+    else
+        jq -n --arg p "$_d/abox-cn.json" '{type:"local", tag:"abox-cn", format:"source", path:$p}'
+    fi
+}
+
+cn_inject_singbox() {
+    local _cfg="$1" _mode="$2" _tmp _dir _ref
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _dir=$(dirname -- "$_cfg")
+    _ref=$(cn_singbox_ruleset_ref) || return 1
+    _tmp=$(mktemp "$_dir/.A-Box-cn-sb.XXXXXX") || return 1
+    if ! jq --arg mode "$_mode" --argjson ref "$_ref" '
+        def cn_wl: ["www.gstatic.com","connectivitycheck.gstatic.com","captive.apple.com","www.apple.com","push.apple.com","fonts.googleapis.com","dl.google.com","www.icloud.com"];
+        def cn_priv: ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"];
+        def cn_seg: [
+          {ip_cidr:cn_priv, action:"reject"},
+          {domain:cn_wl, outbound:"direct"},
+          {rule_set:["abox-cn"], action:"reject"}
+        ];
+        if type != "object" then error("sing-box config must be an object") else . end
+        | .route = (.route // {})
+        | if (.route.rules | type) != "array" then .route.rules = [] else . end
+        | (.route.rules | map(select(. as $r | (cn_seg | index($r)) == null))) as $rest
+        | (.route.rule_set // [] | map(select(.tag != "abox-cn"))) as $rs_rest
+        | if $mode == "on" then
+            ($rest | map(
+               . == {network:["tcp"], action:"sniff"}
+               or . == {action:"resolve"}
+               or . == {ip_cidr:["127.0.0.0/8","::1/128"], action:"reject"}
+             ) | index(false) // ($rest | length)) as $priv_at
+            | ($rest[$priv_at:] | map(
+               . == {protocol:"bittorrent", action:"reject"}
+             ) | index(false) // ($rest[$priv_at:] | length)) as $head_len
+            | .route.rules = ($rest[0:$priv_at] + [cn_seg[0]]
+                + $rest[$priv_at:($priv_at + $head_len)] + cn_seg[1:]
+                + $rest[($priv_at + $head_len):])
+            | .route.rule_set = ($rs_rest + [$ref])
+            | if ([.outbounds[]? | select(.tag == "direct")] | length) == 0
+              then .outbounds = ([{type:"direct", tag:"direct"}] + (.outbounds // [])) else . end
+          else
+            .route.rules = $rest
+            | if ($rs_rest | length) > 0 then .route.rule_set = $rs_rest else del(.route.rule_set) end
+          end
+    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
+    jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+}
+
+# Policy-driven sync of one JSON config; no-op byte-stable when already in
+# the desired state. $1 = xray|singbox, $2 = file
+cn_sync_json_config() {
+    local _core="$1" _cfg="$2"
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    if cn_block_enabled; then
+        # Artifacts must exist before any config references them (fresh
+        # deploy after the wizard opt-in, backup restore without the
+        # derived dir, sing-box compiled after enable, ...).
+        if [[ "$_core" == 'singbox' && ! -f "$(cn_block_dir)/abox-cn.json" ]]; then
+            cn_derive_artifacts || return 1
+        fi
+        case "$_core" in
+            xray) cn_inject_xray "$_cfg" on ;;
+            singbox) cn_inject_singbox "$_cfg" on ;;
+            *) return 1 ;;
+        esac
+    else
+        grep -q 'geosite:cn\|geoip:cn\|abox-cn' "$_cfg" 2>/dev/null || return 0
+        case "$_core" in
+            xray) cn_inject_xray "$_cfg" off ;;
+            singbox) cn_inject_singbox "$_cfg" off ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+# --- derivation from the Loyalsoldier .dat pair -----------------------------
+# Parses geosite.dat/geoip.dat (v2ray protobuf) with python3 stdlib only and
+# writes, into a staging dir: abox-cn.json (sing-box rule-set source),
+# ss-cn.acl (shadowsocks-rust outbound_block_list), hy2-cn.acl (legacy ACL
+# lines; geoip/geosite matchers resolve against the same .dat files via the
+# acl.geoip/acl.geosite paths written into the Hysteria config).
+# Whole-generation atomic switch: staging is built and validated first, then
+# swapped in; any failure keeps the previous generation untouched.
+cn_derive_artifacts() {
+    local _geo _dir _stage _old
+    _geo=$(cn_geo_dir); _dir=$(cn_block_dir)
+    [[ -f "$_geo/geosite.dat" && -f "$_geo/geoip.dat" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    install -d -m 755 -- "$(dirname -- "$_dir")" || return 1
+    _stage=$(mktemp -d "$(dirname -- "$_dir")/.cn-block-stage.XXXXXX") || return 1
+    if ! python3 -I - "$_geo/geosite.dat" "$_geo/geoip.dat" "$_stage" \
+            "$ABOX_CN_WHITELIST" "$ABOX_CN_PRIVATE_CIDRS" <<'PY_CN_DERIVE'
+import ipaddress, json, os, re, sys
+geosite_path, geoip_path, stage, whitelist, private = sys.argv[1:6]
+wl = set(whitelist.split())
+
+def varint(buf, pos):
+    result = shift = 0
+    while True:
+        b = buf[pos]; pos += 1
+        result |= (b & 0x7f) << shift
+        if not b & 0x80:
+            return result, pos
+        shift += 7
+
+def fields(buf):
+    pos, out = 0, []
+    while pos < len(buf):
+        key, pos = varint(buf, pos)
+        num, wire = key >> 3, key & 7
+        if wire == 0:
+            val, pos = varint(buf, pos)
+        elif wire == 2:
+            ln, pos = varint(buf, pos)
+            val = buf[pos:pos + ln]; pos += ln
+        elif wire == 5:
+            val = buf[pos:pos + 4]; pos += 4
+        elif wire == 1:
+            val = buf[pos:pos + 8]; pos += 8
+        else:
+            raise ValueError('bad wire type')
+        out.append((num, val))
+    return out
+
+def entries(path):
+    with open(path, 'rb') as fh:
+        data = fh.read()
+    for num, val in fields(data):
+        if num == 1 and isinstance(val, bytes):
+            yield fields(val)
+
+suffix, full, keyword, regex = set(), set(), set(), set()
+for entry in entries(geosite_path):
+    code = None; domains = []
+    for num, val in entry:
+        if num == 1 and isinstance(val, bytes):
+            code = val.decode('utf-8', 'replace')
+        elif num == 2 and isinstance(val, bytes):
+            dtype, dval = 0, ''
+            for n2, v2 in fields(val):
+                if n2 == 1 and isinstance(v2, int):
+                    dtype = v2
+                elif n2 == 2 and isinstance(v2, bytes):
+                    dval = v2.decode('utf-8', 'replace')
+            domains.append((dtype, dval))
+    if (code or '').upper() != 'CN':
+        continue
+    for dtype, dval in domains:
+        d = dval.strip().lower().rstrip('.')
+        if not d:
+            continue
+        if dtype == 2:
+            suffix.add(d)
+        elif dtype == 3:
+            full.add(d)
+        elif dtype == 1:
+            regex.add(dval)
+        else:
+            keyword.add(d)
+cidrs = []
+for entry in entries(geoip_path):
+    code = None; nets = []
+    for num, val in entry:
+        if num == 1 and isinstance(val, bytes):
+            code = val.decode('utf-8', 'replace')
+        elif num == 2 and isinstance(val, bytes):
+            ip_bytes, prefix = None, None
+            for n2, v2 in fields(val):
+                if n2 == 1 and isinstance(v2, bytes):
+                    ip_bytes = v2
+                elif n2 == 2 and isinstance(v2, int):
+                    prefix = v2
+            if ip_bytes is not None and prefix is not None:
+                nets.append(str(ipaddress.ip_network(
+                    (ipaddress.ip_address(ip_bytes), prefix), strict=False)))
+    if (code or '').upper() == 'CN':
+        cidrs = nets
+if not suffix or not cidrs:
+    sys.exit('cn derivation: empty geosite:cn or geoip:cn')
+# Whitelist exact names never enter the derived block set.
+full -= wl
+rule = {}
+if suffix:
+    rule['domain_suffix'] = sorted(suffix)
+if full:
+    rule['domain'] = sorted(full)
+if keyword:
+    rule['domain_keyword'] = sorted(keyword)
+if regex:
+    rule['domain_regex'] = sorted(regex)
+rule['ip_cidr'] = sorted(set(cidrs))
+with open(os.path.join(stage, 'abox-cn.json'), 'w') as fh:
+    json.dump({'version': 1, 'rules': [rule]}, fh)
+# shadowsocks-rust ACL: one tier weaker -- no whitelist exemption exists in
+# outbound_block_list, so whitelist names that fall under a blocked suffix
+# stay blocked on this protocol only (stated in the UI).
+with open(os.path.join(stage, 'ss-cn.acl'), 'w') as fh:
+    fh.write('# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n')
+    fh.write('[accept_all]\n[outbound_block_list]\n')
+    for cidr in private.split():
+        fh.write(cidr + '\n')
+    for cidr in sorted(set(cidrs)):
+        fh.write(cidr + '\n')
+    for d in sorted(suffix):
+        fh.write('||' + d + '\n')
+    for d in sorted(full):
+        fh.write('|' + d + '\n')
+    for d in sorted(keyword):
+        fh.write('.*' + re.escape(d) + '.*\n')
+    for r in sorted(regex):
+        fh.write(r + '\n')
+# Hysteria legacy ACL: same order as every other core. Exact whitelist
+# names use the full: matcher so subdomains are not exempted.
+with open(os.path.join(stage, 'hy2-cn.acl'), 'w') as fh:
+    fh.write('# Managed by A-Box: mainland block, Loyalsoldier geoip/geosite.dat\n')
+    for cidr in private.split():
+        fh.write('reject(%s)\n' % cidr)
+    for d in whitelist.split():
+        fh.write('direct(full:%s)\n' % d)
+    fh.write('reject(geosite:cn)\nreject(geoip:cn)\ndirect(all)\n')
+print('suffix=%d full=%d keyword=%d regex=%d cidr=%d' % (
+    len(suffix), len(full), len(keyword), len(regex), len(set(cidrs))))
+PY_CN_DERIVE
+    then
+        rm -rf -- "$_stage"; return 1
+    fi
+    # Compile the binary rule-set when sing-box is available; a compile
+    # failure keeps the source form (still local, still same source).
+    if [[ -x /usr/local/bin/sing-box ]]; then
+        if /usr/local/bin/sing-box rule-set compile --output "$_stage/abox-cn.srs" \
+                "$_stage/abox-cn.json" >/dev/null 2>&1 && [[ -s "$_stage/abox-cn.srs" ]]; then
+            :
+        else
+            rm -f -- "$_stage/abox-cn.srs"
+        fi
+    fi
+    jq -e '.version == 1 and (.rules | length) == 1' "$_stage/abox-cn.json" >/dev/null 2>&1 \
+        || { rm -rf -- "$_stage"; return 1; }
+    chmod 644 "$_stage"/* 2>/dev/null || true
+    # Atomic generation switch with rollback to the previous generation.
+    _old=''
+    if [[ -d "$_dir" && ! -L "$_dir" ]]; then
+        _old="$(dirname -- "$_dir")/.cn-block-old.$$"
+        rm -rf -- "$_old"
+        mv -- "$_dir" "$_old" || { rm -rf -- "$_stage"; return 1; }
+    elif [[ -e "$_dir" || -L "$_dir" ]]; then
+        rm -rf -- "$_stage"; return 1
+    fi
+    if ! mv -- "$_stage" "$_dir"; then
+        [[ -n "$_old" ]] && mv -- "$_old" "$_dir" 2>/dev/null
+        rm -rf -- "$_stage"; return 1
+    fi
+    [[ -n "$_old" ]] && rm -rf -- "$_old"
+    return 0
+}
+
+# --- Hysteria 2 (official) ACL block in config.yaml -------------------------
+# Managed block between markers; strip removes exactly that block.
+cn_sync_hy2_config() {
+    local _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}" _tmp _dir _geo _blk
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    if cn_block_enabled && [[ ! -f "$(cn_block_dir)/hy2-cn.acl" ]]; then
+        cn_derive_artifacts || return 1
+    fi
+    _dir=$(dirname -- "$_cfg"); _geo=$(cn_geo_dir); _blk=$(cn_block_dir)
+    _tmp=$(mktemp "$_dir/.A-Box-cn-hy2.XXXXXX") || return 1
+    # Drop any previous managed block first (idempotent, byte-stable off).
+    awk '/^# A-Box cn-block begin$/{skip=1} !skip{print} /^# A-Box cn-block end$/{skip=0}' \
+        "$_cfg" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    if cn_block_enabled; then
+        {
+            printf '%s\n' '# A-Box cn-block begin'
+            printf '%s\n' 'acl:'
+            printf '  file: %s/hy2-cn.acl\n' "$_blk"
+            printf '  geoip: %s/geoip.dat\n' "$_geo"
+            printf '  geosite: %s/geosite.dat\n' "$_geo"
+            printf '%s\n' '# A-Box cn-block end'
+        } >> "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    fi
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+}
+
+# --- shadowsocks-rust ACL field in config.json ------------------------------
+cn_sync_ss_config() {
+    local _cfg="${ABOX_SS_CONFIG:-/etc/shadowsocks/config.json}" _tmp _dir _acl
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    if cn_block_enabled && [[ ! -f "$(cn_block_dir)/ss-cn.acl" ]]; then
+        cn_derive_artifacts || return 1
+    fi
+    _dir=$(dirname -- "$_cfg"); _acl="$(cn_block_dir)/ss-cn.acl"
+    _tmp=$(mktemp "$_dir/.A-Box-cn-ss.XXXXXX") || return 1
+    if cn_block_enabled; then
+        jq --arg acl "$_acl" '.acl = $acl' "$_cfg" > "$_tmp" 2>/dev/null \
+            || { rm -f -- "$_tmp"; return 1; }
+    else
+        jq 'del(.acl)' "$_cfg" > "$_tmp" 2>/dev/null \
+            || { rm -f -- "$_tmp"; return 1; }
+    fi
+    [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+}
+
+# cn-direct (geosite:cn -> direct) and the CN block are mutually exclusive.
+cn_direct_rule_present() {
+    [[ -f "$ROUTING_STATE_FILE" ]] || return 1
+    jq -e '[.rules[]? | select(.outbound == "direct"
+        and ((.domains // []) | index("geosite:cn") != null))] | length > 0' \
+        "$ROUTING_STATE_FILE" >/dev/null 2>&1
+}
+
+# Restart only managed services whose config carries the segment.
+cn_restart_affected() {
+    local _srv _rc=0
+    for _srv in xray sing-box hysteria shadowsocks; do
+        if declare -F abox_owns_service >/dev/null 2>&1 && abox_owns_service "$_srv" 2>/dev/null \
+           && declare -F is_service_running >/dev/null 2>&1 && is_service_running "$_srv" 2>/dev/null; then
+            restart_service_soft "$_srv" >/dev/null 2>&1 || _rc=1
+        fi
+    done
+    return $_rc
+}
+
+# Apply the current policy to every live config. Returns 0 all synced,
+# 1 some config failed (policy file is still the truth; next deploy/apply
+# re-syncs through the builder and guard hooks).
+cn_block_sync_live() {
+    local _rc=0
+    cn_sync_json_config xray /usr/local/etc/xray/config.json || _rc=1
+    cn_sync_json_config singbox /etc/sing-box/config.json || _rc=1
+    cn_sync_hy2_config || _rc=1
+    cn_sync_ss_config || _rc=1
+    return $_rc
+}
+
+cn_block_enable() {
+    if cn_direct_rule_present; then
+        msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"
+        return 1
+    fi
+    # Derive first: never flip the policy to on without artifacts, so a
+    # sing-box config can never reference a missing local rule-set.
+    if ! cn_derive_artifacts; then
+        msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"
+        return 1
+    fi
+    cn_policy_write true || return 1
+    if declare -F setup_geo_cron >/dev/null 2>&1; then setup_geo_cron >/dev/null 2>&1 || true; fi
+    cn_block_sync_live || return 1
+    cn_restart_affected || return 1
+    msg "${GREEN}$(tr_msg cn_block_enabled_done)${NC}"
+    msg "${YELLOW}$(tr_msg cn_block_ss_weaker)${NC}"
+}
+
+cn_block_disable() {
+    cn_policy_write false || return 1
+    cn_block_sync_live || return 1
+    cn_restart_affected || return 1
+    msg "${GREEN}$(tr_msg cn_block_disabled_done)${NC}"
+}
+
+# Weekly geo refresh hook: re-derive from the new .dat generation and
+# re-sync; derivation failure keeps the old artifacts and old configs.
+cn_block_refresh() {
+    cn_block_enabled || return 0
+    cn_derive_artifacts || return 1
+    cn_block_sync_live || return 1
+    cn_restart_affected
+}
+
+cn_block_status() {
+    if cn_block_enabled; then
+        msg "$(tr_msg cn_block_state_on)"
+    else
+        msg "$(tr_msg cn_block_state_off)"
+    fi
+    msg "$(tr_msg cn_block_ss_weaker)"
+}
+
+cn_block_menu() {
+    while true; do
+        clear
+        msg "${BOLD}${GREEN}$(tr_msg cn_block_title)${NC}"
+        msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
+        cn_block_status
+        msg "${CYAN}1.${NC} $(tr_msg cn_block_enable_item)"
+        msg "${CYAN}2.${NC} $(tr_msg cn_block_disable_item)"
+        msg "${CYAN}3.${NC} $(tr_msg cn_block_refresh_item)"
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _choice
+        read -r -p "$(tr_msg select_prompt) [0-3]: " _choice || return 0
+        _choice=$(normalize_fa_ar_digits "${_choice:-}")
+        case "$_choice" in
+            1) cn_block_enable || true; pause_return ;;
+            2) cn_block_disable || true; pause_return ;;
+            3) cn_block_refresh && msg "${GREEN}$(tr_msg cn_block_enabled_done)${NC}" || msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"; pause_return ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
+        esac
+    done
+}
+
+# Deploy-time opt-in question (Chinese first, per product decision; other
+# UI languages get their translation). Default No. Non-interactive deploys
+# never prompt: the policy is only changed by an explicit answer, the
+# toolbox menu, or the parameterized CLI. An existing policy is kept.
+cn_block_deploy_prompt() {
+    [[ -t 0 ]] || return 0
+    [[ -f "$(cn_policy_file)" ]] && return 0
+    if confirm_yes_no "$(tr_msg cn_block_deploy_ask)"; then
+        # Record only: geo data may not be installed yet at wizard time.
+        # Builders derive artifacts before injecting (cn_sync_json_config),
+        # and cn-direct exclusion is checked again at preset time.
+        if cn_direct_rule_present; then
+            msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"
+            cn_policy_write false >/dev/null 2>&1 || true
+        else
+            cn_policy_write true >/dev/null 2>&1 || true
+            msg "${YELLOW}$(tr_msg cn_block_ss_weaker)${NC}"
+        fi
+    else
+        cn_policy_write false >/dev/null 2>&1 || true
+    fi
+}
+
+cn_sync_xray_live_restart_if_changed() {
+    local _cfg="$1" _before='' _after=''
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
+    _before=$(sha256sum -- "$_cfg" 2>/dev/null | awk '{print $1}')
+    cn_sync_json_config xray "$_cfg" || return 1
+    _after=$(sha256sum -- "$_cfg" 2>/dev/null | awk '{print $1}')
+    if [[ -n "$_before" && "$_before" != "$_after" ]]; then
+        restart_service_soft xray >/dev/null 2>&1 || return 1
+    fi
+}
+
+# ================= routing editor v2 =================
+# .routing-state stays version 1 on disk (every existing reader checks
+# .version == 1); v2 adds per-rule id/owner/typed match/action/order plus
+# persisted preset names. Migration is idempotent and lossless: legacy
+# rules become owner "custom" with typed matches derived from domains[].
+
+routing_validate_match_csv() {
+    local _csv="$1" _tok _old_ifs="$IFS"
+    [[ -n "${_csv//,/}" ]] || return 1
+    IFS=',' read -ra _toks <<< "$_csv"
+    IFS="$_old_ifs"
+    local _n=${#_toks[@]}
+    for _tok in "${_toks[@]}"; do
+        [[ -n "$_tok" ]] || return 1
+        case "$_tok" in
+            all)
+                (( _n == 1 )) || return 1 ;;
+            geosite:*|geoip:*)
+                [[ "${_tok#*:}" =~ ^[a-z0-9][a-z0-9_-]*(@[a-z0-9_-]+)?$ ]] || return 1 ;;
+            full:*)
+                routing_valid_domain "${_tok#full:}" || return 1 ;;
+            keyword:*)
+                [[ "${_tok#keyword:}" =~ ^[A-Za-z0-9._-]+$ ]] || return 1 ;;
+            */*)
+                routing_valid_cidr "$_tok" || return 1 ;;
+            *)
+                routing_valid_domain "$_tok" || return 1 ;;
+        esac
+    done
+}
+
+routing_valid_domain() {
+    local _d="$1"
+    [[ ${#_d} -ge 3 && ${#_d} -le 253 ]] || return 1
+    [[ "$_d" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]
+}
+
+routing_valid_cidr() {
+    local _c="$1" _ip="${1%/*}" _pfx="${1##*/}"
+    [[ "$_pfx" =~ ^[0-9]{1,3}$ ]] || return 1
+    if [[ "$_ip" == *:* ]]; then
+        (( 10#$_pfx <= 128 )) || return 1
+        [[ "$_ip" =~ ^[0-9A-Fa-f:]+$ ]]
+    else
+        (( 10#$_pfx <= 32 )) || return 1
+        local _o1 _o2 _o3 _o4
+        IFS='.' read -r _o1 _o2 _o3 _o4 <<< "$_ip"
+        [[ "$_o1" =~ ^[0-9]{1,3}$ && "$_o2" =~ ^[0-9]{1,3}$ \
+           && "$_o3" =~ ^[0-9]{1,3}$ && "$_o4" =~ ^[0-9]{1,3}$ ]] || return 1
+        (( 10#$_o1 <= 255 && 10#$_o2 <= 255 && 10#$_o3 <= 255 && 10#$_o4 <= 255 ))
+    fi
+}
+
+routing_state_migrate_v2() {
+    routing_state_init || return 1
+    local _tmp
+    _tmp=$(mktemp) || return 1
+    if ! jq '
+        def typed: map(
+            if . == "all" then {type:"all", value:.}
+            elif startswith("geosite:") then {type:"geosite", value:ltrimstr("geosite:")}
+            elif startswith("geoip:") then {type:"geoip", value:ltrimstr("geoip:")}
+            elif startswith("full:") then {type:"domain_full", value:ltrimstr("full:")}
+            elif startswith("keyword:") then {type:"domain_keyword", value:ltrimstr("keyword:")}
+            elif test("/") then {type:"ip_cidr", value:.}
+            else {type:"domain_suffix", value:.} end);
+        .presets = (.presets // {warp:null, split:{}})
+        | .rule_seq = (.rule_seq // (.rules | length))
+        | .rules = [.rules | to_entries[] | .key as $i | .value
+            | .id = (.id // ("r" + (($i + 1) | tostring)))
+            | .owner = (.owner // "custom")
+            | .match = (.match // ((.domains // []) | typed))
+            | .action = (.action // .outbound)
+            | .order = $i]
+    ' "$ROUTING_STATE_FILE" > "$_tmp" 2>/dev/null; then
+        rm -f -- "$_tmp"; return 1
+    fi
+    routing_state_put < "$_tmp"; local _rc=$?
+    rm -f -- "$_tmp"; return $_rc
+}
+
+routing_rules_del_owner() {
+    local _owner="$1" _tmp
+    routing_state_init || return 1
+    routing_state_migrate_v2 >/dev/null 2>&1 || true
+    _tmp=$(mktemp) || return 1
+    jq --arg o "$_owner" \
+        '.rules |= map(select((.owner // "custom") != $o))
+         | .rules = [.rules | to_entries[] | .key as $i | .value | .order = $i]' \
+        "$ROUTING_STATE_FILE" > "$_tmp" 2>/dev/null \
+        || { rm -f -- "$_tmp"; return 1; }
+    routing_state_put < "$_tmp"; local _rc=$?
+    rm -f -- "$_tmp"; return $_rc
+}
+
+# $1 = warp|split:<preset>, $2 = preset name (warp) or outbound (split)
+routing_preset_record() {
+    local _key="$1" _val="$2" _tmp
+    routing_state_init || return 1
+    routing_state_migrate_v2 >/dev/null 2>&1 || true
+    _tmp=$(mktemp) || return 1
+    if [[ "$_key" == 'warp' ]]; then
+        jq --arg v "$_val" '.presets.warp = $v' "$ROUTING_STATE_FILE" > "$_tmp" 2>/dev/null \
+            || { rm -f -- "$_tmp"; return 1; }
+    else
+        jq --arg k "${_key#split:}" --arg v "$_val" '.presets.split[$k] = $v' \
+            "$ROUTING_STATE_FILE" > "$_tmp" 2>/dev/null \
+            || { rm -f -- "$_tmp"; return 1; }
+    fi
+    routing_state_put < "$_tmp"; local _rc=$?
+    rm -f -- "$_tmp"; return $_rc
+}
+
+routing_rule_move() {
+    local _idx="$1" _dir="$2" _tmp
+    [[ "$_idx" =~ ^[0-9]+$ ]] && decimal_fits_int64 "$_idx" || return 1
+    _idx=$((10#$_idx))
+    routing_state_migrate_v2 >/dev/null 2>&1 || true
+    _tmp=$(mktemp) || return 1
+    if ! jq --argjson i "$_idx" --arg d "$_dir" '
+        (.rules | length) as $n
+        | if $i >= $n then error("index out of range") else . end
+        | (if $d == "up" then $i - 1 else $i + 1 end) as $j
+        | if $j < 0 or $j >= $n then error("cannot move") else . end
+        | .rules |= (.[$i] as $a | .[$j] as $b | .[$i] = $b | .[$j] = $a)
+        | .rules = [.rules | to_entries[] | .key as $i | .value | .order = $i]
+    ' "$ROUTING_STATE_FILE" > "$_tmp" 2>/dev/null; then
+        rm -f -- "$_tmp"; return 1
+    fi
+    routing_state_put < "$_tmp"; local _rc=$?
+    rm -f -- "$_tmp"; return $_rc
+}
+
+# Preview: current rules with owner, conflicts, coverage gaps, and the
+# diff between state and each live config (managed rules present/absent).
+routing_preview() {
+    routing_state_migrate_v2 >/dev/null 2>&1 || true
+    msg "${BOLD}$(tr_msg routing_editor_title)${NC}"
+    jq -r '.presets | "presets: warp=\(.warp // "-") split=\(.split | tojson)"' \
+        "$ROUTING_STATE_FILE" 2>/dev/null | while IFS= read -r _l; do msg "$_l"; done
+    local _i=0 _line
+    while IFS= read -r _line; do
+        msg "$_i. $_line"; _i=$((_i + 1))
+    done < <(jq -r '.rules[]? | "[\(.id)] (\(.owner)) \(.domains | join(",")) -> \(.action)"' \
+        "$ROUTING_STATE_FILE" 2>/dev/null)
+    (( _i == 0 )) && msg "$(tr_msg split_no_rules)"
+    # Conflicts: an "all" rule shadows everything after it; the same match
+    # token routed to two actions is a conflict (first match wins).
+    jq -r '
+        .rules as $r
+        | ([$r | to_entries[] | select(.value.domains == ["all"]) | .key] | .[0] // null) as $all_at
+        | (if $all_at != null and $all_at < (($r | length) - 1)
+           then "conflict: rule \($all_at) (all) shadows \(($r | length) - $all_at - 1) later rule(s)"
+           else empty end),
+          ([$r[] | .domains[] as $d | {d:$d, a:.action}] | group_by(.d)
+           | map(select((map(.a) | unique | length) > 1))
+           | .[] | "conflict: \(.[0].d) routed to \(map(.a) | unique | join("/")) (first match wins)")
+    ' "$ROUTING_STATE_FILE" 2>/dev/null | while IFS= read -r _l; do
+        [[ -n "$_l" ]] && msg "${YELLOW}$_l${NC}"
+    done
+    if cn_block_enabled && cn_direct_rule_present; then
+        msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"
+    fi
+    # Coverage: split rules ride Xray/sing-box only; official Hy2 and
+    # native SS sidecars are covered by the CN blacklist, not by split
+    # rules. State the gap instead of implying full coverage.
+    local _cov=''
+    [[ -f /usr/local/etc/xray/config.json ]] && _cov="$_cov xray"
+    [[ -f /etc/sing-box/config.json ]] && _cov="$_cov sing-box"
+    msg "$(tprintf routing_coverage "${_cov:- none}")"
+    if [[ -f /etc/hysteria/config.yaml || -f /etc/shadowsocks/config.json ]]; then
+        msg "${YELLOW}$(tr_msg routing_coverage_gap)${NC}"
+    fi
+    # Diff vs live: state rules missing from live config (not yet applied).
+    local _cfg _core
+    for _core in xray singbox; do
+        case "$_core" in
+            xray) _cfg=/usr/local/etc/xray/config.json ;;
+            singbox) _cfg=/etc/sing-box/config.json ;;
+        esac
+        [[ -f "$_cfg" && ! -L "$_cfg" ]] || continue
+        local _missing
+        _missing=$(jq -r --slurpfile st "$ROUTING_STATE_FILE" --arg core "$_core" '
+            (if $core == "xray" then [.routing.rules[]?] else [.route.rules[]?] end) as $live
+            | [$st[0].rules[]? | (if $core == "xray" then .xray_rule else .singbox_rule end)
+               | select(. as $r | ($live | index($r)) == null)] | length
+        ' "$_cfg" 2>/dev/null || echo '?')
+        msg "$(tprintf routing_diff_live "$_core" "$_missing")"
+    done
+}
+
+routing_editor_menu() {
+    while true; do
+        clear
+        routing_preview
+        msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
+        msg "a. $(tr_msg split_rule_add)"
+        msg "d. $(tr_msg split_rule_del)"
+        msg "u. $(tr_msg routing_move_up)"
+        msg "n. $(tr_msg routing_move_down)"
+        msg "p. $(tr_msg routing_preview_item)"
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _choice _idx
+        read -r -p "$(tr_msg select_prompt) [a/d/u/n/p/0]: " _choice || return 0
+        case "$_choice" in
+            a|A) split_rule_add_interactive ;;
+            d|D) split_rule_del_interactive ;;
+            u|U|n|N)
+                read -r -p "$(tr_msg split_rule_del_prompt): " _idx || continue
+                local _dir=up; [[ "$_choice" == [nN] ]] && _dir=down
+                if routing_rule_move "$_idx" "$_dir" && routing_apply_all_managed; then
+                    msg "${GREEN}$(tr_msg split_rule_done)${NC}"
+                else
+                    msg "${RED}$(tr_msg split_rule_fail)${NC}"
+                fi
+                pause_return ;;
+            p|P) pause_return ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
+        esac
+    done
+}
+
+# ================= core rollback history =================
+# Current binary plus two retained generations per core, stored locally so
+# rollback works offline. Retention hooks install_binary_atomically, so
+# deploys and OTA upgrades both leave the replaced binary behind.
+# Rollback prechecks the candidate (executes it, validates the live config
+# with it where the core supports that), installs atomically, restarts,
+# and pins the version so the next OTA does not silently re-upgrade.
+
+core_history_dir() { printf '%s' "${ABOX_CORE_HISTORY_DIR:-/etc/ddr/core-history}"; }
+
+core_name_for_path() {
+    case "$1" in
+        /usr/local/bin/xray) printf 'xray' ;;
+        /usr/local/bin/sing-box) printf 'sing-box' ;;
+        /usr/local/bin/hysteria) printf 'hysteria' ;;
+        /usr/local/bin/ssserver) printf 'shadowsocks' ;;
+        *) return 1 ;;
+    esac
+}
+
+core_path_for_name() {
+    case "$1" in
+        xray) printf '/usr/local/bin/xray' ;;
+        sing-box|singbox) printf '/usr/local/bin/sing-box' ;;
+        hysteria) printf '/usr/local/bin/hysteria' ;;
+        shadowsocks|ssserver) printf '/usr/local/bin/ssserver' ;;
+        *) return 1 ;;
+    esac
+}
+
+core_binary_version() {
+    local _bin="$1" _out=''
+    [[ -x "$_bin" ]] || return 1
+    _out=$("$_bin" version 2>/dev/null | head -n 1) || _out=''
+    [[ -n "$_out" ]] || _out=$("$_bin" --version 2>/dev/null | head -n 1) || _out=''
+    printf '%s' "$_out" | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
+}
+
+# Retain the binary currently at $1 (a core path) as a new generation.
+core_history_retain() {
+    local _path="$1" _core _ver _dir _gen _tmp
+    _core=$(core_name_for_path "$_path") || return 0
+    [[ -f "$_path" && ! -L "$_path" && -x "$_path" ]] || return 0
+    _ver=$(core_binary_version "$_path" 2>/dev/null || true)
+    [[ -n "$_ver" ]] || _ver='unknown'
+    _dir="$(core_history_dir)/$_core"
+    install -d -m 755 -- "$_dir" || return 1
+    _gen="$_dir/${_ver}-$(date +%s)-$$"
+    _tmp=$(mktemp -d "$_dir/.gen.XXXXXX") || return 1
+    if ! install -m 755 -- "$_path" "$_tmp/binary" 2>/dev/null; then
+        rm -rf -- "$_tmp"; return 1
+    fi
+    jq -n --arg core "$_core" --arg ver "$_ver" \
+        --arg sha "$(sha256sum -- "$_tmp/binary" 2>/dev/null | awk '{print $1}')" \
+        '{core:$core, version:$ver, sha256:$sha, retained_at:(now|floor)}' \
+        > "$_tmp/meta.json" 2>/dev/null || { rm -rf -- "$_tmp"; return 1; }
+    chmod 644 "$_tmp/meta.json" || { rm -rf -- "$_tmp"; return 1; }
+    mv -- "$_tmp" "$_gen" || { rm -rf -- "$_tmp"; return 1; }
+    core_history_prune "$_core"
+}
+
+# Keep the newest two generations.
+core_history_prune() {
+    local _core="$1" _dir _n=0 _g
+    _dir="$(core_history_dir)/$_core"
+    [[ -d "$_dir" ]] || return 0
+    while IFS= read -r _g; do
+        _n=$((_n + 1))
+        if (( _n > 2 )); then rm -rf -- "$_dir/$_g"; fi
+    done < <(ls -1t -- "$_dir" 2>/dev/null | grep -v '^\.')
+}
+
+core_history_list() {
+    local _core="$1" _dir _g
+    _dir="$(core_history_dir)/$_core"
+    [[ -d "$_dir" ]] || return 0
+    ls -1t -- "$_dir" 2>/dev/null | grep -v '^\.' | while IFS= read -r _g; do
+        printf '%s\t%s\n' "$_g" "$(jq -r '.version // "?"' "$_dir/$_g/meta.json" 2>/dev/null)"
+    done
+}
+
+core_pin_file() { printf '%s/%s.pin' "$(core_history_dir)" "$1"; }
+
+core_pin_get() {
+    local _f; _f=$(core_pin_file "$1")
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    head -n 1 -- "$_f" 2>/dev/null | tr -d '[:space:]'
+}
+
+core_pin_set() {
+    local _core="$1" _ver="$2" _dir
+    _dir=$(core_history_dir)
+    install -d -m 755 -- "$_dir" || return 1
+    printf '%s\n' "$_ver" > "$(core_pin_file "$_core")" || return 1
+    chmod 644 "$(core_pin_file "$_core")" || return 1
+}
+
+core_pin_clear() { rm -f -- "$(core_pin_file "$1")"; }
+
+# Candidate precheck: execute it and, where supported, validate the live
+# config with the candidate binary before anything is replaced.
+core_candidate_precheck() {
+    local _core="$1" _bin="$2"
+    [[ -x "$_bin" ]] || return 1
+    core_binary_version "$_bin" >/dev/null 2>&1 || return 1
+    case "$_core" in
+        xray)
+            if [[ -f /usr/local/etc/xray/config.json ]]; then
+                XRAY_LOCATION_ASSET="$(cn_geo_dir)" "$_bin" run -test \
+                    -config /usr/local/etc/xray/config.json >/dev/null 2>&1 || return 1
+            fi ;;
+        sing-box)
+            if [[ -f /etc/sing-box/config.json ]]; then
+                "$_bin" check -c /etc/sing-box/config.json >/dev/null 2>&1 || return 1
+            fi ;;
+    esac
+}
+
+# $1 = core, $2 = generation dir name (default: newest retained)
+core_rollback() {
+    local _core="$1" _gen="${2:-}" _path _dir _bin _ver _srv
+    _path=$(core_path_for_name "$_core") || return 1
+    case "$_core" in singbox) _core='sing-box' ;; ssserver) _core='shadowsocks' ;; esac
+    _dir="$(core_history_dir)/$_core"
+    if [[ -z "$_gen" ]]; then
+        _gen=$(ls -1t -- "$_dir" 2>/dev/null | grep -v '^\.' | head -n 1)
+    fi
+    [[ -n "$_gen" && "$_gen" != */* && -f "$_dir/$_gen/binary" ]] || {
+        msg "${RED}$(tr_msg core_rollback_none)${NC}"; return 1; }
+    _bin="$_dir/$_gen/binary"
+    _ver=$(jq -r '.version // empty' "$_dir/$_gen/meta.json" 2>/dev/null)
+    # Integrity: the retained binary must still match its recorded hash.
+    local _sha _want
+    _sha=$(sha256sum -- "$_bin" 2>/dev/null | awk '{print $1}')
+    _want=$(jq -r '.sha256 // empty' "$_dir/$_gen/meta.json" 2>/dev/null)
+    if [[ -n "$_want" && "$_sha" != "$_want" ]]; then
+        msg "${RED}$(tr_msg core_rollback_hash_fail)${NC}"; return 1
+    fi
+    chmod 755 "$_bin" 2>/dev/null || true
+    if ! core_candidate_precheck "$_core" "$_bin"; then
+        msg "${RED}$(tr_msg core_rollback_precheck_fail)${NC}"; return 1
+    fi
+    # install_binary_atomically retains the outgoing binary as a new
+    # generation, so a rollback is itself reversible.
+    install_binary_atomically "$_bin" "$_path" || return 1
+    case "$_core" in
+        xray) _srv=xray ;; sing-box) _srv=sing-box ;;
+        hysteria) _srv=hysteria ;; shadowsocks) _srv=shadowsocks ;;
+    esac
+    if declare -F is_service_running >/dev/null 2>&1 && is_service_running "$_srv" 2>/dev/null; then
+        restart_service_soft "$_srv" >/dev/null 2>&1 || return 1
+    fi
+    [[ -n "$_ver" ]] && core_pin_set "$_core" "$_ver"
+    # A sing-box rollback may need the CN rule-set recompiled by the
+    # rolled-back binary; refresh derived artifacts best-effort.
+    cn_block_refresh >/dev/null 2>&1 || true
+    msg "${GREEN}$(tprintf core_rollback_done "$_core" "${_ver:-$_gen}")${NC}"
+}
+
+core_rollback_menu() {
+    while true; do
+        clear
+        msg "${BOLD}${GREEN}$(tr_msg core_rollback_title)${NC}"
+        local _core _path _cur _pin
+        for _core in xray sing-box hysteria shadowsocks; do
+            _path=$(core_path_for_name "$_core")
+            _cur=$(core_binary_version "$_path" 2>/dev/null || echo '-')
+            _pin=$(core_pin_get "$_core" 2>/dev/null || echo '-')
+            msg "$(tprintf core_rollback_line "$_core" "$_cur" "$_pin")"
+            core_history_list "$_core" | while IFS=$'\t' read -r _g _v; do
+                msg "    $_g ($_v)"
+            done
+        done
+        msg "${CYAN}1.${NC} Xray  ${CYAN}2.${NC} sing-box  ${CYAN}3.${NC} Hysteria 2  ${CYAN}4.${NC} Shadowsocks-2022"
+        msg "${CYAN}5.${NC} $(tr_msg core_pin_clear_item)"
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _choice
+        read -r -p "$(tr_msg select_prompt) [0-5]: " _choice || return 0
+        _choice=$(normalize_fa_ar_digits "${_choice:-}")
+        case "$_choice" in
+            1) core_rollback xray || true; pause_return ;;
+            2) core_rollback sing-box || true; pause_return ;;
+            3) core_rollback hysteria || true; pause_return ;;
+            4) core_rollback shadowsocks || true; pause_return ;;
+            5)
+                local _c
+                for _c in xray sing-box hysteria shadowsocks; do core_pin_clear "$_c"; done
+                msg "${GREEN}$(tr_msg core_pin_cleared)${NC}"; pause_return ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
+        esac
+    done
+}
+
+# ================= parameterized non-interactive CLI =================
+# deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
+# Exit codes: 0 ok, 2 argv/manifest invalid, 3 precondition/conflict,
+# 4 apply failed, 5 partial. argv and the manifest are fully validated
+# before any side effect. Secrets never live in the manifest: they go in a
+# separate 0600 file named by manifest.secrets_file. --plan is read-only.
+# --apply is idempotent: re-running the same manifest converges to no-op.
+# Uninstall is deliberately not parameterized (phase 2).
+
+abox_answer_get() {
+    local _key="$1"
+    [[ -n "${ABOX_ANSWERS_FILE:-}" && -f "$ABOX_ANSWERS_FILE" ]] || return 1
+    jq -er --arg k "$_key" 'if has($k) then .[$k] | tostring else empty end' \
+        "$ABOX_ANSWERS_FILE" 2>/dev/null
+}
+
+# $1=key $2=varname $3=prompt
+abox_answer_read() {
+    local _key="$1" _var="$2" _prompt="$3" _val
+    if _val=$(abox_answer_get "$_key"); then
+        printf -v "$_var" '%s' "$_val"
+        return 0
+    fi
+    local _input
+    read -r -p "$_prompt" _input || return 1
+    printf -v "$_var" '%s' "$_input"
+}
+
+fusion_cli_emit() {
+    # $1=rc $2=action $3=detail; honors --json via ABOX_CLI_JSON
+    if [[ "${ABOX_CLI_JSON:-0}" == '1' ]]; then
+        jq -cn --argjson rc "$1" --arg action "$2" --arg detail "$3" \
+            '{ok:($rc == 0), exit_code:$rc, action:$action, detail:$detail}'
+    else
+        msg "[$2] $3"
+    fi
+}
+
+fusion_manifest_validate() {
+    local _f="$1"
+    [[ -f "$_f" && ! -L "$_f" ]] || return 2
+    jq -e '
+        type == "object" and .version == 1
+        and ((.deploy // {}) | type == "object")
+        and ((.policy // {}) | type == "object")
+        and ((.upgrade // {}) | type == "object")
+        and ([.. | objects | keys[] | select(. != "secrets_file")]
+            | map(select(test("(?i)password|secret|token|private_key|uuid")))
+            | length == 0)
+        and ((.deploy.core // "xray") | IN("xray","singbox","hysteria"))
+        and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP"))
+        and ((.policy.cn_block // null) | IN(null,true,false))
+        and ((.policy.preset.warp // null) | IN(null,"streaming","cn-direct","global"))
+        and ((.policy.rules // []) | type == "array")
+        and ((.upgrade.cores // []) | type == "array")
+    ' "$_f" >/dev/null 2>&1 || return 2
+    # Rule match tokens must pass the same typed validation as the editor.
+    local _m
+    while IFS= read -r _m; do
+        [[ -n "$_m" ]] || continue
+        routing_validate_match_csv "$_m" || return 2
+    done < <(jq -r '.policy.rules[]?.match // empty' "$_f" 2>/dev/null)
+    # Secrets file, when named, must be a regular 0600 file.
+    local _sf
+    _sf=$(jq -r '.secrets_file // empty' "$_f" 2>/dev/null)
+    if [[ -n "$_sf" ]]; then
+        [[ -f "$_sf" && ! -L "$_sf" ]] || return 2
+        local _mode
+        _mode=$(stat -c %a -- "$_sf" 2>/dev/null || stat -f %Lp -- "$_sf" 2>/dev/null)
+        [[ "$_mode" == '600' ]] || return 2
+        jq -e 'type == "object"' "$_sf" >/dev/null 2>&1 || return 2
+    fi
+    return 0
+}
+
+fusion_cli_plan() {
+    local _cmd="$1" _f="$2" _detail=''
+    case "$_cmd" in
+        policy)
+            local _want _cur _preset _rules
+            _want=$(jq -r 'if .policy.cn_block == null then "keep" else (.policy.cn_block | tostring) end' "$_f")
+            if cn_block_enabled; then _cur=true; else _cur=false; fi
+            _preset=$(jq -r '.policy.preset.warp // "-"' "$_f")
+            _rules=$(jq -r '(.policy.rules // []) | length' "$_f")
+            _detail="cn_block: $_cur -> $_want; warp_preset=$_preset; rules_to_ensure=$_rules"
+            if [[ "$_preset" == 'cn-direct' && "$_want" == 'true' ]]; then
+                fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
+                return 3
+            fi
+            ;;
+        deploy)
+            local _core _mode _cn
+            _core=$(jq -r '.deploy.core // "xray"' "$_f")
+            _mode=$(jq -r '.deploy.mode // "ALL"' "$_f")
+            _cn=$(jq -r 'if .deploy.cn_block == null then "keep" else (.deploy.cn_block | tostring) end' "$_f")
+            load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" >/dev/null 2>&1 || true
+            _detail="deploy $_core/$_mode (current ${CORE:-none}/${MODE:-none}); cn_block=$_cn"
+            ;;
+        upgrade)
+            local _cores _c _v
+            _cores=$(jq -r '(.upgrade.cores // []) | join(",")' "$_f")
+            _detail="upgrade cores: ${_cores:-none}"
+            for _c in $(jq -r '.upgrade.cores[]?' "$_f" 2>/dev/null); do
+                _v=$(core_binary_version "$(core_path_for_name "$_c" 2>/dev/null)" 2>/dev/null || echo '-')
+                _detail="$_detail; $_c current=$_v pin=$(core_pin_get "$_c" 2>/dev/null || echo '-')"
+            done
+            ;;
+    esac
+    fusion_cli_emit 0 plan "$_detail"
+    return 0
+}
+
+fusion_cli_apply_policy() {
+    local _f="$1" _rc=0 _partial=0
+    local _want
+    _want=$(jq -r 'if .policy.cn_block == null then "keep" else (.policy.cn_block | tostring) end' "$_f")
+    if [[ "$_want" == 'true' ]] && ! cn_block_enabled; then
+        cn_block_enable || _rc=4
+    elif [[ "$_want" == 'false' ]] && cn_block_enabled; then
+        cn_block_disable || _rc=4
+    fi
+    local _preset
+    _preset=$(jq -r '.policy.preset.warp // empty' "$_f")
+    if [[ -n "$_preset" ]]; then
+        if [[ "$_preset" == 'cn-direct' ]] && cn_block_enabled; then
+            fusion_cli_emit 3 apply 'conflict: cn-direct preset while cn_block is on'
+            return 3
+        fi
+        # Idempotent: same preset already recorded and owned rules present.
+        local _cur_preset=''
+        [[ -f "$ROUTING_STATE_FILE" ]] && _cur_preset=$(jq -r '.presets.warp // empty' "$ROUTING_STATE_FILE" 2>/dev/null)
+        if [[ "$_cur_preset" != "$_preset" ]]; then
+            warp_apply_preset "$_preset" || _rc=4
+        fi
+    fi
+    local _split_name _split_out
+    _split_name=$(jq -r '.policy.split_preset.name // empty' "$_f")
+    _split_out=$(jq -r '.policy.split_preset.outbound // empty' "$_f")
+    if [[ -n "$_split_name" && -n "$_split_out" ]]; then
+        local _cur_split=''
+        [[ -f "$ROUTING_STATE_FILE" ]] && _cur_split=$(jq -r --arg k "$_split_name" '.presets.split[$k] // empty' "$ROUTING_STATE_FILE" 2>/dev/null)
+        if [[ "$_cur_split" != "$_split_out" ]]; then
+            split_apply_preset "$_split_name" "$_split_out" || _rc=4
+        fi
+    fi
+    # Rules: ensure present (match+action+owner), never duplicate.
+    local _match _action _owner _exists
+    while IFS=$'\t' read -r _match _action _owner; do
+        [[ -n "$_match" && -n "$_action" ]] || continue
+        _owner="${_owner:-custom}"
+        _exists=0
+        if [[ -f "$ROUTING_STATE_FILE" ]]; then
+            jq -e --arg m "$_match" --arg a "$_action" --arg o "$_owner" \
+                '[.rules[]? | select((.domains | join(",")) == $m and .action == $a
+                    and (.owner // "custom") == $o)] | length > 0' \
+                "$ROUTING_STATE_FILE" >/dev/null 2>&1 && _exists=1
+        fi
+        if (( _exists == 0 )); then
+            if ABOX_RULE_OWNER="$_owner" routing_rule_add "$_match" "$_action"; then
+                routing_apply_all_managed || _partial=1
+            else
+                _rc=4
+            fi
+        fi
+    done < <(jq -r '.policy.rules[]? | [.match, .action, (.owner // "custom")] | @tsv' "$_f" 2>/dev/null)
+    if (( _rc != 0 )); then
+        fusion_cli_emit 4 apply 'policy apply failed'
+        return 4
+    fi
+    if (( _partial != 0 )); then
+        fusion_cli_emit 5 apply 'policy state updated; live apply partial'
+        return 5
+    fi
+    fusion_cli_emit 0 apply 'policy converged'
+    return 0
+}
+
+fusion_cli_apply_deploy() {
+    local _f="$1"
+    local _core _mode _cn
+    _core=$(jq -r '.deploy.core // "xray"' "$_f")
+    _mode=$(jq -r '.deploy.mode // "ALL"' "$_f")
+    _cn=$(jq -r 'if .deploy.cn_block == null then "keep" else (.deploy.cn_block | tostring) end' "$_f")
+    load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" >/dev/null 2>&1 || true
+    # Idempotent no-op: same stack already deployed and policy already set.
+    local _core_norm="$_core"; [[ "$_core_norm" == 'singbox' ]] && _core_norm='singbox'
+    if [[ "${CORE:-}" == "$_core_norm" && "${MODE:-}" == "$_mode" \
+          && "${ABOX_MANIFEST_FORCE:-0}" != '1' ]]; then
+        if [[ "$_cn" == 'keep' ]] \
+           || { [[ "$_cn" == 'true' ]] && cn_block_enabled; } \
+           || { [[ "$_cn" == 'false' ]] && ! cn_block_enabled; }; then
+            fusion_cli_emit 0 apply "already deployed $_core/$_mode; no-op"
+            return 0
+        fi
+    fi
+    if [[ "$_cn" != 'keep' ]]; then
+        cn_policy_write "$_cn" || { fusion_cli_emit 4 apply 'policy write failed'; return 4; }
+    fi
+    # Answers file for the wizard prompts (no secrets in it).
+    local _answers
+    _answers=$(mktemp) || return 4
+    jq -c '{
+        vless_port:(.deploy.ports.vless // "" | tostring),
+        xhttp_port:(.deploy.ports.xhttp // "" | tostring),
+        hy2_port:(.deploy.ports.hy2 // "" | tostring),
+        ss_port:(.deploy.ports.ss // "" | tostring),
+        sni:(.deploy.sni // ""),
+        sni_continue:"y",
+        hy2_domain:(.deploy.hy2_domain // ""),
+        hy2_acme_dns:(.deploy.hy2_acme_dns // "n"),
+        hy2_hop:(.deploy.hy2_hop // "n"),
+        hy2_down:(.deploy.hy2_down // "" | tostring),
+        hy2_up:(.deploy.hy2_up // "" | tostring),
+        hy2_masq:(.deploy.hy2_masq // ""),
+        ss_whitelist:(.deploy.ss_whitelist // ""),
+        keepalive:(.deploy.keepalive // "n"),
+        replace_choice:(.deploy.replace_choice // "1"),
+        prune_confirm:"y"
+    } | with_entries(select(.value != ""))' "$_f" > "$_answers" 2>/dev/null \
+        || { rm -f -- "$_answers"; fusion_cli_emit 2 apply 'answers build failed'; return 2; }
+    chmod 600 "$_answers"
+    # Secrets: only into the environment slots the wizard already reads.
+    local _sf _tok
+    _sf=$(jq -r '.secrets_file // empty' "$_f" 2>/dev/null)
+    if [[ -n "$_sf" ]]; then
+        _tok=$(jq -r '.hy2_acme_cf_token // empty' "$_sf" 2>/dev/null)
+        if [[ -n "$_tok" ]]; then
+            ABOX_HY2_ACME_DNS_PROVIDER='cloudflare'
+            ABOX_HY2_ACME_DNS_CF_API_TOKEN="$_tok"
+            export ABOX_HY2_ACME_DNS_PROVIDER ABOX_HY2_ACME_DNS_CF_API_TOKEN
+        fi
+    fi
+    local _impl_ss _impl_hy2
+    _impl_ss=$(jq -r '.deploy.impl.ss // empty' "$_f")
+    _impl_hy2=$(jq -r '.deploy.impl.hy2 // empty' "$_f")
+    [[ -n "$_impl_ss" ]] && export ABOX_SS_IMPL="$_impl_ss"
+    [[ -n "$_impl_hy2" ]] && export ABOX_HY2_IMPL="$_impl_hy2"
+    ABOX_ANSWERS_FILE="$_answers"
+    ABOX_FAST=1
+    export ABOX_ANSWERS_FILE ABOX_FAST
+    local _rc=0
+    case "$_core" in
+        xray) deploy_xray "$_mode" || _rc=4 ;;
+        singbox) deploy_singbox "$_mode" || _rc=4 ;;
+        hysteria) deploy_official_hy2 NORMAL || _rc=4 ;;
+    esac
+    rm -f -- "$_answers"
+    unset ABOX_ANSWERS_FILE
+    if (( _rc != 0 )); then
+        fusion_cli_emit 4 apply "deploy $_core/$_mode failed"
+        return 4
+    fi
+    fusion_cli_emit 0 apply "deployed $_core/$_mode"
+    return 0
+}
+
+fusion_cli_apply_upgrade() {
+    local _f="$1" _rc=0 _partial=0 _c _pin
+    # Pins first: a pinned core upgrades only to its pin.
+    while IFS=$'\t' read -r _c _pin; do
+        [[ -n "$_c" && -n "$_pin" ]] || continue
+        core_pin_set "$_c" "$_pin" || _rc=4
+    done < <(jq -r '(.upgrade.pin // {}) | to_entries[] | [.key, .value] | @tsv' "$_f" 2>/dev/null)
+    local _rollback
+    _rollback=$(jq -r '.upgrade.rollback // empty' "$_f")
+    if [[ -n "$_rollback" ]]; then
+        core_rollback "$_rollback" || _rc=4
+    fi
+    for _c in $(jq -r '.upgrade.cores[]?' "$_f" 2>/dev/null); do
+        local _tag="$_c"
+        [[ "$_tag" == 'sing-box' ]] && _tag='singbox'
+        if core_upgrade_transaction_attempt "$_tag" upgrade_core_only_by_tag "$_tag"; then
+            :
+        else
+            _partial=1
+        fi
+    done
+    if (( _rc != 0 )); then
+        fusion_cli_emit 4 apply 'upgrade failed'
+        return 4
+    fi
+    if (( _partial != 0 )); then
+        fusion_cli_emit 5 apply 'some cores failed to upgrade'
+        return 5
+    fi
+    fusion_cli_emit 0 apply 'upgrade converged'
+    return 0
+}
+
+# Entry: fusion_cli deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
+fusion_cli() {
+    local _cmd="${1:-}"; shift || true
+    local _manifest='' _mode='' _json=0
+    while (( $# > 0 )); do
+        case "$1" in
+            --manifest) [[ $# -ge 2 ]] || return 2; _manifest="$2"; shift 2 ;;
+            --plan) [[ -z "$_mode" ]] || return 2; _mode=plan; shift ;;
+            --apply) [[ -z "$_mode" ]] || return 2; _mode=apply; shift ;;
+            --json) _json=1; shift ;;
+            *) return 2 ;;
+        esac
+    done
+    case "$_cmd" in deploy|policy|upgrade) ;; *) return 2 ;; esac
+    [[ -n "$_manifest" && -n "$_mode" ]] || return 2
+    ABOX_CLI_JSON="$_json"
+    fusion_manifest_validate "$_manifest" || {
+        fusion_cli_emit 2 "$_mode" 'manifest invalid'
+        return 2
+    }
+    if [[ "$_mode" == 'plan' ]]; then
+        fusion_cli_plan "$_cmd" "$_manifest"
+        return $?
+    fi
+    # Apply needs the runtime (lock, dirs, init detection) -- after argv
+    # and manifest validation, never before.
+    prepare_noninteractive_service_control
+    case "$_cmd" in
+        policy) fusion_cli_apply_policy "$_manifest" ;;
+        deploy) fusion_cli_apply_deploy "$_manifest" ;;
+        upgrade) fusion_cli_apply_upgrade "$_manifest" ;;
+    esac
+}
+# Fusion i18n (six languages, protocol names untranslated)
+_TR_MSG['zh:cn_block_title']='大陆黑名单（全协议）'
+_TR_MSG['en:cn_block_title']='Mainland blacklist (all protocols)'
+_TR_MSG['ru:cn_block_title']='Блокировка материкового Китая (все протоколы)'
+_TR_MSG['fa:cn_block_title']='مسدودسازی سرزمین اصلی (همه پروتکل‌ها)'
+_TR_MSG['zh-tw:cn_block_title']='大陸黑名單（全協議）'
+_TR_MSG['ja:cn_block_title']='本土ブラックリスト（全プロトコル）'
+_TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[Y/N]: '
+_TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [Y/N]: '
+_TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [Y/N]: '
+_TR_MSG['fa:cn_block_deploy_ask']='مسدودسازی سرزمین اصلی فعال شود؟ همه پروتکل‌ها دامنه‌ها و IPهای سرزمین اصلی را مسدود می‌کنند (پیش‌فرض خاموش) [Y/N]: '
+_TR_MSG['zh-tw:cn_block_deploy_ask']='是否開啟大陸黑名單？開啟後所有協議將攔截大陸域名與 IP（預設關閉）[Y/N]: '
+_TR_MSG['ja:cn_block_deploy_ask']='本土ブラックリストを有効にしますか？全プロトコルで本土ドメインと IP を遮断します（既定オフ）[Y/N]: '
+_TR_MSG['zh:cn_block_enable_item']='开启大陆黑名单'
+_TR_MSG['en:cn_block_enable_item']='Enable mainland blacklist'
+_TR_MSG['ru:cn_block_enable_item']='Включить блокировку материка'
+_TR_MSG['fa:cn_block_enable_item']='فعال‌سازی مسدودسازی سرزمین اصلی'
+_TR_MSG['zh-tw:cn_block_enable_item']='開啟大陸黑名單'
+_TR_MSG['ja:cn_block_enable_item']='本土ブラックリストを有効化'
+_TR_MSG['zh:cn_block_disable_item']='关闭大陆黑名单'
+_TR_MSG['en:cn_block_disable_item']='Disable mainland blacklist'
+_TR_MSG['ru:cn_block_disable_item']='Выключить блокировку материка'
+_TR_MSG['fa:cn_block_disable_item']='غیرفعال‌سازی مسدودسازی سرزمین اصلی'
+_TR_MSG['zh-tw:cn_block_disable_item']='關閉大陸黑名單'
+_TR_MSG['ja:cn_block_disable_item']='本土ブラックリストを無効化'
+_TR_MSG['zh:cn_block_refresh_item']='立即更新 Geo 数据并重新派生'
+_TR_MSG['en:cn_block_refresh_item']='Update Geo data and re-derive now'
+_TR_MSG['ru:cn_block_refresh_item']='Обновить Geo и перестроить сейчас'
+_TR_MSG['fa:cn_block_refresh_item']='به‌روزرسانی Geo و بازسازی اکنون'
+_TR_MSG['zh-tw:cn_block_refresh_item']='立即更新 Geo 資料並重新派生'
+_TR_MSG['ja:cn_block_refresh_item']='Geo データを更新して再生成'
+_TR_MSG['zh:cn_block_state_on']='大陆黑名单：已开启'
+_TR_MSG['en:cn_block_state_on']='Mainland blacklist: ON'
+_TR_MSG['ru:cn_block_state_on']='Блокировка материка: ВКЛ'
+_TR_MSG['fa:cn_block_state_on']='مسدودسازی سرزمین اصلی: روشن'
+_TR_MSG['zh-tw:cn_block_state_on']='大陸黑名單：已開啟'
+_TR_MSG['ja:cn_block_state_on']='本土ブラックリスト: オン'
+_TR_MSG['zh:cn_block_state_off']='大陆黑名单：已关闭（默认）'
+_TR_MSG['en:cn_block_state_off']='Mainland blacklist: OFF (default)'
+_TR_MSG['ru:cn_block_state_off']='Блокировка материка: ВЫКЛ (по умолчанию)'
+_TR_MSG['fa:cn_block_state_off']='مسدودسازی سرزمین اصلی: خاموش (پیش‌فرض)'
+_TR_MSG['zh-tw:cn_block_state_off']='大陸黑名單：已關閉（預設）'
+_TR_MSG['ja:cn_block_state_off']='本土ブラックリスト: オフ（既定）'
+_TR_MSG['zh:cn_block_enabled_done']='大陆黑名单已开启并同步到全部协议。'
+_TR_MSG['en:cn_block_enabled_done']='Mainland blacklist enabled and synced to all protocols.'
+_TR_MSG['ru:cn_block_enabled_done']='Блокировка материка включена и синхронизирована со всеми протоколами.'
+_TR_MSG['fa:cn_block_enabled_done']='مسدودسازی سرزمین اصلی فعال و با همه پروتکل‌ها همگام شد.'
+_TR_MSG['zh-tw:cn_block_enabled_done']='大陸黑名單已開啟並同步到全部協議。'
+_TR_MSG['ja:cn_block_enabled_done']='本土ブラックリストを有効化し全プロトコルに同期しました。'
+_TR_MSG['zh:cn_block_disabled_done']='大陆黑名单已关闭，配置已恢复。'
+_TR_MSG['en:cn_block_disabled_done']='Mainland blacklist disabled; configs restored.'
+_TR_MSG['ru:cn_block_disabled_done']='Блокировка материка выключена; конфигурации восстановлены.'
+_TR_MSG['fa:cn_block_disabled_done']='مسدودسازی سرزمین اصلی غیرفعال شد؛ پیکربندی‌ها بازگردانده شدند.'
+_TR_MSG['zh-tw:cn_block_disabled_done']='大陸黑名單已關閉，配置已恢復。'
+_TR_MSG['ja:cn_block_disabled_done']='本土ブラックリストを無効化し設定を復元しました。'
+_TR_MSG['zh:cn_block_derive_fail']='Geo 数据派生失败：请确认 Loyalsoldier geoip/geosite.dat 已安装，旧配置保持不变。'
+_TR_MSG['en:cn_block_derive_fail']='Geo derivation failed: ensure Loyalsoldier geoip/geosite.dat are installed; previous configs kept.'
+_TR_MSG['ru:cn_block_derive_fail']='Ошибка вывода Geo: убедитесь, что Loyalsoldier geoip/geosite.dat установлены; прежние конфигурации сохранены.'
+_TR_MSG['fa:cn_block_derive_fail']='مشتق‌سازی Geo ناموفق بود: از نصب Loyalsoldier geoip/geosite.dat مطمئن شوید؛ پیکربندی قبلی حفظ شد.'
+_TR_MSG['zh-tw:cn_block_derive_fail']='Geo 資料派生失敗：請確認 Loyalsoldier geoip/geosite.dat 已安裝，舊配置保持不變。'
+_TR_MSG['ja:cn_block_derive_fail']='Geo 生成に失敗しました。Loyalsoldier geoip/geosite.dat の有無を確認してください。旧設定は保持されます。'
+_TR_MSG['zh:cn_block_conflict_cn_direct']='冲突：cn-direct 预设（大陆直连）与大陆黑名单互斥，请先切换预设或关闭黑名单。'
+_TR_MSG['en:cn_block_conflict_cn_direct']='Conflict: the cn-direct preset and the mainland blacklist are mutually exclusive; switch preset or disable the blacklist first.'
+_TR_MSG['ru:cn_block_conflict_cn_direct']='Конфликт: пресет cn-direct и блокировка материка взаимоисключающие; сначала смените пресет или выключите блокировку.'
+_TR_MSG['fa:cn_block_conflict_cn_direct']='تعارض: پیش‌تنظیم cn-direct و مسدودسازی سرزمین اصلی ناسازگارند؛ ابتدا پیش‌تنظیم را عوض یا مسدودسازی را خاموش کنید.'
+_TR_MSG['zh-tw:cn_block_conflict_cn_direct']='衝突：cn-direct 預設（大陸直連）與大陸黑名單互斥，請先切換預設或關閉黑名單。'
+_TR_MSG['ja:cn_block_conflict_cn_direct']='競合: cn-direct プリセットと本土ブラックリストは排他的です。先にプリセット切替か無効化をしてください。'
+_TR_MSG['zh:cn_block_ss_weaker']='注意：Shadowsocks-2022 的 ACL 弱一档——白名单域名在该协议上无法豁免，可能一并被拦截。'
+_TR_MSG['en:cn_block_ss_weaker']='Note: the Shadowsocks-2022 ACL is one tier weaker -- whitelist domains cannot be exempted on that protocol and may be blocked too.'
+_TR_MSG['ru:cn_block_ss_weaker']='Примечание: ACL Shadowsocks-2022 на уровень слабее -- белые домены на этом протоколе не освобождаются и могут блокироваться.'
+_TR_MSG['fa:cn_block_ss_weaker']='توجه: ACL در Shadowsocks-2022 یک سطح ضعیف‌تر است؛ دامنه‌های سفید در این پروتکل معاف نمی‌شوند و ممکن است مسدود شوند.'
+_TR_MSG['zh-tw:cn_block_ss_weaker']='注意：Shadowsocks-2022 的 ACL 弱一檔——白名單域名在該協議上無法豁免，可能一併被攔截。'
+_TR_MSG['ja:cn_block_ss_weaker']='注意: Shadowsocks-2022 の ACL は一段弱く、ホワイトリストは免除されず遮断される場合があります。'
+_TR_MSG['zh:routing_editor_title']='分流规则编辑器'
+_TR_MSG['en:routing_editor_title']='Split-routing rule editor'
+_TR_MSG['ru:routing_editor_title']='Редактор правил разделения'
+_TR_MSG['fa:routing_editor_title']='ویرایشگر قوانین تفکیک ترافیک'
+_TR_MSG['zh-tw:routing_editor_title']='分流規則編輯器'
+_TR_MSG['ja:routing_editor_title']='振り分けルールエディタ'
+_TR_MSG['zh:routing_move_up']='上移规则'
+_TR_MSG['en:routing_move_up']='Move rule up'
+_TR_MSG['ru:routing_move_up']='Переместить правило вверх'
+_TR_MSG['fa:routing_move_up']='انتقال قانون به بالا'
+_TR_MSG['zh-tw:routing_move_up']='上移規則'
+_TR_MSG['ja:routing_move_up']='ルールを上へ'
+_TR_MSG['zh:routing_move_down']='下移规则'
+_TR_MSG['en:routing_move_down']='Move rule down'
+_TR_MSG['ru:routing_move_down']='Переместить правило вниз'
+_TR_MSG['fa:routing_move_down']='انتقال قانون به پایین'
+_TR_MSG['zh-tw:routing_move_down']='下移規則'
+_TR_MSG['ja:routing_move_down']='ルールを下へ'
+_TR_MSG['zh:routing_preview_item']='预览冲突与覆盖'
+_TR_MSG['en:routing_preview_item']='Preview conflicts and coverage'
+_TR_MSG['ru:routing_preview_item']='Предпросмотр конфликтов и покрытия'
+_TR_MSG['fa:routing_preview_item']='پیش‌نمایش تعارض و پوشش'
+_TR_MSG['zh-tw:routing_preview_item']='預覽衝突與覆蓋'
+_TR_MSG['ja:routing_preview_item']='競合とカバレッジのプレビュー'
+_TR_MSG['zh:routing_coverage']='分流规则覆盖核心：%s'
+_TR_MSG['en:routing_coverage']='Split rules cover cores: %s'
+_TR_MSG['ru:routing_coverage']='Правила разделения покрывают ядра: %s'
+_TR_MSG['fa:routing_coverage']='قوانین تفکیک هسته‌ها را پوشش می‌دهند: %s'
+_TR_MSG['zh-tw:routing_coverage']='分流規則覆蓋核心：%s'
+_TR_MSG['ja:routing_coverage']='振り分けルールの対象コア: %s'
+_TR_MSG['zh:routing_coverage_gap']='覆盖缺口：官方 Hysteria 2 / 原生 Shadowsocks-2022 旁路不承载分流规则（大陆黑名单可覆盖）。'
+_TR_MSG['en:routing_coverage_gap']='Coverage gap: official Hysteria 2 / native Shadowsocks-2022 sidecars do not carry split rules (the mainland blacklist does cover them).'
+_TR_MSG['ru:routing_coverage_gap']='Пробел покрытия: официальные Hysteria 2 / нативный Shadowsocks-2022 не несут правил разделения (блокировка материка их покрывает).'
+_TR_MSG['fa:routing_coverage_gap']='شکاف پوشش: Hysteria 2 رسمی / Shadowsocks-2022 بومی قوانین تفکیک را حمل نمی‌کنند (مسدودسازی سرزمین اصلی پوشش می‌دهد).'
+_TR_MSG['zh-tw:routing_coverage_gap']='覆蓋缺口：官方 Hysteria 2 / 原生 Shadowsocks-2022 旁路不承載分流規則（大陸黑名單可覆蓋）。'
+_TR_MSG['ja:routing_coverage_gap']='カバレッジ不足: 公式 Hysteria 2 / ネイティブ Shadowsocks-2022 は振り分け対象外です（本土ブラックリストは対象）。'
+_TR_MSG['zh:routing_diff_live']='与 %s 实时配置差异：%s 条规则尚未应用'
+_TR_MSG['en:routing_diff_live']='Diff vs live %s config: %s rule(s) not yet applied'
+_TR_MSG['ru:routing_diff_live']='Отличие от живой конфигурации %s: %s правил ещё не применено'
+_TR_MSG['fa:routing_diff_live']='تفاوت با پیکربندی زنده %s: %s قانون هنوز اعمال نشده'
+_TR_MSG['zh-tw:routing_diff_live']='與 %s 即時配置差異：%s 條規則尚未套用'
+_TR_MSG['ja:routing_diff_live']='ライブ %s 設定との差分: 未適用ルール %s 件'
+_TR_MSG['zh:core_rollback_title']='核心版本回退（本地保留两代）'
+_TR_MSG['en:core_rollback_title']='Core version rollback (two local generations)'
+_TR_MSG['ru:core_rollback_title']='Откат версии ядра (два локальных поколения)'
+_TR_MSG['fa:core_rollback_title']='بازگردانی نسخه هسته (دو نسل محلی)'
+_TR_MSG['zh-tw:core_rollback_title']='核心版本回退（本地保留兩代）'
+_TR_MSG['ja:core_rollback_title']='コア版ロールバック（ローカル2世代）'
+_TR_MSG['zh:core_rollback_line']='%s 当前 %s，钉版 %s'
+_TR_MSG['en:core_rollback_line']='%s current %s, pin %s'
+_TR_MSG['ru:core_rollback_line']='%s текущая %s, фиксация %s'
+_TR_MSG['fa:core_rollback_line']='%s فعلی %s، پین %s'
+_TR_MSG['zh-tw:core_rollback_line']='%s 目前 %s，釘版 %s'
+_TR_MSG['ja:core_rollback_line']='%s 現在 %s、ピン %s'
+_TR_MSG['zh:core_rollback_none']='没有可回退的保留版本。'
+_TR_MSG['en:core_rollback_none']='No retained version to roll back to.'
+_TR_MSG['ru:core_rollback_none']='Нет сохранённой версии для отката.'
+_TR_MSG['fa:core_rollback_none']='نسخه نگه‌داشته‌شده‌ای برای بازگردانی نیست.'
+_TR_MSG['zh-tw:core_rollback_none']='沒有可回退的保留版本。'
+_TR_MSG['ja:core_rollback_none']='ロールバックできる保持版がありません。'
+_TR_MSG['zh:core_rollback_hash_fail']='保留版本校验失败（哈希不一致），拒绝回退。'
+_TR_MSG['en:core_rollback_hash_fail']='Retained version failed integrity check (hash mismatch); rollback refused.'
+_TR_MSG['ru:core_rollback_hash_fail']='Сохранённая версия не прошла проверку целостности (хеш); откат отклонён.'
+_TR_MSG['fa:core_rollback_hash_fail']='نسخه نگه‌داشته‌شده بررسی یکپارچگی را رد کرد (هش)؛ بازگردانی رد شد.'
+_TR_MSG['zh-tw:core_rollback_hash_fail']='保留版本校驗失敗（雜湊不一致），拒絕回退。'
+_TR_MSG['ja:core_rollback_hash_fail']='保持版の整合性チェックに失敗しました。ロールバックを拒否します。'
+_TR_MSG['zh:core_rollback_precheck_fail']='候选版本预检失败（无法运行或配置校验不过），未做任何更改。'
+_TR_MSG['en:core_rollback_precheck_fail']='Candidate precheck failed (cannot run or config check failed); nothing changed.'
+_TR_MSG['ru:core_rollback_precheck_fail']='Предпроверка кандидата не пройдена (не запускается или проверка конфига); ничего не изменено.'
+_TR_MSG['fa:core_rollback_precheck_fail']='پیش‌بررسی نامزد ناموفق بود (اجرا یا بررسی پیکربندی)؛ چیزی تغییر نکرد.'
+_TR_MSG['zh-tw:core_rollback_precheck_fail']='候選版本預檢失敗（無法運行或配置校驗不過），未做任何更改。'
+_TR_MSG['ja:core_rollback_precheck_fail']='候補の事前チェックに失敗しました。変更はありません。'
+_TR_MSG['zh:core_rollback_done']='%s 已回退到 %s 并钉版（OTA 不会再自动升级，清除钉版后恢复）。'
+_TR_MSG['en:core_rollback_done']='%s rolled back to %s and pinned (OTA will not auto-upgrade until the pin is cleared).'
+_TR_MSG['ru:core_rollback_done']='%s откачено до %s и зафиксировано (OTA не обновит, пока фиксация не снята).'
+_TR_MSG['fa:core_rollback_done']='%s به %s بازگردانده و پین شد (OTA تا حذف پین خودکار ارتقا نمی‌دهد).'
+_TR_MSG['zh-tw:core_rollback_done']='%s 已回退到 %s 並釘版（OTA 不會再自動升級，清除釘版後恢復）。'
+_TR_MSG['ja:core_rollback_done']='%s を %s にロールバックしピン留めしました（ピン解除まで OTA は自動更新しません）。'
+_TR_MSG['zh:core_pin_clear_item']='清除全部钉版'
+_TR_MSG['en:core_pin_clear_item']='Clear all pins'
+_TR_MSG['ru:core_pin_clear_item']='Снять все фиксации'
+_TR_MSG['fa:core_pin_clear_item']='حذف همه پین‌ها'
+_TR_MSG['zh-tw:core_pin_clear_item']='清除全部釘版'
+_TR_MSG['ja:core_pin_clear_item']='全ピンを解除'
+_TR_MSG['zh:core_pin_cleared']='钉版已清除，OTA 恢复正常升级。'
+_TR_MSG['en:core_pin_cleared']='Pins cleared; OTA upgrades normally again.'
+_TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова обновляет обычно.'
+_TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
+_TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
+_TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
+# FUSION-END

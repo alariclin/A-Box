@@ -3260,7 +3260,7 @@ force_update_geo() {
     clear
     init_system_environment
     load_optional_abox_env_or_die
-    if ! abox_owns_service xray; then
+    if ! abox_owns_service xray && ! cn_block_enabled; then
         msg "${YELLOW}[!] $(tr_msg force_update_geo_no_xray)${NC}"
         pause_return
         return 0
@@ -5111,6 +5111,22 @@ upgrade_shadowsocks_core_only() {
 }
 
 upgrade_core_only_by_tag() {
+    # Fusion: a rollback pin holds OTA at the rolled-back version until
+    # the operator clears it (try-latest explicitly overrides the pin).
+    if [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" != '1' ]]; then
+        local _pin_core="$1" _pin_ver=''
+        case "$_pin_core" in singbox) _pin_core='sing-box' ;; esac
+        _pin_ver=$(core_pin_get "$_pin_core" 2>/dev/null || true)
+        if [[ -n "$_pin_ver" ]]; then
+            case "$1" in
+                xray) ABOX_XRAY_VERSION="$_pin_ver" ;;
+                singbox) ABOX_SINGBOX_VERSION="$_pin_ver" ;;
+                hysteria) ABOX_HYSTERIA_APP_VERSION="$_pin_ver" ;;
+                shadowsocks) ABOX_SHADOWSOCKS_VERSION="$_pin_ver" ;;
+            esac
+            export ABOX_XRAY_VERSION ABOX_SINGBOX_VERSION ABOX_HYSTERIA_APP_VERSION ABOX_SHADOWSOCKS_VERSION 2>/dev/null || true
+        fi
+    fi
     case "$1" in
         xray) upgrade_xray_core_only ;;
         singbox) upgrade_singbox_core_only ;;
@@ -5305,8 +5321,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} Upgrade current installed proxy cores only; preserve node parameters"
         msg "${CYAN}4.${NC} Show compatibility pin docs [U3]"
         msg "${CYAN}5.${NC} DANGER: try upstream latest cores (auto-rollback) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} Back"
-        read -r -p 'Select [0-5]: ' ota_choice || return 0
+        read -r -p 'Select [0-6]: ' ota_choice || return 0
         ota_choice=$(normalize_fa_ar_digits "$ota_choice")
             ;;
         ru)
@@ -5317,6 +5334,7 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} Обновить только установленные ядра; сохранить параметры узлов"
         msg "${CYAN}4.${NC} Показать документацию по фиксированным версиям [U3]"
         msg "${CYAN}5.${NC} ОПАСНО: попробовать последние ядра upstream (автооткат) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} Назад"
         read -r -p 'Выберите [0-5]: ' ota_choice || return 0
             ;;
@@ -5328,6 +5346,7 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} فقط هسته‌های نصب‌شده را ارتقا بده؛ پارامترهای نود حفظ شود"
         msg "${CYAN}4.${NC} نمایش مستندات نسخه‌های ثابت [U3]"
         msg "${CYAN}5.${NC} خطر: امتحان آخرین هسته‌های upstream (بازگشت خودکار) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} بازگشت"
         read -r -p 'انتخاب [0-5]: ' ota_choice || return 0
             ;;
@@ -5339,6 +5358,7 @@ ota_and_geo_menu() {
             msg "${CYAN}3.${NC} インストール済みのプロトコルコアのみをアップグレード（ノードパラメーターはリセットしません）"
             msg "${CYAN}4.${NC} 互換性のある固定バージョンの説明を表示 [U3]"
             msg "${CYAN}5.${NC} 危険: upstream の latest コアを試します（失敗時は自動ロールバック）[U3]"
+            msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
             msg "${CYAN}0.${NC} メインメニューに戻る"
             read -r -p '0～5 を選択してください: ' ota_choice || return 0
             ;;
@@ -5350,6 +5370,7 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} 僅升級當前已安裝協議核心，不重置節點引數"
         msg "${CYAN}4.${NC} 檢視相容釘扎說明 [U3]"
         msg "${CYAN}5.${NC} 危險：試用上游 latest 核心（失敗自動回滾）[U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主選單"
         read -r -p '請選擇 [0-5]: ' ota_choice || return 0
             ;;
@@ -5361,6 +5382,7 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} 仅升级当前已安装协议核心，不重置节点参数"
         msg "${CYAN}4.${NC} 查看兼容钉扎说明 [U3]"
         msg "${CYAN}5.${NC} 危险：试用上游 latest 核心（失败自动回滚）[U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主菜单"
         read -r -p '请选择 [0-5]: ' ota_choice || return 0
             ;;
@@ -5375,6 +5397,7 @@ ota_and_geo_menu() {
         3) upgrade_current_cores_only ;;
         4) show_core_pin_docs ;;
         5) try_latest_cores_danger ;;
+        6) core_rollback_menu ;;
         # 0/Enter goes back (header contract, cf. R16-F16-03):
         # empty input returns instead of "invalid input".
         "" ) return 0 ;;
@@ -6319,6 +6342,8 @@ Usage:
                                       安全转换旧版备份为 manifest v3 / Safely convert a legacy backup to manifest v3
   bash install.sh --xray-config-autorecover
                                       xray 配置损坏时从可信备份自动恢复一次（探针调用） / Auto-recover a damaged Xray config once from a trusted backup (probe call)
+  bash install.sh deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
+                                      非交互参数化部署/策略/升级（JSON 清单，密钥单独 0600 文件）/ Parameterized deploy/policy/upgrade from a JSON manifest
   bash install.sh --help             显示命令行帮助 / Show help
 EOF_HELP
 }

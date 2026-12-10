@@ -2286,6 +2286,9 @@ PY_XRC_ENUM
         fi
     fi
     if (( _restart_ok == 1 )); then
+        # Fusion: a restored backup may predate the CN blacklist policy;
+        # re-sync the segment and restart once more if it changed.
+        cn_sync_xray_live_restart_if_changed "$cfg" || true
         _xrc_marker_append "$marker" restored "$bad_sha" "$_good_src" || true
         _st_tmp=$(umask 077; mktemp "$(dirname "$statusf")/.xray-cfg-autorecover.status.XXXXXX") 2>/dev/null || true
         if [[ -n "$_st_tmp" ]]; then
@@ -3287,7 +3290,10 @@ setup_geo_cron() {
     local _l8_scripts_only=0
     [[ "${1:-}" == 'scripts-only' ]] && _l8_scripts_only=1
     command -v flock >/dev/null 2>&1 || die "$(tr_msg setup_geo_cron_flock_missing)"
-    if ! abox_owns_service xray; then
+    # Fusion: geo data also feeds the CN blacklist on sing-box/Hysteria/SS,
+    # so the weekly update stays installed while that policy is on even
+    # without an Xray stack.
+    if ! abox_owns_service xray && ! cn_block_enabled; then
         # L8: in 'scripts-only' mode the cron block is owned by the
         # restore merge; only the helper script is removed here.
         if (( _l8_scripts_only == 0 )); then
@@ -4067,10 +4073,21 @@ mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; res
 [[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
+# Fusion: without an Xray unit (CN blacklist on other cores only) there is
+# nothing to restart here; the derived-artifact refresh below restarts the
+# affected cores. A present-but-failing Xray still rolls the generation back.
 if is_systemd; then
-    systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
+    if [[ -f /etc/systemd/system/xray.service ]]; then
+        systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
+    else
+        restart_ok=1
+    fi
 else
-    rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
+    if [[ -x /etc/init.d/xray ]]; then
+        rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
+    else
+        restart_ok=1
+    fi
 fi
 if [[ "$restart_ok" != 1 ]]; then
     restore_geo_transaction || exit 1
@@ -4083,6 +4100,12 @@ if ! update_geo_ownership; then
     exit 1
 fi
 _geo_remove_transaction || exit 1
+# Fusion: re-derive CN-blacklist artifacts from the new generation and
+# re-sync every core. Failure keeps the previous derived generation; the
+# .dat pair itself is already committed and Xray/Hysteria read it directly.
+if [[ -f /etc/ddr/A-Box.sh ]]; then
+    /bin/bash /etc/ddr/A-Box.sh --cn-block-refresh >/dev/null 2>&1 || true
+fi
 EOF_GEO
     if [[ "${INIT_SYS:-}" == systemd ]]; then
         sed -i "s|^INIT_SYS_EXPECTED=.*|INIT_SYS_EXPECTED='systemd'|" "$ABOX_DIR/geo_update.sh" || die "$(tr_msg gu_mark)"

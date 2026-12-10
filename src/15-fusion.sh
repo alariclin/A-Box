@@ -1034,35 +1034,6 @@ cn_block_status() {
     msg "$(tr_msg cn_block_ss_weaker)"
 }
 
-cn_packs_menu() {
-    while true; do
-        clear
-        msg "${BOLD}${GREEN}$(tr_msg cn_block_packs_title)${NC}"
-        msg "$(tr_msg cn_block_packs_explain)"
-        local _i=1 _p
-        for _p in $ABOX_CN_PACKS; do
-            if cn_pack_enabled "$_p"; then
-                msg "${CYAN}$_i.${NC} $_p [on]"
-            else
-                msg "${CYAN}$_i.${NC} $_p [off]"
-            fi
-            _i=$((_i + 1))
-        done
-        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
-        local _choice
-        read -r -p "$(tr_msg select_prompt) [0-5]: " _choice || return 0
-        _choice=$(normalize_fa_ar_digits "${_choice:-}")
-        case "$_choice" in
-            1) cn_pack_toggle kaspersky || true ;;
-            2) cn_pack_toggle lenovo || true ;;
-            3) cn_pack_toggle hoyoverse || true ;;
-            4) cn_pack_toggle geetest || true ;;
-            5) cn_pack_toggle cnai || true ;;
-            ""|0) return 0 ;;
-            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
-        esac
-    done
-}
 
 cn_block_menu() {
     while true; do
@@ -2197,12 +2168,6 @@ _TR_MSG['zh-tw:cn_block_hktwmo_state_on']='港澳台：同時屏蔽'
 _TR_MSG['zh:cn_block_hktwmo_state_off']='港澳台：不屏蔽（默认）'
 _TR_MSG['en:cn_block_hktwmo_state_off']='Hong Kong/Taiwan/Macau: not blocked (default)'
 _TR_MSG['zh-tw:cn_block_hktwmo_state_off']='港澳台：不屏蔽（預設）'
-_TR_MSG['zh:cn_block_packs_title']='可选白名单包（默认关）'
-_TR_MSG['en:cn_block_packs_title']='Optional whitelist packs (off by default)'
-_TR_MSG['zh-tw:cn_block_packs_title']='可選白名單包（預設關）'
-_TR_MSG['zh:cn_block_packs_explain']='按需开启：Kaspersky 更新、Lenovo、米哈游游戏、极验验证码、大陆 AI。开启后这些域名可达大陆 IP。'
-_TR_MSG['en:cn_block_packs_explain']='Enable as needed: Kaspersky updates, Lenovo, HoYoverse games, Geetest captcha, mainland AI. Enabled pack domains may reach mainland IPs.'
-_TR_MSG['zh-tw:cn_block_packs_explain']='按需開啟：Kaspersky 更新、Lenovo、米哈遊遊戲、極驗驗證碼、大陸 AI。開啟後這些域名可達大陸 IP。'
 _TR_MSG['zh:cn_block_packs_state']='可选包已开：%s'
 _TR_MSG['en:cn_block_packs_state']='Optional packs on:%s'
 _TR_MSG['zh-tw:cn_block_packs_state']='可選包已開：%s'
@@ -2215,8 +2180,6 @@ _TR_MSG['ru:cn_block_suggested_state_off']='Рекомендуемый белы�
 _TR_MSG['ru:cn_block_hktwmo_toggle_item']='Включить также блокировку Гонконга / Тайваня / Макао (по умолчанию не заблокировано)'
 _TR_MSG['ru:cn_block_hktwmo_state_on']='Гонконг/Тайвань/Макао: также заблокировано'
 _TR_MSG['ru:cn_block_hktwmo_state_off']='Гонконг/Тайвань/Макао: не заблокировано (по умолчанию)'
-_TR_MSG['ru:cn_block_packs_title']='Дополнительные пакеты белых списков (по умолчанию отключены)'
-_TR_MSG['ru:cn_block_packs_explain']='Включите по необходимости: обновления «Касперского», Lenovo, игры HoYoverse, капчу Geetest, искусственный интеллект материкового Китая. Домены из включенного пакета могут обращаться к IP-адресам материкового Китая.'
 _TR_MSG['ru:cn_block_packs_state']='Дополнительные пакеты: %s'
 _TR_MSG['ru:cn_block_full_alert']='Примечание: на этой неделе в список континентальных доменов было добавлено %s новых точных доменов; пожалуйста, проверьте, не требуется ли пополнить белый список.'
 _TR_MSG['fa:cn_block_suggested_toggle_item']='فهرست سفید پیشنهادی را فعال/غیرفعال کنید (فهرست دامنه‌های رایجی مانند فروشگاه/نقشه‌ها/هوا و غیره که مجاز هستند)'
@@ -2225,8 +2188,6 @@ _TR_MSG['fa:cn_block_suggested_state_off']='فهرست سفید پیشنهادی
 _TR_MSG['fa:cn_block_hktwmo_toggle_item']='مسدود کردن هنگ‌کنگ/تایوان/ماکائو را نیز فعال/غیرفعال کنید (به طور پیش‌فرض مسدود نیست)'
 _TR_MSG['fa:cn_block_hktwmo_state_on']='هنگ‌کنگ/تایوان/ماکائو: همچنین مسدود شده'
 _TR_MSG['fa:cn_block_hktwmo_state_off']='هنگ‌کنگ/تایوان/ماکائو: مسدود نشده (پیش‌فرض)'
-_TR_MSG['fa:cn_block_packs_title']='پک‌های فهرست سفید اختیاری (به‌طور پیش‌فرض غیرفعال)'
-_TR_MSG['fa:cn_block_packs_explain']='در صورت نیاز فعال کنید: به‌روزرسانی‌های کسپرسکی، لنوو، بازی‌های HoYoverse، کپچای Geetest، هوش مصنوعی سرزمین اصلی. دامنه‌های بسته فعال‌شده ممکن است به آی‌پی‌های سرزمین اصلی دسترسی پیدا کنند.'
 _TR_MSG['fa:cn_block_packs_state']='پک‌های اختیاری فعال: %s'
 _TR_MSG['fa:cn_block_full_alert']='توجه: فهرست سرزمین اصلی این هفته %s دامنهٔ دقیق جدید کسب کرد؛ لطفاً بررسی کنید که آیا فهرست سفید نیاز به افزودن دارد.'
 _TR_MSG['ja:cn_block_suggested_toggle_item']='推奨されるホワイトリストを有効／無効に切り替える（store、maps、weather などの一般的なドメインは通過させる）'
@@ -2235,8 +2196,6 @@ _TR_MSG['ja:cn_block_suggested_state_off']='推奨されるホワイトリスト
 _TR_MSG['ja:cn_block_hktwmo_toggle_item']='香港・台湾・マカオもブロックするように切り替える（デフォルトではブロックされていません）'
 _TR_MSG['ja:cn_block_hktwmo_state_on']='香港・台湾・マカオ：こちらもアクセスが制限されています'
 _TR_MSG['ja:cn_block_hktwmo_state_off']='香港／台湾／マカオ：ブロックなし（デフォルト）'
-_TR_MSG['ja:cn_block_packs_title']='オプションのホワイトリストパック（デフォルトでは無効）'
-_TR_MSG['ja:cn_block_packs_explain']='必要に応じて有効にしてください：カスペルスキーのアップデート、レノボ、HoYoverseのゲーム、Geetestのキャプチャ、中国本土のAI。有効化されたパックのドメインは、中国本土のIPアドレスにアクセスする場合があります。'
 _TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
 _TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
 _TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单融合（APNIC 注册 + 地理补漏，默认开）'

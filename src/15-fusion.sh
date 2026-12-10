@@ -358,7 +358,7 @@ cn_derive_artifacts() {
     if cn_ip_merge_enabled; then
         _apnic="${ABOX_APNIC_FILE:-$_stage/apnic-delegated.txt}"
         if [[ -z "${ABOX_APNIC_FILE:-}" ]]; then
-            if ! curl -fsSL --max-time 60 -o "$_apnic" \
+            if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 -o "$_apnic" \
                     'https://ftp.apnic.net/stats/apnic/delegated-apnic-latest' 2>/dev/null \
                || [[ ! -s "$_apnic" ]]; then
                 # Fall back to the cached copy from the last good derive.
@@ -382,7 +382,7 @@ cn_derive_artifacts() {
             if [[ -z "$_mm_key" && -f "$ABOX_ENV" ]]; then
                 _mm_key=$(sed -n 's/^MAXMIND_LICENSE_KEY=//p' "$ABOX_ENV" | tail -n 1 | tr -d '"'"'"'')
             fi
-            if [[ -n "$_mm_key" ]] && curl -fsSL --max-time 120 -o "$_stage/mm.zip" \
+            if [[ -n "$_mm_key" ]] && curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$_stage/mm.zip" \
                     "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country-CSV&license_key=$_mm_key&suffix=zip" 2>/dev/null; then
                 if python3 -I - "$_stage/mm.zip" "$_stage/mm" <<'PY_MM_UNZIP'
 import os, sys, zipfile
@@ -401,7 +401,7 @@ PY_MM_UNZIP
         fi
         if [[ -z "$_ip2asn" ]]; then
             _ip2asn="$_stage/ip2asn-v4.tsv"
-            if ! curl -fsSL --max-time 60 'https://iptoasn.com/data/ip2asn-v4.tsv.gz' 2>/dev/null \
+            if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 'https://iptoasn.com/data/ip2asn-v4.tsv.gz' 2>/dev/null \
                     | gzip -dc > "$_ip2asn" 2>/dev/null || [[ ! -s "$_ip2asn" ]]; then
                 if [[ -s "$_dir/ip2asn-v4.tsv" ]]; then
                     cp -- "$_dir/ip2asn-v4.tsv" "$_ip2asn" || _ip2asn=''

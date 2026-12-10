@@ -33106,7 +33106,7 @@ EOF_F2B_UDP
             _ssh_ports=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
             [[ -n "$_ssh_ports" ]] || _ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, -)
             [[ -n "$_ssh_ports" ]] || _ssh_ports='22'
-            local _src_ip="${SSH_CLIENT%% *}"
+            local _src_ip="${SSH_CLIENT:-}"; _src_ip="${_src_ip%% *}"
             if [[ -z "$_src_ip" ]]; then
                 _src_ip=$(ss -tn state established "( sport = :${_ssh_ports%%,*} )" 2>/dev/null \
                     | awk 'NR>1 {n=split($5,a,":"); print substr($5,1,length($5)-length(a[n])-1); exit}')

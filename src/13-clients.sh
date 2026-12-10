@@ -2919,32 +2919,32 @@ confirm_ota_script_hash() {
         en)
         msg "${YELLOW}[!] OTA source is pinned to an immutable Git commit. Syntax/fingerprint and SHA256 display are not a cryptographic publisher signature.${NC}"
         msg "${YELLOW}[!] Source: ${url}${NC}"
-        read -r -p 'Install this downloaded A-Box script? [Y/N]: ' answer || return 1
+        read -r -p 'Install this downloaded A-Box script? [y/N]: ' answer || return 1
             ;;
         ru)
         msg "${YELLOW}[!] Источник OTA привязан к неизменному Git-коммиту. Проверка синтаксиса/отпечатка и отображение SHA256 не являются криптографической подписью издателя.${NC}"
         msg "${YELLOW}[!] Источник: ${url}${NC}"
-        read -r -p 'Установить этот загруженный скрипт A-Box? [Y/N]: ' answer || return 1
+        read -r -p 'Установить этот загруженный скрипт A-Box? [y/N]: ' answer || return 1
             ;;
         fa)
         msg "${YELLOW}[!] منبع OTA به یک کامیت Git تغییرناپذیر سنجاق شده است. نمایش نحو/اثرانگشت و SHA256 امضای رمزنگاری ناشر نیست.${NC}"
         msg "${YELLOW}[!] منبع: ${url}${NC}"
-        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [Y/N]: ' answer || return 1
+        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [y/N]: ' answer || return 1
             ;;
         ja)
             msg "${YELLOW}[!] OTA のソースは変更不可能な Git commit に固定されています。構文 / フィンガープリントの確認と SHA256 の表示は、リリース発行者による暗号学的署名の代わりにはなりません。${NC}"
             msg "${YELLOW}[!] ソース: ${url}${NC}"
-            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[Y/N]: ' answer || return 1
+            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[y/N]: ' answer || return 1
             ;;
         zh-tw)
         msg "${YELLOW}[!] OTA 已固定到不可變 Git commit。語法/指紋檢查與 SHA256 展示仍不是釋出者密碼學簽名。${NC}"
         msg "${YELLOW}[!] 來源：${url}${NC}"
-        read -r -p '是否安裝此下載的 A-Box 指令碼？[Y/N]: ' answer || return 1
+        read -r -p '是否安裝此下載的 A-Box 指令碼？[y/N]: ' answer || return 1
             ;;
         *)
         msg "${YELLOW}[!] OTA 已固定到不可变 Git commit。语法/指纹检查与 SHA256 展示仍不是发布者密码学签名。${NC}"
         msg "${YELLOW}[!] 来源：${url}${NC}"
-        read -r -p '是否安装此下载的 A-Box 脚本？[Y/N]: ' answer || return 1
+        read -r -p '是否安装此下载的 A-Box 脚本？[y/N]: ' answer || return 1
             ;;
     esac
     is_yes "$answer"
@@ -5226,7 +5226,7 @@ upgrade_current_cores_only() {
     msg "${CYAN}======================================================================${NC}"
     msg "Detected A-Box-owned cores: ${targets[*]}"
     msg 'Each staged binary is executed and checked against the current config where supported before atomic replacement.'
-    read -r -p 'Continue core-only upgrade? [Y/N]: ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
+    read -r -p 'Continue core-only upgrade? [y/N]: ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     is_yes "$answer" || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     # Each core gets an independent transaction (begin → upgrade → commit)
     # inside a subshell, so a failure rolls back only that core.

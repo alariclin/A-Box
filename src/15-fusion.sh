@@ -829,6 +829,7 @@ cn_policy_toggle() { # $1=field
     esac
     cn_policy_set_bool "$1" "$_new" || return 1
     if cn_block_enabled; then
+        cn_derive_artifacts || return 1
         cn_block_sync_live || return 1
         cn_restart_affected || return 1
     fi
@@ -1829,12 +1830,12 @@ _TR_MSG['ru:cn_block_title']='Блокировка материкового Ки
 _TR_MSG['fa:cn_block_title']='مسدودسازی سرزمین اصلی (همه پروتکل‌ها)'
 _TR_MSG['zh-tw:cn_block_title']='大陸黑名單（全協議）'
 _TR_MSG['ja:cn_block_title']='本土ブラックリスト（全プロトコル）'
-_TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[Y/N]: '
-_TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [Y/N]: '
-_TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [Y/N]: '
-_TR_MSG['fa:cn_block_deploy_ask']='مسدودسازی سرزمین اصلی فعال شود؟ همه پروتکل‌ها دامنه‌ها و IPهای سرزمین اصلی را مسدود می‌کنند (پیش‌فرض خاموش) [Y/N]: '
-_TR_MSG['zh-tw:cn_block_deploy_ask']='是否開啟大陸黑名單？開啟後所有協議將攔截大陸域名與 IP（預設關閉）[Y/N]: '
-_TR_MSG['ja:cn_block_deploy_ask']='本土ブラックリストを有効にしますか？全プロトコルで本土ドメインと IP を遮断します（既定オフ）[Y/N]: '
+_TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[y/N]: '
+_TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [y/N]: '
+_TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [y/N]: '
+_TR_MSG['fa:cn_block_deploy_ask']='مسدودسازی سرزمین اصلی فعال شود؟ همه پروتکل‌ها دامنه‌ها و IPهای سرزمین اصلی را مسدود می‌کنند (پیش‌فرض خاموش) [y/N]: '
+_TR_MSG['zh-tw:cn_block_deploy_ask']='是否開啟大陸黑名單？開啟後所有協議將攔截大陸域名與 IP（預設關閉）[y/N]: '
+_TR_MSG['ja:cn_block_deploy_ask']='本土ブラックリストを有効にしますか？全プロトコルで本土ドメインと IP を遮断します（既定オフ）[y/N]: '
 _TR_MSG['zh:cn_block_enable_item']='开启大陆黑名单'
 _TR_MSG['en:cn_block_enable_item']='Enable mainland blacklist'
 _TR_MSG['ru:cn_block_enable_item']='Включить блокировку материка'

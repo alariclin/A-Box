@@ -461,5 +461,11 @@ cn_policy_set_bool ip_merge_apnic false
 cn_derive_artifacts
 grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-off-restores || ok ip-merge-off-restores
 
+# --- y/n input cases (extract is_yes/is_no from install.sh) ---
+eval "$(sed -n '/^is_yes()/,/^is_no()/p' "$REPO/install.sh")"
+for _v in y Y yes YES Yes; do is_yes "$_v" && ok "is-yes-$_v" || bad "is-yes-$_v"; done
+for _v in n N no NO No '' x; do is_yes "$_v" && bad "is-not-yes-$_v" || ok "is-not-yes-$_v"; done
+for _v in n N no NO No; do is_no "$_v" && ok "is-no-$_v" || bad "is-no-$_v"; done
+grep -q '\[Y/N\]' "$REPO/install.sh" && bad yn-format-unified || ok yn-format-unified
 echo "FAIL=$FAIL"
 exit $FAIL

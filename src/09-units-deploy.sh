@@ -5672,7 +5672,7 @@ remove_single_protocol_menu() {
         _freed_ports=$(removed_inbound_ports "$_cfg_stripped" "${tags[@]}" 2>/dev/null | sort -u || true)
         rm -f -- "$_cfg_stripped"
     fi
-    read -r -p "$(tr_msg cl_confirm_one) ${label} [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_one) ${label} [y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     if [[ "$core" == 'hy2' ]]; then
         if ! _remove_hy2_official; then
@@ -6133,7 +6133,7 @@ clear_all_protocols() {
     # was already MANUAL_STOPPED.
     local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
-    read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_all) [y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     # R26-H-NF-04: record the cleared desired state BEFORE removing
     # anything, so the health probe cannot restart or self-heal a stack

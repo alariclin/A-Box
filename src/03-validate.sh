@@ -113,7 +113,10 @@ pause_return() {
     fi
 }
 
-is_yes() { [[ "${1:-}" =~ ^[Yy]$ ]]; }
+# y/n prompts: [y/N] = default no, [Y/n] = default yes; input accepts
+# y/Y/n/N/yes/no in any case.
+is_yes() { [[ "${1:-}" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; }
+is_no() { [[ "${1:-}" =~ ^([Nn]|[Nn][Oo])$ ]]; }
 
 confirm_yes_no() {
     local prompt="$1" answer

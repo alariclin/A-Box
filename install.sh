@@ -3043,36 +3043,36 @@ _TR_MSG['ru:wl_iu_cftoken_backup_fail']='Не удалось сохранить 
 _TR_MSG['fa:wl_iu_cftoken_backup_fail']='پشتیبان‌گیری از توکن فعلی تونل ممکن نشد؛ حذف فرانت‌اند قدیمی لغو شد.'
 _TR_MSG['zh-tw:wl_iu_cftoken_backup_fail']='無法備份現有隧道令牌；拒絕拆除舊前端。'
 _TR_MSG['ja:wl_iu_cftoken_backup_fail']='既存のトンネルトークンをバックアップできませんでした。旧フロントエンドの削除を中止します。'
-_TR_MSG['zh:wl_iu_ufw_q']='通过 UFW 放行 TCP %s？[Y/N]: '
-_TR_MSG['en:wl_iu_ufw_q']='Allow TCP %s through UFW? [Y/N]: '
-_TR_MSG['ru:wl_iu_ufw_q']='Разрешить TCP %s через UFW? [Y/N]: '
-_TR_MSG['fa:wl_iu_ufw_q']='TCP %s از UFW مجاز شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_iu_ufw_q']='透過 UFW 放行 TCP %s？[Y/N]: '
-_TR_MSG['ja:wl_iu_ufw_q']='UFW で TCP %s を許可しますか？[Y/N]: '
-_TR_MSG['zh:wl_iu_ufw_q_https']='HTTPS 模式将通过 Caddy 公开 TCP %s（证书签发另需 80/tcp）；通过 UFW 放行吗？[Y/N]: '
-_TR_MSG['en:wl_iu_ufw_q_https']='HTTPS mode will publish Wallos via Caddy on TCP %s (certificate issuance also needs 80/tcp). Allow it through UFW? [Y/N]: '
-_TR_MSG['ru:wl_iu_ufw_q_https']='В режиме HTTPS Wallos будет опубликован через Caddy на TCP %s (для выпуска сертификата также нужен 80/tcp). Разрешить через UFW? [Y/N]: '
-_TR_MSG['fa:wl_iu_ufw_q_https']='در حالت HTTPS، Wallos از طریق Caddy روی TCP %s منتشر می‌شود (صدور گواهی به 80/tcp هم نیاز دارد). از UFW مجاز شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_iu_ufw_q_https']='HTTPS 模式將透過 Caddy 公開 TCP %s（憑證簽發另需 80/tcp）；透過 UFW 放行嗎？[Y/N]: '
-_TR_MSG['ja:wl_iu_ufw_q_https']='HTTPS モードでは Caddy 経由で TCP %s に Wallos を公開します（証明書発行には 80/tcp も必要です）。UFW で許可しますか？[Y/N]: '
+_TR_MSG['zh:wl_iu_ufw_q']='通过 UFW 放行 TCP %s？[y/N]: '
+_TR_MSG['en:wl_iu_ufw_q']='Allow TCP %s through UFW? [y/N]: '
+_TR_MSG['ru:wl_iu_ufw_q']='Разрешить TCP %s через UFW? [y/N]: '
+_TR_MSG['fa:wl_iu_ufw_q']='TCP %s از UFW مجاز شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_iu_ufw_q']='透過 UFW 放行 TCP %s？[y/N]: '
+_TR_MSG['ja:wl_iu_ufw_q']='UFW で TCP %s を許可しますか？[y/N]: '
+_TR_MSG['zh:wl_iu_ufw_q_https']='HTTPS 模式将通过 Caddy 公开 TCP %s（证书签发另需 80/tcp）；通过 UFW 放行吗？[y/N]: '
+_TR_MSG['en:wl_iu_ufw_q_https']='HTTPS mode will publish Wallos via Caddy on TCP %s (certificate issuance also needs 80/tcp). Allow it through UFW? [y/N]: '
+_TR_MSG['ru:wl_iu_ufw_q_https']='В режиме HTTPS Wallos будет опубликован через Caddy на TCP %s (для выпуска сертификата также нужен 80/tcp). Разрешить через UFW? [y/N]: '
+_TR_MSG['fa:wl_iu_ufw_q_https']='در حالت HTTPS، Wallos از طریق Caddy روی TCP %s منتشر می‌شود (صدور گواهی به 80/tcp هم نیاز دارد). از UFW مجاز شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_iu_ufw_q_https']='HTTPS 模式將透過 Caddy 公開 TCP %s（憑證簽發另需 80/tcp）；透過 UFW 放行嗎？[y/N]: '
+_TR_MSG['ja:wl_iu_ufw_q_https']='HTTPS モードでは Caddy 経由で TCP %s に Wallos を公開します（証明書発行には 80/tcp も必要です）。UFW で許可しますか？[y/N]: '
 _TR_MSG['zh:wl_iu_ufw_fail']='无法更新 UFW；请手动添加规则。'
 _TR_MSG['en:wl_iu_ufw_fail']='Could not update UFW; add the rule manually.'
 _TR_MSG['ru:wl_iu_ufw_fail']='Не удалось обновить UFW; добавьте правило вручную.'
 _TR_MSG['fa:wl_iu_ufw_fail']='به‌روزرسانی UFW ممکن نشد؛ قانون را دستی اضافه کنید.'
 _TR_MSG['zh-tw:wl_iu_ufw_fail']='無法更新 UFW；請手動新增規則。'
 _TR_MSG['ja:wl_iu_ufw_fail']='UFW を更新できませんでした。手動でルールを追加してください。'
-_TR_MSG['zh:wl_iu_fwd_q']='通过 firewalld 放行 TCP %s？[Y/N]: '
-_TR_MSG['en:wl_iu_fwd_q']='Allow TCP %s through firewalld? [Y/N]: '
-_TR_MSG['ru:wl_iu_fwd_q']='Разрешить TCP %s через firewalld? [Y/N]: '
-_TR_MSG['fa:wl_iu_fwd_q']='TCP %s از firewalld مجاز شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_iu_fwd_q']='透過 firewalld 放行 TCP %s？[Y/N]: '
-_TR_MSG['ja:wl_iu_fwd_q']='firewalld で TCP %s を許可しますか？[Y/N]: '
-_TR_MSG['zh:wl_iu_fwd_q_https']='HTTPS 模式将通过 Caddy 公开 TCP %s（证书签发另需 80/tcp）；通过 firewalld 放行吗？[Y/N]: '
-_TR_MSG['en:wl_iu_fwd_q_https']='HTTPS mode will publish Wallos via Caddy on TCP %s (certificate issuance also needs 80/tcp). Allow it through firewalld? [Y/N]: '
-_TR_MSG['ru:wl_iu_fwd_q_https']='В режиме HTTPS Wallos будет опубликован через Caddy на TCP %s (для выпуска сертификата также нужен 80/tcp). Разрешить через firewalld? [Y/N]: '
-_TR_MSG['fa:wl_iu_fwd_q_https']='در حالت HTTPS، Wallos از طریق Caddy روی TCP %s منتشر می‌شود (صدور گواهی به 80/tcp هم نیاز دارد). از firewalld مجاز شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_iu_fwd_q_https']='HTTPS 模式將透過 Caddy 公開 TCP %s（憑證簽發另需 80/tcp）；透過 firewalld 放行嗎？[Y/N]: '
-_TR_MSG['ja:wl_iu_fwd_q_https']='HTTPS モードでは Caddy 経由で TCP %s に Wallos を公開します（証明書発行には 80/tcp も必要です）。firewalld で許可しますか？[Y/N]: '
+_TR_MSG['zh:wl_iu_fwd_q']='通过 firewalld 放行 TCP %s？[y/N]: '
+_TR_MSG['en:wl_iu_fwd_q']='Allow TCP %s through firewalld? [y/N]: '
+_TR_MSG['ru:wl_iu_fwd_q']='Разрешить TCP %s через firewalld? [y/N]: '
+_TR_MSG['fa:wl_iu_fwd_q']='TCP %s از firewalld مجاز شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_iu_fwd_q']='透過 firewalld 放行 TCP %s？[y/N]: '
+_TR_MSG['ja:wl_iu_fwd_q']='firewalld で TCP %s を許可しますか？[y/N]: '
+_TR_MSG['zh:wl_iu_fwd_q_https']='HTTPS 模式将通过 Caddy 公开 TCP %s（证书签发另需 80/tcp）；通过 firewalld 放行吗？[y/N]: '
+_TR_MSG['en:wl_iu_fwd_q_https']='HTTPS mode will publish Wallos via Caddy on TCP %s (certificate issuance also needs 80/tcp). Allow it through firewalld? [y/N]: '
+_TR_MSG['ru:wl_iu_fwd_q_https']='В режиме HTTPS Wallos будет опубликован через Caddy на TCP %s (для выпуска сертификата также нужен 80/tcp). Разрешить через firewalld? [y/N]: '
+_TR_MSG['fa:wl_iu_fwd_q_https']='در حالت HTTPS، Wallos از طریق Caddy روی TCP %s منتشر می‌شود (صدور گواهی به 80/tcp هم نیاز دارد). از firewalld مجاز شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_iu_fwd_q_https']='HTTPS 模式將透過 Caddy 公開 TCP %s（憑證簽發另需 80/tcp）；透過 firewalld 放行嗎？[y/N]: '
+_TR_MSG['ja:wl_iu_fwd_q_https']='HTTPS モードでは Caddy 経由で TCP %s に Wallos を公開します（証明書発行には 80/tcp も必要です）。firewalld で許可しますか？[y/N]: '
 _TR_MSG['zh:wl_iu_https_fw_abort']='已拒绝为 HTTPS 公网入口放行防火墙；本次 HTTPS 切换已中止。'
 _TR_MSG['en:wl_iu_https_fw_abort']='Firewall opening for the HTTPS public entry refused; the HTTPS switch is aborted.'
 _TR_MSG['ru:wl_iu_https_fw_abort']='Открытие firewall для публичного HTTPS-входа отклонено; переключение на HTTPS прервано.'
@@ -3133,24 +3133,24 @@ _TR_MSG['ru:wl_rt_daemon_down']='Docker CLI установлен, но демо�
 _TR_MSG['fa:wl_rt_daemon_down']='Docker CLI موجود است اما daemon در دسترس نیست. برای جلوگیری از تداخل، A-Box بسته Docker دیگری نصب نکرد؛ سرویس موجود را اصلاح و دوباره تلاش کنید.'
 _TR_MSG['zh-tw:wl_rt_daemon_down']='已檢測到 Docker 命令，但守護程序不可用。為避免覆蓋/衝突，A-Box 未安裝第二套 Docker；請先修復現有 Docker 服務後重試。'
 _TR_MSG['ja:wl_rt_daemon_down']='Docker CLI は検出されましたが、デーモンは利用できません。競合や上書きを避けるため、A-Box は別の Docker パッケージをインストールしませんでした。既存の Docker サービスを修復してから再試行してください。'
-_TR_MSG['zh:wl_rt_install_prompt']='Wallos 需要 Docker。是否通过当前系统软件源安装并启动 Docker？[Y/N]: '
-_TR_MSG['en:wl_rt_install_prompt']='Docker is required. Install and start it using the OS package source? [Y/N]: '
-_TR_MSG['ru:wl_rt_install_prompt']='Для Wallos требуется Docker. Установить и запустить его из репозитория ОС? [Y/N]: '
-_TR_MSG['fa:wl_rt_install_prompt']='Wallos به Docker نیاز دارد. Docker از مخزن سیستم نصب و اجرا شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_rt_install_prompt']='Wallos 需要 Docker。是否透過當前系統軟體源安裝並啟動 Docker？[Y/N]: '
-_TR_MSG['ja:wl_rt_install_prompt']='Docker が必要です。OS のパッケージリポジトリからインストールして起動しますか？[Y/N]: '
+_TR_MSG['zh:wl_rt_install_prompt']='Wallos 需要 Docker。是否通过当前系统软件源安装并启动 Docker？[y/N]: '
+_TR_MSG['en:wl_rt_install_prompt']='Docker is required. Install and start it using the OS package source? [y/N]: '
+_TR_MSG['ru:wl_rt_install_prompt']='Для Wallos требуется Docker. Установить и запустить его из репозитория ОС? [y/N]: '
+_TR_MSG['fa:wl_rt_install_prompt']='Wallos به Docker نیاز دارد. Docker از مخزن سیستم نصب و اجرا شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_rt_install_prompt']='Wallos 需要 Docker。是否透過當前系統軟體源安裝並啟動 Docker？[y/N]: '
+_TR_MSG['ja:wl_rt_install_prompt']='Docker が必要です。OS のパッケージリポジトリからインストールして起動しますか？[y/N]: '
 _TR_MSG['zh:wl_rt_conflicts']='[!] 检测到可能冲突的已安装包：%s。移除这些包可能影响现有 Podman/Docker 容器。'
 _TR_MSG['en:wl_rt_conflicts']='[!] Possible conflicting packages are installed: %s. Removing them may affect existing Podman/Docker containers.'
 _TR_MSG['ru:wl_rt_conflicts']='[!] Обнаружены возможно конфликтующие пакеты: %s. Их удаление может повлиять на существующие контейнеры Podman/Docker.'
 _TR_MSG['fa:wl_rt_conflicts']='[!] بسته‌های احتمالاً متعارض نصب شده‌اند: %s. حذف آن‌ها ممکن است بر کانتینرهای موجود Podman/Docker اثر بگذارد.'
 _TR_MSG['zh-tw:wl_rt_conflicts']='[!] 偵測到可能衝突的已安裝套件：%s。移除這些套件可能影響現有 Podman/Docker 容器。'
 _TR_MSG['ja:wl_rt_conflicts']='[!] 競合する可能性のあるパッケージがインストールされています: %s。これらを削除すると既存の Podman/Docker コンテナに影響する可能性があります。'
-_TR_MSG['zh:wl_rt_conflict_prompt']='安装 Docker CE 时一并移除上述冲突运行时包？这可能影响现有容器。[Y/N]: '
-_TR_MSG['en:wl_rt_conflict_prompt']='Remove the listed conflicting runtime packages as part of installing Docker CE? Existing containers may be affected. [Y/N]: '
-_TR_MSG['ru:wl_rt_conflict_prompt']='Удалить перечисленные конфликтующие пакеты runtime при установке Docker CE? Это может повлиять на существующие контейнеры. [Y/N]: '
-_TR_MSG['fa:wl_rt_conflict_prompt']='بسته‌های متعارض ذکرشده هنگام نصب Docker CE حذف شوند؟ ممکن است بر کانتینرهای فعلی اثر بگذارد. [Y/N]: '
-_TR_MSG['zh-tw:wl_rt_conflict_prompt']='安裝 Docker CE 時一併移除上述衝突執行階段套件？這可能影響現有容器。[Y/N]: '
-_TR_MSG['ja:wl_rt_conflict_prompt']='Docker CE のインストール時に、上記の競合するランタイムパッケージをあわせて削除しますか？既存のコンテナに影響する可能性があります。[Y/N]: '
+_TR_MSG['zh:wl_rt_conflict_prompt']='安装 Docker CE 时一并移除上述冲突运行时包？这可能影响现有容器。[y/N]: '
+_TR_MSG['en:wl_rt_conflict_prompt']='Remove the listed conflicting runtime packages as part of installing Docker CE? Existing containers may be affected. [y/N]: '
+_TR_MSG['ru:wl_rt_conflict_prompt']='Удалить перечисленные конфликтующие пакеты runtime при установке Docker CE? Это может повлиять на существующие контейнеры. [y/N]: '
+_TR_MSG['fa:wl_rt_conflict_prompt']='بسته‌های متعارض ذکرشده هنگام نصب Docker CE حذف شوند؟ ممکن است بر کانتینرهای فعلی اثر بگذارد. [y/N]: '
+_TR_MSG['zh-tw:wl_rt_conflict_prompt']='安裝 Docker CE 時一併移除上述衝突執行階段套件？這可能影響現有容器。[y/N]: '
+_TR_MSG['ja:wl_rt_conflict_prompt']='Docker CE のインストール時に、上記の競合するランタイムパッケージをあわせて削除しますか？既存のコンテナに影響する可能性があります。[y/N]: '
 _TR_MSG['zh:wl_rt_declined']='[!] 用户未授权删除冲突包；未继续安装 Docker CE。'
 _TR_MSG['en:wl_rt_declined']='[!] User did not authorize removing the conflicting packages; Docker CE installation was not continued.'
 _TR_MSG['ru:wl_rt_declined']='[!] Пользователь не разрешил удаление конфликтующих пакетов; установка Docker CE не продолжена.'
@@ -3805,12 +3805,12 @@ _TR_MSG['ru:wl_menu_abandon']='Отменить прерванное обнов�
 _TR_MSG['fa:wl_menu_abandon']='رها کردن ارتقای ناتمام'
 _TR_MSG['zh-tw:wl_menu_abandon']='放棄中斷的升級'
 _TR_MSG['ja:wl_menu_abandon']='中断したアップグレードを破棄'
-_TR_MSG['zh:wl_abandon_q']='将删除中断升级的记录（升级事务及前端/隧道令牌备份），保留当前运行的 Wallos。确定放弃吗？[Y/N]: '
-_TR_MSG['en:wl_abandon_q']='This deletes the interrupted-upgrade record (transaction plus frontend/tunnel-token backups) and keeps the currently running Wallos. Abandon the upgrade? [Y/N]: '
-_TR_MSG['ru:wl_abandon_q']='Будет удалена запись о прерванном обновлении (транзакция и резервные копии фронтенда/токена туннеля), текущий Wallos останется запущенным. Отменить обновление? [Y/N]: '
-_TR_MSG['fa:wl_abandon_q']='رکورد ارتقای ناتمام (تراکنش و پشتیبان‌های فرانت‌اند/توکن تونل) حذف می‌شود و Wallos فعلی در حال اجرا باقی می‌ماند. ارتقا رها شود؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_abandon_q']='將刪除中斷升級的記錄（升級交易及前端/通道權杖備份），保留目前運行的 Wallos。確定放棄嗎？[Y/N]: '
-_TR_MSG['ja:wl_abandon_q']='中断したアップグレードの記録（トランザクションとフロントエンド/トンネルトークンのバックアップ）を削除し、現在実行中の Wallos は残します。破棄しますか？[Y/N]: '
+_TR_MSG['zh:wl_abandon_q']='将删除中断升级的记录（升级事务及前端/隧道令牌备份），保留当前运行的 Wallos。确定放弃吗？[y/N]: '
+_TR_MSG['en:wl_abandon_q']='This deletes the interrupted-upgrade record (transaction plus frontend/tunnel-token backups) and keeps the currently running Wallos. Abandon the upgrade? [y/N]: '
+_TR_MSG['ru:wl_abandon_q']='Будет удалена запись о прерванном обновлении (транзакция и резервные копии фронтенда/токена туннеля), текущий Wallos останется запущенным. Отменить обновление? [y/N]: '
+_TR_MSG['fa:wl_abandon_q']='رکورد ارتقای ناتمام (تراکنش و پشتیبان‌های فرانت‌اند/توکن تونل) حذف می‌شود و Wallos فعلی در حال اجرا باقی می‌ماند. ارتقا رها شود؟ [y/N]: '
+_TR_MSG['zh-tw:wl_abandon_q']='將刪除中斷升級的記錄（升級交易及前端/通道權杖備份），保留目前運行的 Wallos。確定放棄嗎？[y/N]: '
+_TR_MSG['ja:wl_abandon_q']='中断したアップグレードの記録（トランザクションとフロントエンド/トンネルトークンのバックアップ）を削除し、現在実行中の Wallos は残します。破棄しますか？[y/N]: '
 _TR_MSG['zh:wl_abandon_none']='没有中断的升级可放弃。'
 _TR_MSG['en:wl_abandon_none']='No interrupted upgrade to abandon.'
 _TR_MSG['ru:wl_abandon_none']='Нет прерванного обновления.'
@@ -3853,12 +3853,12 @@ _TR_MSG['ru:wl_repair_unknown']='База данных не соответств
 _TR_MSG['fa:wl_repair_unknown']='پایگاه داده در وضعیت شناخته‌شده آسیب‌دیده (پایگاه خالی) نیست؛ بدون تغییر باقی ماند: %s'
 _TR_MSG['zh-tw:wl_repair_unknown']='資料庫不是已知的空庫中毒狀態，未做任何更動：%s'
 _TR_MSG['ja:wl_repair_unknown']='データベースは既知の破損状態（空 DB）ではありません。変更していません：%s'
-_TR_MSG['zh:wl_repair_confirm']='将用全新空库模板替换 %s 中的损坏数据库，原数据库会备份到 %s。继续？[Y/N]: '
-_TR_MSG['en:wl_repair_confirm']='Replace the poisoned database in %s with a fresh empty template? The current database will be backed up to %s. Continue? [Y/N]: '
-_TR_MSG['ru:wl_repair_confirm']='Заменить повреждённую базу данных в %s свежим пустым шаблоном? Текущая база будет сохранена в %s. Продолжить? [Y/N]: '
-_TR_MSG['fa:wl_repair_confirm']='پایگاه داده آسیب‌دیده در %s با یک قالب خالی جدید جایگزین شود؟ پایگاه فعلی در %s پشتیبان‌گیری می‌شود. ادامه؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_repair_confirm']='將用全新空庫範本替換 %s 中的損壞資料庫，原資料庫會備份到 %s。繼續？[Y/N]: '
-_TR_MSG['ja:wl_repair_confirm']='%s 内の破損したデータベースを新しい空テンプレートで置き換えますか？現在のデータベースは %s にバックアップされます。続行しますか？[Y/N]: '
+_TR_MSG['zh:wl_repair_confirm']='将用全新空库模板替换 %s 中的损坏数据库，原数据库会备份到 %s。继续？[y/N]: '
+_TR_MSG['en:wl_repair_confirm']='Replace the poisoned database in %s with a fresh empty template? The current database will be backed up to %s. Continue? [y/N]: '
+_TR_MSG['ru:wl_repair_confirm']='Заменить повреждённую базу данных в %s свежим пустым шаблоном? Текущая база будет сохранена в %s. Продолжить? [y/N]: '
+_TR_MSG['fa:wl_repair_confirm']='پایگاه داده آسیب‌دیده در %s با یک قالب خالی جدید جایگزین شود؟ پایگاه فعلی در %s پشتیبان‌گیری می‌شود. ادامه؟ [y/N]: '
+_TR_MSG['zh-tw:wl_repair_confirm']='將用全新空庫範本替換 %s 中的損壞資料庫，原資料庫會備份到 %s。繼續？[y/N]: '
+_TR_MSG['ja:wl_repair_confirm']='%s 内の破損したデータベースを新しい空テンプレートで置き換えますか？現在のデータベースは %s にバックアップされます。続行しますか？[y/N]: '
 _TR_MSG['zh:wl_repair_done']='数据库已修复并通过健康检查。原数据库已备份到 %s。'
 _TR_MSG['en:wl_repair_done']='Database repaired and verified healthy. Original database backed up to %s.'
 _TR_MSG['ru:wl_repair_done']='База данных восстановлена, проверка пройдена. Исходная база сохранена в %s.'
@@ -3925,12 +3925,12 @@ _TR_MSG['ru:wl_health_fail_repair_hint']='Если это повреждение
 _TR_MSG['fa:wl_health_fail_repair_hint']='اگر این آسیب پایگاه خالی است (پایگاه خالی ایجادشده در رقابت یک‌ثانیه‌ای اولین راه‌اندازی)، برای تشخیص و تعمیر از گزینه ۶ منوی Wallos «تعمیر پایگاه داده آسیب‌دیده» استفاده کنید.'
 _TR_MSG['zh-tw:wl_health_fail_repair_hint']='若是空庫中毒（首次啟動時 1 秒競態產生的空資料庫），請用 Wallos 選單第 6 項「修復損壞的資料庫」進行診斷與修復。'
 _TR_MSG['ja:wl_health_fail_repair_hint']='これが空 DB の破損（初回起動時の 1 秒間の競合で作成された空データベース）である場合は、Wallos メニューの項目 6「破損したデータベースを修復する」で診断と修復を行ってください。'
-_TR_MSG['zh:wl_remove_q']='删除 Wallos 容器并保留 %s 下的数据？[Y/N]: '
-_TR_MSG['en:wl_remove_q']='Remove the Wallos container and keep data in %s? [Y/N]: '
-_TR_MSG['ru:wl_remove_q']='Удалить контейнер Wallos, сохранив данные в %s? [Y/N]: '
-_TR_MSG['fa:wl_remove_q']='کانتینر Wallos حذف شود و داده‌ها در %s بمانند؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_remove_q']='刪除 Wallos 容器並保留 %s 下的資料？[Y/N]: '
-_TR_MSG['ja:wl_remove_q']='Wallos コンテナを削除し、%s 内のデータを保持しますか？[Y/N]: '
+_TR_MSG['zh:wl_remove_q']='删除 Wallos 容器并保留 %s 下的数据？[y/N]: '
+_TR_MSG['en:wl_remove_q']='Remove the Wallos container and keep data in %s? [y/N]: '
+_TR_MSG['ru:wl_remove_q']='Удалить контейнер Wallos, сохранив данные в %s? [y/N]: '
+_TR_MSG['fa:wl_remove_q']='کانتینر Wallos حذف شود و داده‌ها در %s بمانند؟ [y/N]: '
+_TR_MSG['zh-tw:wl_remove_q']='刪除 Wallos 容器並保留 %s 下的資料？[y/N]: '
+_TR_MSG['ja:wl_remove_q']='Wallos コンテナを削除し、%s 内のデータを保持しますか？[y/N]: '
 _TR_MSG['zh:wl_removed']='容器已删除，数据和备份已保留。'
 _TR_MSG['en:wl_removed']='Container removed. Data and backups retained.'
 _TR_MSG['ru:wl_removed']='Контейнер удалён. Данные и резервные копии сохранены.'
@@ -4579,12 +4579,12 @@ _TR_MSG['ru:vg_title']='Удалить все узлы и выполнить и�
 _TR_MSG['fa:vg_title']='حذف همه گره‌ها و مقداردهی محیط (بازیابی از پشتیبان خودکار ممکن است)'
 _TR_MSG['zh-tw:vg_title']='刪除全部節點與環境初始化（可憑自動備份恢復）'
 _TR_MSG['ja:vg_title']='全ノードを削除して環境を初期化（自動バックアップから復旧可）'
-_TR_MSG['zh:vg_confirm']='将删除全部节点并初始化环境（可凭自动备份恢复），确定执行吗？[Y/N]: '
-_TR_MSG['en:vg_confirm']='This deletes all nodes and reinitializes the environment (recoverable from the auto-backup). Proceed? [Y/N]: '
-_TR_MSG['ru:vg_confirm']='Будут удалены все узлы, окружение будет переинициализировано (можно восстановить из автоматической резервной копии). Продолжить? [Y/N]: '
-_TR_MSG['fa:vg_confirm']='همهٔ گره‌ها حذف و محیط دوباره مقداردهی می‌شود (بازیابی از پشتیبان خودکار ممکن است). ادامه داده شود؟ [Y/N]: '
-_TR_MSG['zh-tw:vg_confirm']='將刪除全部節點並初始化環境（可憑自動備份恢復），確定執行嗎？[Y/N]: '
-_TR_MSG['ja:vg_confirm']='全ノードを削除し環境を初期化します（自動バックアップから復旧可）。実行しますか？[Y/N]: '
+_TR_MSG['zh:vg_confirm']='将删除全部节点并初始化环境（可凭自动备份恢复），确定执行吗？[y/N]: '
+_TR_MSG['en:vg_confirm']='This deletes all nodes and reinitializes the environment (recoverable from the auto-backup). Proceed? [y/N]: '
+_TR_MSG['ru:vg_confirm']='Будут удалены все узлы, окружение будет переинициализировано (можно восстановить из автоматической резервной копии). Продолжить? [y/N]: '
+_TR_MSG['fa:vg_confirm']='همهٔ گره‌ها حذف و محیط دوباره مقداردهی می‌شود (بازیابی از پشتیبان خودکار ممکن است). ادامه داده شود؟ [y/N]: '
+_TR_MSG['zh-tw:vg_confirm']='將刪除全部節點並初始化環境（可憑自動備份恢復），確定執行嗎？[y/N]: '
+_TR_MSG['ja:vg_confirm']='全ノードを削除し環境を初期化します（自動バックアップから復旧可）。実行しますか？[y/N]: '
 _TR_MSG['zh:vg_cancelled']='操作已取消。'
 _TR_MSG['en:vg_cancelled']='Operation cancelled.'
 _TR_MSG['ru:vg_cancelled']='Операция отменена.'
@@ -4747,12 +4747,12 @@ _TR_MSG['ru:rb_replace_note']='Восстановление заменит то�
 _TR_MSG['fa:rb_replace_note']='بازیابی فقط مسیرهای متعلق به A-Box و قوانین دیوار آتش A-Box را جایگزین می‌کند.'
 _TR_MSG['zh-tw:rb_replace_note']='還原只會取代 A-Box 擁有的路徑與 A-Box 防火牆規則。'
 _TR_MSG['ja:rb_replace_note']='復元では A-Box 所有のパスと A-Box ファイアウォールルールのみを置き換えます。'
-_TR_MSG['zh:rb_continue']='继续恢复？[Y/N]: '
-_TR_MSG['en:rb_continue']='Continue restore? [Y/N]: '
-_TR_MSG['ru:rb_continue']='Продолжить восстановление? [Y/N]: '
-_TR_MSG['fa:rb_continue']='بازیابی ادامه یابد؟ [Y/N]: '
-_TR_MSG['zh-tw:rb_continue']='繼續還原？[Y/N]: '
-_TR_MSG['ja:rb_continue']='復元を続行しますか？[Y/N]: '
+_TR_MSG['zh:rb_continue']='继续恢复？[y/N]: '
+_TR_MSG['en:rb_continue']='Continue restore? [y/N]: '
+_TR_MSG['ru:rb_continue']='Продолжить восстановление? [y/N]: '
+_TR_MSG['fa:rb_continue']='بازیابی ادامه یابد؟ [y/N]: '
+_TR_MSG['zh-tw:rb_continue']='繼續還原？[y/N]: '
+_TR_MSG['ja:rb_continue']='復元を続行しますか？[y/N]: '
 _TR_MSG['zh:rb_done']='恢复完成。'
 _TR_MSG['en:rb_done']='Restore completed.'
 _TR_MSG['ru:rb_done']='Восстановление завершено.'
@@ -5107,30 +5107,30 @@ _TR_MSG['ru:wl_no_free_port']='Свободный порт не найден з�
 _TR_MSG['fa:wl_no_free_port']='پورتی آزاد یافت نشد؛ نصب متوقف شد.'
 _TR_MSG['zh-tw:wl_no_free_port']='50 次嘗試內未找到空閒連接埠，安裝已中止。'
 _TR_MSG['ja:wl_no_free_port']='50 回の試行で空きポートが見つからず、インストールを中止しました。'
-_TR_MSG['zh:wl_confirm_https']='Wallos 将通过 HTTPS 对外提供服务（IP 证书自动续期），应用本身仍只绑定本机。是否继续？[Y/N]: '
-_TR_MSG['en:wl_confirm_https']='Wallos will be served over HTTPS (auto-renewed IP certificate); the app itself stays on localhost. Continue? [Y/N]: '
-_TR_MSG['ru:wl_confirm_https']='Wallos будет доступен по HTTPS (IP-сертификат с автопродлением); само приложение останется только на localhost. Продолжить? [Y/N]: '
-_TR_MSG['fa:wl_confirm_https']='Wallos از طریق HTTPS ارائه می‌شود (گواهی IP با تمدید خودکار)؛ خود برنامه فقط روی localhost می‌ماند. ادامه می‌دهید؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_confirm_https']='Wallos 將透過 HTTPS 對外提供服務（IP 憑證自動續期），應用本身仍只綁定本機。是否繼續？[Y/N]: '
-_TR_MSG['ja:wl_confirm_https']='Wallos を HTTPS で公開します（IP 証明書は自動更新）。アプリ自体はローカルホストにのみバインドされます。続行しますか？[Y/N]: '
-_TR_MSG['zh:wl_confirm_http']='Wallos 将以公网明文 HTTP 发布（无加密；容灾模式）。是否继续？[Y/N]: '
-_TR_MSG['en:wl_confirm_http']='Wallos will be published over plain HTTP (no encryption; disaster-recovery mode). Continue? [Y/N]: '
-_TR_MSG['ru:wl_confirm_http']='Wallos будет опубликован по открытому HTTP (без шифрования; аварийный режим). Продолжить? [Y/N]: '
-_TR_MSG['fa:wl_confirm_http']='Wallos از طریق HTTP ساده منتشر می‌شود (بدون رمزنگاری؛ حالت بازیابی بحران). ادامه می‌دهید؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_confirm_http']='Wallos 將以公網明文 HTTP 發布（無加密；容災模式）。是否繼續？[Y/N]: '
-_TR_MSG['ja:wl_confirm_http']='Wallos を平文 HTTP で公開します（暗号化なし、災害復旧モード）。続行しますか？[Y/N]: '
-_TR_MSG['zh:wl_confirm_cf']='Wallos 将通过 Cloudflare 隧道对外提供服务（零入站端口），应用本身仍只绑定本机。是否继续？[Y/N]: '
-_TR_MSG['en:wl_confirm_cf']='Wallos will be served through a Cloudflare Tunnel (zero inbound ports); the app itself stays on localhost. Continue? [Y/N]: '
-_TR_MSG['ru:wl_confirm_cf']='Wallos будет доступен через туннель Cloudflare (ноль входящих портов); само приложение останется только на localhost. Продолжить? [Y/N]: '
-_TR_MSG['fa:wl_confirm_cf']='Wallos از طریق تونل Cloudflare ارائه می‌شود (بدون پورت ورودی)؛ خود برنامه فقط روی localhost می‌ماند. ادامه می‌دهید؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_confirm_cf']='Wallos 將透過 Cloudflare 隧道對外提供服務（零入站連接埠），應用本身仍只綁定本機。是否繼續？[Y/N]: '
-_TR_MSG['ja:wl_confirm_cf']='Wallos を Cloudflare Tunnel 経由で公開します（インバウンドポートなし）。アプリ自体はローカルホストにのみバインドされます。続行しますか？[Y/N]: '
-_TR_MSG['zh:wl_fb_prompt']='HTTPS 搭建失败。是否回退为公网明文 HTTP（容灾模式、无加密）？[Y/N]: '
-_TR_MSG['en:wl_fb_prompt']='HTTPS setup failed. Fall back to plain public HTTP (disaster-recovery mode, no encryption)? [Y/N]: '
-_TR_MSG['ru:wl_fb_prompt']='Не удалось настроить HTTPS. Откатиться на публичный HTTP (аварийный режим, без шифрования)? [Y/N]: '
-_TR_MSG['fa:wl_fb_prompt']='راه‌اندازی HTTPS ناموفق بود. به HTTP عمومی ساده برگردیم (حالت بازیابی بحران، بدون رمزنگاری)؟ [Y/N]: '
-_TR_MSG['zh-tw:wl_fb_prompt']='HTTPS 搭建失敗。是否回退為公網明文 HTTP（容災模式、無加密）？[Y/N]: '
-_TR_MSG['ja:wl_fb_prompt']='HTTPS のセットアップに失敗しました。公開 HTTP（災害復旧モード、暗号化なし）にフォールバックしますか？[Y/N]: '
+_TR_MSG['zh:wl_confirm_https']='Wallos 将通过 HTTPS 对外提供服务（IP 证书自动续期），应用本身仍只绑定本机。是否继续？[y/N]: '
+_TR_MSG['en:wl_confirm_https']='Wallos will be served over HTTPS (auto-renewed IP certificate); the app itself stays on localhost. Continue? [y/N]: '
+_TR_MSG['ru:wl_confirm_https']='Wallos будет доступен по HTTPS (IP-сертификат с автопродлением); само приложение останется только на localhost. Продолжить? [y/N]: '
+_TR_MSG['fa:wl_confirm_https']='Wallos از طریق HTTPS ارائه می‌شود (گواهی IP با تمدید خودکار)؛ خود برنامه فقط روی localhost می‌ماند. ادامه می‌دهید؟ [y/N]: '
+_TR_MSG['zh-tw:wl_confirm_https']='Wallos 將透過 HTTPS 對外提供服務（IP 憑證自動續期），應用本身仍只綁定本機。是否繼續？[y/N]: '
+_TR_MSG['ja:wl_confirm_https']='Wallos を HTTPS で公開します（IP 証明書は自動更新）。アプリ自体はローカルホストにのみバインドされます。続行しますか？[y/N]: '
+_TR_MSG['zh:wl_confirm_http']='Wallos 将以公网明文 HTTP 发布（无加密；容灾模式）。是否继续？[y/N]: '
+_TR_MSG['en:wl_confirm_http']='Wallos will be published over plain HTTP (no encryption; disaster-recovery mode). Continue? [y/N]: '
+_TR_MSG['ru:wl_confirm_http']='Wallos будет опубликован по открытому HTTP (без шифрования; аварийный режим). Продолжить? [y/N]: '
+_TR_MSG['fa:wl_confirm_http']='Wallos از طریق HTTP ساده منتشر می‌شود (بدون رمزنگاری؛ حالت بازیابی بحران). ادامه می‌دهید؟ [y/N]: '
+_TR_MSG['zh-tw:wl_confirm_http']='Wallos 將以公網明文 HTTP 發布（無加密；容災模式）。是否繼續？[y/N]: '
+_TR_MSG['ja:wl_confirm_http']='Wallos を平文 HTTP で公開します（暗号化なし、災害復旧モード）。続行しますか？[y/N]: '
+_TR_MSG['zh:wl_confirm_cf']='Wallos 将通过 Cloudflare 隧道对外提供服务（零入站端口），应用本身仍只绑定本机。是否继续？[y/N]: '
+_TR_MSG['en:wl_confirm_cf']='Wallos will be served through a Cloudflare Tunnel (zero inbound ports); the app itself stays on localhost. Continue? [y/N]: '
+_TR_MSG['ru:wl_confirm_cf']='Wallos будет доступен через туннель Cloudflare (ноль входящих портов); само приложение останется только на localhost. Продолжить? [y/N]: '
+_TR_MSG['fa:wl_confirm_cf']='Wallos از طریق تونل Cloudflare ارائه می‌شود (بدون پورت ورودی)؛ خود برنامه فقط روی localhost می‌ماند. ادامه می‌دهید؟ [y/N]: '
+_TR_MSG['zh-tw:wl_confirm_cf']='Wallos 將透過 Cloudflare 隧道對外提供服務（零入站連接埠），應用本身仍只綁定本機。是否繼續？[y/N]: '
+_TR_MSG['ja:wl_confirm_cf']='Wallos を Cloudflare Tunnel 経由で公開します（インバウンドポートなし）。アプリ自体はローカルホストにのみバインドされます。続行しますか？[y/N]: '
+_TR_MSG['zh:wl_fb_prompt']='HTTPS 搭建失败。是否回退为公网明文 HTTP（容灾模式、无加密）？[y/N]: '
+_TR_MSG['en:wl_fb_prompt']='HTTPS setup failed. Fall back to plain public HTTP (disaster-recovery mode, no encryption)? [y/N]: '
+_TR_MSG['ru:wl_fb_prompt']='Не удалось настроить HTTPS. Откатиться на публичный HTTP (аварийный режим, без шифрования)? [y/N]: '
+_TR_MSG['fa:wl_fb_prompt']='راه‌اندازی HTTPS ناموفق بود. به HTTP عمومی ساده برگردیم (حالت بازیابی بحران، بدون رمزنگاری)؟ [y/N]: '
+_TR_MSG['zh-tw:wl_fb_prompt']='HTTPS 搭建失敗。是否回退為公網明文 HTTP（容災模式、無加密）？[y/N]: '
+_TR_MSG['ja:wl_fb_prompt']='HTTPS のセットアップに失敗しました。公開 HTTP（災害復旧モード、暗号化なし）にフォールバックしますか？[y/N]: '
 _TR_MSG['zh:wl_note_http']='容灾模式：公网明文 HTTP（无加密）。请设强管理员密码，Fail2Ban 会盯登录爆破；证书通道恢复后建议切回 HTTPS 或 CF 隧道。'
 _TR_MSG['en:wl_note_http']='Disaster-recovery mode: plain HTTP (no encryption). Use a strong admin password; Fail2Ban watches logins. Switch back to HTTPS or the CF Tunnel once the certificate path works again.'
 _TR_MSG['ru:wl_note_http']='Аварийный режим: открытый HTTP (без шифрования). Задайте надёжный пароль администратора; Fail2Ban следит за попытками входа. Когда путь сертификата снова заработает, вернитесь на HTTPS или туннель CF.'
@@ -5209,12 +5209,12 @@ _TR_MSG['ru:pf_warp_route']='Маршрут по умолчанию идёт ч�
 _TR_MSG['fa:pf_warp_route']='مسیر پیش‌فرض اینترنت از %s عبور می‌کند؛ مقصد REALITY، پوشش HY2 و تشخیص IP عمومی ممکن است از همین خروجی استفاده کنند.'
 _TR_MSG['zh-tw:pf_warp_route']='預設公網路由經由 %s；REALITY dest、HY2 偽裝與公網 IP 偵測可能使用此出口。'
 _TR_MSG['ja:pf_warp_route']='デフォルトの公網ルートは %s 経由です。REALITY の dest、HY2 の偽装、公網 IP の検出がこの出口を使う場合があります。'
-_TR_MSG['zh:pf_warp_confirm']='仍要使用当前默认公网路由继续部署吗？[Y/N]: '
-_TR_MSG['en:pf_warp_confirm']='Continue deploying with the current default public route? [Y/N]: '
-_TR_MSG['ru:pf_warp_confirm']='Продолжить развёртывание с текущим маршрутом по умолчанию? [Y/N]: '
-_TR_MSG['fa:pf_warp_confirm']='با همین مسیر پیش‌فرض فعلی استقرار ادامه یابد؟ [Y/N]: '
-_TR_MSG['zh-tw:pf_warp_confirm']='仍要使用目前預設公網路由繼續部署嗎？[Y/N]: '
-_TR_MSG['ja:pf_warp_confirm']='現在のデフォルトルートのままデプロイを続けますか？[Y/N]: '
+_TR_MSG['zh:pf_warp_confirm']='仍要使用当前默认公网路由继续部署吗？[y/N]: '
+_TR_MSG['en:pf_warp_confirm']='Continue deploying with the current default public route? [y/N]: '
+_TR_MSG['ru:pf_warp_confirm']='Продолжить развёртывание с текущим маршрутом по умолчанию? [y/N]: '
+_TR_MSG['fa:pf_warp_confirm']='با همین مسیر پیش‌فرض فعلی استقرار ادامه یابد؟ [y/N]: '
+_TR_MSG['zh-tw:pf_warp_confirm']='仍要使用目前預設公網路由繼續部署嗎？[y/N]: '
+_TR_MSG['ja:pf_warp_confirm']='現在のデフォルトルートのままデプロイを続けますか？[y/N]: '
 _TR_MSG['zh:pf_warp_unconfirmed']='未确认使用 wg/warp/tun 默认出口。'
 _TR_MSG['en:pf_warp_unconfirmed']='Use of the wg/warp/tun default egress was not confirmed.'
 _TR_MSG['ru:pf_warp_unconfirmed']='Использование выхода wg/warp/tun по умолчанию не подтверждено.'
@@ -5341,12 +5341,12 @@ _TR_MSG['ru:dp_prune_warn']='Режим сохранения в пределах
 _TR_MSG['fa:dp_prune_warn']='حالت حفظِ هم‌هسته، پشته‌های اصلیِ زیر را حفظ نمی‌کند. پس از استقرار %s، این پشته‌ها و پروتکل‌های مستقلِ روی آن‌ها حذف می‌شوند؛ این پروتکل‌ها باید دوباره مستقر شوند: %s'
 _TR_MSG['zh-tw:dp_prune_warn']='同核心保留模式不會保留下列已部署主堆疊，部署 %s 後它們及其承載的獨立協定將被刪除；這些獨立協定須事後重新部署：%s'
 _TR_MSG['ja:dp_prune_warn']='同じコアのみを保持するモードでは、次のメインスタックは保持されません。%s のデプロイ後、これらのスタックとその上の独立プロトコルは削除されます。独立プロトコルは後で再デプロイする必要があります：%s'
-_TR_MSG['zh:dp_prune_confirm']='确认继续并清理上述主栈？[Y/N]: '
-_TR_MSG['en:dp_prune_confirm']='Confirm to continue and remove the stacks above? [Y/N]: '
-_TR_MSG['ru:dp_prune_confirm']='Подтвердить продолжение и удаление перечисленных стеков? [Y/N]: '
-_TR_MSG['fa:dp_prune_confirm']='ادامه و حذف پشته‌های بالا را تأیید می‌کنید؟ [Y/N]: '
-_TR_MSG['zh-tw:dp_prune_confirm']='確認繼續並清理上述主堆疊？[Y/N]: '
-_TR_MSG['ja:dp_prune_confirm']='続行し、上記のスタックを削除しますか？[Y/N]: '
+_TR_MSG['zh:dp_prune_confirm']='确认继续并清理上述主栈？[y/N]: '
+_TR_MSG['en:dp_prune_confirm']='Confirm to continue and remove the stacks above? [y/N]: '
+_TR_MSG['ru:dp_prune_confirm']='Подтвердить продолжение и удаление перечисленных стеков? [y/N]: '
+_TR_MSG['fa:dp_prune_confirm']='ادامه و حذف پشته‌های بالا را تأیید می‌کنید؟ [y/N]: '
+_TR_MSG['zh-tw:dp_prune_confirm']='確認繼續並清理上述主堆疊？[y/N]: '
+_TR_MSG['ja:dp_prune_confirm']='続行し、上記のスタックを削除しますか？[y/N]: '
 _TR_MSG['zh:mp_all_xhttp_remove_warn']='检测到旧四合一实例仍在运行 XHTTP 入站；本次重建为三合一后，该入站将被移除。'
 _TR_MSG['en:mp_all_xhttp_remove_warn']='The existing 4-in-1 instance still runs an XHTTP inbound; rebuilding it as a 3-in-1 will remove that inbound.'
 _TR_MSG['ru:mp_all_xhttp_remove_warn']='Существующий экземпляр «4 в 1» всё ещё обслуживает XHTTP-входящее подключение; перестройка в «3 в 1» удалит его.'
@@ -5647,12 +5647,12 @@ _TR_MSG['ru:pi_hy2_domain']='Есть ли у вас домен, уже напр
 _TR_MSG['fa:pi_hy2_domain']='آیا دامنه‌ای دارید که به این سرور اشاره کند؟ (خالی = گواهی خودامضا): '
 _TR_MSG['zh-tw:pi_hy2_domain']='是否擁有已解析到本機的網域？(留空使用預設自簽憑證): '
 _TR_MSG['ja:pi_hy2_domain']='このサーバーに解決済みのドメインをお持ちですか？（空欄 = 自己署名証明書）: '
-_TR_MSG['zh:pi_hop']='是否开启端口跳跃 (单端口被限速环境建议开启)? [Y/N]: '
-_TR_MSG['en:pi_hop']='Enable port hopping? [Y/N]: '
-_TR_MSG['ru:pi_hop']='Включить перескок портов? [Y/N]: '
-_TR_MSG['fa:pi_hop']='فعال‌سازی پرش پورت؟ [Y/N]: '
-_TR_MSG['zh-tw:pi_hop']='是否開啟連接埠跳躍 (單連接埠被限速環境建議開啟)? [Y/N]: '
-_TR_MSG['ja:pi_hop']='ポートホッピングを有効にしますか？ [Y/N]: '
+_TR_MSG['zh:pi_hop']='是否开启端口跳跃 (单端口被限速环境建议开启)? [y/N]: '
+_TR_MSG['en:pi_hop']='Enable port hopping? [y/N]: '
+_TR_MSG['ru:pi_hop']='Включить перескок портов? [y/N]: '
+_TR_MSG['fa:pi_hop']='فعال‌سازی پرش پورت؟ [y/N]: '
+_TR_MSG['zh-tw:pi_hop']='是否開啟連接埠跳躍 (單連接埠被限速環境建議開啟)? [y/N]: '
+_TR_MSG['ja:pi_hop']='ポートホッピングを有効にしますか？ [y/N]: '
 _TR_MSG['zh:pi_down']='下行速率(Mbps) (回车默认: 1000): '
 _TR_MSG['en:pi_down']='Downlink Mbps (default: 1000): '
 _TR_MSG['ru:pi_down']='Скорость вниз, Мбит/с (по умолчанию: 1000): '
@@ -7297,12 +7297,12 @@ _TR_MSG['ru:bk_op_keep']='удаление с сохранением скрип�
 _TR_MSG['fa:bk_op_keep']='حذف با حفظ اسکریپت'
 _TR_MSG['zh-tw:bk_op_keep']='保留腳本清場'
 _TR_MSG['ja:bk_op_keep']='スクリプトを残して削除'
-_TR_MSG['zh:bk_create_prompt']='现在创建备份？[Y/N]：'
-_TR_MSG['en:bk_create_prompt']='Create backup now? [Y/N]: '
-_TR_MSG['ru:bk_create_prompt']='Создать резервную копию сейчас? [Y/N]: '
-_TR_MSG['fa:bk_create_prompt']='اکنون پشتیبان ایجاد شود؟ [Y/N]: '
-_TR_MSG['zh-tw:bk_create_prompt']='現在建立備份？[Y/N]：'
-_TR_MSG['ja:bk_create_prompt']='今すぐバックアップを作成しますか？[Y/N]: '
+_TR_MSG['zh:bk_create_prompt']='现在创建备份？[y/N]：'
+_TR_MSG['en:bk_create_prompt']='Create backup now? [y/N]: '
+_TR_MSG['ru:bk_create_prompt']='Создать резервную копию сейчас? [y/N]: '
+_TR_MSG['fa:bk_create_prompt']='اکنون پشتیبان ایجاد شود؟ [y/N]: '
+_TR_MSG['zh-tw:bk_create_prompt']='現在建立備份？[y/N]：'
+_TR_MSG['ja:bk_create_prompt']='今すぐバックアップを作成しますか？[y/N]: '
 _TR_MSG['zh:bk_skipped']='已跳过备份。'
 _TR_MSG['en:bk_skipped']='Backup skipped by user.'
 _TR_MSG['ru:bk_skipped']='Резервная копия пропущена.'
@@ -7585,18 +7585,18 @@ _TR_MSG['ru:bad_port']='Недопустимый порт: %s'
 _TR_MSG['fa:bad_port']='درگاه نامعتبر است: %s'
 _TR_MSG['zh-tw:bad_port']='連接埠無效: %s'
 _TR_MSG['ja:bad_port']='無効なポート: %s'
-_TR_MSG['zh:confirm_local_sni_full']='即将运行本地内置全量 SNI 优选库（不执行远程脚本）。确认执行？[Y/N]: '
-_TR_MSG['en:confirm_local_sni_full']='About to run the local built-in full SNI selection library (no remote script execution). Continue? [Y/N]: '
-_TR_MSG['ru:confirm_local_sni_full']='Будет запущен встроенный полный подбор SNI; удалённый скрипт не выполняется. Продолжить? [Y/N]: '
-_TR_MSG['fa:confirm_local_sni_full']='گزینش کامل SNI داخلی اجرا می‌شود و هیچ اسکریپت راه‌دور اجرا نمی‌شود. ادامه؟ [Y/N]: '
-_TR_MSG['zh-tw:confirm_local_sni_full']='即將運行本地內置全量 SNI 優選庫（不執行遠程腳本）。確認執行？[Y/N]: '
-_TR_MSG['ja:confirm_local_sni_full']='ローカルの組み込みフル SNI 優先ライブラリを実行します（リモートスクリプトは実行しません）。続行しますか？[Y/N]: '
-_TR_MSG['zh:confirm_local_sni_mini']='即将运行本地内置微型主机 SNI 优选库（候选库与全量相同，不执行远程脚本）。确认执行？[Y/N]: '
-_TR_MSG['en:confirm_local_sni_mini']='About to run the local built-in mini-host SNI selection library (same candidate library as full, no remote script execution). Continue? [Y/N]: '
-_TR_MSG['ru:confirm_local_sni_mini']='Будет запущен облегчённый локальный подбор SNI с той же базой кандидатов; удалённый скрипт не выполняется. Продолжить? [Y/N]: '
-_TR_MSG['fa:confirm_local_sni_mini']='گزینش سبک SNI داخلی با همان فهرست نامزدها اجرا می‌شود؛ هیچ اسکریپت راه‌دور اجرا نمی‌شود. ادامه؟ [Y/N]: '
-_TR_MSG['zh-tw:confirm_local_sni_mini']='即將運行本地內置微型主機 SNI 優選庫（候選庫與全量相同，不執行遠程腳本）。確認執行？[Y/N]: '
-_TR_MSG['ja:confirm_local_sni_mini']='ローカルの組み込みミニホスト SNI 優先ライブラリを実行します（候補はフルと同じ、リモートスクリプトは実行しません）。続行しますか？[Y/N]: '
+_TR_MSG['zh:confirm_local_sni_full']='即将运行本地内置全量 SNI 优选库（不执行远程脚本）。确认执行？[y/N]: '
+_TR_MSG['en:confirm_local_sni_full']='About to run the local built-in full SNI selection library (no remote script execution). Continue? [y/N]: '
+_TR_MSG['ru:confirm_local_sni_full']='Будет запущен встроенный полный подбор SNI; удалённый скрипт не выполняется. Продолжить? [y/N]: '
+_TR_MSG['fa:confirm_local_sni_full']='گزینش کامل SNI داخلی اجرا می‌شود و هیچ اسکریپت راه‌دور اجرا نمی‌شود. ادامه؟ [y/N]: '
+_TR_MSG['zh-tw:confirm_local_sni_full']='即將運行本地內置全量 SNI 優選庫（不執行遠程腳本）。確認執行？[y/N]: '
+_TR_MSG['ja:confirm_local_sni_full']='ローカルの組み込みフル SNI 優先ライブラリを実行します（リモートスクリプトは実行しません）。続行しますか？[y/N]: '
+_TR_MSG['zh:confirm_local_sni_mini']='即将运行本地内置微型主机 SNI 优选库（候选库与全量相同，不执行远程脚本）。确认执行？[y/N]: '
+_TR_MSG['en:confirm_local_sni_mini']='About to run the local built-in mini-host SNI selection library (same candidate library as full, no remote script execution). Continue? [y/N]: '
+_TR_MSG['ru:confirm_local_sni_mini']='Будет запущен облегчённый локальный подбор SNI с той же базой кандидатов; удалённый скрипт не выполняется. Продолжить? [y/N]: '
+_TR_MSG['fa:confirm_local_sni_mini']='گزینش سبک SNI داخلی با همان فهرست نامزدها اجرا می‌شود؛ هیچ اسکریپت راه‌دور اجرا نمی‌شود. ادامه؟ [y/N]: '
+_TR_MSG['zh-tw:confirm_local_sni_mini']='即將運行本地內置微型主機 SNI 優選庫（候選庫與全量相同，不執行遠程腳本）。確認執行？[y/N]: '
+_TR_MSG['ja:confirm_local_sni_mini']='ローカルの組み込みミニホスト SNI 優先ライブラリを実行します（候補はフルと同じ、リモートスクリプトは実行しません）。続行しますか？[y/N]: '
 _TR_MSG['zh:swap_exists']='检测到 /swapfile 已存在，跳过创建。'
 _TR_MSG['en:swap_exists']='/swapfile already exists; creation skipped.'
 _TR_MSG['ru:swap_exists']='/swapfile уже существует; создание пропущено.'
@@ -7981,12 +7981,12 @@ _TR_MSG['ru:argo_not_deployed']='Argo ещё не развернут.'
 _TR_MSG['fa:argo_not_deployed']='Argo هنوز مستقر نشده است.'
 _TR_MSG['zh-tw:argo_not_deployed']='尚未部署 Argo。'
 _TR_MSG['ja:argo_not_deployed']='Argo はまだデプロイされていません。'
-_TR_MSG['zh:argo_confirm_uninstall']='确认卸载 Argo (删除隧道服务与 WS 入站)? [Y/N]: '
-_TR_MSG['en:argo_confirm_uninstall']='Uninstall Argo (remove tunnel services and WS inbounds)? [Y/N]: '
-_TR_MSG['ru:argo_confirm_uninstall']='Удалить Argo (службы туннеля и WS inbounds)? [Y/N]: '
-_TR_MSG['fa:argo_confirm_uninstall']='Argo حذف شود (سرویس‌های تونل و ورودی‌های WS)؟ [Y/N]: '
-_TR_MSG['zh-tw:argo_confirm_uninstall']='確認卸載 Argo (刪除隧道服務與 WS 入站)? [Y/N]: '
-_TR_MSG['ja:argo_confirm_uninstall']='Argo をアンインストールしますか (トンネルサービスと WS インバウンドを削除)? [Y/N]: '
+_TR_MSG['zh:argo_confirm_uninstall']='确认卸载 Argo (删除隧道服务与 WS 入站)? [y/N]: '
+_TR_MSG['en:argo_confirm_uninstall']='Uninstall Argo (remove tunnel services and WS inbounds)? [y/N]: '
+_TR_MSG['ru:argo_confirm_uninstall']='Удалить Argo (службы туннеля и WS inbounds)? [y/N]: '
+_TR_MSG['fa:argo_confirm_uninstall']='Argo حذف شود (سرویس‌های تونل و ورودی‌های WS)؟ [y/N]: '
+_TR_MSG['zh-tw:argo_confirm_uninstall']='確認卸載 Argo (刪除隧道服務與 WS 入站)? [y/N]: '
+_TR_MSG['ja:argo_confirm_uninstall']='Argo をアンインストールしますか (トンネルサービスと WS インバウンドを削除)? [y/N]: '
 _TR_MSG['zh:argo_uninstalled']='Argo 已卸载。'
 _TR_MSG['en:argo_uninstalled']='Argo uninstalled.'
 _TR_MSG['ru:argo_uninstalled']='Argo удалён.'
@@ -8047,12 +8047,12 @@ _TR_MSG['ru:warp_register_fail']='Не удалось зарегистриров
 _TR_MSG['fa:warp_register_fail']='ثبت حساب WARP ناموفق بود.'
 _TR_MSG['zh-tw:warp_register_fail']='WARP 帳號註冊失敗。'
 _TR_MSG['ja:warp_register_fail']='WARP アカウントの登録に失敗しました。'
-_TR_MSG['zh:warp_register_confirm']='将向 Cloudflare 匿名注册 WARP 账号并保存本机凭据，确认启用？[Y/N]: '
-_TR_MSG['en:warp_register_confirm']='Register an anonymous Cloudflare WARP account and store its credentials locally? [Y/N]: '
-_TR_MSG['ru:warp_register_confirm']='Зарегистрировать анонимный аккаунт Cloudflare WARP и сохранить учётные данные локально? [Y/N]: '
-_TR_MSG['fa:warp_register_confirm']='حساب ناشناس Cloudflare WARP ثبت و اطلاعات آن محلی ذخیره شود؟ [Y/N]: '
-_TR_MSG['zh-tw:warp_register_confirm']='將向 Cloudflare 匿名註冊 WARP 帳號並保存本機憑證，確認啟用？[Y/N]: '
-_TR_MSG['ja:warp_register_confirm']='Cloudflare WARP の匿名アカウントを登録し、資格情報をローカルに保存しますか？[Y/N]: '
+_TR_MSG['zh:warp_register_confirm']='将向 Cloudflare 匿名注册 WARP 账号并保存本机凭据，确认启用？[y/N]: '
+_TR_MSG['en:warp_register_confirm']='Register an anonymous Cloudflare WARP account and store its credentials locally? [y/N]: '
+_TR_MSG['ru:warp_register_confirm']='Зарегистрировать анонимный аккаунт Cloudflare WARP и сохранить учётные данные локально? [y/N]: '
+_TR_MSG['fa:warp_register_confirm']='حساب ناشناس Cloudflare WARP ثبت و اطلاعات آن محلی ذخیره شود؟ [y/N]: '
+_TR_MSG['zh-tw:warp_register_confirm']='將向 Cloudflare 匿名註冊 WARP 帳號並保存本機憑證，確認啟用？[y/N]: '
+_TR_MSG['ja:warp_register_confirm']='Cloudflare WARP の匿名アカウントを登録し、資格情報をローカルに保存しますか？[y/N]: '
 _TR_MSG['zh:warp_profile_fail']='WARP 配置解析失败。'
 _TR_MSG['en:warp_profile_fail']='Failed to parse WARP profile.'
 _TR_MSG['ru:warp_profile_fail']='Не удалось разобрать профиль WARP.'
@@ -8215,12 +8215,12 @@ _TR_MSG['ru:warp_preset_global']='Весь трафик через WARP'
 _TR_MSG['fa:warp_preset_global']='همه ترافیک از طریق WARP'
 _TR_MSG['zh-tw:warp_preset_global']='全部流量走 WARP'
 _TR_MSG['ja:warp_preset_global']='全トラフィックを WARP 経由'
-_TR_MSG['zh:warp_uninstall_confirm']='确认卸载 WARP 并清空分流规则？ [Y/N]: '
-_TR_MSG['en:warp_uninstall_confirm']='Remove WARP and clear split rules? [Y/N]: '
-_TR_MSG['ru:warp_uninstall_confirm']='Удалить WARP и очистить правила? [Y/N]: '
-_TR_MSG['fa:warp_uninstall_confirm']='WARP حذف و قوانین تفکیک پاک شود؟ [Y/N]: '
-_TR_MSG['zh-tw:warp_uninstall_confirm']='確認卸載 WARP 並清空分流規則？ [Y/N]: '
-_TR_MSG['ja:warp_uninstall_confirm']='WARP を削除し振り分けルールをクリアしますか？ [Y/N]: '
+_TR_MSG['zh:warp_uninstall_confirm']='确认卸载 WARP 并清空分流规则？ [y/N]: '
+_TR_MSG['en:warp_uninstall_confirm']='Remove WARP and clear split rules? [y/N]: '
+_TR_MSG['ru:warp_uninstall_confirm']='Удалить WARP и очистить правила? [y/N]: '
+_TR_MSG['fa:warp_uninstall_confirm']='WARP حذف و قوانین تفکیک پاک شود؟ [y/N]: '
+_TR_MSG['zh-tw:warp_uninstall_confirm']='確認卸載 WARP 並清空分流規則？ [y/N]: '
+_TR_MSG['ja:warp_uninstall_confirm']='WARP を削除し振り分けルールをクリアしますか？ [y/N]: '
 _TR_MSG['zh:split_ip_prompt']='请输入落地机 IP'
 _TR_MSG['en:split_ip_prompt']='Enter landing host IP'
 _TR_MSG['ru:split_ip_prompt']='Введите IP целевого хоста'
@@ -8935,24 +8935,24 @@ _TR_MSG['ru:af_managed_orphan_warn']='Все конфликты ниже — о�
 _TR_MSG['fa:af_managed_orphan_warn']='همهٔ تداخل‌های زیر بقایای مدیریت‌شدهٔ A-Box هستند (باینری را A-Box نصب کرده و SHA256 ثبت‌شده مطابقت دارد؛ unit و دایرکتوری پیکربندی در پاک‌سازی قبلی حذف شده‌اند)؛ می‌توان آن‌ها را همان‌جا پاک کرد تا ادامه یابد: %s'
 _TR_MSG['zh-tw:af_managed_orphan_warn']='下列衝突是 A-Box 託管殘留（二進位為 A-Box 安裝，登記 SHA256 一致；unit 與設定目錄已被先前清理刪除），可當場清理後繼續：%s'
 _TR_MSG['ja:af_managed_orphan_warn']='以下の競合はすべて A-Box 管理の残留物です（バイナリは A-Box がインストールしたもので、登録済み SHA256 が一致します。unit と設定ディレクトリは以前のクリーンアップで削除済み）。その場で削除して続行できます：%s'
-_TR_MSG['zh:af_orphan_prompt']='清理上述二进制并继续？[Y/N]: '
-_TR_MSG['en:af_orphan_prompt']='Remove the binaries above and continue? [Y/N]: '
-_TR_MSG['ru:af_orphan_prompt']='Удалить перечисленные выше бинарные файлы и продолжить? [Y/N]: '
-_TR_MSG['fa:af_orphan_prompt']='باینری‌های بالا حذف و ادامه داده شود؟ [Y/N]: '
-_TR_MSG['zh-tw:af_orphan_prompt']='清理上述二進位並繼續？[Y/N]: '
-_TR_MSG['ja:af_orphan_prompt']='上記のバイナリを削除して続行しますか？[Y/N]: '
+_TR_MSG['zh:af_orphan_prompt']='清理上述二进制并继续？[y/N]: '
+_TR_MSG['en:af_orphan_prompt']='Remove the binaries above and continue? [y/N]: '
+_TR_MSG['ru:af_orphan_prompt']='Удалить перечисленные выше бинарные файлы и продолжить? [y/N]: '
+_TR_MSG['fa:af_orphan_prompt']='باینری‌های بالا حذف و ادامه داده شود؟ [y/N]: '
+_TR_MSG['zh-tw:af_orphan_prompt']='清理上述二進位並繼續？[y/N]: '
+_TR_MSG['ja:af_orphan_prompt']='上記のバイナリを削除して続行しますか？[y/N]: '
 _TR_MSG['zh:rs_takeover_warn']='下列残留（无 unit、无所有权证明）可由本次部署接管，接管在备份完成后执行：%s'
 _TR_MSG['en:rs_takeover_warn']='The residue below (no unit, no ownership proof) can be taken over by this deployment; takeover runs after the backup is taken: %s'
 _TR_MSG['ru:rs_takeover_warn']='Указанные ниже остатки (без unit и доказательств владения) могут быть приняты этим развёртыванием; принятие выполняется после создания резервной копии: %s'
 _TR_MSG['fa:rs_takeover_warn']='باقیمانده‌های زیر (بدون unit و بدون مدرک مالکیت) می‌توانند توسط این استقرار تصاحب شوند؛ تصاحب پس از گرفتن پشتیبان انجام می‌شود: %s'
 _TR_MSG['zh-tw:rs_takeover_warn']='下列殘留（無 unit、無所有權證明）可由本次部署接管，接管在備份完成後執行：%s'
 _TR_MSG['ja:rs_takeover_warn']='以下の残留（unit なし、所有権の証明なし）は今回のデプロイが引き継ぐことができます。引き継ぎはバックアップ取得後に実行されます：%s'
-_TR_MSG['zh:rs_takeover_prompt']='确认接管上述残留并继续？[Y/N]: '
-_TR_MSG['en:rs_takeover_prompt']='Confirm takeover of the residue above and continue? [Y/N]: '
-_TR_MSG['ru:rs_takeover_prompt']='Подтвердить принятие указанных выше остатков и продолжить? [Y/N]: '
-_TR_MSG['fa:rs_takeover_prompt']='آیا مدیریت موارد باقی‌ماندهٔ بالا به این اسکریپت سپرده شود و عملیات ادامه یابد؟ [Y/N]: '
-_TR_MSG['zh-tw:rs_takeover_prompt']='確認接管上述殘留並繼續？[Y/N]: '
-_TR_MSG['ja:rs_takeover_prompt']='上記の残留を引き継いで続行しますか？[Y/N]: '
+_TR_MSG['zh:rs_takeover_prompt']='确认接管上述残留并继续？[y/N]: '
+_TR_MSG['en:rs_takeover_prompt']='Confirm takeover of the residue above and continue? [y/N]: '
+_TR_MSG['ru:rs_takeover_prompt']='Подтвердить принятие указанных выше остатков и продолжить? [y/N]: '
+_TR_MSG['fa:rs_takeover_prompt']='آیا مدیریت موارد باقی‌ماندهٔ بالا به این اسکریپت سپرده شود و عملیات ادامه یابد؟ [y/N]: '
+_TR_MSG['zh-tw:rs_takeover_prompt']='確認接管上述殘留並繼續？[y/N]: '
+_TR_MSG['ja:rs_takeover_prompt']='上記の残留を引き継いで続行しますか？[y/N]: '
 _TR_MSG['zh:do_chmod']='无法设置 A-Box 目录权限： %s'
 _TR_MSG['zh-tw:do_chmod']='無法設定 A-Box 目錄權限： %s'
 _TR_MSG['en:do_chmod']='Cannot set the A-Box directory permissions: %s'
@@ -10615,12 +10615,12 @@ _TR_MSG['en:ss2_ctx_persisted']='the persisted A-Box script'
 _TR_MSG['ru:ss2_ctx_persisted']='сохранённый скрипт A-Box'
 _TR_MSG['fa:ss2_ctx_persisted']='اسکریپت ذخیره‌شده A-Box'
 _TR_MSG['ja:ss2_ctx_persisted']='永続化された A-Box スクリプト'
-_TR_MSG['zh:ss2_downgrade_prompt']='当前本地 A-Box 脚本版本低于已安装版本，确认降级？[Y/N]: '
-_TR_MSG['zh-tw:ss2_downgrade_prompt']='目前本機 A-Box 腳本版本低於已安裝版本，確認降級？[Y/N]: '
-_TR_MSG['en:ss2_downgrade_prompt']='The local A-Box script version is lower than the installed one. Confirm downgrade? [Y/N]: '
-_TR_MSG['ru:ss2_downgrade_prompt']='Локальная версия скрипта A-Box ниже установленной. Подтвердить понижение? [Y/N]: '
-_TR_MSG['fa:ss2_downgrade_prompt']='نسخه محلی اسکریپت A-Box از نسخه نصب‌شده پایین‌تر است. کاهش نسخه تأیید شود؟ [Y/N]: '
-_TR_MSG['ja:ss2_downgrade_prompt']='ローカルの A-Box スクリプトのバージョンがインストール済みより低いです。ダウングレードしますか？ [Y/N]: '
+_TR_MSG['zh:ss2_downgrade_prompt']='当前本地 A-Box 脚本版本低于已安装版本，确认降级？[y/N]: '
+_TR_MSG['zh-tw:ss2_downgrade_prompt']='目前本機 A-Box 腳本版本低於已安裝版本，確認降級？[y/N]: '
+_TR_MSG['en:ss2_downgrade_prompt']='The local A-Box script version is lower than the installed one. Confirm downgrade? [y/N]: '
+_TR_MSG['ru:ss2_downgrade_prompt']='Локальная версия скрипта A-Box ниже установленной. Подтвердить понижение? [y/N]: '
+_TR_MSG['fa:ss2_downgrade_prompt']='نسخه محلی اسکریپت A-Box از نسخه نصب‌شده پایین‌تر است. کاهش نسخه تأیید شود؟ [y/N]: '
+_TR_MSG['ja:ss2_downgrade_prompt']='ローカルの A-Box スクリプトのバージョンがインストール済みより低いです。ダウングレードしますか？ [y/N]: '
 _TR_MSG['zh:ss2_persist']='持久化当前脚本失败。'
 _TR_MSG['zh-tw:ss2_persist']='持久化目前腳本失敗。'
 _TR_MSG['en:ss2_persist']='Failed to persist the current script.'
@@ -11839,12 +11839,12 @@ _TR_MSG['en:dom_cancelled']='The deployment was cancelled.'
 _TR_MSG['ru:dom_cancelled']='Развёртывание отменено.'
 _TR_MSG['fa:dom_cancelled']='استقرار لغو شد.'
 _TR_MSG['ja:dom_cancelled']='デプロイがキャンセルされました。'
-_TR_MSG['zh:dom_continue']='仍然继续？[Y/N]: '
-_TR_MSG['zh-tw:dom_continue']='仍然繼續？[Y/N]: '
-_TR_MSG['en:dom_continue']='Continue anyway? [Y/N]: '
-_TR_MSG['ru:dom_continue']='Всё равно продолжить? [Y/N]: '
-_TR_MSG['fa:dom_continue']='با این حال ادامه می‌دهید؟ [Y/N]: '
-_TR_MSG['ja:dom_continue']='それでも続けますか？[Y/N]: '
+_TR_MSG['zh:dom_continue']='仍然继续？[y/N]: '
+_TR_MSG['zh-tw:dom_continue']='仍然繼續？[y/N]: '
+_TR_MSG['en:dom_continue']='Continue anyway? [y/N]: '
+_TR_MSG['ru:dom_continue']='Всё равно продолжить? [y/N]: '
+_TR_MSG['fa:dom_continue']='با این حال ادامه می‌دهید؟ [y/N]: '
+_TR_MSG['ja:dom_continue']='それでも続けますか？[y/N]: '
 _TR_MSG['zh:dom_resolved_label']='解析结果:'
 _TR_MSG['zh-tw:dom_resolved_label']='解析結果:'
 _TR_MSG['en:dom_resolved_label']='Resolution result:'
@@ -13783,7 +13783,10 @@ pause_return() {
     fi
 }
 
-is_yes() { [[ "${1:-}" =~ ^[Yy]$ ]]; }
+# y/n prompts: [y/N] = default no, [Y/n] = default yes; input accepts
+# y/Y/n/N/yes/no in any case.
+is_yes() { [[ "${1:-}" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; }
+is_no() { [[ "${1:-}" =~ ^([Nn]|[Nn][Oo])$ ]]; }
 
 confirm_yes_no() {
     local prompt="$1" answer
@@ -36586,22 +36589,22 @@ pre_install_setup() {
                     local INPUT_ACME_DNS INPUT_CF_TOKEN
                     case "${ABOX_LANG:-zh}" in
                         en)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ru)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                         fa)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [Y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ja)
-                            abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[Y/N]: " || die "$(tr_msg pi_input_closed)"
+                            abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                         zh-tw)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[Y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                         *)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[Y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[y/N]: " || die "$(tr_msg pi_input_closed)"
                             ;;
                     esac
                     if is_yes "$INPUT_ACME_DNS"; then
@@ -36677,22 +36680,22 @@ pre_install_setup() {
     else
         case "${ABOX_LANG:-zh}" in
             en)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
             ru)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
             fa)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [Y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
             ja)
-                abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [Y/N]: " || die "$(tr_msg pi_input_closed)"
+                abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
             zh-tw)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
             *)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [Y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [y/N]: " || die "$(tr_msg pi_input_closed)"
                 ;;
         esac
         is_yes "$INPUT_KA" && ENABLE_KEEPALIVE='true' || ENABLE_KEEPALIVE='false'
@@ -42600,7 +42603,7 @@ singbox_vendor_takeover_gate() {
         state_enabled=$(systemctl is-enabled sing-box.service 2>/dev/null || echo unknown)
         state_active=$(systemctl is-active sing-box.service 2>/dev/null || echo unknown)
         msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, enabled=$state_enabled, active=$state_active. Takeover will replace its unit with the A-Box unit."
-        read -r -p "Continue takeover and replace the existing sing-box service? [Y/N]: " answer || return 1
+        read -r -p "Continue takeover and replace the existing sing-box service? [y/N]: " answer || return 1
         case "$answer" in
             Y|y|Yes|YES|yes) ;;
             *) return 1 ;;
@@ -42619,7 +42622,7 @@ singbox_vendor_takeover_gate() {
     vendor_unit='/etc/init.d/sing-box'
     rc-service sing-box status >/dev/null 2>&1; _orc_rc=$?
     msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, rc-status=$_orc_rc. Takeover will replace its init script with the A-Box one."
-    read -r -p "Continue takeover and replace the existing sing-box service? [Y/N]: " answer || return 1
+    read -r -p "Continue takeover and replace the existing sing-box service? [y/N]: " answer || return 1
     case "$answer" in
         Y|y|Yes|YES|yes) ;;
         *) return 1 ;;
@@ -60697,7 +60700,7 @@ remove_single_protocol_menu() {
         _freed_ports=$(removed_inbound_ports "$_cfg_stripped" "${tags[@]}" 2>/dev/null | sort -u || true)
         rm -f -- "$_cfg_stripped"
     fi
-    read -r -p "$(tr_msg cl_confirm_one) ${label} [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_one) ${label} [y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     if [[ "$core" == 'hy2' ]]; then
         if ! _remove_hy2_official; then
@@ -61158,7 +61161,7 @@ clear_all_protocols() {
     # was already MANUAL_STOPPED.
     local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
-    read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_all) [y/N]: " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     # R26-H-NF-04: record the cleared desired state BEFORE removing
     # anything, so the health probe cannot restart or self-heal a stack
@@ -62098,37 +62101,37 @@ one_click_reality_deploy() {
             msg "Defaults: port 443, SNI auto-selected from this VPS by probing; if no candidate qualifies, one-click setup stops without substituting a default name. KeepAlive off."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='Deploy one-click Vision REALITY now? [Y/N]: ' ;;
+            prompt='Deploy one-click Vision REALITY now? [y/N]: ' ;;
         ru)
             msg "${RED}${BOLD}Vision REALITY в один клик${NC}"
             msg "По умолчанию: порт 443, SNI выбирается по пробам этого VPS; если ни один кандидат не подходит, установка в один клик останавливается без подстановки имени по умолчанию. KeepAlive выключен."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='Запустить установку Vision REALITY в один клик? [Y/N]: ' ;;
+            prompt='Запустить установку Vision REALITY в один клик? [y/N]: ' ;;
         fa)
             msg "${RED}${BOLD}نصب یک‌کلیکی Vision REALITY${NC}"
             msg "پیش‌فرض: پورت 443، SNI با آزمون‌های همین VPS انتخاب می‌شود؛ اگر هیچ گزینه‌ای واجد شرایط نباشد، نصب یک‌کلیکی بدون جایگزینی نام پیش‌فرض متوقف می‌شود. KeepAlive خاموش است."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [Y/N]: ' ;;
+            prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [y/N]: ' ;;
         ja)
             msg "${RED}${BOLD}ワンクリック Vision REALITY${NC}"
             msg "デフォルト: port 443。SNI はこの VPS での実測により自動選択されます。適格な候補がない場合、既定名への置き換えなしにワンクリックインストールは停止します。KeepAlive は無効です。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[Y/N]: ' ;;
+            prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[y/N]: ' ;;
         zh-tw)
             msg "${RED}${BOLD}一鍵 Vision REALITY${NC}"
             msg "預設：連接埠 443，SNI 依本 VPS 實測自動選擇；若無合格候選，一鍵安裝會停止，不會代入預設名稱。KeepAlive 關閉。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='現在開始一鍵部署 Vision REALITY？[Y/N]: ' ;;
+            prompt='現在開始一鍵部署 Vision REALITY？[y/N]: ' ;;
         *)
             msg "${RED}${BOLD}一键 Vision REALITY${NC}"
             msg "默认：端口 443，SNI 根据本 VPS 实测自动选择；若无合格候选，一键安装会停止，不会代入默认名称。KeepAlive 关闭。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='现在开始一键部署 Vision REALITY？[Y/N]: ' ;;
+            prompt='现在开始一键部署 Vision REALITY？[y/N]: ' ;;
     esac
     msg "${CYAN}0.${NC} $(tr_msg one_click_reality_deploy_cancel_back)"
     read -r -p 'Select [0-2]: ' choice || return 0
@@ -65760,7 +65763,7 @@ users_inbound_menu() {
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick_del)") || { pause_return; continue; }
                 [[ -n "$nm" && "$nm" != 'main' ]] || { msg "${RED}$(tr_msg mu_main_keep)${NC}"; pause_return; continue; }
                 local del_answer=''
-                read -r -p "$(printf '%s %s ? [Y/N]: ' "$(tr_msg mu_del_confirm)" "$nm")" del_answer || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                read -r -p "$(printf '%s %s ? [y/N]: ' "$(tr_msg mu_del_confirm)" "$nm")" del_answer || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 is_yes "$del_answer" || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '.users |= map(select(.name != $n))') || continue
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_deleted): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_del_fail)${NC}"; fi
@@ -65837,7 +65840,7 @@ users_inbound_menu() {
             8)
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 if [[ "$proto" == 'snell' && "$nm" == 'main' ]] && [[ "$(printf '%s' "$old" | jq -r '.users[] | select(.name == "main") | .disabled // false' 2>/dev/null)" != 'true' ]]; then
-                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 fi
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '
                     .users |= map(if .name == $n then .disabled = (.disabled != true) | (if .disabled == false then .blocked = "" else . end) else . end)') || continue
@@ -65845,7 +65848,7 @@ users_inbound_menu() {
                 pause_return ;;
             9)
                 if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
-                confirm_yes_no "$(tr_msg mu_reimport_confirm) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                confirm_yes_no "$(tr_msg mu_reimport_confirm) [y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 local re_old='' re_new='' re_tmp=''
                 re_old=$(cat "$reg" 2>/dev/null) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
                 re_tmp=$(mktemp /tmp/A-Box-reimport.XXXXXX) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
@@ -68165,17 +68168,17 @@ timezone_choose_from_list() {
     local -a all=() filtered=()
     case "${ABOX_LANG:-zh}" in
         en)
-            title='IANA time zones'; page_label='Current: %s | Search: %s | Total: %s'; number_prompt='Select number; n/p next/previous; s search; 0 back: '; search_prompt='Search timezone: '; invalid_prompt='Enter a number or n/p/s/0.'; range_prompt='Number out of range.'; confirm_prompt='Set timezone to %s? [Y/N]: ' ;;
+            title='IANA time zones'; page_label='Current: %s | Search: %s | Total: %s'; number_prompt='Select number; n/p next/previous; s search; 0 back: '; search_prompt='Search timezone: '; invalid_prompt='Enter a number or n/p/s/0.'; range_prompt='Number out of range.'; confirm_prompt='Set timezone to %s? [y/N]: ' ;;
         ru)
-            title='Часовые пояса IANA'; page_label='Текущий: %s | Поиск: %s | Всего: %s'; number_prompt='Номер; n/p страницы; s поиск; 0 назад: '; search_prompt='Поиск часового пояса: '; invalid_prompt='Введите номер или n/p/s/0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить часовой пояс %s? [Y/N]: ' ;;
+            title='Часовые пояса IANA'; page_label='Текущий: %s | Поиск: %s | Всего: %s'; number_prompt='Номер; n/p страницы; s поиск; 0 назад: '; search_prompt='Поиск часового пояса: '; invalid_prompt='Введите номер или n/p/s/0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить часовой пояс %s? [y/N]: ' ;;
         fa)
-            title='منطقه‌های زمانی IANA'; page_label='فعلی: %s | جست‌وجو: %s | تعداد: %s'; number_prompt='شماره؛ n/p صفحه؛ s جست‌وجو؛ 0 بازگشت: '; search_prompt='جست‌وجوی منطقه زمانی: '; invalid_prompt='شماره یا n/p/s/0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='منطقه زمانی روی %s تنظیم شود؟ [Y/N]: ' ;;
+            title='منطقه‌های زمانی IANA'; page_label='فعلی: %s | جست‌وجو: %s | تعداد: %s'; number_prompt='شماره؛ n/p صفحه؛ s جست‌وجو؛ 0 بازگشت: '; search_prompt='جست‌وجوی منطقه زمانی: '; invalid_prompt='شماره یا n/p/s/0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='منطقه زمانی روی %s تنظیم شود؟ [y/N]: ' ;;
         zh-tw)
-            title='IANA 時區列表'; page_label='當前: %s | 搜尋: %s | 共 %s 項'; number_prompt='輸入編號；n/p 翻頁；s 搜尋；0 返回: '; search_prompt='時區關鍵詞: '; invalid_prompt='請輸入編號或 n/p/s/0。'; range_prompt='編號超出範圍。'; confirm_prompt='確認將時區改為 %s？[Y/N]: ' ;;
+            title='IANA 時區列表'; page_label='當前: %s | 搜尋: %s | 共 %s 項'; number_prompt='輸入編號；n/p 翻頁；s 搜尋；0 返回: '; search_prompt='時區關鍵詞: '; invalid_prompt='請輸入編號或 n/p/s/0。'; range_prompt='編號超出範圍。'; confirm_prompt='確認將時區改為 %s？[y/N]: ' ;;
         ja)
-            title='IANA タイムゾーン一覧'; page_label='現在: %s | 検索: %s | 合計: %s'; number_prompt='番号を選択してください。n/p: 次/前のページ、s: 検索、0: 戻る: '; search_prompt='タイムゾーンを検索: '; invalid_prompt='番号、または n/p/s/0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='タイムゾーンを %s に変更しますか？[Y/N]: ' ;;
+            title='IANA タイムゾーン一覧'; page_label='現在: %s | 検索: %s | 合計: %s'; number_prompt='番号を選択してください。n/p: 次/前のページ、s: 検索、0: 戻る: '; search_prompt='タイムゾーンを検索: '; invalid_prompt='番号、または n/p/s/0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='タイムゾーンを %s に変更しますか？[y/N]: ' ;;
         *)
-            title='IANA 时区列表'; page_label='当前: %s | 搜索: %s | 共 %s 项'; number_prompt='输入编号；n/p 翻页；s 搜索；0 返回: '; search_prompt='时区关键词: '; invalid_prompt='请输入编号或 n/p/s/0。'; range_prompt='编号超出范围。'; confirm_prompt='确认将时区改为 %s？[Y/N]: ' ;;
+            title='IANA 时区列表'; page_label='当前: %s | 搜索: %s | 共 %s 项'; number_prompt='输入编号；n/p 翻页；s 搜索；0 返回: '; search_prompt='时区关键词: '; invalid_prompt='请输入编号或 n/p/s/0。'; range_prompt='编号超出范围。'; confirm_prompt='确认将时区改为 %s？[y/N]: ' ;;
     esac
     mapfile -t all < <(timezone_list_entries | awk 'NF && !seen[$0]++' | LC_ALL=C sort -u)
     for tz in "${all[@]}"; do
@@ -68220,13 +68223,13 @@ timezone_choose_locale() {
     local page=0 page_size=25 first last i value answer title prompt invalid_prompt range_prompt confirm_prompt _formatted_prompt
     local -a locales=()
     case "${ABOX_LANG:-zh}" in
-        en) title='Available system locales'; prompt='Enter number; n/p next/previous; 0 back: '; invalid_prompt='Enter a number, n, p or 0.'; range_prompt='Number out of range.'; confirm_prompt='Set system LANG to %s? [Y/N]: ' ;;
-        ru) title='Доступные системные локали'; prompt='Номер; n/p страницы; 0 назад: '; invalid_prompt='Введите номер, n, p или 0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить системную локаль LANG=%s? [Y/N]: ' ;;
-        fa) title='زبان‌های محلی نصب‌شده'; prompt='شماره؛ n/p صفحه؛ 0 بازگشت: '; invalid_prompt='شماره، n، p یا 0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='مقدار LANG سیستم روی %s تنظیم شود؟ [Y/N]: ' ;;
-        zh-tw) title='可用系統 Locale'; prompt='輸入編號；n/p 翻頁；0 返回: '; invalid_prompt='請輸入編號、n、p 或 0。'; range_prompt='編號超出範圍。'; confirm_prompt='將系統 LANG 設定為 %s？[Y/N]: ' ;;
+        en) title='Available system locales'; prompt='Enter number; n/p next/previous; 0 back: '; invalid_prompt='Enter a number, n, p or 0.'; range_prompt='Number out of range.'; confirm_prompt='Set system LANG to %s? [y/N]: ' ;;
+        ru) title='Доступные системные локали'; prompt='Номер; n/p страницы; 0 назад: '; invalid_prompt='Введите номер, n, p или 0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить системную локаль LANG=%s? [y/N]: ' ;;
+        fa) title='زبان‌های محلی نصب‌شده'; prompt='شماره؛ n/p صفحه؛ 0 بازگشت: '; invalid_prompt='شماره، n، p یا 0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='مقدار LANG سیستم روی %s تنظیم شود؟ [y/N]: ' ;;
+        zh-tw) title='可用系統 Locale'; prompt='輸入編號；n/p 翻頁；0 返回: '; invalid_prompt='請輸入編號、n、p 或 0。'; range_prompt='編號超出範圍。'; confirm_prompt='將系統 LANG 設定為 %s？[y/N]: ' ;;
         ja)
-            title='利用可能なシステム Locale'; prompt='番号を入力してください。n/p: 次/前のページ、0: 戻る: '; invalid_prompt='番号、n、p、または 0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='システムの LANG を %s に設定しますか？[Y/N]: ' ;;
-        *) title='可用系统 Locale'; prompt='输入编号；n/p 翻页；0 返回: '; invalid_prompt='请输入编号、n、p 或 0。'; range_prompt='编号超出范围。'; confirm_prompt='将系统 LANG 设置为 %s？[Y/N]: ' ;;
+            title='利用可能なシステム Locale'; prompt='番号を入力してください。n/p: 次/前のページ、0: 戻る: '; invalid_prompt='番号、n、p、または 0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='システムの LANG を %s に設定しますか？[y/N]: ' ;;
+        *) title='可用系统 Locale'; prompt='输入编号；n/p 翻页；0 返回: '; invalid_prompt='请输入编号、n、p 或 0。'; range_prompt='编号超出范围。'; confirm_prompt='将系统 LANG 设置为 %s？[y/N]: ' ;;
     esac
     if command -v localectl >/dev/null 2>&1; then
         mapfile -t locales < <(localectl list-locales 2>/dev/null | awk 'NF && !seen[$0]++' | LC_ALL=C sort -u)
@@ -70112,13 +70115,13 @@ apply_host_dns() {
     local _ns='' _tok=''
     local -a _ns_list=()
     case "${ABOX_LANG:-zh}" in
-        en) confirm_prompt='Apply this host DNS change? A rollback snapshot is kept. [Y/N]: '; immutable_prompt='/etc/resolv.conf has the immutable flag. Remove it and continue? [Y/N]: '; dot_error='The active DNS backend does not support DoT; DNS was not changed.'; dot_verify_error='DoT verification failed: no configured resolver answered the TLS (port 853) probe; DNS was not changed.' ;;
-        ru) confirm_prompt='Применить DNS для системы? Снимок для отката будет сохранён. [Y/N]: '; immutable_prompt='/etc/resolv.conf имеет immutable-флаг. Снять флаг и продолжить? [Y/N]: '; dot_error='Текущий DNS backend не поддерживает DoT; DNS не изменён.'; dot_verify_error='Проверка DoT не удалась: ни один настроенный resolver не ответил на TLS-пробу (порт 853); DNS не изменён.' ;;
-        fa) confirm_prompt='تنظیم DNS سیستم اعمال شود؟ نسخه بازگشت ذخیره می‌شود. [Y/N]: '; immutable_prompt='پرچم immutable روی /etc/resolv.conf وجود دارد. حذف و ادامه داده شود؟ [Y/N]: '; dot_error='بک‌اند DNS فعلی از DoT پشتیبانی نمی‌کند؛ DNS تغییر نکرد.'; dot_verify_error='راستی‌آزمایی DoT ناموفق بود: هیچ‌یک از resolverهای پیکربندی‌شده به آزمون TLS (درگاه 853) پاسخ نداد؛ DNS تغییر نکرد.' ;;
-        zh-tw) confirm_prompt='確認修改本機 DNS？可回滾。[Y/N]: '; immutable_prompt='/etc/resolv.conf 帶 immutable 屬性；是否移除後繼續？[Y/N]: '; dot_error='當前 DNS 後端不支援 DoT；未修改 DNS。'; dot_verify_error='DoT 驗證失敗：設定的解析器未回應 TLS（853 連接埠）探測；未修改 DNS。' ;;
+        en) confirm_prompt='Apply this host DNS change? A rollback snapshot is kept. [y/N]: '; immutable_prompt='/etc/resolv.conf has the immutable flag. Remove it and continue? [y/N]: '; dot_error='The active DNS backend does not support DoT; DNS was not changed.'; dot_verify_error='DoT verification failed: no configured resolver answered the TLS (port 853) probe; DNS was not changed.' ;;
+        ru) confirm_prompt='Применить DNS для системы? Снимок для отката будет сохранён. [y/N]: '; immutable_prompt='/etc/resolv.conf имеет immutable-флаг. Снять флаг и продолжить? [y/N]: '; dot_error='Текущий DNS backend не поддерживает DoT; DNS не изменён.'; dot_verify_error='Проверка DoT не удалась: ни один настроенный resolver не ответил на TLS-пробу (порт 853); DNS не изменён.' ;;
+        fa) confirm_prompt='تنظیم DNS سیستم اعمال شود؟ نسخه بازگشت ذخیره می‌شود. [y/N]: '; immutable_prompt='پرچم immutable روی /etc/resolv.conf وجود دارد. حذف و ادامه داده شود؟ [y/N]: '; dot_error='بک‌اند DNS فعلی از DoT پشتیبانی نمی‌کند؛ DNS تغییر نکرد.'; dot_verify_error='راستی‌آزمایی DoT ناموفق بود: هیچ‌یک از resolverهای پیکربندی‌شده به آزمون TLS (درگاه 853) پاسخ نداد؛ DNS تغییر نکرد.' ;;
+        zh-tw) confirm_prompt='確認修改本機 DNS？可回滾。[y/N]: '; immutable_prompt='/etc/resolv.conf 帶 immutable 屬性；是否移除後繼續？[y/N]: '; dot_error='當前 DNS 後端不支援 DoT；未修改 DNS。'; dot_verify_error='DoT 驗證失敗：設定的解析器未回應 TLS（853 連接埠）探測；未修改 DNS。' ;;
         ja)
-            confirm_prompt='このホストの DNS 設定を適用しますか？ロールバック用スナップショットを保存します。[Y/N]: '; immutable_prompt='/etc/resolv.conf に immutable フラグが設定されています。解除して続行しますか？[Y/N]: '; dot_error='現在の DNS バックエンドは DoT をサポートしていません。DNS は変更されていません。'; dot_verify_error='DoT の検証に失敗しました。設定したリゾルバーが TLS（853 番ポート）のプローブに応答しませんでした。DNS は変更されていません。' ;;
-        *) confirm_prompt='确认修改本机 DNS？可回滚。[Y/N]: '; immutable_prompt='/etc/resolv.conf 带 immutable 属性；是否移除后继续？[Y/N]: '; dot_error='当前 DNS 后端不支持 DoT；未修改 DNS。'; dot_verify_error='DoT 验证失败：配置的解析器未响应 TLS（853 端口）探测；未修改 DNS。' ;;
+            confirm_prompt='このホストの DNS 設定を適用しますか？ロールバック用スナップショットを保存します。[y/N]: '; immutable_prompt='/etc/resolv.conf に immutable フラグが設定されています。解除して続行しますか？[y/N]: '; dot_error='現在の DNS バックエンドは DoT をサポートしていません。DNS は変更されていません。'; dot_verify_error='DoT の検証に失敗しました。設定したリゾルバーが TLS（853 番ポート）のプローブに応答しませんでした。DNS は変更されていません。' ;;
+        *) confirm_prompt='确认修改本机 DNS？可回滚。[y/N]: '; immutable_prompt='/etc/resolv.conf 带 immutable 属性；是否移除后继续？[y/N]: '; dot_error='当前 DNS 后端不支持 DoT；未修改 DNS。'; dot_verify_error='DoT 验证失败：配置的解析器未响应 TLS（853 端口）探测；未修改 DNS。' ;;
     esac
     # DoT requires systemd-resolved; unsupported backends fail closed.
     backend=$(dns_backend_detect)
@@ -70569,32 +70572,32 @@ dns_dot_prefer() {
         en)
             msg "${GREEN}Best measured DoT candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4 and TLS hostname; its IPv6 pair is applied only if it also passed measurement.'
-            prompt='Apply this DoT resolver as host DNS? [Y/N]: '
+            prompt='Apply this DoT resolver as host DNS? [y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoT сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4 и TLS-имя победителя; его IPv6-пара — только если она тоже прошла измерение.'
-            prompt='Применить этот DoT для системы? [Y/N]: '
+            prompt='Применить этот DoT для системы? [y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoT فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و نام TLS برنده اعمال می‌شود؛ جفت IPv6 آن تنها در صورت گذراندن اندازه‌گیری اعمال می‌شود.'
-            prompt='این DoT برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DoT برای سیستم اعمال شود؟ [y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoT 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4 與 TLS 主機名應用，IPv6 配對僅在通過實測後一併應用。'
-            prompt='將該 DoT 解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該 DoT 解析器應用為本機 DNS？[y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoT 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 と TLS ホスト名で適用します。IPv6 ペアは測定に合格した場合にのみ併せて適用します。'
-            prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
+            prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoT 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4 与 TLS 主机名应用，IPv6 配对仅在通过实测后一并应用。'
-            prompt='将该 DoT 解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该 DoT 解析器应用为本机 DNS？[y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -70793,32 +70796,32 @@ dns_doh_prefer() {
         en)
             msg "${GREEN}Best measured DoH candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied through the local dnscrypt-proxy forwarder.'
-            prompt='Apply this DoH resolver as host DNS? [Y/N]: '
+            prompt='Apply this DoH resolver as host DNS? [y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoH сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Победитель применяется через локальный dnscrypt-proxy.'
-            prompt='Применить этот DoH для системы? [Y/N]: '
+            prompt='Применить этот DoH для системы? [y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoH فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. برنده از طریق dnscrypt-proxy محلی اعمال می‌شود.'
-            prompt='این DoH برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DoH برای سیستم اعمال شود؟ [y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoH 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將透過本地 dnscrypt-proxy 轉發應用勝出者。'
-            prompt='將該 DoH 解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該 DoH 解析器應用為本機 DNS？[y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoH 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者はローカル dnscrypt-proxy 経由で適用されます。'
-            prompt='この DoH リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
+            prompt='この DoH リゾルバーをホストの DNS として適用しますか？ [y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoH 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将通过本地 dnscrypt-proxy 转发应用胜出者。'
-            prompt='将该 DoH 解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该 DoH 解析器应用为本机 DNS？[y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -70916,32 +70919,32 @@ dns_auto_prefer() {
         en)
             msg "${GREEN}Best measured candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only resolvers that passed real measurement are applied; an IPv6 pair is applied only if it passed its own measurement.'
-            prompt='Apply this resolver as host DNS? [Y/N]: '
+            prompt='Apply this resolver as host DNS? [y/N]: '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший результат сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяются только резолверы, прошедшие реальное измерение; IPv6-пара применяется только после собственного измерения.'
-            prompt='Применить этот DNS для системы? [Y/N]: '
+            prompt='Применить этот DNS для системы? [y/N]: '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین نتیجه فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط resolverهایی که اندازه‌گیری واقعی را گذرانده‌اند اعمال می‌شوند و جفت IPv6 تنها پس از اندازه‌گیری جداگانه اعمال می‌شود.'
-            prompt='این DNS برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DNS برای سیستم اعمال شود؟ [y/N]: '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用實測通過的解析器；IPv6 配對須單獨通過實測才會一併應用。'
-            prompt='將該解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該解析器應用為本機 DNS？[y/N]: '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測に合格したリゾルバーのみを適用します。IPv6 ペアは独自の測定に合格した場合にのみ併せて適用します。'
-            prompt='このリゾルバーをホストの DNS として適用しますか？[Y/N]: '
+            prompt='このリゾルバーをホストの DNS として適用しますか？[y/N]: '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用实测通过的解析器；IPv6 配对须单独通过实测才会一并应用。'
-            prompt='将该解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该解析器应用为本机 DNS？[y/N]: '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -70965,12 +70968,12 @@ dns_install_dnscrypt_proxy() {
     # reinstall to restore the default config.
     if command -v dnscrypt-proxy >/dev/null 2>&1; then
         case "${ABOX_LANG:-zh}" in
-            en) prompt='dnscrypt-proxy is installed but its config is missing. Reinstall to restore the default config? [Y/N]: ' ;;
-            ru) prompt='dnscrypt-proxy установлен, но его конфигурация отсутствует. Переустановить для восстановления конфигурации по умолчанию? [Y/N]: ' ;;
-            fa) prompt='dnscrypt-proxy نصب است اما پیکربندی آن موجود نیست. برای بازیابی پیکربندی پیش‌فرض دوباره نصب شود؟ [Y/N]: ' ;;
-            zh-tw) prompt='dnscrypt-proxy 已安裝但設定檔遺失。是否重新安裝以恢復預設設定？[Y/N]: ' ;;
-            ja) prompt='dnscrypt-proxy はインストール済みですが設定ファイルがありません。既定の設定を復元するため再インストールしますか？[Y/N]: ' ;;
-            *) prompt='dnscrypt-proxy 已安装但配置文件缺失。是否重新安装以恢复默认配置？[Y/N]: ' ;;
+            en) prompt='dnscrypt-proxy is installed but its config is missing. Reinstall to restore the default config? [y/N]: ' ;;
+            ru) prompt='dnscrypt-proxy установлен, но его конфигурация отсутствует. Переустановить для восстановления конфигурации по умолчанию? [y/N]: ' ;;
+            fa) prompt='dnscrypt-proxy نصب است اما پیکربندی آن موجود نیست. برای بازیابی پیکربندی پیش‌فرض دوباره نصب شود؟ [y/N]: ' ;;
+            zh-tw) prompt='dnscrypt-proxy 已安裝但設定檔遺失。是否重新安裝以恢復預設設定？[y/N]: ' ;;
+            ja) prompt='dnscrypt-proxy はインストール済みですが設定ファイルがありません。既定の設定を復元するため再インストールしますか？[y/N]: ' ;;
+            *) prompt='dnscrypt-proxy 已安装但配置文件缺失。是否重新安装以恢复默认配置？[y/N]: ' ;;
         esac
         read -r -p "$prompt" answer
         is_yes "$answer" || { msg "${YELLOW}dnscrypt-proxy config missing and reinstall declined; DNS was not changed.${NC}"; return 1; }
@@ -70982,13 +70985,13 @@ dns_install_dnscrypt_proxy() {
         return 0
     fi
     case "${ABOX_LANG:-zh}" in
-        en) prompt='Install dnscrypt-proxy from the configured OS package repository to provide DoH? [Y/N]: ' ;;
-        ru) prompt='Установить dnscrypt-proxy из системного репозитория для DoH? [Y/N]: ' ;;
-        fa) prompt='برای DoH، dnscrypt-proxy از مخزن سیستم نصب شود؟ [Y/N]: ' ;;
-        zh-tw) prompt='是否從當前系統軟體源安裝 dnscrypt-proxy 以提供 DoH？[Y/N]: ' ;;
+        en) prompt='Install dnscrypt-proxy from the configured OS package repository to provide DoH? [y/N]: ' ;;
+        ru) prompt='Установить dnscrypt-proxy из системного репозитория для DoH? [y/N]: ' ;;
+        fa) prompt='برای DoH، dnscrypt-proxy از مخزن سیستم نصب شود؟ [y/N]: ' ;;
+        zh-tw) prompt='是否從當前系統軟體源安裝 dnscrypt-proxy 以提供 DoH？[y/N]: ' ;;
         ja)
-            prompt='DoH を提供するため、設定済みの OS パッケージリポジトリから dnscrypt-proxy をインストールしますか？[Y/N]: ' ;;
-        *) prompt='是否从当前系统软件源安装 dnscrypt-proxy 以提供 DoH？[Y/N]: ' ;;
+            prompt='DoH を提供するため、設定済みの OS パッケージリポジトリから dnscrypt-proxy をインストールしますか？[y/N]: ' ;;
+        *) prompt='是否从当前系统软件源安装 dnscrypt-proxy 以提供 DoH？[y/N]: ' ;;
     esac
     read -r -p "$prompt" answer
     is_yes "$answer" || return 1
@@ -71127,13 +71130,13 @@ dns_enable_doh() {
         return 1
     fi
     case "${ABOX_LANG:-zh}" in
-        en) prompt='Configure Cloudflare DoH through the local proxy at 127.0.0.1:5353? [Y/N]: ' ;;
-        ru) prompt='Настроить Cloudflare DoH через локальный прокси 127.0.0.1:5353? [Y/N]: ' ;;
-        fa) prompt='Cloudflare DoH از طریق پراکسی محلی 127.0.0.1:5353 تنظیم شود؟ [Y/N]: ' ;;
-        zh-tw) prompt='是否配置 Cloudflare DoH，透過本地代理 127.0.0.1:5353 轉發？[Y/N]: ' ;;
+        en) prompt='Configure Cloudflare DoH through the local proxy at 127.0.0.1:5353? [y/N]: ' ;;
+        ru) prompt='Настроить Cloudflare DoH через локальный прокси 127.0.0.1:5353? [y/N]: ' ;;
+        fa) prompt='Cloudflare DoH از طریق پراکسی محلی 127.0.0.1:5353 تنظیم شود؟ [y/N]: ' ;;
+        zh-tw) prompt='是否配置 Cloudflare DoH，透過本地代理 127.0.0.1:5353 轉發？[y/N]: ' ;;
         ja)
-            prompt='127.0.0.1:5353 のローカルプロキシ経由で Cloudflare DoH を設定しますか？[Y/N]: ' ;;
-        *) prompt='是否配置 Cloudflare DoH，通过本地代理 127.0.0.1:5353 转发？[Y/N]: ' ;;
+            prompt='127.0.0.1:5353 のローカルプロキシ経由で Cloudflare DoH を設定しますか？[y/N]: ' ;;
+        *) prompt='是否配置 Cloudflare DoH，通过本地代理 127.0.0.1:5353 转发？[y/N]: ' ;;
     esac
     if [[ "${ABOX_DOH_YES:-}" == 1 ]]; then answer='y'
     else prompt=${prompt/Cloudflare/$doh_label}; read -r -p "$prompt" answer; fi
@@ -71441,12 +71444,12 @@ PY_DOH_FR_SCAN
     fi
     if [[ "$_doh_fr_present" == 1 ]]; then
         case "${ABOX_LANG:-zh}" in
-            en) msg "${YELLOW}Enabling DoH will disable the custom forwarding_rules entry in $config; domains listed there will no longer be forwarded as configured.${NC}"; prompt='Continue and disable forwarding_rules? [Y/N]: ' ;;
-            ru) msg "${YELLOW}Включение DoH отключит пользовательскую запись forwarding_rules в $config; домены из неё больше не будут перенаправляться как настроено.${NC}"; prompt='Продолжить и отключить forwarding_rules? [Y/N]: ' ;;
-            fa) msg "${YELLOW}فعال‌سازی DoH ورودی سفارشی forwarding_rules در $config را غیرفعال می‌کند؛ دامنه‌های فهرست‌شده دیگر طبق پیکربندی هدایت نمی‌شوند.${NC}"; prompt='ادامه و غیرفعال‌سازی forwarding_rules؟ [Y/N]: ' ;;
-            zh-tw) msg "${YELLOW}啟用 DoH 將停用 $config 中的自訂 forwarding_rules 條目；其中列出的網域將不再按原設定轉發。${NC}"; prompt='繼續並停用 forwarding_rules？[Y/N]: ' ;;
-            ja) msg "${YELLOW}DoH を有効にすると $config のカスタム forwarding_rules エントリが無効になり、一覧のドメインは設定どおり転送されなくなります。${NC}"; prompt='続行して forwarding_rules を無効にしますか？[Y/N]: ' ;;
-            *) msg "${YELLOW}启用 DoH 将停用 $config 中的自定义 forwarding_rules 条目；其中列出的域名将不再按原配置转发。${NC}"; prompt='继续并停用 forwarding_rules？[Y/N]: ' ;;
+            en) msg "${YELLOW}Enabling DoH will disable the custom forwarding_rules entry in $config; domains listed there will no longer be forwarded as configured.${NC}"; prompt='Continue and disable forwarding_rules? [y/N]: ' ;;
+            ru) msg "${YELLOW}Включение DoH отключит пользовательскую запись forwarding_rules в $config; домены из неё больше не будут перенаправляться как настроено.${NC}"; prompt='Продолжить и отключить forwarding_rules? [y/N]: ' ;;
+            fa) msg "${YELLOW}فعال‌سازی DoH ورودی سفارشی forwarding_rules در $config را غیرفعال می‌کند؛ دامنه‌های فهرست‌شده دیگر طبق پیکربندی هدایت نمی‌شوند.${NC}"; prompt='ادامه و غیرفعال‌سازی forwarding_rules؟ [y/N]: ' ;;
+            zh-tw) msg "${YELLOW}啟用 DoH 將停用 $config 中的自訂 forwarding_rules 條目；其中列出的網域將不再按原設定轉發。${NC}"; prompt='繼續並停用 forwarding_rules？[y/N]: ' ;;
+            ja) msg "${YELLOW}DoH を有効にすると $config のカスタム forwarding_rules エントリが無効になり、一覧のドメインは設定どおり転送されなくなります。${NC}"; prompt='続行して forwarding_rules を無効にしますか？[y/N]: ' ;;
+            *) msg "${YELLOW}启用 DoH 将停用 $config 中的自定义 forwarding_rules 条目；其中列出的域名将不再按原配置转发。${NC}"; prompt='继续并停用 forwarding_rules？[y/N]: ' ;;
         esac
         # H-25(2): this consent is independent of ABOX_DOH_YES (that
         # variable only covers the initial "enable DoH?" confirmation
@@ -72915,32 +72918,32 @@ confirm_remote_script_hash() {
         en)
         msg "${YELLOW}[!] This is third-party code outside A-Box control even after digest pin.${NC}"
         msg "${YELLOW}[!] Source: ${url}${NC}"
-        confirm_yes_no 'Execute this digest-pinned third-party script? [Y/N]: '
+        confirm_yes_no 'Execute this digest-pinned third-party script? [y/N]: '
             ;;
         ru)
         msg "${YELLOW}[!] Это код третьей стороны вне контроля A-Box, даже после digest pin.${NC}"
         msg "${YELLOW}[!] Источник: ${url}${NC}"
-        confirm_yes_no 'Выполнить этот сторонний скрипт с фиксированным digest? [Y/N]: '
+        confirm_yes_no 'Выполнить этот сторонний скрипт с фиксированным digest? [y/N]: '
             ;;
         fa)
         msg "${YELLOW}[!] این کد سوم‌طرفانه خارج از کنترل A-Box است حتی پس از digest pin.${NC}"
         msg "${YELLOW}[!] منبع: ${url}${NC}"
-        confirm_yes_no 'این اسکریپت سوم‌طرف با digest ثابت اجرا شود؟ [Y/N]: '
+        confirm_yes_no 'این اسکریپت سوم‌طرف با digest ثابت اجرا شود؟ [y/N]: '
             ;;
         ja)
             msg "${YELLOW}[!] ダイジェストを固定していても、これは A-Box の管理外にあるサードパーティーコードです。${NC}"
             msg "${YELLOW}[!] ソース: ${url}${NC}"
-            confirm_yes_no 'ダイジェストを固定したこのサードパーティースクリプトを実行しますか？[Y/N]: '
+            confirm_yes_no 'ダイジェストを固定したこのサードパーティースクリプトを実行しますか？[y/N]: '
             ;;
         zh-tw)
         msg "${YELLOW}[!] 即使摘要已釘扎，仍是 A-Box 無法控制的第三方程式碼。${NC}"
         msg "${YELLOW}[!] 來源：${url}${NC}"
-        confirm_yes_no '確認執行此已釘扎摘要的第三方指令碼？[Y/N]: '
+        confirm_yes_no '確認執行此已釘扎摘要的第三方指令碼？[y/N]: '
             ;;
         *)
         msg "${YELLOW}[!] 即使摘要已钉扎，仍是 A-Box 无法控制的第三方代码。${NC}"
         msg "${YELLOW}[!] 来源：${url}${NC}"
-        confirm_yes_no '确认执行此已钉扎摘要的第三方脚本？[Y/N]: '
+        confirm_yes_no '确认执行此已钉扎摘要的第三方脚本？[y/N]: '
             ;;
     esac
 }
@@ -79182,7 +79185,7 @@ PY_LEGACY_COPY
         backup_checksum_verify "$_c_input" "${selected}.sha256" || { rm -rf "$work"; die 'Legacy backup SHA256 verification failed.'; }
     else
         [[ -t 0 ]] || { rm -rf "$work"; die "$(tr_msg legacy_backup_no_checksum_noninteractive)"; }
-        confirm_yes_no 'Legacy backup has no trusted checksum. Import anyway? [Y/N]: ' || { rm -rf "$work"; return 130; }
+        confirm_yes_no 'Legacy backup has no trusted checksum. Import anyway? [y/N]: ' || { rm -rf "$work"; return 130; }
     fi
     validate_legacy_backup_archive "$_c_input" || { rm -rf "$work"; die 'Legacy backup archive safety validation failed.'; }
     python3 -I - "$_c_input" "$work" <<'PY_LEGACY_EXTRACT' || { rm -rf "$work"; die 'Legacy backup extraction failed.'; }
@@ -82829,13 +82832,13 @@ case "${ABOX_LANG:-zh}" in
     fi
     sha=$(sha256sum "$selected" | awk '{print $1}')
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}Test tool: $label${NC}"; msg "${CYAN}Source: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Execute this third-party test script? It may contact external endpoints and generate network traffic. [Y/N]: ' ;;
-        ru) msg "${CYAN}Тест: $label${NC}"; msg "${CYAN}Источник: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Запустить сторонний тестовый скрипт? Он может обращаться к внешним узлам и создавать сетевой трафик. [Y/N]: ' ;;
-        fa) msg "${CYAN}ابزار آزمون: $label${NC}"; msg "${CYAN}منبع: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='اسکریپت آزمون شخص ثالث اجرا شود؟ ممکن است به مقصدهای بیرونی متصل شود و ترافیک ایجاد کند. [Y/N]: ' ;;
-        zh-tw) msg "${CYAN}測試工具: $label${NC}"; msg "${CYAN}來源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即將執行第三方測試指令碼。它可能訪問外部檢測端點併產生網路流量；確認執行？[Y/N]: ' ;;
+        en) msg "${CYAN}Test tool: $label${NC}"; msg "${CYAN}Source: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Execute this third-party test script? It may contact external endpoints and generate network traffic. [y/N]: ' ;;
+        ru) msg "${CYAN}Тест: $label${NC}"; msg "${CYAN}Источник: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Запустить сторонний тестовый скрипт? Он может обращаться к внешним узлам и создавать сетевой трафик. [y/N]: ' ;;
+        fa) msg "${CYAN}ابزار آزمون: $label${NC}"; msg "${CYAN}منبع: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='اسکریپت آزمون شخص ثالث اجرا شود؟ ممکن است به مقصدهای بیرونی متصل شود و ترافیک ایجاد کند. [y/N]: ' ;;
+        zh-tw) msg "${CYAN}測試工具: $label${NC}"; msg "${CYAN}來源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即將執行第三方測試指令碼。它可能訪問外部檢測端點併產生網路流量；確認執行？[y/N]: ' ;;
         ja)
-            msg "${CYAN}テストツール: $label${NC}"; msg "${CYAN}ソース: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='このサードパーティー製テストスクリプトを実行しますか？外部エンドポイントに接続し、ネットワークトラフィックを発生させる可能性があります。[Y/N]: ' ;;
-        *) msg "${CYAN}测试工具: $label${NC}"; msg "${CYAN}来源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即将执行第三方测试脚本。它可能访问外部检测端点并产生网络流量；确认执行？[Y/N]: ' ;;
+            msg "${CYAN}テストツール: $label${NC}"; msg "${CYAN}ソース: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='このサードパーティー製テストスクリプトを実行しますか？外部エンドポイントに接続し、ネットワークトラフィックを発生させる可能性があります。[y/N]: ' ;;
+        *) msg "${CYAN}测试工具: $label${NC}"; msg "${CYAN}来源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即将执行第三方测试脚本。它可能访问外部检测端点并产生网络流量；确认执行？[y/N]: ' ;;
     esac
     if [[ "$selected" == "$mirror" ]]; then cat "$manifest" 2>/dev/null | head -12; fi
     # W4-tb2: bench.sh downloads speedtest-cli with wget (upstream lines
@@ -91385,23 +91388,23 @@ wallos_install_or_update() {
     local confirm_prompt
     case "${ABOX_LANG:-zh}" in
         en)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='WARNING: Wallos will be published on every IPv4 interface over plain HTTP. Continue only behind a trusted firewall/HTTPS reverse proxy. [Y/N]: '
-            else confirm_prompt='Wallos stores personal financial data and binds only to 127.0.0.1 by default. Use an HTTPS reverse proxy or SSH tunnel for remote access. Continue? [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='WARNING: Wallos will be published on every IPv4 interface over plain HTTP. Continue only behind a trusted firewall/HTTPS reverse proxy. [y/N]: '
+            else confirm_prompt='Wallos stores personal financial data and binds only to 127.0.0.1 by default. Use an HTTPS reverse proxy or SSH tunnel for remote access. Continue? [y/N]: '; fi ;;
         ru)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='ВНИМАНИЕ: Wallos будет доступен на всех IPv4-интерфейсах без TLS. Продолжайте только при наличии firewall/HTTPS reverse proxy. [Y/N]: '
-            else confirm_prompt='Wallos хранит личные данные и по умолчанию привязан только к 127.0.0.1; используйте HTTPS reverse proxy или SSH-туннель. Продолжить? [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='ВНИМАНИЕ: Wallos будет доступен на всех IPv4-интерфейсах без TLS. Продолжайте только при наличии firewall/HTTPS reverse proxy. [y/N]: '
+            else confirm_prompt='Wallos хранит личные данные и по умолчанию привязан только к 127.0.0.1; используйте HTTPS reverse proxy или SSH-туннель. Продолжить? [y/N]: '; fi ;;
         fa)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='هشدار: Wallos روی همه رابط‌های IPv4 با HTTP بدون TLS منتشر می‌شود؛ فقط با فایروال/پروکسی HTTPS مطمئن ادامه دهید. [Y/N]: '
-            else confirm_prompt='Wallos به‌طور پیش‌فرض فقط به 127.0.0.1 متصل است؛ برای دسترسی راه دور از HTTPS reverse proxy یا SSH tunnel استفاده کنید. ادامه؟ [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='هشدار: Wallos روی همه رابط‌های IPv4 با HTTP بدون TLS منتشر می‌شود؛ فقط با فایروال/پروکسی HTTPS مطمئن ادامه دهید. [y/N]: '
+            else confirm_prompt='Wallos به‌طور پیش‌فرض فقط به 127.0.0.1 متصل است؛ برای دسترسی راه دور از HTTPS reverse proxy یا SSH tunnel استفاده کنید. ادامه؟ [y/N]: '; fi ;;
         zh-tw)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 將以明文 HTTP 繫結所有 IPv4 網絡卡。只有已配置防火牆/HTTPS 反向代理時才繼續。[Y/N]: '
-            else confirm_prompt='Wallos 儲存個人財務資料，預設僅繫結 127.0.0.1；遠端訪問請配置 HTTPS 反向代理或 SSH 隧道。是否繼續？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 將以明文 HTTP 繫結所有 IPv4 網絡卡。只有已配置防火牆/HTTPS 反向代理時才繼續。[y/N]: '
+            else confirm_prompt='Wallos 儲存個人財務資料，預設僅繫結 127.0.0.1；遠端訪問請配置 HTTPS 反向代理或 SSH 隧道。是否繼續？[y/N]: '; fi ;;
         ja)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告: Wallos はすべての IPv4 インターフェースで平文 HTTP を公開します。信頼できるファイアウォールまたは HTTPS リバースプロキシの背後でのみ続行してください。[Y/N]: '
-            else confirm_prompt='Wallos は個人のサブスクリプション / 財務データを保存します。デフォルトでは 127.0.0.1 のみにバインドされます。リモートアクセスには HTTPS リバースプロキシまたは SSH トンネルを設定してください。続行しますか？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告: Wallos はすべての IPv4 インターフェースで平文 HTTP を公開します。信頼できるファイアウォールまたは HTTPS リバースプロキシの背後でのみ続行してください。[y/N]: '
+            else confirm_prompt='Wallos は個人のサブスクリプション / 財務データを保存します。デフォルトでは 127.0.0.1 のみにバインドされます。リモートアクセスには HTTPS リバースプロキシまたは SSH トンネルを設定してください。続行しますか？[y/N]: '; fi ;;
         *)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 将以明文 HTTP 绑定所有 IPv4 网卡。只有已配置防火墙/HTTPS 反向代理时才继续。[Y/N]: '
-            else confirm_prompt='Wallos 存储个人财务数据，默认仅绑定 127.0.0.1；远程访问请配置 HTTPS 反向代理或 SSH 隧道。是否继续？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 将以明文 HTTP 绑定所有 IPv4 网卡。只有已配置防火墙/HTTPS 反向代理时才继续。[y/N]: '
+            else confirm_prompt='Wallos 存储个人财务数据，默认仅绑定 127.0.0.1；远程访问请配置 HTTPS 反向代理或 SSH 隧道。是否继续？[y/N]: '; fi ;;
     esac
     if [[ "$wmode" != local && "$_bind_chosen" != 1 ]]; then
         if [[ "$wmode" == https ]]; then
@@ -96675,32 +96678,32 @@ confirm_ota_script_hash() {
         en)
         msg "${YELLOW}[!] OTA source is pinned to an immutable Git commit. Syntax/fingerprint and SHA256 display are not a cryptographic publisher signature.${NC}"
         msg "${YELLOW}[!] Source: ${url}${NC}"
-        read -r -p 'Install this downloaded A-Box script? [Y/N]: ' answer || return 1
+        read -r -p 'Install this downloaded A-Box script? [y/N]: ' answer || return 1
             ;;
         ru)
         msg "${YELLOW}[!] Источник OTA привязан к неизменному Git-коммиту. Проверка синтаксиса/отпечатка и отображение SHA256 не являются криптографической подписью издателя.${NC}"
         msg "${YELLOW}[!] Источник: ${url}${NC}"
-        read -r -p 'Установить этот загруженный скрипт A-Box? [Y/N]: ' answer || return 1
+        read -r -p 'Установить этот загруженный скрипт A-Box? [y/N]: ' answer || return 1
             ;;
         fa)
         msg "${YELLOW}[!] منبع OTA به یک کامیت Git تغییرناپذیر سنجاق شده است. نمایش نحو/اثرانگشت و SHA256 امضای رمزنگاری ناشر نیست.${NC}"
         msg "${YELLOW}[!] منبع: ${url}${NC}"
-        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [Y/N]: ' answer || return 1
+        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [y/N]: ' answer || return 1
             ;;
         ja)
             msg "${YELLOW}[!] OTA のソースは変更不可能な Git commit に固定されています。構文 / フィンガープリントの確認と SHA256 の表示は、リリース発行者による暗号学的署名の代わりにはなりません。${NC}"
             msg "${YELLOW}[!] ソース: ${url}${NC}"
-            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[Y/N]: ' answer || return 1
+            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[y/N]: ' answer || return 1
             ;;
         zh-tw)
         msg "${YELLOW}[!] OTA 已固定到不可變 Git commit。語法/指紋檢查與 SHA256 展示仍不是釋出者密碼學簽名。${NC}"
         msg "${YELLOW}[!] 來源：${url}${NC}"
-        read -r -p '是否安裝此下載的 A-Box 指令碼？[Y/N]: ' answer || return 1
+        read -r -p '是否安裝此下載的 A-Box 指令碼？[y/N]: ' answer || return 1
             ;;
         *)
         msg "${YELLOW}[!] OTA 已固定到不可变 Git commit。语法/指纹检查与 SHA256 展示仍不是发布者密码学签名。${NC}"
         msg "${YELLOW}[!] 来源：${url}${NC}"
-        read -r -p '是否安装此下载的 A-Box 脚本？[Y/N]: ' answer || return 1
+        read -r -p '是否安装此下载的 A-Box 脚本？[y/N]: ' answer || return 1
             ;;
     esac
     is_yes "$answer"
@@ -98982,7 +98985,7 @@ upgrade_current_cores_only() {
     msg "${CYAN}======================================================================${NC}"
     msg "Detected A-Box-owned cores: ${targets[*]}"
     msg 'Each staged binary is executed and checked against the current config where supported before atomic replacement.'
-    read -r -p 'Continue core-only upgrade? [Y/N]: ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
+    read -r -p 'Continue core-only upgrade? [y/N]: ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     is_yes "$answer" || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     # Each core gets an independent transaction (begin → upgrade → commit)
     # inside a subshell, so a failure rolls back only that core.
@@ -100990,6 +100993,7 @@ cn_policy_toggle() { # $1=field
     esac
     cn_policy_set_bool "$1" "$_new" || return 1
     if cn_block_enabled; then
+        cn_derive_artifacts || return 1
         cn_block_sync_live || return 1
         cn_restart_affected || return 1
     fi
@@ -101990,12 +101994,12 @@ _TR_MSG['ru:cn_block_title']='Блокировка материкового Ки
 _TR_MSG['fa:cn_block_title']='مسدودسازی سرزمین اصلی (همه پروتکل‌ها)'
 _TR_MSG['zh-tw:cn_block_title']='大陸黑名單（全協議）'
 _TR_MSG['ja:cn_block_title']='本土ブラックリスト（全プロトコル）'
-_TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[Y/N]: '
-_TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [Y/N]: '
-_TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [Y/N]: '
-_TR_MSG['fa:cn_block_deploy_ask']='مسدودسازی سرزمین اصلی فعال شود؟ همه پروتکل‌ها دامنه‌ها و IPهای سرزمین اصلی را مسدود می‌کنند (پیش‌فرض خاموش) [Y/N]: '
-_TR_MSG['zh-tw:cn_block_deploy_ask']='是否開啟大陸黑名單？開啟後所有協議將攔截大陸域名與 IP（預設關閉）[Y/N]: '
-_TR_MSG['ja:cn_block_deploy_ask']='本土ブラックリストを有効にしますか？全プロトコルで本土ドメインと IP を遮断します（既定オフ）[Y/N]: '
+_TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[y/N]: '
+_TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [y/N]: '
+_TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [y/N]: '
+_TR_MSG['fa:cn_block_deploy_ask']='مسدودسازی سرزمین اصلی فعال شود؟ همه پروتکل‌ها دامنه‌ها و IPهای سرزمین اصلی را مسدود می‌کنند (پیش‌فرض خاموش) [y/N]: '
+_TR_MSG['zh-tw:cn_block_deploy_ask']='是否開啟大陸黑名單？開啟後所有協議將攔截大陸域名與 IP（預設關閉）[y/N]: '
+_TR_MSG['ja:cn_block_deploy_ask']='本土ブラックリストを有効にしますか？全プロトコルで本土ドメインと IP を遮断します（既定オフ）[y/N]: '
 _TR_MSG['zh:cn_block_enable_item']='开启大陆黑名单'
 _TR_MSG['en:cn_block_enable_item']='Enable mainland blacklist'
 _TR_MSG['ru:cn_block_enable_item']='Включить блокировку материка'

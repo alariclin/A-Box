@@ -775,7 +775,8 @@ cn_ss_unmanaged_acl_present() {
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
     _cur=$(jq -r '.acl // empty' "$_cfg" 2>/dev/null)
     [[ -n "$_cur" && "$_cur" != "$(cn_block_dir)/ss-cn.acl" \
-       && "$_cur" != "$(cn_block_dir)/ss-cn-hktwmo.acl" ]]
+       && "$_cur" != "$(cn_block_dir)/ss-cn-hktwmo.acl" \
+       && "$_cur" != "$(cn_block_dir)/ss-effective.acl" ]]
 }
 
 # Effective Hysteria ACL under the current policy (whitelist exemptions
@@ -789,7 +790,7 @@ cn_hy2_write_acl() {
     {
         printf '%s\n' '# Managed by A-Box: mainland block, Loyalsoldier geoip/geosite.dat'
         for _d in $ABOX_CN_PRIVATE_CIDRS; do printf 'reject(%s)\n' "$_d"; done
-        for _d in $(cn_effective_whitelist); do printf 'direct(full:%s)\n' "$_d"; done
+        for _d in $(cn_effective_whitelist); do printf 'direct(%s)\n' "$_d"; done
         printf '%s\n' 'reject(geosite:cn)' 'reject(geoip:cn)'
         if cn_block_hktwmo_enabled; then
             printf '%s\n' 'reject(suffix:hk)' 'reject(suffix:tw)' 'reject(suffix:mo)' \
@@ -831,6 +832,20 @@ cn_sync_hy2_config() {
 }
 
 # --- shadowsocks-rust ACL field in config.json ------------------------------
+cn_ss_write_effective_acl() { # $1=source acl
+    local _src="$1" _dir _tmp _wl
+    _dir=$(cn_block_dir); _wl=$(cn_effective_whitelist)
+    [[ -f "$_src" ]] || return 1
+    _tmp=$(mktemp "$_dir/.ss-effective.XXXXXX") || return 1
+    if [[ -n "$_wl" ]]; then
+        awk -v wl=" $_wl " '{ if ($0 ~ /^\|[^|]/ && index(wl, " " substr($0, 2) " ")) next; print }' \
+            "$_src" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    else
+        cp -- "$_src" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    fi
+    chmod 644 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_dir/ss-effective.acl" || { rm -f -- "$_tmp"; return 1; }
+}
 cn_sync_ss_config() {
     local _cfg="${ABOX_SS_CONFIG:-/etc/shadowsocks/config.json}" _tmp _dir _acl
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
@@ -844,6 +859,8 @@ cn_sync_ss_config() {
         if [[ ! -f "$_acl" ]]; then
             cn_derive_artifacts || return 1
         fi
+        cn_ss_write_effective_acl "$_acl" || return 1
+        _acl="$(cn_block_dir)/ss-effective.acl"
     else
         cn_ss_unmanaged_acl_present && return 0
     fi
@@ -854,7 +871,8 @@ cn_sync_ss_config() {
             || { rm -f -- "$_tmp"; return 1; }
     else
         jq --arg a "$(cn_block_dir)/ss-cn.acl" --arg b "$(cn_block_dir)/ss-cn-hktwmo.acl" \
-            'if .acl == $a or .acl == $b then del(.acl) else . end' "$_cfg" > "$_tmp" 2>/dev/null \
+            --arg c "$(cn_block_dir)/ss-effective.acl" \
+            'if .acl == $a or .acl == $b or .acl == $c then del(.acl) else . end' "$_cfg" > "$_tmp" 2>/dev/null \
             || { rm -f -- "$_tmp"; return 1; }
     fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }

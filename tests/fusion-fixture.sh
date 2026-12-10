@@ -236,7 +236,7 @@ printf 'listen: :443\nauth:\n  type: password\n' | cmp -s - "$WORK/hy2.yaml" \
 jq -n '{server:"0.0.0.0",server_port:8443}' > "$WORK/ss.json"
 export ABOX_SS_CONFIG="$WORK/ss.json"
 cn_policy_write true; cn_sync_ss_config
-jq -e '.acl | endswith("ss-cn.acl")' "$WORK/ss.json" >/dev/null && ok ss-acl-field || bad ss-acl-field
+jq -e '.acl | endswith("ss-effective.acl")' "$WORK/ss.json" >/dev/null && ok ss-acl-field || bad ss-acl-field
 cn_policy_write false; cn_sync_ss_config
 jq -e 'has("acl") | not' "$WORK/ss.json" >/dev/null && ok ss-acl-removed || bad ss-acl-removed
 
@@ -417,7 +417,7 @@ grep -q 'hy2-effective.acl' "$WORK/strict-hy2/config.yaml" && ok hy2-sync-effect
 cn_whitelist_toggle >/dev/null 2>&1
 cn_whitelist_enabled && cn_block_enabled && ok whitelist-toggle-preserves-cn || bad whitelist-toggle-preserves-cn
 ABOX_HY2_CONFIG="$WORK/strict-hy2/config.yaml" cn_sync_hy2_config
-grep -q 'direct(full:www.gstatic.com)' "$ABOX_CN_BLOCK_DIR/hy2-effective.acl" \
+grep -q 'direct(www.gstatic.com)' "$ABOX_CN_BLOCK_DIR/hy2-effective.acl" \
   && ok hy2-acl-has-whitelist || bad hy2-acl-has-whitelist
 cn_policy_write false
 cn_whitelist_enabled && ok policy-write-preserves-whitelist || bad policy-write-preserves-whitelist

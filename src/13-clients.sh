@@ -5118,11 +5118,14 @@ upgrade_core_only_by_tag() {
         case "$_pin_core" in singbox) _pin_core='sing-box' ;; esac
         _pin_ver=$(core_pin_get "$_pin_core" 2>/dev/null || true)
         if [[ -n "$_pin_ver" ]]; then
+            # Pins are stored as bare x.y.z (binary version output);
+            # release refs require v-prefixed tags (hysteria: app/v).
+            _pin_ver="${_pin_ver#app/}"; _pin_ver="${_pin_ver#v}"
             case "$1" in
-                xray) ABOX_XRAY_VERSION="$_pin_ver" ;;
-                singbox) ABOX_SINGBOX_VERSION="$_pin_ver" ;;
-                hysteria) ABOX_HYSTERIA_APP_VERSION="$_pin_ver" ;;
-                shadowsocks) ABOX_SHADOWSOCKS_VERSION="$_pin_ver" ;;
+                xray) ABOX_XRAY_VERSION="v$_pin_ver" ;;
+                singbox) ABOX_SINGBOX_VERSION="v$_pin_ver" ;;
+                hysteria) ABOX_HYSTERIA_APP_VERSION="app/v$_pin_ver" ;;
+                shadowsocks) ABOX_SHADOWSOCKS_VERSION="v$_pin_ver" ;;
             esac
             export ABOX_XRAY_VERSION ABOX_SINGBOX_VERSION ABOX_HYSTERIA_APP_VERSION ABOX_SHADOWSOCKS_VERSION 2>/dev/null || true
         fi

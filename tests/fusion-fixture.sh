@@ -92,12 +92,14 @@ PY
 cn_derive_artifacts >/dev/null && ok derive || bad derive
 jq -e '.rules[0].domain_suffix | index("baidu.com")' "$WORK/cn-block/abox-cn.json" >/dev/null \
   && ok derive-suffix || bad derive-suffix
-jq -e '.rules[0].domain | index("www.gstatic.com") == null' "$WORK/cn-block/abox-cn.json" >/dev/null \
-  && ok derive-whitelist-excluded || bad derive-whitelist-excluded
+# whitelist full names stay in the derived set (strict mode blocks them;
+# the whitelist rule ahead of the block exempts them when on)
+jq -e '.rules[0].domain | index("www.gstatic.com") != null' "$WORK/cn-block/abox-cn.json" >/dev/null \
+  && ok derive-whitelist-in-set || bad derive-whitelist-in-set
 grep -q '^\[outbound_block_list\]' "$WORK/cn-block/ss-cn.acl" && grep -q '^||baidu.com' "$WORK/cn-block/ss-cn.acl" \
   && grep -q '^1.2.3.0/24' "$WORK/cn-block/ss-cn.acl" && ok derive-ss-acl || bad derive-ss-acl
-grep -q '^direct(full:www.gstatic.com)' "$WORK/cn-block/hy2-cn.acl" \
-  && grep -q '^reject(geosite:cn)' "$WORK/cn-block/hy2-cn.acl" && ok derive-hy2-acl || bad derive-hy2-acl
+[[ -f "$WORK/cn-block/abox-hktwmo.json" && -f "$WORK/cn-block/ss-cn-hktwmo.acl" && -f "$WORK/cn-block/full.txt" ]] \
+  && ok derive-artifacts || bad derive-artifacts
 # derivation failure keeps old generation
 cp "$WORK/cn-block/abox-cn.json" "$WORK/before.json"
 mv "$WORK/geo/geosite.dat" "$WORK/geo/geosite.bak"
@@ -318,6 +320,124 @@ fusion_cli policy --manifest "$WORK/m2.json" --plan >/dev/null 2>&1; _rc=$?
 jq -n '{version:1,policy:{cn_block:true,preset:{warp:"cn-direct"}}}' > "$WORK/m3.json"
 fusion_cli policy --manifest "$WORK/m3.json" --plan >/dev/null 2>&1; _rc=$?
 [[ $_rc == 3 ]] && ok cli-conflict-rc3 || bad "cli-conflict rc=$_rc"
+
+# --- audit fixes: rollback oldest, unmanaged ACL, manifest types ---
+# rollback to the OLDEST of two generations must not be pruned away by
+# the retain of the outgoing binary during install.
+mkdir -p "$WORK/rb-bin" "$WORK/core-history/xray"
+for v in 1.0.0 2.0.0 3.0.0; do
+  printf '#!/bin/sh\necho "xray %s"\n' "$v" > "$WORK/rb-bin/xray-$v"; chmod 755 "$WORK/rb-bin/xray-$v"
+done
+cp "$WORK/rb-bin/xray-3.0.0" "$WORK/rb-bin/xray"; chmod 755 "$WORK/rb-bin/xray"
+rm -rf "$WORK/core-history/xray"; mkdir -p "$WORK/core-history/xray"
+for v in 1.0.0 2.0.0; do
+  _d="$WORK/core-history/xray/$v-100"; mkdir -p "$_d"; cp "$WORK/rb-bin/xray-$v" "$_d/binary"
+  jq -n --arg v "$v" --arg sha "$(sha256sum "$_d/binary" | awk '{print $1}')" \
+    '{core:"xray",version:$v,sha256:$sha}' > "$_d/meta.json"; sleep 1.1
+done
+core_name_for_path() { case "$1" in "$WORK/rb-bin/xray") printf 'xray';; *) return 1;; esac; }
+core_path_for_name() { printf '%s' "$WORK/rb-bin/xray"; }
+install_binary_atomically() {
+    if core_name_for_path "$2" >/dev/null 2>&1 && [[ -f "$2" && ! -L "$2" ]]; then
+        core_history_retain "$2" || return 1
+    fi
+    install_file_atomically "$1" "$2" 755
+}
+core_rollback xray "1.0.0-100" >/dev/null 2>&1 && [[ "$("$WORK/rb-bin/xray" version)" == 'xray 1.0.0' ]] \
+  && ok rollback-oldest || bad rollback-oldest
+# unmanaged ACLs are preserved / refused, never overwritten or deleted
+mkdir -p "$WORK/acl-ss" "$WORK/acl-hy2"
+printf '{"server_port":8443,"acl":"/etc/shadowsocks/user-own.acl"}' > "$WORK/acl-ss/config.json"
+cn_policy_write false
+ABOX_SS_CONFIG="$WORK/acl-ss/config.json" cn_sync_ss_config
+[[ "$(jq -r .acl "$WORK/acl-ss/config.json")" == '/etc/shadowsocks/user-own.acl' ]] \
+  && ok ss-unmanaged-acl-preserved || bad ss-unmanaged-acl-preserved
+cn_policy_write true
+ABOX_SS_CONFIG="$WORK/acl-ss/config.json" cn_sync_ss_config 2>/dev/null && bad ss-unmanaged-acl-refused || ok ss-unmanaged-acl-refused
+printf 'listen: :443\nauth:\n  type: password\n  password: x\nacl:\n  file: /etc/hysteria/user-own.acl\n' > "$WORK/acl-hy2/config.yaml"
+ABOX_HY2_CONFIG="$WORK/acl-hy2/config.yaml" cn_sync_hy2_config 2>/dev/null && bad hy2-unmanaged-acl-refused || ok hy2-unmanaged-acl-refused
+[[ "$(grep -c '^acl:' "$WORK/acl-hy2/config.yaml")" == '1' ]] && ok hy2-no-duplicate-acl || bad hy2-no-duplicate-acl
+cn_policy_write false
+# manifest type validation
+for _bad in '{"version":1,"deploy":{"cn_block":"yes"}}' \
+            '{"version":1,"upgrade":{"cores":["bogus"]}}' \
+            '{"version":1,"deploy":{"ports":{"vless":"x"}}}' \
+            '{"version":1,"deploy":{"ports":{"vless":70000}}}' \
+            '{"version":1,"policy":{"rules":[{"match":"example.com","action":"bad action!"}]}}'; do
+  printf '%s' "$_bad" > "$WORK/bad-type.json"
+  fusion_manifest_validate "$WORK/bad-type.json" && bad "manifest-type: $_bad" || ok "manifest-type-rejected"
+done
+
+# whitelist: 27 exact domains, present in every core segment form
+_n=$(printf '%s' "$ABOX_CN_WHITELIST" | wc -w)
+[[ "$_n" == '92' ]] && ok whitelist-92 || bad "whitelist-92 n=$_n"
+_n=$(printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" | wc -w)
+[[ "$_n" == '41' ]] && ok whitelist-essential-41 || bad "whitelist-essential-41 n=$_n"
+_n=$(printf '%s' "$ABOX_CN_WHITELIST_SUGGESTED" | wc -w)
+[[ "$_n" == '51' ]] && ok whitelist-suggested-51 || bad "whitelist-suggested-51 n=$_n"
+for _d in bag.itunes.apple.com ocsp.apple.com safebrowsing.googleapis.com recaptcha.net officecdn.microsoft.com; do
+  case " $ABOX_CN_WHITELIST " in *" $_d "*) ok "whitelist-has-$_d";; *) bad "whitelist-has-$_d";; esac
+done
+cn_policy_write true
+printf '%s' '{"routing":{"rules":[]},"outbounds":[]}' | jq . > "$WORK/wl-xray.json"
+cn_sync_json_config xray "$WORK/wl-xray.json"
+jq -e '[.routing.rules[] | select(.domain | index("full:ocsp.apple.com"))] | length == 1' "$WORK/wl-xray.json" >/dev/null \
+  && ok whitelist-xray-segment || bad whitelist-xray-segment
+cn_policy_write false
+# deploy prompt is zh/zh-tw only
+ABOX_LANG=en cn_block_deploy_prompt && [[ ! -f "$ABOX_CN_POLICY_FILE" || "$(jq -r .cn_block "$ABOX_CN_POLICY_FILE")" == 'false' ]] \
+  && ok deploy-prompt-en-skipped || bad deploy-prompt-en-skipped
+
+# strict mode: whitelist off removes exemptions everywhere, toggle preserves cn_block
+cn_policy_write true false
+cn_whitelist_enabled && bad strict-whitelist-off || ok strict-whitelist-off
+printf '%s' '{"routing":{"rules":[]},"outbounds":[]}' | jq . > "$WORK/strict-xray.json"
+cn_sync_json_config xray "$WORK/strict-xray.json"
+jq -e '[.routing.rules[] | select(.domain and (.domain | index("full:www.gstatic.com")))] | length == 0' "$WORK/strict-xray.json" >/dev/null \
+  && jq -e '[.routing.rules[] | select(.domain == ["geosite:cn"])] | length == 1' "$WORK/strict-xray.json" >/dev/null \
+  && ok strict-xray-no-whitelist || bad strict-xray-no-whitelist
+cn_derive_artifacts >/dev/null 2>&1
+cn_hy2_write_acl
+grep -q 'direct(full:' "$ABOX_CN_BLOCK_DIR/hy2-effective.acl" && bad hy2-strict-no-whitelist || ok hy2-strict-no-whitelist
+mkdir -p "$WORK/strict-hy2"
+printf 'listen: :443\nauth:\n  type: password\n  password: x\n' > "$WORK/strict-hy2/config.yaml"
+ABOX_HY2_CONFIG="$WORK/strict-hy2/config.yaml" cn_sync_hy2_config
+grep -q 'hy2-effective.acl' "$WORK/strict-hy2/config.yaml" && ok hy2-sync-effective-file || bad hy2-sync-effective-file
+cn_whitelist_toggle >/dev/null 2>&1
+cn_whitelist_enabled && cn_block_enabled && ok whitelist-toggle-preserves-cn || bad whitelist-toggle-preserves-cn
+ABOX_HY2_CONFIG="$WORK/strict-hy2/config.yaml" cn_sync_hy2_config
+grep -q 'direct(full:www.gstatic.com)' "$ABOX_CN_BLOCK_DIR/hy2-effective.acl" \
+  && ok hy2-acl-has-whitelist || bad hy2-acl-has-whitelist
+cn_policy_write false
+cn_whitelist_enabled && ok policy-write-preserves-whitelist || bad policy-write-preserves-whitelist
+printf '%s' '{"version":1,"policy":{"whitelist_enabled":"no"}}' > "$WORK/bad-wl.json"
+fusion_manifest_validate "$WORK/bad-wl.json" && bad manifest-whitelist-type || ok manifest-whitelist-type
+
+# final list: packs default off, hktwmo default off, toggles converge
+cn_policy_write true true
+cn_pack_enabled kaspersky && bad pack-default-off || ok pack-default-off
+cn_block_hktwmo_enabled && bad hktwmo-default-off || ok hktwmo-default-off
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) bad pack-not-effective;; *) ok pack-not-effective;; esac
+cn_pack_toggle kaspersky
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-effective;; *) bad pack-effective;; esac
+cn_pack_toggle kaspersky
+cn_policy_toggle block_hktwmo >/dev/null
+printf '%s' '{"routing":{"rules":[]},"outbounds":[]}' | jq . > "$WORK/hk-xray.json"
+cn_sync_json_config xray "$WORK/hk-xray.json"
+jq -e '[.routing.rules[] | select(.ip == ["geoip:hk","geoip:tw","geoip:mo"])] | length == 1' "$WORK/hk-xray.json" >/dev/null \
+  && ok hktwmo-xray-segment || bad hktwmo-xray-segment
+cn_policy_toggle block_hktwmo >/dev/null
+cn_sync_json_config xray "$WORK/hk-xray.json"
+jq -e '[.routing.rules[] | select(.ip == ["geoip:hk","geoip:tw","geoip:mo"])] | length == 0' "$WORK/hk-xray.json" >/dev/null \
+  && ok hktwmo-xray-removed || bad hktwmo-xray-removed
+cn_policy_toggle suggested_enabled >/dev/null
+case " $(cn_effective_whitelist) " in *" music.apple.com "*) bad suggested-off-effective;; *) ok suggested-off-effective;; esac
+cn_policy_toggle suggested_enabled >/dev/null
+# full-entry alert: new full domain in next derive is recorded
+[[ -f "$ABOX_CN_BLOCK_DIR/full.txt" ]] && ok full-txt || bad full-txt
+printf '%s' '{"version":1,"policy":{"optional_packs":["bogus"]}}' > "$WORK/bad-pack.json"
+fusion_manifest_validate "$WORK/bad-pack.json" && bad manifest-pack-type || ok manifest-pack-type
+cn_policy_write false
 
 echo "FAIL=$FAIL"
 exit $FAIL

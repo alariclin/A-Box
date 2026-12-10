@@ -21,11 +21,30 @@ cn_policy_file() { printf '%s' "${ABOX_CN_POLICY_FILE:-/etc/ddr/.cn-block-policy
 cn_block_dir() { printf '%s' "${ABOX_CN_BLOCK_DIR:-/etc/ddr/cn-block}"; }
 cn_geo_dir() { printf '%s' "${ABOX_FUSION_GEO_DIR:-/usr/local/share/xray}"; }
 
-# Exact-match whitelist: connectivity checks and push/update endpoints that
-# Loyalsoldier lists under cn but that clients need reachable. These exempt
-# only the CN gate, never the private-range or bittorrent guards.
-ABOX_CN_WHITELIST='www.gstatic.com connectivitycheck.gstatic.com captive.apple.com www.apple.com push.apple.com fonts.googleapis.com dl.google.com www.icloud.com'
+# Exact-match preset whitelist (2026-12-09 deep scan: 2,125 candidates
+# against Loyalsoldier geosite:cn, 174 hits). Essential + suggested are
+# preset on; optional packs are off until enabled; no whole-domain, ad/
+# telemetry, mainland-DNS or akadns exemptions. These exempt only the CN
+# gate, never the private-range or bittorrent guards. Turning the preset
+# whitelist off is strict block-everything (no exemptions at all).
+ABOX_CN_WHITELIST_ESSENTIAL='www.gstatic.com connectivitycheck.gstatic.com captive.apple.com fonts.googleapis.com fonts.gstatic.com ssl.gstatic.com dl.google.com update.googleapis.com safebrowsing.googleapis.com recaptcha.net www.recaptcha.net ocsp.pki.goog crl.pki.goog www.apple.com configuration.apple.com mesu.apple.com swscan.apple.com swdist.apple.com swcdn.apple.com oscdn.apple.com updates.cdn-apple.com updates-http.cdn-apple.com appldnld.apple.com bag.itunes.apple.com itunes.apple.com appleid.cdn-apple.com certs.apple.com valid.apple.com ocsp.apple.com ocsp2.apple.com crl.apple.com push.apple.com www.icloud.com ctldl.windowsupdate.com download.windowsupdate.com dl.delivery.mp.microsoft.com officecdn.microsoft.com storeedgefd.dsx.mp.microsoft.com download.microsoft.com ocsp.globalsign.com crl.globalsign.com'
+ABOX_CN_WHITELIST_SUGGESTED='is1-ssl.mzstatic.com is2-ssl.mzstatic.com is3-ssl.mzstatic.com is4-ssl.mzstatic.com is5-ssl.mzstatic.com s.mzstatic.com a1.mzstatic.com a2.mzstatic.com a3.mzstatic.com a4.mzstatic.com a5.mzstatic.com amp-api.apps.apple.com amp-api.music.apple.com music.apple.com podcasts.apple.com play.itunes.apple.com app-site-association.cdn-apple.com smp-device-content.apple.com sylvan.apple.com support.apple.com store.apple.com maps.apple.com cdn.apple-mapkit.com cdn1.apple-mapkit.com cdn2.apple-mapkit.com cdn3.apple-mapkit.com cdn4.apple-mapkit.com weatherkit.apple.com weather-data.apple.com guzzoni.apple.com seed.siri.apple.com redirector.gvt1.com redirector.c.play.google.com redirector.c.mail.google.com redirector.c.chat.google.com vscode.download.prss.microsoft.com download.visualstudio.microsoft.com statics.teams.cdn.office.net shell.cdn.office.net drivers.amd.com cn.download.nvidia.com th.bing.com r.bing.com update.crashlytics.com firebase-settings.crashlytics.com cn.widevine.com alibaba.cdn.steampipe.steamcontent.com ccmdls.adobe.com developer.microsoft.com download.developer.apple.com devimages-cdn.apple.com'
+ABOX_CN_WHITELIST="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED"
 ABOX_CN_PRIVATE_CIDRS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 ::1/128 fc00::/7 fe80::/10'
+
+# Optional packs (default off, exact domains only).
+ABOX_CN_PACK_KASPERSKY='activate.activation-v2.kaspersky.com activation-v2.geo.kaspersky.com activation-v2.kaspersky.com crl.kaspersky.com dc1-cert.ksn.kaspersky-labs.com dc1-file.ksn.kaspersky-labs.com dc1-pp.ksn.kaspersky-labs.com dc1-st.ksn.kaspersky-labs.com dc1.ksn.kaspersky-labs.com dnl-00.geo.kaspersky.com dnl-01.geo.kaspersky.com dnl-02.geo.kaspersky.com dnl-03.geo.kaspersky.com dnl-04.geo.kaspersky.com dnl-05.geo.kaspersky.com dnl-06.geo.kaspersky.com dnl-07.geo.kaspersky.com dnl-08.geo.kaspersky.com dnl-09.geo.kaspersky.com dnl-10.geo.kaspersky.com dnl-11.geo.kaspersky.com dnl-12.geo.kaspersky.com dnl-13.geo.kaspersky.com dnl-14.geo.kaspersky.com dnl-15.geo.kaspersky.com dnl-16.geo.kaspersky.com dnl-17.geo.kaspersky.com dnl-18.geo.kaspersky.com dnl-19.geo.kaspersky.com edge.geo.kaspersky.com ksn-cinfo-geo.kaspersky-labs.com ksn-cinfo.geoksn.kaspersky.com ksn-crypto-info-geo.kaspersky-labs.com ksn-crypto-kas-geo.kaspersky-labs.com ksn-crypto-tcert-geo.kaspersky-labs.com ksn-crypto-url-geo.kaspersky-labs.com ksn-crypto-verdict-geo.kaspersky-labs.com ksn-crypto-wifiplus-geo.kaspersky-labs.com ksn-crypto-wifiplus.geoksn.kaspersky.com ksn-dc1-cert.geoksn.kaspersky.com ksn-dc1-file.geoksn.kaspersky.com ksn-dc1.geoksn.kaspersky.com ksn-file-geo.kaspersky-labs.com ksn-file.geoksn.kaspersky.com ksn-info-geo.kaspersky-labs.com ksn-info.geoksn.kaspersky.com ksn-kas.geoksn.kaspersky.com ksn-mdr.geoksn.kaspersky.com ksn-tcert-geo.kaspersky-labs.com ksn-tcert.geoksn.kaspersky.com ksn-url-geo.kaspersky-labs.com ksn-url.geoksn.kaspersky.com ksn-verdict-geo.kaspersky-labs.com ksn-verdict.geoksn.kaspersky.com mdr.ksn.kaspersky-labs.com p00.upd.kaspersky.com p01.upd.kaspersky.com p02.upd.kaspersky.com p03.upd.kaspersky.com p04.upd.kaspersky.com p05.upd.kaspersky.com p06.upd.kaspersky.com p07.upd.kaspersky.com p08.upd.kaspersky.com p09.upd.kaspersky.com p10.upd.kaspersky.com p11.upd.kaspersky.com p12.upd.kaspersky.com p13.upd.kaspersky.com p14.upd.kaspersky.com p15.upd.kaspersky.com p16.upd.kaspersky.com p17.upd.kaspersky.com p18.upd.kaspersky.com p19.upd.kaspersky.com refresh-bkg.activation-v2.kaspersky.com s00.upd.kaspersky.com s01.upd.kaspersky.com s02.upd.kaspersky.com s03.upd.kaspersky.com s04.upd.kaspersky.com s05.upd.kaspersky.com s06.upd.kaspersky.com s07.upd.kaspersky.com s08.upd.kaspersky.com s09.upd.kaspersky.com s10.upd.kaspersky.com s11.upd.kaspersky.com s12.upd.kaspersky.com s13.upd.kaspersky.com s14.upd.kaspersky.com s15.upd.kaspersky.com s16.upd.kaspersky.com s17.upd.kaspersky.com s18.upd.kaspersky.com s19.upd.kaspersky.com'
+cn_pack_domains() {
+    case "$1" in
+        kaspersky) printf '%s' "$ABOX_CN_PACK_KASPERSKY" ;;
+        lenovo) printf '%s' 'lenovo.com www.lenovo.com download.lenovo.com support.lenovo.com pcsupport.lenovo.com thinkpad.com www.thinkpad.com' ;;
+        hoyoverse) printf '%s' 'hoyoverse.com www.hoyoverse.com genshin.hoyoverse.com honkaistarrail.hoyoverse.com zenless.hoyoverse.com mihoyo.com www.mihoyo.com' ;;
+        geetest) printf '%s' 'geetest.com api.geetest.com static.geetest.com' ;;
+        cnai) printf '%s' 'deepseek.com www.deepseek.com api.deepseek.com chat.deepseek.com platform.deepseek.com kimi.com www.kimi.com qwen.ai www.qwen.ai chat.qwen.ai doubao.com www.doubao.com' ;;
+        *) return 1 ;;
+    esac
+}
+ABOX_CN_PACKS='kaspersky lenovo hoyoverse geetest cnai'
 
 cn_block_enabled() {
     local _f; _f=$(cn_policy_file)
@@ -33,56 +52,113 @@ cn_block_enabled() {
     jq -e '.version == 1 and .cn_block == true' "$_f" >/dev/null 2>&1
 }
 
-# Write the policy file atomically (0600). $1 = true|false
-cn_policy_write() {
-    local _on="$1" _f _dir _tmp
+# Policy switches; missing fields mean the defaults (whitelist on,
+# suggested on, no optional packs, HK/TW/MO not blocked).
+cn_policy_bool() { # $1=field $2=default(true|false)
+    local _f; _f=$(cn_policy_file)
+    if [[ -f "$_f" && ! -L "$_f" ]]; then
+        jq -e --arg k "$1" --argjson d "$2" 'if .[$k] == null then $d else .[$k] end == true' \
+            "$_f" >/dev/null 2>&1
+    else
+        [[ "$2" == 'true' ]]
+    fi
+}
+cn_whitelist_enabled() { cn_policy_bool whitelist_enabled true; }
+cn_suggested_enabled() { cn_policy_bool suggested_enabled true; }
+cn_block_hktwmo_enabled() { cn_policy_bool block_hktwmo false; }
+cn_pack_enabled() {
+    local _f; _f=$(cn_policy_file)
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    jq -e --arg p "$1" '(.optional_packs // []) | index($p) != null' "$_f" >/dev/null 2>&1
+}
+
+# Effective exact-match whitelist under the current policy. Strict mode
+# (preset whitelist off) exempts nothing, including packs.
+cn_effective_whitelist() {
+    cn_whitelist_enabled || return 0
+    local _out="$ABOX_CN_WHITELIST_ESSENTIAL" _p
+    cn_suggested_enabled && _out="$_out $ABOX_CN_WHITELIST_SUGGESTED"
+    for _p in $ABOX_CN_PACKS; do
+        if cn_pack_enabled "$_p"; then _out="$_out $(cn_pack_domains "$_p")"; fi
+    done
+    printf '%s' "$_out"
+}
+# Every domain any whitelist variant may contain (strip universe).
+cn_whitelist_universe() {
+    local _out="$ABOX_CN_WHITELIST" _p
+    for _p in $ABOX_CN_PACKS; do _out="$_out $(cn_pack_domains "$_p")"; done
+    printf '%s' "$_out"
+}
+
+# Merge fields into the policy file atomically (0600), preserving the
+# rest. Arguments: jq filter applied to the current policy object.
+cn_policy_merge() {
+    local _filter="$1" _f _dir _tmp _cur='{}'
     _f=$(cn_policy_file); _dir=$(dirname -- "$_f")
     [[ -d "$_dir" ]] || install -d -m 755 -- "$_dir" || return 1
     [[ ! -L "$_f" ]] || return 1
+    if [[ -f "$_f" ]]; then
+        _cur=$(jq -c 'if type == "object" then . else {} end' "$_f" 2>/dev/null) || _cur='{}'
+        [[ -n "$_cur" ]] || _cur='{}'
+    fi
     _tmp=$(mktemp "$_dir/.cn-block-policy.XXXXXX") || return 1
-    if ! jq -n --argjson on "$_on" --arg wl "$ABOX_CN_WHITELIST" \
-        '{version:1, cn_block:$on, source:"Loyalsoldier/v2ray-rules-dat",
-          whitelist:($wl | split(" ")), updated_at:(now | floor)}' > "$_tmp" 2>/dev/null; then
+    if ! printf '%s' "$_cur" | jq --arg wl "$ABOX_CN_WHITELIST" \
+        ".version = 1 | .source = \"Loyalsoldier/v2ray-rules-dat\"
+         | .whitelist = (\$wl | split(\" \")) | .updated_at = (now | floor) | $_filter" \
+        > "$_tmp" 2>/dev/null; then
         rm -f -- "$_tmp"; return 1
     fi
     chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_f" || { rm -f -- "$_tmp"; return 1; }
 }
 
-# --- Xray segment -----------------------------------------------------------
-# Canonical segment objects; strip removes exactly these, so disabling
-# restores a jq-formatted config byte for byte.
-cn_xray_segment_jq() {
-    cat <<'JQ_CN_XRAY'
-def cn_wl: ["www.gstatic.com","connectivitycheck.gstatic.com","captive.apple.com","www.apple.com","push.apple.com","fonts.googleapis.com","dl.google.com","www.icloud.com"];
-def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
-def cn_seg: [
-  {type:"field", ip:cn_priv, outboundTag:"block"},
-  {type:"field", domain:(cn_wl | map("full:" + .)), outboundTag:"direct"},
-  {type:"field", domain:["geosite:cn"], outboundTag:"block"},
-  {type:"field", ip:["geoip:cn"], outboundTag:"block"}
-];
-JQ_CN_XRAY
+# $1 = cn_block true|false, $2 = whitelist_enabled (default: keep)
+cn_policy_write() {
+    local _on="$1" _wl="${2:-}"
+    if [[ -n "$_wl" ]]; then
+        cn_policy_merge ".cn_block = $_on | .whitelist_enabled = $_wl"
+    else
+        cn_policy_merge ".cn_block = $_on"
+    fi
+}
+cn_policy_set_bool() { # $1=field $2=true|false
+    cn_policy_merge ".$1 = $2"
 }
 
-# $1 = config file, $2 = on|off. In-place, atomic, jq-formatted.
+# --- Xray segment -----------------------------------------------------------
+# Canonical segment; strip removes exactly these shapes (the whitelist
+# rule by subset-of-universe, since its list varies by policy/version),
+# so disabling restores a jq-formatted config byte for byte.
 cn_inject_xray() {
-    local _cfg="$1" _mode="$2" _tmp _dir
+    local _cfg="$1" _mode="$2" _tmp _dir _wl _universe _hktwmo=false
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _wl=$(cn_effective_whitelist); _universe=$(cn_whitelist_universe)
+    cn_block_hktwmo_enabled && _hktwmo=true
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-xray.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" "$(cn_xray_segment_jq)"'
+    if ! jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
+            --argjson hktwmo "$_hktwmo" '
+        def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
+        def cn_wl_rule: {type:"field", domain:(($wl | split(" ") | map(select(length > 0))) | map("full:" + .)), outboundTag:"direct"};
+        def cn_seg: [
+          {type:"field", ip:cn_priv, outboundTag:"block"},
+          {type:"field", domain:["geosite:cn"], outboundTag:"block"},
+          {type:"field", ip:["geoip:cn"], outboundTag:"block"},
+          {type:"field", domain:["domain:hk","domain:tw","domain:mo"], outboundTag:"block"},
+          {type:"field", ip:["geoip:hk","geoip:tw","geoip:mo"], outboundTag:"block"}
+        ];
+        def is_wl_rule: (.type == "field" and .outboundTag == "direct"
+            and ((keys | sort) == ["domain","outboundTag","type"])
+            and ((.domain | type) == "array" and (.domain | length) > 0)
+            and ([.domain[] | select((startswith("full:") | not)
+                or ((ltrimstr("full:")) as $d
+                    | (($universe | split(" ")) | index($d)) == null))] | length == 0));
         if type != "object" then error("xray config must be an object") else . end
         | .routing = (.routing // {domainStrategy:"IPOnDemand", rules:[]})
         | if (.routing.rules | type) != "array" then .routing.rules = [] else . end
-        | (.routing.rules | map(select(. as $r | (cn_seg | index($r)) == null))) as $rest
+        | (.routing.rules | map(select(. as $r
+            | ((cn_seg | index($r)) == null) and (($r | is_wl_rule) | not)))) as $rest
         | if $mode == "on" then
-            # Insert after the canonical guard head (api control, loopback,
-            # bittorrent, ads) when present; otherwise at the front. The
-            # private-range rule of the segment then still precedes every
-            # user rule, and the loopback guard head precedes it.
-            # Order: api/loopback head, private ranges, bittorrent, ads,
-            # exact whitelist, CN domain, CN ip, then user rules.
             ($rest | map(
                . == {type:"field", ip:["127.0.0.0/8","::1/128"], outboundTag:"block"}
                or ((.inboundTag // null) != null and .outboundTag == (.inboundTag[0] // ""))
@@ -92,7 +168,10 @@ cn_inject_xray() {
                or . == {type:"field", domain:["geosite:category-ads-all"], outboundTag:"block"}
              ) | index(false) // ($rest[$priv_at:] | length)) as $head_len
             | .routing.rules = ($rest[0:$priv_at] + [cn_seg[0]]
-                + $rest[$priv_at:($priv_at + $head_len)] + cn_seg[1:]
+                + $rest[$priv_at:($priv_at + $head_len)]
+                + (if ($wl | length) > 0 then [cn_wl_rule] else [] end)
+                + cn_seg[1:3]
+                + (if $hktwmo then cn_seg[3:5] else [] end)
                 + $rest[($priv_at + $head_len):])
             | .routing.domainStrategy = "IPOnDemand"
             | if ([.outbounds[]? | select(.tag == "direct")] | length) == 0
@@ -110,37 +189,43 @@ cn_inject_xray() {
 }
 
 # --- sing-box segment -------------------------------------------------------
-# Local rule-set derived from the same .dat pair (cn_derive_artifacts).
-# Binary .srs when the sing-box binary can compile it, source JSON
-# otherwise; the policy records which form is live via the file present.
-cn_singbox_ruleset_ref() {
+cn_singbox_ruleset_ref() { # $1=tag
     local _d; _d=$(cn_block_dir)
-    if [[ -f "$_d/abox-cn.srs" ]]; then
-        jq -n --arg p "$_d/abox-cn.srs" '{type:"local", tag:"abox-cn", format:"binary", path:$p}'
+    if [[ -f "$_d/$1.srs" ]]; then
+        jq -n --arg p "$_d/$1.srs" --arg t "$1" '{type:"local", tag:$t, format:"binary", path:$p}'
     else
-        jq -n --arg p "$_d/abox-cn.json" '{type:"local", tag:"abox-cn", format:"source", path:$p}'
+        jq -n --arg p "$_d/$1.json" --arg t "$1" '{type:"local", tag:$t, format:"source", path:$p}'
     fi
 }
 
 cn_inject_singbox() {
-    local _cfg="$1" _mode="$2" _tmp _dir _ref
+    local _cfg="$1" _mode="$2" _tmp _dir _ref _ref_hk _wl _universe _hktwmo=false
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _wl=$(cn_effective_whitelist); _universe=$(cn_whitelist_universe)
+    cn_block_hktwmo_enabled && _hktwmo=true
     _dir=$(dirname -- "$_cfg")
-    _ref=$(cn_singbox_ruleset_ref) || return 1
+    _ref=$(cn_singbox_ruleset_ref abox-cn) || return 1
+    _ref_hk=$(cn_singbox_ruleset_ref abox-hktwmo) || return 1
     _tmp=$(mktemp "$_dir/.A-Box-cn-sb.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --argjson ref "$_ref" '
-        def cn_wl: ["www.gstatic.com","connectivitycheck.gstatic.com","captive.apple.com","www.apple.com","push.apple.com","fonts.googleapis.com","dl.google.com","www.icloud.com"];
+    if ! jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
+            --arg wl "$_wl" --arg universe "$_universe" --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"];
+        def cn_wl_rule: {domain:($wl | split(" ") | map(select(length > 0))), outbound:"direct"};
         def cn_seg: [
           {ip_cidr:cn_priv, action:"reject"},
-          {domain:cn_wl, outbound:"direct"},
-          {rule_set:["abox-cn"], action:"reject"}
+          {rule_set:["abox-cn"], action:"reject"},
+          {rule_set:["abox-hktwmo"], action:"reject"}
         ];
+        def is_wl_rule: (.outbound == "direct"
+            and ((keys | sort) == ["domain","outbound"])
+            and ((.domain | type) == "array" and (.domain | length) > 0)
+            and ([.domain[] | select((($universe | split(" ")) | index(.)) == null)] | length == 0));
         if type != "object" then error("sing-box config must be an object") else . end
         | .route = (.route // {})
         | if (.route.rules | type) != "array" then .route.rules = [] else . end
-        | (.route.rules | map(select(. as $r | (cn_seg | index($r)) == null))) as $rest
-        | (.route.rule_set // [] | map(select(.tag != "abox-cn"))) as $rs_rest
+        | (.route.rules | map(select(. as $r
+            | ((cn_seg | index($r)) == null) and (($r | is_wl_rule) | not)))) as $rest
+        | (.route.rule_set // [] | map(select(.tag != "abox-cn" and .tag != "abox-hktwmo"))) as $rs_rest
         | if $mode == "on" then
             ($rest | map(
                . == {network:["tcp"], action:"sniff"}
@@ -151,9 +236,12 @@ cn_inject_singbox() {
                . == {protocol:"bittorrent", action:"reject"}
              ) | index(false) // ($rest[$priv_at:] | length)) as $head_len
             | .route.rules = ($rest[0:$priv_at] + [cn_seg[0]]
-                + $rest[$priv_at:($priv_at + $head_len)] + cn_seg[1:]
+                + $rest[$priv_at:($priv_at + $head_len)]
+                + (if ($wl | length) > 0 then [cn_wl_rule] else [] end)
+                + [cn_seg[1]]
+                + (if $hktwmo then [cn_seg[2]] else [] end)
                 + $rest[($priv_at + $head_len):])
-            | .route.rule_set = ($rs_rest + [$ref])
+            | .route.rule_set = ($rs_rest + [$ref] + (if $hktwmo then [$ref_hk] else [] end))
             | if ([.outbounds[]? | select(.tag == "direct")] | length) == 0
               then .outbounds = ([{type:"direct", tag:"direct"}] + (.outbounds // [])) else . end
           else
@@ -167,15 +255,11 @@ cn_inject_singbox() {
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
 }
 
-# Policy-driven sync of one JSON config; no-op byte-stable when already in
-# the desired state. $1 = xray|singbox, $2 = file
+# Policy-driven sync of one JSON config. $1 = xray|singbox, $2 = file
 cn_sync_json_config() {
     local _core="$1" _cfg="$2"
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
     if cn_block_enabled; then
-        # Artifacts must exist before any config references them (fresh
-        # deploy after the wizard opt-in, backup restore without the
-        # derived dir, sing-box compiled after enable, ...).
         if [[ "$_core" == 'singbox' && ! -f "$(cn_block_dir)/abox-cn.json" ]]; then
             cn_derive_artifacts || return 1
         fi
@@ -185,7 +269,7 @@ cn_sync_json_config() {
             *) return 1 ;;
         esac
     else
-        grep -q 'geosite:cn\|geoip:cn\|abox-cn' "$_cfg" 2>/dev/null || return 0
+        grep -q 'geosite:cn\|geoip:cn\|abox-cn\|abox-hktwmo' "$_cfg" 2>/dev/null || return 0
         case "$_core" in
             xray) cn_inject_xray "$_cfg" off ;;
             singbox) cn_inject_singbox "$_cfg" off ;;
@@ -195,13 +279,12 @@ cn_sync_json_config() {
 }
 
 # --- derivation from the Loyalsoldier .dat pair -----------------------------
-# Parses geosite.dat/geoip.dat (v2ray protobuf) with python3 stdlib only and
-# writes, into a staging dir: abox-cn.json (sing-box rule-set source),
-# ss-cn.acl (shadowsocks-rust outbound_block_list), hy2-cn.acl (legacy ACL
-# lines; geoip/geosite matchers resolve against the same .dat files via the
-# acl.geoip/acl.geosite paths written into the Hysteria config).
-# Whole-generation atomic switch: staging is built and validated first, then
-# swapped in; any failure keeps the previous generation untouched.
+# Parses geosite.dat/geoip.dat (v2ray protobuf) with python3 stdlib only.
+# Writes abox-cn.json + abox-hktwmo.json (sing-box rule-sets), ss-cn.acl +
+# ss-cn-hktwmo.acl (shadowsocks-rust), full.txt (geosite:cn full entries,
+# for the weekly new-entry alert). Whole-generation atomic switch; any
+# failure keeps the previous generation. New full entries since the
+# previous generation are recorded in .new-full-alert, never silent.
 cn_derive_artifacts() {
     local _geo _dir _stage _old
     _geo=$(cn_geo_dir); _dir=$(cn_block_dir)
@@ -210,10 +293,9 @@ cn_derive_artifacts() {
     install -d -m 755 -- "$(dirname -- "$_dir")" || return 1
     _stage=$(mktemp -d "$(dirname -- "$_dir")/.cn-block-stage.XXXXXX") || return 1
     if ! python3 -I - "$_geo/geosite.dat" "$_geo/geoip.dat" "$_stage" \
-            "$ABOX_CN_WHITELIST" "$ABOX_CN_PRIVATE_CIDRS" <<'PY_CN_DERIVE'
+            "$ABOX_CN_PRIVATE_CIDRS" <<'PY_CN_DERIVE'
 import ipaddress, json, os, re, sys
-geosite_path, geoip_path, stage, whitelist, private = sys.argv[1:6]
-wl = set(whitelist.split())
+geosite_path, geoip_path, stage, private = sys.argv[1:5]
 
 def varint(buf, pos):
     result = shift = 0
@@ -278,7 +360,7 @@ for entry in entries(geosite_path):
             regex.add(dval)
         else:
             keyword.add(d)
-cidrs = []
+geoip = {}
 for entry in entries(geoip_path):
     code = None; nets = []
     for num, val in entry:
@@ -294,12 +376,14 @@ for entry in entries(geoip_path):
             if ip_bytes is not None and prefix is not None:
                 nets.append(str(ipaddress.ip_network(
                     (ipaddress.ip_address(ip_bytes), prefix), strict=False)))
-    if (code or '').upper() == 'CN':
-        cidrs = nets
+    if code:
+        geoip[code.upper()] = nets
+cidrs = geoip.get('CN', [])
+hktwmo = sorted(set(geoip.get('HK', []) + geoip.get('TW', []) + geoip.get('MO', [])))
 if not suffix or not cidrs:
     sys.exit('cn derivation: empty geosite:cn or geoip:cn')
-# Whitelist exact names never enter the derived block set.
-full -= wl
+# Whitelist exact names stay in the derived block set: the whitelist
+# rule ahead of the block exempts them, strict mode blocks them.
 rule = {}
 if suffix:
     rule['domain_suffix'] = sorted(suffix)
@@ -312,53 +396,60 @@ if regex:
 rule['ip_cidr'] = sorted(set(cidrs))
 with open(os.path.join(stage, 'abox-cn.json'), 'w') as fh:
     json.dump({'version': 1, 'rules': [rule]}, fh)
-# shadowsocks-rust ACL: one tier weaker -- no whitelist exemption exists in
-# outbound_block_list, so whitelist names that fall under a blocked suffix
-# stay blocked on this protocol only (stated in the UI).
-with open(os.path.join(stage, 'ss-cn.acl'), 'w') as fh:
-    fh.write('# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n')
-    fh.write('[accept_all]\n[outbound_block_list]\n')
-    for cidr in private.split():
-        fh.write(cidr + '\n')
-    for cidr in sorted(set(cidrs)):
-        fh.write(cidr + '\n')
-    for d in sorted(suffix):
-        fh.write('||' + d + '\n')
-    for d in sorted(full):
-        fh.write('|' + d + '\n')
-    for d in sorted(keyword):
-        fh.write('.*' + re.escape(d) + '.*\n')
-    for r in sorted(regex):
-        fh.write(r + '\n')
-# Hysteria legacy ACL: same order as every other core. Exact whitelist
-# names use the full: matcher so subdomains are not exempted.
-with open(os.path.join(stage, 'hy2-cn.acl'), 'w') as fh:
-    fh.write('# Managed by A-Box: mainland block, Loyalsoldier geoip/geosite.dat\n')
-    for cidr in private.split():
-        fh.write('reject(%s)\n' % cidr)
-    for d in whitelist.split():
-        fh.write('direct(full:%s)\n' % d)
-    fh.write('reject(geosite:cn)\nreject(geoip:cn)\ndirect(all)\n')
-print('suffix=%d full=%d keyword=%d regex=%d cidr=%d' % (
-    len(suffix), len(full), len(keyword), len(regex), len(set(cidrs))))
+hk_rule = {'domain_suffix': ['hk', 'tw', 'mo'], 'ip_cidr': hktwmo}
+with open(os.path.join(stage, 'abox-hktwmo.json'), 'w') as fh:
+    json.dump({'version': 1, 'rules': [hk_rule]}, fh)
+with open(os.path.join(stage, 'full.txt'), 'w') as fh:
+    fh.write('\n'.join(sorted(full)) + '\n')
+def write_ss_acl(path, extra_cidrs, extra_suffixes):
+    with open(path, 'w') as fh:
+        fh.write('# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n')
+        fh.write('[accept_all]\n[outbound_block_list]\n')
+        for cidr in private.split():
+            fh.write(cidr + '\n')
+        for cidr in sorted(set(cidrs)):
+            fh.write(cidr + '\n')
+        for cidr in extra_cidrs:
+            fh.write(cidr + '\n')
+        for d in sorted(suffix):
+            fh.write('||' + d + '\n')
+        for d in sorted(full):
+            fh.write('|' + d + '\n')
+        for d in sorted(keyword):
+            fh.write('.*' + re.escape(d) + '.*\n')
+        for r in sorted(regex):
+            fh.write(r + '\n')
+        for d in extra_suffixes:
+            fh.write('||' + d + '\n')
+write_ss_acl(os.path.join(stage, 'ss-cn.acl'), [], [])
+write_ss_acl(os.path.join(stage, 'ss-cn-hktwmo.acl'), hktwmo, ['hk', 'tw', 'mo'])
+print('suffix=%d full=%d keyword=%d regex=%d cidr=%d hktwmo_cidr=%d' % (
+    len(suffix), len(full), len(keyword), len(regex), len(set(cidrs)), len(hktwmo)))
 PY_CN_DERIVE
     then
         rm -rf -- "$_stage"; return 1
     fi
-    # Compile the binary rule-set when sing-box is available; a compile
-    # failure keeps the source form (still local, still same source).
+    # New geosite:cn full entries vs the previous generation: alert file,
+    # shown in the menu/status, never silently absorbed.
+    if [[ -f "$_dir/full.txt" ]]; then
+        comm -13 <(sort -u -- "$_dir/full.txt") <(sort -u -- "$_stage/full.txt") \
+            > "$_stage/.new-full-alert" 2>/dev/null || true
+        [[ -s "$_stage/.new-full-alert" ]] || rm -f -- "$_stage/.new-full-alert"
+    fi
     if [[ -x /usr/local/bin/sing-box ]]; then
-        if /usr/local/bin/sing-box rule-set compile --output "$_stage/abox-cn.srs" \
-                "$_stage/abox-cn.json" >/dev/null 2>&1 && [[ -s "$_stage/abox-cn.srs" ]]; then
-            :
-        else
-            rm -f -- "$_stage/abox-cn.srs"
-        fi
+        local _rs
+        for _rs in abox-cn abox-hktwmo; do
+            if /usr/local/bin/sing-box rule-set compile --output "$_stage/$_rs.srs" \
+                    "$_stage/$_rs.json" >/dev/null 2>&1 && [[ -s "$_stage/$_rs.srs" ]]; then
+                :
+            else
+                rm -f -- "$_stage/$_rs.srs"
+            fi
+        done
     fi
     jq -e '.version == 1 and (.rules | length) == 1' "$_stage/abox-cn.json" >/dev/null 2>&1 \
         || { rm -rf -- "$_stage"; return 1; }
     chmod 644 "$_stage"/* 2>/dev/null || true
-    # Atomic generation switch with rollback to the previous generation.
     _old=''
     if [[ -d "$_dir" && ! -L "$_dir" ]]; then
         _old="$(dirname -- "$_dir")/.cn-block-old.$$"
@@ -375,24 +466,61 @@ PY_CN_DERIVE
     return 0
 }
 
-# --- Hysteria 2 (official) ACL block in config.yaml -------------------------
-# Managed block between markers; strip removes exactly that block.
+# --- Hysteria 2 (official) ACL ----------------------------------------------
+# A hand-written top-level acl: outside the managed block must never be
+# silently overridden (duplicate YAML keys) or deleted.
+cn_hy2_unmanaged_acl_present() {
+    local _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}"
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    awk '/^# A-Box cn-block begin$/{skip=1} !skip && /^acl:/{found=1} /^# A-Box cn-block end$/{skip=0} END{exit !found}' "$_cfg"
+}
+
+cn_ss_unmanaged_acl_present() {
+    local _cfg="${ABOX_SS_CONFIG:-/etc/shadowsocks/config.json}" _cur
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    _cur=$(jq -r '.acl // empty' "$_cfg" 2>/dev/null)
+    [[ -n "$_cur" && "$_cur" != "$(cn_block_dir)/ss-cn.acl" \
+       && "$_cur" != "$(cn_block_dir)/ss-cn-hktwmo.acl" ]]
+}
+
+# Effective Hysteria ACL under the current policy (whitelist exemptions
+# vary by toggle, so it is generated at sync time, not derive time).
+cn_hy2_write_acl() {
+    local _dir _tmp _d
+    _dir=$(cn_block_dir)
+    install -d -m 755 -- "$_dir" || return 1
+    _tmp=$(mktemp "$_dir/.hy2-effective.XXXXXX") || return 1
+    {
+        printf '%s\n' '# Managed by A-Box: mainland block, Loyalsoldier geoip/geosite.dat'
+        for _d in $ABOX_CN_PRIVATE_CIDRS; do printf 'reject(%s)\n' "$_d"; done
+        for _d in $(cn_effective_whitelist); do printf 'direct(full:%s)\n' "$_d"; done
+        printf '%s\n' 'reject(geosite:cn)' 'reject(geoip:cn)'
+        if cn_block_hktwmo_enabled; then
+            printf '%s\n' 'reject(suffix:hk)' 'reject(suffix:tw)' 'reject(suffix:mo)' \
+                'reject(geoip:hk)' 'reject(geoip:tw)' 'reject(geoip:mo)'
+        fi
+        printf '%s\n' 'direct(all)'
+    } > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    chmod 644 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_dir/hy2-effective.acl" || { rm -f -- "$_tmp"; return 1; }
+}
+
 cn_sync_hy2_config() {
     local _cfg="${ABOX_HY2_CONFIG:-/etc/hysteria/config.yaml}" _tmp _dir _geo _blk
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
-    if cn_block_enabled && [[ ! -f "$(cn_block_dir)/hy2-cn.acl" ]]; then
-        cn_derive_artifacts || return 1
+    if cn_block_enabled; then
+        cn_hy2_unmanaged_acl_present && return 1
+        cn_hy2_write_acl || return 1
     fi
     _dir=$(dirname -- "$_cfg"); _geo=$(cn_geo_dir); _blk=$(cn_block_dir)
     _tmp=$(mktemp "$_dir/.A-Box-cn-hy2.XXXXXX") || return 1
-    # Drop any previous managed block first (idempotent, byte-stable off).
     awk '/^# A-Box cn-block begin$/{skip=1} !skip{print} /^# A-Box cn-block end$/{skip=0}' \
         "$_cfg" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     if cn_block_enabled; then
         {
             printf '%s\n' '# A-Box cn-block begin'
             printf '%s\n' 'acl:'
-            printf '  file: %s/hy2-cn.acl\n' "$_blk"
+            printf '  file: %s/hy2-effective.acl\n' "$_blk"
             printf '  geoip: %s/geoip.dat\n' "$_geo"
             printf '  geosite: %s/geosite.dat\n' "$_geo"
             printf '%s\n' '# A-Box cn-block end'
@@ -406,16 +534,27 @@ cn_sync_hy2_config() {
 cn_sync_ss_config() {
     local _cfg="${ABOX_SS_CONFIG:-/etc/shadowsocks/config.json}" _tmp _dir _acl
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
-    if cn_block_enabled && [[ ! -f "$(cn_block_dir)/ss-cn.acl" ]]; then
-        cn_derive_artifacts || return 1
+    if cn_block_hktwmo_enabled; then
+        _acl="$(cn_block_dir)/ss-cn-hktwmo.acl"
+    else
+        _acl="$(cn_block_dir)/ss-cn.acl"
     fi
-    _dir=$(dirname -- "$_cfg"); _acl="$(cn_block_dir)/ss-cn.acl"
+    if cn_block_enabled; then
+        cn_ss_unmanaged_acl_present && return 1
+        if [[ ! -f "$_acl" ]]; then
+            cn_derive_artifacts || return 1
+        fi
+    else
+        cn_ss_unmanaged_acl_present && return 0
+    fi
+    _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-ss.XXXXXX") || return 1
     if cn_block_enabled; then
         jq --arg acl "$_acl" '.acl = $acl' "$_cfg" > "$_tmp" 2>/dev/null \
             || { rm -f -- "$_tmp"; return 1; }
     else
-        jq 'del(.acl)' "$_cfg" > "$_tmp" 2>/dev/null \
+        jq --arg a "$(cn_block_dir)/ss-cn.acl" --arg b "$(cn_block_dir)/ss-cn-hktwmo.acl" \
+            'if .acl == $a or .acl == $b then del(.acl) else . end' "$_cfg" > "$_tmp" 2>/dev/null \
             || { rm -f -- "$_tmp"; return 1; }
     fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
@@ -431,7 +570,6 @@ cn_direct_rule_present() {
         "$ROUTING_STATE_FILE" >/dev/null 2>&1
 }
 
-# Restart only managed services whose config carries the segment.
 cn_restart_affected() {
     local _srv _rc=0
     for _srv in xray sing-box hysteria shadowsocks; do
@@ -443,9 +581,6 @@ cn_restart_affected() {
     return $_rc
 }
 
-# Apply the current policy to every live config. Returns 0 all synced,
-# 1 some config failed (policy file is still the truth; next deploy/apply
-# re-syncs through the builder and guard hooks).
 cn_block_sync_live() {
     local _rc=0
     cn_sync_json_config xray /usr/local/etc/xray/config.json || _rc=1
@@ -460,8 +595,10 @@ cn_block_enable() {
         msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"
         return 1
     fi
-    # Derive first: never flip the policy to on without artifacts, so a
-    # sing-box config can never reference a missing local rule-set.
+    if cn_hy2_unmanaged_acl_present || cn_ss_unmanaged_acl_present; then
+        msg "${RED}$(tr_msg cn_block_unmanaged_acl)${NC}"
+        return 1
+    fi
     if ! cn_derive_artifacts; then
         msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"
         return 1
@@ -481,13 +618,64 @@ cn_block_disable() {
     msg "${GREEN}$(tr_msg cn_block_disabled_done)${NC}"
 }
 
-# Weekly geo refresh hook: re-derive from the new .dat generation and
-# re-sync; derivation failure keeps the old artifacts and old configs.
+# Weekly geo refresh hook: re-derive, re-sync, and surface new
+# geosite:cn full entries as an alert instead of absorbing them silently.
 cn_block_refresh() {
     cn_block_enabled || return 0
     cn_derive_artifacts || return 1
+    if [[ -s "$(cn_block_dir)/.new-full-alert" ]]; then
+        msg "${YELLOW}$(tprintf cn_block_full_alert "$(wc -l < "$(cn_block_dir)/.new-full-alert")")${NC}"
+    fi
     cn_block_sync_live || return 1
     cn_restart_affected
+}
+
+# Flip one policy switch and converge live configs when the block is on.
+cn_policy_toggle() { # $1=field
+    local _cur=true
+    case "$1" in
+        whitelist_enabled) cn_whitelist_enabled || _cur=false ;;
+        suggested_enabled) cn_suggested_enabled || _cur=false ;;
+        block_hktwmo) cn_block_hktwmo_enabled || _cur=false ;;
+        *) return 1 ;;
+    esac
+    local _new=true; [[ "$_cur" == 'true' ]] && _new=false
+    cn_policy_set_bool "$1" "$_new" || return 1
+    if cn_block_enabled; then
+        cn_block_sync_live || return 1
+        cn_restart_affected || return 1
+    fi
+    printf '%s' "$_new"
+}
+
+cn_whitelist_toggle() {
+    local _new
+    _new=$(cn_policy_toggle whitelist_enabled) || return 1
+    if [[ "$_new" == 'true' ]]; then
+        msg "${GREEN}$(tr_msg cn_block_whitelist_on_done)${NC}"
+    else
+        msg "${YELLOW}$(tr_msg cn_block_whitelist_off_done)${NC}"
+    fi
+}
+
+cn_pack_toggle() { # $1=pack
+    cn_pack_domains "$1" >/dev/null || return 1
+    local _f _packs
+    _f=$(cn_policy_file)
+    _packs='[]'
+    if [[ -f "$_f" ]]; then
+        _packs=$(jq -c '.optional_packs // []' "$_f" 2>/dev/null) || _packs='[]'
+    fi
+    if cn_pack_enabled "$1"; then
+        _packs=$(printf '%s' "$_packs" | jq -c --arg p "$1" 'map(select(. != $p))')
+    else
+        _packs=$(printf '%s' "$_packs" | jq -c --arg p "$1" '. + [$p] | unique')
+    fi
+    cn_policy_merge ".optional_packs = $_packs" || return 1
+    if cn_block_enabled; then
+        cn_block_sync_live || return 1
+        cn_restart_affected || return 1
+    fi
 }
 
 cn_block_status() {
@@ -496,7 +684,61 @@ cn_block_status() {
     else
         msg "$(tr_msg cn_block_state_off)"
     fi
+    if cn_whitelist_enabled; then
+        msg "$(tr_msg cn_block_whitelist_state_on)"
+    else
+        msg "$(tr_msg cn_block_whitelist_state_off)"
+    fi
+    if cn_suggested_enabled; then
+        msg "$(tr_msg cn_block_suggested_state_on)"
+    else
+        msg "$(tr_msg cn_block_suggested_state_off)"
+    fi
+    if cn_block_hktwmo_enabled; then
+        msg "$(tr_msg cn_block_hktwmo_state_on)"
+    else
+        msg "$(tr_msg cn_block_hktwmo_state_off)"
+    fi
+    local _p _packs_on=''
+    for _p in $ABOX_CN_PACKS; do
+        cn_pack_enabled "$_p" && _packs_on="$_packs_on $_p"
+    done
+    msg "$(tprintf cn_block_packs_state "${_packs_on:- -}")"
+    if [[ -s "$(cn_block_dir)/.new-full-alert" ]]; then
+        msg "${YELLOW}$(tprintf cn_block_full_alert "$(wc -l < "$(cn_block_dir)/.new-full-alert")")${NC}"
+    fi
+    msg "$(tr_msg cn_block_whitelist_explain)"
     msg "$(tr_msg cn_block_ss_weaker)"
+}
+
+cn_packs_menu() {
+    while true; do
+        clear
+        msg "${BOLD}${GREEN}$(tr_msg cn_block_packs_title)${NC}"
+        msg "$(tr_msg cn_block_packs_explain)"
+        local _i=1 _p
+        for _p in $ABOX_CN_PACKS; do
+            if cn_pack_enabled "$_p"; then
+                msg "${CYAN}$_i.${NC} $_p [on]"
+            else
+                msg "${CYAN}$_i.${NC} $_p [off]"
+            fi
+            _i=$((_i + 1))
+        done
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _choice
+        read -r -p "$(tr_msg select_prompt) [0-5]: " _choice || return 0
+        _choice=$(normalize_fa_ar_digits "${_choice:-}")
+        case "$_choice" in
+            1) cn_pack_toggle kaspersky || true ;;
+            2) cn_pack_toggle lenovo || true ;;
+            3) cn_pack_toggle hoyoverse || true ;;
+            4) cn_pack_toggle geetest || true ;;
+            5) cn_pack_toggle cnai || true ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
+        esac
+    done
 }
 
 cn_block_menu() {
@@ -509,32 +751,37 @@ cn_block_menu() {
         msg "${CYAN}1.${NC} $(tr_msg cn_block_enable_item)"
         msg "${CYAN}2.${NC} $(tr_msg cn_block_disable_item)"
         msg "${CYAN}3.${NC} $(tr_msg cn_block_refresh_item)"
+        msg "${CYAN}4.${NC} $(tr_msg cn_block_whitelist_toggle_item)"
+        msg "${CYAN}5.${NC} $(tr_msg cn_block_suggested_toggle_item)"
+        msg "${CYAN}6.${NC} $(tr_msg cn_block_packs_title)"
+        msg "${CYAN}7.${NC} $(tr_msg cn_block_hktwmo_toggle_item)"
         msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
         local _choice
-        read -r -p "$(tr_msg select_prompt) [0-3]: " _choice || return 0
+        read -r -p "$(tr_msg select_prompt) [0-7]: " _choice || return 0
         _choice=$(normalize_fa_ar_digits "${_choice:-}")
         case "$_choice" in
             1) cn_block_enable || true; pause_return ;;
             2) cn_block_disable || true; pause_return ;;
             3) cn_block_refresh && msg "${GREEN}$(tr_msg cn_block_enabled_done)${NC}" || msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"; pause_return ;;
+            4) cn_whitelist_toggle || true; pause_return ;;
+            5) cn_policy_toggle suggested_enabled >/dev/null || true; pause_return ;;
+            6) cn_packs_menu ;;
+            7) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
     done
 }
 
-# Deploy-time opt-in question (Chinese first, per product decision; other
-# UI languages get their translation). Default No. Non-interactive deploys
-# never prompt: the policy is only changed by an explicit answer, the
-# toolbox menu, or the parameterized CLI. An existing policy is kept.
+# Deploy-time opt-in question: only Chinese UIs are asked (default No);
+# every language can toggle it later in the toolbox. Non-interactive
+# deploys never prompt. An existing policy is kept.
 cn_block_deploy_prompt() {
+    case "${ABOX_LANG:-zh}" in zh|zh-tw) ;; *) return 0 ;; esac
     [[ -t 0 ]] || return 0
     [[ -f "$(cn_policy_file)" ]] && return 0
     msg "$(tr_msg cn_block_explain)"
     if confirm_yes_no "$(tr_msg cn_block_deploy_ask)"; then
-        # Record only: geo data may not be installed yet at wizard time.
-        # Builders derive artifacts before injecting (cn_sync_json_config),
-        # and cn-direct exclusion is checked again at preset time.
         if cn_direct_rule_present; then
             msg "${RED}$(tr_msg cn_block_conflict_cn_direct)${NC}"
             cn_policy_write false >/dev/null 2>&1 || true
@@ -557,6 +804,7 @@ cn_sync_xray_live_restart_if_changed() {
         restart_service_soft xray >/dev/null 2>&1 || return 1
     fi
 }
+
 
 # ================= routing editor v2 =================
 # .routing-state stays version 1 on disk (every existing reader checks
@@ -924,9 +1172,21 @@ core_rollback() {
     if ! core_candidate_precheck "$_core" "$_bin"; then
         msg "${RED}$(tr_msg core_rollback_precheck_fail)${NC}"; return 1
     fi
+    # Stage a copy first: install_binary_atomically retains the outgoing
+    # binary and prunes to two generations, which would delete the
+    # oldest generation -- possibly the very candidate being installed.
+    local _stage_dir _stage_bin
+    _stage_dir=$(mktemp -d) || return 1
+    _stage_bin="$_stage_dir/binary"
+    if ! install -m 755 -- "$_bin" "$_stage_bin" 2>/dev/null; then
+        rm -rf -- "$_stage_dir"; return 1
+    fi
     # install_binary_atomically retains the outgoing binary as a new
     # generation, so a rollback is itself reversible.
-    install_binary_atomically "$_bin" "$_path" || return 1
+    if ! install_binary_atomically "$_stage_bin" "$_path"; then
+        rm -rf -- "$_stage_dir"; return 1
+    fi
+    rm -rf -- "$_stage_dir"
     case "$_core" in
         xray) _srv=xray ;; sing-box) _srv=sing-box ;;
         hysteria) _srv=hysteria ;; shadowsocks) _srv=shadowsocks ;;
@@ -1028,10 +1288,36 @@ fusion_manifest_validate() {
             | length == 0)
         and ((.deploy.core // "xray") | IN("xray","singbox","hysteria"))
         and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP"))
+        and ((.deploy.cn_block // null) | IN(null,true,false))
+        and ((.deploy.ports // {}) | type == "object"
+             and ([.[] | select((type != "number") or (. != floor) or (. < 1) or (. > 65535))] | length == 0))
+        and ((.deploy.sni // "") | type == "string")
+        and ((.deploy.hy2_domain // "") | type == "string")
         and ((.policy.cn_block // null) | IN(null,true,false))
+        and ((.policy.whitelist_enabled // null) | IN(null,true,false))
+        and ((.deploy.whitelist_enabled // null) | IN(null,true,false))
+        and ((.policy.suggested_enabled // null) | IN(null,true,false))
+        and ((.policy.block_hktwmo // null) | IN(null,true,false))
+        and ((.policy.optional_packs // []) | type == "array"
+             and ([.[] | select(IN("kaspersky","lenovo","hoyoverse","geetest","cnai") | not)] | length == 0))
         and ((.policy.preset.warp // null) | IN(null,"streaming","cn-direct","global"))
-        and ((.policy.rules // []) | type == "array")
-        and ((.upgrade.cores // []) | type == "array")
+        and ((.policy.split_preset // null) == null
+             or ((.policy.split_preset | type == "object")
+                 and (.policy.split_preset.name | IN("ai","streaming","social"))
+                 and ((.policy.split_preset.outbound // "") | type == "string" and length > 0)))
+        and ((.policy.rules // []) | type == "array"
+             and ([.[] | select((type != "object")
+                 or ((.match // "") | type != "string" or length == 0)
+                 or ((.action // "") | type != "string" or (test("^[A-Za-z0-9._-]+$") | not))
+                 or (((.owner // "custom") | type != "string")
+                     or ((.owner // "custom") | test("^[A-Za-z0-9:_-]+$") | not)))] | length == 0))
+        and ((.upgrade.cores // []) | type == "array"
+             and ([.[] | select(IN("xray","singbox","sing-box","hysteria","shadowsocks","ssserver") | not)] | length == 0))
+        and ((.upgrade.rollback // null) | IN(null,"xray","singbox","sing-box","hysteria","shadowsocks","ssserver"))
+        and ((.upgrade.pin // {}) | type == "object"
+             and ([to_entries[] | select((.key | IN("xray","sing-box","singbox","hysteria","shadowsocks") | not)
+                 or ((.value | type) != "string")
+                 or ((.value | test("^(app/)?v?[0-9]+\\.[0-9]+\\.[0-9]+$")) | not))] | length == 0))
     ' "$_f" >/dev/null 2>&1 || return 2
     # Rule match tokens must pass the same typed validation as the editor.
     local _m
@@ -1061,7 +1347,9 @@ fusion_cli_plan() {
             if cn_block_enabled; then _cur=true; else _cur=false; fi
             _preset=$(jq -r '.policy.preset.warp // "-"' "$_f")
             _rules=$(jq -r '(.policy.rules // []) | length' "$_f")
-            _detail="cn_block: $_cur -> $_want; warp_preset=$_preset; rules_to_ensure=$_rules"
+            local _wl_want
+            _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
+            _detail="cn_block: $_cur -> $_want; whitelist_enabled=$_wl_want; warp_preset=$_preset; rules_to_ensure=$_rules"
             if [[ "$_preset" == 'cn-direct' && "$_want" == 'true' ]]; then
                 fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
                 return 3
@@ -1097,6 +1385,39 @@ fusion_cli_apply_policy() {
         cn_block_enable || _rc=4
     elif [[ "$_want" == 'false' ]] && cn_block_enabled; then
         cn_block_disable || _rc=4
+    fi
+    local _wl_want
+    _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
+    if [[ "$_wl_want" != 'keep' ]]; then
+        local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
+        if [[ "$_wl_want" != "$_wl_cur" ]]; then
+            cn_whitelist_toggle || _rc=4
+        fi
+    fi
+    local _field _want_f _cur_f
+    for _field in suggested_enabled block_hktwmo; do
+        _want_f=$(jq -r --arg k "$_field" 'if .policy[$k] == null then "keep" else (.policy[$k] | tostring) end' "$_f")
+        if [[ "$_want_f" != 'keep' ]]; then
+            _cur_f=false
+            if [[ "$_field" == 'suggested_enabled' ]]; then
+                cn_suggested_enabled && _cur_f=true
+            else
+                cn_block_hktwmo_enabled && _cur_f=true
+            fi
+            if [[ "$_want_f" != "$_cur_f" ]]; then
+                cn_policy_toggle "$_field" >/dev/null || _rc=4
+            fi
+        fi
+    done
+    if jq -e '.policy.optional_packs != null' "$_f" >/dev/null 2>&1; then
+        local _pack
+        for _pack in $ABOX_CN_PACKS; do
+            if jq -e --arg p "$_pack" '.policy.optional_packs | index($p) != null' "$_f" >/dev/null 2>&1; then
+                cn_pack_enabled "$_pack" || cn_pack_toggle "$_pack" || _rc=4
+            else
+                cn_pack_enabled "$_pack" && { cn_pack_toggle "$_pack" || _rc=4; }
+            fi
+        done
     fi
     local _preset
     _preset=$(jq -r '.policy.preset.warp // empty' "$_f")
@@ -1163,17 +1484,35 @@ fusion_cli_apply_deploy() {
     load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" >/dev/null 2>&1 || true
     # Idempotent no-op: same stack already deployed and policy already set.
     local _core_norm="$_core"; [[ "$_core_norm" == 'singbox' ]] && _core_norm='singbox'
+    local _wl
+    _wl=$(jq -r 'if .deploy.whitelist_enabled == null then "" else (.deploy.whitelist_enabled | tostring) end' "$_f")
     if [[ "${CORE:-}" == "$_core_norm" && "${MODE:-}" == "$_mode" \
           && "${ABOX_MANIFEST_FORCE:-0}" != '1' ]]; then
-        if [[ "$_cn" == 'keep' ]] \
-           || { [[ "$_cn" == 'true' ]] && cn_block_enabled; } \
-           || { [[ "$_cn" == 'false' ]] && ! cn_block_enabled; }; then
-            fusion_cli_emit 0 apply "already deployed $_core/$_mode; no-op"
-            return 0
+        # Same stack: converge policy only, never redeploy for a toggle.
+        local _prc=0
+        if [[ "$_cn" == 'true' ]] && ! cn_block_enabled; then
+            cn_block_enable || _prc=4
+        elif [[ "$_cn" == 'false' ]] && cn_block_enabled; then
+            cn_block_disable || _prc=4
         fi
+        if [[ -n "$_wl" ]]; then
+            local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
+            if [[ "$_wl" != "$_wl_cur" ]]; then
+                cn_whitelist_toggle || _prc=4
+            fi
+        fi
+        if (( _prc != 0 )); then
+            fusion_cli_emit 4 apply 'policy converge failed'
+            return 4
+        fi
+        fusion_cli_emit 0 apply "already deployed $_core/$_mode; policy converged"
+        return 0
     fi
     if [[ "$_cn" != 'keep' ]]; then
-        cn_policy_write "$_cn" || { fusion_cli_emit 4 apply 'policy write failed'; return 4; }
+        cn_policy_write "$_cn" "$_wl" || { fusion_cli_emit 4 apply 'policy write failed'; return 4; }
+    elif [[ -n "$_wl" ]]; then
+        local _cur_on=false; cn_block_enabled && _cur_on=true
+        cn_policy_write "$_cur_on" "$_wl" || { fusion_cli_emit 4 apply 'policy write failed'; return 4; }
     fi
     # Answers file for the wizard prompts (no secrets in it).
     local _answers
@@ -1456,12 +1795,12 @@ _TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова об
 _TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
 _TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
 _TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
-_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新这几个必要域名已放行，不受影响。默认关闭，关掉后配置原样恢复。'
-_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. A few essential domains (connectivity checks, push, system updates) are let through and keep working. Off by default; turning it off restores your configs exactly.'
-_TR_MSG['ru:cn_block_explain']='Функция: когда приложение на мобильном телефоне или компьютере тайно отправляет информацию (о местоположении, устройстве, объеме трафика) на серверы в материковом Китае, соединение с ними блокируется непосредственно на стороне сервера. Недостаток: сайты и приложения материкового Китая, проходящие через этот узел, не будут открываться. Необходимые домены для проверки подключения, push-уведомлений и обновлений системы уже разрешены и не затронуты. По умолчанию функция отключена; после отключения настройки восстанавливаются в исходное состояние.'
-_TR_MSG['fa:cn_block_explain']='عملکرد: وقتی یک برنامه روی تلفن همراه یا کامپیوتر به‌طور مخفیانه اطلاعاتی (موقعیت مکانی، جزئیات دستگاه، میزان مصرف داده) را به سرورهای سرزمین اصلی چین ارسال می‌کند، این قابلیت اتصال را مستقیماً در سمت سرور مسدود می‌کند و از برقراری ارتباط جلوگیری می‌کند.   نقطه‌ضعف: وب‌سایت‌ها و برنامه‌های مستقر در سرزمین اصلی چین از طریق این گره قابل دسترسی نیستند.   دامنه‌های ضروری مانند بررسی‌های اتصال، اعلان‌های پوش و به‌روزرسانی‌های سیستم در لیست سفید قرار گرفته‌اند و بدون تأثیر باقی می‌مانند.   این قابلیت به‌صورت پیش‌فرض غیرفعال است؛ پس از غیرفعال‌سازی، پیکربندی به وضعیت اولیه خود بازمی‌گردد.'
-_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新這幾個必要域名已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
-_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやパソコン上のアプリが、中国本土のサーバーへこっそりと情報（位置情報、端末情報、データ使用量）を送信しようとした際、サーバー側で直接遮断し、接続を許可しません。代償：このノードを経由すると、中国本土のウェブサイトやアプリにアクセスできなくなります。接続性チェック、プッシュ通知、システムアップデートに必要なドメインについては既に許可されており、影響を受けません。デフォルトでは無効になっており、無効にしても設定は元の状態に戻ります。'
+_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 92 个必要域名（必需 41 + 建议 51）已放行，不受影响。默认关闭，关掉后配置原样恢复。'
+_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 92 essential domains (41 essential + 51 suggested: connectivity checks, push, system updates, certificate validation) are let through and keep working. Off by default; turning it off restores your configs exactly.'
+_TR_MSG['ru:cn_block_explain']='Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена: веб-сайты и приложения с материка не будут открываться через этот узел. 92 важных домена (41 обязательный + 51 рекомендуемый: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
+_TR_MSG['fa:cn_block_explain']='کار آن چیست: وقتی یک برنامه روی تلفن یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (موقعیت، دستگاه، نحوه استفاده) را به یک سرور در سرزمین اصلی گزارش می‌کند، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۹۲ دامنه ضروری (۴۱ ضروری + ۵۱ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) اجازه عبور دارند و به کار خود ادامه می‌دهند. به‌صورت پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازمی‌گرداند.'
+_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 92 個必要域名（必需 41 + 建議 51）已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
+_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやコンピューター上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、92の必須ドメイン（必須41件＋推奨51件：接続確認、プッシュ通知、システムアップデート、証明書検証など）は通過が許可され、引き続き正常に動作します。デフォルトでは無効になっており、無効化しても設定は完全に復元されます。'
 _TR_MSG['zh:routing_editor_explain']='把某类网站指定走哪条路：直连、WARP、落地机，或直接拦掉。预设只动自己加的规则，你手加的不会被清掉；保存前能预览冲突和没覆盖到的协议。'
 _TR_MSG['en:routing_editor_explain']='Send a kind of website down a chosen path: direct, WARP, a landing server, or block it outright. Presets only touch the rules they added; rules you added by hand are never wiped. Before saving you can preview conflicts and which protocols are not covered.'
 _TR_MSG['ru:routing_editor_explain']='Укажите, каким путем должны проходить запросы к определенному типу сайтов: прямое соединение, WARP, промежуточный сервер или полный блокировка. По умолчанию применяются только добавленные вами правила, а добавленные вручную не будут удалены; перед сохранением можно просмотреть конфликты и протоколы, на которые не распространяются правила.'
@@ -1476,6 +1815,108 @@ _TR_MSG['zh-tw:core_rollback_explain']='升級後不好用時，一鍵退回上�
 _TR_MSG['ja:core_rollback_explain']='アップデート後に正常に動作しない場合は、ワンクリックで前のバージョンに戻せます（端末には2世代分のバージョンが保存されており、インターネット接続は不要です）。戻した後はそのバージョンが固定され、自動的に元のバージョンに更新されることはありません。アップデートを再開したい場合は、バージョンの固定を解除してください。'
 _TR_MSG['zh:cn_block_ss_weaker']='注意 Shadowsocks-2022 弱一档：放行名单在这个协议上做不到，推送、更新等域名走它时也可能被拦；其他协议不受影响。'
 _TR_MSG['en:cn_block_ss_weaker']='Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Other protocols are unaffected.'
+_TR_MSG['zh:cn_block_whitelist_toggle_item']='开关预置白名单（测速/推送/更新域名放行）'
+_TR_MSG['en:cn_block_whitelist_toggle_item']='Toggle the preset whitelist (connectivity/push/update domains let through)'
+_TR_MSG['zh-tw:cn_block_whitelist_toggle_item']='開關預置白名單（測速/推送/更新域名放行）'
+_TR_MSG['zh:cn_block_whitelist_state_on']='预置白名单：开（必需 41 个域名放行）'
+_TR_MSG['en:cn_block_whitelist_state_on']='Preset whitelist: on (41 essential domains let through)'
+_TR_MSG['zh-tw:cn_block_whitelist_state_on']='預置白名單：開（必需 41 個域名放行）'
+_TR_MSG['zh:cn_block_whitelist_state_off']='预置白名单：关（极致全拦）'
+_TR_MSG['en:cn_block_whitelist_state_off']='Preset whitelist: off (strict block-everything)'
+_TR_MSG['zh-tw:cn_block_whitelist_state_off']='預置白名單：關（極致全攔）'
+_TR_MSG['zh:cn_block_whitelist_explain']='取舍：开预置白名单，日常不断网，但放行的域名仍可能连到大陆 IP；关掉它就是极致全拦，连测速、推送、系统更新的域名也拦，可能出现测速失败、推送延迟、系统更新异常。'
+_TR_MSG['en:cn_block_whitelist_explain']='Trade-off: with the preset whitelist on, daily use keeps working, but the let-through domains may still reach mainland IPs. Turning it off blocks everything, including connectivity-check, push and system-update domains, which can cause failed connectivity checks, delayed push and broken system updates.'
+_TR_MSG['zh-tw:cn_block_whitelist_explain']='取捨：開預置白名單，日常不斷網，但放行的域名仍可能連到大陸 IP；關掉它就是極致全攔，連測速、推送、系統更新的域名也攔，可能出現測速失敗、推送延遲、系統更新異常。'
+_TR_MSG['zh:cn_block_whitelist_on_done']='预置白名单已开启。'
+_TR_MSG['en:cn_block_whitelist_on_done']='Preset whitelist enabled.'
+_TR_MSG['zh-tw:cn_block_whitelist_on_done']='預置白名單已開啟。'
+_TR_MSG['zh:cn_block_whitelist_off_done']='预置白名单已关闭：极致全拦，测速/推送/系统更新可能异常。'
+_TR_MSG['en:cn_block_whitelist_off_done']='Preset whitelist disabled: strict block-everything; connectivity checks, push and system updates may misbehave.'
+_TR_MSG['zh-tw:cn_block_whitelist_off_done']='預置白名單已關閉：極致全攔，測速/推送/系統更新可能異常。'
+_TR_MSG['ru:cn_block_whitelist_toggle_item']='Включить/выключить белый список предустановок (допускать доступ к доменам подключения, push-уведомлений и обновлений)'
+_TR_MSG['ru:cn_block_whitelist_state_on']='Предварительно настроенный белый список: включен (доступ разрешен для 41 важных домена)'
+_TR_MSG['ru:cn_block_whitelist_state_off']='Предустановленный белый список: выключен (строгий режим — все блокируется)'
+_TR_MSG['ru:cn_block_whitelist_explain']='Компромисс: при включенном предустановленном белом списке ежедневные функции продолжают работать, но домены, пропускаемые через него, по-прежнему могут обращаться к IP-адресам на материке. Отключение белого списка блокирует всё, включая домены для проверки подключения, push-уведомлений и обновлений системы, что может привести к сбоям при проверке подключения, задержкам push-уведомлений и сбоям при обновлении системы.'
+_TR_MSG['ru:cn_block_whitelist_on_done']='Включен предварительно настроенный белый список.'
+_TR_MSG['ru:cn_block_whitelist_off_done']='Предустановленный белый список отключен: действует режим строгой блокировки всего; проверки подключения, push-уведомления и системные обновления могут работать некорректно.'
+_TR_MSG['fa:cn_block_whitelist_toggle_item']='فهرست سفید پیش‌تنظیم را فعال/غیرفعال کنید (دامنه‌های اتصال/پوش/به‌روزرسانی مجاز)'
+_TR_MSG['fa:cn_block_whitelist_state_on']='فهرست سفید پیش‌فرض: روشن (۴۱ دامنهٔ ضروری مجاز هستند)'
+_TR_MSG['fa:cn_block_whitelist_state_off']='فهرست سفید پیش‌تنظیم: خاموش (مسدودسازی سخت‌گیرانه همه چیز)'
+_TR_MSG['fa:cn_block_whitelist_explain']='تعادل: با فعال بودن لیست سفید پیش‌تنظیم، استفاده روزانه همچنان کار می‌کند، اما دامنه‌های مجاز ممکن است همچنان به IPهای سرزمین اصلی برسند. غیرفعال کردن آن همه چیز را مسدود می‌کند، از جمله دامنه‌های بررسی اتصال، پوش و به‌روزرسانی سیستم، که می‌تواند منجر به شکست بررسی‌های اتصال، تأخیر در پوش و خرابی به‌روزرسانی‌های سیستم شود.'
+_TR_MSG['fa:cn_block_whitelist_on_done']='فهرست سفید پیش‌تنظیم فعال است.'
+_TR_MSG['fa:cn_block_whitelist_off_done']='فهرست سفید پیش‌تنظیم غیرفعال است: مسدودسازی سخت‌گیرانه همه چیز؛ بررسی‌های اتصال، پوش و به‌روزرسانی‌های سیستم ممکن است دچار اختلال شوند.'
+_TR_MSG['ja:cn_block_whitelist_toggle_item']='プリセットのホワイトリストを切り替える（connectivity/push/update ドメインを通過させる）'
+_TR_MSG['ja:cn_block_whitelist_state_on']='ホワイトリストの事前設定：有効（41の必須ドメインを通過させる）'
+_TR_MSG['ja:cn_block_whitelist_state_off']='事前設定されたホワイトリスト：オフ（すべてを厳格にブロック）'
+_TR_MSG['ja:cn_block_whitelist_explain']='トレードオフ：プリセットのホワイトリストを有効にしている場合、日常的な利用には支障がありませんが、許可されたドメインからの通信が依然として中国本土のIPアドレスに到達する可能性があります。これを無効にすると、接続確認、プッシュ通知、システム更新用のドメインを含め、すべての通信がブロックされます。その結果、接続確認の失敗、プッシュ通知の遅延、システム更新の不具合が発生する可能性があります。'
+_TR_MSG['ja:cn_block_whitelist_on_done']='ホワイトリストの事前設定が有効になっています。'
+_TR_MSG['ja:cn_block_whitelist_off_done']='プリセットのホワイトリストが無効化されています：厳格な「すべてブロック」モードです。接続チェック、プッシュ通知、システムアップデートが正常に動作しない可能性があります。'
+_TR_MSG['zh:cn_block_suggested_toggle_item']='开关建议白名单（商店/地图/天气等常用域名放行）'
+_TR_MSG['en:cn_block_suggested_toggle_item']='Toggle the suggested whitelist (store/maps/weather and other common domains let through)'
+_TR_MSG['zh-tw:cn_block_suggested_toggle_item']='開關建議白名單（商店/地圖/天氣等常用域名放行）'
+_TR_MSG['zh:cn_block_suggested_state_on']='建议白名单：开（51 个常用域名放行）'
+_TR_MSG['en:cn_block_suggested_state_on']='Suggested whitelist: on (51 common domains let through)'
+_TR_MSG['zh-tw:cn_block_suggested_state_on']='建議白名單：開（51 個常用域名放行）'
+_TR_MSG['zh:cn_block_suggested_state_off']='建议白名单：关'
+_TR_MSG['en:cn_block_suggested_state_off']='Suggested whitelist: off'
+_TR_MSG['zh-tw:cn_block_suggested_state_off']='建議白名單：關'
+_TR_MSG['zh:cn_block_hktwmo_toggle_item']='开关同时屏蔽香港/台湾/澳门（默认不拦）'
+_TR_MSG['en:cn_block_hktwmo_toggle_item']='Toggle also blocking Hong Kong / Taiwan / Macau (not blocked by default)'
+_TR_MSG['zh-tw:cn_block_hktwmo_toggle_item']='開關同時屏蔽香港/台灣/澳門（預設不攔）'
+_TR_MSG['zh:cn_block_hktwmo_state_on']='港澳台：同时屏蔽'
+_TR_MSG['en:cn_block_hktwmo_state_on']='Hong Kong/Taiwan/Macau: also blocked'
+_TR_MSG['zh-tw:cn_block_hktwmo_state_on']='港澳台：同時屏蔽'
+_TR_MSG['zh:cn_block_hktwmo_state_off']='港澳台：不屏蔽（默认）'
+_TR_MSG['en:cn_block_hktwmo_state_off']='Hong Kong/Taiwan/Macau: not blocked (default)'
+_TR_MSG['zh-tw:cn_block_hktwmo_state_off']='港澳台：不屏蔽（預設）'
+_TR_MSG['zh:cn_block_packs_title']='可选白名单包（默认关）'
+_TR_MSG['en:cn_block_packs_title']='Optional whitelist packs (off by default)'
+_TR_MSG['zh-tw:cn_block_packs_title']='可選白名單包（預設關）'
+_TR_MSG['zh:cn_block_packs_explain']='按需开启：Kaspersky 更新、Lenovo、米哈游游戏、极验验证码、大陆 AI。开启后这些域名可达大陆 IP。'
+_TR_MSG['en:cn_block_packs_explain']='Enable as needed: Kaspersky updates, Lenovo, HoYoverse games, Geetest captcha, mainland AI. Enabled pack domains may reach mainland IPs.'
+_TR_MSG['zh-tw:cn_block_packs_explain']='按需開啟：Kaspersky 更新、Lenovo、米哈遊遊戲、極驗驗證碼、大陸 AI。開啟後這些域名可達大陸 IP。'
+_TR_MSG['zh:cn_block_packs_state']='可选包已开：%s'
+_TR_MSG['en:cn_block_packs_state']='Optional packs on:%s'
+_TR_MSG['zh-tw:cn_block_packs_state']='可選包已開：%s'
+_TR_MSG['zh:cn_block_full_alert']='提醒：大陆名单本周新增 %s 个精确域名，请复核白名单是否需要增补。'
+_TR_MSG['en:cn_block_full_alert']='Note: the mainland list gained %s new exact domains this week; please review whether the whitelist needs additions.'
+_TR_MSG['zh-tw:cn_block_full_alert']='提醒：大陸名單本週新增 %s 個精確域名，請複核白名單是否需要增補。'
+_TR_MSG['ru:cn_block_suggested_toggle_item']='Включить/выключить предложенный белый список (допускается доступ к магазинам, картам, сайтам о погоде и другим распространенным доменам)'
+_TR_MSG['ru:cn_block_suggested_state_on']='Рекомендуемый белый список: включен (доступ разрешен для 51 распространённого домена)'
+_TR_MSG['ru:cn_block_suggested_state_off']='Рекомендуемый белый список: отключен'
+_TR_MSG['ru:cn_block_hktwmo_toggle_item']='Включить также блокировку Гонконга / Тайваня / Макао (по умолчанию не заблокировано)'
+_TR_MSG['ru:cn_block_hktwmo_state_on']='Гонконг/Тайвань/Макао: также заблокировано'
+_TR_MSG['ru:cn_block_hktwmo_state_off']='Гонконг/Тайвань/Макао: не заблокировано (по умолчанию)'
+_TR_MSG['ru:cn_block_packs_title']='Дополнительные пакеты белых списков (по умолчанию отключены)'
+_TR_MSG['ru:cn_block_packs_explain']='Включите по необходимости: обновления «Касперского», Lenovo, игры HoYoverse, капчу Geetest, искусственный интеллект материкового Китая. Домены из включенного пакета могут обращаться к IP-адресам материкового Китая.'
+_TR_MSG['ru:cn_block_packs_state']='Дополнительные пакеты: %s'
+_TR_MSG['ru:cn_block_full_alert']='Примечание: на этой неделе в список континентальных доменов было добавлено %s новых точных доменов; пожалуйста, проверьте, не требуется ли пополнить белый список.'
+_TR_MSG['fa:cn_block_suggested_toggle_item']='فهرست سفید پیشنهادی را فعال/غیرفعال کنید (فهرست دامنه‌های رایجی مانند فروشگاه/نقشه‌ها/هوا و غیره که مجاز هستند)'
+_TR_MSG['fa:cn_block_suggested_state_on']='فهرست سفید پیشنهادی: روشن (۵۱ دامنهٔ عمومی مجاز)'
+_TR_MSG['fa:cn_block_suggested_state_off']='فهرست سفید پیشنهادی: خاموش'
+_TR_MSG['fa:cn_block_hktwmo_toggle_item']='مسدود کردن هنگ‌کنگ/تایوان/ماکائو را نیز فعال/غیرفعال کنید (به طور پیش‌فرض مسدود نیست)'
+_TR_MSG['fa:cn_block_hktwmo_state_on']='هنگ‌کنگ/تایوان/ماکائو: همچنین مسدود شده'
+_TR_MSG['fa:cn_block_hktwmo_state_off']='هنگ‌کنگ/تایوان/ماکائو: مسدود نشده (پیش‌فرض)'
+_TR_MSG['fa:cn_block_packs_title']='پک‌های فهرست سفید اختیاری (به‌طور پیش‌فرض غیرفعال)'
+_TR_MSG['fa:cn_block_packs_explain']='در صورت نیاز فعال کنید: به‌روزرسانی‌های کسپرسکی، لنوو، بازی‌های HoYoverse، کپچای Geetest، هوش مصنوعی سرزمین اصلی. دامنه‌های بسته فعال‌شده ممکن است به آی‌پی‌های سرزمین اصلی دسترسی پیدا کنند.'
+_TR_MSG['fa:cn_block_packs_state']='پک‌های اختیاری فعال: %s'
+_TR_MSG['fa:cn_block_full_alert']='توجه: فهرست سرزمین اصلی این هفته %s دامنهٔ دقیق جدید کسب کرد؛ لطفاً بررسی کنید که آیا فهرست سفید نیاز به افزودن دارد.'
+_TR_MSG['ja:cn_block_suggested_toggle_item']='推奨されるホワイトリストを有効／無効に切り替える（store、maps、weather などの一般的なドメインは通過させる）'
+_TR_MSG['ja:cn_block_suggested_state_on']='推奨ホワイトリスト：有効（51の一般的なドメインを通過させる）'
+_TR_MSG['ja:cn_block_suggested_state_off']='推奨されるホワイトリスト設定：オフ'
+_TR_MSG['ja:cn_block_hktwmo_toggle_item']='香港・台湾・マカオもブロックするように切り替える（デフォルトではブロックされていません）'
+_TR_MSG['ja:cn_block_hktwmo_state_on']='香港・台湾・マカオ：こちらもアクセスが制限されています'
+_TR_MSG['ja:cn_block_hktwmo_state_off']='香港／台湾／マカオ：ブロックなし（デフォルト）'
+_TR_MSG['ja:cn_block_packs_title']='オプションのホワイトリストパック（デフォルトでは無効）'
+_TR_MSG['ja:cn_block_packs_explain']='必要に応じて有効にしてください：カスペルスキーのアップデート、レノボ、HoYoverseのゲーム、Geetestのキャプチャ、中国本土のAI。有効化されたパックのドメインは、中国本土のIPアドレスにアクセスする場合があります。'
+_TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
+_TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
+_TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
+_TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'
+_TR_MSG['zh-tw:cn_block_unmanaged_acl']='偵測到 Hysteria 2 或 Shadowsocks-2022 設定裡已有手工 ACL，未開啟大陸黑名單，以免覆蓋你的規則；請先移除手工 ACL 再開啟。'
+_TR_MSG['ru:cn_block_unmanaged_acl']='В конфигурации Hysteria 2 или Shadowsocks-2022 уже присутствует ACL, введенный вручную, поэтому черный список для материкового Китая не был включен, чтобы избежать перезаписи ваших правил. Сначала удалите введенный вручную ACL, а затем включите его.'
+_TR_MSG['fa:cn_block_unmanaged_acl']='یک ACL دستی در پیکربندی Hysteria 2 یا Shadowsocks-2022 از قبل وجود دارد، بنابراین لیست سیاه سرزمین اصلی برای جلوگیری از بازنویسی قوانین شما فعال نشده است. ابتدا ACL دستی را حذف کرده، سپس آن را فعال کنید.'
+_TR_MSG['ja:cn_block_unmanaged_acl']='Hysteria 2 または Shadowsocks-2022 の設定ファイルには、すでに手動で記述された ACL が存在するため、ユーザーのルールを上書きしないよう、中国本土のブラックリストは有効化されていませんでした。まず手動で記述された ACL を削除してから、有効にしてください。'
 _TR_MSG['ru:cn_block_ss_weaker']='Обратите внимание: Shadowsocks-2022 имеет более низкий уровень безопасности: в этом протоколе невозможно создать список разрешенных адресов, и домены, используемые для push-уведомлений, обновлений и т. п., также могут быть заблокированы; другие протоколы не затронуты.'
 _TR_MSG['fa:cn_block_ss_weaker']='لطفاً توجه داشته باشید که Shadowsocks-2022 یک سطح امنیت کمتری دارد: لیست‌های سفید با این پروتکل قابل پیاده‌سازی نیستند و دامنه‌های مورد استفاده برای اعلان‌های پوش، به‌روزرسانی‌ها و اهداف مشابه نیز ممکن است هنگام استفاده از آن مسدود شوند؛ سایر پروتکل‌ها تحت تأثیر قرار نمی‌گیرند.'
 _TR_MSG['zh-tw:cn_block_ss_weaker']='注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。'

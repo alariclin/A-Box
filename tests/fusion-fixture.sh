@@ -370,9 +370,9 @@ done
 
 # whitelist: 27 exact domains, present in every core segment form
 _n=$(printf '%s' "$ABOX_CN_WHITELIST" | wc -w)
-[[ "$_n" == '92' ]] && ok whitelist-92 || bad "whitelist-92 n=$_n"
+[[ "$_n" == '111' ]] && ok whitelist-111 || bad "whitelist-111 n=$_n"
 _n=$(printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" | wc -w)
-[[ "$_n" == '41' ]] && ok whitelist-essential-41 || bad "whitelist-essential-41 n=$_n"
+[[ "$_n" == '60' ]] && ok whitelist-essential-60 || bad "whitelist-essential-60 n=$_n"
 _n=$(printf '%s' "$ABOX_CN_WHITELIST_SUGGESTED" | wc -w)
 [[ "$_n" == '51' ]] && ok whitelist-suggested-51 || bad "whitelist-suggested-51 n=$_n"
 for _d in bag.itunes.apple.com ocsp.apple.com safebrowsing.googleapis.com recaptcha.net officecdn.microsoft.com; do
@@ -438,6 +438,24 @@ cn_policy_toggle suggested_enabled >/dev/null
 printf '%s' '{"version":1,"policy":{"optional_packs":["bogus"]}}' > "$WORK/bad-pack.json"
 fusion_manifest_validate "$WORK/bad-pack.json" && bad manifest-pack-type || ok manifest-pack-type
 cn_policy_write false
+
+# APNIC merge pipeline (default off): fake delegated file, merged artifacts
+cn_ip_merge_enabled && bad ip-merge-default-off || ok ip-merge-default-off
+cat > "$WORK/apnic.txt" <<'EOF'
+2.3|apnic|20261210|100|20261210|20261210|+0000
+apnic|CN|ipv4|59.192.0.0|4194304|20200101|allocated
+apnic|CN|ipv6|2400:3200::|32|20200101|allocated
+apnic|HK|ipv4|1.32.205.0|256|20200101|allocated
+EOF
+cn_policy_set_bool ip_merge_apnic true
+ABOX_APNIC_FILE="$WORK/apnic.txt" cn_derive_artifacts >/dev/null 2>&1 \
+  && [[ -f "$ABOX_CN_BLOCK_DIR/geoip-merged.dat" && -f "$ABOX_CN_BLOCK_DIR/ip-merge-stats.json" ]] \
+  && ok ip-merge-artifacts || bad ip-merge-artifacts
+grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && ok ip-merge-ss-acl || bad ip-merge-ss-acl
+grep -q '^1.32.205.0/24' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-no-hk || ok ip-merge-no-hk
+cn_policy_set_bool ip_merge_apnic false
+cn_derive_artifacts >/dev/null 2>&1
+grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-off-restores || ok ip-merge-off-restores
 
 echo "FAIL=$FAIL"
 exit $FAIL

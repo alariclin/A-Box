@@ -100186,7 +100186,7 @@ cn_geo_dir() { printf '%s' "${ABOX_FUSION_GEO_DIR:-/usr/local/share/xray}"; }
 # telemetry, mainland-DNS or akadns exemptions. These exempt only the CN
 # gate, never the private-range or bittorrent guards. Turning the preset
 # whitelist off is strict block-everything (no exemptions at all).
-ABOX_CN_WHITELIST_ESSENTIAL='www.gstatic.com connectivitycheck.gstatic.com captive.apple.com fonts.googleapis.com fonts.gstatic.com ssl.gstatic.com dl.google.com update.googleapis.com safebrowsing.googleapis.com recaptcha.net www.recaptcha.net ocsp.pki.goog crl.pki.goog www.apple.com configuration.apple.com mesu.apple.com swscan.apple.com swdist.apple.com swcdn.apple.com oscdn.apple.com updates.cdn-apple.com updates-http.cdn-apple.com appldnld.apple.com bag.itunes.apple.com itunes.apple.com appleid.cdn-apple.com certs.apple.com valid.apple.com ocsp.apple.com ocsp2.apple.com crl.apple.com push.apple.com www.icloud.com ctldl.windowsupdate.com download.windowsupdate.com dl.delivery.mp.microsoft.com officecdn.microsoft.com storeedgefd.dsx.mp.microsoft.com download.microsoft.com ocsp.globalsign.com crl.globalsign.com'
+ABOX_CN_WHITELIST_ESSENTIAL='www.gstatic.com connectivitycheck.gstatic.com captive.apple.com fonts.googleapis.com fonts.gstatic.com ssl.gstatic.com dl.google.com update.googleapis.com safebrowsing.googleapis.com recaptcha.net www.recaptcha.net ocsp.pki.goog crl.pki.goog www.apple.com configuration.apple.com mesu.apple.com swscan.apple.com swdist.apple.com swcdn.apple.com oscdn.apple.com updates.cdn-apple.com updates-http.cdn-apple.com appldnld.apple.com bag.itunes.apple.com itunes.apple.com appleid.cdn-apple.com certs.apple.com valid.apple.com ocsp.apple.com ocsp2.apple.com crl.apple.com push.apple.com www.icloud.com ctldl.windowsupdate.com download.windowsupdate.com dl.delivery.mp.microsoft.com officecdn.microsoft.com storeedgefd.dsx.mp.microsoft.com download.microsoft.com ocsp.globalsign.com crl.globalsign.com clientservices.googleapis.com safebrowsing-cache.google.com dl.l.google.com c.android.clients.google.com checkin.gstatic.com swcatalog.apple.com init.ess.apple.com init.gc.apple.com configuration.ls.apple.com b.c2r.ts.cdn.office.net f.c2r.ts.cdn.office.net www.msftconnecttest.com www.msftncsi.com appleid.apple.com gsa.apple.com idmsa.apple.com gdmf.apple.com apps.apple.com mtalk.google.com'
 ABOX_CN_WHITELIST_SUGGESTED='is1-ssl.mzstatic.com is2-ssl.mzstatic.com is3-ssl.mzstatic.com is4-ssl.mzstatic.com is5-ssl.mzstatic.com s.mzstatic.com a1.mzstatic.com a2.mzstatic.com a3.mzstatic.com a4.mzstatic.com a5.mzstatic.com amp-api.apps.apple.com amp-api.music.apple.com music.apple.com podcasts.apple.com play.itunes.apple.com app-site-association.cdn-apple.com smp-device-content.apple.com sylvan.apple.com support.apple.com store.apple.com maps.apple.com cdn.apple-mapkit.com cdn1.apple-mapkit.com cdn2.apple-mapkit.com cdn3.apple-mapkit.com cdn4.apple-mapkit.com weatherkit.apple.com weather-data.apple.com guzzoni.apple.com seed.siri.apple.com redirector.gvt1.com redirector.c.play.google.com redirector.c.mail.google.com redirector.c.chat.google.com vscode.download.prss.microsoft.com download.visualstudio.microsoft.com statics.teams.cdn.office.net shell.cdn.office.net drivers.amd.com cn.download.nvidia.com th.bing.com r.bing.com update.crashlytics.com firebase-settings.crashlytics.com cn.widevine.com alibaba.cdn.steampipe.steamcontent.com ccmdls.adobe.com developer.microsoft.com download.developer.apple.com devimages-cdn.apple.com'
 ABOX_CN_WHITELIST="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED"
 ABOX_CN_PRIVATE_CIDRS='127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 ::1/128 fc00::/7 fe80::/10'
@@ -100225,6 +100225,9 @@ cn_policy_bool() { # $1=field $2=default(true|false)
 cn_whitelist_enabled() { cn_policy_bool whitelist_enabled true; }
 cn_suggested_enabled() { cn_policy_bool suggested_enabled true; }
 cn_block_hktwmo_enabled() { cn_policy_bool block_hktwmo false; }
+# IP source: Loyalsoldier only (default) or Loyalsoldier + APNIC-CN
+# registered ranges merged (structure ready; default pending decision).
+cn_ip_merge_enabled() { cn_policy_bool ip_merge_apnic false; }
 cn_pack_enabled() {
     local _f; _f=$(cn_policy_file)
     [[ -f "$_f" && ! -L "$_f" ]] || return 1
@@ -100448,13 +100451,36 @@ cn_derive_artifacts() {
     local _geo _dir _stage _old
     _geo=$(cn_geo_dir); _dir=$(cn_block_dir)
     [[ -f "$_geo/geosite.dat" && -f "$_geo/geoip.dat" ]] || return 1
+    # Merge off: restore the official dat first, or the merged CN set
+    # would feed back into this derivation as if it were Loyalsoldier's.
+    if ! cn_ip_merge_enabled && [[ -f "$_dir/geoip-official.dat" && -f "$_dir/geoip-merged.dat" ]] \
+       && cmp -s -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null; then
+        cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
+    fi
     command -v python3 >/dev/null 2>&1 || return 1
     install -d -m 755 -- "$(dirname -- "$_dir")" || return 1
     _stage=$(mktemp -d "$(dirname -- "$_dir")/.cn-block-stage.XXXXXX") || return 1
+    local _apnic=''
+    if cn_ip_merge_enabled; then
+        _apnic="${ABOX_APNIC_FILE:-$_stage/apnic-delegated.txt}"
+        if [[ -z "${ABOX_APNIC_FILE:-}" ]]; then
+            if ! curl -fsSL --max-time 60 -o "$_apnic" \
+                    'https://ftp.apnic.net/stats/apnic/delegated-apnic-latest' 2>/dev/null \
+               || [[ ! -s "$_apnic" ]]; then
+                # Fall back to the cached copy from the last good derive.
+                if [[ -s "$_dir/apnic-delegated.txt" ]]; then
+                    cp -- "$_dir/apnic-delegated.txt" "$_apnic" || { rm -rf -- "$_stage"; return 1; }
+                else
+                    rm -rf -- "$_stage"; return 1
+                fi
+            fi
+        fi
+        [[ -s "$_apnic" ]] || { rm -rf -- "$_stage"; return 1; }
+    fi
     if ! python3 -I - "$_geo/geosite.dat" "$_geo/geoip.dat" "$_stage" \
-            "$ABOX_CN_PRIVATE_CIDRS" <<'PY_CN_DERIVE'
+            "$ABOX_CN_PRIVATE_CIDRS" "$_apnic" <<'PY_CN_DERIVE'
 import ipaddress, json, os, re, sys
-geosite_path, geoip_path, stage, private = sys.argv[1:5]
+geosite_path, geoip_path, stage, private, apnic_path = sys.argv[1:6]
 
 def varint(buf, pos):
     result = shift = 0
@@ -100538,6 +100564,73 @@ for entry in entries(geoip_path):
     if code:
         geoip[code.upper()] = nets
 cidrs = geoip.get('CN', [])
+apnic_cidrs = []
+if apnic_path:
+    with open(apnic_path, encoding='utf-8', errors='replace') as fh:
+        for line in fh:
+            parts = line.strip().split('|')
+            if len(parts) < 7 or parts[1] != 'CN' or parts[6] not in ('allocated', 'assigned'):
+                continue
+            if parts[2] == 'ipv4':
+                start = ipaddress.ip_address(parts[3])
+                count = int(parts[4])
+                apnic_cidrs += [str(n) for n in ipaddress.summarize_address_range(
+                    start, start + count - 1)]
+            elif parts[2] == 'ipv6':
+                apnic_cidrs.append(str(ipaddress.ip_network(
+                    (ipaddress.ip_address(parts[3]), int(parts[4])), strict=False)))
+    if not apnic_cidrs:
+        sys.exit('cn derivation: APNIC merge produced no CN ranges')
+    merged = sorted(set(cidrs) | set(apnic_cidrs))
+    # Jump validation against the previous generation's stats.
+    stats_path = os.path.join(os.path.dirname(stage), 'cn-block', 'ip-merge-stats.json')
+    coverage = sum(ipaddress.ip_network(c).num_addresses
+                   for c in merged if ':' not in c)
+    try:
+        with open(stats_path) as fh:
+            prev = json.load(fh).get('v4_coverage', 0)
+    except Exception:
+        prev = 0
+    if prev and abs(coverage - prev) / prev > 0.10:
+        sys.exit('cn derivation: merged coverage jump >10%%, keeping previous')
+    with open(os.path.join(stage, 'ip-merge-stats.json'), 'w') as fh:
+        json.dump({'v4_coverage': coverage, 'cidrs': len(merged),
+                   'apnic_cidrs': len(set(apnic_cidrs))}, fh)
+    # Self-built geoip.dat: every entry copied, CN replaced by merged.
+    def enc_varint(n):
+        out = b''
+        while True:
+            b = n & 0x7f; n >>= 7
+            if n:
+                out += bytes([b | 0x80])
+            else:
+                return out + bytes([b])
+    def enc_field(num, payload):
+        return enc_varint((num << 3) | 2) + enc_varint(len(payload)) + payload
+    def enc_cidr(c):
+        net = ipaddress.ip_network(c)
+        return enc_field(1, net.network_address.packed) + \
+            enc_varint((2 << 3) | 0) + enc_varint(net.prefixlen)
+    with open(geoip_path, 'rb') as fh:
+        raw = fh.read()
+    out = b''
+    for num, val in fields(raw):
+        if num == 1 and isinstance(val, bytes):
+            code = None
+            for n2, v2 in fields(val):
+                if n2 == 1 and isinstance(v2, bytes):
+                    code = v2.decode('utf-8', 'replace')
+            if (code or '').upper() == 'CN':
+                entry = enc_field(1, b'CN')
+                for c in merged:
+                    entry += enc_field(2, enc_cidr(c))
+                out += enc_field(1, entry)
+                continue
+        out += enc_field(num, val) if isinstance(val, bytes) else \
+            enc_varint((num << 3) | 0) + enc_varint(val)
+    with open(os.path.join(stage, 'geoip-merged.dat'), 'wb') as fh:
+        fh.write(out)
+    cidrs = merged
 hktwmo = sorted(set(geoip.get('HK', []) + geoip.get('TW', []) + geoip.get('MO', [])))
 if not suffix or not cidrs:
     sys.exit('cn derivation: empty geosite:cn or geoip:cn')
@@ -100609,6 +100702,9 @@ PY_CN_DERIVE
     jq -e '.version == 1 and (.rules | length) == 1' "$_stage/abox-cn.json" >/dev/null 2>&1 \
         || { rm -rf -- "$_stage"; return 1; }
     chmod 644 "$_stage"/* 2>/dev/null || true
+    # Core services run as dedicated users; the artifact dir must be
+    # traversable or ssserver/sing-box/hysteria cannot read their ACLs.
+    chmod 755 "$_stage" || { rm -rf -- "$_stage"; return 1; }
     _old=''
     if [[ -d "$_dir" && ! -L "$_dir" ]]; then
         _old="$(dirname -- "$_dir")/.cn-block-old.$$"
@@ -100622,6 +100718,20 @@ PY_CN_DERIVE
         rm -rf -- "$_stage"; return 1
     fi
     [[ -n "$_old" ]] && rm -rf -- "$_old"
+    # Xray reads geoip:cn from the shared asset dat: install the merged
+    # dat there (all other countries copied verbatim), keeping the
+    # official dat for restore when the merge is turned off.
+    if cn_ip_merge_enabled && [[ -f "$_dir/geoip-merged.dat" ]]; then
+        if ! cmp -s -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null; then
+            cp -- "$_geo/geoip.dat" "$_dir/geoip-official.dat" 2>/dev/null || true
+            cp -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null || return 1
+            chmod 644 "$_geo/geoip.dat" 2>/dev/null || true
+        fi
+    elif [[ -f "$_dir/geoip-official.dat" && -f "$_dir/geoip-merged.dat" ]] \
+         && cmp -s -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null; then
+        cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
+        chmod 644 "$_geo/geoip.dat" 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -100648,6 +100758,7 @@ cn_hy2_write_acl() {
     local _dir _tmp _d
     _dir=$(cn_block_dir)
     install -d -m 755 -- "$_dir" || return 1
+    chmod 755 "$_dir" 2>/dev/null || true
     _tmp=$(mktemp "$_dir/.hy2-effective.XXXXXX") || return 1
     {
         printf '%s\n' '# Managed by A-Box: mainland block, Loyalsoldier geoip/geosite.dat'
@@ -100680,7 +100791,11 @@ cn_sync_hy2_config() {
             printf '%s\n' '# A-Box cn-block begin'
             printf '%s\n' 'acl:'
             printf '  file: %s/hy2-effective.acl\n' "$_blk"
-            printf '  geoip: %s/geoip.dat\n' "$_geo"
+            if cn_ip_merge_enabled && [[ -f "$_blk/geoip-merged.dat" ]]; then
+                printf '  geoip: %s/geoip-merged.dat\n' "$_blk"
+            else
+                printf '  geoip: %s/geoip.dat\n' "$_geo"
+            fi
             printf '  geosite: %s/geosite.dat\n' "$_geo"
             printf '%s\n' '# A-Box cn-block end'
         } >> "$_tmp" || { rm -f -- "$_tmp"; return 1; }
@@ -100796,6 +100911,7 @@ cn_policy_toggle() { # $1=field
         whitelist_enabled) cn_whitelist_enabled || _cur=false ;;
         suggested_enabled) cn_suggested_enabled || _cur=false ;;
         block_hktwmo) cn_block_hktwmo_enabled || _cur=false ;;
+        ip_merge_apnic) cn_ip_merge_enabled || _cur=false ;;
         *) return 1 ;;
     esac
     local _new=true; [[ "$_cur" == 'true' ]] && _new=false
@@ -100858,6 +100974,11 @@ cn_block_status() {
     else
         msg "$(tr_msg cn_block_hktwmo_state_off)"
     fi
+    if cn_ip_merge_enabled; then
+        msg "$(tr_msg cn_block_ip_merge_state_on)"
+    else
+        msg "$(tr_msg cn_block_ip_merge_state_off)"
+    fi
     local _p _packs_on=''
     for _p in $ABOX_CN_PACKS; do
         cn_pack_enabled "$_p" && _packs_on="$_packs_on $_p"
@@ -100914,9 +101035,10 @@ cn_block_menu() {
         msg "${CYAN}5.${NC} $(tr_msg cn_block_suggested_toggle_item)"
         msg "${CYAN}6.${NC} $(tr_msg cn_block_packs_title)"
         msg "${CYAN}7.${NC} $(tr_msg cn_block_hktwmo_toggle_item)"
+        msg "${CYAN}8.${NC} $(tr_msg cn_block_ip_merge_toggle_item)"
         msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
         local _choice
-        read -r -p "$(tr_msg select_prompt) [0-7]: " _choice || return 0
+        read -r -p "$(tr_msg select_prompt) [0-8]: " _choice || return 0
         _choice=$(normalize_fa_ar_digits "${_choice:-}")
         case "$_choice" in
             1) cn_block_enable || true; pause_return ;;
@@ -100926,6 +101048,7 @@ cn_block_menu() {
             5) cn_policy_toggle suggested_enabled >/dev/null || true; pause_return ;;
             6) cn_packs_menu ;;
             7) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
+            8) if cn_block_enabled; then cn_policy_toggle ip_merge_apnic >/dev/null && cn_derive_artifacts && cn_block_sync_live && cn_restart_affected || true; else cn_policy_toggle ip_merge_apnic >/dev/null || true; fi; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -101457,6 +101580,7 @@ fusion_manifest_validate() {
         and ((.deploy.whitelist_enabled // null) | IN(null,true,false))
         and ((.policy.suggested_enabled // null) | IN(null,true,false))
         and ((.policy.block_hktwmo // null) | IN(null,true,false))
+        and ((.policy.ip_merge_apnic // null) | IN(null,true,false))
         and ((.policy.optional_packs // []) | type == "array"
              and ([.[] | select(IN("kaspersky","lenovo","hoyoverse","geetest","cnai") | not)] | length == 0))
         and ((.policy.preset.warp // null) | IN(null,"streaming","cn-direct","global"))
@@ -101554,15 +101678,15 @@ fusion_cli_apply_policy() {
         fi
     fi
     local _field _want_f _cur_f
-    for _field in suggested_enabled block_hktwmo; do
+    for _field in suggested_enabled block_hktwmo ip_merge_apnic; do
         _want_f=$(jq -r --arg k "$_field" 'if .policy[$k] == null then "keep" else (.policy[$k] | tostring) end' "$_f")
         if [[ "$_want_f" != 'keep' ]]; then
             _cur_f=false
-            if [[ "$_field" == 'suggested_enabled' ]]; then
-                cn_suggested_enabled && _cur_f=true
-            else
-                cn_block_hktwmo_enabled && _cur_f=true
-            fi
+            case "$_field" in
+                suggested_enabled) cn_suggested_enabled && _cur_f=true ;;
+                block_hktwmo) cn_block_hktwmo_enabled && _cur_f=true ;;
+                ip_merge_apnic) cn_ip_merge_enabled && _cur_f=true ;;
+            esac
             if [[ "$_want_f" != "$_cur_f" ]]; then
                 cn_policy_toggle "$_field" >/dev/null || _rc=4
             fi
@@ -101677,23 +101801,23 @@ fusion_cli_apply_deploy() {
     local _answers
     _answers=$(mktemp) || return 4
     jq -c '{
-        vless_port:(.deploy.ports.vless // "" | tostring),
-        xhttp_port:(.deploy.ports.xhttp // "" | tostring),
-        hy2_port:(.deploy.ports.hy2 // "" | tostring),
-        ss_port:(.deploy.ports.ss // "" | tostring),
+        vless_port:(.deploy.ports.vless // 443 | tostring),
+        xhttp_port:(.deploy.ports.xhttp // 2053 | tostring),
+        hy2_port:(.deploy.ports.hy2 // 443 | tostring),
+        ss_port:(.deploy.ports.ss // 8443 | tostring),
         sni:(.deploy.sni // ""),
         sni_continue:"y",
         hy2_domain:(.deploy.hy2_domain // ""),
         hy2_acme_dns:(.deploy.hy2_acme_dns // "n"),
         hy2_hop:(.deploy.hy2_hop // "n"),
-        hy2_down:(.deploy.hy2_down // "" | tostring),
-        hy2_up:(.deploy.hy2_up // "" | tostring),
+        hy2_down:(.deploy.hy2_down // 1000 | tostring),
+        hy2_up:(.deploy.hy2_up // 100 | tostring),
         hy2_masq:(.deploy.hy2_masq // ""),
         ss_whitelist:(.deploy.ss_whitelist // ""),
         keepalive:(.deploy.keepalive // "n"),
         replace_choice:(.deploy.replace_choice // "1"),
         prune_confirm:"y"
-    } | with_entries(select(.value != ""))' "$_f" > "$_answers" 2>/dev/null \
+    }' "$_f" > "$_answers" 2>/dev/null \
         || { rm -f -- "$_answers"; fusion_cli_emit 2 apply 'answers build failed'; return 2; }
     chmod 600 "$_answers"
     # Secrets: only into the environment slots the wizard already reads.
@@ -101954,12 +102078,12 @@ _TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова об
 _TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
 _TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
 _TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
-_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 92 个必要域名（必需 41 + 建议 51）已放行，不受影响。默认关闭，关掉后配置原样恢复。'
-_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 92 essential domains (41 essential + 51 suggested: connectivity checks, push, system updates, certificate validation) are let through and keep working. Off by default; turning it off restores your configs exactly.'
-_TR_MSG['ru:cn_block_explain']='Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена: веб-сайты и приложения с материка не будут открываться через этот узел. 92 важных домена (41 обязательный + 51 рекомендуемый: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
-_TR_MSG['fa:cn_block_explain']='کار آن چیست: وقتی یک برنامه روی تلفن یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (موقعیت، دستگاه، نحوه استفاده) را به یک سرور در سرزمین اصلی گزارش می‌کند، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۹۲ دامنه ضروری (۴۱ ضروری + ۵۱ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) اجازه عبور دارند و به کار خود ادامه می‌دهند. به‌صورت پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازمی‌گرداند.'
-_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 92 個必要域名（必需 41 + 建議 51）已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
-_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやコンピューター上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、92の必須ドメイン（必須41件＋推奨51件：接続確認、プッシュ通知、システムアップデート、証明書検証など）は通過が許可され、引き続き正常に動作します。デフォルトでは無効になっており、無効化しても設定は完全に復元されます。'
+_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 111 个必要域名（必需 60 + 建议 51）已放行，不受影响。默认关闭，关掉后配置原样恢复。'
+_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 111 essential domains (60 essential + 51 suggested: connectivity checks, push, system updates, certificate validation) are let through and keep working. Off by default; turning it off restores your configs exactly.'
+_TR_MSG['ru:cn_block_explain']='Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена этого: веб-сайты и приложения на материке не будут открываться через этот узел. 111 важных доменов (60 обязательных + 51 рекомендуемых: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
+_TR_MSG['fa:cn_block_explain']='کار آن چیست: وقتی یک برنامه روی گوشی یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (موقعیت، دستگاه، میزان استفاده) را به یک سرور در سرزمین اصلی گزارش می‌کند، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۱۱۱ دامنه ضروری (۶۰ ضروری + ۵۱ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) اجازه عبور داده شده و به کار خود ادامه می‌دهند. به‌طور پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازیابی می‌کند.'
+_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 111 個必要域名（必需 60 + 建議 51）已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
+_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやパソコン上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、111の必須ドメイン（必須60＋推奨51：接続確認、プッシュ通知、システムアップデート、証明書検証）については通過が許可され、引き続き正常に動作します。デフォルトではオフになっています。オフにすると、設定が正確に復元されます。'
 _TR_MSG['zh:routing_editor_explain']='把某类网站指定走哪条路：直连、WARP、落地机，或直接拦掉。预设只动自己加的规则，你手加的不会被清掉；保存前能预览冲突和没覆盖到的协议。'
 _TR_MSG['en:routing_editor_explain']='Send a kind of website down a chosen path: direct, WARP, a landing server, or block it outright. Presets only touch the rules they added; rules you added by hand are never wiped. Before saving you can preview conflicts and which protocols are not covered.'
 _TR_MSG['ru:routing_editor_explain']='Укажите, каким путем должны проходить запросы к определенному типу сайтов: прямое соединение, WARP, промежуточный сервер или полный блокировка. По умолчанию применяются только добавленные вами правила, а добавленные вручную не будут удалены; перед сохранением можно просмотреть конфликты и протоколы, на которые не распространяются правила.'
@@ -101977,9 +102101,9 @@ _TR_MSG['en:cn_block_ss_weaker']='Note: Shadowsocks-2022 is one tier weaker -- t
 _TR_MSG['zh:cn_block_whitelist_toggle_item']='开关预置白名单（测速/推送/更新域名放行）'
 _TR_MSG['en:cn_block_whitelist_toggle_item']='Toggle the preset whitelist (connectivity/push/update domains let through)'
 _TR_MSG['zh-tw:cn_block_whitelist_toggle_item']='開關預置白名單（測速/推送/更新域名放行）'
-_TR_MSG['zh:cn_block_whitelist_state_on']='预置白名单：开（必需 41 个域名放行）'
-_TR_MSG['en:cn_block_whitelist_state_on']='Preset whitelist: on (41 essential domains let through)'
-_TR_MSG['zh-tw:cn_block_whitelist_state_on']='預置白名單：開（必需 41 個域名放行）'
+_TR_MSG['zh:cn_block_whitelist_state_on']='预置白名单：开（必需 60 个域名放行）'
+_TR_MSG['en:cn_block_whitelist_state_on']='Preset whitelist: on (60 essential domains let through)'
+_TR_MSG['zh-tw:cn_block_whitelist_state_on']='預置白名單：開（必需 60 個域名放行）'
 _TR_MSG['zh:cn_block_whitelist_state_off']='预置白名单：关（极致全拦）'
 _TR_MSG['en:cn_block_whitelist_state_off']='Preset whitelist: off (strict block-everything)'
 _TR_MSG['zh-tw:cn_block_whitelist_state_off']='預置白名單：關（極致全攔）'
@@ -101993,19 +102117,19 @@ _TR_MSG['zh:cn_block_whitelist_off_done']='预置白名单已关闭：极致全�
 _TR_MSG['en:cn_block_whitelist_off_done']='Preset whitelist disabled: strict block-everything; connectivity checks, push and system updates may misbehave.'
 _TR_MSG['zh-tw:cn_block_whitelist_off_done']='預置白名單已關閉：極致全攔，測速/推送/系統更新可能異常。'
 _TR_MSG['ru:cn_block_whitelist_toggle_item']='Включить/выключить белый список предустановок (допускать доступ к доменам подключения, push-уведомлений и обновлений)'
-_TR_MSG['ru:cn_block_whitelist_state_on']='Предварительно настроенный белый список: включен (доступ разрешен для 41 важных домена)'
+_TR_MSG['ru:cn_block_whitelist_state_on']='Предварительно настроенный белый список: включен (доступ разрешен для 60 важных доменов)'
 _TR_MSG['ru:cn_block_whitelist_state_off']='Предустановленный белый список: выключен (строгий режим — все блокируется)'
 _TR_MSG['ru:cn_block_whitelist_explain']='Компромисс: при включенном предустановленном белом списке ежедневные функции продолжают работать, но домены, пропускаемые через него, по-прежнему могут обращаться к IP-адресам на материке. Отключение белого списка блокирует всё, включая домены для проверки подключения, push-уведомлений и обновлений системы, что может привести к сбоям при проверке подключения, задержкам push-уведомлений и сбоям при обновлении системы.'
 _TR_MSG['ru:cn_block_whitelist_on_done']='Включен предварительно настроенный белый список.'
 _TR_MSG['ru:cn_block_whitelist_off_done']='Предустановленный белый список отключен: действует режим строгой блокировки всего; проверки подключения, push-уведомления и системные обновления могут работать некорректно.'
 _TR_MSG['fa:cn_block_whitelist_toggle_item']='فهرست سفید پیش‌تنظیم را فعال/غیرفعال کنید (دامنه‌های اتصال/پوش/به‌روزرسانی مجاز)'
-_TR_MSG['fa:cn_block_whitelist_state_on']='فهرست سفید پیش‌فرض: روشن (۴۱ دامنهٔ ضروری مجاز هستند)'
+_TR_MSG['fa:cn_block_whitelist_state_on']='فهرست سفید پیش‌تنظیم: روشن (۶۰ دامنهٔ ضروری مجاز)'
 _TR_MSG['fa:cn_block_whitelist_state_off']='فهرست سفید پیش‌تنظیم: خاموش (مسدودسازی سخت‌گیرانه همه چیز)'
 _TR_MSG['fa:cn_block_whitelist_explain']='تعادل: با فعال بودن لیست سفید پیش‌تنظیم، استفاده روزانه همچنان کار می‌کند، اما دامنه‌های مجاز ممکن است همچنان به IPهای سرزمین اصلی برسند. غیرفعال کردن آن همه چیز را مسدود می‌کند، از جمله دامنه‌های بررسی اتصال، پوش و به‌روزرسانی سیستم، که می‌تواند منجر به شکست بررسی‌های اتصال، تأخیر در پوش و خرابی به‌روزرسانی‌های سیستم شود.'
 _TR_MSG['fa:cn_block_whitelist_on_done']='فهرست سفید پیش‌تنظیم فعال است.'
 _TR_MSG['fa:cn_block_whitelist_off_done']='فهرست سفید پیش‌تنظیم غیرفعال است: مسدودسازی سخت‌گیرانه همه چیز؛ بررسی‌های اتصال، پوش و به‌روزرسانی‌های سیستم ممکن است دچار اختلال شوند.'
 _TR_MSG['ja:cn_block_whitelist_toggle_item']='プリセットのホワイトリストを切り替える（connectivity/push/update ドメインを通過させる）'
-_TR_MSG['ja:cn_block_whitelist_state_on']='ホワイトリストの事前設定：有効（41の必須ドメインを通過させる）'
+_TR_MSG['ja:cn_block_whitelist_state_on']='ホワイトリストの事前設定：有効（60の必須ドメインを通過させる）'
 _TR_MSG['ja:cn_block_whitelist_state_off']='事前設定されたホワイトリスト：オフ（すべてを厳格にブロック）'
 _TR_MSG['ja:cn_block_whitelist_explain']='トレードオフ：プリセットのホワイトリストを有効にしている場合、日常的な利用には支障がありませんが、許可されたドメインからの通信が依然として中国本土のIPアドレスに到達する可能性があります。これを無効にすると、接続確認、プッシュ通知、システム更新用のドメインを含め、すべての通信がブロックされます。その結果、接続確認の失敗、プッシュ通知の遅延、システム更新の不具合が発生する可能性があります。'
 _TR_MSG['ja:cn_block_whitelist_on_done']='ホワイトリストの事前設定が有効になっています。'
@@ -102070,6 +102194,24 @@ _TR_MSG['ja:cn_block_packs_title']='オプションのホワイトリストパ�
 _TR_MSG['ja:cn_block_packs_explain']='必要に応じて有効にしてください：カスペルスキーのアップデート、レノボ、HoYoverseのゲーム、Geetestのキャプチャ、中国本土のAI。有効化されたパックのドメインは、中国本土のIPアドレスにアクセスする場合があります。'
 _TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
 _TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
+_TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单合并 APNIC 大陆注册段（默认关）'
+_TR_MSG['en:cn_block_ip_merge_toggle_item']='Toggle merging APNIC mainland-registered IP ranges into the IP blacklist (off by default)'
+_TR_MSG['zh-tw:cn_block_ip_merge_toggle_item']='開關 IP 名單合併 APNIC 大陸註冊段（預設關）'
+_TR_MSG['zh:cn_block_ip_merge_state_on']='IP 名单：Loyalsoldier + APNIC 大陆注册段合并'
+_TR_MSG['en:cn_block_ip_merge_state_on']='IP list: Loyalsoldier + APNIC mainland-registered ranges merged'
+_TR_MSG['zh-tw:cn_block_ip_merge_state_on']='IP 名單：Loyalsoldier + APNIC 大陸註冊段合併'
+_TR_MSG['zh:cn_block_ip_merge_state_off']='IP 名单：仅 Loyalsoldier（默认）'
+_TR_MSG['en:cn_block_ip_merge_state_off']='IP list: Loyalsoldier only (default)'
+_TR_MSG['zh-tw:cn_block_ip_merge_state_off']='IP 名單：僅 Loyalsoldier（預設）'
+_TR_MSG['ru:cn_block_ip_merge_toggle_item']='Включить/выключить добавление диапазонов IP-адресов, зарегистрированных APNIC на материковой части, в черный список IP-адресов (по умолчанию выключено)'
+_TR_MSG['ru:cn_block_ip_merge_state_on']='Список IP-адресов: объединены диапазоны Loyalsoldier и зарегистрированные APNIC на материковой части'
+_TR_MSG['ru:cn_block_ip_merge_state_off']='Список IP-адресов: только Loyalsoldier (по умолчанию)'
+_TR_MSG['fa:cn_block_ip_merge_toggle_item']='فعال‌سازی ادغام محدوده‌های IP ثبت‌شده در سرزمین اصلی در APNIC به لیست سیاه IP (به‌طور پیش‌فرض غیرفعال است)'
+_TR_MSG['fa:cn_block_ip_merge_state_on']='فهرست IP: Loyalsoldier + محدوده‌های ثبت‌شده در سرزمین اصلی APNIC ادغام شدند'
+_TR_MSG['fa:cn_block_ip_merge_state_off']='فهرست IP: فقط Loyalsoldier (پیش‌فرض)'
+_TR_MSG['ja:cn_block_ip_merge_toggle_item']='APNICの本土登録IP範囲をIPブラックリストに統合する機能を有効／無効にする（デフォルトでは無効）'
+_TR_MSG['ja:cn_block_ip_merge_state_on']='IPリスト：Loyalsoldier および APNIC の中国本土登録範囲を統合'
+_TR_MSG['ja:cn_block_ip_merge_state_off']='IPリスト：Loyalsoldierのみ（デフォルト）'
 _TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
 _TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'
 _TR_MSG['zh-tw:cn_block_unmanaged_acl']='偵測到 Hysteria 2 或 Shadowsocks-2022 設定裡已有手工 ACL，未開啟大陸黑名單，以免覆蓋你的規則；請先移除手工 ACL 再開啟。'

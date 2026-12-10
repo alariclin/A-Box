@@ -100326,7 +100326,11 @@ cn_whitelist_tier_cycle() {
         *) _next=full ;;
     esac
     cn_whitelist_tier_set "$_next" || return 1
-    msg "$(tr_msg cn_block_tier_state_$_next)"
+    case "$_next" in
+        essential) msg "$(tr_msg cn_block_tier_state_essential)" ;;
+        full) msg "$(tr_msg cn_block_tier_state_full)" ;;
+        off) msg "$(tr_msg cn_block_tier_state_off)" ;;
+    esac
 }
 cn_policy_set_bool() { # $1=field $2=true|false
     cn_policy_merge ".$1 = $2"
@@ -101003,7 +101007,11 @@ cn_block_status() {
     else
         msg "$(tr_msg cn_block_state_off)"
     fi
-    msg "$(tr_msg "cn_block_tier_state_$(cn_whitelist_tier)")"
+    case "$(cn_whitelist_tier)" in
+        essential) msg "$(tr_msg cn_block_tier_state_essential)" ;;
+        off) msg "$(tr_msg cn_block_tier_state_off)" ;;
+        *) msg "$(tr_msg cn_block_tier_state_full)" ;;
+    esac
     if cn_block_hktwmo_enabled; then
         msg "$(tr_msg cn_block_hktwmo_state_on)"
     else

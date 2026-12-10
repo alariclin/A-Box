@@ -33106,10 +33106,13 @@ EOF_F2B_UDP
             _ssh_ports=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
             [[ -n "$_ssh_ports" ]] || _ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, -)
             [[ -n "$_ssh_ports" ]] || _ssh_ports='22'
-            if [[ -n "${SSH_CLIENT:-}" ]]; then
-                local _src_ip="${SSH_CLIENT%% *}"
-                [[ "$_src_ip" =~ ^[0-9a-fA-F.:]+$ ]] && _ssh_ignore="$_ssh_ignore $_src_ip"
+            local _src_ip="${SSH_CLIENT%% *}"
+            if [[ -z "$_src_ip" ]]; then
+                _src_ip=$(ss -tn state established "( sport = :${_ssh_ports%%,*} )" 2>/dev/null \
+                    | awk 'NR>1 {n=split($5,a,":"); print substr($5,1,length($5)-length(a[n])-1); exit}')
+                _src_ip="${_src_ip#[}"; _src_ip="${_src_ip%]}"
             fi
+            [[ "$_src_ip" =~ ^[0-9a-fA-F.:]+$ ]] && _ssh_ignore="$_ssh_ignore $_src_ip"
             case "$f2b_action" in
                 ufw) _ssh_action='ufw[name=sshd]' ;;
                 nftables) _ssh_action="nftables[type=multiport, name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;

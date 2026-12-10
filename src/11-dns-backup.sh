@@ -5156,6 +5156,8 @@ allowed={
  },
  'GEO':{
   '0 3 * * 1 /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
+  '17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
+  '17 3 * * * /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
   '0 3 * * 1 /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
  },
  'TRAFFIC':{

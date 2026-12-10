@@ -4118,7 +4118,7 @@ EOF_GEO
     # L8: in 'scripts-only' mode the cron block is installed by the
     # restore merge, not here.
     if (( _l8_scripts_only == 0 )); then
-        install_abox_cron_block GEO "0 3 * * 1 /bin/bash $ABOX_DIR/geo_update.sh >/dev/null 2>&1"
+        install_abox_cron_block GEO "17 3 * * * /bin/bash $ABOX_DIR/geo_update.sh >/dev/null 2>&1"
     fi
 }
 

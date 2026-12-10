@@ -34,6 +34,11 @@ export ABOX_FUSION_GEO_DIR="$WORK/geo"
 export ABOX_CORE_HISTORY_DIR="$WORK/core-history"
 ROUTING_STATE_FILE="$WORK/.routing-state"
 ABOX_ENV="$WORK/.env"
+cat > "$WORK/apnic-fake.txt" <<'EOF_APNIC'
+apnic|CN|ipv4|59.192.0.0|4194304|20200101|allocated
+apnic|CN|ipv6|2400:3200::|32|20200101|allocated
+EOF_APNIC
+export ABOX_APNIC_FILE="$WORK/apnic-fake.txt"
 
 # extract routing state functions from src/08
 python3 - "$REPO" "$WORK/routing.sh" <<'PY'
@@ -217,7 +222,7 @@ cmp -s "$WORK/sb.orig" "$WORK/sb.json" && ok sb-byte-restore || bad sb-byte-rest
 printf 'listen: :443\nauth:\n  type: password\n' > "$WORK/hy2.yaml"
 export ABOX_HY2_CONFIG="$WORK/hy2.yaml"
 cn_policy_write true; cn_sync_hy2_config
-grep -q 'acl:' "$WORK/hy2.yaml" && grep -q "geoip: $WORK/geo/geoip.dat" "$WORK/hy2.yaml" \
+grep -q 'acl:' "$WORK/hy2.yaml" && grep -q "geoip: $WORK/cn-block/geoip-merged.dat" "$WORK/hy2.yaml" \
   && ok hy2-acl-block || bad hy2-acl-block
 cn_policy_write false; cn_sync_hy2_config
 printf 'listen: :443\nauth:\n  type: password\n' | cmp -s - "$WORK/hy2.yaml" \
@@ -370,11 +375,11 @@ done
 
 # whitelist: 27 exact domains, present in every core segment form
 _n=$(printf '%s' "$ABOX_CN_WHITELIST" | wc -w)
-[[ "$_n" == '111' ]] && ok whitelist-111 || bad "whitelist-111 n=$_n"
+[[ "$_n" == '198' ]] && ok whitelist-198 || bad "whitelist-198 n=$_n"
 _n=$(printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" | wc -w)
 [[ "$_n" == '60' ]] && ok whitelist-essential-60 || bad "whitelist-essential-60 n=$_n"
 _n=$(printf '%s' "$ABOX_CN_WHITELIST_SUGGESTED" | wc -w)
-[[ "$_n" == '51' ]] && ok whitelist-suggested-51 || bad "whitelist-suggested-51 n=$_n"
+[[ "$_n" == '138' ]] && ok whitelist-suggested-138 || bad "whitelist-suggested-138 n=$_n"
 for _d in bag.itunes.apple.com ocsp.apple.com safebrowsing.googleapis.com recaptcha.net officecdn.microsoft.com; do
   case " $ABOX_CN_WHITELIST " in *" $_d "*) ok "whitelist-has-$_d";; *) bad "whitelist-has-$_d";; esac
 done
@@ -415,12 +420,13 @@ fusion_manifest_validate "$WORK/bad-wl.json" && bad manifest-whitelist-type || o
 
 # final list: packs default off, hktwmo default off, toggles converge
 cn_policy_write true true
-cn_pack_enabled kaspersky && bad pack-default-off || ok pack-default-off
+[[ "$(cn_whitelist_tier)" == 'full' ]] && ok tier-default-full || bad tier-default-full
 cn_block_hktwmo_enabled && bad hktwmo-default-off || ok hktwmo-default-off
-case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) bad pack-not-effective;; *) ok pack-not-effective;; esac
-cn_pack_toggle kaspersky
-case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-effective;; *) bad pack-effective;; esac
-cn_pack_toggle kaspersky
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-in-full-tier;; *) bad pack-in-full-tier;; esac
+cn_whitelist_tier_set essential
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) bad pack-not-in-essential;; *) ok pack-not-in-essential;; esac
+case " $(cn_effective_whitelist) " in *" music.apple.com "*) bad suggested-not-in-essential;; *) ok suggested-not-in-essential;; esac
+cn_whitelist_tier_set full
 cn_policy_toggle block_hktwmo >/dev/null
 printf '%s' '{"routing":{"rules":[]},"outbounds":[]}' | jq . > "$WORK/hk-xray.json"
 cn_sync_json_config xray "$WORK/hk-xray.json"
@@ -430,9 +436,7 @@ cn_policy_toggle block_hktwmo >/dev/null
 cn_sync_json_config xray "$WORK/hk-xray.json"
 jq -e '[.routing.rules[] | select(.ip == ["geoip:hk","geoip:tw","geoip:mo"])] | length == 0' "$WORK/hk-xray.json" >/dev/null \
   && ok hktwmo-xray-removed || bad hktwmo-xray-removed
-cn_policy_toggle suggested_enabled >/dev/null
-case " $(cn_effective_whitelist) " in *" music.apple.com "*) bad suggested-off-effective;; *) ok suggested-off-effective;; esac
-cn_policy_toggle suggested_enabled >/dev/null
+case " $(cn_effective_whitelist) " in *" music.apple.com "*) ok suggested-in-full;; *) bad suggested-in-full;; esac
 # full-entry alert: new full domain in next derive is recorded
 [[ -f "$ABOX_CN_BLOCK_DIR/full.txt" ]] && ok full-txt || bad full-txt
 printf '%s' '{"version":1,"policy":{"optional_packs":["bogus"]}}' > "$WORK/bad-pack.json"
@@ -440,7 +444,7 @@ fusion_manifest_validate "$WORK/bad-pack.json" && bad manifest-pack-type || ok m
 cn_policy_write false
 
 # APNIC merge pipeline (default off): fake delegated file, merged artifacts
-cn_ip_merge_enabled && bad ip-merge-default-off || ok ip-merge-default-off
+cn_ip_merge_enabled && ok ip-merge-default-on || bad ip-merge-default-on
 cat > "$WORK/apnic.txt" <<'EOF'
 2.3|apnic|20261210|100|20261210|20261210|+0000
 apnic|CN|ipv4|59.192.0.0|4194304|20200101|allocated
@@ -454,7 +458,7 @@ ABOX_APNIC_FILE="$WORK/apnic.txt" cn_derive_artifacts >/dev/null 2>&1 \
 grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && ok ip-merge-ss-acl || bad ip-merge-ss-acl
 grep -q '^1.32.205.0/24' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-no-hk || ok ip-merge-no-hk
 cn_policy_set_bool ip_merge_apnic false
-cn_derive_artifacts >/dev/null 2>&1
+cn_derive_artifacts
 grep -q '^59.192.0.0/10' "$ABOX_CN_BLOCK_DIR/ss-cn.acl" && bad ip-merge-off-restores || ok ip-merge-off-restores
 
 echo "FAIL=$FAIL"

@@ -179,6 +179,12 @@ cn_policy_set_bool() { # $1=field $2=true|false
 # Canonical segment; strip removes exactly these shapes (the whitelist
 # rule by subset-of-universe, since its list varies by policy/version),
 # so disabling restores a jq-formatted config byte for byte.
+# Preserve owner/mode of the config being replaced: service users read
+# their configs via group, a fresh root:root 0600 breaks startup.
+cn_preserve_meta() { # $1=tmp $2=original
+    chown --reference="$2" "$1" 2>/dev/null || true
+    chmod --reference="$2" "$1" 2>/dev/null || chmod 640 "$1" || return 1
+}
 cn_inject_xray() {
     local _cfg="$1" _mode="$2" _tmp _dir _wl _universe _hktwmo=false
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
@@ -234,7 +240,7 @@ cn_inject_xray() {
     ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
 }
 
@@ -301,7 +307,7 @@ cn_inject_singbox() {
     ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
 }
 
@@ -695,7 +701,7 @@ cn_sync_hy2_config() {
             printf '%s\n' '# A-Box cn-block end'
         } >> "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     fi
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
 }
 
@@ -727,7 +733,7 @@ cn_sync_ss_config() {
             || { rm -f -- "$_tmp"; return 1; }
     fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
 }
 
@@ -810,6 +816,17 @@ cn_policy_toggle() { # $1=field
         *) return 1 ;;
     esac
     local _new=true; [[ "$_cur" == 'true' ]] && _new=false
+    # Legacy boolean fields map onto tiers.
+    case "$1" in
+        whitelist_enabled)
+            if [[ "$_new" == 'true' ]]; then cn_whitelist_tier_set full || return 1
+            else cn_whitelist_tier_set off || return 1; fi
+            printf '%s' "$_new"; return 0 ;;
+        suggested_enabled)
+            if [[ "$_new" == 'true' ]]; then cn_whitelist_tier_set full || return 1
+            else cn_whitelist_tier_set essential || return 1; fi
+            printf '%s' "$_new"; return 0 ;;
+    esac
     cn_policy_set_bool "$1" "$_new" || return 1
     if cn_block_enabled; then
         cn_block_sync_live || return 1

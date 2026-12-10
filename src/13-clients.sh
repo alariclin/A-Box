@@ -2919,32 +2919,32 @@ confirm_ota_script_hash() {
         en)
         msg "${YELLOW}[!] OTA source is pinned to an immutable Git commit. Syntax/fingerprint and SHA256 display are not a cryptographic publisher signature.${NC}"
         msg "${YELLOW}[!] Source: ${url}${NC}"
-        read -r -p 'Install this downloaded A-Box script? [Y/N]: ' answer || return 1
+        read -r -p 'Install this downloaded A-Box script? [y/n] (Enter = No): ' answer || return 1
             ;;
         ru)
         msg "${YELLOW}[!] Источник OTA привязан к неизменному Git-коммиту. Проверка синтаксиса/отпечатка и отображение SHA256 не являются криптографической подписью издателя.${NC}"
         msg "${YELLOW}[!] Источник: ${url}${NC}"
-        read -r -p 'Установить этот загруженный скрипт A-Box? [Y/N]: ' answer || return 1
+        read -r -p 'Установить этот загруженный скрипт A-Box? [y/n] (Enter = No): ' answer || return 1
             ;;
         fa)
         msg "${YELLOW}[!] منبع OTA به یک کامیت Git تغییرناپذیر سنجاق شده است. نمایش نحو/اثرانگشت و SHA256 امضای رمزنگاری ناشر نیست.${NC}"
         msg "${YELLOW}[!] منبع: ${url}${NC}"
-        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [Y/N]: ' answer || return 1
+        read -r -p 'این اسکریپت دانلود شده A-Box نصب شود؟ [y/n] (Enter = No): ' answer || return 1
             ;;
         ja)
             msg "${YELLOW}[!] OTA のソースは変更不可能な Git commit に固定されています。構文 / フィンガープリントの確認と SHA256 の表示は、リリース発行者による暗号学的署名の代わりにはなりません。${NC}"
             msg "${YELLOW}[!] ソース: ${url}${NC}"
-            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[Y/N]: ' answer || return 1
+            read -r -p 'ダウンロードした A-Box スクリプトをインストールしますか？[y/n] (Enter = No): ' answer || return 1
             ;;
         zh-tw)
         msg "${YELLOW}[!] OTA 已固定到不可變 Git commit。語法/指紋檢查與 SHA256 展示仍不是釋出者密碼學簽名。${NC}"
         msg "${YELLOW}[!] 來源：${url}${NC}"
-        read -r -p '是否安裝此下載的 A-Box 指令碼？[Y/N]: ' answer || return 1
+        read -r -p '是否安裝此下載的 A-Box 指令碼？[y/n] (Enter = No): ' answer || return 1
             ;;
         *)
         msg "${YELLOW}[!] OTA 已固定到不可变 Git commit。语法/指纹检查与 SHA256 展示仍不是发布者密码学签名。${NC}"
         msg "${YELLOW}[!] 来源：${url}${NC}"
-        read -r -p '是否安装此下载的 A-Box 脚本？[Y/N]: ' answer || return 1
+        read -r -p '是否安装此下载的 A-Box 脚本？[y/n] (Enter = No): ' answer || return 1
             ;;
     esac
     is_yes "$answer"
@@ -3260,7 +3260,7 @@ force_update_geo() {
     clear
     init_system_environment
     load_optional_abox_env_or_die
-    if ! abox_owns_service xray; then
+    if ! abox_owns_service xray && ! cn_block_enabled; then
         msg "${YELLOW}[!] $(tr_msg force_update_geo_no_xray)${NC}"
         pause_return
         return 0
@@ -5111,6 +5111,25 @@ upgrade_shadowsocks_core_only() {
 }
 
 upgrade_core_only_by_tag() {
+    # Fusion: a rollback pin holds OTA at the rolled-back version until
+    # the operator clears it (try-latest explicitly overrides the pin).
+    if [[ "${ABOX_TRY_LATEST_CORE_STABLE:-0}" != '1' ]]; then
+        local _pin_core="$1" _pin_ver=''
+        case "$_pin_core" in singbox) _pin_core='sing-box' ;; esac
+        _pin_ver=$(core_pin_get "$_pin_core" 2>/dev/null || true)
+        if [[ -n "$_pin_ver" ]]; then
+            # Pins are stored as bare x.y.z (binary version output);
+            # release refs require v-prefixed tags (hysteria: app/v).
+            _pin_ver="${_pin_ver#app/}"; _pin_ver="${_pin_ver#v}"
+            case "$1" in
+                xray) ABOX_XRAY_VERSION="v$_pin_ver" ;;
+                singbox) ABOX_SINGBOX_VERSION="v$_pin_ver" ;;
+                hysteria) ABOX_HYSTERIA_APP_VERSION="app/v$_pin_ver" ;;
+                shadowsocks) ABOX_SHADOWSOCKS_VERSION="v$_pin_ver" ;;
+            esac
+            export ABOX_XRAY_VERSION ABOX_SINGBOX_VERSION ABOX_HYSTERIA_APP_VERSION ABOX_SHADOWSOCKS_VERSION 2>/dev/null || true
+        fi
+    fi
     case "$1" in
         xray) upgrade_xray_core_only ;;
         singbox) upgrade_singbox_core_only ;;
@@ -5207,7 +5226,7 @@ upgrade_current_cores_only() {
     msg "${CYAN}======================================================================${NC}"
     msg "Detected A-Box-owned cores: ${targets[*]}"
     msg 'Each staged binary is executed and checked against the current config where supported before atomic replacement.'
-    read -r -p 'Continue core-only upgrade? [Y/N]: ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
+    read -r -p 'Continue core-only upgrade? [y/n] (Enter = No): ' answer || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     is_yes "$answer" || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
     # Each core gets an independent transaction (begin → upgrade → commit)
     # inside a subshell, so a failure rolls back only that core.
@@ -5305,8 +5324,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} Upgrade current installed proxy cores only; preserve node parameters"
         msg "${CYAN}4.${NC} Show compatibility pin docs [U3]"
         msg "${CYAN}5.${NC} DANGER: try upstream latest cores (auto-rollback) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} Back"
-        read -r -p 'Select [0-5]: ' ota_choice || return 0
+        read -r -p 'Select [0-6]: ' ota_choice || return 0
         ota_choice=$(normalize_fa_ar_digits "$ota_choice")
             ;;
         ru)
@@ -5317,8 +5337,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} Обновить только установленные ядра; сохранить параметры узлов"
         msg "${CYAN}4.${NC} Показать документацию по фиксированным версиям [U3]"
         msg "${CYAN}5.${NC} ОПАСНО: попробовать последние ядра upstream (автооткат) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} Назад"
-        read -r -p 'Выберите [0-5]: ' ota_choice || return 0
+        read -r -p 'Выберите [0-6]: ' ota_choice || return 0
             ;;
         fa)
         msg "${BOLD}${GREEN}ارتقای OTA، Geo و فقط هسته${NC}"
@@ -5328,8 +5349,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} فقط هسته‌های نصب‌شده را ارتقا بده؛ پارامترهای نود حفظ شود"
         msg "${CYAN}4.${NC} نمایش مستندات نسخه‌های ثابت [U3]"
         msg "${CYAN}5.${NC} خطر: امتحان آخرین هسته‌های upstream (بازگشت خودکار) [U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} بازگشت"
-        read -r -p 'انتخاب [0-5]: ' ota_choice || return 0
+        read -r -p 'انتخاب [0-6]: ' ota_choice || return 0
             ;;
         ja)
             msg "${BOLD}${GREEN}スクリプト OTA、Xray Geo データ、コアのみのアップグレード${NC}"
@@ -5339,8 +5361,9 @@ ota_and_geo_menu() {
             msg "${CYAN}3.${NC} インストール済みのプロトコルコアのみをアップグレード（ノードパラメーターはリセットしません）"
             msg "${CYAN}4.${NC} 互換性のある固定バージョンの説明を表示 [U3]"
             msg "${CYAN}5.${NC} 危険: upstream の latest コアを試します（失敗時は自動ロールバック）[U3]"
+            msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
             msg "${CYAN}0.${NC} メインメニューに戻る"
-            read -r -p '0～5 を選択してください: ' ota_choice || return 0
+            read -r -p '0～6 を選択してください: ' ota_choice || return 0
             ;;
         zh-tw)
         msg "${BOLD}${GREEN}指令碼 OTA、Xray Geo 與核心無損升級${NC}"
@@ -5350,8 +5373,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} 僅升級當前已安裝協議核心，不重置節點引數"
         msg "${CYAN}4.${NC} 檢視相容釘扎說明 [U3]"
         msg "${CYAN}5.${NC} 危險：試用上游 latest 核心（失敗自動回滾）[U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主選單"
-        read -r -p '請選擇 [0-5]: ' ota_choice || return 0
+        read -r -p '請選擇 [0-6]: ' ota_choice || return 0
             ;;
         *)
         msg "${BOLD}${GREEN}脚本 OTA、Xray Geo 与核心无损升级${NC}"
@@ -5361,8 +5385,9 @@ ota_and_geo_menu() {
         msg "${CYAN}3.${NC} 仅升级当前已安装协议核心，不重置节点参数"
         msg "${CYAN}4.${NC} 查看兼容钉扎说明 [U3]"
         msg "${CYAN}5.${NC} 危险：试用上游 latest 核心（失败自动回滚）[U3]"
+        msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主菜单"
-        read -r -p '请选择 [0-5]: ' ota_choice || return 0
+        read -r -p '请选择 [0-6]: ' ota_choice || return 0
             ;;
     esac
     # M-36: normalize Persian/Arabic digits for every language branch
@@ -5375,6 +5400,7 @@ ota_and_geo_menu() {
         3) upgrade_current_cores_only ;;
         4) show_core_pin_docs ;;
         5) try_latest_cores_danger ;;
+        6) core_rollback_menu ;;
         # 0/Enter goes back (header contract, cf. R16-F16-03):
         # empty input returns instead of "invalid input".
         "" ) return 0 ;;
@@ -6319,6 +6345,8 @@ Usage:
                                       安全转换旧版备份为 manifest v3 / Safely convert a legacy backup to manifest v3
   bash install.sh --xray-config-autorecover
                                       xray 配置损坏时从可信备份自动恢复一次（探针调用） / Auto-recover a damaged Xray config once from a trusted backup (probe call)
+  bash install.sh deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
+                                      非交互参数化部署/策略/升级（JSON 清单，密钥单独 0600 文件）/ Parameterized deploy/policy/upgrade from a JSON manifest
   bash install.sh --help             显示命令行帮助 / Show help
 EOF_HELP
 }

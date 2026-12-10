@@ -1955,6 +1955,9 @@ do_cleanup() {
         msg "${GREEN}$(tr_msg cu_full_done)${NC}"
         exit 0
     fi
+    # Fusion: policy, derived artifacts and core history go with the stack.
+    rm -f -- "$ABOX_DIR/.cn-block-policy.json" 2>/dev/null || true
+    rm -rf -- "$ABOX_DIR/cn-block" "$ABOX_DIR/core-history" 2>/dev/null || true
     remove_abox_env_file || die "$(tr_msg cl_env_clean)"
     for runtime_file in "$ABOX_DIR/traffic_monitor.sh" "$ABOX_DIR/geo_update.sh" "$ABOX_DIR/socket_probe.sh"; do
         remove_owned_runtime_helper "$runtime_file" || die "$(tprintf cl_runtime_clean "$runtime_file")"
@@ -5669,7 +5672,7 @@ remove_single_protocol_menu() {
         _freed_ports=$(removed_inbound_ports "$_cfg_stripped" "${tags[@]}" 2>/dev/null | sort -u || true)
         rm -f -- "$_cfg_stripped"
     fi
-    read -r -p "$(tr_msg cl_confirm_one) ${label} [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_one) ${label} [y/n] (Enter = No): " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     if [[ "$core" == 'hy2' ]]; then
         if ! _remove_hy2_official; then
@@ -6130,7 +6133,7 @@ clear_all_protocols() {
     # was already MANUAL_STOPPED.
     local _wiped_xray=0 _wiped_singbox=0 _wiped_hy2=0 _wiped_ss=0 _clr_stop_failed=0
     local -a all_tags=()
-    read -r -p "$(tr_msg cl_confirm_all) [Y/N]: " answer || return 0
+    read -r -p "$(tr_msg cl_confirm_all) [y/n] (Enter = No): " answer || return 0
     is_yes "$answer" || { msg "${GREEN}$(tr_msg remove_cancelled)${NC}"; return 0; }
     # R26-H-NF-04: record the cleared desired state BEFORE removing
     # anything, so the health probe cannot restart or self-heal a stack

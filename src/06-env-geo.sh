@@ -1002,7 +1002,7 @@ EOF_F2B_FILTER
         f2b_ver=$(fail2ban-client --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
         if [[ -n "$f2b_ver" ]] && awk -v v="$f2b_ver" 'BEGIN { split(v, a, "."); exit !(a[1] > 0 || (a[1] == 0 && a[2] >= 11)) }'; then
             f2b_inc='bantime.increment = true
-bantime.factor = 2
+bantime.factor = 1
 bantime.maxtime = 86400'
         fi
         tcp_ports="${tcp_ports%,}"; udp_ports="${udp_ports%,}"
@@ -1022,7 +1022,14 @@ bantime.maxtime = 86400'
                     f2b_action='firewallcmd-multiport'
                     ;;
                 ufw) f2b_action='ufw' ;;
-                iptables) f2b_action='iptables-multiport' ;;
+                iptables)
+                    # nftables first when available, iptables fallback.
+                    if command -v nft >/dev/null 2>&1 && [[ -r /etc/fail2ban/action.d/nftables.conf ]]; then
+                        f2b_action='nftables'
+                    else
+                        f2b_action='iptables-multiport'
+                    fi
+                    ;;
                 *) _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tprintf ad_backend_unsupported "$f2b_backend")" ;;
             esac
             [[ -r "/etc/fail2ban/action.d/${f2b_action}.conf" ]] || {
@@ -1064,7 +1071,11 @@ EOF_F2B_DEFAULT
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_tcp_action="ufw[name=${tcp_jail}]"
                 else
-                    f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_tcp_action="nftables[type=multiport, name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    else
+                        f2b_tcp_action="${f2b_action}[name=${tcp_jail}, port=\"${tcp_grp}\", protocol=tcp]"
+                    fi
                 fi
                 cat >> "$jail_tmp" <<EOF_F2B_TCP || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
 [${tcp_jail}]
@@ -1096,7 +1107,11 @@ EOF_F2B_TCP
                 if [[ "$f2b_action" == 'ufw' ]]; then
                     f2b_udp_action="ufw[name=${udp_jail}]"
                 else
-                    f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    if [[ "$f2b_action" == 'nftables' ]]; then
+                        f2b_udp_action="nftables[type=multiport, name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    else
+                        f2b_udp_action="${f2b_action}[name=${udp_jail}, port=\"${udp_grp}\", protocol=udp]"
+                    fi
                 fi
                 # S44 (GPT-19 + argon P1-5): the UDP jail reads xray-error.log
                 # too -- Xray SS/SOCKS dual-stack ports land here, but Xray UDP
@@ -1120,6 +1135,42 @@ ${f2b_inc}
 action = ${f2b_udp_action}
 EOF_F2B_UDP
             done
+        fi
+        # Explicit sshd jail: 5 tries / 10 min -> 1 h ban, doubling to
+        # a 1-week cap; port from the live SSH listener; the current
+        # SSH source IP is whitelisted so the operator cannot lock
+        # themselves out.
+        if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
+            local _ssh_ports='' _ssh_ignore='127.0.0.1/8 ::1' _ssh_action=''
+            _ssh_ports=$(ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd, -)
+            [[ -n "$_ssh_ports" ]] || _ssh_ports='22'
+            local _src_ip="${SSH_CLIENT:-}"; _src_ip="${_src_ip%% *}"
+            if [[ -z "$_src_ip" ]]; then
+                _src_ip=$(ss -tn state established "( sport = :${_ssh_ports%%,*} )" 2>/dev/null \
+                    | awk 'NR>1 {n=split($5,a,":"); print substr($5,1,length($5)-length(a[n])-1); exit}')
+                _src_ip="${_src_ip#[}"; _src_ip="${_src_ip%]}"
+            fi
+            [[ "$_src_ip" =~ ^[0-9a-fA-F.:]+$ ]] && _ssh_ignore="$_ssh_ignore $_src_ip"
+            case "$f2b_action" in
+                ufw) _ssh_action='ufw[name=sshd]' ;;
+                nftables) _ssh_action="nftables[type=multiport, name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+                *) _ssh_action="${f2b_action}[name=sshd, port=\"${_ssh_ports}\", protocol=tcp]" ;;
+            esac
+            cat >> "$jail_tmp" <<EOF_F2B_SSHD || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg setup_active_defense_jail_append_fail)"; }
+[sshd]
+enabled = true
+ignoreip = ${_ssh_ignore}
+port = ${_ssh_ports}
+filter = sshd
+maxretry = 5
+findtime = 600
+bantime = 3600
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
+action = ${_ssh_action}
+EOF_F2B_SSHD
         fi
         if [[ -n "$tcp_ports" || -n "$udp_ports" ]]; then
             chmod 644 "$jail_tmp" || { _f2b_restore_backups_or_keep "$filter_bak" "$jail_bak"; rm -f -- "$jail_tmp"; die "$(tr_msg ad_jail_chmod)"; }
@@ -2286,6 +2337,9 @@ PY_XRC_ENUM
         fi
     fi
     if (( _restart_ok == 1 )); then
+        # Fusion: a restored backup may predate the CN blacklist policy;
+        # re-sync the segment and restart once more if it changed.
+        cn_sync_xray_live_restart_if_changed "$cfg" || true
         _xrc_marker_append "$marker" restored "$bad_sha" "$_good_src" || true
         _st_tmp=$(umask 077; mktemp "$(dirname "$statusf")/.xray-cfg-autorecover.status.XXXXXX") 2>/dev/null || true
         if [[ -n "$_st_tmp" ]]; then
@@ -3287,7 +3341,10 @@ setup_geo_cron() {
     local _l8_scripts_only=0
     [[ "${1:-}" == 'scripts-only' ]] && _l8_scripts_only=1
     command -v flock >/dev/null 2>&1 || die "$(tr_msg setup_geo_cron_flock_missing)"
-    if ! abox_owns_service xray; then
+    # Fusion: geo data also feeds the CN blacklist on sing-box/Hysteria/SS,
+    # so the weekly update stays installed while that policy is on even
+    # without an Xray stack.
+    if ! abox_owns_service xray && ! cn_block_enabled; then
         # L8: in 'scripts-only' mode the cron block is owned by the
         # restore merge; only the helper script is removed here.
         if (( _l8_scripts_only == 0 )); then
@@ -4067,10 +4124,21 @@ mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; res
 [[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
+# Fusion: without an Xray unit (CN blacklist on other cores only) there is
+# nothing to restart here; the derived-artifact refresh below restarts the
+# affected cores. A present-but-failing Xray still rolls the generation back.
 if is_systemd; then
-    systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
+    if [[ -f /etc/systemd/system/xray.service ]]; then
+        systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
+    else
+        restart_ok=1
+    fi
 else
-    rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
+    if [[ -x /etc/init.d/xray ]]; then
+        rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
+    else
+        restart_ok=1
+    fi
 fi
 if [[ "$restart_ok" != 1 ]]; then
     restore_geo_transaction || exit 1
@@ -4083,6 +4151,12 @@ if ! update_geo_ownership; then
     exit 1
 fi
 _geo_remove_transaction || exit 1
+# Fusion: re-derive CN-blacklist artifacts from the new generation and
+# re-sync every core. Failure keeps the previous derived generation; the
+# .dat pair itself is already committed and Xray/Hysteria read it directly.
+if [[ -f /etc/ddr/A-Box.sh ]]; then
+    /bin/bash /etc/ddr/A-Box.sh --cn-block-refresh >/dev/null 2>&1 || true
+fi
 EOF_GEO
     if [[ "${INIT_SYS:-}" == systemd ]]; then
         sed -i "s|^INIT_SYS_EXPECTED=.*|INIT_SYS_EXPECTED='systemd'|" "$ABOX_DIR/geo_update.sh" || die "$(tr_msg gu_mark)"
@@ -4095,7 +4169,7 @@ EOF_GEO
     # L8: in 'scripts-only' mode the cron block is installed by the
     # restore merge, not here.
     if (( _l8_scripts_only == 0 )); then
-        install_abox_cron_block GEO "0 3 * * 1 /bin/bash $ABOX_DIR/geo_update.sh >/dev/null 2>&1"
+        install_abox_cron_block GEO "17 3 * * * /bin/bash $ABOX_DIR/geo_update.sh >/dev/null 2>&1"
     fi
 }
 

@@ -3725,6 +3725,9 @@ backend = polling
 maxretry = 10
 findtime = 600
 bantime = 86400
+bantime.increment = true
+bantime.factor = 1
+bantime.maxtime = 604800
 action = ${action}
 EOF_WF2B_JAIL
     if ! validate_fail2ban_config >/dev/null 2>&1; then
@@ -8490,23 +8493,23 @@ wallos_install_or_update() {
     local confirm_prompt
     case "${ABOX_LANG:-zh}" in
         en)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='WARNING: Wallos will be published on every IPv4 interface over plain HTTP. Continue only behind a trusted firewall/HTTPS reverse proxy. [Y/N]: '
-            else confirm_prompt='Wallos stores personal financial data and binds only to 127.0.0.1 by default. Use an HTTPS reverse proxy or SSH tunnel for remote access. Continue? [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='WARNING: Wallos will be published on every IPv4 interface over plain HTTP. Continue only behind a trusted firewall/HTTPS reverse proxy. [y/n] (Enter = No): '
+            else confirm_prompt='Wallos stores personal financial data and binds only to 127.0.0.1 by default. Use an HTTPS reverse proxy or SSH tunnel for remote access. Continue? [y/n] (Enter = No): '; fi ;;
         ru)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='ВНИМАНИЕ: Wallos будет доступен на всех IPv4-интерфейсах без TLS. Продолжайте только при наличии firewall/HTTPS reverse proxy. [Y/N]: '
-            else confirm_prompt='Wallos хранит личные данные и по умолчанию привязан только к 127.0.0.1; используйте HTTPS reverse proxy или SSH-туннель. Продолжить? [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='ВНИМАНИЕ: Wallos будет доступен на всех IPv4-интерфейсах без TLS. Продолжайте только при наличии firewall/HTTPS reverse proxy. [y/n] (Enter = No): '
+            else confirm_prompt='Wallos хранит личные данные и по умолчанию привязан только к 127.0.0.1; используйте HTTPS reverse proxy или SSH-туннель. Продолжить? [y/n] (Enter = No): '; fi ;;
         fa)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='هشدار: Wallos روی همه رابط‌های IPv4 با HTTP بدون TLS منتشر می‌شود؛ فقط با فایروال/پروکسی HTTPS مطمئن ادامه دهید. [Y/N]: '
-            else confirm_prompt='Wallos به‌طور پیش‌فرض فقط به 127.0.0.1 متصل است؛ برای دسترسی راه دور از HTTPS reverse proxy یا SSH tunnel استفاده کنید. ادامه؟ [Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='هشدار: Wallos روی همه رابط‌های IPv4 با HTTP بدون TLS منتشر می‌شود؛ فقط با فایروال/پروکسی HTTPS مطمئن ادامه دهید. [y/n] (Enter = No): '
+            else confirm_prompt='Wallos به‌طور پیش‌فرض فقط به 127.0.0.1 متصل است؛ برای دسترسی راه دور از HTTPS reverse proxy یا SSH tunnel استفاده کنید. ادامه؟ [y/n] (Enter = No): '; fi ;;
         zh-tw)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 將以明文 HTTP 繫結所有 IPv4 網絡卡。只有已配置防火牆/HTTPS 反向代理時才繼續。[Y/N]: '
-            else confirm_prompt='Wallos 儲存個人財務資料，預設僅繫結 127.0.0.1；遠端訪問請配置 HTTPS 反向代理或 SSH 隧道。是否繼續？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 將以明文 HTTP 繫結所有 IPv4 網絡卡。只有已配置防火牆/HTTPS 反向代理時才繼續。[y/n] (Enter = No): '
+            else confirm_prompt='Wallos 儲存個人財務資料，預設僅繫結 127.0.0.1；遠端訪問請配置 HTTPS 反向代理或 SSH 隧道。是否繼續？[y/n] (Enter = No): '; fi ;;
         ja)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告: Wallos はすべての IPv4 インターフェースで平文 HTTP を公開します。信頼できるファイアウォールまたは HTTPS リバースプロキシの背後でのみ続行してください。[Y/N]: '
-            else confirm_prompt='Wallos は個人のサブスクリプション / 財務データを保存します。デフォルトでは 127.0.0.1 のみにバインドされます。リモートアクセスには HTTPS リバースプロキシまたは SSH トンネルを設定してください。続行しますか？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告: Wallos はすべての IPv4 インターフェースで平文 HTTP を公開します。信頼できるファイアウォールまたは HTTPS リバースプロキシの背後でのみ続行してください。[y/n] (Enter = No): '
+            else confirm_prompt='Wallos は個人のサブスクリプション / 財務データを保存します。デフォルトでは 127.0.0.1 のみにバインドされます。リモートアクセスには HTTPS リバースプロキシまたは SSH トンネルを設定してください。続行しますか？[y/n] (Enter = No): '; fi ;;
         *)
-            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 将以明文 HTTP 绑定所有 IPv4 网卡。只有已配置防火墙/HTTPS 反向代理时才继续。[Y/N]: '
-            else confirm_prompt='Wallos 存储个人财务数据，默认仅绑定 127.0.0.1；远程访问请配置 HTTPS 反向代理或 SSH 隧道。是否继续？[Y/N]: '; fi ;;
+            if [[ "$bind_address" == 0.0.0.0 ]]; then confirm_prompt='警告：Wallos 将以明文 HTTP 绑定所有 IPv4 网卡。只有已配置防火墙/HTTPS 反向代理时才继续。[y/n] (Enter = No): '
+            else confirm_prompt='Wallos 存储个人财务数据，默认仅绑定 127.0.0.1；远程访问请配置 HTTPS 反向代理或 SSH 隧道。是否继续？[y/n] (Enter = No): '; fi ;;
     esac
     if [[ "$wmode" != local && "$_bind_chosen" != 1 ]]; then
         if [[ "$wmode" == https ]]; then
@@ -10287,6 +10290,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 IP whitelist"
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -10303,6 +10307,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP (SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -10319,6 +10324,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید آی‌پی SS-2022"
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -10335,6 +10341,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 訪問白名單"
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -10351,6 +10358,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 IPホワイトリスト"
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -10367,10 +10375,11 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 访问白名单"
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
+            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
             ;;
     esac
     local bench_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-17]: ' ;; ru) select_prompt='Выберите [0–17]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-17]: ' ;; zh-tw) select_prompt='請選擇 [0-17]：' ;; *) select_prompt='请选择 [0-17]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-18]: ' ;; ru) select_prompt='Выберите [0–18]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-18]: ' ;; zh-tw) select_prompt='請選擇 [0-18]：' ;; *) select_prompt='请选择 [0-18]：' ;; esac
     read -r -p "$select_prompt" bench_choice || return 0
     bench_choice=$(normalize_fa_ar_digits "${bench_choice:-}")
     case "$bench_choice" in
@@ -10391,6 +10400,7 @@ vps_benchmark_menu() {
         15) wallos_menu ;;
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
+        18) ssh_key_only_guide; pause_return ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
         # falling into `*)` as "invalid input".

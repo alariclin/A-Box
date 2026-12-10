@@ -461,6 +461,7 @@ pre_install_setup() {
             ;;
     esac
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
+    cn_block_deploy_prompt
 
     # Capture each wizard SNI via file so the per-inbound explicit
     # flag (typed vs Enter-accepted, recorded by prompt_reality_sni)
@@ -468,14 +469,14 @@ pre_install_setup() {
     # used to infer intent after the fact.
     local _pi_sni_tmp=''
     if [[ "$HAS_VISION" == 'true' ]]; then
-        VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT") || die "$(tprintf pi_port_closed "$L_VISION")"
+        VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT" vless_port) || die "$(tprintf pi_port_closed "$L_VISION")"
         _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
         prompt_reality_sni "$L_VISION" "$VLESS_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_VISION")"; }
         VISION_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
         ABOX_VISION_SNI_EXPLICIT="${ABOX_PROMPT_SNI_EXPLICIT:-0}"
     fi
     if [[ "$HAS_XHTTP" == 'true' ]]; then
-        XHTTP_PORT=$(prompt_port_input "$L_XHTTP" "$DEF_X_PORT") || die "$(tprintf pi_port_closed "$L_XHTTP")"
+        XHTTP_PORT=$(prompt_port_input "$L_XHTTP" "$DEF_X_PORT" xhttp_port) || die "$(tprintf pi_port_closed "$L_XHTTP")"
         _pi_sni_tmp=$(mktemp /tmp/A-Box-sni-choice.XXXXXX) || die "$(tr_msg dp_tmpfile)"
         prompt_reality_sni "$L_XHTTP" "$XHTTP_PORT" > "$_pi_sni_tmp" || { rm -f -- "$_pi_sni_tmp"; die "$(tprintf pi_sni_closed "$L_XHTTP")"; }
         XHTTP_SNI=$(cat -- "$_pi_sni_tmp"); rm -f -- "$_pi_sni_tmp"
@@ -484,12 +485,12 @@ pre_install_setup() {
     VLESS_SNI=${VISION_SNI:-${XHTTP_SNI:-${ABOX_AUTO_SNI_SELECTED:-}}}
 
     if [[ "$HAS_HY2" == 'true' ]]; then
-        HY2_BASE_PORT=$(prompt_port_input "$L_HY2" "$DEF_H_PORT") || die "$(tprintf pi_port_closed "$L_HY2")"
+        HY2_BASE_PORT=$(prompt_port_input "$L_HY2" "$DEF_H_PORT" hy2_port) || die "$(tprintf pi_port_closed "$L_HY2")"
 
         if [[ "$CORE_IN" == 'singbox' && "${HY2_IMPL:-}" != 'native' ]]; then
-            read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain_sb)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
+            abox_answer_read hy2_domain INPUT_H_DOMAIN "   ${L_HY2} $(tr_msg pi_hy2_domain_sb)" || die "$(tr_msg pi_input_closed)"
         else
-            read -r -p "   ${L_HY2} $(tr_msg pi_hy2_domain)" INPUT_H_DOMAIN || die "$(tr_msg pi_input_closed)"
+            abox_answer_read hy2_domain INPUT_H_DOMAIN "   ${L_HY2} $(tr_msg pi_hy2_domain)" || die "$(tr_msg pi_input_closed)"
         fi
         HY2_DOMAIN="$INPUT_H_DOMAIN"
         if [[ -n "$HY2_DOMAIN" ]]; then
@@ -507,22 +508,22 @@ pre_install_setup() {
                     local INPUT_ACME_DNS INPUT_CF_TOKEN
                     case "${ABOX_LANG:-zh}" in
                         en)
-                        read -r -p "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ru)
-                        read -r -p "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         fa)
-                        read -r -p "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ja)
-                            read -r -p "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                            abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         zh-tw)
-                        read -r -p "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         *)
-                        read -r -p "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[Y/N]: " INPUT_ACME_DNS || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                     esac
                     if is_yes "$INPUT_ACME_DNS"; then
@@ -541,7 +542,7 @@ pre_install_setup() {
             fi
         fi
 
-        read -r -p "   ${L_HY2} $(tr_msg pi_hop)" INPUT_H_HOP || die "$(tr_msg pi_input_closed)"
+        abox_answer_read hy2_hop INPUT_H_HOP "   ${L_HY2} $(tr_msg pi_hop)" || die "$(tr_msg pi_input_closed)"
         if is_yes "$INPUT_H_HOP"; then
             HY2_HOP='true'
             HY2_RANGE_START=20000
@@ -570,15 +571,15 @@ pre_install_setup() {
             HY2_MONITOR_PORT="$HY2_BASE_PORT"
         fi
 
-        HY2_DOWN=$(prompt_hy2_bandwidth_mbps_input "   ${L_HY2} $(tr_msg pi_down)" 1000) || die "$(tr_msg pi_down_closed)"
-        HY2_UP=$(prompt_hy2_bandwidth_mbps_input "   ${L_HY2} $(tr_msg pi_up)" 100) || die "$(tr_msg pi_up_closed)"
+        HY2_DOWN=$(prompt_hy2_bandwidth_mbps_input "   ${L_HY2} $(tr_msg pi_down)" 1000 hy2_down) || die "$(tr_msg pi_down_closed)"
+        HY2_UP=$(prompt_hy2_bandwidth_mbps_input "   ${L_HY2} $(tr_msg pi_up)" 100 hy2_up) || die "$(tr_msg pi_up_closed)"
 
         local masq_default="https://${VISION_SNI:-${XHTTP_SNI:-www.samsung.com}}/"
-        HY2_MASQ_URL=$(prompt_https_url "   ${L_HY2} $(tprintf pi_hy2_masq_prompt "$masq_default")" "$masq_default") || die "$(tr_msg pi_hy2_masq_closed)"
+        HY2_MASQ_URL=$(prompt_https_url "   ${L_HY2} $(tprintf pi_hy2_masq_prompt "$masq_default")" "$masq_default" hy2_masq) || die "$(tr_msg pi_hy2_masq_closed)"
     fi
     if [[ "$HAS_SS" == 'true' ]]; then
-        SS_PORT=$(prompt_ss_port_input "$L_SS" "$DEF_S_PORT") || die "$(tr_msg pi_ss_port_closed)"
-        read -r -p "   ${L_SS} $(tr_msg pi_ss_wl)" INPUT_SS_WL || die "$(tr_msg pi_input_closed)"
+        SS_PORT=$(prompt_ss_port_input "$L_SS" "$DEF_S_PORT" ss_port) || die "$(tr_msg pi_ss_port_closed)"
+        abox_answer_read ss_whitelist INPUT_SS_WL "   ${L_SS} $(tr_msg pi_ss_wl)" || die "$(tr_msg pi_input_closed)"
         SS_WHITELIST_IP="$INPUT_SS_WL"
         if [[ -n "$SS_WHITELIST_IP" ]]; then
             read -r -a ss_whitelist_ips <<< "$SS_WHITELIST_IP"
@@ -598,22 +599,22 @@ pre_install_setup() {
     else
         case "${ABOX_LANG:-zh}" in
             en)
-            read -r -p "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             ru)
-            read -r -p "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             fa)
-            read -r -p "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             ja)
-                read -r -p "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+                abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             zh-tw)
-            read -r -p "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             *)
-            read -r -p "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [Y/N]: " INPUT_KA || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
         esac
         is_yes "$INPUT_KA" && ENABLE_KEEPALIVE='true' || ENABLE_KEEPALIVE='false'
@@ -791,6 +792,8 @@ build_xray_config() {
         inbounds:([{listen:"127.0.0.1", port:10085, protocol:"dokodemo-door", settings:{address:"127.0.0.1"}, tag:"api"}] + $inbounds[0]),
         outbounds: ([{protocol:"freedom", tag:"direct"}, {protocol:"blackhole", tag:"block"}, {protocol:"freedom", tag:"api"}] + $rs_ob[0])
     }' > "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bx_json)"; }
+    # Fusion: mainland blacklist segment per policy file (default off).
+    cn_sync_json_config xray "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg cn_block_derive_fail)"; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bx_chmod)"; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bx_commit)"; }
@@ -2826,6 +2829,7 @@ singbox_apply_loopback_guard() {
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$src" || { rm -f -- "$_tmp"; return 1; }
+    cn_sync_json_config singbox "$src"
 }
 
 # H-07: enforce the loopback guard on an Xray config file in place.
@@ -2936,6 +2940,7 @@ xray_apply_loopback_guard() {
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$src" || { rm -f -- "$_tmp"; return 1; }
+    cn_sync_json_config xray "$src"
 }
 
 build_singbox_config() {
@@ -3025,11 +3030,12 @@ build_singbox_config() {
         log:{level:"warn", timestamp:true, output:"/var/log/A-Box-singbox.log"},
         route: ({rules: (([{network:["tcp"], action:"sniff"},{action:"resolve"},{ip_cidr:["127.0.0.0/8","::1/128"], action:"reject"},{protocol:"bittorrent", action:"reject"}] + $rs_rules[0])), auto_detect_interface:true}
             + (if ($tags | length) > 0 then {rule_set: ($tags | map({type:"remote", tag:., format:"binary",
-                url:("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/" + . + ".srs"),
+                url:(if startswith("geoip-") then "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/" + . + ".srs" else "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/" + . + ".srs" end),
                 http_client:"abox-dl"}))} else {} end)),
         inbounds:$inbounds[0],
         outbounds: ([{type:"direct", tag:"direct"}] + $obs)
     } + (if ($eps | length) > 0 then {endpoints:$eps} else {} end) + (if ($tags | length) > 0 then {http_clients:[{tag:"abox-dl"}]} else {} end)' > "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bs2_json)"; }
+    cn_sync_json_config singbox "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg cn_block_derive_fail)"; }
     chmod 600 "$tmp_out" || { rm -f "$tmp_out"; die "$(tr_msg bs2_chmod)"; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
     [[ -d "$out" ]] && { rm -f "$tmp_out"; die "$(tr_msg bs2_commit)"; }
@@ -3266,7 +3272,8 @@ EOF_HY2
         return 1
     }
 
-    [[ -s "$out" && -f "$out" && ! -L "$out" ]]
+    [[ -s "$out" && -f "$out" && ! -L "$out" ]] || return 1
+    cn_sync_hy2_config
 }
 
 # R3C8-03: official HY2 port hopping runs as abox-hysteria with
@@ -3503,6 +3510,7 @@ build_shadowsocks_config() {
     chmod 600 "$tmp_out" || { rm -f -- "$tmp_out"; die "$(tr_msg ss_native_cfg_perm_fail)"; }
     ABOX_DEPLOY_TX_MUTATED=1
     mv -f -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; die "$(tr_msg ss_native_cfg_commit_fail)"; }
+    cn_sync_ss_config || die "$(tr_msg cn_block_derive_fail)"
 }
 
 # Companion half: SS_PORT/SS_PASS/firewall/transaction are already set
@@ -3990,7 +3998,14 @@ install_file_atomically() {
     return 0
 }
 
-install_binary_atomically() { install_file_atomically "$1" "$2" 755; }
+install_binary_atomically() {
+    # Fusion: retain the outgoing core binary (current + two generations)
+    # before replacing it, so OTA/deploy is always reversible offline.
+    if core_name_for_path "$2" >/dev/null 2>&1 && [[ -f "$2" && ! -L "$2" ]]; then
+        core_history_retain "$2" || return 1
+    fi
+    install_file_atomically "$1" "$2" 755
+}
 
 rollback_binary_install() {
     local bin="$1" backup="${2:-}"
@@ -6507,7 +6522,7 @@ singbox_vendor_takeover_gate() {
         state_enabled=$(systemctl is-enabled sing-box.service 2>/dev/null || echo unknown)
         state_active=$(systemctl is-active sing-box.service 2>/dev/null || echo unknown)
         msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, enabled=$state_enabled, active=$state_active. Takeover will replace its unit with the A-Box unit."
-        read -r -p "Continue takeover and replace the existing sing-box service? [Y/N]: " answer || return 1
+        read -r -p "Continue takeover and replace the existing sing-box service? [y/n] (Enter = No): " answer || return 1
         case "$answer" in
             Y|y|Yes|YES|yes) ;;
             *) return 1 ;;
@@ -6526,7 +6541,7 @@ singbox_vendor_takeover_gate() {
     vendor_unit='/etc/init.d/sing-box'
     rc-service sing-box status >/dev/null 2>&1; _orc_rc=$?
     msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, rc-status=$_orc_rc. Takeover will replace its init script with the A-Box one."
-    read -r -p "Continue takeover and replace the existing sing-box service? [Y/N]: " answer || return 1
+    read -r -p "Continue takeover and replace the existing sing-box service? [y/n] (Enter = No): " answer || return 1
     case "$answer" in
         Y|y|Yes|YES|yes) ;;
         *) return 1 ;;

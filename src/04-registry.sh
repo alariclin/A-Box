@@ -3675,7 +3675,9 @@ confirm_deployment_replacement() {
     # R14-F05-05: a failed read must refuse, even when it already
     # stored a partial answer (e.g. '1' with no trailing newline,
     # then EOF): only a successful read counts as confirmation.
+    if answer=$(abox_answer_get replace_choice); then :; else
     read -r -p "$(tr_msg dp_choice_prompt)" answer || { die "$(tr_msg dp_cancelled)"; return 1; }
+    fi
     answer=$(normalize_fa_ar_digits "${answer:-}")
     case "$answer" in
         2)
@@ -3694,7 +3696,9 @@ confirm_deployment_replacement() {
             done
             if [[ -n "$_other_stacks" ]]; then
                 msg "${YELLOW}$(tprintf dp_prune_warn "${next_core}-${next_mode}" "${_other_stacks% }")${NC}"
+                if _answer2=$(abox_answer_get prune_confirm); then :; else
                 read -r -p "$(tr_msg dp_prune_confirm)" _answer2 || { die "$(tr_msg dp_cancelled)"; return 1; }
+                fi
                 is_yes "$_answer2" || { die "$(tr_msg dp_cancelled)"; return 1; }
             fi
             ABOX_PRESERVE_STANDALONE=1; msg "${GREEN}$(tr_msg dp_preserve_on)${NC}"

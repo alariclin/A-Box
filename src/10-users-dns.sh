@@ -12,37 +12,37 @@ one_click_reality_deploy() {
             msg "Defaults: port 443, SNI auto-selected from this VPS by probing; if no candidate qualifies, one-click setup stops without substituting a default name. KeepAlive off."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='Deploy one-click Vision REALITY now? [Y/N]: ' ;;
+            prompt='Deploy one-click Vision REALITY now? [y/n] (Enter = No): ' ;;
         ru)
             msg "${RED}${BOLD}Vision REALITY в один клик${NC}"
             msg "По умолчанию: порт 443, SNI выбирается по пробам этого VPS; если ни один кандидат не подходит, установка в один клик останавливается без подстановки имени по умолчанию. KeepAlive выключен."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='Запустить установку Vision REALITY в один клик? [Y/N]: ' ;;
+            prompt='Запустить установку Vision REALITY в один клик? [y/n] (Enter = No): ' ;;
         fa)
             msg "${RED}${BOLD}نصب یک‌کلیکی Vision REALITY${NC}"
             msg "پیش‌فرض: پورت 443، SNI با آزمون‌های همین VPS انتخاب می‌شود؛ اگر هیچ گزینه‌ای واجد شرایط نباشد، نصب یک‌کلیکی بدون جایگزینی نام پیش‌فرض متوقف می‌شود. KeepAlive خاموش است."
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [Y/N]: ' ;;
+            prompt='نصب یک‌کلیکی Vision REALITY آغاز شود؟ [y/n] (Enter = No): ' ;;
         ja)
             msg "${RED}${BOLD}ワンクリック Vision REALITY${NC}"
             msg "デフォルト: port 443。SNI はこの VPS での実測により自動選択されます。適格な候補がない場合、既定名への置き換えなしにワンクリックインストールは停止します。KeepAlive は無効です。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[Y/N]: ' ;;
+            prompt='今すぐ Vision REALITY をワンクリックでデプロイしますか？[y/n] (Enter = No): ' ;;
         zh-tw)
             msg "${RED}${BOLD}一鍵 Vision REALITY${NC}"
             msg "預設：連接埠 443，SNI 依本 VPS 實測自動選擇；若無合格候選，一鍵安裝會停止，不會代入預設名稱。KeepAlive 關閉。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='現在開始一鍵部署 Vision REALITY？[Y/N]: ' ;;
+            prompt='現在開始一鍵部署 Vision REALITY？[y/n] (Enter = No): ' ;;
         *)
             msg "${RED}${BOLD}一键 Vision REALITY${NC}"
             msg "默认：端口 443，SNI 根据本 VPS 实测自动选择；若无合格候选，一键安装会停止，不会代入默认名称。KeepAlive 关闭。"
             msg "${CYAN}1.${NC} Xray Vision REALITY"
             msg "${CYAN}2.${NC} sing-box Vision REALITY"
-            prompt='现在开始一键部署 Vision REALITY？[Y/N]: ' ;;
+            prompt='现在开始一键部署 Vision REALITY？[y/n] (Enter = No): ' ;;
     esac
     msg "${CYAN}0.${NC} $(tr_msg one_click_reality_deploy_cancel_back)"
     read -r -p 'Select [0-2]: ' choice || return 0
@@ -3674,7 +3674,7 @@ users_inbound_menu() {
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick_del)") || { pause_return; continue; }
                 [[ -n "$nm" && "$nm" != 'main' ]] || { msg "${RED}$(tr_msg mu_main_keep)${NC}"; pause_return; continue; }
                 local del_answer=''
-                read -r -p "$(printf '%s %s ? [Y/N]: ' "$(tr_msg mu_del_confirm)" "$nm")" del_answer || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                read -r -p "$(printf '%s %s ? [y/n] (Enter = No): ' "$(tr_msg mu_del_confirm)" "$nm")" del_answer || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 is_yes "$del_answer" || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '.users |= map(select(.name != $n))') || continue
                 if users_apply_reg "$core" "$tag" "$new" "$old"; then msg "${GREEN}$(tr_msg mu_deleted): ${nm}${NC}"; else msg "${RED}$(tr_msg mu_del_fail)${NC}"; fi
@@ -3751,7 +3751,7 @@ users_inbound_menu() {
             8)
                 nm=$(users_pick_user "$reg" "$(tr_msg mu_pick)") || { pause_return; continue; }
                 if [[ "$proto" == 'snell' && "$nm" == 'main' ]] && [[ "$(printf '%s' "$old" | jq -r '.users[] | select(.name == "main") | .disabled // false' 2>/dev/null)" != 'true' ]]; then
-                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                    confirm_yes_no "$(tr_msg snell_main_disable_warn) [y/n] (Enter = No): " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 fi
                 new=$(printf '%s' "$old" | jq -c --arg n "$nm" '
                     .users |= map(if .name == $n then .disabled = (.disabled != true) | (if .disabled == false then .blocked = "" else . end) else . end)') || continue
@@ -3759,7 +3759,7 @@ users_inbound_menu() {
                 pause_return ;;
             9)
                 if [[ "$proto" == 'snell' ]]; then msg "${YELLOW}$(tr_msg snell_single_user_note)${NC}"; pause_return; continue; fi
-                confirm_yes_no "$(tr_msg mu_reimport_confirm) [Y/N]: " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
+                confirm_yes_no "$(tr_msg mu_reimport_confirm) [y/n] (Enter = No): " || { msg "$(tr_msg mu_cancelled)"; pause_return; continue; }
                 local re_old='' re_new='' re_tmp=''
                 re_old=$(cat "$reg" 2>/dev/null) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
                 re_tmp=$(mktemp /tmp/A-Box-reimport.XXXXXX) || { msg "${RED}$(tr_msg mu_import_fail)${NC}"; pause_return; continue; }
@@ -6079,17 +6079,17 @@ timezone_choose_from_list() {
     local -a all=() filtered=()
     case "${ABOX_LANG:-zh}" in
         en)
-            title='IANA time zones'; page_label='Current: %s | Search: %s | Total: %s'; number_prompt='Select number; n/p next/previous; s search; 0 back: '; search_prompt='Search timezone: '; invalid_prompt='Enter a number or n/p/s/0.'; range_prompt='Number out of range.'; confirm_prompt='Set timezone to %s? [Y/N]: ' ;;
+            title='IANA time zones'; page_label='Current: %s | Search: %s | Total: %s'; number_prompt='Select number; n/p next/previous; s search; 0 back: '; search_prompt='Search timezone: '; invalid_prompt='Enter a number or n/p/s/0.'; range_prompt='Number out of range.'; confirm_prompt='Set timezone to %s? [y/n] (Enter = No): ' ;;
         ru)
-            title='Часовые пояса IANA'; page_label='Текущий: %s | Поиск: %s | Всего: %s'; number_prompt='Номер; n/p страницы; s поиск; 0 назад: '; search_prompt='Поиск часового пояса: '; invalid_prompt='Введите номер или n/p/s/0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить часовой пояс %s? [Y/N]: ' ;;
+            title='Часовые пояса IANA'; page_label='Текущий: %s | Поиск: %s | Всего: %s'; number_prompt='Номер; n/p страницы; s поиск; 0 назад: '; search_prompt='Поиск часового пояса: '; invalid_prompt='Введите номер или n/p/s/0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить часовой пояс %s? [y/n] (Enter = No): ' ;;
         fa)
-            title='منطقه‌های زمانی IANA'; page_label='فعلی: %s | جست‌وجو: %s | تعداد: %s'; number_prompt='شماره؛ n/p صفحه؛ s جست‌وجو؛ 0 بازگشت: '; search_prompt='جست‌وجوی منطقه زمانی: '; invalid_prompt='شماره یا n/p/s/0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='منطقه زمانی روی %s تنظیم شود؟ [Y/N]: ' ;;
+            title='منطقه‌های زمانی IANA'; page_label='فعلی: %s | جست‌وجو: %s | تعداد: %s'; number_prompt='شماره؛ n/p صفحه؛ s جست‌وجو؛ 0 بازگشت: '; search_prompt='جست‌وجوی منطقه زمانی: '; invalid_prompt='شماره یا n/p/s/0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='منطقه زمانی روی %s تنظیم شود؟ [y/n] (Enter = No): ' ;;
         zh-tw)
-            title='IANA 時區列表'; page_label='當前: %s | 搜尋: %s | 共 %s 項'; number_prompt='輸入編號；n/p 翻頁；s 搜尋；0 返回: '; search_prompt='時區關鍵詞: '; invalid_prompt='請輸入編號或 n/p/s/0。'; range_prompt='編號超出範圍。'; confirm_prompt='確認將時區改為 %s？[Y/N]: ' ;;
+            title='IANA 時區列表'; page_label='當前: %s | 搜尋: %s | 共 %s 項'; number_prompt='輸入編號；n/p 翻頁；s 搜尋；0 返回: '; search_prompt='時區關鍵詞: '; invalid_prompt='請輸入編號或 n/p/s/0。'; range_prompt='編號超出範圍。'; confirm_prompt='確認將時區改為 %s？[y/n] (Enter = No): ' ;;
         ja)
-            title='IANA タイムゾーン一覧'; page_label='現在: %s | 検索: %s | 合計: %s'; number_prompt='番号を選択してください。n/p: 次/前のページ、s: 検索、0: 戻る: '; search_prompt='タイムゾーンを検索: '; invalid_prompt='番号、または n/p/s/0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='タイムゾーンを %s に変更しますか？[Y/N]: ' ;;
+            title='IANA タイムゾーン一覧'; page_label='現在: %s | 検索: %s | 合計: %s'; number_prompt='番号を選択してください。n/p: 次/前のページ、s: 検索、0: 戻る: '; search_prompt='タイムゾーンを検索: '; invalid_prompt='番号、または n/p/s/0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='タイムゾーンを %s に変更しますか？[y/n] (Enter = No): ' ;;
         *)
-            title='IANA 时区列表'; page_label='当前: %s | 搜索: %s | 共 %s 项'; number_prompt='输入编号；n/p 翻页；s 搜索；0 返回: '; search_prompt='时区关键词: '; invalid_prompt='请输入编号或 n/p/s/0。'; range_prompt='编号超出范围。'; confirm_prompt='确认将时区改为 %s？[Y/N]: ' ;;
+            title='IANA 时区列表'; page_label='当前: %s | 搜索: %s | 共 %s 项'; number_prompt='输入编号；n/p 翻页；s 搜索；0 返回: '; search_prompt='时区关键词: '; invalid_prompt='请输入编号或 n/p/s/0。'; range_prompt='编号超出范围。'; confirm_prompt='确认将时区改为 %s？[y/n] (Enter = No): ' ;;
     esac
     mapfile -t all < <(timezone_list_entries | awk 'NF && !seen[$0]++' | LC_ALL=C sort -u)
     for tz in "${all[@]}"; do
@@ -6134,13 +6134,13 @@ timezone_choose_locale() {
     local page=0 page_size=25 first last i value answer title prompt invalid_prompt range_prompt confirm_prompt _formatted_prompt
     local -a locales=()
     case "${ABOX_LANG:-zh}" in
-        en) title='Available system locales'; prompt='Enter number; n/p next/previous; 0 back: '; invalid_prompt='Enter a number, n, p or 0.'; range_prompt='Number out of range.'; confirm_prompt='Set system LANG to %s? [Y/N]: ' ;;
-        ru) title='Доступные системные локали'; prompt='Номер; n/p страницы; 0 назад: '; invalid_prompt='Введите номер, n, p или 0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить системную локаль LANG=%s? [Y/N]: ' ;;
-        fa) title='زبان‌های محلی نصب‌شده'; prompt='شماره؛ n/p صفحه؛ 0 بازگشت: '; invalid_prompt='شماره، n، p یا 0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='مقدار LANG سیستم روی %s تنظیم شود؟ [Y/N]: ' ;;
-        zh-tw) title='可用系統 Locale'; prompt='輸入編號；n/p 翻頁；0 返回: '; invalid_prompt='請輸入編號、n、p 或 0。'; range_prompt='編號超出範圍。'; confirm_prompt='將系統 LANG 設定為 %s？[Y/N]: ' ;;
+        en) title='Available system locales'; prompt='Enter number; n/p next/previous; 0 back: '; invalid_prompt='Enter a number, n, p or 0.'; range_prompt='Number out of range.'; confirm_prompt='Set system LANG to %s? [y/n] (Enter = No): ' ;;
+        ru) title='Доступные системные локали'; prompt='Номер; n/p страницы; 0 назад: '; invalid_prompt='Введите номер, n, p или 0.'; range_prompt='Номер вне диапазона.'; confirm_prompt='Установить системную локаль LANG=%s? [y/n] (Enter = No): ' ;;
+        fa) title='زبان‌های محلی نصب‌شده'; prompt='شماره؛ n/p صفحه؛ 0 بازگشت: '; invalid_prompt='شماره، n، p یا 0 را وارد کنید.'; range_prompt='شماره خارج از محدوده است.'; confirm_prompt='مقدار LANG سیستم روی %s تنظیم شود؟ [y/n] (Enter = No): ' ;;
+        zh-tw) title='可用系統 Locale'; prompt='輸入編號；n/p 翻頁；0 返回: '; invalid_prompt='請輸入編號、n、p 或 0。'; range_prompt='編號超出範圍。'; confirm_prompt='將系統 LANG 設定為 %s？[y/n] (Enter = No): ' ;;
         ja)
-            title='利用可能なシステム Locale'; prompt='番号を入力してください。n/p: 次/前のページ、0: 戻る: '; invalid_prompt='番号、n、p、または 0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='システムの LANG を %s に設定しますか？[Y/N]: ' ;;
-        *) title='可用系统 Locale'; prompt='输入编号；n/p 翻页；0 返回: '; invalid_prompt='请输入编号、n、p 或 0。'; range_prompt='编号超出范围。'; confirm_prompt='将系统 LANG 设置为 %s？[Y/N]: ' ;;
+            title='利用可能なシステム Locale'; prompt='番号を入力してください。n/p: 次/前のページ、0: 戻る: '; invalid_prompt='番号、n、p、または 0 を入力してください。'; range_prompt='番号が範囲外です。'; confirm_prompt='システムの LANG を %s に設定しますか？[y/n] (Enter = No): ' ;;
+        *) title='可用系统 Locale'; prompt='输入编号；n/p 翻页；0 返回: '; invalid_prompt='请输入编号、n、p 或 0。'; range_prompt='编号超出范围。'; confirm_prompt='将系统 LANG 设置为 %s？[y/n] (Enter = No): ' ;;
     esac
     if command -v localectl >/dev/null 2>&1; then
         mapfile -t locales < <(localectl list-locales 2>/dev/null | awk 'NF && !seen[$0]++' | LC_ALL=C sort -u)
@@ -8026,13 +8026,13 @@ apply_host_dns() {
     local _ns='' _tok=''
     local -a _ns_list=()
     case "${ABOX_LANG:-zh}" in
-        en) confirm_prompt='Apply this host DNS change? A rollback snapshot is kept. [Y/N]: '; immutable_prompt='/etc/resolv.conf has the immutable flag. Remove it and continue? [Y/N]: '; dot_error='The active DNS backend does not support DoT; DNS was not changed.'; dot_verify_error='DoT verification failed: no configured resolver answered the TLS (port 853) probe; DNS was not changed.' ;;
-        ru) confirm_prompt='Применить DNS для системы? Снимок для отката будет сохранён. [Y/N]: '; immutable_prompt='/etc/resolv.conf имеет immutable-флаг. Снять флаг и продолжить? [Y/N]: '; dot_error='Текущий DNS backend не поддерживает DoT; DNS не изменён.'; dot_verify_error='Проверка DoT не удалась: ни один настроенный resolver не ответил на TLS-пробу (порт 853); DNS не изменён.' ;;
-        fa) confirm_prompt='تنظیم DNS سیستم اعمال شود؟ نسخه بازگشت ذخیره می‌شود. [Y/N]: '; immutable_prompt='پرچم immutable روی /etc/resolv.conf وجود دارد. حذف و ادامه داده شود؟ [Y/N]: '; dot_error='بک‌اند DNS فعلی از DoT پشتیبانی نمی‌کند؛ DNS تغییر نکرد.'; dot_verify_error='راستی‌آزمایی DoT ناموفق بود: هیچ‌یک از resolverهای پیکربندی‌شده به آزمون TLS (درگاه 853) پاسخ نداد؛ DNS تغییر نکرد.' ;;
-        zh-tw) confirm_prompt='確認修改本機 DNS？可回滾。[Y/N]: '; immutable_prompt='/etc/resolv.conf 帶 immutable 屬性；是否移除後繼續？[Y/N]: '; dot_error='當前 DNS 後端不支援 DoT；未修改 DNS。'; dot_verify_error='DoT 驗證失敗：設定的解析器未回應 TLS（853 連接埠）探測；未修改 DNS。' ;;
+        en) confirm_prompt='Apply this host DNS change? A rollback snapshot is kept. [y/n] (Enter = No): '; immutable_prompt='/etc/resolv.conf has the immutable flag. Remove it and continue? [y/n] (Enter = No): '; dot_error='The active DNS backend does not support DoT; DNS was not changed.'; dot_verify_error='DoT verification failed: no configured resolver answered the TLS (port 853) probe; DNS was not changed.' ;;
+        ru) confirm_prompt='Применить DNS для системы? Снимок для отката будет сохранён. [y/n] (Enter = No): '; immutable_prompt='/etc/resolv.conf имеет immutable-флаг. Снять флаг и продолжить? [y/n] (Enter = No): '; dot_error='Текущий DNS backend не поддерживает DoT; DNS не изменён.'; dot_verify_error='Проверка DoT не удалась: ни один настроенный resolver не ответил на TLS-пробу (порт 853); DNS не изменён.' ;;
+        fa) confirm_prompt='تنظیم DNS سیستم اعمال شود؟ نسخه بازگشت ذخیره می‌شود. [y/n] (Enter = No): '; immutable_prompt='پرچم immutable روی /etc/resolv.conf وجود دارد. حذف و ادامه داده شود؟ [y/n] (Enter = No): '; dot_error='بک‌اند DNS فعلی از DoT پشتیبانی نمی‌کند؛ DNS تغییر نکرد.'; dot_verify_error='راستی‌آزمایی DoT ناموفق بود: هیچ‌یک از resolverهای پیکربندی‌شده به آزمون TLS (درگاه 853) پاسخ نداد؛ DNS تغییر نکرد.' ;;
+        zh-tw) confirm_prompt='確認修改本機 DNS？可回滾。[y/n] (Enter = No): '; immutable_prompt='/etc/resolv.conf 帶 immutable 屬性；是否移除後繼續？[y/n] (Enter = No): '; dot_error='當前 DNS 後端不支援 DoT；未修改 DNS。'; dot_verify_error='DoT 驗證失敗：設定的解析器未回應 TLS（853 連接埠）探測；未修改 DNS。' ;;
         ja)
-            confirm_prompt='このホストの DNS 設定を適用しますか？ロールバック用スナップショットを保存します。[Y/N]: '; immutable_prompt='/etc/resolv.conf に immutable フラグが設定されています。解除して続行しますか？[Y/N]: '; dot_error='現在の DNS バックエンドは DoT をサポートしていません。DNS は変更されていません。'; dot_verify_error='DoT の検証に失敗しました。設定したリゾルバーが TLS（853 番ポート）のプローブに応答しませんでした。DNS は変更されていません。' ;;
-        *) confirm_prompt='确认修改本机 DNS？可回滚。[Y/N]: '; immutable_prompt='/etc/resolv.conf 带 immutable 属性；是否移除后继续？[Y/N]: '; dot_error='当前 DNS 后端不支持 DoT；未修改 DNS。'; dot_verify_error='DoT 验证失败：配置的解析器未响应 TLS（853 端口）探测；未修改 DNS。' ;;
+            confirm_prompt='このホストの DNS 設定を適用しますか？ロールバック用スナップショットを保存します。[y/n] (Enter = No): '; immutable_prompt='/etc/resolv.conf に immutable フラグが設定されています。解除して続行しますか？[y/n] (Enter = No): '; dot_error='現在の DNS バックエンドは DoT をサポートしていません。DNS は変更されていません。'; dot_verify_error='DoT の検証に失敗しました。設定したリゾルバーが TLS（853 番ポート）のプローブに応答しませんでした。DNS は変更されていません。' ;;
+        *) confirm_prompt='确认修改本机 DNS？可回滚。[y/n] (Enter = No): '; immutable_prompt='/etc/resolv.conf 带 immutable 属性；是否移除后继续？[y/n] (Enter = No): '; dot_error='当前 DNS 后端不支持 DoT；未修改 DNS。'; dot_verify_error='DoT 验证失败：配置的解析器未响应 TLS（853 端口）探测；未修改 DNS。' ;;
     esac
     # DoT requires systemd-resolved; unsupported backends fail closed.
     backend=$(dns_backend_detect)
@@ -8483,32 +8483,32 @@ dns_dot_prefer() {
         en)
             msg "${GREEN}Best measured DoT candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied with its IPv4 and TLS hostname; its IPv6 pair is applied only if it also passed measurement.'
-            prompt='Apply this DoT resolver as host DNS? [Y/N]: '
+            prompt='Apply this DoT resolver as host DNS? [y/n] (Enter = No): '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoT сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Применяются IPv4 и TLS-имя победителя; его IPv6-пара — только если она тоже прошла измерение.'
-            prompt='Применить этот DoT для системы? [Y/N]: '
+            prompt='Применить этот DoT для системы? [y/n] (Enter = No): '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoT فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. IPv4 و نام TLS برنده اعمال می‌شود؛ جفت IPv6 آن تنها در صورت گذراندن اندازه‌گیری اعمال می‌شود.'
-            prompt='این DoT برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DoT برای سیستم اعمال شود؟ [y/n] (Enter = No): '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoT 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將以勝出者的 IPv4 與 TLS 主機名應用，IPv6 配對僅在通過實測後一併應用。'
-            prompt='將該 DoT 解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該 DoT 解析器應用為本機 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoT 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者の IPv4 と TLS ホスト名で適用します。IPv6 ペアは測定に合格した場合にのみ併せて適用します。'
-            prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
+            prompt='この DoT リゾルバーをホストの DNS として適用しますか？ [y/n] (Enter = No): '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoT 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将以胜出者的 IPv4 与 TLS 主机名应用，IPv6 配对仅在通过实测后一并应用。'
-            prompt='将该 DoT 解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该 DoT 解析器应用为本机 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -8707,32 +8707,32 @@ dns_doh_prefer() {
         en)
             msg "${GREEN}Best measured DoH candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; timings include the TLS handshake. The winner is applied through the local dnscrypt-proxy forwarder.'
-            prompt='Apply this DoH resolver as host DNS? [Y/N]: '
+            prompt='Apply this DoH resolver as host DNS? [y/n] (Enter = No): '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший DoH сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; время включает TLS-рукопожатие. Победитель применяется через локальный dnscrypt-proxy.'
-            prompt='Применить этот DoH для системы? [Y/N]: '
+            prompt='Применить этот DoH для системы? [y/n] (Enter = No): '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین DoH فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است؛ زمان شامل دست‌دهی TLS است. برنده از طریق dnscrypt-proxy محلی اعمال می‌شود.'
-            prompt='این DoH برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DoH برای سیستم اعمال شود؟ [y/n] (Enter = No): '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳 DoH 候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段；延遲含 TLS 握手。將透過本地 dnscrypt-proxy 轉發應用勝出者。'
-            prompt='將該 DoH 解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該 DoH 解析器應用為本機 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の DoH 候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られます。時間には TLS ハンドシェイクを含みます。勝者はローカル dnscrypt-proxy 経由で適用されます。'
-            prompt='この DoH リゾルバーをホストの DNS として適用しますか？ [Y/N]: '
+            prompt='この DoH リゾルバーをホストの DNS として適用しますか？ [y/n] (Enter = No): '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳 DoH 候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段；延迟含 TLS 握手。将通过本地 dnscrypt-proxy 转发应用胜出者。'
-            prompt='将该 DoH 解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该 DoH 解析器应用为本机 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -8830,32 +8830,32 @@ dns_auto_prefer() {
         en)
             msg "${GREEN}Best measured candidate now: $best, ${best_success}/3 successful, median ${best_ms} ms.${NC}"
             msg 'This result describes this VPS and this test window; it is not a universal DNS ranking. Only resolvers that passed real measurement are applied; an IPv6 pair is applied only if it passed its own measurement.'
-            prompt='Apply this resolver as host DNS? [Y/N]: '
+            prompt='Apply this resolver as host DNS? [y/n] (Enter = No): '
             canceled='Canceled; host DNS was not changed.' ;;
         ru)
             msg "${GREEN}Лучший результат сейчас: $best; успешно ${best_success}/3, медиана ${best_ms} мс.${NC}"
             msg 'Результат относится к этому VPS и времени проверки; это не универсальный рейтинг DNS. Применяются только резолверы, прошедшие реальное измерение; IPv6-пара применяется только после собственного измерения.'
-            prompt='Применить этот DNS для системы? [Y/N]: '
+            prompt='Применить этот DNS для системы? [y/n] (Enter = No): '
             canceled='Отменено; системный DNS не изменён.' ;;
         fa)
             msg "${GREEN}بهترین نتیجه فعلی: ${best}؛ موفق ${best_success}/3، میانه ${best_ms} میلی‌ثانیه.${NC}"
             msg 'این نتیجه مربوط به همین VPS و همین زمان آزمون است و رتبه‌بندی جهانی DNS نیست؛ فقط resolverهایی که اندازه‌گیری واقعی را گذرانده‌اند اعمال می‌شوند و جفت IPv6 تنها پس از اندازه‌گیری جداگانه اعمال می‌شود.'
-            prompt='این DNS برای سیستم اعمال شود؟ [Y/N]: '
+            prompt='این DNS برای سیستم اعمال شود؟ [y/n] (Enter = No): '
             canceled='لغو شد؛ DNS سیستم تغییر نکرد.' ;;
         zh-tw)
             msg "${GREEN}本次測試最佳候選：${best}，成功 ${best_success}/3，中位數 ${best_ms} ms。${NC}"
             msg '結果僅適用於當前 VPS 和當前測試時段，不代表全球通用最佳 DNS。只應用實測通過的解析器；IPv6 配對須單獨通過實測才會一併應用。'
-            prompt='將該解析器應用為本機 DNS？[Y/N]: '
+            prompt='將該解析器應用為本機 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本機 DNS。' ;;
         ja)
             msg "${GREEN}今回の測定で最良の候補: $best、成功: ${best_success}/3、中央値: ${best_ms} ms。${NC}"
             msg 'この結果はこの VPS および今回の測定時間帯に限られ、世界共通の最適な DNS を示すものではありません。実測に合格したリゾルバーのみを適用します。IPv6 ペアは独自の測定に合格した場合にのみ併せて適用します。'
-            prompt='このリゾルバーをホストの DNS として適用しますか？[Y/N]: '
+            prompt='このリゾルバーをホストの DNS として適用しますか？[y/n] (Enter = No): '
             canceled='キャンセルしました。ホストの DNS は変更されていません。' ;;
         *)
             msg "${GREEN}本次测试最佳候选：${best}，成功 ${best_success}/3，中位数 ${best_ms} ms。${NC}"
             msg '结果仅适用于当前 VPS 和当前测试时段，不代表全球通用最佳 DNS。只应用实测通过的解析器；IPv6 配对须单独通过实测才会一并应用。'
-            prompt='将该解析器应用为本机 DNS？[Y/N]: '
+            prompt='将该解析器应用为本机 DNS？[y/n] (Enter = No): '
             canceled='已取消，未修改本机 DNS。' ;;
     esac
     read -r -p "$prompt" result
@@ -8879,12 +8879,12 @@ dns_install_dnscrypt_proxy() {
     # reinstall to restore the default config.
     if command -v dnscrypt-proxy >/dev/null 2>&1; then
         case "${ABOX_LANG:-zh}" in
-            en) prompt='dnscrypt-proxy is installed but its config is missing. Reinstall to restore the default config? [Y/N]: ' ;;
-            ru) prompt='dnscrypt-proxy установлен, но его конфигурация отсутствует. Переустановить для восстановления конфигурации по умолчанию? [Y/N]: ' ;;
-            fa) prompt='dnscrypt-proxy نصب است اما پیکربندی آن موجود نیست. برای بازیابی پیکربندی پیش‌فرض دوباره نصب شود؟ [Y/N]: ' ;;
-            zh-tw) prompt='dnscrypt-proxy 已安裝但設定檔遺失。是否重新安裝以恢復預設設定？[Y/N]: ' ;;
-            ja) prompt='dnscrypt-proxy はインストール済みですが設定ファイルがありません。既定の設定を復元するため再インストールしますか？[Y/N]: ' ;;
-            *) prompt='dnscrypt-proxy 已安装但配置文件缺失。是否重新安装以恢复默认配置？[Y/N]: ' ;;
+            en) prompt='dnscrypt-proxy is installed but its config is missing. Reinstall to restore the default config? [y/n] (Enter = No): ' ;;
+            ru) prompt='dnscrypt-proxy установлен, но его конфигурация отсутствует. Переустановить для восстановления конфигурации по умолчанию? [y/n] (Enter = No): ' ;;
+            fa) prompt='dnscrypt-proxy نصب است اما پیکربندی آن موجود نیست. برای بازیابی پیکربندی پیش‌فرض دوباره نصب شود؟ [y/n] (Enter = No): ' ;;
+            zh-tw) prompt='dnscrypt-proxy 已安裝但設定檔遺失。是否重新安裝以恢復預設設定？[y/n] (Enter = No): ' ;;
+            ja) prompt='dnscrypt-proxy はインストール済みですが設定ファイルがありません。既定の設定を復元するため再インストールしますか？[y/n] (Enter = No): ' ;;
+            *) prompt='dnscrypt-proxy 已安装但配置文件缺失。是否重新安装以恢复默认配置？[y/n] (Enter = No): ' ;;
         esac
         read -r -p "$prompt" answer
         is_yes "$answer" || { msg "${YELLOW}dnscrypt-proxy config missing and reinstall declined; DNS was not changed.${NC}"; return 1; }
@@ -8896,13 +8896,13 @@ dns_install_dnscrypt_proxy() {
         return 0
     fi
     case "${ABOX_LANG:-zh}" in
-        en) prompt='Install dnscrypt-proxy from the configured OS package repository to provide DoH? [Y/N]: ' ;;
-        ru) prompt='Установить dnscrypt-proxy из системного репозитория для DoH? [Y/N]: ' ;;
-        fa) prompt='برای DoH، dnscrypt-proxy از مخزن سیستم نصب شود؟ [Y/N]: ' ;;
-        zh-tw) prompt='是否從當前系統軟體源安裝 dnscrypt-proxy 以提供 DoH？[Y/N]: ' ;;
+        en) prompt='Install dnscrypt-proxy from the configured OS package repository to provide DoH? [y/n] (Enter = No): ' ;;
+        ru) prompt='Установить dnscrypt-proxy из системного репозитория для DoH? [y/n] (Enter = No): ' ;;
+        fa) prompt='برای DoH، dnscrypt-proxy از مخزن سیستم نصب شود؟ [y/n] (Enter = No): ' ;;
+        zh-tw) prompt='是否從當前系統軟體源安裝 dnscrypt-proxy 以提供 DoH？[y/n] (Enter = No): ' ;;
         ja)
-            prompt='DoH を提供するため、設定済みの OS パッケージリポジトリから dnscrypt-proxy をインストールしますか？[Y/N]: ' ;;
-        *) prompt='是否从当前系统软件源安装 dnscrypt-proxy 以提供 DoH？[Y/N]: ' ;;
+            prompt='DoH を提供するため、設定済みの OS パッケージリポジトリから dnscrypt-proxy をインストールしますか？[y/n] (Enter = No): ' ;;
+        *) prompt='是否从当前系统软件源安装 dnscrypt-proxy 以提供 DoH？[y/n] (Enter = No): ' ;;
     esac
     read -r -p "$prompt" answer
     is_yes "$answer" || return 1
@@ -9041,13 +9041,13 @@ dns_enable_doh() {
         return 1
     fi
     case "${ABOX_LANG:-zh}" in
-        en) prompt='Configure Cloudflare DoH through the local proxy at 127.0.0.1:5353? [Y/N]: ' ;;
-        ru) prompt='Настроить Cloudflare DoH через локальный прокси 127.0.0.1:5353? [Y/N]: ' ;;
-        fa) prompt='Cloudflare DoH از طریق پراکسی محلی 127.0.0.1:5353 تنظیم شود؟ [Y/N]: ' ;;
-        zh-tw) prompt='是否配置 Cloudflare DoH，透過本地代理 127.0.0.1:5353 轉發？[Y/N]: ' ;;
+        en) prompt='Configure Cloudflare DoH through the local proxy at 127.0.0.1:5353? [y/n] (Enter = No): ' ;;
+        ru) prompt='Настроить Cloudflare DoH через локальный прокси 127.0.0.1:5353? [y/n] (Enter = No): ' ;;
+        fa) prompt='Cloudflare DoH از طریق پراکسی محلی 127.0.0.1:5353 تنظیم شود؟ [y/n] (Enter = No): ' ;;
+        zh-tw) prompt='是否配置 Cloudflare DoH，透過本地代理 127.0.0.1:5353 轉發？[y/n] (Enter = No): ' ;;
         ja)
-            prompt='127.0.0.1:5353 のローカルプロキシ経由で Cloudflare DoH を設定しますか？[Y/N]: ' ;;
-        *) prompt='是否配置 Cloudflare DoH，通过本地代理 127.0.0.1:5353 转发？[Y/N]: ' ;;
+            prompt='127.0.0.1:5353 のローカルプロキシ経由で Cloudflare DoH を設定しますか？[y/n] (Enter = No): ' ;;
+        *) prompt='是否配置 Cloudflare DoH，通过本地代理 127.0.0.1:5353 转发？[y/n] (Enter = No): ' ;;
     esac
     if [[ "${ABOX_DOH_YES:-}" == 1 ]]; then answer='y'
     else prompt=${prompt/Cloudflare/$doh_label}; read -r -p "$prompt" answer; fi
@@ -9355,12 +9355,12 @@ PY_DOH_FR_SCAN
     fi
     if [[ "$_doh_fr_present" == 1 ]]; then
         case "${ABOX_LANG:-zh}" in
-            en) msg "${YELLOW}Enabling DoH will disable the custom forwarding_rules entry in $config; domains listed there will no longer be forwarded as configured.${NC}"; prompt='Continue and disable forwarding_rules? [Y/N]: ' ;;
-            ru) msg "${YELLOW}Включение DoH отключит пользовательскую запись forwarding_rules в $config; домены из неё больше не будут перенаправляться как настроено.${NC}"; prompt='Продолжить и отключить forwarding_rules? [Y/N]: ' ;;
-            fa) msg "${YELLOW}فعال‌سازی DoH ورودی سفارشی forwarding_rules در $config را غیرفعال می‌کند؛ دامنه‌های فهرست‌شده دیگر طبق پیکربندی هدایت نمی‌شوند.${NC}"; prompt='ادامه و غیرفعال‌سازی forwarding_rules؟ [Y/N]: ' ;;
-            zh-tw) msg "${YELLOW}啟用 DoH 將停用 $config 中的自訂 forwarding_rules 條目；其中列出的網域將不再按原設定轉發。${NC}"; prompt='繼續並停用 forwarding_rules？[Y/N]: ' ;;
-            ja) msg "${YELLOW}DoH を有効にすると $config のカスタム forwarding_rules エントリが無効になり、一覧のドメインは設定どおり転送されなくなります。${NC}"; prompt='続行して forwarding_rules を無効にしますか？[Y/N]: ' ;;
-            *) msg "${YELLOW}启用 DoH 将停用 $config 中的自定义 forwarding_rules 条目；其中列出的域名将不再按原配置转发。${NC}"; prompt='继续并停用 forwarding_rules？[Y/N]: ' ;;
+            en) msg "${YELLOW}Enabling DoH will disable the custom forwarding_rules entry in $config; domains listed there will no longer be forwarded as configured.${NC}"; prompt='Continue and disable forwarding_rules? [y/n] (Enter = No): ' ;;
+            ru) msg "${YELLOW}Включение DoH отключит пользовательскую запись forwarding_rules в $config; домены из неё больше не будут перенаправляться как настроено.${NC}"; prompt='Продолжить и отключить forwarding_rules? [y/n] (Enter = No): ' ;;
+            fa) msg "${YELLOW}فعال‌سازی DoH ورودی سفارشی forwarding_rules در $config را غیرفعال می‌کند؛ دامنه‌های فهرست‌شده دیگر طبق پیکربندی هدایت نمی‌شوند.${NC}"; prompt='ادامه و غیرفعال‌سازی forwarding_rules؟ [y/n] (Enter = No): ' ;;
+            zh-tw) msg "${YELLOW}啟用 DoH 將停用 $config 中的自訂 forwarding_rules 條目；其中列出的網域將不再按原設定轉發。${NC}"; prompt='繼續並停用 forwarding_rules？[y/n] (Enter = No): ' ;;
+            ja) msg "${YELLOW}DoH を有効にすると $config のカスタム forwarding_rules エントリが無効になり、一覧のドメインは設定どおり転送されなくなります。${NC}"; prompt='続行して forwarding_rules を無効にしますか？[y/n] (Enter = No): ' ;;
+            *) msg "${YELLOW}启用 DoH 将停用 $config 中的自定义 forwarding_rules 条目；其中列出的域名将不再按原配置转发。${NC}"; prompt='继续并停用 forwarding_rules？[y/n] (Enter = No): ' ;;
         esac
         # H-25(2): this consent is independent of ABOX_DOH_YES (that
         # variable only covers the initial "enable DoH?" confirmation

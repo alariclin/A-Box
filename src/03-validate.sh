@@ -113,7 +113,10 @@ pause_return() {
     fi
 }
 
-is_yes() { [[ "${1:-}" =~ ^[Yy]$ ]]; }
+# y/n prompts: [y/n] lowercase everywhere; default stated in prompt text;
+# y/Y/n/N/yes/no in any case.
+is_yes() { [[ "${1:-}" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; }
+is_no() { [[ "${1:-}" =~ ^([Nn]|[Nn][Oo])$ ]]; }
 
 confirm_yes_no() {
     local prompt="$1" answer
@@ -713,7 +716,9 @@ prompt_reality_sni() {
             # fallback name (deliberate design, see pi_sni_none).
             prompt=$(tprintf reality_sni_prompt_manual "$label" "$port")
         fi
+        if input=$(abox_answer_get sni); then :; else
         read -r -p "$prompt" input || return 1
+        fi
         if [[ -z "$default_sni" && ( "$input" == '0' || "$input" == 'q' ) ]]; then
             return 1
         fi
@@ -763,7 +768,9 @@ prompt_reality_sni() {
         fi
         if [[ "$warned" == 1 ]]; then
             prompt=$(tprintf continue_or_reset "$label")
+            if answer=$(abox_answer_get sni_continue); then :; else
             read -r -p "$prompt" answer || return 1
+            fi
             is_yes "$answer" && { printf '%s\n' "$input"; return 0; }
             continue
         fi
@@ -822,7 +829,9 @@ normalize_https_url_input() {
 prompt_https_url() {
     local prompt="$1" default_url="$2" input normalized
     while true; do
+        if [[ -n "${3:-}" ]] && input=$(abox_answer_get "$3"); then :; else
         read -r -p "$prompt" input || return 1
+        fi
         input="${input:-$default_url}"
         normalized="$(normalize_https_url_input "$input" 2>/dev/null || true)"
         if [[ -n "$normalized" ]] && valid_url_https "$normalized"; then
@@ -838,7 +847,9 @@ prompt_port_input() {
     local label="$1" default_port="$2" input prompt
     while true; do
         prompt=$(tprintf port_prompt "$label" "$default_port")
+        if [[ -n "${3:-}" ]] && input=$(abox_answer_get "$3"); then :; else
         read -r -p "$prompt" input || return 1
+        fi
         input="${input:-$default_port}"
         input=$(normalize_fa_ar_digits "$input")
         if valid_port "$input"; then
@@ -856,7 +867,9 @@ prompt_ss_port_input() {
     local label="$1" default_port="$2" input prompt
     while true; do
         prompt=$(tprintf ss_port_prompt "$label" "$default_port")
+        if [[ -n "${3:-}" ]] && input=$(abox_answer_get "$3"); then :; else
         read -r -p "$prompt" input || return 1
+        fi
         input="${input:-$default_port}"
         input=$(normalize_fa_ar_digits "$input")
         if valid_port "$input"; then
@@ -873,7 +886,9 @@ prompt_ss_port_input() {
 prompt_hy2_bandwidth_mbps_input() {
     local prompt="$1" default_value="$2" input
     while true; do
+        if [[ -n "${3:-}" ]] && input=$(abox_answer_get "$3"); then :; else
         read -r -p "$prompt" input || return 1
+        fi
         input="${input:-$default_value}"
         input=$(normalize_fa_ar_digits "$input")
         if valid_hy2_bandwidth_mbps "$input"; then

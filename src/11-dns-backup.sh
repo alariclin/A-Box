@@ -767,32 +767,32 @@ confirm_remote_script_hash() {
         en)
         msg "${YELLOW}[!] This is third-party code outside A-Box control even after digest pin.${NC}"
         msg "${YELLOW}[!] Source: ${url}${NC}"
-        confirm_yes_no 'Execute this digest-pinned third-party script? [Y/N]: '
+        confirm_yes_no 'Execute this digest-pinned third-party script? [y/n] (Enter = No): '
             ;;
         ru)
         msg "${YELLOW}[!] Это код третьей стороны вне контроля A-Box, даже после digest pin.${NC}"
         msg "${YELLOW}[!] Источник: ${url}${NC}"
-        confirm_yes_no 'Выполнить этот сторонний скрипт с фиксированным digest? [Y/N]: '
+        confirm_yes_no 'Выполнить этот сторонний скрипт с фиксированным digest? [y/n] (Enter = No): '
             ;;
         fa)
         msg "${YELLOW}[!] این کد سوم‌طرفانه خارج از کنترل A-Box است حتی پس از digest pin.${NC}"
         msg "${YELLOW}[!] منبع: ${url}${NC}"
-        confirm_yes_no 'این اسکریپت سوم‌طرف با digest ثابت اجرا شود؟ [Y/N]: '
+        confirm_yes_no 'این اسکریپت سوم‌طرف با digest ثابت اجرا شود؟ [y/n] (Enter = No): '
             ;;
         ja)
             msg "${YELLOW}[!] ダイジェストを固定していても、これは A-Box の管理外にあるサードパーティーコードです。${NC}"
             msg "${YELLOW}[!] ソース: ${url}${NC}"
-            confirm_yes_no 'ダイジェストを固定したこのサードパーティースクリプトを実行しますか？[Y/N]: '
+            confirm_yes_no 'ダイジェストを固定したこのサードパーティースクリプトを実行しますか？[y/n] (Enter = No): '
             ;;
         zh-tw)
         msg "${YELLOW}[!] 即使摘要已釘扎，仍是 A-Box 無法控制的第三方程式碼。${NC}"
         msg "${YELLOW}[!] 來源：${url}${NC}"
-        confirm_yes_no '確認執行此已釘扎摘要的第三方指令碼？[Y/N]: '
+        confirm_yes_no '確認執行此已釘扎摘要的第三方指令碼？[y/n] (Enter = No): '
             ;;
         *)
         msg "${YELLOW}[!] 即使摘要已钉扎，仍是 A-Box 无法控制的第三方代码。${NC}"
         msg "${YELLOW}[!] 来源：${url}${NC}"
-        confirm_yes_no '确认执行此已钉扎摘要的第三方脚本？[Y/N]: '
+        confirm_yes_no '确认执行此已钉扎摘要的第三方脚本？[y/n] (Enter = No): '
             ;;
     esac
 }
@@ -939,8 +939,8 @@ sni_record_mainland_result() {
     valid_sni "$sni" || return 1
     [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
     [[ -n "${ABOX_DIR:-}" && -d "$ABOX_DIR" && ! -L "$ABOX_DIR" ]] || return 1
-    read -r -p '[SNI mainland] Ordinary TLS access from the mainland OK? [y/N]: ' tls_ans || return 1
-    read -r -p '[SNI mainland] Real Reality client connection OK? [y/N]: ' rt_ans || return 1
+    read -r -p '[SNI mainland] Ordinary TLS access from the mainland OK? [y/n] (Enter = No): ' tls_ans || return 1
+    read -r -p '[SNI mainland] Real Reality client connection OK? [y/n] (Enter = No): ' rt_ans || return 1
     is_yes "$tls_ans" && tls_ok=1
     is_yes "$rt_ans" && rt_ok=1
     file="${ABOX_DIR}/A-Box-sni-mainland.tsv"
@@ -5156,6 +5156,8 @@ allowed={
  },
  'GEO':{
   '0 3 * * 1 /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
+  '17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
+  '17 3 * * * /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
   '0 3 * * 1 /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1',
  },
  'TRAFFIC':{
@@ -7032,7 +7034,7 @@ PY_LEGACY_COPY
         backup_checksum_verify "$_c_input" "${selected}.sha256" || { rm -rf "$work"; die 'Legacy backup SHA256 verification failed.'; }
     else
         [[ -t 0 ]] || { rm -rf "$work"; die "$(tr_msg legacy_backup_no_checksum_noninteractive)"; }
-        confirm_yes_no 'Legacy backup has no trusted checksum. Import anyway? [Y/N]: ' || { rm -rf "$work"; return 130; }
+        confirm_yes_no 'Legacy backup has no trusted checksum. Import anyway? [y/n] (Enter = No): ' || { rm -rf "$work"; return 130; }
     fi
     validate_legacy_backup_archive "$_c_input" || { rm -rf "$work"; die 'Legacy backup archive safety validation failed.'; }
     python3 -I - "$_c_input" "$work" <<'PY_LEGACY_EXTRACT' || { rm -rf "$work"; die 'Legacy backup extraction failed.'; }
@@ -10679,13 +10681,13 @@ case "${ABOX_LANG:-zh}" in
     fi
     sha=$(sha256sum "$selected" | awk '{print $1}')
     case "${ABOX_LANG:-zh}" in
-        en) msg "${CYAN}Test tool: $label${NC}"; msg "${CYAN}Source: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Execute this third-party test script? It may contact external endpoints and generate network traffic. [Y/N]: ' ;;
-        ru) msg "${CYAN}Тест: $label${NC}"; msg "${CYAN}Источник: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Запустить сторонний тестовый скрипт? Он может обращаться к внешним узлам и создавать сетевой трафик. [Y/N]: ' ;;
-        fa) msg "${CYAN}ابزار آزمون: $label${NC}"; msg "${CYAN}منبع: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='اسکریپت آزمون شخص ثالث اجرا شود؟ ممکن است به مقصدهای بیرونی متصل شود و ترافیک ایجاد کند. [Y/N]: ' ;;
-        zh-tw) msg "${CYAN}測試工具: $label${NC}"; msg "${CYAN}來源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即將執行第三方測試指令碼。它可能訪問外部檢測端點併產生網路流量；確認執行？[Y/N]: ' ;;
+        en) msg "${CYAN}Test tool: $label${NC}"; msg "${CYAN}Source: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Execute this third-party test script? It may contact external endpoints and generate network traffic. [y/n] (Enter = No): ' ;;
+        ru) msg "${CYAN}Тест: $label${NC}"; msg "${CYAN}Источник: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='Запустить сторонний тестовый скрипт? Он может обращаться к внешним узлам и создавать сетевой трафик. [y/n] (Enter = No): ' ;;
+        fa) msg "${CYAN}ابزار آزمون: $label${NC}"; msg "${CYAN}منبع: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='اسکریپت آزمون شخص ثالث اجرا شود؟ ممکن است به مقصدهای بیرونی متصل شود و ترافیک ایجاد کند. [y/n] (Enter = No): ' ;;
+        zh-tw) msg "${CYAN}測試工具: $label${NC}"; msg "${CYAN}來源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即將執行第三方測試指令碼。它可能訪問外部檢測端點併產生網路流量；確認執行？[y/n] (Enter = No): ' ;;
         ja)
-            msg "${CYAN}テストツール: $label${NC}"; msg "${CYAN}ソース: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='このサードパーティー製テストスクリプトを実行しますか？外部エンドポイントに接続し、ネットワークトラフィックを発生させる可能性があります。[Y/N]: ' ;;
-        *) msg "${CYAN}测试工具: $label${NC}"; msg "${CYAN}来源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即将执行第三方测试脚本。它可能访问外部检测端点并产生网络流量；确认执行？[Y/N]: ' ;;
+            msg "${CYAN}テストツール: $label${NC}"; msg "${CYAN}ソース: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='このサードパーティー製テストスクリプトを実行しますか？外部エンドポイントに接続し、ネットワークトラフィックを発生させる可能性があります。[y/n] (Enter = No): ' ;;
+        *) msg "${CYAN}测试工具: $label${NC}"; msg "${CYAN}来源: $source${NC}"; msg "${CYAN}SHA256: $sha${NC}"; run_prompt='即将执行第三方测试脚本。它可能访问外部检测端点并产生网络流量；确认执行？[y/n] (Enter = No): ' ;;
     esac
     if [[ "$selected" == "$mirror" ]]; then cat "$manifest" 2>/dev/null | head -12; fi
     # W4-tb2: bench.sh downloads speedtest-cli with wget (upstream lines

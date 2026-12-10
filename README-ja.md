@@ -34,23 +34,27 @@
 ![追加のプロトコル](docs/showcase-more-protocols-ja.png)
 選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
+中国本土ブラックリスト（ツールボックス項目5）：
+
+![cn-block](docs/showcase-cn-block-ja.png)
+
 ## 概要
 
-A-Box は単一ファイルの Bash スクリプト（`install.sh`、約106,387行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box は単一ファイルの Bash スクリプト（`install.sh`、約108,947行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
 公式ソース（不変のコミットに固定）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ad1db800bc172276578f83dbaa73fa718b82c017/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/9b0bc627525ead3022a9aee0cfe404b8185ca12b/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 サードパーティミラー（同じ固定ファイルの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ad1db800bc172276578f83dbaa73fa718b82c017/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ad1db800bc172276578f83dbaa73fa718b82c017/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/9b0bc627525ead3022a9aee0cfe404b8185ca12b/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/9b0bc627525ead3022a9aee0cfe404b8185ca12b/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -130,6 +134,10 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 
 **WARP と振り分け。** Cloudflare WARP をネイティブの WireGuard アウトバウンドとしてワンクリックで導入します。ストリーミング、CN 直結、グローバルの3プリセットに加え、カスタムのドメイン振り分けルールと複数ホストの SOCKS5 アウトバウンドに対応します。匿名の WARP 登録には明示的な有効化が必要です。対話利用では事前に確認を求め、自動化では `ABOX_WARP_ENABLE=1` の設定が必要です（保存済みアカウントがある場合は再同意不要）。
 
+**中国本土のブラックリスト（オプトイン、デフォルトではオフ）。** スマートフォンやパソコン上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で即座に遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。フルプランでは、198の必須ドメイン（必須60＋推奨138）に加え、オプションパック（Kaspersky、Lenovo、HoYoverse、Geetest、中国本土のAI）へのアクセスが許可されます。必須ドメインのみのプランや、厳格な「オフ」プリセットも利用可能です。また、香港・台湾・マカオへのアクセスは、その設定を有効にして継続して利用しない限りブロックされません。毎週更新されるLoyalsoldierのGeoデータに基づき、すべてのプロトコル（Xray、sing-box、Hysteria 2、Shadowsocks-2022）をカバーしています。これをオフにすると、設定が正確に復元されます。注：Shadowsocks-2022は1段階性能が劣ります。このプロトコルでは通過許可リストを設定できないため、このプロトコル経由でアクセスする場合、プッシュ/更新ドメインがブロックされる可能性があります。ツールボックスの項目5で管理するか、デプロイ時に質問に回答してください。CN-directプリセットとの併用はできません。また、同じメニューでプリセットのホワイトリストを無効にして「すべてを厳格にブロック」することも可能ですが、その場合、接続チェック、プッシュ通知、システムアップデートの機能に不具合が生じる可能性があります。
+
+スプリットルーティングエディタ、コアロールバック、およびスクリプトによる設定。エディタ（ツールボックス項目5）は、指定された経路（ダイレクト、WARP、ランディングサーバー、またはブロック）を通じて、ある種のウェブサイトを配信します。これには、定義されたルール、順序、および競合や未対応プロトコルのプレビューが含まれます。プリセットは自身のルールにのみ影響します。コアのアップグレードでは、以前の2つのバージョンがマシン上に保持されるため、アップグレードに失敗した場合、オフラインで1ステップでロールバックされ、ピン留めが解除されるまで（メニュー14）その状態が維持されます。自動化については、deploy/policy/upgrade が JSON マニフェストを受け付け、--plan（読み取り専用プレビュー）および --apply（冪等）、--json 出力、終了コード 0/2/3/4/5 をサポートしています。シークレットはマニフェストには決して含めず、別の 0600 ファイルに記述します。
+
 **DNS 設定。** 自動実測では、実際のクエリで平文 DNS、DoT、DoH それぞれ最速のリゾルバを選びます。そのほか手動入力、Cloudflare / Quad9 のプリセット、変更前スナップショットへのロールバック、3モード設定（IPv4 のみ / IPv6 のみ / デュアルスタック）があります。DoT は systemd-resolved 経由、DoH はローカルの dnscrypt-proxy 転送で動作します。
 
 **Wallos。** オプションのセルフホスト型サブスクリプション管理ツール（Docker）。インストール時にアクセス方法を選びます：公開 HTTPS（Caddy が Let's Encrypt の IP 証明書を終端し自動更新。失敗した場合は確認のうえでのみ次の方式にフォールバック）、ローカルのみ + SSH トンネル、自分のドメインを使う Cloudflare トンネル、または公開平文 HTTP（フォールバック用）。ステータス表示、データベースのヘルスチェック、tar バックアップを備えます。
@@ -158,6 +166,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 | `sudo bash A-Box.sh --start` / `--stop` | 管理対象サービスを起動 / 停止 |
 | `sudo bash A-Box.sh --version` | スクリプトのビルド識別子を表示 |
 | `sudo bash A-Box.sh --vless-enc enable|disable|status` | VLESS ネイティブ暗号化を管理（独立した opt-in インバウンド、Xray クライアントのみ） |
+| `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | JSON マニフェストによるスクリプト化デプロイ/ポリシー/アップグレード（秘密情報は別途 0600 ファイル） |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | バックアップ復旧キーをエクスポート |
 | `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 旧形式のバックアップを現行形式に変換 |
 

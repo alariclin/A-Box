@@ -4502,7 +4502,7 @@ PY_SELFTEST_YAML
     grep -q '^prompt_hy2_bandwidth_mbps_input() {' "$0" || { echo 'FAIL: HY2 bandwidth prompt helper missing'; failures=$((failures + 1)); }
     grep -Fq 'valid_traffic_limit_gb "$limit_gb"' "$source_body_file" || { echo 'FAIL: traffic-limit prompt must use the persisted traffic-limit validator'; failures=$((failures + 1)); }
     grep -Fq 'read -r -p "$prompt" input || return 1' "$source_body_file" || { echo 'FAIL: looped input prompts must return failure on EOF'; failures=$((failures + 1)); }
-    grep -Fq 'VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT") || die' "$source_body_file" || { echo 'FAIL: prompt command substitutions must propagate EOF failure'; failures=$((failures + 1)); }
+    grep -Fq 'VLESS_PORT=$(prompt_port_input "$L_VISION" "$DEF_V_PORT" vless_port) || die' "$source_body_file" || { echo 'FAIL: prompt command substitutions must propagate EOF failure'; failures=$((failures + 1)); }
     grep -Fq 'exec < /dev/tty || die' "$source_body_file" || { echo 'FAIL: need_interactive_tty must fail fast when opening /dev/tty fails'; failures=$((failures + 1)); }
     # L12: the two residual hardcoded no-TTY refusals must go through i18n,
     # and the non-interactive CLI entry must resolve the language first
@@ -6075,6 +6075,29 @@ EOF_L2
       XRAY_SLOT_CFG="$_m2_dir/no-xray.json"; ABOX_SB_CFG="$_m2_dir/no-sb.json"; ABOX_SS_CFG="$_m2_dir/no-ss.json"
       printf 'SS_PASS=gone\nSS_IMPL=native\nHY2_IMPL=native\n' > "$ABOX_ENV"
       _clear_stale_nonport_env_vars >/dev/null 2>&1 && grep -q '^SS_PASS=""$' "$ABOX_ENV" && grep -q '^SS_IMPL=""$' "$ABOX_ENV" ) || { echo 'FAIL: M2 native SS gone must clear SS_PASS and SS_IMPL'; failures=$((failures + 1)); }
+    # Fusion batch: mainland blacklist, editor v2, core history, CLI.
+    grep -Fq 'cn_block_deploy_prompt' "$source_body_file" || { echo 'FAIL: fusion cn deploy prompt missing'; failures=$((failures + 1)); }
+    grep -Fq 'geosite:cn' "$source_body_file" || { echo 'FAIL: fusion geosite:cn missing'; failures=$((failures + 1)); }
+    grep -Fq 'fusion_cli' "$source_body_file" || { echo 'FAIL: fusion CLI missing'; failures=$((failures + 1)); }
+    grep -Fq 'core_history_retain' "$source_body_file" || { echo 'FAIL: fusion core history missing'; failures=$((failures + 1)); }
+    for _lang in zh en ru fa zh-tw ja; do
+        [[ -n "${_TR_MSG[${_lang}:cn_block_title]:-}" ]] || { echo "FAIL: fusion cn_block_title missing lang $_lang"; failures=$((failures + 1)); }
+        [[ -n "${_TR_MSG[${_lang}:core_rollback_title]:-}" ]] || { echo "FAIL: fusion core_rollback_title missing lang $_lang"; failures=$((failures + 1)); }
+    done
+    ( _fx_dir="$tmp/fusion"; mkdir -p "$_fx_dir/geo" "$_fx_dir/cn-block"
+      ABOX_CN_POLICY_FILE="$_fx_dir/.cn-block-policy.json"
+      ABOX_CN_BLOCK_DIR="$_fx_dir/cn-block"
+      ABOX_FUSION_GEO_DIR="$_fx_dir/geo"
+      ABOX_CORE_HISTORY_DIR="$_fx_dir/core-history"
+      export ABOX_CN_POLICY_FILE ABOX_CN_BLOCK_DIR ABOX_FUSION_GEO_DIR ABOX_CORE_HISTORY_DIR
+      printf '%s' '{"routing":{"domainStrategy":"IPOnDemand","rules":[{"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"},{"type":"field","protocol":["bittorrent"],"outboundTag":"block"},{"type":"field","domain":["domain:example.com"],"outboundTag":"warp-out"}]},"outbounds":[{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}]}' | jq . > "$_fx_dir/xray.json"
+      cp "$_fx_dir/xray.json" "$_fx_dir/xray.orig"
+      cn_policy_write true && cn_sync_json_config xray "$_fx_dir/xray.json"         && jq -e '[.routing.rules[] | select(.domain == ["geosite:cn"])] | length == 1' "$_fx_dir/xray.json" >/dev/null         && jq -e '[.routing.rules[] | select(.ip == ["geoip:cn"])] | length == 1' "$_fx_dir/xray.json" >/dev/null         && cn_policy_write false && cn_sync_json_config xray "$_fx_dir/xray.json"         && [[ "$(cat "$_fx_dir/xray.orig")" == "$(cat "$_fx_dir/xray.json")" ]] ) || { echo 'FAIL: fusion xray inject/restore'; failures=$((failures + 1)); }
+    routing_validate_match_csv 'geosite:openai,full:api.example.com,10.0.0.0/8' || { echo 'FAIL: fusion typed match valid'; failures=$((failures + 1)); }
+    routing_validate_match_csv 'https://bad.example/path' && { echo 'FAIL: fusion typed match must reject URL'; failures=$((failures + 1)); }
+    ( _fx_dir="$tmp/fusion-cli"; mkdir -p "$_fx_dir"
+      printf '%s' '{"version":1,"deploy":{"core":"xray","mode":"ALL","password":"x"}}' > "$_fx_dir/bad.json"
+      fusion_cli deploy --manifest "$_fx_dir/bad.json" --plan >/dev/null 2>&1; [[ $? == 2 ]] ) || { echo 'FAIL: fusion CLI secret-in-manifest must exit 2'; failures=$((failures + 1)); }
     # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the
@@ -6117,6 +6140,8 @@ main() {
             run_builtin_sni_radar "${ABOX_SNI_TEST_PROFILE:-mini}" "SNI test (${ABOX_SNI_TEST_PROFILE:-mini})"
             exit 0
             ;;
+        deploy|policy|upgrade) fusion_cli "$@"; exit $? ;;
+        --cn-block-refresh) prepare_noninteractive_file_operation; cn_block_refresh; exit $? ;;
         --status) show_status_report; exit 0 ;;
         --stop) manual_stop_managed_stack; exit $? ;;
         --start) manual_start_managed_stack; exit $? ;;

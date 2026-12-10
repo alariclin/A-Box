@@ -99114,7 +99114,7 @@ ota_and_geo_menu() {
             msg "${CYAN}5.${NC} 危険: upstream の latest コアを試します（失敗時は自動ロールバック）[U3]"
             msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
             msg "${CYAN}0.${NC} メインメニューに戻る"
-            read -r -p '0～5 を選択してください: ' ota_choice || return 0
+            read -r -p '0～6 を選択してください: ' ota_choice || return 0
             ;;
         zh-tw)
         msg "${BOLD}${GREEN}指令碼 OTA、Xray Geo 與核心無損升級${NC}"

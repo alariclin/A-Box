@@ -1058,7 +1058,6 @@ cn_packs_menu() {
             3) cn_pack_toggle hoyoverse || true ;;
             4) cn_pack_toggle geetest || true ;;
             5) cn_pack_toggle cnai || true ;;
-            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1078,10 +1077,9 @@ cn_block_menu() {
         msg "${CYAN}4.${NC} $(tr_msg cn_block_tier_toggle_item)"
         msg "${CYAN}5.${NC} $(tr_msg cn_block_hktwmo_toggle_item)"
         msg "${CYAN}6.${NC} $(tr_msg cn_block_ip_merge_toggle_item)"
-        msg "${CYAN}7.${NC} $(tr_msg cn_block_threat_intel_item)"
         msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
         local _choice
-        read -r -p "$(tr_msg select_prompt) [0-7]: " _choice || return 0
+        read -r -p "$(tr_msg select_prompt) [0-6]: " _choice || return 0
         _choice=$(normalize_fa_ar_digits "${_choice:-}")
         case "$_choice" in
             1) cn_block_enable || true; pause_return ;;
@@ -1090,7 +1088,6 @@ cn_block_menu() {
             4) cn_whitelist_tier_cycle || true; pause_return ;;
             5) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
             6) if cn_block_enabled; then cn_policy_toggle ip_merge_apnic >/dev/null && cn_derive_artifacts && cn_block_sync_live && cn_restart_affected || true; else cn_policy_toggle ip_merge_apnic >/dev/null || true; fi; pause_return ;;
-            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1348,7 +1345,6 @@ routing_editor_menu() {
                 fi
                 pause_return ;;
             p|P) pause_return ;;
-            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1556,7 +1552,6 @@ core_rollback_menu() {
                 local _c
                 for _c in xray sing-box hysteria shadowsocks; do core_pin_clear "$_c"; done
                 msg "${GREEN}$(tr_msg core_pin_cleared)${NC}"; pause_return ;;
-            7) msg "$(tr_msg cn_block_threat_intel_item)"; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -2286,12 +2281,6 @@ _TR_MSG['ja:cn_block_tier_toggle_item']='サイクルホワイトリストのレ
 _TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメインを通過させ、リスクが最小限）'
 _TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋オプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
 _TR_MSG['ja:cn_block_tier_state_off']='ホワイトリストのレベル：プリセットオフ（すべてを厳格にブロック。接続チェック、プッシュ通知、システムアップデートが正常に動作しない場合があります）'
-_TR_MSG['zh:cn_block_threat_intel_item']='威胁情报拦截（后续功能，尚未开放，默认关）'
-_TR_MSG['en:cn_block_threat_intel_item']='Threat-intelligence blocking (coming later, not available yet, off by default)'
-_TR_MSG['zh-tw:cn_block_threat_intel_item']='威脅情報攔截（後續功能，尚未開放，預設關）'
-_TR_MSG['ru:cn_block_threat_intel_item']='Блокировка на основе аналитики угроз (будет доступна позже, пока недоступна, по умолчанию отключена)'
-_TR_MSG['fa:cn_block_threat_intel_item']='مسدودسازی اطلاعات تهدید (در آینده عرضه می‌شود، فعلاً در دسترس نیست، به‌صورت پیش‌فرض غیرفعال است)'
-_TR_MSG['ja:cn_block_threat_intel_item']='脅威インテリジェンスによるブロック機能（今後実装予定、現在は利用不可、デフォルトでは無効）'
 _TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
 _TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'
 _TR_MSG['zh-tw:cn_block_unmanaged_acl']='偵測到 Hysteria 2 或 Shadowsocks-2022 設定裡已有手工 ACL，未開啟大陸黑名單，以免覆蓋你的規則；請先移除手工 ACL 再開啟。'

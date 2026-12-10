@@ -99090,7 +99090,7 @@ ota_and_geo_menu() {
         msg "${CYAN}5.${NC} ОПАСНО: попробовать последние ядра upstream (автооткат) [U3]"
         msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} Назад"
-        read -r -p 'Выберите [0-5]: ' ota_choice || return 0
+        read -r -p 'Выберите [0-6]: ' ota_choice || return 0
             ;;
         fa)
         msg "${BOLD}${GREEN}ارتقای OTA، Geo و فقط هسته${NC}"
@@ -99102,7 +99102,7 @@ ota_and_geo_menu() {
         msg "${CYAN}5.${NC} خطر: امتحان آخرین هسته‌های upstream (بازگشت خودکار) [U3]"
         msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} بازگشت"
-        read -r -p 'انتخاب [0-5]: ' ota_choice || return 0
+        read -r -p 'انتخاب [0-6]: ' ota_choice || return 0
             ;;
         ja)
             msg "${BOLD}${GREEN}スクリプト OTA、Xray Geo データ、コアのみのアップグレード${NC}"
@@ -99126,7 +99126,7 @@ ota_and_geo_menu() {
         msg "${CYAN}5.${NC} 危險：試用上游 latest 核心（失敗自動回滾）[U3]"
         msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主選單"
-        read -r -p '請選擇 [0-5]: ' ota_choice || return 0
+        read -r -p '請選擇 [0-6]: ' ota_choice || return 0
             ;;
         *)
         msg "${BOLD}${GREEN}脚本 OTA、Xray Geo 与核心无损升级${NC}"
@@ -99138,7 +99138,7 @@ ota_and_geo_menu() {
         msg "${CYAN}5.${NC} 危险：试用上游 latest 核心（失败自动回滚）[U3]"
         msg "${CYAN}6.${NC} $(tr_msg core_rollback_title)"
         msg "${CYAN}0.${NC} 返回主菜单"
-        read -r -p '请选择 [0-5]: ' ota_choice || return 0
+        read -r -p '请选择 [0-6]: ' ota_choice || return 0
             ;;
     esac
     # M-36: normalize Persian/Arabic digits for every language branch

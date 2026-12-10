@@ -113,7 +113,7 @@ pause_return() {
     fi
 }
 
-# y/n prompts: [y/N] = default no, [Y/n] = default yes; input accepts
+# y/n prompts: [y/n] lowercase everywhere; default stated in prompt text;
 # y/Y/n/N/yes/no in any case.
 is_yes() { [[ "${1:-}" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; }
 is_no() { [[ "${1:-}" =~ ^([Nn]|[Nn][Oo])$ ]]; }

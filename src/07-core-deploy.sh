@@ -508,22 +508,22 @@ pre_install_setup() {
                     local INPUT_ACME_DNS INPUT_CF_TOKEN
                     case "${ABOX_LANG:-zh}" in
                         en)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Use Cloudflare DNS-01 ACME instead of HTTP-01? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ru)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} Использовать Cloudflare DNS-01 ACME вместо HTTP-01? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         fa)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} استفاده از Cloudflare DNS-01 ACME به جای HTTP-01؟ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         ja)
-                            abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[y/N]: " || die "$(tr_msg pi_input_closed)"
+                            abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} HTTP-01 の代わりに Cloudflare DNS-01 ACME で証明書を取得しますか？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         zh-tw)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申請證書以避免佔用 80 埠？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                         *)
-                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[y/N]: " || die "$(tr_msg pi_input_closed)"
+                        abox_answer_read hy2_acme_dns INPUT_ACME_DNS "   ${L_HY2} 是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？[y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                             ;;
                     esac
                     if is_yes "$INPUT_ACME_DNS"; then
@@ -599,22 +599,22 @@ pre_install_setup() {
     else
         case "${ABOX_LANG:-zh}" in
             en)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Enable TCP KeepAlive 45s to prevent NAT idle disconnect? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             ru)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} Включить TCP KeepAlive 45с для предотвращения разрыва соединения NAT? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             fa)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} فعال‌سازی TCP KeepAlive به مدت 45 ثانیه برای جلوگیری از قطع اتصال بی‌فعال NAT؟ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             ja)
-                abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [y/N]: " || die "$(tr_msg pi_input_closed)"
+                abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} NAT のアイドル時切断を防ぐため、TCP KeepAlive (45s) を有効にしますか？ [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             zh-tw)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否開啟 TCP KeepAlive (45s) 防治 NAT 空閒斷連? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
             *)
-            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [y/N]: " || die "$(tr_msg pi_input_closed)"
+            abox_answer_read keepalive INPUT_KA "   ${L_GLOBAL} 是否开启 TCP KeepAlive (45s) 防治 NAT 空闲断连? [y/n] (Enter = No): " || die "$(tr_msg pi_input_closed)"
                 ;;
         esac
         is_yes "$INPUT_KA" && ENABLE_KEEPALIVE='true' || ENABLE_KEEPALIVE='false'
@@ -6522,7 +6522,7 @@ singbox_vendor_takeover_gate() {
         state_enabled=$(systemctl is-enabled sing-box.service 2>/dev/null || echo unknown)
         state_active=$(systemctl is-active sing-box.service 2>/dev/null || echo unknown)
         msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, enabled=$state_enabled, active=$state_active. Takeover will replace its unit with the A-Box unit."
-        read -r -p "Continue takeover and replace the existing sing-box service? [y/N]: " answer || return 1
+        read -r -p "Continue takeover and replace the existing sing-box service? [y/n] (Enter = No): " answer || return 1
         case "$answer" in
             Y|y|Yes|YES|yes) ;;
             *) return 1 ;;
@@ -6541,7 +6541,7 @@ singbox_vendor_takeover_gate() {
     vendor_unit='/etc/init.d/sing-box'
     rc-service sing-box status >/dev/null 2>&1; _orc_rc=$?
     msg "Existing non-A-Box sing-box service detected: unit=$vendor_unit, rc-status=$_orc_rc. Takeover will replace its init script with the A-Box one."
-    read -r -p "Continue takeover and replace the existing sing-box service? [y/N]: " answer || return 1
+    read -r -p "Continue takeover and replace the existing sing-box service? [y/n] (Enter = No): " answer || return 1
     case "$answer" in
         Y|y|Yes|YES|yes) ;;
         *) return 1 ;;

@@ -6301,7 +6301,7 @@ singbox_orphan_rebuild_prompt() {
     msg "    - Answering no changes nothing on disk."
     # confirm_yes_no: a failed read (EOF / no TTY) refuses; only a
     # successful read of 'y'/'Y' confirms. Default is NO.
-    if confirm_yes_no "Rebuild sing-box as a fresh ALL deployment now? [y/N] "; then
+    if confirm_yes_no "Rebuild sing-box as a fresh ALL deployment now? [y/n] (Enter = No) "; then
         return 0
     fi
     return 1

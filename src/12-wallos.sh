@@ -10287,10 +10287,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  Local SNI selection                  ${CYAN}13.${NC}  Backup / restore configuration"
             msg "${CYAN}10.${NC}  Mini-host SNI selection              ${CYAN}14.${NC}  Multi-user / subscription link export"
             msg "${CYAN}11.${NC}  SNI selection records                ${CYAN}15.${NC}  Wallos install / update / backup"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 IP whitelist"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 source-IP whitelist (SS-2022 only)"
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -10304,10 +10305,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  Подбор SNI                           ${CYAN}13.${NC}  Бэкап / восстановление"
             msg "${CYAN}10.${NC}  Подбор SNI (мини-хост)               ${CYAN}14.${NC}  Пользователи / экспорт подписки"
             msg "${CYAN}11.${NC}  Записи подбора SNI                   ${CYAN}15.${NC}  Wallos: установка / обновление / резервная копия"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP (SS-2022)"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP-источников (только SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -10321,10 +10323,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  بهینه‌سازی SNI محلی                  ${CYAN}13.${NC}  پشتیبان‌گیری / بازیابی"
             msg "${CYAN}10.${NC}  بهینه‌سازی SNI مینی‌هاست             ${CYAN}14.${NC}  کاربران / خروجی لینک اشتراک"
             msg "${CYAN}11.${NC}  سوابق بهینه‌سازی SNI                 ${CYAN}15.${NC}  نصب / به‌روزرسانی / پشتیبان‌گیری Wallos"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید آی‌پی SS-2022"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید IP مبدأ (فقط SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -10338,10 +10341,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  本地 SNI 優選                        ${CYAN}13.${NC}  配置備份 / 恢復"
             msg "${CYAN}10.${NC}  微型主機 SNI 優選                    ${CYAN}14.${NC}  多用戶 / 訂閱連結導出"
             msg "${CYAN}11.${NC}  SNI 優選記錄                         ${CYAN}15.${NC}  Wallos 安裝 / 升級 / 備份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 訪問白名單"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 來源 IP 白名單（僅 SS-2022）"
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -10355,10 +10359,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  ローカル SNI 最適化                  ${CYAN}13.${NC}  設定のバックアップ/復元"
             msg "${CYAN}10.${NC}  ミニホスト SNI 最適化                ${CYAN}14.${NC}  複数ユーザー / サブスクリプション出力"
             msg "${CYAN}11.${NC}  SNI 最適化記録                       ${CYAN}15.${NC}  Wallos インストール/更新/バックアップ"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 IPホワイトリスト"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 送信元IPホワイトリスト（SS-2022のみ）"
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -10372,14 +10377,15 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  本地 SNI 优选                        ${CYAN}13.${NC}  配置备份 / 恢复"
             msg "${CYAN}10.${NC}  微型主机 SNI 优选                    ${CYAN}14.${NC}  多用户 / 订阅链接导出"
             msg "${CYAN}11.${NC}  SNI 优选记录                         ${CYAN}15.${NC}  Wallos 安装 / 升级 / 备份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 访问白名单"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 来源 IP 白名单（仅 SS-2022）"
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
     esac
     local bench_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-18]: ' ;; ru) select_prompt='Выберите [0–18]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-18]: ' ;; zh-tw) select_prompt='請選擇 [0-18]：' ;; *) select_prompt='请选择 [0-18]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-19]: ' ;; ru) select_prompt='Выберите [0–19]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۹]: ' ;; ja) select_prompt='選択してください [0-19]: ' ;; zh-tw) select_prompt='請選擇 [0-19]：' ;; *) select_prompt='请选择 [0-19]：' ;; esac
     read -r -p "$select_prompt" bench_choice || return 0
     bench_choice=$(normalize_fa_ar_digits "${bench_choice:-}")
     case "$bench_choice" in
@@ -10401,6 +10407,7 @@ vps_benchmark_menu() {
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
         18) ssh_key_only_guide; pause_return ;;
+        19) cn_block_menu ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
         # falling into `*)` as "invalid input".

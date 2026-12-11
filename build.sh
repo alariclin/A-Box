@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # A-Box modular build: assemble install.sh from src/ modules.
 #
 # Model: install.sh stays committed in the repo as a build artifact;

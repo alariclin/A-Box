@@ -96,18 +96,23 @@ cn_pack_enabled() {
 # Effective exact-match whitelist under the current policy. Strict mode
 # (preset whitelist off) exempts nothing, including packs.
 cn_effective_whitelist() {
+    # Neon-B: optional packs are opt-in. The old full tier merged
+    # EVERY pack (disabled ones exempted mainland domains anyway)
+    # and essential ignored packs the operator had enabled.
     local _tier _out _p
     _tier=$(cn_whitelist_tier)
     case "$_tier" in
         off) return 0 ;;
-        essential) printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" ;;
-        full)
-            _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED"
-            for _p in $ABOX_CN_PACKS; do
-                _out="$_out $(cn_pack_domains "$_p")"
-            done
-            printf '%s' "$_out" ;;
+        essential) _out="$ABOX_CN_WHITELIST_ESSENTIAL" ;;
+        full) _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED" ;;
+        *) return 0 ;;
     esac
+    for _p in $ABOX_CN_PACKS; do
+        if cn_pack_enabled "$_p"; then
+            _out="$_out $(cn_pack_domains "$_p")"
+        fi
+    done
+    printf '%s' "$_out"
 }
 # Every domain any whitelist variant may contain (strip universe).
 cn_whitelist_universe() {
@@ -192,7 +197,9 @@ cn_inject_xray() {
     cn_block_hktwmo_enabled && _hktwmo=true
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-xray.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
+    # Neon-B: live core configs are JSONC; bare jq dies on comments.
+    # Strip first (the jq rewrite already drops formatting/comments).
+    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
             --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
         def cn_wl_rule: {type:"field", domain:(($wl | split(" ") | map(select(length > 0))) | map("full:" + .)), outboundTag:"direct"};
@@ -237,7 +244,7 @@ cn_inject_xray() {
           else
             .routing.rules = $rest
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -263,7 +270,7 @@ cn_inject_singbox() {
     _ref=$(cn_singbox_ruleset_ref abox-cn) || return 1
     _ref_hk=$(cn_singbox_ruleset_ref abox-hktwmo) || return 1
     _tmp=$(mktemp "$_dir/.A-Box-cn-sb.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
+    if ! jsonc_strip_comments "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
             --arg wl "$_wl" --arg universe "$_universe" --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"];
         def cn_wl_rule: {domain:($wl | split(" ") | map(select(length > 0))), outbound:"direct"};
@@ -304,7 +311,7 @@ cn_inject_singbox() {
             .route.rules = $rest
             | if ($rs_rest | length) > 0 then .route.rule_set = $rs_rest else del(.route.rule_set) end
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -773,7 +780,7 @@ cn_hy2_unmanaged_acl_present() {
 cn_ss_unmanaged_acl_present() {
     local _cfg="${ABOX_SS_CONFIG:-/etc/shadowsocks/config.json}" _cur
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
-    _cur=$(jq -r '.acl // empty' "$_cfg" 2>/dev/null)
+    _cur=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r '.acl // empty' 2>/dev/null)
     [[ -n "$_cur" && "$_cur" != "$(cn_block_dir)/ss-cn.acl" \
        && "$_cur" != "$(cn_block_dir)/ss-cn-hktwmo.acl" \
        && "$_cur" != "$(cn_block_dir)/ss-effective.acl" ]]
@@ -867,12 +874,12 @@ cn_sync_ss_config() {
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-ss.XXXXXX") || return 1
     if cn_block_enabled; then
-        jq --arg acl "$_acl" '.acl = $acl' "$_cfg" > "$_tmp" 2>/dev/null \
+        jsonc_strip_comments "$_cfg" 2>/dev/null | jq --arg acl "$_acl" '.acl = $acl' > "$_tmp" 2>/dev/null \
             || { rm -f -- "$_tmp"; return 1; }
     else
-        jq --arg a "$(cn_block_dir)/ss-cn.acl" --arg b "$(cn_block_dir)/ss-cn-hktwmo.acl" \
+        jsonc_strip_comments "$_cfg" 2>/dev/null | jq --arg a "$(cn_block_dir)/ss-cn.acl" --arg b "$(cn_block_dir)/ss-cn-hktwmo.acl" \
             --arg c "$(cn_block_dir)/ss-effective.acl" \
-            'if .acl == $a or .acl == $b or .acl == $c then del(.acl) else . end' "$_cfg" > "$_tmp" 2>/dev/null \
+            'if .acl == $a or .acl == $b or .acl == $c then del(.acl) else . end' > "$_tmp" 2>/dev/null \
             || { rm -f -- "$_tmp"; return 1; }
     fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
@@ -1597,6 +1604,19 @@ fusion_manifest_validate() {
         and ((.policy.block_hktwmo // null) | IN(null,true,false))
         and ((.policy.ip_merge_apnic // null) | IN(null,true,false))
         and ((.policy.whitelist_tier // null) | IN(null,"essential","full","off"))
+        and (((.policy | has("whitelist_enabled") | not)
+              or .policy.whitelist_enabled != false
+              or (.policy | has("suggested_enabled") | not)
+              or .policy.suggested_enabled != true))
+        and ((.policy.whitelist_tier // null) != "off"
+             or (((.policy | has("whitelist_enabled") | not) or .policy.whitelist_enabled != true)
+                 and ((.policy | has("suggested_enabled") | not) or .policy.suggested_enabled != true)))
+        and ((.policy.whitelist_tier // null) != "essential"
+             or (((.policy | has("whitelist_enabled") | not) or .policy.whitelist_enabled != false)
+                 and ((.policy | has("suggested_enabled") | not) or .policy.suggested_enabled != true)))
+        and ((.policy.whitelist_tier // null) != "full"
+             or (((.policy | has("whitelist_enabled") | not) or .policy.whitelist_enabled != false)
+                 and ((.policy | has("suggested_enabled") | not) or .policy.suggested_enabled != false)))
         and ((.policy.optional_packs // []) | type == "array"
              and ([.[] | select(IN("kaspersky","lenovo","hoyoverse","geetest","cnai") | not)] | length == 0))
         and ((.policy.preset.warp // null) | IN(null,"streaming","cn-direct","global"))
@@ -1688,9 +1708,17 @@ fusion_cli_apply_policy() {
     local _wl_want
     _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
     if [[ "$_wl_want" != 'keep' ]]; then
+        # Neon-B: cn_whitelist_toggle cycles full->essential->off, so
+        # want=false from full landed on essential (still enabled)
+        # while reporting converged; a re-run changed state again.
+        # Set the tier directly so one apply converges idempotently.
         local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
         if [[ "$_wl_want" != "$_wl_cur" ]]; then
-            cn_whitelist_toggle || _rc=4
+            if [[ "$_wl_want" == 'true' ]]; then
+                cn_whitelist_tier_set full || _rc=4
+            else
+                cn_whitelist_tier_set off || _rc=4
+            fi
         fi
     fi
     local _field _want_f _cur_f
@@ -1802,7 +1830,11 @@ fusion_cli_apply_deploy() {
         if [[ -n "$_wl" ]]; then
             local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
             if [[ "$_wl" != "$_wl_cur" ]]; then
-                cn_whitelist_toggle || _prc=4
+                if [[ "$_wl" == 'true' ]]; then
+                    cn_whitelist_tier_set full || _prc=4
+                else
+                    cn_whitelist_tier_set off || _prc=4
+                fi
             fi
         fi
         if (( _prc != 0 )); then
@@ -1935,44 +1967,124 @@ fusion_cli() {
     fi
     # Apply needs the runtime (lock, dirs, init detection) -- after argv
     # and manifest validation, never before.
-    prepare_noninteractive_service_control
-    case "$_cmd" in
-        policy) fusion_cli_apply_policy "$_manifest" ;;
-        deploy) fusion_cli_apply_deploy "$_manifest" ;;
-        upgrade) fusion_cli_apply_upgrade "$_manifest" ;;
-    esac
+    # Neon-B: callees deep in deploy/policy/upgrade call die(), which
+    # exits the whole process with rc 1 and no JSON result, bypassing
+    # the documented 4/5 exit codes. Run the apply in a subshell so a
+    # die() is contained and mapped to rc 4 with a proper emit. The
+    # transaction owner is recorded inside the subshell ($BASHPID at
+    # deploy time), so die()'s rollback-hook owner gate still passes.
+    # Apply is terminal for the CLI, so subshell state loss is fine.
+    local _arc=0
+    (
+        prepare_noninteractive_service_control
+        case "$_cmd" in
+            policy) fusion_cli_apply_policy "$_manifest" ;;
+            deploy) fusion_cli_apply_deploy "$_manifest" ;;
+            upgrade) fusion_cli_apply_upgrade "$_manifest" ;;
+        esac
+    ) || _arc=$?
+    if (( _arc == 1 )); then
+        fusion_cli_emit 4 apply "$_cmd apply failed"
+        return 4
+    fi
+    return "$_arc"
 }
 
 # SSH key-only hardening guide: verify a working key login exists
 # before disabling password auth; never lock the operator out.
+# Neon-B: the drop-in must sort FIRST (sshd uses the first obtained
+# value, so 99-* loses to e.g. 50-cloud-init.conf PasswordAuthentication
+# yes), the effective config is verified with sshd -T after writing,
+# authorized_keys must contain a parseable key (non-empty is not
+# enough), and a failed reload of a running sshd is reported as
+# failure with rollback instead of a false "done".
 ssh_key_only_guide() {
     msg "$(tr_msg ssh_key_only_explain)"
-    local _ak='' _u _home
-    for _u in "${SUDO_USER:-}" root; do
+    local _sshd="${ABOX_SSHD_BIN:-}" _cfg="${ABOX_SSHD_CONFIG:-/etc/ssh/sshd_config}"
+    local _dropdir="${ABOX_SSHD_DROPIN_DIR:-/etc/ssh/sshd_config.d}"
+    if [[ -z "$_sshd" ]]; then
+        _sshd=$(command -v sshd 2>/dev/null || true)
+        [[ -n "$_sshd" ]] || _sshd=/usr/sbin/sshd
+    fi
+    local _ak='' _u _home _seen=' '
+    for _u in "${SUDO_USER:-}" "${USER:-}" root; do
         [[ -n "$_u" ]] || continue
+        case "$_seen" in *" $_u "*) continue ;; esac
+        _seen+="$_u "
         _home=$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)
         if [[ -n "$_home" && -s "$_home/.ssh/authorized_keys" ]]; then
+            if command -v ssh-keygen >/dev/null 2>&1; then
+                ssh-keygen -l -f "$_home/.ssh/authorized_keys" >/dev/null 2>&1 || continue
+            else
+                grep -Eq '(^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+' \
+                    "$_home/.ssh/authorized_keys" 2>/dev/null || continue
+            fi
             _ak="$_home/.ssh/authorized_keys"; break
         fi
     done
-    if [[ -z "$_ak" ]] || ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+    # Effective-config probe; -f only when a config file exists so the
+    # compiled-in default path still works on minimal installs.
+    local -a _sshd_args=()
+    [[ -f "$_cfg" ]] && _sshd_args=(-f "$_cfg")
+    _ssh_effective() { "$_sshd" -T "${_sshd_args[@]}" 2>/dev/null; }
+    if [[ -z "$_ak" || ! -x "$_sshd" ]] \
+        || ! _ssh_effective | grep -qi '^pubkeyauthentication yes'; then
         msg "${RED}$(tr_msg ssh_key_only_no_key)${NC}"
         return 1
     fi
     msg "$(tr_msg ssh_key_only_key_found)"
     confirm_yes_no "$(tr_msg ssh_key_only_confirm)" || return 0
-    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
-    install -d -m 755 /etc/ssh/sshd_config.d || return 1
-    printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
-        'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" || return 1
-    chmod 644 "$_drop" || return 1
-    if ! sshd -t 2>/dev/null; then
-        rm -f -- "$_drop"
+    local _drop="$_dropdir/00-a-box-key-only.conf"
+    local _legacy="$_dropdir/99-a-box-key-only.conf"
+    local _bak='' _legacy_bak=''
+    install -d -m 755 "$_dropdir" || return 1
+    if [[ -f "$_drop" ]]; then
+        _bak=$(mktemp "$_dropdir/.00-a-box-key-only.bak.XXXXXX") || return 1
+        cp -p -- "$_drop" "$_bak" || { rm -f -- "$_bak"; return 1; }
+    fi
+    if [[ -f "$_legacy" ]] && grep -Fxq '# Managed by A-Box' "$_legacy" 2>/dev/null; then
+        _legacy_bak=$(mktemp "$_dropdir/.99-a-box-key-only.bak.XXXXXX") || { [[ -n "$_bak" ]] && rm -f -- "$_bak"; return 1; }
+        cp -p -- "$_legacy" "$_legacy_bak" || { rm -f -- "$_bak" "$_legacy_bak"; return 1; }
+        rm -f -- "$_legacy"
+    fi
+    _ssh_rollback() {
+        if [[ -n "$_bak" ]]; then mv -f -- "$_bak" "$_drop"; else rm -f -- "$_drop"; fi
+        [[ -n "$_legacy_bak" ]] && mv -f -- "$_legacy_bak" "$_legacy"
+        return 0
+    }
+    if ! printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" \
+        || ! chmod 644 "$_drop" \
+        || ! "$_sshd" -t "${_sshd_args[@]}" 2>/dev/null; then
+        _ssh_rollback
         msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
         return 1
     fi
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-        || service ssh reload 2>/dev/null || true
+    # The write only counts if sshd actually resolves to key-only:
+    # a missing Include, a Match block, or an earlier-sorting drop-in
+    # must not produce a false "done".
+    local _eff; _eff=$(_ssh_effective)
+    if ! grep -qi '^passwordauthentication no' <<< "$_eff" \
+        || ! grep -qi '^kbdinteractiveauthentication no' <<< "$_eff" \
+        || ! grep -qi '^pubkeyauthentication yes' <<< "$_eff"; then
+        _ssh_rollback
+        msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
+        return 1
+    fi
+    if ! systemctl reload ssh 2>/dev/null && ! systemctl reload sshd 2>/dev/null \
+        && ! service ssh reload 2>/dev/null && ! service sshd reload 2>/dev/null \
+        && ! rc-service sshd reload 2>/dev/null; then
+        # No reload path worked. If sshd is running it still serves
+        # the old config: roll back and say so. If it is not running,
+        # the verified drop-in takes effect at next start.
+        if pgrep -x sshd >/dev/null 2>&1; then
+            _ssh_rollback
+            msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
+            return 1
+        fi
+    fi
+    [[ -n "$_bak" ]] && rm -f -- "$_bak"
+    [[ -n "$_legacy_bak" ]] && rm -f -- "$_legacy_bak"
     msg "${GREEN}$(tr_msg ssh_key_only_done)${NC}"
 }
 

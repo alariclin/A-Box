@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>One-click deployment and management toolkit for Linux network services</b> — single Bash script · Xray / sing-box / Hysteria 2 · six-language menu</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -208,4 +208,4 @@ The software is provided "as is", without warranty of any kind. Review the scrip
 ## Feedback and license
 
 - Issues: [GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- Released under the [Apache License 2.0](LICENSE).
+- Released under the [GNU General Public License v3.0](LICENSE).

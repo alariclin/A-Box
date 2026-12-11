@@ -6790,7 +6790,7 @@ setup_traffic_monitor() {
     local _tm_tmp='' _ab_esc=''
     _tm_tmp=$(mktemp) || { msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmpfile_failed)${NC}" >&2; return 1; }
     cat > "$_tm_tmp" <<'EOF_TRAFFIC' || { rm -f -- "$_tm_tmp"; msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmp_write_failed)${NC}" >&2; return 1; }
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077

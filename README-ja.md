@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>Linux ネットワークサービスの一括導入・管理ツールキット</b> — 単一ファイルの Bash スクリプト · Xray / sing-box / Hysteria 2 · 6言語メニュー</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -208,4 +208,4 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 ## フィードバックとライセンス
 
 - 問題報告：[GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- 本プロジェクトは [Apache License 2.0](LICENSE) で公開されています。
+- 本プロジェクトは [GNU General Public License v3.0](LICENSE) で公開されています。

@@ -8464,6 +8464,24 @@ dns_dot_prefer() {
             esac
         fi
     done
+    # Neon-B IPv6-only host: no IPv4 candidate can pass, so measure
+    # the IPv6 endpoints directly and apply v6-only (best_v4 empty).
+    local _dot_v6_only=0
+    if (( best_success < 2 )) && host_has_usable_ipv6 2>/dev/null; then
+        best=''; best_ms=999999; best_success=0; best_v4=''; best_v6=''; best_host=''
+        for i in 0 1 2 3; do
+            name="${names[$i]}"; v6="${v6s[$i]}"; host="${hosts[$i]}"; label="$name ($v6)"
+            if dns_measure_v6_pair dns_dot_probe_once "$v6" "$host"; then
+                msg "${YELLOW}$label${NC}: $DNS_V6_SUCCESSES/3"
+                if (( DNS_V6_SUCCESSES > best_success )) || { (( DNS_V6_SUCCESSES == best_success )) && awk -v a="$DNS_V6_MEDIAN" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then
+                    best="$label"; best_ms="$DNS_V6_MEDIAN"; best_success=$DNS_V6_SUCCESSES
+                    best_v4=''; best_v6="$v6"; best_host="$host"; _dot_v6_only=1
+                fi
+            else
+                msg "${YELLOW}$label${NC}: $DNS_V6_SUCCESSES/3"
+            fi
+        done
+    fi
     [[ -n "$best" && $best_success -ge 2 ]] || {
         case "${ABOX_LANG:-zh}" in
             en) msg "${RED}No DoT resolver passed the availability threshold; DNS was not changed.${NC}" ;;
@@ -8481,8 +8499,8 @@ dns_dot_prefer() {
     # is cleared), and without usable IPv6 no v6 is applied at all --
     # the old code wrote the unmeasured pair in every case.
     local _v6_pair="$best_v6"
-    best_v6=''
-    if host_has_usable_ipv6 2>/dev/null && [[ -n "$_v6_pair" ]]; then
+    if (( _dot_v6_only == 0 )); then best_v6=''; fi
+    if (( _dot_v6_only == 0 )) && host_has_usable_ipv6 2>/dev/null && [[ -n "$_v6_pair" ]]; then
         if dns_measure_v6_pair dns_dot_probe_once "$_v6_pair" "$best_host"; then
             best_v6="$_v6_pair"
             dns_report_v6_pair ok "$best_v6" "$DNS_V6_SUCCESSES" "$DNS_V6_MEDIAN"
@@ -8801,6 +8819,23 @@ dns_auto_prefer() {
             esac
         fi
     done
+    # Neon-B IPv6-only host: measure IPv6 candidates directly and
+    # apply v6-only (empty v4) instead of failing every candidate.
+    local _plain_v6_only=0
+    if (( best_success < 2 )) && host_has_usable_ipv6 2>/dev/null; then
+        best=''; best_ms=999999; best_success=0
+        local _v6cand
+        for _v6cand in '2606:4700:4700::1111' '2001:4860:4860::8888' '2620:fe::fe' '2620:0:ccc::2'; do
+            if dns_measure_v6_pair dns_probe_once "$_v6cand" 53; then
+                msg "${YELLOW}$_v6cand${NC}: $DNS_V6_SUCCESSES/3"
+                if (( DNS_V6_SUCCESSES > best_success )) || { (( DNS_V6_SUCCESSES == best_success )) && awk -v a="$DNS_V6_MEDIAN" -v b="$best_ms" 'BEGIN{exit !(a+0 < b+0)}'; }; then
+                    best="$_v6cand"; best_ms="$DNS_V6_MEDIAN"; best_success=$DNS_V6_SUCCESSES; _plain_v6_only=1
+                fi
+            else
+                msg "${YELLOW}$_v6cand${NC}: $DNS_V6_SUCCESSES/3"
+            fi
+        done
+    fi
     [[ -n "$best" && $best_success -ge 2 ]] || {
         case "${ABOX_LANG:-zh}" in
             en) msg "${RED}No resolver passed the availability threshold; DNS was not changed.${NC}" ;;
@@ -8820,7 +8855,9 @@ dns_auto_prefer() {
     # usable IPv6 the behaviour is exactly the old one (v6 empty).
     v6=''
     local _v6_cand=''
-    if host_has_usable_ipv6 2>/dev/null; then
+    if (( _plain_v6_only == 1 )); then
+        v6="$best"
+    elif host_has_usable_ipv6 2>/dev/null; then
         case "$best" in
             1.1.1.1) _v6_cand='2606:4700:4700::1111' ;;
             8.8.8.8) _v6_cand='2001:4860:4860::8888' ;;
@@ -8875,7 +8912,7 @@ dns_auto_prefer() {
     # followed by it reports a failed DNS switch as success. Save
     # the apply result first, pause, then return it.
     local _apply_rc=0
-    apply_host_dns plain "$best" "$v6" || _apply_rc=$?
+    if (( _plain_v6_only == 1 )); then apply_host_dns plain "" "$v6" || _apply_rc=$?; else apply_host_dns plain "$best" "$v6" || _apply_rc=$?; fi
     pause_return
     return "$_apply_rc"
 }

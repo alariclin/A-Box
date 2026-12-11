@@ -16,7 +16,7 @@ licenses.
   <contact-sagernet@sekai.icu>
 - **How A-Box uses it:** A-Box installs sing-box as one of its proxy
   cores (see `install.sh`: `ABOX_SINGBOX_DEFAULT_VERSION`, currently
-  `v1.14.3`). Binaries are fetched from the official upstream releases
+  `v1.14.8`). Binaries are fetched from the official upstream releases
   first; the `core-binaries` Release in this repository keeps a
   compatibility-pin copy only as a fallback for when upstream is
   unreachable. A-Box distributes the upstream binaries unmodified and
@@ -27,7 +27,7 @@ licenses.
 The Corresponding Source for the exact sing-box version A-Box installs
 is the upstream source tree at the matching release tag in
 https://github.com/SagerNet/sing-box (for the compatibility pin, tag
-`v1.14.3`; for an auto-stable install, the tag of the version actually
+`v1.14.8`; for an auto-stable install, the tag of the version actually
 installed, shown by `install.sh --status`). No source package is bundled
 in the `core-binaries` Release.
 

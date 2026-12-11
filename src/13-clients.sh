@@ -5952,7 +5952,7 @@ acquire_runtime_lock() {
 enter_runtime() {
     if [[ $EUID -ne 0 ]]; then
         if [[ -f "$0" && -r "$0" && "$0" != 'bash' && "$0" != '-bash' ]] && command -v sudo >/dev/null 2>&1; then
-            exec sudo bash "$0" "$@"
+            exec sudo /bin/bash "$0" "$@"
         fi
         die "$(tr_msg enter_runtime_pipe_no_sudo)"
     fi

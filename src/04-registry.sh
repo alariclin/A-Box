@@ -49,7 +49,7 @@ auxiliary_content_is_abox_managed() {
         # fixed-purpose maintenance command (exec ... A-Box.sh status)
         # counted as the legacy shortcut. Either spelling (sudo or
         # direct) still counts; anything else does not.
-        grep -Eq '^[[:space:]]*exec (sudo )?bash /etc/ddr/A-Box\.sh[[:space:]]+"\$@"([[:space:]]|$)' "$file" 2>/dev/null && return 0
+        grep -Eq '^[[:space:]]*exec (sudo )?(/bin/)?bash /etc/ddr/A-Box\.sh[[:space:]]+"\$@"([[:space:]]|$)' "$file" 2>/dev/null && return 0
         return 1
     fi
     # R4-06: the three runtime helpers need marker AND content. The old
@@ -2379,12 +2379,12 @@ shortcut_build_wrapper() {
     local _tmp="$1" _target
     _target=$(printf '%q' "${ABOX_DIR:-/etc/ddr}/A-Box.sh")
     cat > "$_tmp" <<EOS || return 1
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 if [[ \$EUID -eq 0 ]]; then
-    exec bash $_target "\$@"
+    exec /bin/bash $_target "\$@"
 elif command -v sudo >/dev/null 2>&1; then
-    exec sudo bash $_target "\$@"
+    exec sudo /bin/bash $_target "\$@"
 else
     echo '$(tr_msg dp_root_required_su)'
     exit 1
@@ -4834,7 +4834,7 @@ write_abox_firewall_restore_script() {
     fi
     tmp=$(mktemp "$ABOX_DIR/.firewall_restore.XXXXXX") || return 1
     cat > "$tmp" <<'EOF_ABOX_FW_RESTORE'
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077

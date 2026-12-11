@@ -428,9 +428,12 @@ fusion_manifest_validate "$WORK/bad-wl.json" && bad manifest-whitelist-type || o
 cn_policy_write true true
 [[ "$(cn_whitelist_tier)" == 'full' ]] && ok tier-default-full || bad tier-default-full
 cn_block_hktwmo_enabled && bad hktwmo-default-off || ok hktwmo-default-off
-case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-in-full-tier;; *) bad pack-in-full-tier;; esac
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) bad pack-disabled-not-in-full;; *) ok pack-disabled-not-in-full;; esac
+cn_pack_toggle kaspersky
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-enabled-in-full;; *) bad pack-enabled-in-full;; esac
 cn_whitelist_tier_set essential
-case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) bad pack-not-in-essential;; *) ok pack-not-in-essential;; esac
+case " $(cn_effective_whitelist) " in *" p00.upd.kaspersky.com "*) ok pack-enabled-in-essential;; *) bad pack-enabled-in-essential;; esac
+cn_pack_toggle kaspersky
 case " $(cn_effective_whitelist) " in *" music.apple.com "*) bad suggested-not-in-essential;; *) ok suggested-not-in-essential;; esac
 cn_whitelist_tier_set full
 cn_policy_toggle block_hktwmo >/dev/null
@@ -476,7 +479,7 @@ cn_policy_write true
 cn_inject_xray "$WORK/xray-wl.json" on
 _wl_rules=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))] | length' "$WORK/xray-wl.json")
 _wl_len=$(jq '[.routing.rules[] | select(.domain != null and (.domain[0] // "" | startswith("full:")))][0].domain | length' "$WORK/xray-wl.json")
-[[ "$_wl_rules" == '1' && "$_wl_len" -gt 198 ]] && ok whitelist-single-rule-array || bad "whitelist-single-rule-array rules=$_wl_rules len=$_wl_len"
+[[ "$_wl_rules" == '1' && "$_wl_len" == 198 ]] && ok whitelist-single-rule-array || bad "whitelist-single-rule-array rules=$_wl_rules len=$_wl_len"
 # --- fail2ban hardening ---
 grep -q 'bantime.factor = 1' "$REPO/install.sh" && ok f2b-factor1 || bad f2b-factor1
 grep -q 'bantime.factor = 2' "$REPO/install.sh" && bad f2b-no-factor2 || ok f2b-no-factor2
@@ -489,5 +492,43 @@ for _v in y Y yes YES Yes; do is_yes "$_v" && ok "is-yes-$_v" || bad "is-yes-$_v
 for _v in n N no NO No '' x; do is_yes "$_v" && bad "is-not-yes-$_v" || ok "is-not-yes-$_v"; done
 for _v in n N no NO No; do is_no "$_v" && ok "is-no-$_v" || bad "is-no-$_v"; done
 grep -q '\[Y/N\]' "$REPO/install.sh" && bad yn-format-unified || ok yn-format-unified
+# --- Neon-B regressions ---
+# optional packs: disabled pack must not exempt, enabled pack must
+printf '{"version":1,"cn_block":true,"whitelist_tier":"full","optional_packs":[]}' > "$ABOX_CN_POLICY_FILE"
+case " $(cn_effective_whitelist) " in *" geetest.com "*) bad neonb-pack-disabled-exempt ;; *) ok neonb-pack-disabled-not-exempt ;; esac
+printf '{"version":1,"cn_block":true,"whitelist_tier":"essential","optional_packs":["geetest"]}' > "$ABOX_CN_POLICY_FILE"
+case " $(cn_effective_whitelist) " in *" geetest.com "*) ok neonb-pack-enabled-essential ;; *) bad neonb-pack-enabled-essential ;; esac
+# whitelist_enabled=false from full converges in ONE apply, re-run is no-op
+printf '{"version":1,"cn_block":false,"whitelist_tier":"full"}' > "$ABOX_CN_POLICY_FILE"
+jq -n '{version:1,policy:{whitelist_enabled:false}}' > "$WORK/neonb-m.json"
+fusion_cli policy --manifest "$WORK/neonb-m.json" --apply --json >/dev/null; _rc=$?
+[[ $_rc == 0 && "$(cn_whitelist_tier)" == 'off' ]] && ok neonb-wl-converges-once || bad "neonb-wl-converges-once rc=$_rc tier=$(cn_whitelist_tier)"
+fusion_cli policy --manifest "$WORK/neonb-m.json" --apply --json >/dev/null; _rc=$?
+[[ $_rc == 0 && "$(cn_whitelist_tier)" == 'off' ]] && ok neonb-wl-idempotent || bad neonb-wl-idempotent
+# contradictory whitelist fields rejected
+jq -n '{version:1,policy:{whitelist_enabled:false,suggested_enabled:true}}' > "$WORK/neonb-bad.json"
+fusion_cli policy --manifest "$WORK/neonb-bad.json" --plan >/dev/null 2>&1; _rc=$?
+[[ $_rc == 2 ]] && ok neonb-wl-contradiction-rejected || bad "neonb-wl-contradiction rc=$_rc"
+# die() inside apply is contained: rc 4 + JSON, process survives
+die() { echo "die: $*" >&2; exit 1; }
+_cn_block_enable_orig=$(declare -f cn_block_enable)
+cn_block_enable() { die "boom"; }
+printf '{"version":1,"cn_block":false}' > "$ABOX_CN_POLICY_FILE"
+jq -n '{version:1,policy:{cn_block:true}}' > "$WORK/neonb-die.json"
+fusion_cli policy --manifest "$WORK/neonb-die.json" --apply --json > "$WORK/neonb-die.out" 2>/dev/null; _rc=$?
+[[ $_rc == 4 ]] && jq -e '.ok==false and .exit_code==4' "$WORK/neonb-die.out" >/dev/null \
+  && ok neonb-die-contained || bad "neonb-die-contained rc=$_rc out=$(cat "$WORK/neonb-die.out")"
+eval "$_cn_block_enable_orig"
+# JSONC live configs inject cleanly (real stripper, not the cat stub)
+eval "$(sed -n '/^jsonc_strip_comments() {/,/^}/p' "$REPO/install.sh")"
+printf '{"version":1,"cn_block":true,"whitelist_tier":"off"}' > "$ABOX_CN_POLICY_FILE"
+printf '{\n  // operator comment\n  "routing": {"rules": []},\n  "outbounds": [{"tag":"direct","protocol":"freedom"}]\n}\n' > "$WORK/neonb-xray.json"
+cn_inject_xray "$WORK/neonb-xray.json" on && jq -e '[.routing.rules[] | select(.domain == ["geosite:cn"])] | length == 1' "$WORK/neonb-xray.json" >/dev/null \
+  && ok neonb-jsonc-xray || bad neonb-jsonc-xray
+printf '{ /* c */ "route": {"rules": []}, "outbounds": [{"type":"direct","tag":"direct"}] }' > "$WORK/neonb-sb.json"
+mkdir -p "$ABOX_CN_BLOCK_DIR"; echo '{}' > "$ABOX_CN_BLOCK_DIR/abox-cn.json"
+cn_inject_singbox "$WORK/neonb-sb.json" on && jq -e '[.route.rules[] | select(.rule_set == ["abox-cn"])] | length == 1' "$WORK/neonb-sb.json" >/dev/null \
+  && ok neonb-jsonc-singbox || bad neonb-jsonc-singbox
+jsonc_strip_comments() { cat "$1"; }
 echo "FAIL=$FAIL"
 exit $FAIL

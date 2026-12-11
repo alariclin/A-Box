@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>جعبه‌ابزار استقرار و مدیریت یک‌جای سرویس‌های شبکه لینوکس</b> — اسکریپت Bash تک‌فایل · Xray / sing-box / Hysteria 2 · منوی شش‌زبانه</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -208,4 +208,4 @@ cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ## بازخورد و مجوز
 
 - گزارش مشکل: [GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- این پروژه تحت [Apache License 2.0](LICENSE) منتشر شده است.
+- این پروژه تحت [GNU General Public License v3.0](LICENSE) منتشر شده است.

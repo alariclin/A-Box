@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>Linux 網路服務一鍵部署與管理工具箱</b> — 單一檔案 Bash 腳本 · Xray / sing-box / Hysteria 2 · 六種語言選單</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -208,4 +208,4 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 ## 回饋與授權
 
 - 問題回饋：[GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- 本專案以 [Apache License 2.0](LICENSE) 發布。
+- 本專案以 [GNU General Public License v3.0](LICENSE) 發布。

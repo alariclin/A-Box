@@ -3489,7 +3489,7 @@ acquire_abox_runtime_guard() {
 }
 # A-07: Do NOT acquire the shared runtime lock here. Downloads below (up to
 # 60s + 90s + 90s = 240s) would hold /run/A-Box.lock and kill interactive
-# sessions via flock -w 15. Acquired just before txn_stage instead.
+# sessions via the 15s relock wait. Acquired just before txn_stage instead.
 is_systemd() { [[ "${INIT_SYS_EXPECTED:-${INIT_SYS:-}}" == systemd ]]; }
 xray_owned() { local u; if is_systemd; then u=/etc/systemd/system/xray.service; else u=/etc/init.d/xray; fi; [[ -f "$u" && ! -L "$u" ]] && grep -Fxq '# Managed by A-Box' "$u"; }
 update_geo_ownership() {

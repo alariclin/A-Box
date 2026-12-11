@@ -4840,6 +4840,52 @@ write_abox_firewall_restore_script() {
 umask 077
 set -o pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# Neon3: _abox_flock_wait/_run duplicated from src/03 -- this
+# generated script must be self-contained (cross-boundary gate).
+# Neon3 (20261211): BusyBox flock has no -w/--timeout, and
+# ensure_commands only best-effort installs util-linux when the
+# capability probe fails (install failure is swallowed, the required
+# check is presence-only), so a BusyBox flock can still be the flock
+# at runtime. Every timed wait therefore goes through flock -n in a
+# bounded retry loop (same idiom as _hy2hop_history_lock in src/09).
+# _abox_flock_wait <seconds> <fd>: rc 0 = lock held on <fd>,
+# rc 1 = contention for the whole wait, any other rc = the flock
+# error itself (permanent, e.g. a closed fd), with its stderr
+# replayed once so callers can report it. Seconds 0 = one try.
+_abox_flock_wait() {
+    local _wait="${1:-0}" _fd="${2:-}" _i=0 _max=0 _rc=1 _err=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=0
+    [[ "$_fd" =~ ^[0-9]+$ ]] || return 1
+    _max=$(( _wait * 5 ))
+    while :; do
+        _err=$(flock -n "$_fd" 2>&1); _rc=$?
+        (( _rc == 0 )) && return 0
+        if (( _rc != 1 )); then
+            [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2
+            return "$_rc"
+        fi
+        (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
+        _i=$(( _i + 1 ))
+        sleep 0.2
+    done
+}
+
+# _abox_flock_wait_run <seconds> <lockfile> <cmd...>: run <cmd> under
+# an exclusive flock on <lockfile> (xtables.lock wrapping), stdin
+# inherited. Replaces `flock -w N <file> <cmd>` (BusyBox: no -w).
+_abox_flock_wait_run() {
+    local _wait="${1:-0}" _file="${2:-}" _fd='' _rc=0
+    shift 2 || return 1
+    [[ -n "$_file" && $# -gt 0 ]] || return 1
+    exec {_fd}>>"$_file" || return 1
+    if ! _abox_flock_wait "$_wait" "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    "$@"; _rc=$?
+    eval "exec ${_fd}>&-" 2>/dev/null || true
+    return "$_rc"
+}
 read_ip_pref() {
     local pref='dual' mode
     local pref_file="$(dirname "$0")/.ip-pref"
@@ -5401,7 +5447,7 @@ reorder_one() {
         elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
             local _xt_lock='/run/xtables.lock'
             [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-            printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
             printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2

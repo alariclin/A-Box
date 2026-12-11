@@ -6160,9 +6160,21 @@ EOF_L2
       printf 'original\n' > "$_fx_dir/target.conf"; chmod 640 "$_fx_dir/target.conf"
       opt_trial_begin fixture "$_fx_dir/target.conf" 10 \
         && printf 'changed\n' > "$_fx_dir/target.conf" \
+        && ! opt_trial_begin fixture2 "$_fx_dir/target.conf" 10 2>/dev/null \
+        && [[ "$(cat "$ABOX_OPT_STATE_DIR/trial-snapshot")" == 'original' ]] \
         && opt_trial_check_now \
         && [[ "$(cat "$_fx_dir/target.conf")" == 'original' ]] \
         && [[ "$(stat -c %a "$_fx_dir/target.conf")" == '640' ]] ) || { echo 'FAIL: optbatch trial rollback'; failures=$((failures + 1)); }
+    # Neon3: hy2 config without trailing newline gains trafficStats
+    # on its own line; telegram token never rides curl argv.
+    ( _fx_dir="$tmp/optbatch-hy2cfg"; mkdir -p "$_fx_dir"
+      ABOX_OPT_STATE_DIR="$_fx_dir/state"; export ABOX_OPT_STATE_DIR
+      printf 'listen: :443' > "$_fx_dir/config.yaml"
+      hy2_stats_ensure_config "$_fx_dir/config.yaml"; [[ $? == 3 ]] \
+        && grep -q '^trafficStats:' "$_fx_dir/config.yaml" \
+        && grep -q '^listen: :443$' "$_fx_dir/config.yaml" ) || { echo 'FAIL: neon3 hy2 config newline'; failures=$((failures + 1)); }
+    grep -Fq 'bot${_tg_token}' "$source_body_file" && { echo 'FAIL: neon3 telegram token in curl argv'; failures=$((failures + 1)); }
+    grep -Eq 'flock -w [0-9]' "$source_body_file" && [[ $(grep -c 'flock -w 0 9' "$source_body_file") -ge 1 ]] && [[ $(grep -Ec 'flock -w [0-9]' "$source_body_file") == $(grep -c 'flock -w 0 9' "$source_body_file") ]] || { echo 'FAIL: neon3 flock -w call site remains'; failures=$((failures + 1)); }
     ( _fx_dir="$tmp/optbatch-notify"; mkdir -p "$_fx_dir"
       ABOX_OPT_STATE_DIR="$_fx_dir/state"; ABOX_NOTIFY_FILE="$_fx_dir/.notify.json"
       export ABOX_OPT_STATE_DIR ABOX_NOTIFY_FILE
@@ -6411,7 +6423,7 @@ main_loop() {
             # M-03: a failed re-lock must not kill the session (die used to
             # drop the first session while the second kept running); warn
             # and redraw the menu instead, the next prompt retries.
-            if ! flock -w 15 9; then
+            if ! _abox_flock_wait 15 9; then
                 msg "${YELLOW}[!] $(tr_msg main_loop_relock_failed)${NC}"
                 sleep 2
                 continue

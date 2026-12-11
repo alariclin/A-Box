@@ -5844,9 +5844,10 @@ acquire_runtime_lock() {
         validate_owned_fallback_runtime_lock || die "$(tr_msg acquire_runtime_lock_inherited_fallback_invalid)"
         ABOX_RUNTIME_LOCK_MODE='fallback'
     elif command -v flock >/dev/null 2>&1 && _abox_flock_w_ok; then
-        # M-15(2): a flock without -w (BusyBox) cannot serve the
-        # flock -w 15 relock in pause_return/main_loop; fall through
-        # to the fallback lock instead of dying at the first pause.
+        # M-15(2): a flock without -w (BusyBox) stays on the
+        # fallback lock (relock waits now use _abox_flock_wait, but
+        # the runtime-lock mode gate is kept so helpers and main
+        # share one lock object); fall through instead of dying.
         # U133: a live fallback lock means another instance is running even
         # though the flock is free; never hold two lock objects at once.
         # R16-02: fallback_runtime_lock_held is tri-state: 0 live holder,

@@ -89,7 +89,14 @@ hy2_stats_ensure_config() {
     grep -q '^trafficStats:' "$_cfg" 2>/dev/null && return 0
     _block=$(hy2_stats_yaml_block) || return 1
     _tmp=$(mktemp "$(dirname -- "$_cfg")/.hy2cfg.XXXXXX") || return 1
-    if ! { cat -- "$_cfg"; printf '%s\n' "$_block"; } > "$_tmp"; then
+    # Neon3: a config without a trailing newline would glue
+    # trafficStats: onto its last line (invalid YAML / silently
+    # nested key). Insert the missing newline first.
+    if ! { cat -- "$_cfg"
+           if [[ -s "$_cfg" && -n "$(tail -c 1 -- "$_cfg" 2>/dev/null)" ]]; then
+               printf '\n'
+           fi
+           printf '%s\n' "$_block"; } > "$_tmp"; then
         rm -f -- "$_tmp"; return 1
     fi
     chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
@@ -106,7 +113,13 @@ hy2_stats_snapshot() {
         _raw=$(cat -- "$ABOX_HY2_STATS_FIXTURE" 2>/dev/null) || return 1
     else
         local _secret; _secret=$(hy2_stats_secret) || return 1
-        _raw=$(curl -fsS --max-time 5 -H "Authorization: $_secret" \
+        # Neon3: the stats secret must not ride curl's argv (visible
+        # in ps to every local user); pass it via --config stdin.
+        # The secret is hex by construction (hy2_stats_secret), so it
+        # cannot break out of the quoted config value.
+        [[ "$_secret" =~ ^[0-9a-f]{32,}$ ]] || return 1
+        _raw=$(printf 'header = "Authorization: %s"\n' "$_secret" \
+            | curl -fsS --max-time 5 --config - \
             "http://127.0.0.1:$(opt_hy2_stats_port)/traffic" 2>/dev/null) || return 1
     fi
     printf '%s' "$_raw" | jq -ce '
@@ -115,11 +128,58 @@ hy2_stats_snapshot() {
             down: ((.value.tx // 0) | tonumber)}}) | from_entries' 2>/dev/null
 }
 
+# Neon3: Hysteria's /traffic counters are in-memory and reset to 0
+# on every restart, so raw counters alone under-report usage after a
+# restart (quota warnings silently clear). Persist per-user
+# cumulative totals plus the last raw reading in the optbatch state
+# dir: delta = raw-last when raw>=last, else raw (restart reset).
+# Traffic between the last reconcile and a restart is unobservable
+# and lost; that bound is inherent to the stats API. First sight of
+# a user baselines cumulative=raw. Prints cumulative stats in the
+# hy2_stats_snapshot shape; rc 1 = persistence unavailable (caller
+# falls back to raw counters, the pre-Neon3 behaviour).
+hy2_traffic_cumulative() {
+    local _raw="$1" _f _prev='{}' _merged _fd=''
+    opt_ensure_state_dir || return 1
+    _f="$(opt_state_dir)/hy2-traffic.json"
+    # Serialize menu vs guard-tick reconciles: two concurrent merges
+    # reading the same last-raw would double-count the delta.
+    exec {_fd}>>"$(opt_state_dir)/.hy2-traffic.lock" || return 1
+    if ! _abox_flock_wait 5 "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    if [[ -f "$_f" && ! -L "$_f" ]] && jq -e 'type == "object"' "$_f" >/dev/null 2>&1; then
+        _prev=$(cat -- "$_f" 2>/dev/null)
+    fi
+    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" '
+        reduce ($raw | to_entries[]) as $e ($prev;
+            .[$e.key] = {
+                up:   ((.[$e.key].up   // 0) + (if $e.value.up   >= (.[$e.key].last_up   // 0)
+                                                 then $e.value.up   - (.[$e.key].last_up   // 0)
+                                                 else $e.value.up end)),
+                down: ((.[$e.key].down // 0) + (if $e.value.down >= (.[$e.key].last_down // 0)
+                                                 then $e.value.down - (.[$e.key].last_down // 0)
+                                                 else $e.value.down end)),
+                last_up: $e.value.up,
+                last_down: $e.value.down
+            })' 2>/dev/null)
+    if [[ -z "$_merged" ]] || ! printf '%s' "$_merged" | opt_write_state "$_f"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    eval "exec ${_fd}>&-" 2>/dev/null || true
+    printf '%s' "$_merged" | jq -ce \
+        'map_values({up: .up, down: .down})' 2>/dev/null
+}
+
 # Reconcile registry quotas vs live counters. Prints one line per user;
 # warns (and notifies, deduped) at >=80% and >=100%. Read-only.
 hy2_quota_reconcile() {
     local _stats _reg _users_dir="${ABOX_USERS_DIR:-${USERS_DIR:-/etc/ddr/users.d}}"
     _stats=$(hy2_stats_snapshot) || { msg "${YELLOW}$(tr_msg opt_hy2_stats_unavail)${NC}"; return 1; }
+    local _cum=''
+    _cum=$(hy2_traffic_cumulative "$_stats") && [[ -n "$_cum" ]] && _stats="$_cum"
     local _found=0
     for _reg in "$_users_dir"/*.json; do
         [[ -f "$_reg" ]] || continue
@@ -130,7 +190,12 @@ hy2_quota_reconcile() {
             [[ -n "$_name" ]] || continue
             msg "$(tprintf opt_hy2_quota_line "$_name" "$_used" "$_quota" "$_pct")"
             if [[ "$_pct" =~ ^[0-9]+$ ]] && (( _pct >= 80 )); then
-                opt_notify_once "hy2quota-${_name}-${_pct}" 86400 \
+                # Neon3: dedupe per threshold bucket, not per exact
+                # percent -- 81% then 82% is the same warning, while
+                # crossing 100% must notify again.
+                local _bucket=80
+                (( _pct >= 100 )) && _bucket=100
+                opt_notify_once "hy2quota-${_name}-${_bucket}" 86400 \
                     "$(tr_msg opt_alert_quota_title)" \
                     "$(tprintf opt_hy2_quota_line "$_name" "$_used" "$_quota" "$_pct")" || true
             fi
@@ -178,23 +243,31 @@ ${_body}"
     _ntfy=$(jq -r '.ntfy_url // ""' "$_f" 2>/dev/null)
     _hook=$(jq -r '.webhook_url // ""' "$_f" 2>/dev/null)
     _email=$(jq -r '.email // ""' "$_f" 2>/dev/null)
-    if [[ -n "$_tg_token" && -n "$_tg_chat" ]]; then
-        curl -fsS --max-time 10 -X POST \
-            "https://api.telegram.org/bot${_tg_token}/sendMessage" \
+    # Neon3: secret-bearing URLs (Telegram bot token, ntfy topic,
+    # webhook URL) must not ride curl's argv -- ps shows argv to
+    # every local user. They go through --config stdin instead.
+    # Values are validated to a charset that cannot break out of
+    # the quoted config string (no quote/backslash/control chars),
+    # so a crafted notify config cannot inject curl options.
+    if [[ "$_tg_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && -n "$_tg_chat" ]]; then
+        printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$_tg_token" \
+            | curl -fsS --max-time 10 -X POST --config - \
             --data-urlencode "chat_id=${_tg_chat}" \
             --data-urlencode "text=${_text}" >/dev/null 2>&1 && _rc=0
     fi
-    if [[ "$_ntfy" == https://* ]]; then
-        curl -fsS --max-time 10 -H "Title: A-Box ${_title}" \
-            -d "$_body" "$_ntfy" >/dev/null 2>&1 && _rc=0
+    if [[ "$_ntfy" == https://* && "$_ntfy" != *['"\\']* && "$_ntfy" != *[[:cntrl:]]* ]]; then
+        printf 'url = "%s"\n' "$_ntfy" \
+            | curl -fsS --max-time 10 --config - -H "Title: A-Box ${_title}" \
+            -d "$_body" >/dev/null 2>&1 && _rc=0
     fi
-    if [[ "$_hook" == https://* ]]; then
+    if [[ "$_hook" == https://* && "$_hook" != *['"\\']* && "$_hook" != *[[:cntrl:]]* ]]; then
         local _payload
         _payload=$(jq -cn --arg t "$_title" --arg b "$_body" --arg h "$_host" \
             '{source:"a-box",host:$h,title:$t,body:$b}') || _payload=''
-        [[ -n "$_payload" ]] && curl -fsS --max-time 10 -X POST \
+        [[ -n "$_payload" ]] && printf 'url = "%s"\n' "$_hook" \
+            | curl -fsS --max-time 10 -X POST --config - \
             -H 'Content-Type: application/json' -d "$_payload" \
-            "$_hook" >/dev/null 2>&1 && _rc=0
+            >/dev/null 2>&1 && _rc=0
     fi
     if [[ "$_email" == *@* ]] && command -v sendmail >/dev/null 2>&1; then
         printf 'To: %s\nSubject: [A-Box] %s\n\n%s\n' "$_email" "$_title" "$_body" \
@@ -446,6 +519,18 @@ opt_trial_begin() {
     [[ -f "$_file" && ! -L "$_file" ]] || return 1
     [[ "$_mins" =~ ^[0-9]+$ ]] && (( _mins >= 1 && _mins <= 120 )) || return 1
     opt_ensure_state_dir || return 1
+    # Neon3: single slot. A second begin while a trial is still
+    # unconfirmed would overwrite the snapshot with the already-
+    # changed file and move the deadline -- the original could
+    # never be restored (anti-lockout net destroyed by re-trigger).
+    # An expired trial is rolled back first (opt_trial_check), so a
+    # dead guard tick cannot wedge the slot forever; a live
+    # unconfirmed trial refuses the new begin.
+    opt_trial_check || return 1
+    if [[ -e "$(opt_trial_file)" || -L "$(opt_trial_file)" ]]; then
+        msg "${RED}$(tr_msg opt_trial_already_pending)${NC}" >&2
+        return 1
+    fi
     local _snap="$(opt_state_dir)/trial-snapshot"
     cp -a -- "$_file" "$_snap" || return 1
     chmod 600 "$_snap" || return 1
@@ -538,10 +623,10 @@ opt_autoupdate_status() {
         debian|ubuntu)
             [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] \
                 && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null ;;
-        centos)
+        centos|fedora)
             systemctl is-enabled dnf-automatic.timer >/dev/null 2>&1 ;;
         alpine)
-            [[ -f /etc/periodic/daily/abox-apk-upgrade ]] ;;
+            [[ -f "${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -560,7 +645,12 @@ EOF_AU
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF_AU2
             ;;
-        centos)
+        centos|fedora)
+            # Neon3: init_system_environment normalizes fedora to
+            # centos, but keep the explicit case so a release value
+            # of fedora (direct callers, future normalization
+            # changes) takes the same dnf-automatic path instead of
+            # "unsupported".
             install_optional_package dnf-automatic || return 1
             if [[ -f /etc/dnf/automatic.conf ]]; then
                 sed -i 's/^upgrade_type.*/upgrade_type = security/' /etc/dnf/automatic.conf
@@ -570,13 +660,42 @@ EOF_AU2
             systemctl enable --now dnf-automatic.timer >/dev/null 2>&1 || return 1
             ;;
         alpine)
-            mkdir -p /etc/periodic/daily || return 1
-            cat > /etc/periodic/daily/abox-apk-upgrade <<'EOF_APK'
+            local _periodic="${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}"
+            mkdir -p "$(dirname -- "$_periodic")" || return 1
+            cat > "$_periodic" <<'EOF_APK'
 #!/bin/sh
 # Managed by A-Box: daily security upgrade, never reboot.
 apk update >/dev/null 2>&1 && apk upgrade --available >/dev/null 2>&1
 EOF_APK
-            chmod 755 /etc/periodic/daily/abox-apk-upgrade
+            chmod 755 "$_periodic" || { rm -f -- "$_periodic"; return 1; }
+            # Neon3: /etc/periodic only runs when a cron daemon is
+            # actually running. Writing the script and claiming
+            # success with crond stopped/disabled is a silent no-op;
+            # enable+start the OpenRC cron unit (BusyBox crond by
+            # default, cronie/dcron when installed) and roll the
+            # script back when no scheduler can be verified.
+            local _cron_unit='crond'
+            if declare -F openrc_cron_service_name >/dev/null 2>&1; then
+                _cron_unit=$(openrc_cron_service_name alpine)
+            fi
+            if command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+                if ! rc-update add "$_cron_unit" default >/dev/null 2>&1 \
+                   || ! { rc-service "$_cron_unit" status >/dev/null 2>&1 \
+                          || rc-service "$_cron_unit" start >/dev/null 2>&1 9>&- 10>&-; } \
+                   || ! rc-service "$_cron_unit" status >/dev/null 2>&1; then
+                    rm -f -- "$_periodic"
+                    msg "${RED}$(tr_msg opt_autoupdate_crond_missing)${NC}" >&2
+                    return 1
+                fi
+            elif command -v pgrep >/dev/null 2>&1 \
+                 && { pgrep -x crond >/dev/null 2>&1 || pgrep -x cronie >/dev/null 2>&1 \
+                      || pgrep -x dcron >/dev/null 2>&1; }; then
+                : # a cron daemon is running without OpenRC tooling
+            else
+                rm -f -- "$_periodic"
+                msg "${RED}$(tr_msg opt_autoupdate_crond_missing)${NC}" >&2
+                return 1
+            fi
             ;;
         *) msg "${RED}$(tr_msg opt_autoupdate_unsupported)${NC}"; return 1 ;;
     esac
@@ -586,8 +705,8 @@ EOF_APK
 opt_autoupdate_disable() {
     case "${release:-}" in
         debian|ubuntu) rm -f /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/52a-box-no-reboot ;;
-        centos) systemctl disable --now dnf-automatic.timer >/dev/null 2>&1 || true ;;
-        alpine) rm -f /etc/periodic/daily/abox-apk-upgrade ;;
+        centos|fedora) systemctl disable --now dnf-automatic.timer >/dev/null 2>&1 || true ;;
+        alpine) rm -f -- "${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}" ;;
     esac
     msg "${GREEN}$(tr_msg opt_autoupdate_off)${NC}"
 }
@@ -972,6 +1091,12 @@ _TR_MSG['zh-tw:opt_trial_none']='尚無待確認的試用變更。'
 _TR_MSG['ru:opt_trial_none']='Изменения в версии не требуют подтверждения.'
 _TR_MSG['fa:opt_trial_none']='هیچ تغییر دادرسی در انتظار تأیید نیست.'
 _TR_MSG['ja:opt_trial_none']='確認待ちの試験的な変更はありません。'
+_TR_MSG['zh:opt_trial_already_pending']='已有一个试运行变更待确认，先确认或等它自动恢复，再开始新的试运行。'
+_TR_MSG['en:opt_trial_already_pending']='A trial change is already awaiting confirmation; confirm it or let it auto-revert before starting a new trial.'
+_TR_MSG['zh-tw:opt_trial_already_pending']='已有一個試運行變更待確認，先確認或等它自動恢復，再開始新的試運行。'
+_TR_MSG['ru:opt_trial_already_pending']='Пробное изменение уже ожидает подтверждения; подтвердите его или дождитесь автовосстановления перед новой пробой.'
+_TR_MSG['fa:opt_trial_already_pending']='یک تغییر آزمایشی در انتظار تأیید است؛ پیش از شروع آزمایشی جدید آن را تأیید کنید یا منتظر بازگشت خودکار بمانید.'
+_TR_MSG['ja:opt_trial_already_pending']='確認待ちの試行変更が既にあります。新しい試行を始める前に確認するか、自動復旧を待ってください。'
 _TR_MSG['zh:opt_trial_confirmed']='试运行变更已确认保留：%s'
 _TR_MSG['en:opt_trial_confirmed']='Trial change confirmed and kept: %s'
 _TR_MSG['zh-tw:opt_trial_confirmed']='試行變更已確認並保留：%s'
@@ -1020,6 +1145,12 @@ _TR_MSG['zh-tw:opt_autoupdate_unsupported']='此系統不支援自動安全性�
 _TR_MSG['ru:opt_autoupdate_unsupported']='В этой системе не поддерживаются автоматические обновления безопасности.'
 _TR_MSG['fa:opt_autoupdate_unsupported']='به‌روزرسانی‌های امنیتی خودکار در این سیستم پشتیبانی نمی‌شوند.'
 _TR_MSG['ja:opt_autoupdate_unsupported']='このシステムでは、セキュリティ更新プログラムの自動配信はサポートされていません。'
+_TR_MSG['zh:opt_autoupdate_crond_missing']='定时服务（crond）没在运行，自动安全更新无法生效，已取消开启。'
+_TR_MSG['en:opt_autoupdate_crond_missing']='The cron daemon (crond) is not running, so automatic security updates would never run; not enabled.'
+_TR_MSG['zh-tw:opt_autoupdate_crond_missing']='定時服務（crond）未在運行，自動安全更新無法生效，已取消開啟。'
+_TR_MSG['ru:opt_autoupdate_crond_missing']='Демон cron (crond) не работает, автоматические обновления безопасности не будут выполняться; не включено.'
+_TR_MSG['fa:opt_autoupdate_crond_missing']='سرویس زمان‌بندی (crond) در حال اجرا نیست، به‌روزرسانی امنیتی خودکار اجرا نمی‌شود؛ فعال نشد.'
+_TR_MSG['ja:opt_autoupdate_crond_missing']='cron デーモン（crond）が動作していないため、自動セキュリティ更新は実行されません。有効化しませんでした。'
 _TR_MSG['zh:opt_alert_quota_title']='流量接近限额'
 _TR_MSG['en:opt_alert_quota_title']='Traffic nearing quota'
 _TR_MSG['zh-tw:opt_alert_quota_title']='流量即將達到配額'

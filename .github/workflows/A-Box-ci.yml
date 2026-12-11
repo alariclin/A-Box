@@ -269,7 +269,7 @@ jobs:
     # (AP-01 bare jq on live JSONC config, AP-02 bare cmp for NUL
     # validation, AP-03 curl -L without --proto/--proto-redir,
     # AP-04 RETURN trap without save/restore, AP-05 mktemp template
-    # with a suffix after XXXXXX). Pure Python, no docker.
+    # with a suffix after XXXXXX, AP-06 flock -w BusyBox). Pure Python, no docker.
     # Rules and allowlist evidence: scripts/ci-anti-pattern-rules.md.
     runs-on: ubuntu-latest
     steps:

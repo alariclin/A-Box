@@ -105,4 +105,28 @@ printf '%s\n' "$_udp_view" | grep -q '203.0.113.9' && ok shared-udp-list || bad 
 # enable empty-list warning must count only the selected transport
 grep -q '_specip_proto_re' "$REPO/src/09-units-deploy.sh" && ok enable-per-transport || bad enable-per-transport
 
+# firewall-cmd stopped prints "not running" to stderr (rc 252): backend
+# probe must still classify iptables, not unknown (S2 real-machine find)
+python3 - "$REPO" "$WORK/backend.sh" <<'PYEOF' || bad backend-extract
+import pathlib, sys
+s = pathlib.Path(sys.argv[1], 'src/05-firewall.sh').read_text()
+i = s.index('\nfirewall_backend() {') + 1
+j = s.index('\n}\n', i) + 3
+pathlib.Path(sys.argv[2]).write_text(s[i:j])
+PYEOF
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/firewall-cmd" <<'EOF'
+#!/bin/bash
+echo "not running" >&2; exit 252
+EOF
+chmod +x "$WORK/bin/firewall-cmd"
+_backend=$(
+  PATH="$WORK/bin:$PATH"
+  ufw_is_active() { return 1; }
+  nftables_native_rules_present() { return 1; }
+  source "$WORK/backend.sh"
+  firewall_backend
+)
+[[ "$_backend" == iptables ]] && ok backend-fwcmd-stopped || bad "backend-fwcmd-stopped got=$_backend"
+
 exit "$FAIL"

@@ -556,7 +556,10 @@ firewall_backend() {
     if (( rc == 0 )); then printf 'ufw\n'; return 0; fi
     if (( rc == 2 )); then return 1; fi
     if command -v firewall-cmd >/dev/null 2>&1; then
-        fw_state=$(firewall-cmd --state 2>/dev/null || true)
+        # firewall-cmd prints "not running" to stderr (rc 252) when
+        # stopped; capture both streams or a stopped firewalld is
+        # misread as an unknown backend (S2 real-machine find).
+        fw_state=$(firewall-cmd --state 2>&1 || true)
         if [[ "$fw_state" == running ]]; then printf 'firewalld\n'; return 0; fi
         if [[ "$fw_state" != 'not running' ]]; then return 1; fi
     fi

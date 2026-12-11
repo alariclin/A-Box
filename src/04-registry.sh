@@ -799,6 +799,7 @@ core_family_binary_of() {
         xray) printf '%s\n' /usr/local/bin/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver ;;
         *) return 1 ;;
     esac
 }
@@ -811,6 +812,7 @@ core_family_residue_paths() {
         xray) printf '%s\n' /usr/local/bin/xray /usr/local/etc/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box /etc/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria /etc/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver /etc/shadowsocks ;;
         *) return 1 ;;
     esac
 }
@@ -1600,6 +1602,10 @@ remove_all_owned_core_families() {
     else
         failed=1
     fi
+    # Neon-A: shadowsocks was missing here, so a full uninstall left
+    # the ssserver binary, /etc/shadowsocks and its unit behind while
+    # reporting success (the restore loop below already listed it).
+    remove_owned_core_family shadowsocks "$force_heal" || failed=1
     remove_owned_core_family xray-latest "$force_heal" || failed=1
     (( failed == 0 ))
 }
@@ -3461,7 +3467,7 @@ build_status_str() {
         fi
         case "$state" in
             1)
-                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
+                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; shadowsocks) status_str+="${GREEN}Shadowsocks${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
                 ;;
             0) ;;
             *) unknown=1 ;;
@@ -7104,7 +7110,7 @@ install_abox_firewall_persistence_service() {
 [Unit]
 Description=A-Box isolated firewall rule restore
 After=network-pre.target iptables.service ip6tables.service nftables.service ufw.service firewalld.service
-Before=xray.service sing-box.service hysteria.service xray-latest.service
+Before=xray.service sing-box.service hysteria.service shadowsocks.service xray-latest.service
 
 [Service]
 Type=oneshot

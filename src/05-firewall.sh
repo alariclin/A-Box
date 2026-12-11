@@ -6427,6 +6427,13 @@ geo_mirror_manifest_check() {
     [[ "$_ip_sha" =~ ^[A-Fa-f0-9]{64}$ && "$_site_sha" =~ ^[A-Fa-f0-9]{64}$ ]] || return 1
     # Anti-replay floor shared with all F-05 signed metadata.
     abox_signing_timestamp_ok "$_retrieved" || return 1
+    # Neon-A: exactly one signed record per asset. The first-match awk
+    # below must never silently pick one of two disagreeing records
+    # (the fetch-side duplicate check only covered the requested file).
+    local _dup_name
+    for _dup_name in geoip.dat geosite.dat geo-manifest.txt; do
+        [[ "$(awk -v f="$_dup_name" '$2==f || $2==("*" f) {n++} END {print n+0}' "$sums")" == '1' ]] || return 1
+    done
     _sums_ip=$(awk '$2=="geoip.dat" || $2=="*geoip.dat" {print $1; exit}' "$sums") || _sums_ip=''
     _sums_site=$(awk '$2=="geosite.dat" || $2=="*geosite.dat" {print $1; exit}' "$sums") || _sums_site=''
     [[ "${_ip_sha,,}" == "${_sums_ip,,}" && "${_site_sha,,}" == "${_sums_site,,}" ]] || return 1
@@ -6466,20 +6473,32 @@ except Exception:
     sys.exit(1)
 sys.exit(0)
 PY_GEO_AGE
-    if (( _age_rc == 0 )) && [[ "$_tag" =~ ^[0-9]{12}$ ]]; then
-        # Record the accepted generation (best-effort: an unwritable
-        # state dir degrades rollback protection, never blocks a
-        # verified fresh mirror).
-        local _state_dir='' _state_tmp=''
-        _state_dir=$(dirname -- "$_state_file")
-        if [[ -d "$_state_dir" && ! -L "$_state_file" ]]; then
-            _state_tmp=$(umask 077; mktemp "$_state_dir/.geo-mirror-state.XXXXXX" 2>/dev/null) || _state_tmp=''
-            if [[ -n "$_state_tmp" ]]; then
-                printf '%s\n' "$_tag" > "$_state_tmp" 2>/dev/null && chmod 600 "$_state_tmp" 2>/dev/null && mv -f -- "$_state_tmp" "$_state_file" 2>/dev/null || rm -f -- "$_state_tmp"
-            fi
+    # Neon-A: do NOT record the generation here. This check runs
+    # before the asset is downloaded and hash-verified; advancing the
+    # accepted-generation state on a manifest alone poisons rollback
+    # protection when the asset leg then fails (a later legitimate
+    # older generation is refused as a rollback). The caller records
+    # via geo_mirror_record_accepted_generation after verification.
+    return "$_age_rc"
+}
+
+# Record a geo-mirror generation as accepted. Call ONLY after the
+# asset bytes have been downloaded and SHA-256-verified against the
+# signed sums. Best-effort: an unwritable state dir degrades rollback
+# protection, never blocks a verified fresh mirror; a non-generation
+# tag is refused (rc 1) and records nothing.
+geo_mirror_record_accepted_generation() {
+    local _tag="${1:-}" _state_file='' _state_dir='' _state_tmp=''
+    [[ "$_tag" =~ ^[0-9]{12}$ ]] || return 1
+    _state_file="${ABOX_GEO_MIRROR_STATE_FILE:-${ABOX_DIR:-}/A-Box-geo-mirror-state}"
+    _state_dir=$(dirname -- "$_state_file")
+    if [[ -d "$_state_dir" && ! -L "$_state_file" ]]; then
+        _state_tmp=$(umask 077; mktemp "$_state_dir/.geo-mirror-state.XXXXXX" 2>/dev/null) || _state_tmp=''
+        if [[ -n "$_state_tmp" ]]; then
+            printf '%s\n' "$_tag" > "$_state_tmp" 2>/dev/null && chmod 600 "$_state_tmp" 2>/dev/null && mv -f -- "$_state_tmp" "$_state_file" 2>/dev/null || rm -f -- "$_state_tmp"
         fi
     fi
-    return "$_age_rc"
+    return 0
 }
 fetch_geo_mirror_data_once() {
     local file_name="${1:-}" tmp_out="${2:-}" gen_tag="${3:-}"
@@ -6589,6 +6608,8 @@ fetch_geo_mirror_data_once() {
         printf '%s\n' "[fetch] $(tprintf gd_mirror_sha_mismatch "$file_name")" >&2
         return 1
     fi
+    # Neon-A: asset verified -- now the generation counts as accepted.
+    geo_mirror_record_accepted_generation "${ABOX_GEO_MIRROR_UPSTREAM_TAG:-}" || true
 }
 
 # Unverified generation hint: fetch the fixed-name manifest and print

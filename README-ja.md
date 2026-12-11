@@ -34,7 +34,7 @@
 ![追加のプロトコル](docs/showcase-more-protocols-ja.png)
 選択肢：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
-本土ブラック・ホワイトリスト、全プロトコル（ツールボックス項目19）：
+本土ドメインとIPをブロック（ツールボックス項目19）：
 
 ![cn-block](docs/showcase-cn-block-ja.png)
 
@@ -117,7 +117,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 | 7 | VPS ワンクリック最適化 | 15 | Wallos インストール / 更新 / バックアップ |
 | 8 | IP / DNS / タイムゾーン / ダウンロードソース設定 | 16 | SS-2022 送信元IPホワイトリスト（SS-2022のみ） |
 | 0 | メインメニューに戻る | 17 | カスタムショートカット |
-| 18 | SSH | 19 | 本土ブラック・ホワイトリスト（全プロトコル） |
+| 18 | SSH | 19 | 本土ドメインとIPをブロック |
 
 項目 2・3 のテストスクリプトは、デフォルトで上流の最新版を取得し構造チェックを行います。取得またはチェックに失敗した場合は、検証済み `test-tools-mirror` リリース内の固定コピー（Ed25519 署名 + SHA-256 の二重検証）にフォールバックし、両方とも利用できない場合は何も実行しません。項目 1 の A-Check は、検証済み `test-tools-mirror` リリース内の固定コピーのみを実行します（Ed25519 署名付き SHA256SUMS + SHA-256 + 構造チェック）。いずれかのチェックに失敗した場合は何も実行しません。リアルタイム取得もローカルキャッシュへのフォールバックもありません。
 

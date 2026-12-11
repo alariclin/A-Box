@@ -34,7 +34,7 @@ More protocols (menu 18):
 ![More protocols](docs/showcase-more-protocols-en.png)
 Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality, Shadowsocks-2022 (shadowsocks-rust)
 
-Mainland blacklist & whitelist, all protocols (toolbox item 19):
+Block mainland domains & IPs (toolbox item 19):
 
 ![cn-block](docs/showcase-cn-block-en.png)
 
@@ -117,7 +117,7 @@ The top of the menu shows a 16-cell status matrix (running / not started / fault
 | 7 | VPS one-click optimization | 15 | Wallos install / upgrade / backup |
 | 8 | IP / DNS / timezone / source settings | 16 | SS-2022 source-IP whitelist (SS-2022 only) |
 | 0 | Back to main menu | 17 | Custom shortcut |
-| 18 | SSH | 19 | Mainland blacklist & whitelist (all protocols) |
+| 18 | SSH | 19 | Block mainland domains & IPs |
 
 The test scripts (items 2–3) run the latest upstream version by default after a structural sanity check. If the upstream fetch or check fails, they fall back to the pinned copies in the verified `test-tools-mirror` release (Ed25519 signature + SHA-256 verified); if both are unavailable, nothing is executed. A-Check (item 1) instead runs only the pinned copy from the verified `test-tools-mirror` release (Ed25519-signed SHA256SUMS + SHA-256 + structural checks); if any check fails, nothing is executed — there is no live fetch and no fallback to a local cache.
 

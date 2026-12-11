@@ -34,7 +34,7 @@
 ![更多協議](docs/showcase-more-protocols-zh-tw.png)
 選項：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
-大陸黑白名單（全協議，工具箱第 19 項）：
+屏蔽大陸域名與 IP（工具箱第 19 項）：
 
 ![cn-block](docs/showcase-cn-block-zh-tw.png)
 
@@ -117,7 +117,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 | 7 | VPS 一鍵優化 | 15 | Wallos 安裝 / 升級 / 備份 |
 | 8 | IP / DNS / 時區 / 下載源設定 | 16 | SS-2022 來源 IP 白名單（僅 SS-2022） |
 | 0 | 返回主選單 | 17 | 自訂快捷鍵 |
-| 18 | SSH | 19 | 大陸黑白名單（全協議） |
+| 18 | SSH | 19 | 屏蔽大陸域名與 IP |
 
 第 2、3 項的測試腳本預設拉取上游最新版並做結構校驗；拉取或校驗失敗時，回退到經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名與 SHA-256 雙重校驗）；兩者都不可用時不執行任何腳本。第 1 項 A-Check 則只執行經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名 SHA256SUMS + SHA-256 + 結構校驗）；任一校驗失敗即不執行，不即時拉取、也不回退本機快取。
 

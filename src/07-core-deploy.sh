@@ -3672,6 +3672,8 @@ build_hysteria_config() {
     pass_yaml=$(json_escape "$HY2_PASS") || return 1
     obfs_yaml=$(json_escape "$HY2_OBFS") || return 1
     masq_yaml=$(json_escape "$HY2_MASQ_URL") || return 1
+    local stats_yaml=''
+    stats_yaml=$(hy2_stats_yaml_block 2>/dev/null || printf '')
     tmp=$(mktemp "${out}.tmp.XXXXXX") || return 1
     cat > "$tmp" <<EOF_HY2
 listen: ${listen_spec}
@@ -3692,6 +3694,7 @@ masquerade:
   proxy:
     url: ${masq_yaml}
     rewriteHost: true
+${stats_yaml}
 EOF_HY2
     [[ $? -eq 0 ]] || { rm -f -- "$tmp"; return 1; }
     chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }

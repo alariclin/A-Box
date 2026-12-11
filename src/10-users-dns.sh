@@ -5378,6 +5378,11 @@ user_guard_tick() {
         esac
         users_guard_eval "$reg" "$rcore" "$rtag" "$now_s" "$period" "$hhmm" "$stats" "$have" "$gen" "$_per_start" "$_per_end" || { _eval_failed=1; msg "${RED}[!] A-Box user guard: evaluation failed for ${rcore}/${rtag}; the registry change was not committed and will be retried next tick.${NC}" >&2; }
     done
+    # Optimization batch: alerts / patrol / trial expiry ride this
+    # existing 5-minute tick; best-effort, never fails quota work.
+    if declare -F opt_periodic_checks >/dev/null 2>&1; then
+        opt_periodic_checks || true
+    fi
     (( _eval_failed == 0 )) || return 1
     return 0
 }

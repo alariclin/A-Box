@@ -44,21 +44,21 @@ XHTTP-CDN（メニュー 18 → 8 → 2）：
 
 ## 概要
 
-A-Box は単一ファイルの Bash スクリプト（`install.sh`、約109,644行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box は単一ファイルの Bash スクリプト（`install.sh`、約110,706行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
 公式ソース（不変のコミットに固定）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 サードパーティミラー（同じ固定ファイルの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -129,6 +129,8 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 **ユーザー管理（ツールボックス 14）。** デプロイ済みのすべてのノード（組み合わせ・単独プロトコルを問わず、Xray / sing-box / 公式 Hysteria 2）には、名前付きユーザーを複数追加でき、各ユーザーに専用の認証情報と共有リンク / QR コードが付きます。ユーザーごとに月間流量制限 (GB)、有効期限（日数）、利用可能時間帯を設定でき、5 分ごとのバックグラウンドチェックが自動執行します。期限切れ・制限超過・時間帯外のユーザーは自動的に失効します（Xray 系では再起動なしのホット失効）。ユーザー別統計と制限執行は Xray 系（StatsService）でのみ利用可能で、sing-box 公式バイナリにはユーザー別統計がないため、sing-box では期限と時間帯のルールのみが効きます。公式 Hysteria 2 バイナリにはユーザー別 Traffic Stats API がありますが、本スクリプトは現在、統計ソースを利用していません。そのため Hysteria 2 でもクォータは効きません。全ユーザーのリンクは購読ファイルとして一括エクスポートできます。
 
 **同一プロトコルの複数インスタンス。** 単独プロトコルがすでにそのコアに存在する場合、デプロイ入口で「インスタンスを追加」を選べます。追加分は独自のポート・認証情報・ユーザーリストを持ち（タグ接尾辞 -2、-3 …）、独立して管理・削除できます。
+
+**安全性とアラート（ツールボックス 19）。** Hysteria 2によるユーザーごとのトラフィック読み取り専用照合（80%で警告、強制終了は行わない）、アウトバウンドアラート（Telegram/ntfy/Webhook/メール、通知のみ）、1時間ごとのRealityターゲットパトロール（3回連続の失敗後にのみ検証済みのバックアップに切り替わる）、コアバージョンの安全基準（ロールバックが危険なビルドに到達することはない）、 SSHキーのみによる10分間の試行（未確認の場合は自動復元、ロックアウト防止）、証明書インベントリを含む読み取り専用セキュリティ監査、およびオプトイン式の自動セキュリティ更新（自動再起動は行われない）。
 
 ## サブシステム
 

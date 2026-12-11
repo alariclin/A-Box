@@ -36,6 +36,7 @@ MODULES=(
     src/12-wallos.sh
     src/13-clients.sh
     src/15-fusion.sh
+    src/16-optbatch.sh
     src/14-selftest-main.sh
 )
 

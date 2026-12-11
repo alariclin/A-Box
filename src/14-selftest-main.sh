@@ -6121,6 +6121,45 @@ EOF_L2
     ( _fx_dir="$tmp/fusion-cli"; mkdir -p "$_fx_dir"
       printf '%s' '{"version":1,"deploy":{"core":"xray","mode":"ALL","password":"x"}}' > "$_fx_dir/bad.json"
       fusion_cli deploy --manifest "$_fx_dir/bad.json" --plan >/dev/null 2>&1; [[ $? == 2 ]] ) || { echo 'FAIL: fusion CLI secret-in-manifest must exit 2'; failures=$((failures + 1)); }
+
+    # Optimization batch 1: hy2 quota reconcile, alerts, patrol,
+    # version floor, trial rollback, audit, auto security updates.
+    for _fn in hy2_stats_snapshot hy2_quota_reconcile opt_notify_send \
+               opt_reality_patrol core_version_floor_ok opt_trial_begin \
+               opt_trial_check opt_security_audit opt_autoupdate_enable \
+               optbatch_menu opt_periodic_checks; do
+        declare -F "$_fn" >/dev/null || { echo "FAIL: optbatch $_fn missing"; failures=$((failures + 1)); }
+    done
+    for _lang in zh en ru fa zh-tw ja; do
+        [[ -n "${_TR_MSG[${_lang}:opt_menu_title]:-}" ]] || { echo "FAIL: optbatch opt_menu_title missing lang $_lang"; failures=$((failures + 1)); }
+    done
+    grep -Fq '19) optbatch_menu' "$source_body_file" || { echo 'FAIL: optbatch toolbox 19 missing'; failures=$((failures + 1)); }
+    grep -Fq 'trafficStats:' "$source_body_file" || { echo 'FAIL: optbatch hy2 trafficStats missing'; failures=$((failures + 1)); }
+    core_version_floor_ok xray 26.11.9 || { echo 'FAIL: optbatch floor xray current'; failures=$((failures + 1)); }
+    core_version_floor_ok xray 26.1.1 && { echo 'FAIL: optbatch floor xray old must reject'; failures=$((failures + 1)); }
+    core_version_floor_ok hysteria 2.14.0 || { echo 'FAIL: optbatch floor hy2 current'; failures=$((failures + 1)); }
+    core_version_floor_ok hysteria 2.0.0 && { echo 'FAIL: optbatch floor hy2 old must reject'; failures=$((failures + 1)); }
+    ( _fx_dir="$tmp/optbatch"; mkdir -p "$_fx_dir/users.d"
+      ABOX_OPT_STATE_DIR="$_fx_dir/state"; ABOX_NOTIFY_FILE="$_fx_dir/.notify.json"
+      ABOX_USERS_DIR="$_fx_dir/users.d"; export ABOX_OPT_STATE_DIR ABOX_NOTIFY_FILE ABOX_USERS_DIR
+      printf '%s' '{"alice":{"tx":1073741824,"rx":536870912}}' > "$_fx_dir/stats.json"
+      ABOX_HY2_STATS_FIXTURE="$_fx_dir/stats.json"; export ABOX_HY2_STATS_FIXTURE
+      hy2_stats_snapshot | jq -e '.alice.down == 1073741824 and .alice.up == 536870912' >/dev/null ) || { echo 'FAIL: optbatch hy2 snapshot mapping'; failures=$((failures + 1)); }
+    ( _fx_dir="$tmp/optbatch-trial"; mkdir -p "$_fx_dir"
+      ABOX_OPT_STATE_DIR="$_fx_dir/state"; export ABOX_OPT_STATE_DIR
+      printf 'original\n' > "$_fx_dir/target.conf"; chmod 640 "$_fx_dir/target.conf"
+      opt_trial_begin fixture "$_fx_dir/target.conf" 10 \
+        && printf 'changed\n' > "$_fx_dir/target.conf" \
+        && opt_trial_check_now \
+        && [[ "$(cat "$_fx_dir/target.conf")" == 'original' ]] \
+        && [[ "$(stat -c %a "$_fx_dir/target.conf")" == '640' ]] ) || { echo 'FAIL: optbatch trial rollback'; failures=$((failures + 1)); }
+    ( _fx_dir="$tmp/optbatch-notify"; mkdir -p "$_fx_dir"
+      ABOX_OPT_STATE_DIR="$_fx_dir/state"; ABOX_NOTIFY_FILE="$_fx_dir/.notify.json"
+      export ABOX_OPT_STATE_DIR ABOX_NOTIFY_FILE
+      opt_notify_configured && exit 1
+      printf '%s' '{"ntfy_url":"https://ntfy.example.invalid/topic"}' > "$ABOX_NOTIFY_FILE"
+      opt_notify_configured ) || { echo 'FAIL: optbatch notify configured detection'; failures=$((failures + 1)); }
+
     # G10b-5: the /etc/ddr side-effect check used to run mid-test, so
     # anything the later ~1200 lines of cases wrote to the live directory
     # went undetected. Compare only after every case has run, on both the

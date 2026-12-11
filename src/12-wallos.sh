@@ -10292,6 +10292,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ru)
@@ -10310,6 +10311,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         fa)
@@ -10328,6 +10330,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         zh-tw)
@@ -10346,6 +10349,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ja)
@@ -10364,6 +10368,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         *)
@@ -10382,6 +10387,7 @@ vps_benchmark_menu() {
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
             msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
     esac
@@ -10408,6 +10414,7 @@ vps_benchmark_menu() {
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
         18) ssh_key_only_guide; pause_return ;;
+        19) optbatch_menu ;;
         19) cn_block_menu ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of

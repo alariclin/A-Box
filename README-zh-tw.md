@@ -44,21 +44,21 @@ XHTTP-CDN（選單 18 → 8 → 2）：
 
 ## 這是什麼
 
-A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 109,644 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
+A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 110,706 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
 
 ## 快速開始
 
 官方來源，指令已鎖定到不可變的提交：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方鏡像（與上面是同一個鎖定檔案，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/7107f2b16195f3ebe2e787dc80905288fac13b9f/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -126,9 +126,11 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 第 1 項 **A-Check** 是配套專案 [A-Check](https://github.com/alariclin/A-Check) 的 IP 純淨度檢測工具。腳本只執行經校驗的 `test-tools-mirror` 發布中的釘版備份：須與 Ed25519 簽名的 SHA256SUMS 條目一致並通過結構校驗（shebang、VERSION 標記、大小、py_compile）才執行，且從校驗過的暫存檔執行、而非共用快取路徑（校驗過的副本同時會安裝到 `/etc/ddr/tools`）。任一校驗失敗即不執行，不從 A-Check 倉庫即時拉取、也不回退舊快取。需要 Python 3.8 或更高版本。
 
-**多用戶管理（工具箱 14）。** 每個已部署的節點——組合與獨立協定均可，涵蓋 Xray、sing-box 與 Hy2 官方版——都能新增多個命名用戶，每人獨立憑據、獨立分享連結與 QR 碼。可按用戶設定每月流量限額 (GB)、到期天數與可用時段；背景每 5 分鐘檢查一次並自動執行：到期、超限額或時段外的用戶會被自動撤銷（Xray 家族為熱撤銷、無需重啟）。按用戶流量統計與限額執行僅 Xray 家族可用 (StatsService)；sing-box 官方版無按用戶統計，該核心上僅到期與時段規則生效；Hy2 官方版雖提供按用戶流量統計 API，但本腳本目前未接入統計來源，因此配額不生效。全部用戶連結可一鍵匯出為訂閱檔案。
+**多用戶管理（工具箱 14）。** 每個已部署的節點——組合與獨立協定均可，涵蓋 Xray、sing-box 與 Hy2 官方版——都能新增多個命名用戶，每人獨立憑據、獨立分享連結與 QR 碼。可按用戶設定每月流量限額 (GB)、到期天數與可用時段；背景每 5 分鐘檢查一次並自動執行：到期、超限額或時段外的用戶會被自動撤銷（Xray 家族為熱撤銷、無需重啟）。按用戶流量統計與限額執行僅 Xray 家族可用 (StatsService)；sing-box 官方版無按用戶統計，該核心上僅到期與時段規則生效；Hy2 官方版已接入按用戶流量統計做只讀對賬（工具箱 19，到 80% 提醒、不踢人），硬限額執行等數字驗準後再開。全部用戶連結可一鍵匯出為訂閱檔案。
 
 **同協定多實例。** 某獨立協定在某核心上已存在時，其部署入口會提供「新增一個實例」：新實例有獨立的埠、憑據與用戶名單（標籤後綴 -2、-3……），可獨立管理與刪除。
+
+**安全與警示（工具箱 19）。** Hysteria 2 每用戶流量唯讀對帳（達到 80% 時發出警告，絕不強制斷開），外發警示（Telegram/ntfy/Webhook/電子郵件，僅通知），每小時 Reality 目標巡查（僅在連續 3 次失敗後才切換至已驗證的備用方案），核心版本安全底線（回滾絕不會降級至危險的建置版本）， 僅限 SSH 金鑰的 10 分鐘試用期（若未確認則自動還原，防止鎖定），包含憑證清單的唯讀安全稽核，以及需主動啟用的自動安全更新（絕不自動重新啟動）。
 
 ## 子系統
 

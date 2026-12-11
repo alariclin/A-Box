@@ -103689,9 +103689,9 @@ opt_trial_begin() {
     cp -a -- "$_file" "$_snap" || return 1
     chmod 600 "$_snap" || return 1
     local _mode; _mode=$(stat -c %a "$_file" 2>/dev/null || printf '600')
-    jq -cn --arg label "$_label" --arg file "$_file" --arg mode "$_mode" \
+    jq -cn --arg lbl "$_label" --arg file "$_file" --arg mode "$_mode" \
         --argjson deadline "$(( $(date +%s) + _mins * 60 ))" \
-        '{label:$label,file:$file,mode:$mode,deadline:$deadline}' \
+        '{label:$lbl,file:$file,mode:$mode,deadline:$deadline}' \
         | opt_write_state "$(opt_trial_file)"
 }
 

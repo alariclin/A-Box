@@ -4463,6 +4463,11 @@ PY_SELFTEST_YAML
     fi
     grep -Fq 'persisted traffic state is unreadable or invalid' <<< "$traffic_body" || { echo 'FAIL: traffic monitor invalid persisted state must fail closed'; failures=$((failures + 1)); }
     grep -q '^reorder_ss_whitelist_rules_one() {' "$source_body_file" || { echo 'FAIL: firewall reorder transaction missing'; failures=$((failures + 1)); }
+    grep -q '^manage_specified_ip() {' "$source_body_file" || { echo 'FAIL: specified-IP menu missing'; failures=$((failures + 1)); }
+    grep -q '^specip_entries_from_inventory() {' "$source_body_file" || { echo 'FAIL: specified-IP inventory mapping missing'; failures=$((failures + 1)); }
+    grep -q '^specip_ssh_source_ip() {' "$source_body_file" || { echo 'FAIL: specified-IP SSH source helper missing'; failures=$((failures + 1)); }
+    grep -Fq '_specip_trial_confirm_or_rollback' "$source_body_file" || { echo 'FAIL: specified-IP trial rollback missing'; failures=$((failures + 1)); }
+    grep -Fq '16) manage_specified_ip ;;' "$source_body_file" || { echo 'FAIL: toolbox 16 must open specified-IP menu'; failures=$((failures + 1)); }
     grep -Fq 'exec {lock_fd}>>"$lock_file"' "$source_body_file" || { echo 'FAIL: firewall reorder transaction lock missing'; failures=$((failures + 1)); }
     grep -Fq '[[ "$lock_fd" =~ ^[0-9]+$ ]]' "$source_body_file" || { echo 'FAIL: __abox_firewall_unlock "$lock_fd"; lock_fd='' must guard empty lock_fd'; failures=$((failures + 1)); }
     # P1-19 (20261130): the status lock fd is dynamically allocated

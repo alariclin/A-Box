@@ -105,3 +105,26 @@ for the self-test exclusion are missing.
   failure is the signal). That is the single AP-05 allowlist entry.
   Self-test grep patterns mentioning suffixed templates (L71461,
   L71559) are strings, not invocations, and are not flagged.
+
+## AP-06 — `flock -w` (BusyBox flock has no `-w`)
+
+- **Source:** Neon third-round audit, 2026-12-11 (`_abox_fw_state_lock`
+  in src/05 used `flock -w 30`). BusyBox `flock` supports `-s/-x/-u/-n`
+  only; `-w/--wait/--timeout` is a util-linux extension.
+  `ensure_commands` probes the capability (`_abox_flock_w_ok`) but only
+  best-effort installs util-linux when the probe fails (install failure
+  is swallowed; the final required check is presence-only), so a
+  BusyBox flock can still be the flock at runtime — the timed lock then
+  fails instantly instead of queueing.
+- **Defect shape:** any `flock` invocation carrying `-w`, `-w<N>`,
+  `--wait` or `--timeout` in install.sh.
+- **Correct form:** `_abox_flock_wait <seconds> <fd>` or
+  `_abox_flock_wait_run <seconds> <lockfile> <cmd...>` (src/03) —
+  `flock -n` in a bounded 0.2 s retry loop, preserving the
+  contention-vs-permanent rc distinction. Same idiom as
+  `_hy2hop_history_lock` (src/09) and the zram lock (src/11).
+- **Allowlist:** the single capability probe inside `_abox_flock_w_ok`
+  (`flock -w 0 9`); its failure is the signal. `scripts/prune-core-mirror.sh`
+  keeps `flock -w 120`: it runs only on GitHub ubuntu runners /
+  maintainer machines with util-linux flock, never on a BusyBox VPS,
+  and is outside this gate's install.sh scope.

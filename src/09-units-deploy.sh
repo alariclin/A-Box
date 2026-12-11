@@ -3987,7 +3987,7 @@ _hy2hop_ipt_restore_flush_delete() {
     elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
         local _xt_lock='/run/xtables.lock'
         [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-        printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+        printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
         _restore_rc=$?
     else
         printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked hop-chain cleanup (best effort).' >&2

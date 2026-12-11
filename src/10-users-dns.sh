@@ -1380,7 +1380,7 @@ users_reg_lock_acquire() {
     else
         exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
     fi
-    flock -w "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    _abox_flock_wait "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
     ABOX_USERS_REG_LOCK_ID="$core/$tag"
     return 0
 }

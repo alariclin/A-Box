@@ -85,7 +85,7 @@ pause_return() {
             # NOTE: flock runs inside $(...) so its stderr is captured;
             # it still locks the shared fd 9 open file description,
             # so the lock survives the subshell.
-            _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
+            _relock_err=$(_abox_flock_wait 15 9 2>&1); _relock_rc=$?
             if (( _relock_rc != 0 )); then
                 if (( _relock_rc != 1 )); then
                     printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
@@ -93,7 +93,7 @@ pause_return() {
                 fi
                 while (( _relock_tries < 600 )); do
                     _relock_tries=$(( _relock_tries + 1 ))
-                    _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
+                    _relock_err=$(_abox_flock_wait 5 9 2>&1); _relock_rc=$?
                     if (( _relock_rc == 0 )); then break; fi
                     if (( _relock_rc != 1 )); then
                         printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
@@ -1873,7 +1873,7 @@ install_optional_package() {
     [[ -n "$pkg" ]] || return 1
     case "${release:-}" in
         debian|ubuntu) command -v apt-get >/dev/null 2>&1 && apt-get -y install "$pkg" >/dev/null 2>&1 ;;
-        centos) if command -v dnf >/dev/null 2>&1; then dnf -y install --allowerasing "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y install "$pkg" >/dev/null 2>&1; else return 1; fi ;;
+        centos|fedora) if command -v dnf >/dev/null 2>&1; then dnf -y install --allowerasing "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y install "$pkg" >/dev/null 2>&1; else return 1; fi ;;
         alpine) command -v apk >/dev/null 2>&1 && apk add "$pkg" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -1914,6 +1914,51 @@ _abox_flock_w_ok() {
     ( exec 9>"$_probe"; flock -w 0 9 ) >/dev/null 2>&1
     _rc=$?
     rm -f -- "$_probe"
+    return "$_rc"
+}
+
+# Neon3 (20261211): BusyBox flock has no -w/--timeout, and
+# ensure_commands only best-effort installs util-linux when the
+# capability probe fails (install failure is swallowed, the required
+# check is presence-only), so a BusyBox flock can still be the flock
+# at runtime. Every timed wait therefore goes through flock -n in a
+# bounded retry loop (same idiom as _hy2hop_history_lock in src/09).
+# _abox_flock_wait <seconds> <fd>: rc 0 = lock held on <fd>,
+# rc 1 = contention for the whole wait, any other rc = the flock
+# error itself (permanent, e.g. a closed fd), with its stderr
+# replayed once so callers can report it. Seconds 0 = one try.
+_abox_flock_wait() {
+    local _wait="${1:-0}" _fd="${2:-}" _i=0 _max=0 _rc=1 _err=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=0
+    [[ "$_fd" =~ ^[0-9]+$ ]] || return 1
+    _max=$(( _wait * 5 ))
+    while :; do
+        _err=$(flock -n "$_fd" 2>&1); _rc=$?
+        (( _rc == 0 )) && return 0
+        if (( _rc != 1 )); then
+            [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2
+            return "$_rc"
+        fi
+        (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
+        _i=$(( _i + 1 ))
+        sleep 0.2
+    done
+}
+
+# _abox_flock_wait_run <seconds> <lockfile> <cmd...>: run <cmd> under
+# an exclusive flock on <lockfile> (xtables.lock wrapping), stdin
+# inherited. Replaces `flock -w N <file> <cmd>` (BusyBox: no -w).
+_abox_flock_wait_run() {
+    local _wait="${1:-0}" _file="${2:-}" _fd='' _rc=0
+    shift 2 || return 1
+    [[ -n "$_file" && $# -gt 0 ]] || return 1
+    exec {_fd}>>"$_file" || return 1
+    if ! _abox_flock_wait "$_wait" "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    "$@"; _rc=$?
+    eval "exec ${_fd}>&-" 2>/dev/null || true
     return "$_rc"
 }
 

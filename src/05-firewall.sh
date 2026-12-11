@@ -305,10 +305,17 @@ nftables_native_rules_present() {
     # input base chain with real rules) is kept, so a genuine
     # native ruleset can never be masked by this exclusion; the
     # stage-2 classifier below still sees it. f2b logic untouched.
+    # Neon3 (dual-track): `table inet abox` is A-Box's own table
+    # (created by the Rust track for mainland blocking); without
+    # this exclusion the Bash track classified its own sibling's
+    # table as foreign native nftables and refused with
+    # nftables-unsupported. Only the exact inet-family name is
+    # excluded; any other family/name, and any foreign table
+    # alongside it, still classify as native.
     ruleset=$(printf '%s\n' "$ruleset" | awk '
         function flush() {
-            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook && !hy_has_foreign_type))) printf "%s", buf
-            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0; hy_has_foreign_type=0
+            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook && !hy_has_foreign_type) || abox_table)) printf "%s", buf
+            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0; hy_has_foreign_type=0; abox_table=0
         }
         /^[ \t\r]*table[ \t\r]+/ {
             flush()
@@ -317,6 +324,7 @@ nftables_native_rules_present() {
             f2b_only = 1
             hy_table = (nm ~ /^hysteria_[0-9a-fA-F]+$/)
             hy_only = 1; hy_has_foreign_hook = 0; hy_has_foreign_type = 0
+            abox_table = ($2 == "inet" && nm == "abox")
             buf = buf $0 "\n"
             in_table = 1
             next
@@ -673,7 +681,7 @@ _abox_fw_state_lock() {
         (( _tries < 3 )) || return 1
     done
     exec {ABOX_FW_STATE_LOCK_FD}>>"$lock_file" || return 1
-    flock -w 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
+    _abox_flock_wait 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
     return 0
 }
 _abox_fw_state_unlock() {
@@ -2736,7 +2744,7 @@ reorder_ss_whitelist_rules_one() {
         elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
             local _xt_lock='/run/xtables.lock'
             [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-            printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
             printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
@@ -3319,7 +3327,7 @@ _ss_wl_rollback_to_snapshot() {
             # Legacy: wrap with flock (do not combine with -w to avoid self-deadlock)
             local lock_file="/run/xtables.lock"
             [[ -e "$lock_file" ]] || lock_file="/var/run/xtables.lock"
-            printf '%s\n' "$restore_input" | flock -w 5 "$lock_file" "$restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$restore_input" | _abox_flock_wait_run 5 "$lock_file" "$restore_bin" --noflush >/dev/null 2>&1
             restore_rc=$?
         else
             # Pre-1.6.2 (e.g. 1.4.x): no -w support and no file lock.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static anti-pattern gate (A-Box CI gate 2).
 
-Five rules, each grounded in a real confirmed defect from the
+Six rules, each grounded in a real confirmed defect from the
 arbitration records (see scripts/ci-anti-pattern-rules.md for the
 per-rule source issue, defect shape and correct form):
 
@@ -12,6 +12,7 @@ per-rule source issue, defect shape and correct form):
          (M-2, GEO-F2)
   AP-04  RETURN trap without the save/restore idiom (C-2 / L10)
   AP-05  mktemp template with a suffix after XXXXXX (H-6)
+  AP-06  flock -w/--wait/--timeout (BusyBox flock has no -w)
 
 Allowlist policy: every exemption is a per-item entry in the
 ALLOWLIST tables below, keyed by enclosing function + a regex on the
@@ -100,6 +101,22 @@ AP02_ALLOWLIST = {}  # no bare stdin-cmp may remain unguarded
 # ---------------------------------------------------------------- AP-05
 # The only suffixed mktemp template in main is the H-6 capability
 # probe itself, which tests that exact template on purpose.
+# ---------------------------------------------------------------- AP-06
+# BusyBox flock has no -w/--wait/--timeout, and ensure_commands only
+# best-effort installs util-linux when the capability probe fails, so
+# a BusyBox flock can still be the runtime flock. Timed waits go
+# through _abox_flock_wait / _abox_flock_wait_run (flock -n retry
+# loop). The only legitimate flock -w left is the capability probe
+# itself, whose failure IS the signal.
+AP06_ALLOWLIST = {
+    "_abox_flock_w_ok": [
+        (r"""flock -w 0 9""",
+         "capability probe by design: it runs flock -w to detect a "
+         "BusyBox flock (rc=1) vs util-linux (rc=0); the probe "
+         "failing IS the signal, and it returns 1 on failure"),
+    ],
+}
+
 AP05_ALLOWLIST = {
     "_abox_mktemp_json_ok": [
         (r"""mktemp /tmp/A-Box-mktemp-probe\.XXXXXX\.json""",
@@ -620,6 +637,48 @@ def check_ap05(logical, func_of, verbose):
     return violations
 
 
+
+# ---------------------------------------------------------------- AP-06
+def check_ap06(logical, func_of, verbose):
+    """flock -w/--wait/--timeout (BusyBox flock lacks -w)."""
+    violations = []
+    for lineno, raw in logical:
+        cleaned = strip_strings_comments(raw)
+        for m in re.finditer(r"(?<![A-Za-z0-9_-])flock(?![A-Za-z0-9_-])",
+                             cleaned):
+            rest = cleaned[m.end():]
+            # Only this flock invocation's own flags: stop at the
+            # next command boundary.
+            rest = re.split(r"[;|&(){}<>]", rest, maxsplit=1)[0]
+            toks = rest.split()
+            bad = None
+            for t in toks:
+                if t in ("-w", "--wait", "--timeout") or \
+                        re.match(r"^-w[0-9]", t) or \
+                        t.startswith("--wait=") or \
+                        t.startswith("--timeout="):
+                    bad = t
+                    break
+                if not t.startswith("-"):
+                    break
+            if not bad:
+                continue
+            func = func_of(lineno)
+            reason = allowlisted(AP06_ALLOWLIST, func, raw)
+            if reason:
+                if verbose:
+                    print(f"  AP-06 allowlisted L{lineno} [{func}]: "
+                          f"{reason[:80]}")
+                continue
+            violations.append(
+                f"AP-06 L{lineno} [{func}]: flock {bad} -- BusyBox "
+                f"flock has no -w and util-linux is only best-effort "
+                f"installed; use _abox_flock_wait / "
+                f"_abox_flock_wait_run (flock -n retry loop) "
+                f":: {raw.strip()[:140]}")
+    return violations
+
+
 def main(argv):
     path = Path(argv[1]) if len(argv) > 1 else Path("install.sh")
     verbose = "--verbose" in argv
@@ -637,10 +696,11 @@ def main(argv):
     v03 = check_ap03(logical, verbose)
     v04 = check_ap04(lines, verbose)
     v05 = check_ap05(logical, func_of, verbose)
+    v06 = check_ap06(logical, func_of, verbose)
     counts = {"AP-01": (len(v01), n01), "AP-02": (len(v02), None),
               "AP-03": (len(v03), None), "AP-04": (len(v04), None),
-              "AP-05": (len(v05), None)}
-    all_violations = v01 + v02 + v03 + v04 + v05
+              "AP-05": (len(v05), None), "AP-06": (len(v06), None)}
+    all_violations = v01 + v02 + v03 + v04 + v05 + v06
 
     if verbose:
         for rule, (n_viol, n_checked) in sorted(counts.items()):
@@ -654,7 +714,8 @@ def main(argv):
             print(f"  ERROR: {viol}")
         return 1
     print(f"OK: anti-pattern gate passed "
-          f"(AP-01 {n01} live-config reads clean; AP-02/03/04/05 clean)")
+          f"(AP-01 {n01} live-config reads clean; "
+          f"AP-02/03/04/05/06 clean)")
     return 0
 
 

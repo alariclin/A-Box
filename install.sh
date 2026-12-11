@@ -14151,7 +14151,7 @@ pause_return() {
             # NOTE: flock runs inside $(...) so its stderr is captured;
             # it still locks the shared fd 9 open file description,
             # so the lock survives the subshell.
-            _relock_err=$(flock -w 15 9 2>&1); _relock_rc=$?
+            _relock_err=$(_abox_flock_wait 15 9 2>&1); _relock_rc=$?
             if (( _relock_rc != 0 )); then
                 if (( _relock_rc != 1 )); then
                     printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
@@ -14159,7 +14159,7 @@ pause_return() {
                 fi
                 while (( _relock_tries < 600 )); do
                     _relock_tries=$(( _relock_tries + 1 ))
-                    _relock_err=$(flock -w 5 9 2>&1); _relock_rc=$?
+                    _relock_err=$(_abox_flock_wait 5 9 2>&1); _relock_rc=$?
                     if (( _relock_rc == 0 )); then break; fi
                     if (( _relock_rc != 1 )); then
                         printf '%s\n' "A-Box: $(tprintf lock_reacquire_fd_unusable "$_relock_rc" "${_relock_err:-no detail}")" >&2
@@ -15939,7 +15939,7 @@ install_optional_package() {
     [[ -n "$pkg" ]] || return 1
     case "${release:-}" in
         debian|ubuntu) command -v apt-get >/dev/null 2>&1 && apt-get -y install "$pkg" >/dev/null 2>&1 ;;
-        centos) if command -v dnf >/dev/null 2>&1; then dnf -y install --allowerasing "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y install "$pkg" >/dev/null 2>&1; else return 1; fi ;;
+        centos|fedora) if command -v dnf >/dev/null 2>&1; then dnf -y install --allowerasing "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y install "$pkg" >/dev/null 2>&1; else return 1; fi ;;
         alpine) command -v apk >/dev/null 2>&1 && apk add "$pkg" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -15980,6 +15980,51 @@ _abox_flock_w_ok() {
     ( exec 9>"$_probe"; flock -w 0 9 ) >/dev/null 2>&1
     _rc=$?
     rm -f -- "$_probe"
+    return "$_rc"
+}
+
+# Neon3 (20261211): BusyBox flock has no -w/--timeout, and
+# ensure_commands only best-effort installs util-linux when the
+# capability probe fails (install failure is swallowed, the required
+# check is presence-only), so a BusyBox flock can still be the flock
+# at runtime. Every timed wait therefore goes through flock -n in a
+# bounded retry loop (same idiom as _hy2hop_history_lock in src/09).
+# _abox_flock_wait <seconds> <fd>: rc 0 = lock held on <fd>,
+# rc 1 = contention for the whole wait, any other rc = the flock
+# error itself (permanent, e.g. a closed fd), with its stderr
+# replayed once so callers can report it. Seconds 0 = one try.
+_abox_flock_wait() {
+    local _wait="${1:-0}" _fd="${2:-}" _i=0 _max=0 _rc=1 _err=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=0
+    [[ "$_fd" =~ ^[0-9]+$ ]] || return 1
+    _max=$(( _wait * 5 ))
+    while :; do
+        _err=$(flock -n "$_fd" 2>&1); _rc=$?
+        (( _rc == 0 )) && return 0
+        if (( _rc != 1 )); then
+            [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2
+            return "$_rc"
+        fi
+        (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
+        _i=$(( _i + 1 ))
+        sleep 0.2
+    done
+}
+
+# _abox_flock_wait_run <seconds> <lockfile> <cmd...>: run <cmd> under
+# an exclusive flock on <lockfile> (xtables.lock wrapping), stdin
+# inherited. Replaces `flock -w N <file> <cmd>` (BusyBox: no -w).
+_abox_flock_wait_run() {
+    local _wait="${1:-0}" _file="${2:-}" _fd='' _rc=0
+    shift 2 || return 1
+    [[ -n "$_file" && $# -gt 0 ]] || return 1
+    exec {_fd}>>"$_file" || return 1
+    if ! _abox_flock_wait "$_wait" "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    "$@"; _rc=$?
+    eval "exec ${_fd}>&-" 2>/dev/null || true
     return "$_rc"
 }
 
@@ -22806,6 +22851,52 @@ write_abox_firewall_restore_script() {
 umask 077
 set -o pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# Neon3: _abox_flock_wait/_run duplicated from src/03 -- this
+# generated script must be self-contained (cross-boundary gate).
+# Neon3 (20261211): BusyBox flock has no -w/--timeout, and
+# ensure_commands only best-effort installs util-linux when the
+# capability probe fails (install failure is swallowed, the required
+# check is presence-only), so a BusyBox flock can still be the flock
+# at runtime. Every timed wait therefore goes through flock -n in a
+# bounded retry loop (same idiom as _hy2hop_history_lock in src/09).
+# _abox_flock_wait <seconds> <fd>: rc 0 = lock held on <fd>,
+# rc 1 = contention for the whole wait, any other rc = the flock
+# error itself (permanent, e.g. a closed fd), with its stderr
+# replayed once so callers can report it. Seconds 0 = one try.
+_abox_flock_wait() {
+    local _wait="${1:-0}" _fd="${2:-}" _i=0 _max=0 _rc=1 _err=''
+    [[ "$_wait" =~ ^[0-9]+$ ]] || _wait=0
+    [[ "$_fd" =~ ^[0-9]+$ ]] || return 1
+    _max=$(( _wait * 5 ))
+    while :; do
+        _err=$(flock -n "$_fd" 2>&1); _rc=$?
+        (( _rc == 0 )) && return 0
+        if (( _rc != 1 )); then
+            [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2
+            return "$_rc"
+        fi
+        (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
+        _i=$(( _i + 1 ))
+        sleep 0.2
+    done
+}
+
+# _abox_flock_wait_run <seconds> <lockfile> <cmd...>: run <cmd> under
+# an exclusive flock on <lockfile> (xtables.lock wrapping), stdin
+# inherited. Replaces `flock -w N <file> <cmd>` (BusyBox: no -w).
+_abox_flock_wait_run() {
+    local _wait="${1:-0}" _file="${2:-}" _fd='' _rc=0
+    shift 2 || return 1
+    [[ -n "$_file" && $# -gt 0 ]] || return 1
+    exec {_fd}>>"$_file" || return 1
+    if ! _abox_flock_wait "$_wait" "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    "$@"; _rc=$?
+    eval "exec ${_fd}>&-" 2>/dev/null || true
+    return "$_rc"
+}
 read_ip_pref() {
     local pref='dual' mode
     local pref_file="$(dirname "$0")/.ip-pref"
@@ -23367,7 +23458,7 @@ reorder_one() {
         elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
             local _xt_lock='/run/xtables.lock'
             [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-            printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
             printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked rollback (best effort).' >&2
@@ -25432,10 +25523,17 @@ nftables_native_rules_present() {
     # input base chain with real rules) is kept, so a genuine
     # native ruleset can never be masked by this exclusion; the
     # stage-2 classifier below still sees it. f2b logic untouched.
+    # Neon3 (dual-track): `table inet abox` is A-Box's own table
+    # (created by the Rust track for mainland blocking); without
+    # this exclusion the Bash track classified its own sibling's
+    # table as foreign native nftables and refused with
+    # nftables-unsupported. Only the exact inet-family name is
+    # excluded; any other family/name, and any foreign table
+    # alongside it, still classify as native.
     ruleset=$(printf '%s\n' "$ruleset" | awk '
         function flush() {
-            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook && !hy_has_foreign_type))) printf "%s", buf
-            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0; hy_has_foreign_type=0
+            if (buf != "" && !((f2b_table && f2b_only) || (hy_table && hy_only && !hy_has_foreign_hook && !hy_has_foreign_type) || abox_table)) printf "%s", buf
+            buf=""; f2b_table=0; f2b_only=1; hy_table=0; hy_only=1; hy_has_foreign_hook=0; hy_has_foreign_type=0; abox_table=0
         }
         /^[ \t\r]*table[ \t\r]+/ {
             flush()
@@ -25444,6 +25542,7 @@ nftables_native_rules_present() {
             f2b_only = 1
             hy_table = (nm ~ /^hysteria_[0-9a-fA-F]+$/)
             hy_only = 1; hy_has_foreign_hook = 0; hy_has_foreign_type = 0
+            abox_table = ($2 == "inet" && nm == "abox")
             buf = buf $0 "\n"
             in_table = 1
             next
@@ -25800,7 +25899,7 @@ _abox_fw_state_lock() {
         (( _tries < 3 )) || return 1
     done
     exec {ABOX_FW_STATE_LOCK_FD}>>"$lock_file" || return 1
-    flock -w 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
+    _abox_flock_wait 30 "$ABOX_FW_STATE_LOCK_FD" || { eval "exec ${ABOX_FW_STATE_LOCK_FD}>&-"; unset ABOX_FW_STATE_LOCK_FD; return 1; }
     return 0
 }
 _abox_fw_state_unlock() {
@@ -27863,7 +27962,7 @@ reorder_ss_whitelist_rules_one() {
         elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
             local _xt_lock='/run/xtables.lock'
             [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-            printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
             _restore_rc=$?
         else
             printf '%s\n' "$(tr_msg rb_no_lock_warn)" >&2
@@ -28446,7 +28545,7 @@ _ss_wl_rollback_to_snapshot() {
             # Legacy: wrap with flock (do not combine with -w to avoid self-deadlock)
             local lock_file="/run/xtables.lock"
             [[ -e "$lock_file" ]] || lock_file="/var/run/xtables.lock"
-            printf '%s\n' "$restore_input" | flock -w 5 "$lock_file" "$restore_bin" --noflush >/dev/null 2>&1
+            printf '%s\n' "$restore_input" | _abox_flock_wait_run 5 "$lock_file" "$restore_bin" --noflush >/dev/null 2>&1
             restore_rc=$?
         else
             # Pre-1.6.2 (e.g. 1.4.x): no -w support and no file lock.
@@ -35861,7 +35960,7 @@ acquire_abox_runtime_guard() {
 }
 # A-07: Do NOT acquire the shared runtime lock here. Downloads below (up to
 # 60s + 90s + 90s = 240s) would hold /run/A-Box.lock and kill interactive
-# sessions via flock -w 15. Acquired just before txn_stage instead.
+# sessions via the 15s relock wait. Acquired just before txn_stage instead.
 is_systemd() { [[ "${INIT_SYS_EXPECTED:-${INIT_SYS:-}}" == systemd ]]; }
 xray_owned() { local u; if is_systemd; then u=/etc/systemd/system/xray.service; else u=/etc/init.d/xray; fi; [[ -f "$u" && ! -L "$u" ]] && grep -Fxq '# Managed by A-Box' "$u"; }
 update_geo_ownership() {
@@ -59930,7 +60029,7 @@ _hy2hop_ipt_restore_flush_delete() {
     elif command -v flock >/dev/null 2>&1 && [[ -e /run/xtables.lock || -e /var/run/xtables.lock ]]; then
         local _xt_lock='/run/xtables.lock'
         [[ -e "$_xt_lock" ]] || _xt_lock='/var/run/xtables.lock'
-        printf '%s\n' "$_restore_input" | flock -w 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
+        printf '%s\n' "$_restore_input" | _abox_flock_wait_run 5 "$_xt_lock" "$_restore_bin" --noflush >/dev/null 2>&1
         _restore_rc=$?
     else
         printf '%s\n' 'WARNING: pre-1.6.2 iptables has no file lock; running unlocked hop-chain cleanup (best effort).' >&2
@@ -64651,7 +64750,7 @@ users_reg_lock_acquire() {
     else
         exec {ABOX_USERS_REG_LOCK_FD}>>"$lock_file" || return 1
     fi
-    flock -w "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
+    _abox_flock_wait "$_wait" "$ABOX_USERS_REG_LOCK_FD" || { eval "exec ${ABOX_USERS_REG_LOCK_FD}>&-"; unset ABOX_USERS_REG_LOCK_FD; return 1; }
     ABOX_USERS_REG_LOCK_ID="$core/$tag"
     return 0
 }
@@ -100810,9 +100909,10 @@ acquire_runtime_lock() {
         validate_owned_fallback_runtime_lock || die "$(tr_msg acquire_runtime_lock_inherited_fallback_invalid)"
         ABOX_RUNTIME_LOCK_MODE='fallback'
     elif command -v flock >/dev/null 2>&1 && _abox_flock_w_ok; then
-        # M-15(2): a flock without -w (BusyBox) cannot serve the
-        # flock -w 15 relock in pause_return/main_loop; fall through
-        # to the fallback lock instead of dying at the first pause.
+        # M-15(2): a flock without -w (BusyBox) stays on the
+        # fallback lock (relock waits now use _abox_flock_wait, but
+        # the runtime-lock mode gate is kept so helpers and main
+        # share one lock object); fall through instead of dying.
         # U133: a live fallback lock means another instance is running even
         # though the flock is free; never hold two lock objects at once.
         # R16-02: fallback_runtime_lock_held is tri-state: 0 live holder,
@@ -103798,7 +103898,14 @@ hy2_stats_ensure_config() {
     grep -q '^trafficStats:' "$_cfg" 2>/dev/null && return 0
     _block=$(hy2_stats_yaml_block) || return 1
     _tmp=$(mktemp "$(dirname -- "$_cfg")/.hy2cfg.XXXXXX") || return 1
-    if ! { cat -- "$_cfg"; printf '%s\n' "$_block"; } > "$_tmp"; then
+    # Neon3: a config without a trailing newline would glue
+    # trafficStats: onto its last line (invalid YAML / silently
+    # nested key). Insert the missing newline first.
+    if ! { cat -- "$_cfg"
+           if [[ -s "$_cfg" && -n "$(tail -c 1 -- "$_cfg" 2>/dev/null)" ]]; then
+               printf '\n'
+           fi
+           printf '%s\n' "$_block"; } > "$_tmp"; then
         rm -f -- "$_tmp"; return 1
     fi
     chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
@@ -103815,7 +103922,13 @@ hy2_stats_snapshot() {
         _raw=$(cat -- "$ABOX_HY2_STATS_FIXTURE" 2>/dev/null) || return 1
     else
         local _secret; _secret=$(hy2_stats_secret) || return 1
-        _raw=$(curl -fsS --max-time 5 -H "Authorization: $_secret" \
+        # Neon3: the stats secret must not ride curl's argv (visible
+        # in ps to every local user); pass it via --config stdin.
+        # The secret is hex by construction (hy2_stats_secret), so it
+        # cannot break out of the quoted config value.
+        [[ "$_secret" =~ ^[0-9a-f]{32,}$ ]] || return 1
+        _raw=$(printf 'header = "Authorization: %s"\n' "$_secret" \
+            | curl -fsS --max-time 5 --config - \
             "http://127.0.0.1:$(opt_hy2_stats_port)/traffic" 2>/dev/null) || return 1
     fi
     printf '%s' "$_raw" | jq -ce '
@@ -103824,11 +103937,58 @@ hy2_stats_snapshot() {
             down: ((.value.tx // 0) | tonumber)}}) | from_entries' 2>/dev/null
 }
 
+# Neon3: Hysteria's /traffic counters are in-memory and reset to 0
+# on every restart, so raw counters alone under-report usage after a
+# restart (quota warnings silently clear). Persist per-user
+# cumulative totals plus the last raw reading in the optbatch state
+# dir: delta = raw-last when raw>=last, else raw (restart reset).
+# Traffic between the last reconcile and a restart is unobservable
+# and lost; that bound is inherent to the stats API. First sight of
+# a user baselines cumulative=raw. Prints cumulative stats in the
+# hy2_stats_snapshot shape; rc 1 = persistence unavailable (caller
+# falls back to raw counters, the pre-Neon3 behaviour).
+hy2_traffic_cumulative() {
+    local _raw="$1" _f _prev='{}' _merged _fd=''
+    opt_ensure_state_dir || return 1
+    _f="$(opt_state_dir)/hy2-traffic.json"
+    # Serialize menu vs guard-tick reconciles: two concurrent merges
+    # reading the same last-raw would double-count the delta.
+    exec {_fd}>>"$(opt_state_dir)/.hy2-traffic.lock" || return 1
+    if ! _abox_flock_wait 5 "$_fd"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    if [[ -f "$_f" && ! -L "$_f" ]] && jq -e 'type == "object"' "$_f" >/dev/null 2>&1; then
+        _prev=$(cat -- "$_f" 2>/dev/null)
+    fi
+    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" '
+        reduce ($raw | to_entries[]) as $e ($prev;
+            .[$e.key] = {
+                up:   ((.[$e.key].up   // 0) + (if $e.value.up   >= (.[$e.key].last_up   // 0)
+                                                 then $e.value.up   - (.[$e.key].last_up   // 0)
+                                                 else $e.value.up end)),
+                down: ((.[$e.key].down // 0) + (if $e.value.down >= (.[$e.key].last_down // 0)
+                                                 then $e.value.down - (.[$e.key].last_down // 0)
+                                                 else $e.value.down end)),
+                last_up: $e.value.up,
+                last_down: $e.value.down
+            })' 2>/dev/null)
+    if [[ -z "$_merged" ]] || ! printf '%s' "$_merged" | opt_write_state "$_f"; then
+        eval "exec ${_fd}>&-" 2>/dev/null || true
+        return 1
+    fi
+    eval "exec ${_fd}>&-" 2>/dev/null || true
+    printf '%s' "$_merged" | jq -ce \
+        'map_values({up: .up, down: .down})' 2>/dev/null
+}
+
 # Reconcile registry quotas vs live counters. Prints one line per user;
 # warns (and notifies, deduped) at >=80% and >=100%. Read-only.
 hy2_quota_reconcile() {
     local _stats _reg _users_dir="${ABOX_USERS_DIR:-${USERS_DIR:-/etc/ddr/users.d}}"
     _stats=$(hy2_stats_snapshot) || { msg "${YELLOW}$(tr_msg opt_hy2_stats_unavail)${NC}"; return 1; }
+    local _cum=''
+    _cum=$(hy2_traffic_cumulative "$_stats") && [[ -n "$_cum" ]] && _stats="$_cum"
     local _found=0
     for _reg in "$_users_dir"/*.json; do
         [[ -f "$_reg" ]] || continue
@@ -103839,7 +103999,12 @@ hy2_quota_reconcile() {
             [[ -n "$_name" ]] || continue
             msg "$(tprintf opt_hy2_quota_line "$_name" "$_used" "$_quota" "$_pct")"
             if [[ "$_pct" =~ ^[0-9]+$ ]] && (( _pct >= 80 )); then
-                opt_notify_once "hy2quota-${_name}-${_pct}" 86400 \
+                # Neon3: dedupe per threshold bucket, not per exact
+                # percent -- 81% then 82% is the same warning, while
+                # crossing 100% must notify again.
+                local _bucket=80
+                (( _pct >= 100 )) && _bucket=100
+                opt_notify_once "hy2quota-${_name}-${_bucket}" 86400 \
                     "$(tr_msg opt_alert_quota_title)" \
                     "$(tprintf opt_hy2_quota_line "$_name" "$_used" "$_quota" "$_pct")" || true
             fi
@@ -103887,23 +104052,31 @@ ${_body}"
     _ntfy=$(jq -r '.ntfy_url // ""' "$_f" 2>/dev/null)
     _hook=$(jq -r '.webhook_url // ""' "$_f" 2>/dev/null)
     _email=$(jq -r '.email // ""' "$_f" 2>/dev/null)
-    if [[ -n "$_tg_token" && -n "$_tg_chat" ]]; then
-        curl -fsS --max-time 10 -X POST \
-            "https://api.telegram.org/bot${_tg_token}/sendMessage" \
+    # Neon3: secret-bearing URLs (Telegram bot token, ntfy topic,
+    # webhook URL) must not ride curl's argv -- ps shows argv to
+    # every local user. They go through --config stdin instead.
+    # Values are validated to a charset that cannot break out of
+    # the quoted config string (no quote/backslash/control chars),
+    # so a crafted notify config cannot inject curl options.
+    if [[ "$_tg_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && -n "$_tg_chat" ]]; then
+        printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$_tg_token" \
+            | curl -fsS --max-time 10 -X POST --config - \
             --data-urlencode "chat_id=${_tg_chat}" \
             --data-urlencode "text=${_text}" >/dev/null 2>&1 && _rc=0
     fi
-    if [[ "$_ntfy" == https://* ]]; then
-        curl -fsS --max-time 10 -H "Title: A-Box ${_title}" \
-            -d "$_body" "$_ntfy" >/dev/null 2>&1 && _rc=0
+    if [[ "$_ntfy" == https://* && "$_ntfy" != *['"\\']* && "$_ntfy" != *[[:cntrl:]]* ]]; then
+        printf 'url = "%s"\n' "$_ntfy" \
+            | curl -fsS --max-time 10 --config - -H "Title: A-Box ${_title}" \
+            -d "$_body" >/dev/null 2>&1 && _rc=0
     fi
-    if [[ "$_hook" == https://* ]]; then
+    if [[ "$_hook" == https://* && "$_hook" != *['"\\']* && "$_hook" != *[[:cntrl:]]* ]]; then
         local _payload
         _payload=$(jq -cn --arg t "$_title" --arg b "$_body" --arg h "$_host" \
             '{source:"a-box",host:$h,title:$t,body:$b}') || _payload=''
-        [[ -n "$_payload" ]] && curl -fsS --max-time 10 -X POST \
+        [[ -n "$_payload" ]] && printf 'url = "%s"\n' "$_hook" \
+            | curl -fsS --max-time 10 -X POST --config - \
             -H 'Content-Type: application/json' -d "$_payload" \
-            "$_hook" >/dev/null 2>&1 && _rc=0
+            >/dev/null 2>&1 && _rc=0
     fi
     if [[ "$_email" == *@* ]] && command -v sendmail >/dev/null 2>&1; then
         printf 'To: %s\nSubject: [A-Box] %s\n\n%s\n' "$_email" "$_title" "$_body" \
@@ -104155,6 +104328,18 @@ opt_trial_begin() {
     [[ -f "$_file" && ! -L "$_file" ]] || return 1
     [[ "$_mins" =~ ^[0-9]+$ ]] && (( _mins >= 1 && _mins <= 120 )) || return 1
     opt_ensure_state_dir || return 1
+    # Neon3: single slot. A second begin while a trial is still
+    # unconfirmed would overwrite the snapshot with the already-
+    # changed file and move the deadline -- the original could
+    # never be restored (anti-lockout net destroyed by re-trigger).
+    # An expired trial is rolled back first (opt_trial_check), so a
+    # dead guard tick cannot wedge the slot forever; a live
+    # unconfirmed trial refuses the new begin.
+    opt_trial_check || return 1
+    if [[ -e "$(opt_trial_file)" || -L "$(opt_trial_file)" ]]; then
+        msg "${RED}$(tr_msg opt_trial_already_pending)${NC}" >&2
+        return 1
+    fi
     local _snap="$(opt_state_dir)/trial-snapshot"
     cp -a -- "$_file" "$_snap" || return 1
     chmod 600 "$_snap" || return 1
@@ -104247,10 +104432,10 @@ opt_autoupdate_status() {
         debian|ubuntu)
             [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]] \
                 && grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null ;;
-        centos)
+        centos|fedora)
             systemctl is-enabled dnf-automatic.timer >/dev/null 2>&1 ;;
         alpine)
-            [[ -f /etc/periodic/daily/abox-apk-upgrade ]] ;;
+            [[ -f "${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -104269,7 +104454,12 @@ EOF_AU
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF_AU2
             ;;
-        centos)
+        centos|fedora)
+            # Neon3: init_system_environment normalizes fedora to
+            # centos, but keep the explicit case so a release value
+            # of fedora (direct callers, future normalization
+            # changes) takes the same dnf-automatic path instead of
+            # "unsupported".
             install_optional_package dnf-automatic || return 1
             if [[ -f /etc/dnf/automatic.conf ]]; then
                 sed -i 's/^upgrade_type.*/upgrade_type = security/' /etc/dnf/automatic.conf
@@ -104279,13 +104469,42 @@ EOF_AU2
             systemctl enable --now dnf-automatic.timer >/dev/null 2>&1 || return 1
             ;;
         alpine)
-            mkdir -p /etc/periodic/daily || return 1
-            cat > /etc/periodic/daily/abox-apk-upgrade <<'EOF_APK'
+            local _periodic="${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}"
+            mkdir -p "$(dirname -- "$_periodic")" || return 1
+            cat > "$_periodic" <<'EOF_APK'
 #!/bin/sh
 # Managed by A-Box: daily security upgrade, never reboot.
 apk update >/dev/null 2>&1 && apk upgrade --available >/dev/null 2>&1
 EOF_APK
-            chmod 755 /etc/periodic/daily/abox-apk-upgrade
+            chmod 755 "$_periodic" || { rm -f -- "$_periodic"; return 1; }
+            # Neon3: /etc/periodic only runs when a cron daemon is
+            # actually running. Writing the script and claiming
+            # success with crond stopped/disabled is a silent no-op;
+            # enable+start the OpenRC cron unit (BusyBox crond by
+            # default, cronie/dcron when installed) and roll the
+            # script back when no scheduler can be verified.
+            local _cron_unit='crond'
+            if declare -F openrc_cron_service_name >/dev/null 2>&1; then
+                _cron_unit=$(openrc_cron_service_name alpine)
+            fi
+            if command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+                if ! rc-update add "$_cron_unit" default >/dev/null 2>&1 \
+                   || ! { rc-service "$_cron_unit" status >/dev/null 2>&1 \
+                          || rc-service "$_cron_unit" start >/dev/null 2>&1 9>&- 10>&-; } \
+                   || ! rc-service "$_cron_unit" status >/dev/null 2>&1; then
+                    rm -f -- "$_periodic"
+                    msg "${RED}$(tr_msg opt_autoupdate_crond_missing)${NC}" >&2
+                    return 1
+                fi
+            elif command -v pgrep >/dev/null 2>&1 \
+                 && { pgrep -x crond >/dev/null 2>&1 || pgrep -x cronie >/dev/null 2>&1 \
+                      || pgrep -x dcron >/dev/null 2>&1; }; then
+                : # a cron daemon is running without OpenRC tooling
+            else
+                rm -f -- "$_periodic"
+                msg "${RED}$(tr_msg opt_autoupdate_crond_missing)${NC}" >&2
+                return 1
+            fi
             ;;
         *) msg "${RED}$(tr_msg opt_autoupdate_unsupported)${NC}"; return 1 ;;
     esac
@@ -104295,8 +104514,8 @@ EOF_APK
 opt_autoupdate_disable() {
     case "${release:-}" in
         debian|ubuntu) rm -f /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/52a-box-no-reboot ;;
-        centos) systemctl disable --now dnf-automatic.timer >/dev/null 2>&1 || true ;;
-        alpine) rm -f /etc/periodic/daily/abox-apk-upgrade ;;
+        centos|fedora) systemctl disable --now dnf-automatic.timer >/dev/null 2>&1 || true ;;
+        alpine) rm -f -- "${ABOX_AUTOUPDATE_PERIODIC_FILE:-/etc/periodic/daily/abox-apk-upgrade}" ;;
     esac
     msg "${GREEN}$(tr_msg opt_autoupdate_off)${NC}"
 }
@@ -104681,6 +104900,12 @@ _TR_MSG['zh-tw:opt_trial_none']='尚無待確認的試用變更。'
 _TR_MSG['ru:opt_trial_none']='Изменения в версии не требуют подтверждения.'
 _TR_MSG['fa:opt_trial_none']='هیچ تغییر دادرسی در انتظار تأیید نیست.'
 _TR_MSG['ja:opt_trial_none']='確認待ちの試験的な変更はありません。'
+_TR_MSG['zh:opt_trial_already_pending']='已有一个试运行变更待确认，先确认或等它自动恢复，再开始新的试运行。'
+_TR_MSG['en:opt_trial_already_pending']='A trial change is already awaiting confirmation; confirm it or let it auto-revert before starting a new trial.'
+_TR_MSG['zh-tw:opt_trial_already_pending']='已有一個試運行變更待確認，先確認或等它自動恢復，再開始新的試運行。'
+_TR_MSG['ru:opt_trial_already_pending']='Пробное изменение уже ожидает подтверждения; подтвердите его или дождитесь автовосстановления перед новой пробой.'
+_TR_MSG['fa:opt_trial_already_pending']='یک تغییر آزمایشی در انتظار تأیید است؛ پیش از شروع آزمایشی جدید آن را تأیید کنید یا منتظر بازگشت خودکار بمانید.'
+_TR_MSG['ja:opt_trial_already_pending']='確認待ちの試行変更が既にあります。新しい試行を始める前に確認するか、自動復旧を待ってください。'
 _TR_MSG['zh:opt_trial_confirmed']='试运行变更已确认保留：%s'
 _TR_MSG['en:opt_trial_confirmed']='Trial change confirmed and kept: %s'
 _TR_MSG['zh-tw:opt_trial_confirmed']='試行變更已確認並保留：%s'
@@ -104729,6 +104954,12 @@ _TR_MSG['zh-tw:opt_autoupdate_unsupported']='此系統不支援自動安全性�
 _TR_MSG['ru:opt_autoupdate_unsupported']='В этой системе не поддерживаются автоматические обновления безопасности.'
 _TR_MSG['fa:opt_autoupdate_unsupported']='به‌روزرسانی‌های امنیتی خودکار در این سیستم پشتیبانی نمی‌شوند.'
 _TR_MSG['ja:opt_autoupdate_unsupported']='このシステムでは、セキュリティ更新プログラムの自動配信はサポートされていません。'
+_TR_MSG['zh:opt_autoupdate_crond_missing']='定时服务（crond）没在运行，自动安全更新无法生效，已取消开启。'
+_TR_MSG['en:opt_autoupdate_crond_missing']='The cron daemon (crond) is not running, so automatic security updates would never run; not enabled.'
+_TR_MSG['zh-tw:opt_autoupdate_crond_missing']='定時服務（crond）未在運行，自動安全更新無法生效，已取消開啟。'
+_TR_MSG['ru:opt_autoupdate_crond_missing']='Демон cron (crond) не работает, автоматические обновления безопасности не будут выполняться; не включено.'
+_TR_MSG['fa:opt_autoupdate_crond_missing']='سرویس زمان‌بندی (crond) در حال اجرا نیست، به‌روزرسانی امنیتی خودکار اجرا نمی‌شود؛ فعال نشد.'
+_TR_MSG['ja:opt_autoupdate_crond_missing']='cron デーモン（crond）が動作していないため、自動セキュリティ更新は実行されません。有効化しませんでした。'
 _TR_MSG['zh:opt_alert_quota_title']='流量接近限额'
 _TR_MSG['en:opt_alert_quota_title']='Traffic nearing quota'
 _TR_MSG['zh-tw:opt_alert_quota_title']='流量即將達到配額'
@@ -110918,9 +111149,21 @@ EOF_L2
       printf 'original\n' > "$_fx_dir/target.conf"; chmod 640 "$_fx_dir/target.conf"
       opt_trial_begin fixture "$_fx_dir/target.conf" 10 \
         && printf 'changed\n' > "$_fx_dir/target.conf" \
+        && ! opt_trial_begin fixture2 "$_fx_dir/target.conf" 10 2>/dev/null \
+        && [[ "$(cat "$ABOX_OPT_STATE_DIR/trial-snapshot")" == 'original' ]] \
         && opt_trial_check_now \
         && [[ "$(cat "$_fx_dir/target.conf")" == 'original' ]] \
         && [[ "$(stat -c %a "$_fx_dir/target.conf")" == '640' ]] ) || { echo 'FAIL: optbatch trial rollback'; failures=$((failures + 1)); }
+    # Neon3: hy2 config without trailing newline gains trafficStats
+    # on its own line; telegram token never rides curl argv.
+    ( _fx_dir="$tmp/optbatch-hy2cfg"; mkdir -p "$_fx_dir"
+      ABOX_OPT_STATE_DIR="$_fx_dir/state"; export ABOX_OPT_STATE_DIR
+      printf 'listen: :443' > "$_fx_dir/config.yaml"
+      hy2_stats_ensure_config "$_fx_dir/config.yaml"; [[ $? == 3 ]] \
+        && grep -q '^trafficStats:' "$_fx_dir/config.yaml" \
+        && grep -q '^listen: :443$' "$_fx_dir/config.yaml" ) || { echo 'FAIL: neon3 hy2 config newline'; failures=$((failures + 1)); }
+    grep -Fq 'bot${_tg_token}' "$source_body_file" && { echo 'FAIL: neon3 telegram token in curl argv'; failures=$((failures + 1)); }
+    grep -Eq 'flock -w [0-9]' "$source_body_file" && [[ $(grep -c 'flock -w 0 9' "$source_body_file") -ge 1 ]] && [[ $(grep -Ec 'flock -w [0-9]' "$source_body_file") == $(grep -c 'flock -w 0 9' "$source_body_file") ]] || { echo 'FAIL: neon3 flock -w call site remains'; failures=$((failures + 1)); }
     ( _fx_dir="$tmp/optbatch-notify"; mkdir -p "$_fx_dir"
       ABOX_OPT_STATE_DIR="$_fx_dir/state"; ABOX_NOTIFY_FILE="$_fx_dir/.notify.json"
       export ABOX_OPT_STATE_DIR ABOX_NOTIFY_FILE
@@ -111169,7 +111412,7 @@ main_loop() {
             # M-03: a failed re-lock must not kill the session (die used to
             # drop the first session while the second kept running); warn
             # and redraw the menu instead, the next prompt retries.
-            if ! flock -w 15 9; then
+            if ! _abox_flock_wait 15 9; then
                 msg "${YELLOW}[!] $(tr_msg main_loop_relock_failed)${NC}"
                 sleep 2
                 continue

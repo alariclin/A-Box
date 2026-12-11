@@ -1184,6 +1184,14 @@ _specip_protos() { # tcp+udp -> "tcp udp"
     esac
 }
 
+_specip_proto_re() { # transports -> regex alternation for rule comments
+    case "${1:-}" in
+        tcp) printf '%s' 'tcp' ;;
+        udp) printf '%s' 'udp' ;;
+        *) printf '%s' '(tcp|udp)' ;;
+    esac
+}
+
 _specip_is_ss_port() { # $1=port: SS-2022 .env sync applies
     [[ -n "${SS_PORT:-}" && "${1:-}" == "$SS_PORT" ]]
 }
@@ -1297,14 +1305,14 @@ _specip_remove_ip() { # $1=port $2=transports $3=ip/cidr
 }
 
 _specip_enable() { # $1=port $2=transports
-    local _port="$1" _protos proto check_rc=0 _wl_count=0 _out=''
-    _protos=$(_specip_protos "$2")
+    local _port="$1" _protos _pre proto check_rc=0 _wl_count=0 _out=''
+    _protos=$(_specip_protos "$2"); _pre=$(_specip_proto_re "$2")
     ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
     _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || die "$(tr_msg pi_ss_fw_check)"
-    _wl_count=$(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-(tcp|udp)-WL\"?([[:space:]]|$)" || true)
+    _wl_count=$(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-WL\"?([[:space:]]|$)" || true)
     if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
         _out=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || die "$(tr_msg pi_ss_fw_check)"
-        _wl_count=$(( _wl_count + $(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-(tcp|udp)-WL6\"?([[:space:]]|$)" || true) ))
+        _wl_count=$(( _wl_count + $(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-WL6\"?([[:space:]]|$)" || true) ))
     fi
     if (( _wl_count == 0 )); then
         msg "${YELLOW}[!] $(tr_msg specip_empty_warn)${NC}"
@@ -1372,23 +1380,24 @@ _specip_open_all() { # $1=port $2=transports
     _specip_trial_confirm_or_rollback "$_port" || true
 }
 
-_specip_show_current() { # $1=port
-    local _port="$1" _out=''
+_specip_show_current() { # $1=port $2=transports
+    local _port="$1" _pre _out=''
+    _pre=$(_specip_proto_re "${2:-}")
     msg "$(tr_msg specip_current_list)"
     _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || _out=''
-    printf '%s\n' "$_out" | awk -v port="$_port" '
-        $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL\"?([ \t]|$)") {
+    printf '%s\n' "$_out" | awk -v port="$_port" -v pre="$_pre" '
+        $0 ~ ("-m comment --comment \"?A-Box-" port "-" pre "-WL\"?([ \t]|$)") {
             for (i = 1; i < NF; i++) if ($i == "-s") print "  " $(i+1)
         }' | sort -u
     if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
         _out=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || _out=''
-        printf '%s\n' "$_out" | awk -v port="$_port" '
-            $0 ~ ("-m comment --comment \"?A-Box-" port "-(tcp|udp)-WL6\"?([ \t]|$)") {
+        printf '%s\n' "$_out" | awk -v port="$_port" -v pre="$_pre" '
+            $0 ~ ("-m comment --comment \"?A-Box-" port "-" pre "-WL6\"?([ \t]|$)") {
                 for (i = 1; i < NF; i++) if ($i == "-s") print "  " $(i+1)
             }' | sort -u
     fi
     _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || _out=''
-    if printf '%s\n' "$_out" | grep -qE -- "-m comment --comment \"?A-Box-${_port}-(tcp|udp)-DROP\"?([[:space:]]|$)"; then
+    if printf '%s\n' "$_out" | grep -qE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-DROP\"?([[:space:]]|$)"; then
         msg "${GREEN}$(tr_msg specip_state_on)${NC}"
     else
         msg "${YELLOW}$(tr_msg specip_state_off)${NC}"
@@ -1454,7 +1463,7 @@ manage_specified_ip() {
     if (( _shared == 1 )); then
         msg "${YELLOW}$(tr_msg specip_shared_port_warn)${NC}"
     fi
-    _specip_show_current "$_port"
+    _specip_show_current "$_port" "$_trans"
     local _ssh_ip=''
     _ssh_ip=$(specip_ssh_source_ip)
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"

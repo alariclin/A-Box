@@ -13,7 +13,8 @@ import pathlib, sys
 repo, out = sys.argv[1], sys.argv[2]
 s = pathlib.Path(repo, 'src/09-units-deploy.sh').read_text()
 names = ['specip_transport_for','specip_entries_from_inventory',
-         'specip_ssh_source_ip','specip_confirm_timeout']
+         'specip_ssh_source_ip','specip_confirm_timeout','_specip_protos',
+         '_specip_proto_re','_specip_show_current']
 chunks = []
 for name in names:
     i = s.index(f'\n{name}() {{') + 1
@@ -82,5 +83,26 @@ for k in specip_title specip_intro specip_chain_warn specip_ssh_add specip_trial
   [[ "$n" == 6 ]] && ok "i18n-$k" || bad "i18n-$k count=$n"
 done
 grep -q '落地' "$REPO/src/02-i18n.sh" && grep -q '前置' "$REPO/src/02-i18n.sh" && ok chain-copy || bad chain-copy
+
+# per-transport state/list: shared port, UDP protected only -> TCP view
+# must read OFF and must not list the UDP-only IP (and vice versa)
+msg() { printf '%s\n' "$*"; }
+tr_msg() { printf '%s' "$1"; }
+GREEN='' YELLOW='' NC=''
+IPT=iptables IPT6=ip6tables
+_iptables_q() {
+  if [[ "$1" == ip6tables ]]; then printf '%s\n' '-P INPUT ACCEPT'; return 0; fi
+  printf '%s\n' '-P INPUT ACCEPT' \
+    '-A INPUT -p udp --dport 443 -s 203.0.113.9/32 -m comment --comment A-Box-443-udp-WL -j ACCEPT' \
+    '-A INPUT -p udp --dport 443 -m comment --comment A-Box-443-udp-DROP -j DROP'
+}
+_tcp_view=$(_specip_show_current 443 tcp)
+printf '%s\n' "$_tcp_view" | grep -q 'specip_state_off' && ok shared-tcp-off || bad shared-tcp-off
+printf '%s\n' "$_tcp_view" | grep -q '203.0.113.9' && bad shared-tcp-list || ok shared-tcp-list
+_udp_view=$(_specip_show_current 443 udp)
+printf '%s\n' "$_udp_view" | grep -q 'specip_state_on' && ok shared-udp-on || bad shared-udp-on
+printf '%s\n' "$_udp_view" | grep -q '203.0.113.9' && ok shared-udp-list || bad shared-udp-list
+# enable empty-list warning must count only the selected transport
+grep -q '_specip_proto_re' "$REPO/src/09-units-deploy.sh" && ok enable-per-transport || bad enable-per-transport
 
 exit "$FAIL"

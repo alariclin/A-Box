@@ -94364,116 +94364,110 @@ vps_benchmark_menu() {
         en)
             msg "${BOLD}${GREEN}Toolbox${NC}"
             msg "${CYAN}[ Test & Diagnostics ]                    [ System Tuning ]${NC}"
-            msg " ${CYAN}1.${NC}  A-Check IP reputation check           ${CYAN}5.${NC}  WARP & split-routing"
-            msg " ${CYAN}2.${NC}  System benchmark & download speed     ${CYAN}6.${NC}  Swap / zram swap"
-            msg " ${CYAN}3.${NC}  IP quality / streaming / route test   ${CYAN}7.${NC}  VPS one-click optimization"
-            msg " ${CYAN}4.${NC}  Export redacted diagnostics           ${CYAN}8.${NC}  IP / DNS / timezone / download-source"
+            msg " ${CYAN}1.${NC}  A-Check IP reputation check            ${CYAN}5.${NC}  WARP & split-routing"
+            msg " ${CYAN}2.${NC}  System benchmark & download speed      ${CYAN}6.${NC}  Swap / zram swap"
+            msg " ${CYAN}3.${NC}  IP quality / streaming / route test    ${CYAN}7.${NC}  VPS one-click optimization"
+            msg " ${CYAN}4.${NC}  Export redacted diagnostics            ${CYAN}8.${NC}  IP / DNS / timezone / download-source"
             msg ""
             msg "${CYAN}[ SNI Optimization ]                      [ Config Management ]${NC}"
-            msg " ${CYAN}9.${NC}  Local SNI selection                  ${CYAN}13.${NC}  Backup / restore configuration"
-            msg "${CYAN}10.${NC}  Mini-host SNI selection              ${CYAN}14.${NC}  Multi-user / subscription link export"
-            msg "${CYAN}11.${NC}  SNI selection records                ${CYAN}15.${NC}  Wallos install / update / backup"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
+            msg " ${CYAN}9.${NC}  Local SNI selection                    ${CYAN}13.${NC}  Backup / restore configuration"
+            msg "${CYAN}10.${NC}  Mini-host SNI selection                ${CYAN}14.${NC}  Multi-user / subscription link export"
+            msg "${CYAN}11.${NC}  SNI selection records                  ${CYAN}15.${NC}  Wallos install / update / backup"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
             msg ""
-            msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                       ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  Back"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
             msg "${CYAN}[ Тесты и диагностика ]                   [ Оптимизация системы ]${NC}"
-            msg " ${CYAN}1.${NC}  A-Check: проверка IP                  ${CYAN}5.${NC}  WARP и разделение трафика"
-            msg " ${CYAN}2.${NC}  Тест системы и скорости               ${CYAN}6.${NC}  Swap / zram"
-            msg " ${CYAN}3.${NC}  Качество IP / стриминг / маршрут      ${CYAN}7.${NC}  Оптимизация VPS"
-            msg " ${CYAN}4.${NC}  Экспорт обезличенной диагностики      ${CYAN}8.${NC}  IP / DNS / часовой пояс / источники"
+            msg " ${CYAN}1.${NC}  A-Check: проверка IP                   ${CYAN}5.${NC}  WARP и разделение трафика"
+            msg " ${CYAN}2.${NC}  Тест системы и скорости                ${CYAN}6.${NC}  Swap / zram"
+            msg " ${CYAN}3.${NC}  Качество IP / стриминг / маршрут       ${CYAN}7.${NC}  Оптимизация VPS"
+            msg " ${CYAN}4.${NC}  Экспорт обезличенной диагностики       ${CYAN}8.${NC}  IP / DNS / часовой пояс / источники"
             msg ""
             msg "${CYAN}[ Подбор SNI ]                            [ Управление конфигурацией ]${NC}"
-            msg " ${CYAN}9.${NC}  Подбор SNI                           ${CYAN}13.${NC}  Бэкап / восстановление"
-            msg "${CYAN}10.${NC}  Подбор SNI (мини-хост)               ${CYAN}14.${NC}  Пользователи / экспорт подписки"
-            msg "${CYAN}11.${NC}  Записи подбора SNI                   ${CYAN}15.${NC}  Wallos: установка / обновление / резервная копия"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Доступ только с указанных IP"
+            msg " ${CYAN}9.${NC}  Подбор SNI                             ${CYAN}13.${NC}  Бэкап / восстановление"
+            msg "${CYAN}10.${NC}  Подбор SNI (мини-хост)                 ${CYAN}14.${NC}  Пользователи / экспорт подписки"
+            msg "${CYAN}11.${NC}  Записи подбора SNI                     ${CYAN}15.${NC}  Wallos: установка / обновление / резервная копия"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Доступ только с указанных IP"
             msg ""
-            msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  Назад"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
             msg "${CYAN}[ تست و عیب‌یابی ]                        [ بهینه‌سازی سیستم ]${NC}"
-            msg " ${CYAN}1.${NC}  بررسی IP با A-Check                   ${CYAN}5.${NC}  مدیریت WARP و تفکیک ترافیک"
-            msg " ${CYAN}2.${NC}  تست سیستم و سرعت دانلود               ${CYAN}6.${NC}  Swap / zram"
-            msg " ${CYAN}3.${NC}  کیفیت IP / استریم / مسیر              ${CYAN}7.${NC}  بهینه‌سازی تک‌کلیکی VPS"
-            msg " ${CYAN}4.${NC}  خروجی تشخیص عیب‌یابی پالایش‌شده       ${CYAN}8.${NC}  تنظیمات IP / DNS / منطقه زمانی / منبع"
+            msg " ${CYAN}1.${NC}  بررسی IP با A-Check                    ${CYAN}5.${NC}  مدیریت WARP و تفکیک ترافیک"
+            msg " ${CYAN}2.${NC}  تست سیستم و سرعت دانلود                ${CYAN}6.${NC}  Swap / zram"
+            msg " ${CYAN}3.${NC}  کیفیت IP / استریم / مسیر               ${CYAN}7.${NC}  بهینه‌سازی تک‌کلیکی VPS"
+            msg " ${CYAN}4.${NC}  خروجی تشخیص عیب‌یابی پالایش‌شده        ${CYAN}8.${NC}  تنظیمات IP / DNS / منطقه زمانی / منبع"
             msg ""
             msg "${CYAN}[ بهینه‌سازی SNI ]                        [ مدیریت پیکربندی ]${NC}"
-            msg " ${CYAN}9.${NC}  بهینه‌سازی SNI محلی                  ${CYAN}13.${NC}  پشتیبان‌گیری / بازیابی"
-            msg "${CYAN}10.${NC}  بهینه‌سازی SNI مینی‌هاست             ${CYAN}14.${NC}  کاربران / خروجی لینک اشتراک"
-            msg "${CYAN}11.${NC}  سوابق بهینه‌سازی SNI                 ${CYAN}15.${NC}  نصب / به‌روزرسانی / پشتیبان‌گیری Wallos"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
+            msg " ${CYAN}9.${NC}  بهینه‌سازی SNI محلی                    ${CYAN}13.${NC}  پشتیبان‌گیری / بازیابی"
+            msg "${CYAN}10.${NC}  بهینه‌سازی SNI مینی‌هاست               ${CYAN}14.${NC}  کاربران / خروجی لینک اشتراک"
+            msg "${CYAN}11.${NC}  سوابق بهینه‌سازی SNI                   ${CYAN}15.${NC}  نصب / به‌روزرسانی / پشتیبان‌گیری Wallos"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                          ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
             msg ""
-            msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                         ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
             msg "${CYAN}[ 測試診斷 ]                              [ 系統優化 ]${NC}"
-            msg " ${CYAN}1.${NC}  A-Check IP 純淨度檢測                 ${CYAN}5.${NC}  WARP 與分流管理"
-            msg " ${CYAN}2.${NC}  系統性能與下載測速                    ${CYAN}6.${NC}  Swap / zram 交換"
-            msg " ${CYAN}3.${NC}  IP 質量/流媒體解鎖/回程測試           ${CYAN}7.${NC}  VPS 一鍵優化"
-            msg " ${CYAN}4.${NC}  導出脫敏診斷包                        ${CYAN}8.${NC}  IP / DNS / 時區 / 下載源設置"
+            msg " ${CYAN}1.${NC}  A-Check IP 純淨度檢測                  ${CYAN}5.${NC}  WARP 與分流管理"
+            msg " ${CYAN}2.${NC}  系統性能與下載測速                     ${CYAN}6.${NC}  Swap / zram 交換"
+            msg " ${CYAN}3.${NC}  IP 質量/流媒體解鎖/回程測試            ${CYAN}7.${NC}  VPS 一鍵優化"
+            msg " ${CYAN}4.${NC}  導出脫敏診斷包                         ${CYAN}8.${NC}  IP / DNS / 時區 / 下載源設置"
             msg ""
             msg "${CYAN}[ SNI 優選 ]                              [ 配置管理 ]${NC}"
-            msg " ${CYAN}9.${NC}  本地 SNI 優選                        ${CYAN}13.${NC}  配置備份 / 恢復"
-            msg "${CYAN}10.${NC}  微型主機 SNI 優選                    ${CYAN}14.${NC}  多用戶 / 訂閱連結導出"
-            msg "${CYAN}11.${NC}  SNI 優選記錄                         ${CYAN}15.${NC}  Wallos 安裝 / 升級 / 備份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
+            msg " ${CYAN}9.${NC}  本地 SNI 優選                          ${CYAN}13.${NC}  配置備份 / 恢復"
+            msg "${CYAN}10.${NC}  微型主機 SNI 優選                      ${CYAN}14.${NC}  多用戶 / 訂閱連結導出"
+            msg "${CYAN}11.${NC}  SNI 優選記錄                           ${CYAN}15.${NC}  Wallos 安裝 / 升級 / 備份"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
             msg ""
-            msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                    ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
             msg "${CYAN}[ テストと診断 ]                          [ システム最適化 ]${NC}"
-            msg " ${CYAN}1.${NC}  A-Check IP 品質チェック               ${CYAN}5.${NC}  WARP と振り分け管理"
-            msg " ${CYAN}2.${NC}  システムベンチマークと速度測定        ${CYAN}6.${NC}  Swap / zram スワップ"
-            msg " ${CYAN}3.${NC}  IP品質/ストリーミング/ルートテスト    ${CYAN}7.${NC}  VPS ワンクリック最適化"
-            msg " ${CYAN}4.${NC}  匿名化診断パッケージのエクスポート    ${CYAN}8.${NC}  IP / DNS / タイムゾーン / ダウンロードソース設定"
+            msg " ${CYAN}1.${NC}  A-Check IP 品質チェック                ${CYAN}5.${NC}  WARP と振り分け管理"
+            msg " ${CYAN}2.${NC}  システムベンチマークと速度測定         ${CYAN}6.${NC}  Swap / zram スワップ"
+            msg " ${CYAN}3.${NC}  IP品質/ストリーミング/ルートテスト     ${CYAN}7.${NC}  VPS ワンクリック最適化"
+            msg " ${CYAN}4.${NC}  匿名化診断パッケージのエクスポート     ${CYAN}8.${NC}  IP / DNS / タイムゾーン / ダウンロードソース設定"
             msg ""
             msg "${CYAN}[ SNI 最適化 ]                            [ 構成管理 ]${NC}"
-            msg " ${CYAN}9.${NC}  ローカル SNI 最適化                  ${CYAN}13.${NC}  設定のバックアップ/復元"
-            msg "${CYAN}10.${NC}  ミニホスト SNI 最適化                ${CYAN}14.${NC}  複数ユーザー / サブスクリプション出力"
-            msg "${CYAN}11.${NC}  SNI 最適化記録                       ${CYAN}15.${NC}  Wallos インストール/更新/バックアップ"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
+            msg " ${CYAN}9.${NC}  ローカル SNI 最適化                    ${CYAN}13.${NC}  設定のバックアップ/復元"
+            msg "${CYAN}10.${NC}  ミニホスト SNI 最適化                  ${CYAN}14.${NC}  複数ユーザー / サブスクリプション出力"
+            msg "${CYAN}11.${NC}  SNI 最適化記録                         ${CYAN}15.${NC}  Wallos インストール/更新/バックアップ"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
             msg ""
-            msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)            ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
             msg "${CYAN}[ 测试诊断 ]                              [ 系统优化 ]${NC}"
-            msg " ${CYAN}1.${NC}  A-Check IP 纯净度检测                 ${CYAN}5.${NC}  WARP 与分流管理"
-            msg " ${CYAN}2.${NC}  系统性能与下载测速                    ${CYAN}6.${NC}  Swap / zram 交换"
-            msg " ${CYAN}3.${NC}  IP 质量/流媒体解锁/回程测试           ${CYAN}7.${NC}  VPS 一键优化"
-            msg " ${CYAN}4.${NC}  导出脱敏诊断包                        ${CYAN}8.${NC}  IP / DNS / 时区 / 下载源设置"
+            msg " ${CYAN}1.${NC}  A-Check IP 纯净度检测                  ${CYAN}5.${NC}  WARP 与分流管理"
+            msg " ${CYAN}2.${NC}  系统性能与下载测速                     ${CYAN}6.${NC}  Swap / zram 交换"
+            msg " ${CYAN}3.${NC}  IP 质量/流媒体解锁/回程测试            ${CYAN}7.${NC}  VPS 一键优化"
+            msg " ${CYAN}4.${NC}  导出脱敏诊断包                         ${CYAN}8.${NC}  IP / DNS / 时区 / 下载源设置"
             msg ""
             msg "${CYAN}[ SNI 优选 ]                              [ 配置管理 ]${NC}"
-            msg " ${CYAN}9.${NC}  本地 SNI 优选                        ${CYAN}13.${NC}  配置备份 / 恢复"
-            msg "${CYAN}10.${NC}  微型主机 SNI 优选                    ${CYAN}14.${NC}  多用户 / 订阅链接导出"
-            msg "${CYAN}11.${NC}  SNI 优选记录                         ${CYAN}15.${NC}  Wallos 安装 / 升级 / 备份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
+            msg " ${CYAN}9.${NC}  本地 SNI 优选                          ${CYAN}13.${NC}  配置备份 / 恢复"
+            msg "${CYAN}10.${NC}  微型主机 SNI 优选                      ${CYAN}14.${NC}  多用户 / 订阅链接导出"
+            msg "${CYAN}11.${NC}  SNI 优选记录                           ${CYAN}15.${NC}  Wallos 安装 / 升级 / 备份"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
             msg ""
-            msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
-            msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)"
-            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                          ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
+            msg " ${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local bench_choice select_prompt
@@ -102421,7 +102415,7 @@ cn_block_status() {
 cn_block_menu() {
     while true; do
         clear
-        msg "${BOLD}${GREEN}$(tr_msg cn_block_title)${NC}"
+        msg "${BOLD}${GREEN}$(tr_msg cn_block_title)（$(tr_msg cn_block_subtitle)）${NC}"
         msg "${CYAN}────────────────────────────────────────────────────────────────────────────────${NC}"
         cn_block_status
         msg "$(tr_msg cn_block_explain)"
@@ -103408,6 +103402,12 @@ _TR_MSG['ru:cn_block_title']='Блокировка доменов и IP мате
 _TR_MSG['fa:cn_block_title']='مسدود کردن دامنه‌ها و IPهای سرزمین اصلی'
 _TR_MSG['zh-tw:cn_block_title']='屏蔽大陸域名與 IP'
 _TR_MSG['ja:cn_block_title']='本土ドメインとIPをブロック'
+_TR_MSG['zh:cn_block_subtitle']='屏蔽偷偷向大陆服务器上报信息的域名与IP'
+_TR_MSG['en:cn_block_subtitle']='Block domains and IPs that secretly report information to mainland servers'
+_TR_MSG['ru:cn_block_subtitle']='Блокировка доменов и IP, тайно передающих информацию на серверы материка'
+_TR_MSG['fa:cn_block_subtitle']='مسدود کردن دامنه‌ها و IPهایی که مخفیانه اطلاعات را به سرورهای سرزمین اصلی گزارش می‌کنند'
+_TR_MSG['zh-tw:cn_block_subtitle']='屏蔽偷偷向大陸伺服器上報資訊的域名與IP'
+_TR_MSG['ja:cn_block_subtitle']='大陸のサーバーに密かに情報を送信しているドメインとIPをブロック'
 _TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[y/n] （直接回车=否）: '
 _TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [y/n] (Enter = No): '
 _TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [y/n] (Enter = нет): '
@@ -103558,12 +103558,12 @@ _TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова об
 _TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
 _TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
 _TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
-_TR_MSG['zh:cn_block_explain']='脚本能装的全部协议都生效（Xray、sing-box、Hysteria 2、Shadowsocks-2022 等），白名单放行测速、推送、系统更新等必需域名。作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 198 个必要域名（必需 60 + 建议 138），可选包另计已放行，不受影响。默认关闭，关掉后配置原样恢复。'
-_TR_MSG['en:cn_block_explain']='Applies to every protocol this script can install (Xray, sing-box, Hysteria 2, Shadowsocks-2022, etc.); the whitelist lets through essential domains for connectivity checks, push and system updates. What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 198 essential domains (60 essential + 138 suggested: connectivity checks, push, system updates, certificate validation) are let through in the full tier and keep working. Off by default; turning it off restores your configs exactly.'
-_TR_MSG['ru:cn_block_explain']='Действует для всех протоколов, которые умеет устанавливать скрипт (Xray, sing-box, Hysteria 2, Shadowsocks-2022 и др.); белый список пропускает необходимые домены проверки подключения, push и обновлений системы. Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена этого: веб-сайты и приложения на материке не будут открываться через этот узел. 198 важных доменов (60 обязательных + 138 рекомендуемых: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются в полном тарифном плане и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
-_TR_MSG['fa:cn_block_explain']='برای همه پروتکل‌هایی که این اسکریپت می‌تواند نصب کند اعمال می‌شود (Xray، sing-box، Hysteria 2، Shadowsocks-2022 و غیره)؛ لیست سفید دامنه‌های ضروری بررسی اتصال، پوش و به‌روزرسانی سیستم را مجاز می‌کند. کار آن چیست: وقتی یک برنامه روی تلفن یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (مکان، دستگاه، استفاده) را به یک سرور در سرزمین اصلی گزارش می‌دهد، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۱۹۸ دامنه ضروری (۶۰ ضروری + ۱۳۸ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) در لایه کامل مجاز هستند و به کار خود ادامه می‌دهند. به‌طور پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازمی‌گرداند.'
-_TR_MSG['zh-tw:cn_block_explain']='腳本能裝的全部協議都生效（Xray、sing-box、Hysteria 2、Shadowsocks-2022 等），白名單放行測速、推送、系統更新等必需域名。作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 198 個必要域名（必需 60 + 建議 138），可選包另計已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
-_TR_MSG['ja:cn_block_explain']='このスクリプトでインストールできる全プロトコル（Xray、sing-box、Hysteria 2、Shadowsocks-2022など）に適用され、ホワイトリストで接続確認・プッシュ・システム更新などの必須ドメインを通過させます。機能：スマートフォンやパソコン上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、フルティアでは198の必須ドメイン（必須60＋推奨138：接続確認、プッシュ通知、システムアップデート、証明書検証）が通過を許可され、引き続き正常に動作します。デフォルトではオフになっています。オフにすると、設定が正確に復元されます。'
+_TR_MSG['zh:cn_block_explain']='白名单放行测速、推送、系统更新等必需域名。代价：大陆网站和 App 通过这个节点会打不开。必要域名已放行，不受影响。默认关闭，开启后屏蔽大陆生效。'
+_TR_MSG['en:cn_block_explain']='The whitelist lets through essential domains for speed tests, push notifications and system updates. Cost: mainland websites and apps will not open through this node. Essential domains are let through and unaffected. Off by default; once enabled, mainland blocking takes effect.'
+_TR_MSG['ru:cn_block_explain']='Белый список пропускает необходимые домены для проверки скорости, push-уведомлений и обновлений системы. Цена: сайты и приложения материка не будут открываться через этот узел. Необходимые домены пропущены и не затронуты. По умолчанию выключено; после включения блокировка материка вступает в силу.'
+_TR_MSG['fa:cn_block_explain']='لیست سفید دامنه‌های ضروری تست سرعت، اعلان‌های پوش و به‌روزرسانی سیستم را مجاز می‌کند. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نمی‌شوند. دامنه‌های ضروری مجاز شده‌اند و تحت تأثیر قرار نمی‌گیرند. به‌طور پیش‌فرض خاموش است؛ پس از فعال‌سازی، مسدودسازی سرزمین اصلی اعمال می‌شود.'
+_TR_MSG['zh-tw:cn_block_explain']='白名單放行測速、推送、系統更新等必需域名。代價：大陸網站和 App 透過這個節點會打不開。必要域名已放行，不受影響。預設關閉，開啟後屏蔽大陸生效。'
+_TR_MSG['ja:cn_block_explain']='ホワイトリストで速度測定、プッシュ通知、システム更新などに必要なドメインを通過させます。代償：このノード経由では本土のウェブサイトやアプリは開けません。必要なドメインは通過許可済みで影響を受けません。既定でオフ、有効化すると本土ブロックが効きます。'
 _TR_MSG['zh:routing_editor_explain']='把某类网站指定走哪条路：直连、WARP、落地机，或直接拦掉。预设只动自己加的规则，你手加的不会被清掉；保存前能预览冲突和没覆盖到的协议。'
 _TR_MSG['en:routing_editor_explain']='Send a kind of website down a chosen path: direct, WARP, a landing server, or block it outright. Presets only touch the rules they added; rules you added by hand are never wiped. Before saving you can preview conflicts and which protocols are not covered.'
 _TR_MSG['ru:routing_editor_explain']='Укажите, каким путем должны проходить запросы к определенному типу сайтов: прямое соединение, WARP, промежуточный сервер или полный блокировка. По умолчанию применяются только добавленные вами правила, а добавленные вручную не будут удалены; перед сохранением можно просмотреть конфликты и протоколы, на которые не распространяются правила.'

@@ -1005,16 +1005,18 @@ PY_TRAFFIC_DASH
 }
 
 remove_ss_source_whitelist_rules() {
+    # $1 = port (default $SS_PORT), $2 = transports (default "tcp udp").
     local failed=0 cmd proto line rule ipt_out
     local -a argv=()
-    [[ -n "${SS_PORT:-}" ]] || return 0
+    local _port="${1:-${SS_PORT:-}}" _protos="${2:-tcp udp}"
+    [[ -n "$_port" ]] || return 0
     for cmd in "$IPT" "$IPT6"; do
         command -v "$cmd" >/dev/null 2>&1 || continue
         _iptables_q "$cmd" -S INPUT >/dev/null 2>&1 || { failed=1; continue; }
-        for proto in tcp udp; do
+        for proto in $_protos; do
             while :; do
                 ipt_out=$(_iptables_q "$cmd" -S INPUT 2>/dev/null) || { failed=1; break; }
-                line=$(awk -v p="$proto" -v port="$SS_PORT" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("-m comment --comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
+                line=$(awk -v p="$proto" -v port="$_port" '$0 ~ "^-A INPUT " && $0 ~ ("-p " p) && $0 ~ ("--dport " port) && $0 ~ ("-m comment --comment \"?A-Box-" port "-" p "-WL6?(:A-Box-tmp-[0-9]+-[0-9]+)?\"?($|[ \t\r])") {print; exit}' <<< "$ipt_out") || { failed=1; break; }
                 [[ -n "$line" ]] || break
                 line=${line//\"/}
                 rule="${line#-A INPUT }"
@@ -1080,184 +1082,447 @@ sync_ss_whitelist_ip_to_env() {
     SS_WHITELIST_IP=$(printf '%s' "$ips" | tr -s ' ' | sed 's/^ *//;s/ *$//')
     write_env || return 1
 }
-manage_ss_whitelist() {
-    local check_rc=0
+# ================= 指定 IP 连接 (specified-IP access) =================
+# Generalized from the old SS-2022-only source whitelist (toolbox 16):
+# pick any deployed inbound port (VLESS / Hysteria 2 / TUIC / AnyTLS /
+# ShadowTLS / Snell / Shadowsocks / SOCKS5 / Trojan / ... from
+# protocol_inventory, i.e. the live core configs), then only the listed
+# source IPs/CIDRs may connect to that port+transport; every other
+# source is DROPped. Ports not selected are untouched. This is NOT the
+# mainland domain/IP block (toolbox 19 / cn_block_menu): that filters
+# where traffic may go, this filters who may connect in.
+# Backend: native iptables/ip6tables only, persisted by
+# save_firewall_rules (iptables.v4/v6 + restore service). UFW,
+# firewalld and native nftables rulesets are refused before any
+# mutation: writing iptables rules under them would double-persist or
+# fight their rule ordering, so the refusal is explicit, never silent.
+# Rule comments keep the existing A-Box-<port>-<proto>-WL/WL6/DROP/DROP6
+# scheme, so snapshot/rollback/reorder machinery is shared with SS-2022.
+# Anti-lockout: the current SSH source can be added in one pick (and is
+# the default for an empty add-IP input), chained deployments are
+# warned to list the frontend node's IP, and every mutation is a trial:
+# it must be confirmed within the timeout or this change is rolled
+# back to the pre-change snapshot.
+
+# Transport for one inventory row; empty = not a public inbound
+# (internal api, ShadowTLS inner detour, Argo loopback WS inbounds).
+specip_transport_for() { # $1=core $2=tag $3=protocol/type
+    local _core="${1:-}" _tag="${2:-}" _proto="${3:-}"
+    case "$_tag" in
+        api|shadowtls-ss|shadowtls-ss-*|vmess-ws-in|vless-ws-in|*-ws-in) return 0 ;;
+    esac
+    case "$_proto" in
+        hysteria2|hy2|tuic|quic) printf '%s' 'udp' ;;
+        shadowsocks|ss|socks|mixed|snell) printf '%s' 'tcp+udp' ;;
+        vless|vmess|trojan|anytls|shadowtls) printf '%s' 'tcp' ;;
+        *) return 0 ;;
+    esac
+}
+
+# stdin: protocol_inventory TSV (core tag protocol port).
+# stdout: core tag protocol port transports, one row per valid port
+# (multi-port inbounds split; invalid/empty ports dropped; a shared
+# port with different transports stays as separate rows).
+specip_entries_from_inventory() {
+    local _core _tag _proto _ports _port _trans _old_ifs
+    while IFS=$'\t' read -r _core _tag _proto _ports || [[ -n "${_core:-}" ]]; do
+        [[ -n "${_core:-}" && -n "${_tag:-}" && -n "${_ports:-}" ]] || continue
+        _trans=$(specip_transport_for "$_core" "$_tag" "$_proto")
+        [[ -n "$_trans" ]] || continue
+        _old_ifs="$IFS"; IFS=','
+        # shellcheck disable=SC2206
+        local -a _plist=( $_ports )
+        IFS="$_old_ifs"
+        for _port in "${_plist[@]}"; do
+            _port="${_port//[[:space:]]/}"
+            [[ "$_port" =~ ^[0-9]+$ ]] || continue
+            (( 10#$_port >= 1 && 10#$_port <= 65535 )) || continue
+            printf '%s\t%s\t%s\t%s\t%s\n' "$_core" "$_tag" "$_proto" "$((10#$_port))" "$_trans"
+        done
+    done
+}
+
+# Current SSH client IP from SSH_CONNECTION (first field), validated;
+# empty when not an SSH session or the value is not a plain IP.
+specip_ssh_source_ip() {
+    local _ip=''
+    _ip=$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $1}')
+    [[ -n "$_ip" ]] || return 0
+    if [[ "$_ip" == *:* ]]; then
+        # Plain IPv6 literal only (no zone id, no CIDR).
+        [[ "$_ip" =~ ^[0-9A-Fa-f:]+$ && "$_ip" == *::* || "$_ip" =~ ^([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}$ ]] || return 0
+        printf '%s' "$_ip"
+    else
+        [[ "$_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 0
+        local _o _old_ifs="$IFS"; IFS='.'
+        # shellcheck disable=SC2206
+        local -a _oct=( $_ip )
+        IFS="$_old_ifs"
+        for _o in "${_oct[@]}"; do
+            [[ "$_o" == 0 || "$_o" != 0* ]] || return 0
+            (( 10#$_o <= 255 )) || return 0
+        done
+        printf '%s' "$_ip"
+    fi
+}
+
+# Trial-confirm timeout seconds: default 60, accepted range 5-300.
+specip_confirm_timeout() { # $1 = requested (may be empty/invalid)
+    local _t="${1:-}"
+    if [[ "$_t" =~ ^[0-9]+$ ]] && (( 10#$_t >= 5 && 10#$_t <= 300 )); then
+        printf '%s' "$((10#$_t))"
+    else
+        printf '%s' '60'
+    fi
+}
+
+_specip_protos() { # tcp+udp -> "tcp udp"
+    case "${1:-}" in
+        tcp) printf '%s' 'tcp' ;;
+        udp) printf '%s' 'udp' ;;
+        *) printf '%s' 'tcp udp' ;;
+    esac
+}
+
+_specip_proto_re() { # transports -> regex alternation for rule comments
+    case "${1:-}" in
+        tcp) printf '%s' 'tcp' ;;
+        udp) printf '%s' 'udp' ;;
+        *) printf '%s' '(tcp|udp)' ;;
+    esac
+}
+
+_specip_is_ss_port() { # $1=port: SS-2022 .env sync applies
+    [[ -n "${SS_PORT:-}" && "${1:-}" == "$SS_PORT" ]]
+}
+
+# After a persisted mutation: keep it only on explicit confirmation
+# within the timeout; anything else (timeout, EOF, other input) rolls
+# this change back to the snapshot taken before it.
+_specip_trial_confirm_or_rollback() { # $1=port
+    local _port="$1" _timeout _ans='' _rc=0
+    _timeout=$(specip_confirm_timeout "${ABOX_SPECIP_CONFIRM_TIMEOUT:-}")
+    msg "${YELLOW}$(tprintf specip_trial_prompt "$_timeout")${NC}"
+    if read -r -t "$_timeout" -p "$(tr_msg specip_trial_input)" _ans; then _rc=0; else _rc=$?; fi
+    _ans=$(normalize_fa_ar_digits "${_ans:-}")
+    case "$_ans" in
+        y|Y|yes|YES|Yes)
+            msg "${GREEN}$(tr_msg specip_trial_kept)${NC}"
+            return 0
+            ;;
+    esac
+    if _ss_wl_rollback_to_snapshot && save_firewall_rules; then
+        if _specip_is_ss_port "$_port"; then
+            sync_ss_whitelist_ip_to_env || msg "${YELLOW}[!] $(tr_msg mw_env_sync)${NC}"
+        fi
+        msg "${YELLOW}$(tr_msg specip_trial_rolled_back)${NC}"
+    else
+        msg "${RED}[!] $(tr_msg specip_trial_rollback_fail)${NC}"
+    fi
+    return 1
+}
+
+_specip_persist_or_die() { # $1=port
+    save_firewall_rules || { if _ss_wl_rollback_to_snapshot; then die "$(tr_msg pi_fw_persist_rb)"; else die "$(tr_msg pi_fw_persist_norb)"; fi; }
+    if _specip_is_ss_port "$1"; then
+        sync_ss_whitelist_ip_to_env || { if _ss_wl_rollback_to_snapshot && save_firewall_rules; then die "$(tr_msg mw_env_sync)"; else die "$(tr_msg mw_env_sync_norb)"; fi; }
+    fi
+}
+
+_specip_add_ip() { # $1=port $2=transports $3=ip/cidr ; snapshot taken by caller
+    local _port="$1" _protos _ip="$3" proto check_rc=0
+    _protos=$(_specip_protos "$2")
+    _ss_wl_snapshot_rules "$_port" || die "$(tr_msg pi_ss_snapshot)"
+    if [[ "$_ip" == *:* ]]; then
+        valid_ipv6_cidr "$_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv6_addr_invalid "$_ip")${NC}"; return 1; }
+        host_has_usable_ipv6 && command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tr_msg mw_no_v6fw)"
+        for proto in $_protos; do
+            if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL6" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+            case "$check_rc" in
+                0) ;;
+                1) _iptables_do "$IPT6" -I INPUT 1 -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL6" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_wl6_fail "$_ip" "$proto")"; } ;;
+                *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
+            esac
+        done
+    else
+        valid_ipv4_cidr "$_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv4_addr_invalid "$_ip")${NC}"; return 1; }
+        for proto in $_protos; do
+            if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+            case "$check_rc" in
+                0) ;;
+                1) _iptables_do "$IPT" -I INPUT 1 -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_wl4_fail "$_ip" "$proto")"; } ;;
+                *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
+            esac
+        done
+    fi
+    # Keep WL ACCEPT ahead of DROP when protection is already on.
+    enforce_ss_whitelist_order "$_port" "$_protos" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
+    _specip_persist_or_die "$_port"
+    msg "${GREEN}$(tprintf specip_added "$_ip")${NC}"
+    _specip_trial_confirm_or_rollback "$_port" || true
+}
+
+_specip_remove_ip() { # $1=port $2=transports $3=ip/cidr
+    local _port="$1" _protos _ip="$3" proto check_rc=0 found=0
+    _protos=$(_specip_protos "$2")
+    _ss_wl_snapshot_rules "$_port" || die "$(tr_msg pi_ss_snapshot)"
+    if [[ "$_ip" == *:* ]]; then
+        valid_ipv6_cidr "$_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv6_addr_invalid "$_ip")${NC}"; return 1; }
+        if ! host_has_usable_ipv6 || ! command -v ip6tables >/dev/null 2>&1 || ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+            msg "${YELLOW}[!] $(tr_msg manage_ss_whitelist_no_ipv6_firewall)${NC}"
+            return 1
+        fi
+        for proto in $_protos; do
+            while :; do
+                if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL6" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+                case "$check_rc" in
+                    0) ;;
+                    1) break ;;
+                    *) { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl6_check "$_ip/$proto")"; } ;;
+                esac
+                _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL6" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl6_del "$_ip/$proto")"; }
+                found=1
+            done
+        done
+    else
+        valid_ipv4_cidr "$_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv4_addr_invalid "$_ip")${NC}"; return 1; }
+        for proto in $_protos; do
+            while :; do
+                if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+                case "$check_rc" in
+                    0) ;;
+                    1) break ;;
+                    *) { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl4_check "$_ip/$proto")"; } ;;
+                esac
+                _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$_port" -s "$_ip" -m comment --comment "A-Box-${_port}-${proto}-WL" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl4_del "$_ip/$proto")"; }
+                found=1
+            done
+        done
+    fi
+    _specip_persist_or_die "$_port"
+    if [[ "$found" == 1 ]]; then msg "${GREEN}$(tprintf specip_removed "$_ip")${NC}"; else msg "${YELLOW}$(tr_msg manage_ss_whitelist_rule_not_found)${NC}"; return 0; fi
+    _specip_trial_confirm_or_rollback "$_port" || true
+}
+
+_specip_enable() { # $1=port $2=transports
+    local _port="$1" _protos _pre proto check_rc=0 _wl_count=0 _out=''
+    _protos=$(_specip_protos "$2"); _pre=$(_specip_proto_re "$2")
+    ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
+    _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || die "$(tr_msg pi_ss_fw_check)"
+    _wl_count=$(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-WL\"?([[:space:]]|$)" || true)
+    if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+        _out=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || die "$(tr_msg pi_ss_fw_check)"
+        _wl_count=$(( _wl_count + $(printf '%s\n' "$_out" | grep -cE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-WL6\"?([[:space:]]|$)" || true) ))
+    fi
+    if (( _wl_count == 0 )); then
+        msg "${YELLOW}[!] $(tr_msg specip_empty_warn)${NC}"
+    fi
+    _ss_wl_snapshot_rules "$_port" || die "$(tr_msg pi_ss_snapshot)"
+    remove_ss_open_accept_rules "$_port" "$_protos" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_old_accept)"; }
+    for proto in $_protos; do
+        if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP" -j DROP; then check_rc=0; else check_rc=$?; fi
+        case "$check_rc" in
+            0) ;;
+            1) _iptables_do "$IPT" -I INPUT 1 -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP" -j DROP >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_drop4_fail "$proto")"; } ;;
+            *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
+        esac
+        if host_has_usable_ipv6 && command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+            if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP6" -j DROP; then check_rc=0; else check_rc=$?; fi
+            case "$check_rc" in
+                0) ;;
+                1) _iptables_do "$IPT6" -I INPUT 1 -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP6" -j DROP >/dev/null 2>&1 || { if _ss_wl_rollback_to_snapshot; then die "$(tprintf pi_ss_drop6_fail_rb "$proto")"; else die "$(tprintf pi_ss_drop6_fail_norb "$proto")"; fi; } ;;
+                *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
+            esac
+        fi
+    done
+    enforce_ss_whitelist_order "$_port" "$_protos" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
+    _specip_persist_or_die "$_port"
+    msg "${GREEN}$(tr_msg specip_protect_enabled)${NC}"
+    _specip_trial_confirm_or_rollback "$_port" || true
+}
+
+_specip_open_all() { # $1=port $2=transports
+    local _port="$1" _protos proto check_rc=0
+    _protos=$(_specip_protos "$2")
+    _ss_wl_snapshot_rules "$_port" || die "$(tr_msg pi_ss_snapshot)"
+    local _old_die_hook="${ABOX_DIE_HOOK:-}"
+    ABOX_DIE_HOOK=_ss_wl_rollback_to_snapshot
+    remove_ss_source_whitelist_rules "$_port" "$_protos" || { ABOX_DIE_HOOK="$_old_die_hook"; if _ss_wl_rollback_to_snapshot; then die "$(tr_msg mw_old_rb)"; else die "$(tr_msg mw_old_norb)"; fi; }
+    for proto in $_protos; do
+        while :; do
+            if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP" -j DROP; then check_rc=0; else check_rc=$?; fi
+            case "$check_rc" in
+                0) ;;
+                1) break ;;
+                *) die "$(tprintf mw_drop4_check "$proto")" ;;
+            esac
+            _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP" -j DROP >/dev/null 2>&1 || die "$(tprintf mw_drop4_del "$proto")"
+        done
+        if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+            while :; do
+                if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP6" -j DROP; then check_rc=0; else check_rc=$?; fi
+                case "$check_rc" in
+                    0) ;;
+                    1) break ;;
+                    *) die "$(tprintf mw_drop6_check "$proto")" ;;
+                esac
+                _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$_port" -m comment --comment "A-Box-${_port}-${proto}-DROP6" -j DROP >/dev/null 2>&1 || die "$(tprintf mw_drop6_del "$proto")"
+            done
+        fi
+        allowPort "$_port" "$proto"
+    done
+    save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
+    if _specip_is_ss_port "$_port"; then
+        sync_ss_whitelist_ip_to_env || die "$(tr_msg mw_env_sync)"
+    fi
+    ABOX_DIE_HOOK="$_old_die_hook"
+    msg "${GREEN}$(tr_msg specip_open_mode)${NC}"
+    _specip_trial_confirm_or_rollback "$_port" || true
+}
+
+_specip_show_current() { # $1=port $2=transports
+    local _port="$1" _pre _out=''
+    _pre=$(_specip_proto_re "${2:-}")
+    msg "$(tr_msg specip_current_list)"
+    _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || _out=''
+    printf '%s\n' "$_out" | awk -v port="$_port" -v pre="$_pre" '
+        $0 ~ ("-m comment --comment \"?A-Box-" port "-" pre "-WL\"?([ \t]|$)") {
+            for (i = 1; i < NF; i++) if ($i == "-s") print "  " $(i+1)
+        }' | sort -u
+    if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
+        _out=$(_iptables_q "$IPT6" -S INPUT 2>/dev/null) || _out=''
+        printf '%s\n' "$_out" | awk -v port="$_port" -v pre="$_pre" '
+            $0 ~ ("-m comment --comment \"?A-Box-" port "-" pre "-WL6\"?([ \t]|$)") {
+                for (i = 1; i < NF; i++) if ($i == "-s") print "  " $(i+1)
+            }' | sort -u
+    fi
+    _out=$(_iptables_q "$IPT" -S INPUT 2>/dev/null) || _out=''
+    if printf '%s\n' "$_out" | grep -qE -- "-m comment --comment \"?A-Box-${_port}-${_pre}-DROP\"?([[:space:]]|$)"; then
+        msg "${GREEN}$(tr_msg specip_state_on)${NC}"
+    else
+        msg "${YELLOW}$(tr_msg specip_state_off)${NC}"
+    fi
+}
+
+manage_specified_ip() {
     clear
-    local _wl_backend
-    _wl_backend=$(firewall_backend)
-    [[ "$_wl_backend" == 'iptables' ]] || {
-        msg "${RED}[!] $(tprintf manage_ss_whitelist_iptables_only_backend "${_wl_backend}")${NC}"
+    local _backend=''
+    _backend=$(firewall_backend) || _backend=''
+    if [[ "$_backend" != 'iptables' ]]; then
+        msg "${RED}[!] $(tprintf specip_backend_refuse "${_backend:-unknown}")${NC}"
         pause_return
         return 1
-    }
-    load_optional_abox_env_or_die
-    [[ -z "${SS_PORT:-}" ]] && { msg "${RED}[!] $(tr_msg manage_ss_whitelist_no_ss_port)${NC}"; pause_return; return; }
-    msg "${CYAN}======================================================================${NC}"
-    msg "${BOLD}${GREEN}$(tr_msg manage_ss_whitelist_title)${NC}"
-    msg "${CYAN}======================================================================${NC}"
-    msg "${YELLOW}$(tprintf manage_ss_whitelist_listen_port "$SS_PORT")${NC}"
-    msg "$(tr_msg manage_ss_whitelist_ipv4_label)"
-    $IPT -nL INPUT --line-numbers 2>/dev/null | grep -E "(tcp|udp) dpt:$SS_PORT([^0-9]|$)" | grep 'ACCEPT' | awk '{print $5}' | grep -v '0.0.0.0/0' | sort -u || true
-    if command -v ip6tables >/dev/null 2>&1 && $IPT6 -nL INPUT >/dev/null 2>&1; then
-        msg "$(tr_msg manage_ss_whitelist_ipv6_label)"
-        $IPT6 -nL INPUT --line-numbers 2>/dev/null | grep -E "(tcp|udp) dpt:$SS_PORT([^0-9]|$)" | grep 'ACCEPT' | awk '{print $5}' | grep -v '::/0' | sort -u || true
     fi
+    _iptables_cmds_init
+    load_optional_abox_env_or_die
+    msg "${CYAN}======================================================================${NC}"
+    msg "${BOLD}${GREEN}$(tr_msg specip_title)${NC}"
+    msg "${CYAN}======================================================================${NC}"
+    msg "$(tr_msg specip_intro)"
+    msg "${YELLOW}$(tr_msg specip_chain_warn)${NC}"
+    local _inv='' _inv_rc=0 _entries=''
+    _inv=$(protocol_inventory 2>/dev/null); _inv_rc=$?
+    if (( _inv_rc != 0 )); then
+        msg "${RED}[!] $(tr_msg specip_inventory_fail)${NC}"
+        pause_return
+        return 1
+    fi
+    _entries=$(printf '%s\n' "$_inv" | specip_entries_from_inventory)
+    if [[ -z "${_entries//[[:space:]]/}" ]]; then
+        msg "${RED}[!] $(tr_msg specip_no_inbound)${NC}"
+        pause_return
+        return 0
+    fi
+    local -a _rows=()
+    local _row
+    while IFS= read -r _row; do [[ -n "$_row" ]] && _rows+=("$_row"); done <<< "$_entries"
+    msg "$(tr_msg specip_pick_port)"
+    local _i _core _tag _proto _port _trans _label
+    for _i in "${!_rows[@]}"; do
+        IFS=$'\t' read -r _core _tag _proto _port _trans <<< "${_rows[$_i]}"
+        _label=$(protocol_label "$_tag" "$_proto")
+        msg " ${CYAN}$((_i + 1)).${NC} ${_label}  ${_port}/${_trans}  (${_core})"
+    done
+    msg " ${CYAN}0.${NC} $(tr_msg specip_back)"
+    local _pick=''
+    read -r -p "$(tr_msg specip_pick_prompt)" _pick || return 0
+    _pick=$(normalize_fa_ar_digits "${_pick:-}")
+    [[ "$_pick" =~ ^[0-9]+$ ]] || return 0
+    (( 10#$_pick >= 1 && 10#$_pick <= ${#_rows[@]} )) || return 0
+    IFS=$'\t' read -r _core _tag _proto _port _trans <<< "${_rows[$((10#$_pick - 1))]}"
+    _label=$(protocol_label "$_tag" "$_proto")
+    # Shared-port note: another inbound on the same port (other
+    # transport) is not affected by this pick, and vice versa.
+    local _shared=0
+    for _row in "${_rows[@]}"; do
+        local _c2 _t2 _p2 _port2 _trans2
+        IFS=$'\t' read -r _c2 _t2 _p2 _port2 _trans2 <<< "$_row"
+        if [[ "$_port2" == "$_port" && "$_trans2" != "$_trans" ]]; then _shared=1; fi
+    done
+    msg "${BOLD}$(tprintf specip_selected "$_label" "$_port" "$_trans")${NC}"
+    if (( _shared == 1 )); then
+        msg "${YELLOW}$(tr_msg specip_shared_port_warn)${NC}"
+    fi
+    _specip_show_current "$_port" "$_trans"
+    local _ssh_ip=''
+    _ssh_ip=$(specip_ssh_source_ip)
     msg "${BLUE}--------------------------------------------------------------------------------${NC}"
-    msg "${CYAN}1.${NC} $(tr_msg manage_ss_whitelist_add_ip)"
-    msg "${CYAN}2.${NC} $(tr_msg manage_ss_whitelist_remove_ip)"
-    msg "${CYAN}3.${NC} $(tr_msg manage_ss_whitelist_enable_mode)"
-    msg "${CYAN}4.${NC} $(tr_msg manage_ss_whitelist_open_all)"
-    msg "${CYAN}0.${NC} $(tr_msg manage_ss_whitelist_back_to_menu)"
-    read -r -p "$(tr_msg wl_pick_prompt)" wl_choice
-    wl_choice=$(normalize_fa_ar_digits "${wl_choice:-}")
-    local add_ip del_ip rule found proto
-    case "$wl_choice" in
+    msg "${CYAN}1.${NC} $(tr_msg specip_add_ip)"
+    msg "${CYAN}2.${NC} $(tr_msg specip_remove_ip)"
+    msg "${CYAN}3.${NC} $(tr_msg specip_enable_mode)"
+    msg "${CYAN}4.${NC} $(tr_msg specip_open_all)"
+    if [[ -n "$_ssh_ip" ]]; then
+        msg "${CYAN}5.${NC} $(tprintf specip_ssh_add "$_ssh_ip")"
+    else
+        msg "${CYAN}5.${NC} $(tr_msg specip_ssh_none)"
+    fi
+    msg "${CYAN}0.${NC} $(tr_msg specip_back)"
+    local _choice='' _ip=''
+    read -r -p "$(tr_msg specip_action_prompt)" _choice || return 0
+    _choice=$(normalize_fa_ar_digits "${_choice:-}")
+    case "$_choice" in
         1)
-            read -r -p "$(tr_msg wl_add_prompt)" add_ip
-            [[ -z "$add_ip" ]] && return
-            _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
-            if [[ "$add_ip" == *:* ]]; then
-                valid_ipv6_cidr "$add_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv6_addr_invalid "$add_ip")${NC}"; pause_return; return; }
-                # N-04: objective check (not preference-aware has_ipv6), consistent
-                # with option 2/3 and pre_install_setup.
-                host_has_usable_ipv6 && command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1 || die "$(tr_msg mw_no_v6fw)"
-                for proto in tcp udp; do
-                    # F-06: check existence first (idempotent) — do not insert duplicates.
-                    if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -s "$add_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL6" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-                    case "$check_rc" in
-                        0) ;;
-                        1) _iptables_do "$IPT6" -I INPUT 1 -p "$proto" --dport "$SS_PORT" -s "$add_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL6" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_wl6_fail "$add_ip" "$proto")"; } ;;
-                        *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
-                    esac
-                done
+            if [[ -n "$_ssh_ip" ]]; then
+                read -r -p "$(tprintf specip_add_prompt_ssh "$_ssh_ip")" _ip || return 0
+                _ip="${_ip:-$_ssh_ip}"
             else
-                valid_ipv4_cidr "$add_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv4_addr_invalid "$add_ip")${NC}"; pause_return; return; }
-                for proto in tcp udp; do
-                    # F-06: check existence first (idempotent) — do not insert duplicates.
-                    if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -s "$add_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-                    case "$check_rc" in
-                        0) ;;
-                        1) _iptables_do "$IPT" -I INPUT 1 -p "$proto" --dport "$SS_PORT" -s "$add_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_wl4_fail "$add_ip" "$proto")"; } ;;
-                        *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
-                    esac
-                done
+                read -r -p "$(tr_msg wl_add_prompt)" _ip || return 0
             fi
-            save_firewall_rules || { if _ss_wl_rollback_to_snapshot; then die "$(tr_msg pi_fw_persist_rb)"; else die "$(tr_msg pi_fw_persist_norb)"; fi; }
-            sync_ss_whitelist_ip_to_env || { if _ss_wl_rollback_to_snapshot && save_firewall_rules; then die "$(tr_msg mw_env_sync)"; else die "$(tr_msg mw_env_sync_norb)"; fi; }
-            msg "${GREEN}$(tprintf manage_ss_whitelist_added "$add_ip")${NC}"
+            [[ -n "$_ip" ]] || return 0
+            _specip_add_ip "$_port" "$_trans" "$_ip"
             pause_return
             ;;
         2)
-            read -r -p "$(tr_msg wl_del_prompt)" del_ip
-            [[ -z "$del_ip" ]] && return
-            _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
-            found=0
-            if [[ "$del_ip" == *:* ]]; then
-                valid_ipv6_cidr "$del_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv6_addr_invalid "$del_ip")${NC}"; pause_return; return; }
-                if ! host_has_usable_ipv6 || ! command -v ip6tables >/dev/null 2>&1 || ! _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
-                    msg "${YELLOW}[!] $(tr_msg manage_ss_whitelist_no_ipv6_firewall)${NC}"
-                    pause_return
-                    return
-                fi
-                for proto in tcp udp; do
-                    while :; do
-                        if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -s "$del_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL6" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-                        case "$check_rc" in
-                            0) ;;
-                            1) break ;;
-                            *) { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl6_check "$del_ip/$proto")"; } ;;
-                        esac
-                        _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$SS_PORT" -s "$del_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL6" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl6_del "$del_ip/$proto")"; }
-                        found=1
-                    done
-                done
-            else
-                valid_ipv4_cidr "$del_ip" || { msg "${RED}[!] $(tprintf manage_ss_whitelist_ipv4_addr_invalid "$del_ip")${NC}"; pause_return; return; }
-                for proto in tcp udp; do
-                    while :; do
-                        if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -s "$del_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
-                        case "$check_rc" in
-                            0) ;;
-                            1) break ;;
-                            *) { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl4_check "$del_ip/$proto")"; } ;;
-                        esac
-                        _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$SS_PORT" -s "$del_ip" -m comment --comment "A-Box-${SS_PORT}-${proto}-WL" -j ACCEPT >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf mw_wl4_del "$del_ip/$proto")"; }
-                        found=1
-                    done
-                done
-            fi
-            save_firewall_rules || { if _ss_wl_rollback_to_snapshot; then die "$(tr_msg pi_fw_persist_rb)"; else die "$(tr_msg pi_fw_persist_norb)"; fi; }
-            sync_ss_whitelist_ip_to_env || { if _ss_wl_rollback_to_snapshot && save_firewall_rules; then die "$(tr_msg mw_env_sync)"; else die "$(tr_msg mw_env_sync_norb)"; fi; }
-            if [[ "$found" == 1 ]]; then msg "${GREEN}$(tprintf manage_ss_whitelist_removed "$del_ip")${NC}"; else msg "${YELLOW}$(tr_msg manage_ss_whitelist_rule_not_found)${NC}"; fi
+            read -r -p "$(tr_msg wl_del_prompt)" _ip || return 0
+            [[ -n "$_ip" ]] || return 0
+            _specip_remove_ip "$_port" "$_trans" "$_ip"
             pause_return
             ;;
         3)
-            ss_whitelist_ipv6_precheck || die "$(tr_msg pi_ss_v6_fw)"
-            _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
-            remove_ss_open_accept_rules || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_old_accept)"; }
-            for proto in tcp udp; do
-                if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP" -j DROP; then check_rc=0; else check_rc=$?; fi
-                case "$check_rc" in
-                    0) ;;
-                    1) _iptables_do "$IPT" -I INPUT 1 -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP" -j DROP >/dev/null 2>&1 || { _ss_wl_rollback_to_snapshot; die "$(tprintf pi_ss_drop4_fail "$proto")"; } ;;
-                    *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
-                esac
-                if host_has_usable_ipv6 && command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
-                    if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP6" -j DROP; then check_rc=0; else check_rc=$?; fi
-                    case "$check_rc" in
-                        0) ;;
-                        1) _iptables_do "$IPT6" -I INPUT 1 -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP6" -j DROP >/dev/null 2>&1 || { if _ss_wl_rollback_to_snapshot; then die "$(tprintf pi_ss_drop6_fail_rb "$proto")"; else die "$(tprintf pi_ss_drop6_fail_norb "$proto")"; fi; } ;;
-                        *) { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_fw_check)"; } ;;
-                    esac
-                fi
-            done
-            enforce_ss_whitelist_order "$SS_PORT" || { _ss_wl_rollback_to_snapshot; die "$(tr_msg pi_ss_order)"; }
-            save_firewall_rules || { if _ss_wl_rollback_to_snapshot; then die "$(tr_msg pi_fw_persist_rb)"; else die "$(tr_msg pi_fw_persist_norb)"; fi; }
-            msg "${GREEN}$(tr_msg manage_ss_whitelist_protect_enabled)${NC}"
+            _specip_enable "$_port" "$_trans"
             pause_return
             ;;
         4)
-            _ss_wl_snapshot_rules || die "$(tr_msg pi_ss_snapshot)"
-            # Use DIE_HOOK so that allowPort's internal die() calls trigger rollback
-            # (allowPort calls die directly, outer || cannot catch it)
-            local _old_die_hook="${ABOX_DIE_HOOK:-}"
-            ABOX_DIE_HOOK=_ss_wl_rollback_to_snapshot
-            remove_ss_source_whitelist_rules || { ABOX_DIE_HOOK="$_old_die_hook"; if _ss_wl_rollback_to_snapshot; then die "$(tr_msg mw_old_rb)"; else die "$(tr_msg mw_old_norb)"; fi; }
-            for proto in tcp udp; do
-                while :; do
-                    if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP" -j DROP; then check_rc=0; else check_rc=$?; fi
-                    case "$check_rc" in
-                        0) ;;
-                        1) break ;;
-                        *) die "$(tprintf mw_drop4_check "$proto")" ;;
-                    esac
-                    _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP" -j DROP >/dev/null 2>&1 || die "$(tprintf mw_drop4_del "$proto")"
-                done
-                if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP" -j DROP; then check_rc=0; else check_rc=$?; fi
-                case "$check_rc" in 1) ;; 0) die "$(tprintf mw_drop4_still "$proto")" ;; *) die "$(tprintf mw_drop4_verify "$proto")" ;; esac
-                if command -v ip6tables >/dev/null 2>&1 && _iptables_q "$IPT6" -S INPUT >/dev/null 2>&1; then
-                    while :; do
-                        if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP6" -j DROP; then check_rc=0; else check_rc=$?; fi
-                        case "$check_rc" in
-                            0) ;;
-                            1) break ;;
-                            *) die "$(tprintf mw_drop6_check "$proto")" ;;
-                        esac
-                        _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP6" -j DROP >/dev/null 2>&1 || die "$(tprintf mw_drop6_del "$proto")"
-                    done
-                    if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "A-Box-${SS_PORT}-${proto}-DROP6" -j DROP; then check_rc=0; else check_rc=$?; fi
-                    case "$check_rc" in 1) ;; 0) die "$(tprintf mw_drop6_still "$proto")" ;; *) die "$(tprintf mw_drop6_verify "$proto")" ;; esac
-                fi
-                allowPort "$SS_PORT" "$proto"
-            done
-            save_firewall_rules || die "$(tr_msg pi_fw_persist_fail)"
-            sync_ss_whitelist_ip_to_env || die "$(tr_msg mw_env_sync)"
-            ABOX_DIE_HOOK="$_old_die_hook"
-            msg "${GREEN}$(tr_msg manage_ss_whitelist_open_mode)${NC}"
+            _specip_open_all "$_port" "$_trans"
+            pause_return
+            ;;
+        5)
+            if [[ -z "$_ssh_ip" ]]; then
+                msg "${YELLOW}[!] $(tr_msg specip_ssh_none)${NC}"
+                pause_return
+                return 0
+            fi
+            _specip_add_ip "$_port" "$_trans" "$_ssh_ip"
             pause_return
             ;;
         *) return 0 ;;
     esac
+}
+
+# Back-compat alias: the old SS-2022-only entry name now opens the
+# generalized 指定 IP 连接 menu (SS-2022 is one of the listed ports).
+manage_ss_whitelist() {
+    manage_specified_ip
 }
 
 # SYD-B E22: remove service users ONLY when this script provably

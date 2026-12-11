@@ -556,7 +556,10 @@ firewall_backend() {
     if (( rc == 0 )); then printf 'ufw\n'; return 0; fi
     if (( rc == 2 )); then return 1; fi
     if command -v firewall-cmd >/dev/null 2>&1; then
-        fw_state=$(firewall-cmd --state 2>/dev/null || true)
+        # firewall-cmd prints "not running" to stderr (rc 252) when
+        # stopped; capture both streams or a stopped firewalld is
+        # misread as an unknown backend (S2 real-machine find).
+        fw_state=$(firewall-cmd --state 2>&1 || true)
         if [[ "$fw_state" == running ]]; then printf 'firewalld\n'; return 0; fi
         if [[ "$fw_state" != 'not running' ]]; then return 1; fi
     fi
@@ -2456,21 +2459,25 @@ allowPort() {
 }
 
 remove_ss_open_accept_rules() {
+    # $1 = port (default $SS_PORT), $2 = transports (default "tcp udp").
+    # Generalized for 指定 IP 连接: any deployed inbound port, per-protocol
+    # transport; the no-arg SS-2022 call keeps its exact old behaviour.
     _iptables_cmds_init
     local proto failed=0 comment check_rc
-    [[ -n "${SS_PORT:-}" ]] || return 0
-    for proto in tcp udp; do
-        comment="A-Box-${SS_PORT}-${proto}"
+    local _port="${1:-${SS_PORT:-}}" _protos="${2:-tcp udp}"
+    [[ -n "$_port" ]] || return 0
+    for proto in $_protos; do
+        comment="A-Box-${_port}-${proto}"
         while :; do
-            if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+            if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
             case "$check_rc" in
                 0) ;;
                 1) break ;;
                 *) failed=1; break ;;
             esac
-            _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT >/dev/null 2>&1 || { failed=1; break; }
+            _iptables_do "$IPT" -D INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT >/dev/null 2>&1 || { failed=1; break; }
         done
-        if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+        if iptables_rule_check "$IPT" INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
         [[ "$check_rc" == 1 ]] || failed=1
         if ! command -v ip6tables >/dev/null 2>&1; then
             # S27: binary missing: this script could not have built v6
@@ -2486,15 +2493,15 @@ remove_ss_open_accept_rules() {
             failed=1
         else
             while :; do
-                if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+                if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
                 case "$check_rc" in
                     0) ;;
                     1) break ;;
                     *) failed=1; break ;;
                 esac
-                _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT >/dev/null 2>&1 || { failed=1; break; }
+                _iptables_do "$IPT6" -D INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT >/dev/null 2>&1 || { failed=1; break; }
             done
-            if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$SS_PORT" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
+            if iptables_rule_check "$IPT6" INPUT -p "$proto" --dport "$_port" -m comment --comment "$comment" -j ACCEPT; then check_rc=0; else check_rc=$?; fi
             [[ "$check_rc" == 1 ]] || failed=1
         fi
     done
@@ -3403,16 +3410,21 @@ ss_whitelist_ipv6_precheck() {
 }
 
 enforce_ss_whitelist_order() {
+    # $1 = port, $2 = transports (default "tcp udp"; 指定 IP 连接 passes
+    # only the selected inbound's transport so a TCP-only node never
+    # touches a same-port UDP node's rules and vice versa).
     _iptables_cmds_init
     local port="${1:-${SS_PORT:-}}" failed=0 proto
+    local _protos="${2:-tcp udp}"
     if (( $# == 0 )) && [[ -z "${SS_PORT:-}" ]]; then
         return 0
     fi
     # G8: invalid port must fail, not silently succeed.
     valid_port "$port" || return 1
+    case "$_protos" in tcp|udp|'tcp udp'|'udp tcp') ;; *) return 1 ;; esac
     # FINAL-AUDIT: fail closed here too (defense in depth for restore paths).
     ss_whitelist_ipv6_precheck || return 1
-    for proto in tcp udp; do
+    for proto in $_protos; do
         reorder_ss_whitelist_rules_one "$IPT" "$port" "$proto" WL DROP || failed=1
         # Objective check (not has_ipv6()): never silently skip the IPv6 path
         # when the host is actually IPv6-reachable. The precheck above already

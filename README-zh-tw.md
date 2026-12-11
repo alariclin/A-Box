@@ -44,21 +44,21 @@ XHTTP-CDN（選單 18 → 8 → 2）：
 
 ## 這是什麼
 
-A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 110,706 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
+A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 111,180 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
 
 ## 快速開始
 
 官方來源，指令已鎖定到不可變的提交：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/eda5f7e4fccb70f9e9a6fef75a2878fb885d0442/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方鏡像（與上面是同一個鎖定檔案，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/ebcc65df54857192e002f3dad34b2fc0fc343e0b/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/eda5f7e4fccb70f9e9a6fef75a2878fb885d0442/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/eda5f7e4fccb70f9e9a6fef75a2878fb885d0442/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -119,7 +119,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 | 5 | WARP 與分流管理 | 13 | 配置備份 / 還原 |
 | 6 | 交換記憶體（zram / Swap）| 14 | 多用戶 / 訂閱連結匯出 |
 | 7 | VPS 一鍵優化 | 15 | Wallos 安裝 / 升級 / 備份 |
-| 8 | IP / DNS / 時區 / 下載源設定 | 16 | SS-2022 存取白名單 |
+| 8 | IP / DNS / 時區 / 下載源設定 | 16 | 指定 IP 連接（只讓名單 IP 連） |
 | 0 | 返回主選單 | 17 | 自訂快捷鍵 |
 
 第 2、3 項的測試腳本預設拉取上游最新版並做結構校驗；拉取或校驗失敗時，回退到經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名與 SHA-256 雙重校驗）；兩者都不可用時不執行任何腳本。第 1 項 A-Check 則只執行經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名 SHA256SUMS + SHA-256 + 結構校驗）；任一校驗失敗即不執行，不即時拉取、也不回退本機快取。
@@ -141,6 +141,8 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 **WARP 與分流。** 一鍵把 Cloudflare WARP 作為原生 WireGuard 出站部署，帶串流、CN 直連與全域三種預設，外加自訂網域分流規則和多主機 SOCKS5 出站。匿名 WARP 註冊須顯式啟用：互動使用時先詢問確認，自動化須設定 `ABOX_WARP_ENABLE=1`（已有持久化帳號無需再次同意）。
 
 **大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、米哈遊、極驗、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 5 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
+
+**指定 IP 連接（工具箱第 16 項）。** 選一個已部署的代理連接埠（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只讓名單裡的 IP 連這個連接埠，其他 IP 連不上；沒選的連接埠不受影響。落地機填前置節點 IP、直連填本地出口 IP，填錯會把自己鎖在外面，所以每次改動都是試運行：限時內確認才保留，沒確認自動撤銷；目前 SSH 來源 IP 可以一鍵加入。只支援原生 iptables/ip6tables 後端，UFW、firewalld、原生 nftables 會明確拒絕、不會偷偷寫入。這和上面的大陸黑名單不是一回事：那個管流量去哪裡，這個管誰能連進來。
 
 **分流編輯器、核心回退與腳本化部署。** 編輯器（工具箱第 5 項）把某類網站指定走哪條路——直連、WARP、落地機，或直接攔掉——規則帶類型、可排序，儲存前能預覽衝突和沒覆蓋到的協議；預設只動自己加的規則。核心升級會在本機留兩代舊版本，升級不好用時一鍵離線退回並釘版，不會又被自動升級回去（選單 14，清除釘版後恢復）。自動化可用 `deploy`/`policy`/`upgrade` 加 JSON 清單：`--plan` 唯讀預覽、`--apply` 冪等執行、`--json` 機器輸出，退出碼 0/2/3/4/5；密鑰放單獨的 0600 檔案，絕不寫進清單。
 

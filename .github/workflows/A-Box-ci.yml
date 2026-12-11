@@ -32,6 +32,8 @@ jobs:
           bash -n scripts/test-prune-core-mirror.sh
       - name: Prune self-healing fixture
         run: bash scripts/test-prune-core-mirror.sh
+      - name: Specified-IP fixture
+        run: bash tests/specip-fixture.sh
       - name: Verify install.sh matches modular build
         # Roadmap step 3 (split leg): install.sh is a build artifact
         # assembled by build.sh from src/ modules. Rebuild to a temp

@@ -205,6 +205,8 @@ PY_WRITE_ENV_OLD
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
+        printf 'XHTTP_CDN_PORT=%s\n' "$(env_quote "${XHTTP_CDN_PORT:-}")"
+        printf 'XHTTP_CDN_DOMAIN=%s\n' "$(env_quote "${XHTTP_CDN_DOMAIN:-}")"
         printf 'VLESS_ENC=%s\n' "$(env_quote "${VLESS_ENC:-0}")"
         printf 'VLESS_ENC_PORT=%s\n' "$(env_quote "${VLESS_ENC_PORT:-}")"
         printf 'VLESS_ENC_XHTTP_PORT=%s\n' "$(env_quote "${VLESS_ENC_XHTTP_PORT:-}")"
@@ -1530,7 +1532,7 @@ _xrc_live_enc_leg() { # $1=tag $2=port
 _xrc_expected_ports() { # $1 = env file
     local _envf="$1" _var='' _val='' _core='' _enc_flag='' _unparseable=0
     local -A _raw=()
-    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         _val=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
         _raw["$_var"]="$_val"
     done
@@ -1573,6 +1575,16 @@ _xrc_expected_ports() { # $1 = env file
         fi
         printf '%s\n' "$_val"
     done
+    # XHTTP-CDN is an xray-only standalone inbound: its recorded port
+    # is always an xray expectation while set (disable clears it).
+    _val="${_raw[XHTTP_CDN_PORT]:-}"
+    if [[ -n "$_val" ]]; then
+        if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
+            printf '%s\n' "$((10#$_val))"
+        else
+            _unparseable=1
+        fi
+    fi
     if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
@@ -2496,7 +2508,7 @@ load_state() {
     parsed=$(umask 077; mktemp /tmp/A-Box-helper-env.XXXXXX) || return 1
     if ! python3 -I - "$ENV" > "$parsed" <<'PY_HELPER_ENV'; then
 import shlex,sys
-allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
+allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT","XHTTP_CDN_PORT"}
 seen=set()
 with open(sys.argv[1],encoding="utf-8",errors="strict") as h:
     for raw in h:
@@ -3136,6 +3148,7 @@ if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "$
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || -z "${XHTTP_PORT:-}" ]] || check_socket_or_fail tcp "$XHTTP_PORT" "$MAIN_PID" "$MAIN_SRV"
+[[ -n "$failed_srv" || -z "${XHTTP_CDN_PORT:-}" || "$MAIN_SRV" != xray ]] || check_socket_or_fail tcp "$XHTTP_CDN_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || "$HY2_PROBE_GATE" == 0 || -z "${HY2_MONITOR_PORT:-}" ]] || check_socket_or_fail udp "$HY2_MONITOR_PORT" "$HY2_PID" "$HY2_SRV"
 if [[ -z "$failed_srv" && -n "${SS_PORT:-}" ]]; then
     # H-04: skip when the running config no longer carries this
@@ -3285,7 +3298,7 @@ if [[ "${failed_kind:-}" == socket ]]; then
         load_state 2>/dev/null || true
         _recheck_ports=''
         case "${failed_proto:-}" in
-            tcp) _recheck_ports="${VLESS_PORT:-} ${XHTTP_PORT:-} ${SS_PORT:-} ${SOCKS_PORT:-}" ;;
+            tcp) _recheck_ports="${VLESS_PORT:-} ${XHTTP_PORT:-} ${SS_PORT:-} ${SOCKS_PORT:-} ${XHTTP_CDN_PORT:-}" ;;
             udp) _recheck_ports="${SS_PORT:-} ${HY2_MONITOR_PORT:-}" ;;
         esac
         _recheck_stale=1

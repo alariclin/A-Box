@@ -2463,7 +2463,7 @@ EOF_V2N
     pause_return
 }
 
-# ============ XHTTP+CDN client sample (verification branch) ============
+# ============ XHTTP+CDN client renderer (menu-18 CDN wiring) ============
 # Renders a minimal Xray client config for the xhttp-cdn inbound and prints
 # the matching vless:// link to stdout. The domain is always a runtime
 # parameter — no real domain is ever hardcoded here (fixtures use
@@ -2545,6 +2545,10 @@ abox_render_xhttp_cdn_client() {
     local domain="${1:-}" out="${2:-}" profile="${3:-cdn}"
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    # Client dial port: the cdn profile goes through the Cloudflare
+    # edge (443), never straight to the origin port; direct-origin-test
+    # dials the origin port. ABOX_CDN_CLIENT_PORT overrides either.
+    local client_port="${ABOX_CDN_CLIENT_PORT:-}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
     local tmp_out='' _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
@@ -2575,11 +2579,14 @@ abox_render_xhttp_cdn_client() {
             # pin-less client with rc 0 (R4-23(b) by reference).
             [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: leaf pin is not 64 hex chars\n' >&2; return 1; }
             address="$origin"
+            [[ -n "$client_port" ]] || client_port="$port"
             tag='direct-origin-test'
             fragment='XHTTP-CDN-DIRECT-ORIGIN-TEST'
             ;;
         *) printf 'xhttp-cdn: unknown profile: %s\n' "$profile" >&2; return 1 ;;
     esac
+    [[ -n "$client_port" ]] || client_port=443
+    valid_port "$client_port" || { printf 'xhttp-cdn: invalid client port: %s\n' "$client_port" >&2; return 1; }
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
     # R4-22: interruption cleanup -- same pattern as
     # abox_render_xhttp_cdn_inbound, installed BEFORE the temp file is
@@ -2599,7 +2606,7 @@ abox_render_xhttp_cdn_client() {
         --arg domain "$domain" \
         --arg address "$address" \
         --arg tag "$tag" \
-        --argjson port "$((10#$port))" \
+        --argjson port "$((10#$client_port))" \
         --argjson socks_port "$((10#$socks_port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
         --arg path "$path" \
@@ -2642,7 +2649,7 @@ abox_render_xhttp_cdn_client() {
     # origin (uri_host); the JSON above keeps the bare address, which
     # is what the client config needs.
     printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up%s#%s\n' \
-        "${UUID:-}" "$(uri_host "$address")" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
+        "${UUID:-}" "$(uri_host "$address")" "$((10#$client_port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
     return 0
 }
 

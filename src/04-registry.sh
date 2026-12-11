@@ -241,6 +241,7 @@ _prune_standalone_link_file() {
         [[ "$stem" =~ ^(trojan-landing|socks5-landing)-[0-9]+-(sb|xray)$ ]] || return 0
     fi
     case "$stem" in
+        xhttp-cdn) [[ "$srv" == xray ]] || return 0; _tag='xhttp-cdn'; _cfgs=("${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}") ;;
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
         socks5-xray) [[ "$srv" == xray ]] || return 0; _keys=(socks5-xray) ;;
         trojan-sb) [[ "$srv" == sing-box ]] || return 0; _keys=(trojan-sb) ;;
@@ -3718,7 +3719,7 @@ confirm_deployment_replacement() {
 standalone_tag_set() { # $1 = core -> standalone inbound tags, one per line
     case "$1" in
         sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in snell-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
-        xray) printf '%s\n' trojan-landing socks5-landing ;;
+        xray) printf '%s\n' trojan-landing socks5-landing xhttp-cdn ;;
         *) return 1 ;;
     esac
 }
@@ -4019,10 +4020,11 @@ _preserve_sync_env_ports() {
     [[ "$_core" == 'xray' || "$_core" == 'sing-box' ]] || return 0
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
     command -v jq >/dev/null 2>&1 || return 0
-    for _tag in trojan-landing socks5-landing; do
+    for _tag in trojan-landing socks5-landing xhttp-cdn; do
         case "$_tag" in
             trojan-landing) _var='TROJAN_PORT' ;;
             socks5-landing) _var='SOCKS_PORT' ;;
+            xhttp-cdn) _var='XHTTP_CDN_PORT' ;;
         esac
         [[ -z "${!_var:-}" ]] || continue
         _port=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r --arg tag "$_tag" '[.inbounds[]? | select(.tag == $tag) | (.port // .listen_port // empty)] | first // empty' 2>/dev/null) || continue

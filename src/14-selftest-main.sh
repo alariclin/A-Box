@@ -3451,10 +3451,10 @@ EOF_SELFTEST_IPT
         UUID=00000000-0000-4000-8000-000000000000 \
         _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client.json") \
             || { echo 'FAIL: CDN client render'; failures=$((failures + 1)); }
-        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 2083 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
+        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 443 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN client fields'; failures=$((failures + 1)); }
         case "$_cdn_link" in
-            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
+            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:443?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
             *) echo 'FAIL: CDN client link'; failures=$((failures + 1)); ;;
         esac
         # Default CDN client must carry no pin and no insecure/legacy fields.
@@ -3518,6 +3518,29 @@ EOF_SELFTEST_IPT
         fi
     else
         selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
+    fi
+
+    # XHTTP+CDN lifecycle wiring: state round-trip under a fixture
+    # ABOX_DIR, menu entry deploys (no placeholder), env expectation.
+    if selftest_has jq && selftest_has openssl; then
+        local _cdn_state_dir="$tmp/xhttp-cdn-state"
+        mkdir -p "$_cdn_state_dir" || { echo 'FAIL: CDN state tmp dir'; failures=$((failures + 1)); }
+        ( ABOX_DIR="$_cdn_state_dir"
+          _xhttp_cdn_state_write cdn.example.invalid 2083 /xhttp-cdn 00000000-0000-4000-8000-000000000000 1 "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem"           && _xhttp_cdn_state_read           && [[ "$XHTTP_CDN_STATE_DOMAIN" == 'cdn.example.invalid' && "$XHTTP_CDN_STATE_PORT" == '2083' && "$XHTTP_CDN_STATE_ENABLED" == '1' ]]           && [[ "$(stat -c %a "$_cdn_state_dir/xhttp-cdn/key.pem")" == '600' ]]           && [[ "$(stat -c %a "$_cdn_state_dir/xhttp-cdn")" == '700' ]] ) \
+            || { echo 'FAIL: CDN state write/read round-trip'; failures=$((failures + 1)); }
+        ( ABOX_DIR="$_cdn_state_dir"
+          printf 'DOMAIN=bad_domain!\nPORT=2083\nPATH=/xhttp-cdn\nUUID=00000000-0000-4000-8000-000000000000\nENABLED=1\n' > "$_cdn_state_dir/xhttp-cdn/state.env"
+          ! _xhttp_cdn_state_read ) \
+            || { echo 'FAIL: CDN state reader must reject a bad domain'; failures=$((failures + 1)); }
+        declare -F deploy_xhttp_cdn >/dev/null && declare -F xhttp_cdn_menu >/dev/null \
+            && declare -F disable_xhttp_cdn >/dev/null && declare -F enable_xhttp_cdn >/dev/null \
+            && declare -F remove_xhttp_cdn >/dev/null \
+            || { echo 'FAIL: CDN lifecycle functions must exist'; failures=$((failures + 1)); }
+        # Client dial-port override is honoured.
+        ABOX_CDN_CLIENT_PORT=8443 UUID=00000000-0000-4000-8000-000000000000 \
+        _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client8443.json") \
+            || { echo 'FAIL: CDN client port override render'; failures=$((failures + 1)); }
+        case "$_cdn_link" in *'@cdn.example.invalid:8443?'*) ;; *) echo 'FAIL: CDN client port override link'; failures=$((failures + 1)) ;; esac
     fi
 
     # D-leg (VLESS native encryption, opt-in): the default build keeps

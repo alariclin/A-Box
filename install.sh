@@ -7537,12 +7537,216 @@ _TR_MSG['ru:xhttp_menu_prompt']='Выберите [0–2]: '
 _TR_MSG['fa:xhttp_menu_prompt']='انتخاب [۰ تا ۲]: '
 _TR_MSG['zh-tw:xhttp_menu_prompt']='請選擇 [0-2]：'
 _TR_MSG['ja:xhttp_menu_prompt']='選択してください [0-2]: '
-_TR_MSG['zh:xhttp_cdn_unavailable']='CDN Full (strict) 部署尚未开放：需要一个 Cloudflare 托管域名（橙云）作回源验证，目前没有可用的受控域名；直连 Reality 是当前唯一可执行的 XHTTP 部署方式。'
-_TR_MSG['en:xhttp_cdn_unavailable']='CDN Full (strict) deployment is not available yet: it needs a Cloudflare-managed domain (orange cloud) for origin verification, and no controlled domain is available; Direct Reality is currently the only deployable XHTTP form.'
-_TR_MSG['ru:xhttp_cdn_unavailable']='Развёртывание CDN Full (strict) пока недоступно: для проверки источника требуется домен, управляемый Cloudflare (оранжевое облако), а доступного контролируемого домена нет; прямое развёртывание Reality — сейчас единственная доступная форма XHTTP.'
-_TR_MSG['fa:xhttp_cdn_unavailable']='استقرار CDN Full (strict) هنوز در دسترس نیست: برای راستی‌آزمایی مبدأ به دامنه‌ای تحت مدیریت Cloudflare (ابر نارنجی) نیاز است و دامنهٔ تحت کنترل در دسترس نیست؛ استقرار مستقیم Reality در حال حاضر تنها شکل قابل‌اجرای XHTTP است.'
-_TR_MSG['zh-tw:xhttp_cdn_unavailable']='CDN Full (strict) 部署尚未開放：需要一個 Cloudflare 託管網域（橙雲）作回源驗證，目前沒有可用的受控網域；直連 Reality 是目前唯一可執行的 XHTTP 部署方式。'
-_TR_MSG['ja:xhttp_cdn_unavailable']='CDN Full (strict) デプロイはまだ利用できません。オリジン検証のため Cloudflare 管理ドメイン（オレンジクラウド）が必要ですが、利用可能な管理対象ドメインがありません。直接 Reality が現在唯一実行可能な XHTTP 方式です。'
+_TR_MSG['zh:xhttp_cdn_title']='VLESS-XHTTP-CDN 部署（Cloudflare 橙云回源）'
+_TR_MSG['en:xhttp_cdn_title']='VLESS-XHTTP-CDN deployment (Cloudflare orange-cloud origin)'
+_TR_MSG['ru:xhttp_cdn_title']='Развёртывание VLESS-XHTTP-CDN (источник за оранжевым облаком Cloudflare)'
+_TR_MSG['fa:xhttp_cdn_title']='استقرار VLESS-XHTTP-CDN (مبدأ پشت ابر نارنجی Cloudflare)'
+_TR_MSG['zh-tw:xhttp_cdn_title']='VLESS-XHTTP-CDN 部署（Cloudflare 橙雲回源）'
+_TR_MSG['ja:xhttp_cdn_title']='VLESS-XHTTP-CDN デプロイ（Cloudflare オレンジクラウド経由）'
+_TR_MSG['zh:xhttp_cdn_guide1']='先在 Cloudflare 做好三件事：①域名 DNS 记录开橙云（代理状态）②SSL/TLS 加密模式选 Full (strict)③回源端口设为下方源站端口（Origin Rules 改写目标端口，或直接用 2083，Cloudflare 默认支持回源）。'
+_TR_MSG['en:xhttp_cdn_guide1']='First set up three things in Cloudflare: 1) the DNS record is orange-cloud (proxied); 2) SSL/TLS encryption mode is Full (strict); 3) the origin port is the origin port below (rewrite it with Origin Rules, or use 2083, which Cloudflare proxies by default).'
+_TR_MSG['ru:xhttp_cdn_guide1']='Сначала настройте в Cloudflare три вещи: 1) DNS-запись с оранжевым облаком (проксируется); 2) режим шифрования SSL/TLS — Full (strict); 3) порт источника равен порту ниже (перепишите через Origin Rules или используйте 2083 — Cloudflare проксирует его по умолчанию).'
+_TR_MSG['fa:xhttp_cdn_guide1']='نخست سه چیز را در Cloudflare تنظیم کنید: ۱) رکورد DNS ابر نارنجی (پروکسی‌شده) باشد؛ ۲) حالت رمزگذاری SSL/TLS روی Full (strict) باشد؛ ۳) درگاه مبدأ همان درگاه زیر باشد (با Origin Rules بازنویسی کنید یا از 2083 استفاده کنید که Cloudflare به‌طور پیش‌فرض پروکسی می‌کند).'
+_TR_MSG['zh-tw:xhttp_cdn_guide1']='先在 Cloudflare 做好三件事：①網域 DNS 記錄開橙雲（代理狀態）②SSL/TLS 加密模式選 Full (strict)③回源連接埠設為下方源站連接埠（Origin Rules 改寫目標連接埠，或直接用 2083，Cloudflare 預設支援回源）。'
+_TR_MSG['ja:xhttp_cdn_guide1']='まず Cloudflare で3つ設定してください：①DNS レコードがオレンジクラウド（プロキシ）②SSL/TLS 暗号化モードが Full (strict) ③オリジンポートが下のポート（Origin Rules で書き換えるか、Cloudflare が標準でプロキシする 2083 を使う）。'
+_TR_MSG['zh:xhttp_cdn_guide2']='证书用 Cloudflare Origin CA 证书（SSL/TLS→源服务器→创建证书）或受信公共证书；自签证书会被拒绝。客户端连域名 443，Cloudflare 再回源到本机源站端口。'
+_TR_MSG['en:xhttp_cdn_guide2']='Use a Cloudflare Origin CA certificate (SSL/TLS -> Origin Server -> Create Certificate) or a trusted public certificate; self-signed certificates are refused. Clients connect to the domain on 443 and Cloudflare forwards to this origin port.'
+_TR_MSG['ru:xhttp_cdn_guide2']='Используйте сертификат Cloudflare Origin CA (SSL/TLS -> Origin Server -> Create Certificate) или доверенный публичный сертификат; самоподписанные отклоняются. Клиенты подключаются к домену на порт 443, а Cloudflare пересылает на этот порт источника.'
+_TR_MSG['fa:xhttp_cdn_guide2']='از گواهی Cloudflare Origin CA (SSL/TLS -> Origin Server -> Create Certificate) یا گواهی عمومی معتبر استفاده کنید؛ گواهی خودامضا رد می‌شود. کلاینت‌ها به دامنه روی 443 وصل می‌شوند و Cloudflare به این درگاه مبدأ می‌فرستد.'
+_TR_MSG['zh-tw:xhttp_cdn_guide2']='證書用 Cloudflare Origin CA 證書（SSL/TLS→源伺服器→建立證書）或受信公共證書；自簽證書會被拒絕。用戶端連網域 443，Cloudflare 再回源到本機源站連接埠。'
+_TR_MSG['ja:xhttp_cdn_guide2']='証明書は Cloudflare Origin CA 証明書（SSL/TLS → オリジンサーバー → 証明書を作成）か信頼できる公開証明書を使ってください。自己署名は拒否されます。クライアントはドメインの 443 に接続し、Cloudflare がこのオリジンポートへ転送します。'
+_TR_MSG['zh:xhttp_cdn_guide3']='另外建议：Cloudflare 开启 HTTP/2 to Origin，并为该路径建 Cache Rule 设为 Bypass cache，避免缓存/改写打断 XHTTP 长连接；源站端口对外开放，建议在云防火墙只放行 Cloudflare 回源网段。'
+_TR_MSG['en:xhttp_cdn_guide3']='Also recommended: enable HTTP/2 to Origin in Cloudflare and add a Cache Rule setting this path to Bypass cache, so caching/rewrites cannot break the long XHTTP connection. The origin port is reachable from the internet; restrict it to Cloudflare origin ranges in your cloud firewall if you can.'
+_TR_MSG['ru:xhttp_cdn_guide3']='Также рекомендуется: включите в Cloudflare HTTP/2 to Origin и добавьте Cache Rule с Bypass cache для этого пути, чтобы кэш/переписывания не рвали долгое соединение XHTTP. Порт источника доступен из интернета; по возможности ограничьте его диапазонами Cloudflare в облачном фаерволе.'
+_TR_MSG['fa:xhttp_cdn_guide3']='همچنین پیشنهاد می‌شود: در Cloudflare گزینه HTTP/2 to Origin را روشن کنید و برای این مسیر Cache Rule با Bypass cache بگذارید تا کش/بازنویسی اتصال بلند XHTTP را قطع نکند. درگاه مبدأ از اینترنت دسترس‌پذیر است؛ اگر می‌توانید در فایروال ابری آن را به بازه‌های Cloudflare محدود کنید.'
+_TR_MSG['zh-tw:xhttp_cdn_guide3']='另外建議：Cloudflare 開啟 HTTP/2 to Origin，並為該路徑建 Cache Rule 設為 Bypass cache，避免快取/改寫打斷 XHTTP 長連線；源站連接埠對外開放，建議在雲防火牆只放行 Cloudflare 回源網段。'
+_TR_MSG['ja:xhttp_cdn_guide3']='あわせて推奨：Cloudflare で HTTP/2 to Origin を有効化し、このパスに Bypass cache の Cache Rule を設定して、キャッシュ/書き換えで XHTTP の長時間接続が切れないようにしてください。オリジンポートはインターネットから到達可能です。可能ならクラウドファイアウォールで Cloudflare のオリジン範囲のみに制限してください。'
+_TR_MSG['zh:xhttp_cdn_domain_prompt']='CDN 域名（如 cdn.example.invalid）：'
+_TR_MSG['en:xhttp_cdn_domain_prompt']='CDN domain (e.g. cdn.example.invalid): '
+_TR_MSG['ru:xhttp_cdn_domain_prompt']='Домен CDN (например, cdn.example.invalid): '
+_TR_MSG['fa:xhttp_cdn_domain_prompt']='دامنه CDN (مانند cdn.example.invalid): '
+_TR_MSG['zh-tw:xhttp_cdn_domain_prompt']='CDN 網域（如 cdn.example.invalid）：'
+_TR_MSG['ja:xhttp_cdn_domain_prompt']='CDN ドメイン（例 cdn.example.invalid）: '
+_TR_MSG['zh:xhttp_cdn_port_prompt']='源站端口 [2083]：'
+_TR_MSG['en:xhttp_cdn_port_prompt']='Origin port [2083]: '
+_TR_MSG['ru:xhttp_cdn_port_prompt']='Порт источника [2083]: '
+_TR_MSG['fa:xhttp_cdn_port_prompt']='درگاه مبدأ [2083]: '
+_TR_MSG['zh-tw:xhttp_cdn_port_prompt']='源站連接埠 [2083]：'
+_TR_MSG['ja:xhttp_cdn_port_prompt']='オリジンポート [2083]: '
+_TR_MSG['zh:xhttp_cdn_path_prompt']='XHTTP 路径 [/xhttp-cdn]：'
+_TR_MSG['en:xhttp_cdn_path_prompt']='XHTTP path [/xhttp-cdn]: '
+_TR_MSG['ru:xhttp_cdn_path_prompt']='Путь XHTTP [/xhttp-cdn]: '
+_TR_MSG['fa:xhttp_cdn_path_prompt']='مسیر XHTTP [/xhttp-cdn]: '
+_TR_MSG['zh-tw:xhttp_cdn_path_prompt']='XHTTP 路徑 [/xhttp-cdn]：'
+_TR_MSG['ja:xhttp_cdn_path_prompt']='XHTTP パス [/xhttp-cdn]: '
+_TR_MSG['zh:xhttp_cdn_cert_choice']='证书来源：1 输入证书/私钥文件路径  2 粘贴 PEM 文本'
+_TR_MSG['en:xhttp_cdn_cert_choice']='Certificate source: 1 enter cert/key file paths  2 paste PEM text'
+_TR_MSG['ru:xhttp_cdn_cert_choice']='Источник сертификата: 1 ввести пути к файлам сертификата/ключа  2 вставить текст PEM'
+_TR_MSG['fa:xhttp_cdn_cert_choice']='منبع گواهی: ۱ مسیر فایل گواهی/کلید را وارد کنید  ۲ متن PEM را بچسبانید'
+_TR_MSG['zh-tw:xhttp_cdn_cert_choice']='證書來源：1 輸入證書/私鑰檔案路徑  2 貼上 PEM 文本'
+_TR_MSG['ja:xhttp_cdn_cert_choice']='証明書の入手方法：1 証明書/鍵ファイルのパスを入力  2 PEM テキストを貼り付け'
+_TR_MSG['zh:xhttp_cdn_cert_choice_prompt']='请选择 [1-2]：'
+_TR_MSG['en:xhttp_cdn_cert_choice_prompt']='Select [1-2]: '
+_TR_MSG['ru:xhttp_cdn_cert_choice_prompt']='Выберите [1-2]: '
+_TR_MSG['fa:xhttp_cdn_cert_choice_prompt']='انتخاب [۱ تا ۲]: '
+_TR_MSG['zh-tw:xhttp_cdn_cert_choice_prompt']='請選擇 [1-2]：'
+_TR_MSG['ja:xhttp_cdn_cert_choice_prompt']='選択してください [1-2]: '
+_TR_MSG['zh:xhttp_cdn_cert_path_prompt']='证书文件路径：'
+_TR_MSG['en:xhttp_cdn_cert_path_prompt']='Certificate file path: '
+_TR_MSG['ru:xhttp_cdn_cert_path_prompt']='Путь к файлу сертификата: '
+_TR_MSG['fa:xhttp_cdn_cert_path_prompt']='مسیر فایل گواهی: '
+_TR_MSG['zh-tw:xhttp_cdn_cert_path_prompt']='證書檔案路徑：'
+_TR_MSG['ja:xhttp_cdn_cert_path_prompt']='証明書ファイルのパス: '
+_TR_MSG['zh:xhttp_cdn_key_path_prompt']='私钥文件路径：'
+_TR_MSG['en:xhttp_cdn_key_path_prompt']='Private key file path: '
+_TR_MSG['ru:xhttp_cdn_key_path_prompt']='Путь к файлу закрытого ключа: '
+_TR_MSG['fa:xhttp_cdn_key_path_prompt']='مسیر فایل کلید خصوصی: '
+_TR_MSG['zh-tw:xhttp_cdn_key_path_prompt']='私鑰檔案路徑：'
+_TR_MSG['ja:xhttp_cdn_key_path_prompt']='秘密鍵ファイルのパス: '
+_TR_MSG['zh:xhttp_cdn_paste_cert']='粘贴证书 PEM（以 -----END CERTIFICATE----- 行结束）：'
+_TR_MSG['en:xhttp_cdn_paste_cert']='Paste the certificate PEM (ending with the -----END CERTIFICATE----- line):'
+_TR_MSG['ru:xhttp_cdn_paste_cert']='Вставьте PEM сертификата (заканчивается строкой -----END CERTIFICATE-----):'
+_TR_MSG['fa:xhttp_cdn_paste_cert']='PEM گواهی را بچسبانید (با خط -----END CERTIFICATE----- تمام می‌شود):'
+_TR_MSG['zh-tw:xhttp_cdn_paste_cert']='貼上證書 PEM（以 -----END CERTIFICATE----- 行結束）：'
+_TR_MSG['ja:xhttp_cdn_paste_cert']='証明書 PEM を貼り付けてください（-----END CERTIFICATE----- の行で終了）:'
+_TR_MSG['zh:xhttp_cdn_paste_key']='粘贴私钥 PEM（以 -----END ... PRIVATE KEY----- 行结束）：'
+_TR_MSG['en:xhttp_cdn_paste_key']='Paste the private key PEM (ending with the -----END ... PRIVATE KEY----- line):'
+_TR_MSG['ru:xhttp_cdn_paste_key']='Вставьте PEM закрытого ключа (заканчивается строкой -----END ... PRIVATE KEY-----):'
+_TR_MSG['fa:xhttp_cdn_paste_key']='PEM کلید خصوصی را بچسبانید (با خط -----END ... PRIVATE KEY----- تمام می‌شود):'
+_TR_MSG['zh-tw:xhttp_cdn_paste_key']='貼上私鑰 PEM（以 -----END ... PRIVATE KEY----- 行結束）：'
+_TR_MSG['ja:xhttp_cdn_paste_key']='秘密鍵 PEM を貼り付けてください（-----END ... PRIVATE KEY----- の行で終了）:'
+_TR_MSG['zh:xhttp_cdn_bad_domain']='域名格式非法：%s'
+_TR_MSG['en:xhttp_cdn_bad_domain']='Invalid domain format: %s'
+_TR_MSG['ru:xhttp_cdn_bad_domain']='Недопустимый формат домена: %s'
+_TR_MSG['fa:xhttp_cdn_bad_domain']='قالب دامنه نامعتبر است: %s'
+_TR_MSG['zh-tw:xhttp_cdn_bad_domain']='網域格式不合法：%s'
+_TR_MSG['ja:xhttp_cdn_bad_domain']='ドメイン形式が無効です: %s'
+_TR_MSG['zh:xhttp_cdn_bad_path']='XHTTP 路径非法（须以 / 开头，只含字母数字 . _ -）：%s'
+_TR_MSG['en:xhttp_cdn_bad_path']='Invalid XHTTP path (must start with / and contain only letters, digits, . _ -): %s'
+_TR_MSG['ru:xhttp_cdn_bad_path']='Недопустимый путь XHTTP (должен начинаться с / и содержать только буквы, цифры, . _ -): %s'
+_TR_MSG['fa:xhttp_cdn_bad_path']='مسیر XHTTP نامعتبر است (باید با / شروع شود و فقط حرف، رقم و . _ - داشته باشد): %s'
+_TR_MSG['zh-tw:xhttp_cdn_bad_path']='XHTTP 路徑不合法（須以 / 開頭，只含字母數字 . _ -）：%s'
+_TR_MSG['ja:xhttp_cdn_bad_path']='XHTTP パスが無効です（/ で始まり、英数字と . _ - のみ）: %s'
+_TR_MSG['zh:xhttp_cdn_cert_invalid']='证书校验未通过（须覆盖该域名、未过期、非自签且与私钥匹配），已中止，未改动现有配置。'
+_TR_MSG['en:xhttp_cdn_cert_invalid']='Certificate validation failed (it must cover the domain, be unexpired, not self-signed, and match the key). Aborted; the existing config was not changed.'
+_TR_MSG['ru:xhttp_cdn_cert_invalid']='Проверка сертификата не пройдена (он должен покрывать домен, не быть просроченным или самоподписанным и соответствовать ключу). Прервано; существующая конфигурация не изменена.'
+_TR_MSG['fa:xhttp_cdn_cert_invalid']='راستی‌آزمایی گواهی ناموفق بود (باید دامنه را پوشش دهد، منقضی نشده و خودامضا نباشد و با کلید بخواند). متوقف شد؛ پیکربندی موجود تغییر نکرد.'
+_TR_MSG['zh-tw:xhttp_cdn_cert_invalid']='證書校驗未通過（須覆蓋該網域、未過期、非自簽且與私鑰匹配），已中止，未改動現有設定。'
+_TR_MSG['ja:xhttp_cdn_cert_invalid']='証明書の検証に失敗しました（ドメインをカバーし、期限切れ・自己署名でなく、鍵と一致する必要があります）。中止しました。既存の設定は変更されていません。'
+_TR_MSG['zh:xhttp_cdn_cf_confirm']='确认 Cloudflare 已开橙云且加密模式为 Full (strict)？ [y/n]（直接回车=否）'
+_TR_MSG['en:xhttp_cdn_cf_confirm']='Confirm Cloudflare orange cloud is on and the encryption mode is Full (strict)? [y/n] (Enter = No) '
+_TR_MSG['ru:xhttp_cdn_cf_confirm']='Подтверждаете, что оранжевое облако Cloudflare включено и режим шифрования — Full (strict)? [y/n] (Enter = нет) '
+_TR_MSG['fa:xhttp_cdn_cf_confirm']='تأیید می‌کنید ابر نارنجی Cloudflare روشن و حالت رمزگذاری Full (strict) است؟ [y/n] (Enter = خیر) '
+_TR_MSG['zh-tw:xhttp_cdn_cf_confirm']='確認 Cloudflare 已開橙雲且加密模式為 Full (strict)？ [y/n]（直接回車=否）'
+_TR_MSG['ja:xhttp_cdn_cf_confirm']='Cloudflare のオレンジクラウドが有効で、暗号化モードが Full (strict) であることを確認しますか？ [y/n]（Enter=いいえ）'
+_TR_MSG['zh:xhttp_cdn_cancelled']='已取消，未改动现有配置。'
+_TR_MSG['en:xhttp_cdn_cancelled']='Cancelled; the existing config was not changed.'
+_TR_MSG['ru:xhttp_cdn_cancelled']='Отменено; существующая конфигурация не изменена.'
+_TR_MSG['fa:xhttp_cdn_cancelled']='لغو شد؛ پیکربندی موجود تغییر نکرد.'
+_TR_MSG['zh-tw:xhttp_cdn_cancelled']='已取消，未改動現有設定。'
+_TR_MSG['ja:xhttp_cdn_cancelled']='キャンセルしました。既存の設定は変更されていません。'
+_TR_MSG['zh:xhttp_cdn_dns_warn']='[!] 域名 %s 当前解析结果异常（%s）：橙云应解析到 Cloudflare 地址；若解析到本机 IP 说明还是灰云，客户端将直连源站。请到 Cloudflare 检查后再用。'
+_TR_MSG['en:xhttp_cdn_dns_warn']='[!] Domain %s currently resolves oddly (%s): an orange-cloud record should resolve to Cloudflare addresses; resolving to this server means grey cloud and clients would reach the origin directly. Check Cloudflare before use.'
+_TR_MSG['ru:xhttp_cdn_dns_warn']='[!] Домен %s сейчас разрешается странно (%s): запись с оранжевым облаком должна разрешаться в адреса Cloudflare; разрешение на этот сервер означает серое облако, и клиенты попадут прямо на источник. Проверьте Cloudflare перед использованием.'
+_TR_MSG['fa:xhttp_cdn_dns_warn']='[!] دامنه %s در حال حاضر عجیب حل می‌شود (%s): رکورد ابر نارنجی باید به نشانی‌های Cloudflare حل شود؛ حل‌شدن به این سرور یعنی ابر خاکستری و کلاینت‌ها مستقیم به مبدأ می‌رسند. پیش از استفاده Cloudflare را بررسی کنید.'
+_TR_MSG['zh-tw:xhttp_cdn_dns_warn']='[!] 網域 %s 目前解析結果異常（%s）：橙雲應解析到 Cloudflare 位址；若解析到本機 IP 說明還是灰雲，用戶端將直連源站。請到 Cloudflare 檢查後再用。'
+_TR_MSG['ja:xhttp_cdn_dns_warn']='[!] ドメイン %s の解決結果が通常と異なります（%s）。オレンジクラウドなら Cloudflare のアドレスに解決されるはずです。このサーバーに解決される場合はグレークラウドで、クライアントがオリジンへ直接届きます。使用前に Cloudflare を確認してください。'
+_TR_MSG['zh:xhttp_cdn_done']='XHTTP-CDN 已部署：客户端连 %s:443，Cloudflare 回源到本机 %s 端口。'
+_TR_MSG['en:xhttp_cdn_done']='XHTTP-CDN deployed: clients connect to %s:443 and Cloudflare forwards to origin port %s on this server.'
+_TR_MSG['ru:xhttp_cdn_done']='XHTTP-CDN развёрнут: клиенты подключаются к %s:443, а Cloudflare пересылает на порт источника %s этого сервера.'
+_TR_MSG['fa:xhttp_cdn_done']='XHTTP-CDN مستقر شد: کلاینت‌ها به %s:443 وصل می‌شوند و Cloudflare به درگاه مبدأ %s این سرور می‌فرستد.'
+_TR_MSG['zh-tw:xhttp_cdn_done']='XHTTP-CDN 已部署：用戶端連 %s:443，Cloudflare 回源到本機 %s 連接埠。'
+_TR_MSG['ja:xhttp_cdn_done']='XHTTP-CDN をデプロイしました。クライアントは %s:443 に接続し、Cloudflare がこのサーバーのオリジンポート %s へ転送します。'
+_TR_MSG['zh:xhttp_cdn_health_ok']='本机健康检查通过：源站端口 TLS 握手与 XHTTP 端点正常（ALPN %s）。Cloudflare 橙云段需在客户端实连确认。'
+_TR_MSG['en:xhttp_cdn_health_ok']='Local health check passed: TLS handshake and the XHTTP endpoint on the origin port are fine (ALPN %s). Confirm the Cloudflare orange-cloud leg with a real client connection.'
+_TR_MSG['ru:xhttp_cdn_health_ok']='Локальная проверка пройдена: рукопожатие TLS и конечная точка XHTTP на порту источника в порядке (ALPN %s). Участок оранжевого облака Cloudflare подтвердите реальным подключением клиента.'
+_TR_MSG['fa:xhttp_cdn_health_ok']='بررسی سلامت محلی گذشت: دست‌دادن TLS و نقطه پایانی XHTTP روی درگاه مبدأ سالم است (ALPN %s). بخش ابر نارنجی Cloudflare را با اتصال واقعی کلاینت تأیید کنید.'
+_TR_MSG['zh-tw:xhttp_cdn_health_ok']='本機健康檢查通過：源站連接埠 TLS 握手與 XHTTP 端點正常（ALPN %s）。Cloudflare 橙雲段需在用戶端實連確認。'
+_TR_MSG['ja:xhttp_cdn_health_ok']='ローカルヘルスチェック合格：オリジンポートの TLS ハンドシェイクと XHTTP エンドポイントは正常です（ALPN %s）。Cloudflare オレンジクラウド区間は実クライアント接続で確認してください。'
+_TR_MSG['zh:xhttp_cdn_health_fail']='[!] 本机健康检查未通过：源站端口 TLS/XHTTP 探测失败，节点已保留但请检查 Xray 日志与证书。'
+_TR_MSG['en:xhttp_cdn_health_fail']='[!] Local health check failed: the TLS/XHTTP probe on the origin port failed. The node is kept; check the Xray log and certificate.'
+_TR_MSG['ru:xhttp_cdn_health_fail']='[!] Локальная проверка не пройдена: проба TLS/XHTTP на порту источника не удалась. Узел сохранён; проверьте журнал Xray и сертификат.'
+_TR_MSG['fa:xhttp_cdn_health_fail']='[!] بررسی سلامت محلی ناموفق بود: کاوش TLS/XHTTP روی درگاه مبدأ شکست خورد. گره نگه داشته شد؛ گزارش Xray و گواهی را بررسی کنید.'
+_TR_MSG['zh-tw:xhttp_cdn_health_fail']='[!] 本機健康檢查未通過：源站連接埠 TLS/XHTTP 探測失敗，節點已保留但請檢查 Xray 日誌與證書。'
+_TR_MSG['ja:xhttp_cdn_health_fail']='[!] ローカルヘルスチェック不合格：オリジンポートの TLS/XHTTP プローブに失敗しました。ノードは保持されています。Xray ログと証明書を確認してください。'
+_TR_MSG['zh:xhttp_cdn_status_on']='当前状态：已启用（%s，源站端口 %s）'
+_TR_MSG['en:xhttp_cdn_status_on']='Status: enabled (%s, origin port %s)'
+_TR_MSG['ru:xhttp_cdn_status_on']='Состояние: включено (%s, порт источника %s)'
+_TR_MSG['fa:xhttp_cdn_status_on']='وضعیت: فعال (%s، درگاه مبدأ %s)'
+_TR_MSG['zh-tw:xhttp_cdn_status_on']='目前狀態：已啟用（%s，源站連接埠 %s）'
+_TR_MSG['ja:xhttp_cdn_status_on']='状態：有効（%s、オリジンポート %s）'
+_TR_MSG['zh:xhttp_cdn_status_off']='当前状态：已关闭（%s，源站端口 %s，配置保留可恢复）'
+_TR_MSG['en:xhttp_cdn_status_off']='Status: disabled (%s, origin port %s, settings kept for restore)'
+_TR_MSG['ru:xhttp_cdn_status_off']='Состояние: отключено (%s, порт источника %s, настройки сохранены для восстановления)'
+_TR_MSG['fa:xhttp_cdn_status_off']='وضعیت: غیرفعال (%s، درگاه مبدأ %s، تنظیمات برای بازیابی نگه داشته شده)'
+_TR_MSG['zh-tw:xhttp_cdn_status_off']='目前狀態：已關閉（%s，源站連接埠 %s，設定保留可恢復）'
+_TR_MSG['ja:xhttp_cdn_status_off']='状態：無効（%s、オリジンポート %s、復旧用に設定を保持）'
+_TR_MSG['zh:xhttp_cdn_status_none']='当前状态：未部署'
+_TR_MSG['en:xhttp_cdn_status_none']='Status: not deployed'
+_TR_MSG['ru:xhttp_cdn_status_none']='Состояние: не развёрнуто'
+_TR_MSG['fa:xhttp_cdn_status_none']='وضعیت: مستقر نشده'
+_TR_MSG['zh-tw:xhttp_cdn_status_none']='目前狀態：未部署'
+_TR_MSG['ja:xhttp_cdn_status_none']='状態：未デプロイ'
+_TR_MSG['zh:xhttp_cdn_menu_deploy']='部署 / 重新部署'
+_TR_MSG['en:xhttp_cdn_menu_deploy']='Deploy / redeploy'
+_TR_MSG['ru:xhttp_cdn_menu_deploy']='Развернуть / переразвернуть'
+_TR_MSG['fa:xhttp_cdn_menu_deploy']='استقرار / استقرار دوباره'
+_TR_MSG['zh-tw:xhttp_cdn_menu_deploy']='部署 / 重新部署'
+_TR_MSG['ja:xhttp_cdn_menu_deploy']='デプロイ / 再デプロイ'
+_TR_MSG['zh:xhttp_cdn_menu_disable']='关闭（保留配置，可恢复）'
+_TR_MSG['en:xhttp_cdn_menu_disable']='Disable (keep settings, restorable)'
+_TR_MSG['ru:xhttp_cdn_menu_disable']='Отключить (настройки сохранить, можно восстановить)'
+_TR_MSG['fa:xhttp_cdn_menu_disable']='غیرفعال‌کردن (تنظیمات می‌ماند، قابل بازیابی)'
+_TR_MSG['zh-tw:xhttp_cdn_menu_disable']='關閉（保留設定，可恢復）'
+_TR_MSG['ja:xhttp_cdn_menu_disable']='無効化（設定を保持、復旧可能）'
+_TR_MSG['zh:xhttp_cdn_menu_enable']='恢复启用'
+_TR_MSG['en:xhttp_cdn_menu_enable']='Re-enable'
+_TR_MSG['ru:xhttp_cdn_menu_enable']='Включить снова'
+_TR_MSG['fa:xhttp_cdn_menu_enable']='فعال‌کردن دوباره'
+_TR_MSG['zh-tw:xhttp_cdn_menu_enable']='恢復啟用'
+_TR_MSG['ja:xhttp_cdn_menu_enable']='再有効化'
+_TR_MSG['zh:xhttp_cdn_menu_remove']='彻底删除'
+_TR_MSG['en:xhttp_cdn_menu_remove']='Remove completely'
+_TR_MSG['ru:xhttp_cdn_menu_remove']='Удалить полностью'
+_TR_MSG['fa:xhttp_cdn_menu_remove']='حذف کامل'
+_TR_MSG['zh-tw:xhttp_cdn_menu_remove']='徹底刪除'
+_TR_MSG['ja:xhttp_cdn_menu_remove']='完全に削除'
+_TR_MSG['zh:xhttp_cdn_menu_prompt']='请选择 [0-4]：'
+_TR_MSG['en:xhttp_cdn_menu_prompt']='Select [0-4]: '
+_TR_MSG['ru:xhttp_cdn_menu_prompt']='Выберите [0–4]: '
+_TR_MSG['fa:xhttp_cdn_menu_prompt']='انتخاب [۰ تا ۴]: '
+_TR_MSG['zh-tw:xhttp_cdn_menu_prompt']='請選擇 [0-4]：'
+_TR_MSG['ja:xhttp_cdn_menu_prompt']='選択してください [0-4]: '
+_TR_MSG['zh:xhttp_cdn_disabled_done']='XHTTP-CDN 已关闭：入站已移除，域名/证书配置保留，可随时恢复。'
+_TR_MSG['en:xhttp_cdn_disabled_done']='XHTTP-CDN disabled: the inbound is removed; domain/certificate settings are kept and can be restored any time.'
+_TR_MSG['ru:xhttp_cdn_disabled_done']='XHTTP-CDN отключён: входящее подключение удалено; настройки домена/сертификата сохранены и могут быть восстановлены в любое время.'
+_TR_MSG['fa:xhttp_cdn_disabled_done']='XHTTP-CDN غیرفعال شد: ورودی حذف شد؛ تنظیمات دامنه/گواهی نگه داشته شده و هر وقت قابل بازیابی است.'
+_TR_MSG['zh-tw:xhttp_cdn_disabled_done']='XHTTP-CDN 已關閉：入站已移除，網域/證書設定保留，可隨時恢復。'
+_TR_MSG['ja:xhttp_cdn_disabled_done']='XHTTP-CDN を無効化しました。インバウンドは削除され、ドメイン/証明書の設定は保持され、いつでも復旧できます。'
+_TR_MSG['zh:xhttp_cdn_removed_done']='XHTTP-CDN 已彻底删除（入站、证书状态、链接与注册表已清理）。'
+_TR_MSG['en:xhttp_cdn_removed_done']='XHTTP-CDN removed completely (inbound, certificate state, link and registry cleaned up).'
+_TR_MSG['ru:xhttp_cdn_removed_done']='XHTTP-CDN удалён полностью (входящее подключение, состояние сертификата, ссылка и реестр очищены).'
+_TR_MSG['fa:xhttp_cdn_removed_done']='XHTTP-CDN کامل حذف شد (ورودی، وضعیت گواهی، پیوند و ثبت پاک شد).'
+_TR_MSG['zh-tw:xhttp_cdn_removed_done']='XHTTP-CDN 已徹底刪除（入站、證書狀態、連結與註冊表已清理）。'
+_TR_MSG['ja:xhttp_cdn_removed_done']='XHTTP-CDN を完全に削除しました（インバウンド、証明書状態、リンク、レジストリを整理）。'
+_TR_MSG['zh:xhttp_cdn_remove_confirm']='确认彻底删除 XHTTP-CDN？域名/证书配置将一并清除，不可恢复。 [y/n]（直接回车=否）'
+_TR_MSG['en:xhttp_cdn_remove_confirm']='Remove XHTTP-CDN completely? The domain/certificate settings will be cleared too and cannot be restored. [y/n] (Enter = No) '
+_TR_MSG['ru:xhttp_cdn_remove_confirm']='Удалить XHTTP-CDN полностью? Настройки домена/сертификата тоже будут очищены без восстановления. [y/n] (Enter = нет) '
+_TR_MSG['fa:xhttp_cdn_remove_confirm']='XHTTP-CDN کامل حذف شود؟ تنظیمات دامنه/گواهی هم پاک می‌شود و قابل بازیابی نیست. [y/n] (Enter = خیر) '
+_TR_MSG['zh-tw:xhttp_cdn_remove_confirm']='確認徹底刪除 XHTTP-CDN？網域/證書設定將一併清除，不可恢復。 [y/n]（直接回車=否）'
+_TR_MSG['ja:xhttp_cdn_remove_confirm']='XHTTP-CDN を完全に削除しますか？ドメイン/証明書の設定も消え、復旧できません。[y/n]（Enter=いいえ）'
+_TR_MSG['zh:xhttp_cdn_no_state']='没有已保存的 XHTTP-CDN 配置，请先部署。'
+_TR_MSG['en:xhttp_cdn_no_state']='No saved XHTTP-CDN settings; deploy first.'
+_TR_MSG['ru:xhttp_cdn_no_state']='Сохранённых настроек XHTTP-CDN нет; сначала разверните.'
+_TR_MSG['fa:xhttp_cdn_no_state']='تنظیمات ذخیره‌شده XHTTP-CDN نیست؛ نخست مستقر کنید.'
+_TR_MSG['zh-tw:xhttp_cdn_no_state']='沒有已保存的 XHTTP-CDN 設定，請先部署。'
+_TR_MSG['ja:xhttp_cdn_no_state']='保存済みの XHTTP-CDN 設定がありません。まずデプロイしてください。'
+_TR_MSG['zh:xhttp_cdn_link_title']='XHTTP-CDN 节点链接（经 Cloudflare 域名 443）：'
+_TR_MSG['en:xhttp_cdn_link_title']='XHTTP-CDN node link (via the Cloudflare domain on 443):'
+_TR_MSG['ru:xhttp_cdn_link_title']='Ссылка узла XHTTP-CDN (через домен Cloudflare на порт 443):'
+_TR_MSG['fa:xhttp_cdn_link_title']='پیوند گره XHTTP-CDN (از راه دامنه Cloudflare روی 443):'
+_TR_MSG['zh-tw:xhttp_cdn_link_title']='XHTTP-CDN 節點連結（經 Cloudflare 網域 443）：'
+_TR_MSG['ja:xhttp_cdn_link_title']='XHTTP-CDN ノードリンク（Cloudflare ドメイン 443 経由）:'
 _TR_MSG['zh:reality_mlkem_notice_unverified']='未核实：Stash 是否支持 ML-KEM 尚无公开证据；Streisand、V2Box 按内置 Xray 内核版本推断能连，未见针对 v26.11.9 的实测。'
 _TR_MSG['en:reality_mlkem_notice_unverified']='Not verified: no public evidence whether Stash supports ML-KEM; Streisand and V2Box are inferred to connect from their bundled Xray-core versions, with no live test against v26.11.9.'
 _TR_MSG['ru:reality_mlkem_notice_unverified']='Не проверено: нет открытых данных о поддержке ML-KEM в Stash; Streisand и V2Box, по версии встроенного Xray-core, предположительно подключаются, но живой проверки на v26.11.9 нет.'
@@ -14686,7 +14890,7 @@ clear_abox_env_vars() {
     unset HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
-    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
+    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT XHTTP_CDN_PORT XHTTP_CDN_DOMAIN
     # SS_IMPL/HY2_IMPL are read bare ("$SS_IMPL") in deploy paths after
     # load_abox_env clears state mid-deploy; under set -u an unset here
     # killed ALL deploys (S2 2026-12-07). Reset to empty, never unset.
@@ -14730,7 +14934,7 @@ validate_abox_env_semantics() {
             *) return 1 ;;
         esac
     fi
-    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_canonical_port "$value" || return 1
     done
@@ -14738,7 +14942,7 @@ validate_abox_env_semantics() {
         valid_canonical_port "${HY2_RANGE_START:-}" && valid_canonical_port "${HY2_RANGE_END:-}" || return 1
         (( 10#$HY2_RANGE_START <= 10#$HY2_RANGE_END )) || return 1
     fi
-    for p in VLESS_SNI VISION_SNI XHTTP_SNI HY2_DOMAIN; do
+    for p in VLESS_SNI VISION_SNI XHTTP_SNI HY2_DOMAIN XHTTP_CDN_DOMAIN; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_domain "$value" || return 1
     done
@@ -14900,6 +15104,7 @@ allowed = {
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
     "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
+    "XHTTP_CDN_PORT", "XHTTP_CDN_DOMAIN",
     "SS_IMPL", "HY2_IMPL",
 }
 seen = set()
@@ -17810,6 +18015,7 @@ _prune_standalone_link_file() {
         [[ "$stem" =~ ^(trojan-landing|socks5-landing)-[0-9]+-(sb|xray)$ ]] || return 0
     fi
     case "$stem" in
+        xhttp-cdn) [[ "$srv" == xray ]] || return 0; _tag='xhttp-cdn'; _cfgs=("${XRAY_SLOT_CFG:-/usr/local/etc/xray/config.json}") ;;
         trojan-xray) [[ "$srv" == xray ]] || return 0; _keys=(trojan-xray) ;;
         socks5-xray) [[ "$srv" == xray ]] || return 0; _keys=(socks5-xray) ;;
         trojan-sb) [[ "$srv" == sing-box ]] || return 0; _keys=(trojan-sb) ;;
@@ -21287,7 +21493,7 @@ confirm_deployment_replacement() {
 standalone_tag_set() { # $1 = core -> standalone inbound tags, one per line
     case "$1" in
         sing-box) printf '%s\n' trojan-landing tuic-in anytls-in shadowtls-in snell-in socks5-landing mixed-in socks-in vmess-ws-in vless-ws-in ;;
-        xray) printf '%s\n' trojan-landing socks5-landing ;;
+        xray) printf '%s\n' trojan-landing socks5-landing xhttp-cdn ;;
         *) return 1 ;;
     esac
 }
@@ -21588,10 +21794,11 @@ _preserve_sync_env_ports() {
     [[ "$_core" == 'xray' || "$_core" == 'sing-box' ]] || return 0
     [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 0
     command -v jq >/dev/null 2>&1 || return 0
-    for _tag in trojan-landing socks5-landing; do
+    for _tag in trojan-landing socks5-landing xhttp-cdn; do
         case "$_tag" in
             trojan-landing) _var='TROJAN_PORT' ;;
             socks5-landing) _var='SOCKS_PORT' ;;
+            xhttp-cdn) _var='XHTTP_CDN_PORT' ;;
         esac
         [[ -z "${!_var:-}" ]] || continue
         _port=$(jsonc_strip_comments "$_cfg" 2>/dev/null | jq -r --arg tag "$_tag" '[.inbounds[]? | select(.tag == $tag) | (.port // .listen_port // empty)] | first // empty' 2>/dev/null) || continue
@@ -31920,7 +32127,7 @@ reset_protocol_vars() {
     unset HY2_CERT_SHA256_FP HY2_CERT_PUBKEY_SHA256_B64 HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT
     unset HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END ENABLE_KEEPALIVE
-    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
+    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT XHTTP_CDN_PORT XHTTP_CDN_DOMAIN
 }
 
 path_parent_chain_safe() {
@@ -32166,6 +32373,8 @@ PY_WRITE_ENV_OLD
         printf 'SS_WHITELIST_IP=%s\n' "$(env_quote "${SS_WHITELIST_IP:-}")"
         printf 'SOCKS_PORT=%s\n' "$(env_quote "${SOCKS_PORT:-}")"
         printf 'TROJAN_PORT=%s\n' "$(env_quote "${TROJAN_PORT:-}")"
+        printf 'XHTTP_CDN_PORT=%s\n' "$(env_quote "${XHTTP_CDN_PORT:-}")"
+        printf 'XHTTP_CDN_DOMAIN=%s\n' "$(env_quote "${XHTTP_CDN_DOMAIN:-}")"
         printf 'VLESS_ENC=%s\n' "$(env_quote "${VLESS_ENC:-0}")"
         printf 'VLESS_ENC_PORT=%s\n' "$(env_quote "${VLESS_ENC_PORT:-}")"
         printf 'VLESS_ENC_XHTTP_PORT=%s\n' "$(env_quote "${VLESS_ENC_XHTTP_PORT:-}")"
@@ -33491,7 +33700,7 @@ _xrc_live_enc_leg() { # $1=tag $2=port
 _xrc_expected_ports() { # $1 = env file
     local _envf="$1" _var='' _val='' _core='' _enc_flag='' _unparseable=0
     local -A _raw=()
-    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for _var in CORE VLESS_PORT XHTTP_PORT SS_PORT SS_IMPL SOCKS_PORT TROJAN_PORT VLESS_ENC VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         _val=$(_xrc_env_port_value "$_envf" "$_var" 2>/dev/null || true)
         _raw["$_var"]="$_val"
     done
@@ -33534,6 +33743,16 @@ _xrc_expected_ports() { # $1 = env file
         fi
         printf '%s\n' "$_val"
     done
+    # XHTTP-CDN is an xray-only standalone inbound: its recorded port
+    # is always an xray expectation while set (disable clears it).
+    _val="${_raw[XHTTP_CDN_PORT]:-}"
+    if [[ -n "$_val" ]]; then
+        if [[ "$_val" =~ ^[0-9]+$ && "${#_val}" -le 5 ]] && (( 10#$_val >= 1 && 10#$_val <= 65535 )); then
+            printf '%s\n' "$((10#$_val))"
+        else
+            _unparseable=1
+        fi
+    fi
     if [[ "$_enc_flag" != '0' && "$_core" != 'singbox' && "$_core" != 'hysteria' && "$_core" != 'shadowsocks' ]]; then
         local _leg='' _ordinary='' _tag=''
         for _leg in VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
@@ -34457,7 +34676,7 @@ load_state() {
     parsed=$(umask 077; mktemp /tmp/A-Box-helper-env.XXXXXX) || return 1
     if ! python3 -I - "$ENV" > "$parsed" <<'PY_HELPER_ENV'; then
 import shlex,sys
-allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT"}
+allowed={"CORE","MODE","VLESS_PORT","XHTTP_PORT","HY2_BASE_PORT","HY2_MONITOR_PORT","HY2_HOP","HY2_HOP_IMPL","HY2_RANGE_START","HY2_RANGE_END","INGRESS_IF","SS_PORT","SS_IMPL","HY2_IMPL","TRAFFIC_LIMIT_GB","TRAFFIC_LIMIT_MODE","SOCKS_PORT","XHTTP_CDN_PORT"}
 seen=set()
 with open(sys.argv[1],encoding="utf-8",errors="strict") as h:
     for raw in h:
@@ -35097,6 +35316,7 @@ if [[ -z "$failed_srv" && "$HY2_PROBE_GATE" == 1 && "${HY2_HOP:-}" == true && "$
 fi
 [[ -n "$failed_srv" || -z "${VLESS_PORT:-}" ]] || check_socket_or_fail tcp "$VLESS_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || -z "${XHTTP_PORT:-}" ]] || check_socket_or_fail tcp "$XHTTP_PORT" "$MAIN_PID" "$MAIN_SRV"
+[[ -n "$failed_srv" || -z "${XHTTP_CDN_PORT:-}" || "$MAIN_SRV" != xray ]] || check_socket_or_fail tcp "$XHTTP_CDN_PORT" "$MAIN_PID" "$MAIN_SRV"
 [[ -n "$failed_srv" || "$HY2_PROBE_GATE" == 0 || -z "${HY2_MONITOR_PORT:-}" ]] || check_socket_or_fail udp "$HY2_MONITOR_PORT" "$HY2_PID" "$HY2_SRV"
 if [[ -z "$failed_srv" && -n "${SS_PORT:-}" ]]; then
     # H-04: skip when the running config no longer carries this
@@ -35246,7 +35466,7 @@ if [[ "${failed_kind:-}" == socket ]]; then
         load_state 2>/dev/null || true
         _recheck_ports=''
         case "${failed_proto:-}" in
-            tcp) _recheck_ports="${VLESS_PORT:-} ${XHTTP_PORT:-} ${SS_PORT:-} ${SOCKS_PORT:-}" ;;
+            tcp) _recheck_ports="${VLESS_PORT:-} ${XHTTP_PORT:-} ${SS_PORT:-} ${SOCKS_PORT:-} ${XHTTP_CDN_PORT:-}" ;;
             udp) _recheck_ports="${SS_PORT:-} ${HY2_MONITOR_PORT:-}" ;;
         esac
         _recheck_stale=1
@@ -36299,7 +36519,7 @@ _rebuild_load_live_port_defaults() {
                         # ENC leg live its port was claimed as the
                         # main XHTTP port. Enc-first, an -enc leg
                         # yields no evidence of any class.
-                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
+                        _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty elif (.tag // "") == "xhttp-cdn" then empty elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" else empty end'
                     else
                         # Q1-4: protocol + flow first, tag auxiliary.
                         # The old test required "vision" in the tag, so
@@ -36940,9 +37160,8 @@ build_xray_config() {
 
 # ============ XHTTP+CDN inbound generator (verification branch) ============
 # Renders ONE VLESS+XHTTP+TLS inbound (tag "xhttp-cdn") as a JSON object.
-# This is a building block for the later menu-18 CDN wiring; it does NOT
-# touch build_xray_config, the existing XHTTP/ALL/Reality paths, or any
-# deployed state. The CDN hostname is always a runtime parameter — no real
+# Used by the menu-18 CDN lifecycle wiring below; it does NOT touch
+# build_xray_config or the existing XHTTP/ALL/Reality paths. The CDN hostname is always a runtime parameter — no real
 # domain is ever hardcoded here (fixtures use cdn.example.invalid).
 #   abox_render_xhttp_cdn_inbound <domain> <cert_file> <key_file> <out_file>
 # Env: ABOX_CDN_PORT (default 2083), ABOX_CDN_PATH (default /xhttp-cdn),
@@ -37222,6 +37441,444 @@ abox_render_xhttp_cdn_inbound() {
     rmdir -- "$_stage" 2>/dev/null || true
     umask "$_umask"
     return 0
+}
+
+# ============ XHTTP+CDN lifecycle wiring (menu 18 -> 8 -> 2) ============
+# Standalone add-on inbound (tag "xhttp-cdn") merged into the live Xray
+# config, mirroring the Trojan landing pattern: minimal Xray install
+# when the binary is missing, merged-config validation (loopback
+# guard, mainland-block sync, port-conflict gate, xray run -test),
+# backup + rollback on restart/firewall failure, standalone link +
+# multi-user registry + subscription refresh, desired-config publish
+# for auto-recovery, post-deploy backup snapshot. Domain, origin port,
+# path, UUID and the Origin CA / public certificate pair are runtime
+# input only and persist under $ABOX_DIR/xhttp-cdn/ (0700, files 0600)
+# so disable keeps them for re-enable and backups carry them. The
+# client link always dials the Cloudflare domain on 443; the origin
+# port (default 2083) is only the Cloudflare -> origin leg.
+xhttp_cdn_state_dir() { printf '%s' "${ABOX_DIR:-/etc/ddr}/xhttp-cdn"; }
+
+# _xhttp_cdn_state_read: load DOMAIN/PORT/PATH/UUID/ENABLED from the
+# state file into XHTTP_CDN_STATE_* globals. rc 1 = no usable state.
+# The file is parsed, never sourced; every value is revalidated.
+_xhttp_cdn_state_read() {
+    local _dir='' _f='' _k='' _v=''
+    XHTTP_CDN_STATE_DOMAIN='' XHTTP_CDN_STATE_PORT='' XHTTP_CDN_STATE_PATH=''
+    XHTTP_CDN_STATE_UUID='' XHTTP_CDN_STATE_ENABLED=''
+    _dir=$(xhttp_cdn_state_dir); _f="$_dir/state.env"
+    [[ -f "$_f" && ! -L "$_f" ]] || return 1
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            DOMAIN) XHTTP_CDN_STATE_DOMAIN="$_v" ;;
+            PORT) XHTTP_CDN_STATE_PORT="$_v" ;;
+            PATH) XHTTP_CDN_STATE_PATH="$_v" ;;
+            UUID) XHTTP_CDN_STATE_UUID="$_v" ;;
+            ENABLED) XHTTP_CDN_STATE_ENABLED="$_v" ;;
+        esac
+    done < "$_f"
+    valid_domain "${XHTTP_CDN_STATE_DOMAIN:-}" || return 1
+    valid_canonical_port "${XHTTP_CDN_STATE_PORT:-}" || return 1
+    [[ "${XHTTP_CDN_STATE_PATH:-}" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || return 1
+    [[ "${XHTTP_CDN_STATE_UUID:-}" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+    case "${XHTTP_CDN_STATE_ENABLED:-}" in 0|1) ;; *) return 1 ;; esac
+    [[ -f "$_dir/cert.pem" && ! -L "$_dir/cert.pem" && -f "$_dir/key.pem" && ! -L "$_dir/key.pem" ]] || return 1
+    return 0
+}
+
+_xhttp_cdn_state_write() { # $1=domain $2=port $3=path $4=uuid $5=enabled $6=cert $7=key
+    local _dir='' _tmp=''
+    _dir=$(xhttp_cdn_state_dir)
+    [[ ! -L "$_dir" ]] || return 1
+    install -d -m 700 -- "$_dir" || return 1
+    chmod 700 -- "$_dir" 2>/dev/null || return 1
+    install_file_atomically "$6" "$_dir/cert.pem" 600 || return 1
+    install_file_atomically "$7" "$_dir/key.pem" 600 || return 1
+    _tmp=$(mktemp "$_dir/.state.XXXXXX") || return 1
+    printf 'DOMAIN=%s\nPORT=%s\nPATH=%s\nUUID=%s\nENABLED=%s\n' "$1" "$2" "$3" "$4" "$5" > "$_tmp" \
+        || { rm -f -- "$_tmp"; return 1; }
+    chmod 600 -- "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    mv -f -- "$_tmp" "$_dir/state.env" || { rm -f -- "$_tmp"; return 1; }
+    return 0
+}
+
+# _xhttp_cdn_live_uuid <cfg>: client id of the live xhttp-cdn inbound.
+_xhttp_cdn_live_uuid() {
+    local _cfg="${1:-/usr/local/etc/xray/config.json}"
+    [[ -f "$_cfg" && ! -L "$_cfg" ]] || return 1
+    jsonc_strip_comments "$_cfg" 2>/dev/null \
+        | jq -r 'first(.inbounds[]? | select(.tag == "xhttp-cdn")) | .settings.clients[0].id // empty' 2>/dev/null
+}
+
+# _xhttp_cdn_ensure_xray: minimal Xray install (binary, geo data, seed
+# config, service unit) when missing; no-op pieces otherwise. Mirrors
+# deploy_xray_trojan_landing.
+_xhttp_cdn_ensure_xray() {
+    local cfg='/usr/local/etc/xray/config.json'
+    abox_fetch_guard_start "xray xhttp-cdn"
+    if [[ ! -x /usr/local/bin/xray ]]; then
+        local xray_tmp xray_zip xray_ext
+        get_architecture
+        xray_tmp=$(abox_mktemp_exec_dir A-Box-xray-cdn) || die "$(tr_msg dp_xray_tmpdir)"
+        ABOX_DEPLOY_TX_TMP="$xray_tmp"
+        xray_zip="$xray_tmp/xray_core.zip"
+        xray_ext="$xray_tmp/xray_ext"
+        mkdir -p "$xray_ext" || die 'Xray extraction directory creation failed.'
+        clear_core_release_resolution XTLS/Xray-core
+        fetch_github_release XTLS/Xray-core xray_core.zip "$xray_zip"
+        extract_zip_member_safely "$xray_zip" xray "$xray_ext/xray" || die "$(tr_msg dp_xray_extract)"
+        [[ -f "$xray_ext/xray" && ! -L "$xray_ext/xray" ]] || die "$(tr_msg dp_xray_bin)"
+        chmod 755 "$xray_ext/xray" || die 'Xray staged binary chmod failed.'
+        "$xray_ext/xray" version >/dev/null 2>&1 || die 'Xray staged binary execution check failed.'
+        install_binary_atomically "$xray_ext/xray" /usr/local/bin/xray || die 'Xray binary atomic install failed.'
+        /usr/local/bin/xray version >/dev/null 2>&1 || die "$(tr_msg dp_xray_exec)"
+        prepare_abox_runtime_config_dir xray /usr/local/etc/xray || die 'Xray config directory creation failed.'
+        rm -rf -- "$xray_tmp"
+        ABOX_DEPLOY_TX_TMP=''
+    fi
+    if [[ ! -f /usr/local/share/xray/geoip.dat || ! -f /usr/local/share/xray/geosite.dat ]]; then
+        local _geo_tmp
+        _geo_tmp=$(mktemp -d /tmp/A-Box-xray-geo.XXXXXX) || die "$(tr_msg dp_geo_tmpdir)"
+        ABOX_DEPLOY_TX_TMP="$_geo_tmp"
+        install -d -m 755 /usr/local/share/xray || die 'Xray data directory creation failed.'
+        fetch_geo_data geoip.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat' "$_geo_tmp/geoip.dat"
+        fetch_geo_data geosite.dat 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat' "$_geo_tmp/geosite.dat"
+        install_file_atomically "$_geo_tmp/geoip.dat" /usr/local/share/xray/geoip.dat 644 || die "$(tr_msg dp_geoip_write)"
+        install_file_atomically "$_geo_tmp/geosite.dat" /usr/local/share/xray/geosite.dat 644 || die "$(tr_msg dp_geosite_write)"
+        rm -rf -- "$_geo_tmp"
+        ABOX_DEPLOY_TX_TMP=''
+    fi
+    abox_fetch_guard_stop
+    if [[ ! -f "$cfg" || -L "$cfg" || ! -s "$cfg" ]]; then
+        local seed_json
+        seed_json=$(mktemp /tmp/A-Box-xray-seed.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+        jq -n '{log:{loglevel:"warning",access:"/var/log/A-Box-xray-access.log",error:"/var/log/A-Box-xray-error.log"},inbounds:[],routing:{rules:[{type:"field",ip:["127.0.0.0/8","::1/128"],outboundTag:"block"}]},outbounds:[{protocol:"freedom",tag:"direct"},{protocol:"blackhole",tag:"block"}]}' > "$seed_json" || { rm -f "$seed_json"; die "$(tr_msg dp_xray_seed)"; }
+        prepare_abox_runtime_config_dir xray /usr/local/etc/xray || { rm -f "$seed_json"; die 'Xray config directory creation failed.'; }
+        install_file_atomically "$seed_json" "$cfg" 600 || { rm -f "$seed_json"; die "$(tr_msg dp_xray_cfg)"; }
+        rm -f "$seed_json"
+    fi
+    ensure_xray_service_unit || die "$(tr_msg dp_xray_unit)"
+}
+
+# _xhttp_cdn_apply <domain> <port> <path> <uuid> <cert> <key>
+# Render + merge the inbound, validate, install, restart, open the
+# firewall, persist state/env/link/registry, publish desired config,
+# snapshot, refresh subscription. rc 0 = deployed and healthy;
+# rc 1 = deployed but local health probe failed (node kept, like the
+# Reality verification failure posture). Hard failures die() after
+# rollback, mirroring deploy_xray_trojan_landing.
+_xhttp_cdn_apply() {
+    local domain="$1" port="$2" path="$3" uuid="$4" cert="$5" key="$6"
+    local cfg='/usr/local/etc/xray/config.json'
+    local tmp_json='' tmp_cfg='' cfg_bak='' _cfg_stripped='' _tcfg_d='' old_port=''
+    local listen_addr='' link='' _dir=''
+    _dir=$(xhttp_cdn_state_dir)
+    _xhttp_cdn_ensure_xray
+    _cfg_stripped=$(mktemp /tmp/A-Box-cfg-stripped.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    jsonc_strip_comments "$cfg" 2>/dev/null > "$_cfg_stripped" || true
+    # Uniqueness gate: a foreign inbound squatting the tag (or a
+    # duplicated tag) is never silently replaced.
+    if jq -e '.inbounds[]? | select(.tag == "xhttp-cdn")' "$_cfg_stripped" >/dev/null 2>&1; then
+        jq -e '[.inbounds[]? | select(.tag == "xhttp-cdn")] as $same | (($same | length) == 1 and $same[0].protocol == "vless" and $same[0].streamSettings.network == "xhttp" and $same[0].streamSettings.security == "tls")' "$_cfg_stripped" >/dev/null 2>&1 \
+            || { rm -f -- "$_cfg_stripped"; die "Tag 'xhttp-cdn' is already used by an independent inbound or appears more than once; refusing to replace it."; }
+    fi
+    old_port=$(jq -r 'first(.inbounds[]? | select(.tag == "xhttp-cdn")) | (if (.port | type) == "number" then (.port | tostring) else empty end)' "$_cfg_stripped" 2>/dev/null || true)
+    listen_addr=$(wildcard_listen_address) || { rm -f -- "$_cfg_stripped"; die 'Failed to determine the wildcard listen address.'; }
+    tmp_json=$(mktemp /tmp/A-Box-xhttp-cdn-inbound.XXXXXX) || { rm -f -- "$_cfg_stripped"; die "$(tr_msg dp_tmpfile)"; }
+    # Replacing our own live inbound: the port is busy by definition.
+    local _skip=0
+    [[ -n "$old_port" && "$old_port" == "$port" ]] && _skip=1
+    if ! ABOX_CDN_PORT="$port" ABOX_CDN_PATH="$path" ABOX_CDN_ALPN=h2 \
+            ABOX_CDN_LISTEN="$listen_addr" ABOX_CDN_SKIP_PORT_CHECK="$_skip" \
+            UUID="$uuid" abox_render_xhttp_cdn_inbound "$domain" "$cert" "$key" "$tmp_json"; then
+        rm -f -- "$tmp_json" "$_cfg_stripped"
+        die "$(tr_msg xhttp_cdn_cert_invalid)"
+    fi
+    _tcfg_d=$(mktemp -d /tmp/A-Box-xray-cfg.XXXXXX) || { rm -f -- "$tmp_json" "$_cfg_stripped"; die "$(tr_msg dp_tmpfile)"; }
+    tmp_cfg="$_tcfg_d/config.json"
+    # Merge preserving extra multi-user clients of the replaced inbound.
+    if ! jq --slurpfile nb "$tmp_json" \
+            '.inbounds = (.inbounds // [])
+             | (.inbounds | map(select(.tag == "xhttp-cdn"))) as $old
+             | .inbounds |= (map(select(.tag != "xhttp-cdn"))
+                 + [$nb[] as $new
+                    | (($old | first) as $ex
+                       | if ($ex and ($ex.settings.clients | type == "array") and ($ex.settings.clients | length) > 1
+                              and ($new.settings.clients | type == "array") and ($new.settings.clients | length) > 0) then
+                             $new | .settings.clients = ([$new.settings.clients[0]] + $ex.settings.clients[1:])
+                         else $new end)])' \
+            "$_cfg_stripped" > "$tmp_cfg" 2>/dev/null; then
+        rm -f -- "$tmp_cfg" "$tmp_json" "$_cfg_stripped"; rm -rf -- "$_tcfg_d"; die "$(tr_msg dp_xray_json)"
+    fi
+    rm -f -- "$tmp_json" "$_cfg_stripped"
+    jq empty "$tmp_cfg" >/dev/null 2>&1 || { rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die "$(tr_msg dp_xray_json)"; }
+    xray_apply_loopback_guard "$tmp_cfg" || { rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die 'Xray loopback guard enforcement failed; refusing to install the unguarded config.'; }
+    cn_sync_json_config xray "$tmp_cfg" || { rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die "$(tr_msg cn_block_derive_fail)"; }
+    if ! check_merged_inbounds_no_port_conflict "$tmp_cfg" xray; then
+        rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"
+        die "Refusing to install a config with two inbounds on the same address/port (${_ABOX_GATE_CONFLICT_DESC:-unknown}); change the port of one of the conflicting inbounds and run the deploy again."
+    fi
+    if ! XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" >/dev/null 2>&1; then
+        XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$tmp_cfg" 2>&1 | tail -5
+        rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die "$(tr_msg dp_xray_check)"
+    fi
+    cfg_bak=$(mktemp /tmp/A-Box-cfg-bak.XXXXXX) || { rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die "$(tr_msg dp_tmpfile)"; }
+    cp -a -- "$cfg" "$cfg_bak" && chmod 600 -- "$cfg_bak" || { rm -f -- "$cfg_bak" "$tmp_cfg"; rm -rf -- "$_tcfg_d"; die 'Config backup failed; refusing to replace the live config without a backup.'; }
+    install_file_atomically "$tmp_cfg" "$cfg" 600 || { rm -f -- "$tmp_cfg" "$cfg_bak"; rm -rf -- "$_tcfg_d"; die "$(tr_msg dp_xray_cfg)"; }
+    rm -f -- "$tmp_cfg"; rm -rf -- "$_tcfg_d"
+    prepare_abox_runtime_permissions xray 2>/dev/null || true
+    restart_service_soft xray || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; rm -f -- "$cfg_bak"; die "$(tr_msg dp_xray_restart)"; }
+    ( allowPort "$port" tcp ) || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; rm -f -- "$cfg_bak"; die "$(tprintf dp_fw_allow "${port}/tcp")"; }
+    save_firewall_rules || { restore_cfg_backup "$cfg_bak" "$cfg" || msg "${RED}[!] $(tr_msg rollback_copy_fail)${NC}"; restart_service_soft xray 2>/dev/null || true; _recycle_port_rules_if_unused "$port" 2>/dev/null || true; rm -f -- "$cfg_bak"; die "$(tr_msg pi_fw_persist_fail)"; }
+    ensure_service_running_soft xray || { rm -f -- "$cfg_bak"; die "$(tr_msg dp_xray_restart)"; }
+    if [[ "$old_port" =~ ^[0-9]+$ && "$old_port" != "$port" ]]; then
+        _recycle_port_rules_if_unused "$old_port" 2>/dev/null || true
+    fi
+    rm -f -- "$cfg_bak"
+    set_desired_state RUNNING || die "$(tr_msg dp_desired_xray)"
+    # Persist state + .env expectation + client link + registry.
+    _xhttp_cdn_state_write "$domain" "$port" "$path" "$uuid" 1 "$cert" "$key" \
+        || msg "${YELLOW}[!] XHTTP-CDN state persist failed; disable/restore may be unavailable.${NC}" >&2
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        env_set_value XHTTP_CDN_PORT "$port" || msg "${YELLOW}[!] XHTTP_CDN_PORT record failed; auto-recovery expectation may be stale.${NC}" >&2
+        env_set_value XHTTP_CDN_DOMAIN "$domain" || true
+    fi
+    XHTTP_CDN_PORT="$port" XHTTP_CDN_DOMAIN="$domain"
+    link=$(ABOX_CDN_PATH="$path" ABOX_CDN_ALPN=h2 UUID="$uuid" \
+        abox_render_xhttp_cdn_client "$domain" "$_dir/client.json" cdn) || link=''
+    if [[ -n "$link" ]]; then
+        register_standalone_link xhttp-cdn "$(tprintf sl_node_port 'VLESS-XHTTP-CDN (Xray)' "$port")" "$link"
+    fi
+    users_reg_ensure xray xhttp-cdn >/dev/null 2>&1 || true
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
+    setup_health_monitor >/dev/null 2>&1 || true
+    auto_backup_silent "post-deployment snapshot: xhttp-cdn (xray)" || msg "${YELLOW}[!] $(tr_msg bk_postdeploy_fail)${NC}"
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tprintf xhttp_cdn_done "$domain" "$port")${NC}"
+    if [[ -n "$link" ]]; then
+        msg "${BOLD}${CYAN}$(tr_msg xhttp_cdn_link_title)${NC}"
+        msg "${GREEN}${link}${NC}"
+        generate_qr "$link"
+    fi
+    # Local health probe: TLS handshake (SNI = domain, ALPN h2) plus
+    # an HTTPS request to the XHTTP path on the origin port. The
+    # Origin CA chain is not in the system store, so chain trust is
+    # not asserted here; certificate validity was proven at deploy.
+    local _alpn='' _http=''
+    _alpn=$(printf '' | timeout 10 openssl s_client -connect "127.0.0.1:${port}" -servername "$domain" -alpn h2 2>/dev/null | sed -n 's/^ALPN protocol: //p' | head -n 1)
+    _http=$(curl -sk --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' --resolve "${domain}:${port}:127.0.0.1" "https://${domain}:${port}${path}" 2>/dev/null || true)
+    if [[ "$_alpn" == 'h2' && "$_http" =~ ^[0-9]{3}$ && "$_http" != '000' ]]; then
+        msg "${GREEN}$(tprintf xhttp_cdn_health_ok "$_alpn")${NC}"
+        return 0
+    fi
+    msg "${YELLOW}$(tr_msg xhttp_cdn_health_fail)${NC}" >&2
+    return 1
+}
+
+# _xhttp_cdn_paste_pem <end-marker-regex> <out-file>: read PEM lines
+# from stdin until the END line; rc 1 on EOF before it / oversize.
+_xhttp_cdn_paste_pem() {
+    local _end="$1" _out="$2" _line='' _n=0
+    : > "$_out" || return 1
+    chmod 600 -- "$_out" || return 1
+    while IFS= read -r _line; do
+        _n=$((_n + 1))
+        (( _n <= 200 )) || return 1
+        printf '%s\n' "$_line" >> "$_out" || return 1
+        [[ "$_line" =~ $_end ]] && return 0
+    done
+    return 1
+}
+
+deploy_xhttp_cdn() {
+    local domain='' port='' path='' choice='' cert_src='' key_src=''
+    local cert_tmp='' key_tmp='' uuid='' confirm='' _dns='' _self=''
+    clear; msg "${BOLD}${GREEN}$(tr_msg xhttp_cdn_title)${NC}"
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+    msg "$(tr_msg xhttp_cdn_guide1)"
+    msg "$(tr_msg xhttp_cdn_guide2)"
+    msg "$(tr_msg xhttp_cdn_guide3)"
+    abox_answer_read xhttp_cdn_domain domain "$(tr_msg xhttp_cdn_domain_prompt)" || die "$(tr_msg pi_input_closed)"
+    domain="${domain,,}"
+    valid_domain "$domain" || die "$(tprintf xhttp_cdn_bad_domain "$domain")"
+    local _def_port=2083 _def_path='/xhttp-cdn'
+    if _xhttp_cdn_state_read; then
+        _def_port="$XHTTP_CDN_STATE_PORT"; _def_path="$XHTTP_CDN_STATE_PATH"
+        [[ -n "$domain" ]] || domain="$XHTTP_CDN_STATE_DOMAIN"
+    fi
+    abox_answer_read xhttp_cdn_port port "$(tr_msg xhttp_cdn_port_prompt)" || die "$(tr_msg pi_input_closed)"
+    port=$(normalize_fa_ar_digits "${port:-$_def_port}")
+    valid_port "$port" && ! is_reserved_port "$port" || die "$(tprintf pv_invalid port "$port")"
+    port="$((10#$port))"
+    abox_answer_read xhttp_cdn_path path "$(tr_msg xhttp_cdn_path_prompt)" || die "$(tr_msg pi_input_closed)"
+    path="${path:-$_def_path}"
+    [[ "$path" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || die "$(tprintf xhttp_cdn_bad_path "$path")"
+    msg "$(tr_msg xhttp_cdn_cert_choice)"
+    abox_answer_read xhttp_cdn_cert_choice choice "$(tr_msg xhttp_cdn_cert_choice_prompt)" || die "$(tr_msg pi_input_closed)"
+    choice=$(normalize_fa_ar_digits "${choice:-1}")
+    cert_tmp=$(mktemp /tmp/A-Box-cdn-cert.XXXXXX) || die "$(tr_msg dp_tmpfile)"
+    key_tmp=$(mktemp /tmp/A-Box-cdn-key.XXXXXX) || { rm -f -- "$cert_tmp"; die "$(tr_msg dp_tmpfile)"; }
+    chmod 600 -- "$cert_tmp" "$key_tmp" || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg dp_tmpfile)"; }
+    case "$choice" in
+        1)
+            abox_answer_read xhttp_cdn_cert_path cert_src "$(tr_msg xhttp_cdn_cert_path_prompt)" || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg pi_input_closed)"; }
+            abox_answer_read xhttp_cdn_key_path key_src "$(tr_msg xhttp_cdn_key_path_prompt)" || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg pi_input_closed)"; }
+            [[ -f "$cert_src" && -r "$cert_src" && -f "$key_src" && -r "$key_src" ]] \
+                || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg xhttp_cdn_cert_invalid)"; }
+            cp -- "$cert_src" "$cert_tmp" && cp -- "$key_src" "$key_tmp" \
+                || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg xhttp_cdn_cert_invalid)"; }
+            ;;
+        2)
+            msg "$(tr_msg xhttp_cdn_paste_cert)"
+            _xhttp_cdn_paste_pem '^-----END CERTIFICATE-----$' "$cert_tmp" \
+                || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg xhttp_cdn_cert_invalid)"; }
+            msg "$(tr_msg xhttp_cdn_paste_key)"
+            _xhttp_cdn_paste_pem '^-----END [A-Z ]*PRIVATE KEY-----$' "$key_tmp" \
+                || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg xhttp_cdn_cert_invalid)"; }
+            ;;
+        *)
+            rm -f -- "$cert_tmp" "$key_tmp"
+            die "$(tr_msg invalid_input): $choice"
+            ;;
+    esac
+    if ! abox_validate_xhttp_cdn_cert "$domain" "$cert_tmp" "$key_tmp"; then
+        rm -f -- "$cert_tmp" "$key_tmp"
+        die "$(tr_msg xhttp_cdn_cert_invalid)"
+    fi
+    # DNS sanity: orange cloud resolves to Cloudflare, never to this
+    # host. Warn-only (propagation / split DNS can lag); the explicit
+    # Full (strict) confirmation below is the gate.
+    _dns=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, - || true)
+    _self=$(read_cached_public_ip 2>/dev/null || true)
+    if [[ -z "$_dns" ]] || { [[ -n "$_self" ]] && [[ ",$_dns," == *",$_self,"* ]]; }; then
+        msg "${YELLOW}$(tprintf xhttp_cdn_dns_warn "$domain" "${_dns:-no-result}")${NC}"
+    fi
+    abox_answer_read xhttp_cdn_cf_confirm confirm "$(tr_msg xhttp_cdn_cf_confirm)" || { rm -f -- "$cert_tmp" "$key_tmp"; die "$(tr_msg pi_input_closed)"; }
+    if ! is_yes "$confirm"; then
+        rm -f -- "$cert_tmp" "$key_tmp"
+        msg "$(tr_msg xhttp_cdn_cancelled)"
+        return 1
+    fi
+    # Credential: keep the live/state UUID on redeploy, else fresh.
+    uuid=$(_xhttp_cdn_live_uuid 2>/dev/null || true)
+    if [[ ! "$uuid" =~ ^[0-9A-Fa-f-]{36}$ ]] && _xhttp_cdn_state_read; then
+        uuid="$XHTTP_CDN_STATE_UUID"
+    fi
+    if [[ ! "$uuid" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+        uuid=$(generate_robust_uuid) || { rm -f -- "$cert_tmp" "$key_tmp"; die 'UUID generation failed.'; }
+    fi
+    local _rc=0
+    _xhttp_cdn_apply "$domain" "$port" "$path" "$uuid" "$cert_tmp" "$key_tmp" || _rc=$?
+    rm -f -- "$cert_tmp" "$key_tmp"
+    return "$_rc"
+}
+
+# disable_xhttp_cdn: remove the inbound, keep state for restore.
+disable_xhttp_cdn() {
+    local _dir=''
+    _dir=$(xhttp_cdn_state_dir)
+    _xhttp_cdn_state_read || { msg "${RED}$(tr_msg xhttp_cdn_no_state)${NC}"; return 1; }
+    init_system_environment
+    load_optional_abox_env_or_die
+    if _xhttp_cdn_live_uuid >/dev/null 2>&1; then
+        _remove_inbounds_from_config xray xhttp-cdn || return 1
+    fi
+    _xhttp_cdn_state_write "$XHTTP_CDN_STATE_DOMAIN" "$XHTTP_CDN_STATE_PORT" \
+        "$XHTTP_CDN_STATE_PATH" "$XHTTP_CDN_STATE_UUID" 0 "$_dir/cert.pem" "$_dir/key.pem" || return 1
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        env_set_value XHTTP_CDN_PORT '' || true
+    fi
+    XHTTP_CDN_PORT=''
+    rm -f -- "${ABOX_DIR:-/etc/ddr}/standalone-links.d/xhttp-cdn.link" 2>/dev/null || true
+    _recycle_port_rules_if_unused "$XHTTP_CDN_STATE_PORT" 2>/dev/null || true
+    save_firewall_rules >/dev/null 2>&1 || true
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
+    setup_health_monitor >/dev/null 2>&1 || true
+    auto_backup_silent "post-disable snapshot: xhttp-cdn (xray)" || true
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tr_msg xhttp_cdn_disabled_done)${NC}"
+    return 0
+}
+
+# enable_xhttp_cdn: restore from saved state (cert revalidated).
+enable_xhttp_cdn() {
+    local _dir=''
+    _dir=$(xhttp_cdn_state_dir)
+    _xhttp_cdn_state_read || { msg "${RED}$(tr_msg xhttp_cdn_no_state)${NC}"; return 1; }
+    init_system_environment
+    load_optional_abox_env_or_die
+    light_preflight_check
+    if ! abox_validate_xhttp_cdn_cert "$XHTTP_CDN_STATE_DOMAIN" "$_dir/cert.pem" "$_dir/key.pem"; then
+        die "$(tr_msg xhttp_cdn_cert_invalid)"
+    fi
+    _xhttp_cdn_apply "$XHTTP_CDN_STATE_DOMAIN" "$XHTTP_CDN_STATE_PORT" \
+        "$XHTTP_CDN_STATE_PATH" "$XHTTP_CDN_STATE_UUID" "$_dir/cert.pem" "$_dir/key.pem"
+}
+
+# remove_xhttp_cdn: disable + clear state, link and registry.
+remove_xhttp_cdn() {
+    local _dir='' _confirm=''
+    _dir=$(xhttp_cdn_state_dir)
+    _xhttp_cdn_state_read || { msg "${RED}$(tr_msg xhttp_cdn_no_state)${NC}"; return 1; }
+    abox_answer_read xhttp_cdn_remove_confirm _confirm "$(tr_msg xhttp_cdn_remove_confirm)" || return 1
+    if ! is_yes "$_confirm"; then
+        msg "$(tr_msg xhttp_cdn_cancelled)"
+        return 1
+    fi
+    local _port="$XHTTP_CDN_STATE_PORT"
+    disable_xhttp_cdn >/dev/null 2>&1 || true
+    users_registry_remove xray xhttp-cdn || true
+    rm -f -- "${ABOX_DIR:-/etc/ddr}/standalone-links.d/xhttp-cdn.link" 2>/dev/null || true
+    if [[ -d "$_dir" && ! -L "$_dir" ]]; then
+        rm -f -- "$_dir/state.env" "$_dir/cert.pem" "$_dir/key.pem" "$_dir/client.json" 2>/dev/null || true
+        rmdir -- "$_dir" 2>/dev/null || true
+    fi
+    if [[ -f "${ABOX_ENV:-/etc/ddr/.env}" ]]; then
+        env_set_value XHTTP_CDN_PORT '' || true
+        env_set_value XHTTP_CDN_DOMAIN '' || true
+    fi
+    XHTTP_CDN_PORT='' XHTTP_CDN_DOMAIN=''
+    _recycle_port_rules_if_unused "$_port" 2>/dev/null || true
+    save_firewall_rules >/dev/null 2>&1 || true
+    _xrc_publish_desired_config >/dev/null 2>&1 || true
+    auto_backup_silent "post-remove snapshot: xhttp-cdn (xray)" || true
+    refresh_subscription_after_deploy || true
+    msg "${GREEN}$(tr_msg xhttp_cdn_removed_done)${NC}"
+    return 0
+}
+
+xhttp_cdn_menu() {
+    local _choice=''
+    while true; do
+        clear
+        msg "${CYAN}======================================================================${NC}"
+        msg "${BOLD}${GREEN}$(tr_msg xhttp_cdn_title)${NC}"
+        if _xhttp_cdn_state_read; then
+            if [[ "$XHTTP_CDN_STATE_ENABLED" == '1' ]]; then
+                msg "$(tprintf xhttp_cdn_status_on "$XHTTP_CDN_STATE_DOMAIN" "$XHTTP_CDN_STATE_PORT")"
+            else
+                msg "$(tprintf xhttp_cdn_status_off "$XHTTP_CDN_STATE_DOMAIN" "$XHTTP_CDN_STATE_PORT")"
+            fi
+        else
+            msg "$(tr_msg xhttp_cdn_status_none)"
+        fi
+        msg "${CYAN}1.${NC}  $(tr_msg xhttp_cdn_menu_deploy)"
+        msg "${CYAN}2.${NC}  $(tr_msg xhttp_cdn_menu_disable)"
+        msg "${CYAN}3.${NC}  $(tr_msg xhttp_cdn_menu_enable)"
+        msg "${CYAN}4.${NC}  $(tr_msg xhttp_cdn_menu_remove)"
+        msg "${CYAN}0.${NC}  $(tr_msg xhttp_menu_back)"
+        read -r -p "$(tr_msg xhttp_cdn_menu_prompt)" _choice || return 0
+        _choice=$(normalize_fa_ar_digits "${_choice:-}")
+        case "$_choice" in
+            1) deploy_xhttp_cdn; pause_return ;;
+            2) disable_xhttp_cdn; pause_return ;;
+            3) enable_xhttp_cdn; pause_return ;;
+            4) remove_xhttp_cdn; pause_return ;;
+            0|"") return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
+        esac
+    done
 }
 
 # ============ TLS 1.3 ALPN verdict probe (GPT 2026-11-29, problem 1) ============
@@ -57498,7 +58155,7 @@ sync_env_ports_after_removal() {
     # the var loop below.
     local envf="${ABOX_ENV:-/etc/ddr/.env}" var='' val='' cleared='' info='' cfg='' hy2p='' core='' p='' _ports='' _stripped='' _read_failed=0 _write_failed=0 _keep=0 _vp='' _lp='' _rlo='' _rhi='' _vlo='' _vhi='' _lrlo='' _lrhi='' _hy2line=''
     local -a live_ports=()
-    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=()
+    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=() _live_cdn=()
     local -a _val_parts=()
     local _jq_prog='' _cv='' _cp='' _xray_cfg_seen=0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
@@ -57533,7 +58190,7 @@ sync_env_ports_after_removal() {
             # CONF-16: enc legs classify FIRST (xhttp-enc also matches
             # the xhttp tag test, and used to keep XHTTP_PORT alive
             # while its own VLESS_ENC_XHTTP_PORT was never reconciled).
-            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif (.tag // "") == "xhttp-cdn" then "CDN \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
             _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
@@ -57551,6 +58208,7 @@ sync_env_ports_after_removal() {
                 TROJAN) _live_trojan+=("$_cp") ;;
                 ENCV) _live_enc_v+=("$_cp") ;;
                 ENCX) _live_enc_x+=("$_cp") ;;
+                CDN) _live_cdn+=("$_cp") ;;
                 # W7-OBS-4: the sing-box hysteria2 inbound listens on
                 # HY2_BASE_PORT (build_singbox_config, src/07), so it
                 # is a live Hy2 port source exactly like the official
@@ -57605,7 +58263,7 @@ sync_env_ports_after_removal() {
     local _sync_core='' _sync_enc_flag=''
     _sync_core=$(sed -n -e 's/^CORE=//p' -e 's/^export[[:space:]][[:space:]]*CORE=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
     _sync_enc_flag=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         # CONF-16: ENC state is xray-only saved state. With no xray
         # config at all (core switched away, stack pruned) the saved
         # flag/ports are the auto-restore record for switching back;
@@ -57634,6 +58292,7 @@ sync_env_ports_after_removal() {
             TROJAN_PORT) live_ports=("${_live_trojan[@]}") ;;
             VLESS_ENC_PORT) live_ports=("${_live_enc_v[@]}") ;;
             VLESS_ENC_XHTTP_PORT) live_ports=("${_live_enc_x[@]}") ;;
+            XHTTP_CDN_PORT) live_ports=("${_live_cdn[@]}") ;;
             *) live_ports=("${_live_hy2[@]}") ;;
         esac
         # R6C11-02: evaluate numeric/range/list specs, not literal
@@ -93116,8 +93775,9 @@ other_protocols_menu() {
            # deployment form, not xhttpSettings.mode. Direct Reality
            # deploys through the existing deploy_xray XHTTP path
            # (Reality SNI flow, network xhttp, security reality,
-           # mode auto, path /xhttp); CDN Full-strict is a structural
-           # entry only and never deploys (no CF-managed domain).
+           # mode auto, path /xhttp); CDN Full-strict opens the
+           # XHTTP-CDN lifecycle menu (deploy/disable/enable/remove,
+           # runtime domain + Origin CA certificate).
            # Q5-4: the trailing pause below must run only when a deploy
            # actually produced a result to acknowledge. A failed deploy
            # already pauses on the failure branch, and Back / empty
@@ -93134,7 +93794,7 @@ other_protocols_menu() {
            _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
            case "$_xhttp_choice" in
                1) if deploy_xray XHTTP; then _xhttp_needs_pause=1; else pause_return; fi; break ;;
-               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return; _xhttp_needs_pause=0 ;;
+               2) xhttp_cdn_menu; _xhttp_needs_pause=0 ;;
                0|"") break ;;
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac
@@ -96290,7 +96950,7 @@ EOF_V2N
     pause_return
 }
 
-# ============ XHTTP+CDN client sample (verification branch) ============
+# ============ XHTTP+CDN client renderer (menu-18 CDN wiring) ============
 # Renders a minimal Xray client config for the xhttp-cdn inbound and prints
 # the matching vless:// link to stdout. The domain is always a runtime
 # parameter — no real domain is ever hardcoded here (fixtures use
@@ -96372,6 +97032,10 @@ abox_render_xhttp_cdn_client() {
     local domain="${1:-}" out="${2:-}" profile="${3:-cdn}"
     local origin="${4:-${ABOX_CDN_ORIGIN:-}}" leaf="${5:-${ABOX_CDN_PIN_CERT:-}}"
     local port="${ABOX_CDN_PORT:-2083}" path="${ABOX_CDN_PATH:-/xhttp-cdn}"
+    # Client dial port: the cdn profile goes through the Cloudflare
+    # edge (443), never straight to the origin port; direct-origin-test
+    # dials the origin port. ABOX_CDN_CLIENT_PORT overrides either.
+    local client_port="${ABOX_CDN_CLIENT_PORT:-}"
     local alpn="${ABOX_CDN_ALPN:-h2}" socks_port="${ABOX_CDN_SOCKS_PORT:-10808}"
     local tmp_out='' _umask link_path pin='' address="$domain" tag='xhttp-cdn' fragment='XHTTP-CDN' _cdn_caller_exit_trap='' _cdn_caller_return_trap=''
     command -v jq >/dev/null 2>&1 || { printf 'xhttp-cdn: jq is required\n' >&2; return 1; }
@@ -96402,11 +97066,14 @@ abox_render_xhttp_cdn_client() {
             # pin-less client with rc 0 (R4-23(b) by reference).
             [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || { printf 'xhttp-cdn: leaf pin is not 64 hex chars\n' >&2; return 1; }
             address="$origin"
+            [[ -n "$client_port" ]] || client_port="$port"
             tag='direct-origin-test'
             fragment='XHTTP-CDN-DIRECT-ORIGIN-TEST'
             ;;
         *) printf 'xhttp-cdn: unknown profile: %s\n' "$profile" >&2; return 1 ;;
     esac
+    [[ -n "$client_port" ]] || client_port=443
+    valid_port "$client_port" || { printf 'xhttp-cdn: invalid client port: %s\n' "$client_port" >&2; return 1; }
     [[ ! -e "$out" || -f "$out" ]] || { printf 'xhttp-cdn: output path exists and is not a regular file: %s\n' "$out" >&2; return 1; }
     # R4-22: interruption cleanup -- same pattern as
     # abox_render_xhttp_cdn_inbound, installed BEFORE the temp file is
@@ -96426,7 +97093,7 @@ abox_render_xhttp_cdn_client() {
         --arg domain "$domain" \
         --arg address "$address" \
         --arg tag "$tag" \
-        --argjson port "$((10#$port))" \
+        --argjson port "$((10#$client_port))" \
         --argjson socks_port "$((10#$socks_port))" \
         --rawfile uuid <(printf '%s' "${UUID:-}") \
         --arg path "$path" \
@@ -96469,7 +97136,7 @@ abox_render_xhttp_cdn_client() {
     # origin (uri_host); the JSON above keeps the bare address, which
     # is what the client config needs.
     printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&fp=chrome&alpn=%s&type=xhttp&host=%s&path=%s&mode=packet-up%s#%s\n' \
-        "${UUID:-}" "$(uri_host "$address")" "$((10#$port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
+        "${UUID:-}" "$(uri_host "$address")" "$((10#$client_port))" "$domain" "$alpn" "$domain" "$link_path" "$pin_param" "$fragment" || return 1
     return 0
 }
 
@@ -106008,10 +106675,10 @@ EOF_SELFTEST_IPT
         UUID=00000000-0000-4000-8000-000000000000 \
         _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client.json") \
             || { echo 'FAIL: CDN client render'; failures=$((failures + 1)); }
-        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 2083 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
+        jq -e '.outbounds[0].settings.vnext[0].address == "cdn.example.invalid" and .outbounds[0].settings.vnext[0].port == 443 and .outbounds[0].streamSettings.security == "tls"' "$_cdn_tmp/client.json" >/dev/null 2>&1 \
             || { echo 'FAIL: CDN client fields'; failures=$((failures + 1)); }
         case "$_cdn_link" in
-            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:2083?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
+            'vless://00000000-0000-4000-8000-000000000000@cdn.example.invalid:443?encryption=none&security=tls&sni=cdn.example.invalid&fp=chrome&alpn=h2&type=xhttp&host=cdn.example.invalid&path=%2Fxhttp-cdn&mode=packet-up#XHTTP-CDN') ;;
             *) echo 'FAIL: CDN client link'; failures=$((failures + 1)); ;;
         esac
         # Default CDN client must carry no pin and no insecure/legacy fields.
@@ -106075,6 +106742,29 @@ EOF_SELFTEST_IPT
         fi
     else
         selftest_note 'XHTTP+CDN generator tests skipped (jq or openssl missing)'
+    fi
+
+    # XHTTP+CDN lifecycle wiring: state round-trip under a fixture
+    # ABOX_DIR, menu entry deploys (no placeholder), env expectation.
+    if selftest_has jq && selftest_has openssl; then
+        local _cdn_state_dir="$tmp/xhttp-cdn-state"
+        mkdir -p "$_cdn_state_dir" || { echo 'FAIL: CDN state tmp dir'; failures=$((failures + 1)); }
+        ( ABOX_DIR="$_cdn_state_dir"
+          _xhttp_cdn_state_write cdn.example.invalid 2083 /xhttp-cdn 00000000-0000-4000-8000-000000000000 1 "$_cdn_tmp/cert.pem" "$_cdn_tmp/key.pem"           && _xhttp_cdn_state_read           && [[ "$XHTTP_CDN_STATE_DOMAIN" == 'cdn.example.invalid' && "$XHTTP_CDN_STATE_PORT" == '2083' && "$XHTTP_CDN_STATE_ENABLED" == '1' ]]           && [[ "$(stat -c %a "$_cdn_state_dir/xhttp-cdn/key.pem")" == '600' ]]           && [[ "$(stat -c %a "$_cdn_state_dir/xhttp-cdn")" == '700' ]] ) \
+            || { echo 'FAIL: CDN state write/read round-trip'; failures=$((failures + 1)); }
+        ( ABOX_DIR="$_cdn_state_dir"
+          printf 'DOMAIN=bad_domain!\nPORT=2083\nPATH=/xhttp-cdn\nUUID=00000000-0000-4000-8000-000000000000\nENABLED=1\n' > "$_cdn_state_dir/xhttp-cdn/state.env"
+          ! _xhttp_cdn_state_read ) \
+            || { echo 'FAIL: CDN state reader must reject a bad domain'; failures=$((failures + 1)); }
+        declare -F deploy_xhttp_cdn >/dev/null && declare -F xhttp_cdn_menu >/dev/null \
+            && declare -F disable_xhttp_cdn >/dev/null && declare -F enable_xhttp_cdn >/dev/null \
+            && declare -F remove_xhttp_cdn >/dev/null \
+            || { echo 'FAIL: CDN lifecycle functions must exist'; failures=$((failures + 1)); }
+        # Client dial-port override is honoured.
+        ABOX_CDN_CLIENT_PORT=8443 UUID=00000000-0000-4000-8000-000000000000 \
+        _cdn_link=$(abox_render_xhttp_cdn_client cdn.example.invalid "$_cdn_tmp/client8443.json") \
+            || { echo 'FAIL: CDN client port override render'; failures=$((failures + 1)); }
+        case "$_cdn_link" in *'@cdn.example.invalid:8443?'*) ;; *) echo 'FAIL: CDN client port override link'; failures=$((failures + 1)) ;; esac
     fi
 
     # D-leg (VLESS native encryption, opt-in): the default build keeps

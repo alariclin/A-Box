@@ -1016,7 +1016,7 @@ clear_abox_env_vars() {
     unset HY2_HOP HY2_HOP_IMPL HY2_MONITOR_PORT HY2_ACME_TYPE HY2_ACME_DNS_PROVIDER HY2_ACME_DNS_CF_API_TOKEN
     unset HY2_URI_PORTS HY2_CLASH_PORTS HY2_SB_PORTS HY2_RANGE_START HY2_RANGE_END INGRESS_IF ENABLE_KEEPALIVE
     unset TRAFFIC_LIMIT_GB TRAFFIC_LIMIT_MODE
-    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT
+    unset SOCKS_PORT SOCKS_USER SOCKS_PASS SOCKS_PROTO TROJAN_PORT XHTTP_CDN_PORT XHTTP_CDN_DOMAIN
     # SS_IMPL/HY2_IMPL are read bare ("$SS_IMPL") in deploy paths after
     # load_abox_env clears state mid-deploy; under set -u an unset here
     # killed ALL deploys (S2 2026-12-07). Reset to empty, never unset.
@@ -1060,7 +1060,7 @@ validate_abox_env_semantics() {
             *) return 1 ;;
         esac
     fi
-    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for p in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT HY2_MONITOR_PORT HY2_RANGE_START HY2_RANGE_END SOCKS_PORT TROJAN_PORT VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_canonical_port "$value" || return 1
     done
@@ -1068,7 +1068,7 @@ validate_abox_env_semantics() {
         valid_canonical_port "${HY2_RANGE_START:-}" && valid_canonical_port "${HY2_RANGE_END:-}" || return 1
         (( 10#$HY2_RANGE_START <= 10#$HY2_RANGE_END )) || return 1
     fi
-    for p in VLESS_SNI VISION_SNI XHTTP_SNI HY2_DOMAIN; do
+    for p in VLESS_SNI VISION_SNI XHTTP_SNI HY2_DOMAIN XHTTP_CDN_DOMAIN; do
         value=${!p:-}
         [[ -z "$value" ]] || valid_domain "$value" || return 1
     done
@@ -1230,6 +1230,7 @@ allowed = {
     "ENABLE_KEEPALIVE", "TRAFFIC_LIMIT_GB", "TRAFFIC_LIMIT_MODE",
     "SS_WHITELIST_IP", "SOCKS_PORT", "SOCKS_USER", "SOCKS_PASS", "SOCKS_PROTO",
     "TROJAN_PORT", "VLESS_ENC", "VLESS_ENC_PORT", "VLESS_ENC_XHTTP_PORT",
+    "XHTTP_CDN_PORT", "XHTTP_CDN_DOMAIN",
     "SS_IMPL", "HY2_IMPL",
 }
 seen = set()

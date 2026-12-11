@@ -2419,7 +2419,7 @@ sync_env_ports_after_removal() {
     # the var loop below.
     local envf="${ABOX_ENV:-/etc/ddr/.env}" var='' val='' cleared='' info='' cfg='' hy2p='' core='' p='' _ports='' _stripped='' _read_failed=0 _write_failed=0 _keep=0 _vp='' _lp='' _rlo='' _rhi='' _vlo='' _vhi='' _lrlo='' _lrhi='' _hy2line=''
     local -a live_ports=()
-    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=()
+    local -a _live_vless=() _live_xhttp=() _live_ss=() _live_socks=() _live_trojan=() _live_hy2=() _live_enc_v=() _live_enc_x=() _live_cdn=()
     local -a _val_parts=()
     local _jq_prog='' _cv='' _cp='' _xray_cfg_seen=0
     [[ -f "$envf" && ! -L "$envf" ]] || return 0
@@ -2454,7 +2454,7 @@ sync_env_ports_after_removal() {
             # CONF-16: enc legs classify FIRST (xhttp-enc also matches
             # the xhttp tag test, and used to keep XHTTP_PORT alive
             # while its own VLESS_ENC_XHTTP_PORT was never reconciled).
-            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
+            _jq_prog='.inbounds[]? | if .protocol == "vless" then (if ((.tag // "") | test("(^|[-_])vision-enc([-_]|$)")) then "ENCV \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp-enc([-_]|$)")) then "ENCX \(.port // empty)" elif (.tag // "") == "xhttp-cdn" then "CDN \(.port // empty)" elif ((.tag // "") | test("(^|[-_])xhttp([-_]|$)")) or ((.streamSettings.network // "") == "xhttp") then "XHTTP \(.port // empty)" elif ((.tag // "") | test("(^|[-_])enc([-_]|$)")) then empty else "VLESS \(.port // empty)" end) elif .protocol == "shadowsocks" then "SS \(.port // empty)" elif .protocol == "socks" then "SOCKS \(.port // empty)" elif .protocol == "trojan" then "TROJAN \(.port // empty)" else empty end'
         else
             _jq_prog='.inbounds[]? | if .type == "vless" then (if (((.users // []) | map(.flow == "xtls-rprx-vision") | any) or ((.tag // "") | test("(^|[-_])vision([-_]|$)"))) then "VLESS \(.listen_port // empty)" else empty end) elif .type == "shadowsocks" then "SS \(.listen_port // empty)" elif .type == "socks" or .type == "mixed" then "SOCKS \(.listen_port // empty)" elif .type == "trojan" then "TROJAN \(.listen_port // empty)" elif .type == "hysteria2" then "HY2 \(.listen_port // empty)" else empty end'
         fi
@@ -2472,6 +2472,7 @@ sync_env_ports_after_removal() {
                 TROJAN) _live_trojan+=("$_cp") ;;
                 ENCV) _live_enc_v+=("$_cp") ;;
                 ENCX) _live_enc_x+=("$_cp") ;;
+                CDN) _live_cdn+=("$_cp") ;;
                 # W7-OBS-4: the sing-box hysteria2 inbound listens on
                 # HY2_BASE_PORT (build_singbox_config, src/07), so it
                 # is a live Hy2 port source exactly like the official
@@ -2526,7 +2527,7 @@ sync_env_ports_after_removal() {
     local _sync_core='' _sync_enc_flag=''
     _sync_core=$(sed -n -e 's/^CORE=//p' -e 's/^export[[:space:]][[:space:]]*CORE=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
     _sync_enc_flag=$(sed -n -e 's/^VLESS_ENC=//p' -e 's/^export[[:space:]][[:space:]]*VLESS_ENC=//p' "$envf" 2>/dev/null | tail -n 1 | sed -e "s/^'//" -e "s/'\$//" -e 's/^"//' -e 's/"$//')
-    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT; do
+    for var in VLESS_PORT XHTTP_PORT HY2_BASE_PORT SS_PORT SOCKS_PORT TROJAN_PORT HY2_MONITOR_PORT HY2_URI_PORTS VLESS_ENC_PORT VLESS_ENC_XHTTP_PORT XHTTP_CDN_PORT; do
         # CONF-16: ENC state is xray-only saved state. With no xray
         # config at all (core switched away, stack pruned) the saved
         # flag/ports are the auto-restore record for switching back;
@@ -2555,6 +2556,7 @@ sync_env_ports_after_removal() {
             TROJAN_PORT) live_ports=("${_live_trojan[@]}") ;;
             VLESS_ENC_PORT) live_ports=("${_live_enc_v[@]}") ;;
             VLESS_ENC_XHTTP_PORT) live_ports=("${_live_enc_x[@]}") ;;
+            XHTTP_CDN_PORT) live_ports=("${_live_cdn[@]}") ;;
             *) live_ports=("${_live_hy2[@]}") ;;
         esac
         # R6C11-02: evaluate numeric/range/list specs, not literal

@@ -10167,8 +10167,9 @@ other_protocols_menu() {
            # deployment form, not xhttpSettings.mode. Direct Reality
            # deploys through the existing deploy_xray XHTTP path
            # (Reality SNI flow, network xhttp, security reality,
-           # mode auto, path /xhttp); CDN Full-strict is a structural
-           # entry only and never deploys (no CF-managed domain).
+           # mode auto, path /xhttp); CDN Full-strict opens the
+           # XHTTP-CDN lifecycle menu (deploy/disable/enable/remove,
+           # runtime domain + Origin CA certificate).
            # Q5-4: the trailing pause below must run only when a deploy
            # actually produced a result to acknowledge. A failed deploy
            # already pauses on the failure branch, and Back / empty
@@ -10185,7 +10186,7 @@ other_protocols_menu() {
            _xhttp_choice=$(normalize_fa_ar_digits "${_xhttp_choice:-}")
            case "$_xhttp_choice" in
                1) if deploy_xray XHTTP; then _xhttp_needs_pause=1; else pause_return; fi; break ;;
-               2) msg "${YELLOW}$(tr_msg xhttp_cdn_unavailable)${NC}"; pause_return; _xhttp_needs_pause=0 ;;
+               2) xhttp_cdn_menu; _xhttp_needs_pause=0 ;;
                0|"") break ;;
                *) msg "${RED}$(tr_msg invalid_input): $_xhttp_choice${NC}"; sleep 1 ;;
            esac

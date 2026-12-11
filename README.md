@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>One-click deployment and management toolkit for Linux network services</b> — single Bash script · Xray / sing-box / Hysteria 2 · six-language menu</p>
   <p>
-    <img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -32,29 +32,33 @@ Toolbox (menu 11):
 More protocols (menu 18):
 
 ![More protocols](docs/showcase-more-protocols-en.png)
+
+XHTTP-CDN (menu 18 -> 8 -> 2):
+
+![XHTTP-CDN](docs/showcase-xhttp-cdn-en.png)
 Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality, Shadowsocks-2022 (shadowsocks-rust)
 
-Block mainland domains & IPs (toolbox item 19):
+Mainland blacklist (toolbox item 5):
 
 ![cn-block](docs/showcase-cn-block-en.png)
 
 ## What it is
 
-A-Box is a single-file Bash script (`install.sh`, about 108,954 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
+A-Box is a single-file Bash script (`install.sh`, about 109,644 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
 
 ## Quick start
 
 Official source, pinned to an immutable commit:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/b8187dd739755569e5c558f90e206adc262dab44/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/0c58260c17025991cbc2b5a391e046ece879413b/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 Third-party mirror of the same pinned file (transport only, not an official endpoint). Do not run it directly: download it, verify it byte-for-byte against the official source, then run it. Only use the mirror when you trust the proxy; never run an unverified mirror file in production:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/b8187dd739755569e5c558f90e206adc262dab44/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/b8187dd739755569e5c558f90e206adc262dab44/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/0c58260c17025991cbc2b5a391e046ece879413b/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/0c58260c17025991cbc2b5a391e046ece879413b/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -97,7 +101,7 @@ Standalone deployments, independent of the combined bundles above. Each one asks
 | 5 | ShadowTLS | ShadowTLS v3 on sing-box, detouring to an internal Shadowsocks-2022 inbound |
 | 6 | Argo (CDN) | VMess / VLESS over WebSocket through a Cloudflare Tunnel — no inbound port is opened on the server. Temporary quick tunnels get a random `*.trycloudflare.com` address that changes on restart; fixed tunnels use your own domain and tunnel token |
 | 7 | Snell-V6 | Snell v6 on sing-box, TCP/UDP, random default port (20000–55000), UUID as PSK; requires sing-box 1.14+ / Shadowrocket / Surge 5.20+ / 6.7+ / Throne — v1–v4 clients cannot connect to a v6 node |
-| 8 | VLESS-XHTTP-Reality | VLESS + XHTTP + Reality on Xray, default port 2053; direct deployment (Reality SNI, mode auto, path /xhttp). The CDN option in its submenu is a structural entry only and never deploys |
+| 8 | VLESS-XHTTP-Reality | VLESS + XHTTP + Reality on Xray, default port 2053; direct deployment (Reality SNI, mode auto, path /xhttp). Its submenu also offers CDN Full (strict) deployment: clients connect to your Cloudflare orange-cloud domain on 443 and Cloudflare forwards to the origin XHTTP+TLS inbound (default port 2083, mode packet-up, path /xhttp-cdn) with an Origin CA or trusted public certificate you supply at runtime; disable keeps the settings for restore |
 | 9 | Shadowsocks-2022 (shadowsocks-rust) | Standalone native Shadowsocks-2022 on shadowsocks-rust, TCP/UDP, default port 8443 |
 
 ## Status panel
@@ -115,9 +119,8 @@ The top of the menu shows a 16-cell status matrix (running / not started / fault
 | 5 | WARP & split routing | 13 | Configuration backup / restore |
 | 6 | Swap memory (zram / swap file) | 14 | Multi-user / subscription export |
 | 7 | VPS one-click optimization | 15 | Wallos install / upgrade / backup |
-| 8 | IP / DNS / timezone / source settings | 16 | SS-2022 source-IP whitelist (SS-2022 only) |
+| 8 | IP / DNS / timezone / source settings | 16 | SS-2022 access allowlist |
 | 0 | Back to main menu | 17 | Custom shortcut |
-| 18 | SSH | 19 | Block mainland domains & IPs |
 
 The test scripts (items 2–3) run the latest upstream version by default after a structural sanity check. If the upstream fetch or check fails, they fall back to the pinned copies in the verified `test-tools-mirror` release (Ed25519 signature + SHA-256 verified); if both are unavailable, nothing is executed. A-Check (item 1) instead runs only the pinned copy from the verified `test-tools-mirror` release (Ed25519-signed SHA256SUMS + SHA-256 + structural checks); if any check fails, nothing is executed — there is no live fetch and no fallback to a local cache.
 
@@ -135,7 +138,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **WARP & split routing.** One-click Cloudflare WARP egress as a native WireGuard outbound/endpoint, with streaming, CN-direct and global presets, plus custom domain routing rules and multi-host SOCKS5 outbounds. Anonymous WARP registration requires explicit enablement: interactive use asks for confirmation first, and automation must set `ABOX_WARP_ENABLE=1` (an existing persisted account needs no new consent).
 
-**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. in the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 19 (also under item 5), or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
+**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. in the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 5, or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
 
 **Split-routing editor, core rollback, and scripted setup.** The editor (toolbox item 5) sends a kind of website down a chosen path -- direct, WARP, a landing server, or blocked -- with typed rules, ordering, and a preview of conflicts and uncovered protocols; presets only touch their own rules. Core upgrades keep the previous two versions on the machine, so a bad upgrade rolls back offline in one step and stays pinned until you clear the pin (menu 14). For automation, `deploy`/`policy`/`upgrade` accept a JSON manifest with `--plan` (read-only preview) and `--apply` (idempotent), `--json` output, and exit codes 0/2/3/4/5; secrets go in a separate 0600 file, never in the manifest.
 
@@ -201,4 +204,4 @@ The software is provided "as is", without warranty of any kind. Review the scrip
 ## Feedback and license
 
 - Issues: [GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- Released under the [GNU General Public License v3.0](LICENSE).
+- Released under the [Apache License 2.0](LICENSE).

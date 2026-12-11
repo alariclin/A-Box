@@ -6140,6 +6140,9 @@ EOF_L2
     done
     grep -Fq '19) cn_block_menu' "$source_body_file" || { echo 'FAIL: toolbox 19 cn_block missing'; failures=$((failures + 1)); }
     grep -Fq '19) optbatch_menu' "$source_body_file" && { echo 'FAIL: duplicate toolbox 19 optbatch still present'; failures=$((failures + 1)); }
+    # Toolbox display: every language shows 19 (cn_block) on the last
+    # row with 0 opposite it (symmetric columns, 0 last).
+    [[ $(grep -Fc '19.${NC}  $(tr_msg cn_block_title)' "$source_body_file") == 6 ]] || { echo 'FAIL: toolbox 19 display row must exist in all 6 languages'; failures=$((failures + 1)); }
     grep -Fq 'trafficStats:' "$source_body_file" || { echo 'FAIL: optbatch hy2 trafficStats missing'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.11.9 || { echo 'FAIL: optbatch floor xray current'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.1.1 && { echo 'FAIL: optbatch floor xray old must reject'; failures=$((failures + 1)); }

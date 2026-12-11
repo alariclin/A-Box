@@ -10291,7 +10291,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                       ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  Back"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)           ${CYAN}0.${NC}  Back"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -10308,7 +10308,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Доступ только с указанных IP"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  Назад"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)       ${CYAN}0.${NC}  Назад"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -10325,7 +10325,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                          ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                         ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  بازگشت"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)  ${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -10342,7 +10342,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  返回主選單"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)                      ${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -10359,7 +10359,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  メインメニューに戻る"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)             ${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -10376,7 +10376,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                          ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  返回主菜单"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)                      ${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local bench_choice select_prompt

@@ -130,6 +130,8 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Multiple instances of one protocol.** When a standalone protocol already exists on a core, its deploy entry now offers "add another instance": the extra copy gets its own port, credentials and user list (tags suffixed -2, -3, ...) and is managed and deleted independently.
 
+**Safety & alerts (toolbox 19).** Hysteria 2 per-user traffic read-only reconciliation (warns at 80%, never kicks), outbound alerts (Telegram/ntfy/Webhook/email, notify-only), hourly Reality target patrol (switches to a verified backup only after 3 consecutive failures), a core version safety floor (rollback never lands on a dangerous build), SSH key-only 10-minute trial (auto-reverts if unconfirmed, anti-lockout), read-only security audit with certificate inventory, and opt-in automatic security updates (never auto-reboots).
+
 ## Subsystems
 
 **Client configurations.** Every deployment prints a share link and a QR code. Menu 12 re-displays all node parameters and links at any time — including the standalone protocols of menu 18 — and exports Clash / Mihomo YAML, sing-box JSON and v2rayN / v2rayNG configurations. Multiple UUIDs can be added or revoked server-side, with per-user export. Node names in exported files carry the core as a suffix where both cores offer the protocol — e.g. `Trojan-Reality-sing-box`, `Trojan-Reality-Xray`, `SOCKS5-Xray`, `SOCKS5-sing-box` — while single-core protocols keep the protocol name (`TUIC`, `AnyTLS-Reality`, `ShadowTLS`); share-link fragments are protocol-only for standalone nodes, and per-user combo links are `#<tag>-<user>`.

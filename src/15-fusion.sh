@@ -1460,6 +1460,11 @@ core_rollback() {
     if [[ -n "$_want" && "$_sha" != "$_want" ]]; then
         msg "${RED}$(tr_msg core_rollback_hash_fail)${NC}"; return 1
     fi
+    # Version floor: never roll back onto a known-dangerous build.
+    if [[ -n "$_ver" ]] && ! core_version_floor_ok "$_core" "$_ver"; then
+        msg "${RED}$(tprintf opt_audit_core_below "$_core" "$_ver" "$(core_version_floor "$_core")")${NC}"
+        return 1
+    fi
     chmod 755 "$_bin" 2>/dev/null || true
     if ! core_candidate_precheck "$_core" "$_bin"; then
         msg "${RED}$(tr_msg core_rollback_precheck_fail)${NC}"; return 1

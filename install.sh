@@ -67120,12 +67120,16 @@ multi_user_menu() {
         fi
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg mu_none)${NC}"; fi
         msg "  ${CYAN}E.${NC} $(tr_msg mu_export)"
+        msg "  ${CYAN}T.${NC} $(tr_msg opt_menu_hy2_quota)"
+        msg "  ${CYAN}N.${NC} $(tr_msg opt_menu_notify)"
         msg "  ${CYAN}0.${NC} $(tr_msg mu_back_word)"
         local c=''
-        read -r -p "$(tr_msg select_prompt) [0-${i}/E]: " c || return 0
+        read -r -p "$(tr_msg select_prompt) [0-${i}/E/T/N]: " c || return 0
         c=$(normalize_fa_ar_digits "$c")
         case "$c" in
             0) return 0 ;;
+            T|t) hy2_stats_ensure_config >/dev/null 2>&1 || true; hy2_quota_reconcile || true; pause_return ;;
+            N|n) opt_notify_menu; pause_return ;;
             E|e)
                 local n='' _ef=''
                 _ef=$(umask 077; mktemp /tmp/A-Box-export.XXXXXX 2>/dev/null) || _ef=''
@@ -68447,12 +68451,14 @@ node_sni_menu() {
             printf '%3d. %-40s %-11s :%-6s %s: %s\n' "$i" "$(protocol_label "$tag" "$proto" 2>/dev/null || printf '%s' "$tag")" "$core" "$port" "$(tr_msg nsni_cur)" "$cur"
         done <<< "$rows"
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg nsni_none)${NC}"; fi
+        msg "  ${CYAN}P.${NC} $(tr_msg opt_menu_patrol)"
         msg "  ${CYAN}0.${NC} $(tr_msg mu_back_word)"
         local c=''
-        read -r -p "$(tr_msg select_prompt) [0-${i}]: " c || return 0
+        read -r -p "$(tr_msg select_prompt) [0-${i}/P]: " c || return 0
         c=$(normalize_fa_ar_digits "$c")
         case "$c" in
             0|'') return 0 ;;
+            P|p) opt_reality_patrol force || true; pause_return ;;
             *[!0-9]*) msg "${RED}$(tr_msg invalid_input)${NC}"; sleep 1 ;;
             *)
                 if valid_decimal_upto "$c" "$i" && (( 10#$c >= 1 && 10#$c <= i )); then
@@ -73964,13 +73970,15 @@ tune_vps() {
             msg "${CYAN}0.${NC} 返回"
             ;;
     esac
+    if opt_autoupdate_status; then msg "${CYAN}3.${NC} $(tr_msg opt_menu_autoupdate_on)"; else msg "${CYAN}3.${NC} $(tr_msg opt_menu_autoupdate_off)"; fi
     local c
-    case "${ABOX_LANG:-zh}" in en) prompt='Select [0-2]: ' ;; ru) prompt='Выберите [0–2]: ' ;; fa) prompt='انتخاب [۰ تا ۲]: ' ;; ja) prompt='選択してください [0-2]: ' ;; zh-tw) prompt='請選擇 [0-2]：' ;; *) prompt='请选择 [0-2]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) prompt='Select [0-3]: ' ;; ru) prompt='Выберите [0–3]: ' ;; fa) prompt='انتخاب [۰ تا ۳]: ' ;; ja) prompt='選択してください [0-3]: ' ;; zh-tw) prompt='請選擇 [0-3]：' ;; *) prompt='请选择 [0-3]：' ;; esac
     read -r -p "$prompt" c || return 0
     c=$(normalize_fa_ar_digits "${c:-}")
     case "$c" in
         1) apply_vps_tune; pause_return ;;
         2) restore_vps_tune; pause_return ;;
+        3) init_system_environment >/dev/null 2>&1 || true; if opt_autoupdate_status; then opt_autoupdate_disable; else opt_autoupdate_enable || true; fi; pause_return ;;
         # 0/Enter goes back (header contract, cf. R16-F16-03):
         # empty input returns instead of "invalid input".
         "" ) return 0 ;;
@@ -94376,7 +94384,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                       ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -94394,7 +94401,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Доступ только с указанных IP"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -94412,7 +94418,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                          ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                         ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -94430,7 +94435,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                    ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -94448,7 +94452,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)            ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -94466,7 +94469,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                          ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
@@ -94478,7 +94480,7 @@ vps_benchmark_menu() {
         1) run_acheck_tool; pause_return ;;
         2) run_mirrored_test_script 'System benchmark and download speed' 'https://bench.sh' 'bench.sh'; pause_return ;;
         3) run_mirrored_test_script 'IP quality, streaming unlock and route test' 'https://Check.Place' 'Check.Place.sh' -I; pause_return ;;
-        4) export_diagnostic_bundle ;;
+        4) diag_menu ;;
         5) warp_split_menu ;;
         6) swap_menu ;;
         7) tune_vps ;;
@@ -94492,8 +94494,7 @@ vps_benchmark_menu() {
         15) wallos_menu ;;
         16) manage_specified_ip ;;
         17) shortcut_custom_menu ;;
-        18) ssh_key_only_guide; pause_return ;;
-        19) optbatch_menu ;;
+        18) ssh_settings_menu ;;
         19) cn_block_menu ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
@@ -104320,6 +104321,41 @@ opt_periodic_checks() {
 }
 
 # ---------- toolbox submenu ----------
+diag_menu() {
+    while true; do
+        clear
+        msg "${CYAN}1.${NC} $(tr_msg tb_diag_export)"
+        msg "${CYAN}2.${NC} $(tr_msg opt_menu_audit)"
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _c; read -r -p "$(tr_msg select_prompt) [0-2]: " _c || return 0
+        _c=$(normalize_fa_ar_digits "${_c:-}")
+        case "$_c" in
+            1) export_diagnostic_bundle ;;
+            2) opt_security_audit; pause_return ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_c${NC}"; sleep 1 ;;
+        esac
+    done
+}
+ssh_settings_menu() {
+    while true; do
+        clear
+        msg "${CYAN}1.${NC} $(tr_msg ssh_key_only_item)"
+        msg "${CYAN}2.${NC} $(tr_msg opt_menu_ssh_trial)"
+        msg "${CYAN}3.${NC} $(tr_msg opt_menu_trial_confirm)"
+        msg "${CYAN}0.${NC} $(tr_msg back_to_parent)"
+        local _c; read -r -p "$(tr_msg select_prompt) [0-3]: " _c || return 0
+        _c=$(normalize_fa_ar_digits "${_c:-}")
+        case "$_c" in
+            1) ssh_key_only_guide; pause_return ;;
+            2) opt_ssh_key_only_trial || true; pause_return ;;
+            3) opt_trial_confirm; pause_return ;;
+            ""|0) return 0 ;;
+            *) msg "${RED}$(tr_msg invalid_input): $_c${NC}"; sleep 1 ;;
+        esac
+    done
+}
+
 optbatch_menu() {
     while true; do
         clear
@@ -104363,60 +104399,66 @@ optbatch_menu() {
         esac
     done
 }
+_TR_MSG['zh:tb_diag_export']='导出脱敏诊断包'
+_TR_MSG['en:tb_diag_export']='Export redacted diagnostics'
+_TR_MSG['zh-tw:tb_diag_export']='導出脫敏診斷包'
+_TR_MSG['ru:tb_diag_export']='Экспорт обезличенной диагностики'
+_TR_MSG['fa:tb_diag_export']='خروجی تشخیص عیب‌یابی پالایش‌شده'
+_TR_MSG['ja:tb_diag_export']='匿名化診断パッケージのエクスポート'
 _TR_MSG['zh:opt_menu_title']='安全与告警（正优化）'
 _TR_MSG['en:opt_menu_title']='Safety & alerts (optimizations)'
 _TR_MSG['zh-tw:opt_menu_title']='安全與警示（優化）'
 _TR_MSG['ru:opt_menu_title']='Безопасность и оповещения (оптимизация)'
 _TR_MSG['fa:opt_menu_title']='ایمنی و هشدارها (بهینه‌سازی‌ها)'
 _TR_MSG['ja:opt_menu_title']='安全性とアラート（最適化）'
-_TR_MSG['zh:opt_menu_hy2_quota']='Hysteria 2 用户流量对账（只读，不踢人）'
-_TR_MSG['en:opt_menu_hy2_quota']='Hysteria 2 per-user traffic reconciliation (read-only)'
-_TR_MSG['zh-tw:opt_menu_hy2_quota']='Hysteria 2 每位使用者流量對帳（唯讀）'
-_TR_MSG['ru:opt_menu_hy2_quota']='Сверка трафика в Hysteria 2 по пользователям (только для чтения)'
-_TR_MSG['fa:opt_menu_hy2_quota']='مطابقت ترافیک کاربر به کاربر Hysteria 2 (فقط خواندنی)'
-_TR_MSG['ja:opt_menu_hy2_quota']='Hysteria 2 のユーザーごとのトラフィック照合（読み取り専用）'
-_TR_MSG['zh:opt_menu_notify']='出站告警设置（Telegram / ntfy / Webhook / 邮件）'
-_TR_MSG['en:opt_menu_notify']='Outbound alerts (Telegram / ntfy / Webhook / Email)'
-_TR_MSG['zh-tw:opt_menu_notify']='外發通知（Telegram / ntfy / Webhook / 電子郵件）'
-_TR_MSG['ru:opt_menu_notify']='Исходящие уведомления (Telegram / ntfy / Webhook / электронная почта)'
-_TR_MSG['fa:opt_menu_notify']='هشدارهای خروجی (تلگرام / اعلان / وب‌هوک / ایمیل)'
-_TR_MSG['ja:opt_menu_notify']='送信アラート（Telegram / ntfy / Webhook / メール）'
-_TR_MSG['zh:opt_menu_patrol']='Reality 目标巡检（立即检查一次）'
-_TR_MSG['en:opt_menu_patrol']='Reality target patrol (check now)'
-_TR_MSG['zh-tw:opt_menu_patrol']='現實目標巡邏（立即檢查）'
-_TR_MSG['ru:opt_menu_patrol']='Патрулирование реальных целей (проверить сейчас)'
-_TR_MSG['fa:opt_menu_patrol']='گشت هدف واقعیت (اکنون بررسی کنید)'
-_TR_MSG['ja:opt_menu_patrol']='リアリティ・ターゲット・パトロール（今すぐ確認）'
-_TR_MSG['zh:opt_menu_audit']='只读安全审计 + 证书清单'
-_TR_MSG['en:opt_menu_audit']='Read-only security audit + certificate inventory'
-_TR_MSG['zh-tw:opt_menu_audit']='唯讀式安全稽核 + 憑證清點'
-_TR_MSG['ru:opt_menu_audit']='Аудит безопасности режима «только для чтения» + инвентаризация сертификатов'
-_TR_MSG['fa:opt_menu_audit']='بازرسی امنیتی فقط-خواندنی + موجودی گواهی‌ها'
-_TR_MSG['ja:opt_menu_audit']='読み取り専用のセキュリティ監査＋証明書の棚卸し'
-_TR_MSG['zh:opt_menu_ssh_trial']='SSH 只用密钥登录（10 分钟试运行，没确认自动恢复）'
-_TR_MSG['en:opt_menu_ssh_trial']='SSH key-only login (10-minute trial, auto-reverts if unconfirmed)'
-_TR_MSG['zh-tw:opt_menu_ssh_trial']='僅使用 SSH 金鑰登入（10 分鐘試用期，若未確認將自動恢復原狀）'
-_TR_MSG['ru:opt_menu_ssh_trial']='Вход через SSH только с помощью ключа (10-минутная пробная версия, автоматически сбрасывается при отсутствии подтверждения)'
-_TR_MSG['fa:opt_menu_ssh_trial']='ورود تنها با کلید SSH (دوره آزمایشی ۱۰ دقیقه‌ای، در صورت تأیید نشدن به حالت اولیه بازمی‌گردد)'
-_TR_MSG['ja:opt_menu_ssh_trial']='SSHキーのみによるログイン（10分間の試用期間。確認がない場合は自動的に元に戻ります）'
-_TR_MSG['zh:opt_menu_trial_confirm']='确认试运行变更（新开一个 SSH 会话能登再确认）'
-_TR_MSG['en:opt_menu_trial_confirm']='Confirm trial change (after a fresh SSH login works)'
-_TR_MSG['zh-tw:opt_menu_trial_confirm']='確認測試變更（在成功重新登入 SSH 後）'
-_TR_MSG['ru:opt_menu_trial_confirm']='Подтвердите изменение пробной версии (после успешного входа в систему по SSH)'
-_TR_MSG['fa:opt_menu_trial_confirm']='تغییر حالت آزمایشی را تأیید کنید (پس از اینکه ورود مجدد با SSH موفق شد)'
-_TR_MSG['ja:opt_menu_trial_confirm']='試行的な変更を確認する（SSHで新たにログインして正常に動作した後に）'
-_TR_MSG['zh:opt_menu_autoupdate_on']='系统自动安全更新：开（点此关闭，永不自动重启）'
-_TR_MSG['en:opt_menu_autoupdate_on']='Automatic security updates: ON (tap to disable, never auto-reboots)'
-_TR_MSG['zh-tw:opt_menu_autoupdate_on']='自動安全性更新：開啟（輕觸即可關閉，絕不會自動重新啟動）'
-_TR_MSG['ru:opt_menu_autoupdate_on']='Автоматические обновления безопасности: ВКЛ. (нажмите, чтобы отключить; автоматическая перезагрузка не выполняется)'
-_TR_MSG['fa:opt_menu_autoupdate_on']='به‌روزرسانی‌های امنیتی خودکار: روشن (برای غیرفعال کردن ضربه بزنید، هرگز به طور خودکار راه‌اندازی مجدد نمی‌شود)'
-_TR_MSG['ja:opt_menu_autoupdate_on']='セキュリティの自動更新：オン（タップして無効化、自動再起動は行われません）'
-_TR_MSG['zh:opt_menu_autoupdate_off']='系统自动安全更新：关（点此开启，永不自动重启）'
-_TR_MSG['en:opt_menu_autoupdate_off']='Automatic security updates: OFF (tap to enable, never auto-reboots)'
-_TR_MSG['zh-tw:opt_menu_autoupdate_off']='自動安全性更新：關閉（輕觸以啟用，絕不會自動重新啟動）'
-_TR_MSG['ru:opt_menu_autoupdate_off']='Автоматические обновления безопасности: ВЫКЛ. (нажмите, чтобы включить; автоматическая перезагрузка никогда не происходит)'
-_TR_MSG['fa:opt_menu_autoupdate_off']='به‌روزرسانی‌های امنیتی خودکار: خاموش (برای فعال‌سازی ضربه بزنید، هرگز به‌طور خودکار راه‌اندازی مجدد نمی‌شود)'
-_TR_MSG['ja:opt_menu_autoupdate_off']='セキュリティの自動更新：オフ（タップして有効化、自動再起動は行われません）'
+_TR_MSG['zh:opt_menu_hy2_quota']='看每个用户用了多少流量'
+_TR_MSG['en:opt_menu_hy2_quota']='See how much traffic each user used'
+_TR_MSG['zh-tw:opt_menu_hy2_quota']='看每個使用者用了多少流量'
+_TR_MSG['ru:opt_menu_hy2_quota']='Посмотреть, сколько трафика использовал каждый пользователь'
+_TR_MSG['fa:opt_menu_hy2_quota']='ببینید هر کاربر چه مقدار داده مصرف کرده است'
+_TR_MSG['ja:opt_menu_hy2_quota']='各ユーザーのデータ通信量を確認する'
+_TR_MSG['zh:opt_menu_notify']='出问题发消息提醒我（流量到80%等）'
+_TR_MSG['en:opt_menu_notify']='Message me when something is wrong (e.g. traffic at 80%)'
+_TR_MSG['zh-tw:opt_menu_notify']='出問題發訊息提醒我（流量到80%等）'
+_TR_MSG['ru:opt_menu_notify']='Уведомлять о проблемах (например, трафик на 80%)'
+_TR_MSG['fa:opt_menu_notify']='اگر مشکلی پیش آمد پیام بفرستید (مثلاً مصرف داده به ۸۰ درصد رسید)'
+_TR_MSG['ja:opt_menu_notify']='問題が発生したら通知する（通信量80％など）'
+_TR_MSG['zh:opt_menu_patrol']='Reality 借的网站失效自动换一个（立即检查）'
+_TR_MSG['en:opt_menu_patrol']='Reality borrowed site down: auto-switch (check now)'
+_TR_MSG['zh-tw:opt_menu_patrol']='Reality 借的網站失效自動換一個（立即檢查）'
+_TR_MSG['ru:opt_menu_patrol']='Reality: сайт недоступен — автозамена (проверить сейчас)'
+_TR_MSG['fa:opt_menu_patrol']='Reality: وب‌سایت قرضی از کار افتاد، خودکار عوض کن (بررسی فوری)'
+_TR_MSG['ja:opt_menu_patrol']='Reality：借りているサイトが落ちたら自動切替（今すぐ確認）'
+_TR_MSG['zh:opt_menu_audit']='检查服务器安不安全、证书还剩几天'
+_TR_MSG['en:opt_menu_audit']='Check server safety and certificate days left'
+_TR_MSG['zh-tw:opt_menu_audit']='檢查伺服器安不安全、憑證還剩幾天'
+_TR_MSG['ru:opt_menu_audit']='Проверить безопасность сервера и срок сертификата'
+_TR_MSG['fa:opt_menu_audit']='بررسی امنیت سرور و روزهای باقی‌مانده گواهی'
+_TR_MSG['ja:opt_menu_audit']='サーバーの安全性と証明書の残り日数を確認'
+_TR_MSG['zh:opt_menu_ssh_trial']='改设置先试10分钟，不行自动恢复（SSH只用密钥）'
+_TR_MSG['en:opt_menu_ssh_trial']='Try for 10 minutes first, auto-revert if it fails (SSH key only)'
+_TR_MSG['zh-tw:opt_menu_ssh_trial']='改設定先試10分鐘，不行自動恢復（SSH只用金鑰）'
+_TR_MSG['ru:opt_menu_ssh_trial']='Сначала проба 10 минут, при неудаче автовосстановление (SSH только ключ)'
+_TR_MSG['fa:opt_menu_ssh_trial']='اول ۱۰ دقیقه آزمایشی، اگر نشد خودکار برگردد (SSH فقط کلید)'
+_TR_MSG['ja:opt_menu_ssh_trial']='まず10分試して、だめなら自動復旧（SSHは鍵のみ）'
+_TR_MSG['zh:opt_menu_trial_confirm']='确认试运行没问题（新窗口能登再确认）'
+_TR_MSG['en:opt_menu_trial_confirm']='Confirm the trial works (log in from a new window first)'
+_TR_MSG['zh-tw:opt_menu_trial_confirm']='確認試運行沒問題（新視窗能登再確認）'
+_TR_MSG['ru:opt_menu_trial_confirm']='Подтвердить пробу (сначала вход в новом окне)'
+_TR_MSG['fa:opt_menu_trial_confirm']='تأیید آزمایشی درست است (اول از پنجره جدید وارد شوید)'
+_TR_MSG['ja:opt_menu_trial_confirm']='試行に問題なしを確認（新しいウィンドウでログイン後）'
+_TR_MSG['zh:opt_menu_autoupdate_on']='系统自动打安全补丁：开（点此关闭，永不自动重启）'
+_TR_MSG['en:opt_menu_autoupdate_on']='Auto security patches: ON (tap to disable, never auto-reboots)'
+_TR_MSG['zh-tw:opt_menu_autoupdate_on']='系統自動打安全補丁：開（點此關閉，永不自動重啟）'
+_TR_MSG['ru:opt_menu_autoupdate_on']='Автопатчи безопасности: ВКЛ (нажмите, чтобы выключить)'
+_TR_MSG['fa:opt_menu_autoupdate_on']='وصله امنیتی خودکار: روشن (برای خاموش کردن بزنید)'
+_TR_MSG['ja:opt_menu_autoupdate_on']='セキュリティパッチ自動適用：オン（タップでオフ）'
+_TR_MSG['zh:opt_menu_autoupdate_off']='系统自动打安全补丁：关（点此开启，永不自动重启）'
+_TR_MSG['en:opt_menu_autoupdate_off']='Auto security patches: OFF (tap to enable, never auto-reboots)'
+_TR_MSG['zh-tw:opt_menu_autoupdate_off']='系統自動打安全補丁：關（點此開啟，永不自動重啟）'
+_TR_MSG['ru:opt_menu_autoupdate_off']='Автопатчи безопасности: ВЫКЛ (нажмите, чтобы включить)'
+_TR_MSG['fa:opt_menu_autoupdate_off']='وصله امنیتی خودکار: خاموش (برای روشن کردن بزنید)'
+_TR_MSG['ja:opt_menu_autoupdate_off']='セキュリティパッチ自動適用：オフ（タップでオン）'
 _TR_MSG['zh:opt_hy2_stats_unavail']='读不到 Hysteria 2 流量统计（服务没跑或统计接口没开）。'
 _TR_MSG['en:opt_hy2_stats_unavail']='Cannot read Hysteria 2 traffic stats (service down or stats API not enabled).'
 _TR_MSG['zh-tw:opt_hy2_stats_unavail']='無法讀取 Hysteria 2 的流量統計資料（服務中斷或未啟用統計 API）。'
@@ -110854,7 +110896,8 @@ EOF_L2
     for _lang in zh en ru fa zh-tw ja; do
         [[ -n "${_TR_MSG[${_lang}:opt_menu_title]:-}" ]] || { echo "FAIL: optbatch opt_menu_title missing lang $_lang"; failures=$((failures + 1)); }
     done
-    grep -Fq '19) optbatch_menu' "$source_body_file" || { echo 'FAIL: optbatch toolbox 19 missing'; failures=$((failures + 1)); }
+    grep -Fq '19) cn_block_menu' "$source_body_file" || { echo 'FAIL: toolbox 19 cn_block missing'; failures=$((failures + 1)); }
+    grep -Fq '19) optbatch_menu' "$source_body_file" && { echo 'FAIL: duplicate toolbox 19 optbatch still present'; failures=$((failures + 1)); }
     grep -Fq 'trafficStats:' "$source_body_file" || { echo 'FAIL: optbatch hy2 trafficStats missing'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.11.9 || { echo 'FAIL: optbatch floor xray current'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.1.1 && { echo 'FAIL: optbatch floor xray old must reject'; failures=$((failures + 1)); }

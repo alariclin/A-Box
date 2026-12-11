@@ -10291,7 +10291,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                       ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  Back"
             ;;
         ru)
@@ -10309,7 +10308,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Доступ только с указанных IP"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  Назад"
             ;;
         fa)
@@ -10327,7 +10325,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                          ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                         ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)       ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
@@ -10345,7 +10342,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                    ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
@@ -10363,7 +10359,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)            ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
@@ -10381,7 +10376,6 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                          ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}19.${NC}  $(tr_msg opt_menu_title)                  ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             msg " ${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
@@ -10393,7 +10387,7 @@ vps_benchmark_menu() {
         1) run_acheck_tool; pause_return ;;
         2) run_mirrored_test_script 'System benchmark and download speed' 'https://bench.sh' 'bench.sh'; pause_return ;;
         3) run_mirrored_test_script 'IP quality, streaming unlock and route test' 'https://Check.Place' 'Check.Place.sh' -I; pause_return ;;
-        4) export_diagnostic_bundle ;;
+        4) diag_menu ;;
         5) warp_split_menu ;;
         6) swap_menu ;;
         7) tune_vps ;;
@@ -10407,8 +10401,7 @@ vps_benchmark_menu() {
         15) wallos_menu ;;
         16) manage_specified_ip ;;
         17) shortcut_custom_menu ;;
-        18) ssh_key_only_guide; pause_return ;;
-        19) optbatch_menu ;;
+        18) ssh_settings_menu ;;
         19) cn_block_menu ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of

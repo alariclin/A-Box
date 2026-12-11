@@ -1,0 +1,30 @@
+name: sign-ota-meta
+on:
+  workflow_dispatch:
+    inputs:
+      meta_path:
+        description: OTA meta JSON path in repo
+        required: true
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    environment: signing
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign OTA meta (staged enforcement, gray rounds)
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.ABOX_SIGNING_KEY_PEM }}
+        run: |
+          test -n "$SIGNING_KEY_PEM" || { echo "signing secret missing"; exit 1; }
+          printf '%s' "$SIGNING_KEY_PEM" > /tmp/signing.pem
+          chmod 600 /tmp/signing.pem
+          echo "meta: ${{ inputs.meta_path }}"
+          openssl pkeyutl -sign -inkey /tmp/signing.pem -rawin -in "${{ inputs.meta_path }}" -out /tmp/meta.sig
+          base64 -w0 /tmp/meta.sig > meta.sig.b64
+          rm -f /tmp/signing.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota-meta-signature
+          path: meta.sig.b64

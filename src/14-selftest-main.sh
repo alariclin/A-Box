@@ -6138,7 +6138,8 @@ EOF_L2
     for _lang in zh en ru fa zh-tw ja; do
         [[ -n "${_TR_MSG[${_lang}:opt_menu_title]:-}" ]] || { echo "FAIL: optbatch opt_menu_title missing lang $_lang"; failures=$((failures + 1)); }
     done
-    grep -Fq '19) optbatch_menu' "$source_body_file" || { echo 'FAIL: optbatch toolbox 19 missing'; failures=$((failures + 1)); }
+    grep -Fq '19) cn_block_menu' "$source_body_file" || { echo 'FAIL: toolbox 19 cn_block missing'; failures=$((failures + 1)); }
+    grep -Fq '19) optbatch_menu' "$source_body_file" && { echo 'FAIL: duplicate toolbox 19 optbatch still present'; failures=$((failures + 1)); }
     grep -Fq 'trafficStats:' "$source_body_file" || { echo 'FAIL: optbatch hy2 trafficStats missing'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.11.9 || { echo 'FAIL: optbatch floor xray current'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.1.1 && { echo 'FAIL: optbatch floor xray old must reject'; failures=$((failures + 1)); }

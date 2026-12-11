@@ -626,13 +626,15 @@ tune_vps() {
             msg "${CYAN}0.${NC} 返回"
             ;;
     esac
+    if opt_autoupdate_status; then msg "${CYAN}3.${NC} $(tr_msg opt_menu_autoupdate_on)"; else msg "${CYAN}3.${NC} $(tr_msg opt_menu_autoupdate_off)"; fi
     local c
-    case "${ABOX_LANG:-zh}" in en) prompt='Select [0-2]: ' ;; ru) prompt='Выберите [0–2]: ' ;; fa) prompt='انتخاب [۰ تا ۲]: ' ;; ja) prompt='選択してください [0-2]: ' ;; zh-tw) prompt='請選擇 [0-2]：' ;; *) prompt='请选择 [0-2]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) prompt='Select [0-3]: ' ;; ru) prompt='Выберите [0–3]: ' ;; fa) prompt='انتخاب [۰ تا ۳]: ' ;; ja) prompt='選択してください [0-3]: ' ;; zh-tw) prompt='請選擇 [0-3]：' ;; *) prompt='请选择 [0-3]：' ;; esac
     read -r -p "$prompt" c || return 0
     c=$(normalize_fa_ar_digits "${c:-}")
     case "$c" in
         1) apply_vps_tune; pause_return ;;
         2) restore_vps_tune; pause_return ;;
+        3) init_system_environment >/dev/null 2>&1 || true; if opt_autoupdate_status; then opt_autoupdate_disable; else opt_autoupdate_enable || true; fi; pause_return ;;
         # 0/Enter goes back (header contract, cf. R16-F16-03):
         # empty input returns instead of "invalid input".
         "" ) return 0 ;;

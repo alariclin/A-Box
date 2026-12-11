@@ -2227,12 +2227,12 @@ _TR_MSG['ru:manage_ss_whitelist_no_ss_port']='Порт развёрнутого 
 _TR_MSG['fa:manage_ss_whitelist_no_ss_port']='درگاه سرویس SS-2022 مستقرشده شناسایی نشد.'
 _TR_MSG['zh-tw:manage_ss_whitelist_no_ss_port']='未偵測到已部署的 SS-2022 服務連接埠。'
 _TR_MSG['ja:manage_ss_whitelist_no_ss_port']='デプロイ済みの SS-2022 サービスポートが検出されませんでした。'
-_TR_MSG['zh:manage_ss_whitelist_title']='SS-2022 白名单 IP 管理'
-_TR_MSG['en:manage_ss_whitelist_title']='SS-2022 whitelist IP management'
-_TR_MSG['ru:manage_ss_whitelist_title']='Управление IP-адресами белого списка SS-2022'
-_TR_MSG['fa:manage_ss_whitelist_title']='مدیریت IPهای فهرست سفید SS-2022'
-_TR_MSG['zh-tw:manage_ss_whitelist_title']='SS-2022 白名單 IP 管理'
-_TR_MSG['ja:manage_ss_whitelist_title']='SS-2022 ホワイトリスト IP 管理'
+_TR_MSG['zh:manage_ss_whitelist_title']='SS-2022 来源 IP 白名单（仅 SS-2022，与大陆黑白名单无关）'
+_TR_MSG['en:manage_ss_whitelist_title']='SS-2022 source-IP whitelist (SS-2022 only; unrelated to the mainland lists)'
+_TR_MSG['ru:manage_ss_whitelist_title']='Белый список IP-источников SS-2022 (только SS-2022)'
+_TR_MSG['fa:manage_ss_whitelist_title']='لیست سفید IP مبدأ SS-2022 (فقط SS-2022)'
+_TR_MSG['zh-tw:manage_ss_whitelist_title']='SS-2022 來源 IP 白名單（僅 SS-2022，與大陸黑白名單無關）'
+_TR_MSG['ja:manage_ss_whitelist_title']='SS-2022 送信元IPホワイトリスト（SS-2022のみ）'
 _TR_MSG['zh:manage_ss_whitelist_listen_port']='当前 SS-2022 监听端口: %s/TCP+UDP'
 _TR_MSG['en:manage_ss_whitelist_listen_port']='Current SS-2022 listen port: %s/TCP+UDP'
 _TR_MSG['ru:manage_ss_whitelist_listen_port']='Текущий порт прослушивания SS-2022: %s/TCP+UDP'
@@ -93236,10 +93236,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  Local SNI selection                  ${CYAN}13.${NC}  Backup / restore configuration"
             msg "${CYAN}10.${NC}  Mini-host SNI selection              ${CYAN}14.${NC}  Multi-user / subscription link export"
             msg "${CYAN}11.${NC}  SNI selection records                ${CYAN}15.${NC}  Wallos install / update / backup"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 IP whitelist"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  SS-2022 source-IP whitelist (SS-2022 only)"
             msg ""
             msg " ${CYAN}0.${NC}  Back                                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -93253,10 +93254,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  Подбор SNI                           ${CYAN}13.${NC}  Бэкап / восстановление"
             msg "${CYAN}10.${NC}  Подбор SNI (мини-хост)               ${CYAN}14.${NC}  Пользователи / экспорт подписки"
             msg "${CYAN}11.${NC}  Записи подбора SNI                   ${CYAN}15.${NC}  Wallos: установка / обновление / резервная копия"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP (SS-2022)"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  Белый список IP-источников (только SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  Назад                                ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -93270,10 +93272,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  بهینه‌سازی SNI محلی                  ${CYAN}13.${NC}  پشتیبان‌گیری / بازیابی"
             msg "${CYAN}10.${NC}  بهینه‌سازی SNI مینی‌هاست             ${CYAN}14.${NC}  کاربران / خروجی لینک اشتراک"
             msg "${CYAN}11.${NC}  سوابق بهینه‌سازی SNI                 ${CYAN}15.${NC}  نصب / به‌روزرسانی / پشتیبان‌گیری Wallos"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید آی‌پی SS-2022"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  لیست سفید IP مبدأ (فقط SS-2022)"
             msg ""
             msg " ${CYAN}0.${NC}  بازگشت                               ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -93287,10 +93290,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  本地 SNI 優選                        ${CYAN}13.${NC}  配置備份 / 恢復"
             msg "${CYAN}10.${NC}  微型主機 SNI 優選                    ${CYAN}14.${NC}  多用戶 / 訂閱連結導出"
             msg "${CYAN}11.${NC}  SNI 優選記錄                         ${CYAN}15.${NC}  Wallos 安裝 / 升級 / 備份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 訪問白名單"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 來源 IP 白名單（僅 SS-2022）"
             msg ""
             msg " ${CYAN}0.${NC}  返回主選單                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -93304,10 +93308,11 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  ローカル SNI 最適化                  ${CYAN}13.${NC}  設定のバックアップ/復元"
             msg "${CYAN}10.${NC}  ミニホスト SNI 最適化                ${CYAN}14.${NC}  複数ユーザー / サブスクリプション出力"
             msg "${CYAN}11.${NC}  SNI 最適化記録                       ${CYAN}15.${NC}  Wallos インストール/更新/バックアップ"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 IPホワイトリスト"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                  ${CYAN}16.${NC}  SS-2022 送信元IPホワイトリスト（SS-2022のみ）"
             msg ""
             msg " ${CYAN}0.${NC}  メインメニューに戻る                 ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -93321,14 +93326,15 @@ vps_benchmark_menu() {
             msg " ${CYAN}9.${NC}  本地 SNI 优选                        ${CYAN}13.${NC}  配置备份 / 恢复"
             msg "${CYAN}10.${NC}  微型主机 SNI 优选                    ${CYAN}14.${NC}  多用户 / 订阅链接导出"
             msg "${CYAN}11.${NC}  SNI 优选记录                         ${CYAN}15.${NC}  Wallos 安装 / 升级 / 备份"
-        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 访问白名单"
+        msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                         ${CYAN}16.${NC}  SS-2022 来源 IP 白名单（仅 SS-2022）"
             msg ""
             msg " ${CYAN}0.${NC}  返回主菜单                           ${CYAN}17.${NC}  $(tr_msg tb_shortcut)"
             msg " ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
+            msg " ${CYAN}19.${NC}  $(tr_msg cn_block_title)"
             ;;
     esac
     local bench_choice select_prompt
-    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-18]: ' ;; ru) select_prompt='Выберите [0–18]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۷]: ' ;; ja) select_prompt='選択してください [0-18]: ' ;; zh-tw) select_prompt='請選擇 [0-18]：' ;; *) select_prompt='请选择 [0-18]：' ;; esac
+    case "${ABOX_LANG:-zh}" in en) select_prompt='Select [0-19]: ' ;; ru) select_prompt='Выберите [0–19]: ' ;; fa) select_prompt='انتخاب [۰ تا ۱۹]: ' ;; ja) select_prompt='選択してください [0-19]: ' ;; zh-tw) select_prompt='請選擇 [0-19]：' ;; *) select_prompt='请选择 [0-19]：' ;; esac
     read -r -p "$select_prompt" bench_choice || return 0
     bench_choice=$(normalize_fa_ar_digits "${bench_choice:-}")
     case "$bench_choice" in
@@ -93350,6 +93356,7 @@ vps_benchmark_menu() {
         16) manage_ss_whitelist ;;
         17) shortcut_custom_menu ;;
         18) ssh_key_only_guide; pause_return ;;
+        19) cn_block_menu ;;
         # R16-F16-03: honor the header comment ("0/Enter goes back"):
         # an empty input (Enter) returns to the main menu instead of
         # falling into `*)` as "invalid input".
@@ -102239,12 +102246,12 @@ _TR_MSG['ja:ssh_key_only_key_found']='公開鍵が見つかりました。続行
 _TR_MSG['ja:ssh_key_only_confirm']='キーベースのログインが機能することを確認し、SSHのパスワードログインを無効にしますか？ [y/n] (Enter = いいえ): '
 _TR_MSG['ja:ssh_key_only_failed']='SSHの設定検証に失敗しました。ロールバックされたため、変更は一切反映されませんでした。'
 _TR_MSG['ja:ssh_key_only_done']='SSHのパスワードログインは無効になっており、鍵によるログインのみ可能です。このセッションには影響ありません。'
-_TR_MSG['zh:cn_block_title']='大陆黑名单（全协议）'
-_TR_MSG['en:cn_block_title']='Mainland blacklist (all protocols)'
-_TR_MSG['ru:cn_block_title']='Блокировка материкового Китая (все протоколы)'
-_TR_MSG['fa:cn_block_title']='مسدودسازی سرزمین اصلی (همه پروتکل‌ها)'
-_TR_MSG['zh-tw:cn_block_title']='大陸黑名單（全協議）'
-_TR_MSG['ja:cn_block_title']='本土ブラックリスト（全プロトコル）'
+_TR_MSG['zh:cn_block_title']='屏蔽大陆域名与 IP'
+_TR_MSG['en:cn_block_title']='Block mainland domains & IPs'
+_TR_MSG['ru:cn_block_title']='Блокировка доменов и IP материка'
+_TR_MSG['fa:cn_block_title']='مسدود کردن دامنه‌ها و IPهای سرزمین اصلی'
+_TR_MSG['zh-tw:cn_block_title']='屏蔽大陸域名與 IP'
+_TR_MSG['ja:cn_block_title']='本土ドメインとIPをブロック'
 _TR_MSG['zh:cn_block_deploy_ask']='是否开启大陆黑名单？开启后所有协议将拦截大陆域名与 IP（默认关闭）[y/n] （直接回车=否）: '
 _TR_MSG['en:cn_block_deploy_ask']='Enable the mainland blacklist? All protocols will block mainland domains and IPs (default off) [y/n] (Enter = No): '
 _TR_MSG['ru:cn_block_deploy_ask']='Включить блокировку материкового Китая? Все протоколы будут блокировать домены и IP материка (по умолчанию выкл.) [y/n] (Enter = нет): '
@@ -102395,12 +102402,12 @@ _TR_MSG['ru:core_pin_cleared']='Фиксации сняты; OTA снова об
 _TR_MSG['fa:core_pin_cleared']='پین‌ها حذف شدند؛ OTA دوباره عادی ارتقا می‌دهد.'
 _TR_MSG['zh-tw:core_pin_cleared']='釘版已清除，OTA 恢復正常升級。'
 _TR_MSG['ja:core_pin_cleared']='ピンを解除しました。OTA は通常更新に戻ります。'
-_TR_MSG['zh:cn_block_explain']='作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 198 个必要域名（必需 60 + 建议 138），可选包另计已放行，不受影响。默认关闭，关掉后配置原样恢复。'
-_TR_MSG['en:cn_block_explain']='What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 198 essential domains (60 essential + 138 suggested: connectivity checks, push, system updates, certificate validation) are let through in the full tier and keep working. Off by default; turning it off restores your configs exactly.'
-_TR_MSG['ru:cn_block_explain']='Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена этого: веб-сайты и приложения на материке не будут открываться через этот узел. 198 важных доменов (60 обязательных + 138 рекомендуемых: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются в полном тарифном плане и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
-_TR_MSG['fa:cn_block_explain']='کار آن چیست: وقتی یک برنامه روی تلفن یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (مکان، دستگاه، استفاده) را به یک سرور در سرزمین اصلی گزارش می‌دهد، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۱۹۸ دامنه ضروری (۶۰ ضروری + ۱۳۸ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) در لایه کامل مجاز هستند و به کار خود ادامه می‌دهند. به‌طور پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازمی‌گرداند.'
-_TR_MSG['zh-tw:cn_block_explain']='作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 198 個必要域名（必需 60 + 建議 138），可選包另計已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
-_TR_MSG['ja:cn_block_explain']='機能：スマートフォンやパソコン上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、フルティアでは198の必須ドメイン（必須60＋推奨138：接続確認、プッシュ通知、システムアップデート、証明書検証）が通過を許可され、引き続き正常に動作します。デフォルトではオフになっています。オフにすると、設定が正確に復元されます。'
+_TR_MSG['zh:cn_block_explain']='脚本能装的全部协议都生效（Xray、sing-box、Hysteria 2、Shadowsocks-2022 等），白名单放行测速、推送、系统更新等必需域名。作用：手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 198 个必要域名（必需 60 + 建议 138），可选包另计已放行，不受影响。默认关闭，关掉后配置原样恢复。'
+_TR_MSG['en:cn_block_explain']='Applies to every protocol this script can install (Xray, sing-box, Hysteria 2, Shadowsocks-2022, etc.); the whitelist lets through essential domains for connectivity checks, push and system updates. What it does: when an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. 198 essential domains (60 essential + 138 suggested: connectivity checks, push, system updates, certificate validation) are let through in the full tier and keep working. Off by default; turning it off restores your configs exactly.'
+_TR_MSG['ru:cn_block_explain']='Действует для всех протоколов, которые умеет устанавливать скрипт (Xray, sing-box, Hysteria 2, Shadowsocks-2022 и др.); белый список пропускает необходимые домены проверки подключения, push и обновлений системы. Как это работает: когда приложение на вашем телефоне или компьютере незаметно отправляет данные (о местоположении, устройстве, использовании) на сервер на материке, соединение прерывается прямо здесь, на сервере. Цена этого: веб-сайты и приложения на материке не будут открываться через этот узел. 198 важных доменов (60 обязательных + 138 рекомендуемых: проверка подключения, push-уведомления, обновления системы, проверка сертификатов) пропускаются в полном тарифном плане и продолжают работать. По умолчанию функция отключена; при отключении ваши настройки восстанавливаются в точности.'
+_TR_MSG['fa:cn_block_explain']='برای همه پروتکل‌هایی که این اسکریپت می‌تواند نصب کند اعمال می‌شود (Xray، sing-box، Hysteria 2، Shadowsocks-2022 و غیره)؛ لیست سفید دامنه‌های ضروری بررسی اتصال، پوش و به‌روزرسانی سیستم را مجاز می‌کند. کار آن چیست: وقتی یک برنامه روی تلفن یا کامپیوتر شما به‌طور بی‌صدا داده‌ها (مکان، دستگاه، استفاده) را به یک سرور در سرزمین اصلی گزارش می‌دهد، اتصال دقیقاً در همین‌جا روی سرور قطع می‌شود. هزینه: وب‌سایت‌ها و برنامه‌های سرزمین اصلی از طریق این نود باز نخواهند شد. ۱۹۸ دامنه ضروری (۶۰ ضروری + ۱۳۸ پیشنهادی: بررسی‌های اتصال، پوش، به‌روزرسانی‌های سیستم، اعتبارسنجی گواهی) در لایه کامل مجاز هستند و به کار خود ادامه می‌دهند. به‌طور پیش‌فرض غیرفعال است؛ غیرفعال کردن آن تنظیمات شما را دقیقاً بازمی‌گرداند.'
+_TR_MSG['zh-tw:cn_block_explain']='腳本能裝的全部協議都生效（Xray、sing-box、Hysteria 2、Shadowsocks-2022 等），白名單放行測速、推送、系統更新等必需域名。作用：手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 198 個必要域名（必需 60 + 建議 138），可選包另計已放行，不受影響。預設關閉，關掉後配置原樣恢復。'
+_TR_MSG['ja:cn_block_explain']='このスクリプトでインストールできる全プロトコル（Xray、sing-box、Hysteria 2、Shadowsocks-2022など）に適用され、ホワイトリストで接続確認・プッシュ・システム更新などの必須ドメインを通過させます。機能：スマートフォンやパソコン上のアプリが、位置情報、デバイス情報、利用状況などのデータを中国本土のサーバーに密かに送信しようとした場合、その接続は当サーバー上で遮断されます。その代償として、このノードを経由して中国本土のウェブサイトやアプリにアクセスすることはできなくなります。ただし、フルティアでは198の必須ドメイン（必須60＋推奨138：接続確認、プッシュ通知、システムアップデート、証明書検証）が通過を許可され、引き続き正常に動作します。デフォルトではオフになっています。オフにすると、設定が正確に復元されます。'
 _TR_MSG['zh:routing_editor_explain']='把某类网站指定走哪条路：直连、WARP、落地机，或直接拦掉。预设只动自己加的规则，你手加的不会被清掉；保存前能预览冲突和没覆盖到的协议。'
 _TR_MSG['en:routing_editor_explain']='Send a kind of website down a chosen path: direct, WARP, a landing server, or block it outright. Presets only touch the rules they added; rules you added by hand are never wiped. Before saving you can preview conflicts and which protocols are not covered.'
 _TR_MSG['ru:routing_editor_explain']='Укажите, каким путем должны проходить запросы к определенному типу сайтов: прямое соединение, WARP, промежуточный сервер или полный блокировка. По умолчанию применяются только добавленные вами правила, а добавленные вручную не будут удалены; перед сохранением можно просмотреть конфликты и протоколы, на которые не распространяются правила.'

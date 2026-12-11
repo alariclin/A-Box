@@ -67119,18 +67119,18 @@ multi_user_menu() {
             done
         fi
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg mu_none)${NC}"; fi
-        msg "  ${CYAN}E.${NC} $(tr_msg mu_export)"
-        msg "  ${CYAN}T.${NC} $(tr_msg opt_menu_hy2_quota)"
-        msg "  ${CYAN}N.${NC} $(tr_msg opt_menu_notify)"
+        printf '  %s%d.%s %s\n' "$CYAN" $((i + 1)) "$NC" "$(tr_msg mu_export)"
+        printf '  %s%d.%s %s\n' "$CYAN" $((i + 2)) "$NC" "$(tr_msg opt_menu_hy2_quota)"
+        printf '  %s%d.%s %s\n' "$CYAN" $((i + 3)) "$NC" "$(tr_msg opt_menu_notify)"
         msg "  ${CYAN}0.${NC} $(tr_msg mu_back_word)"
         local c=''
-        read -r -p "$(tr_msg select_prompt) [0-${i}/E/T/N]: " c || return 0
+        read -r -p "$(tr_msg select_prompt) [0-$((i + 3))]: " c || return 0
         c=$(normalize_fa_ar_digits "$c")
         case "$c" in
             0) return 0 ;;
-            T|t) hy2_stats_ensure_config >/dev/null 2>&1 || true; hy2_quota_reconcile || true; pause_return ;;
-            N|n) opt_notify_menu; pause_return ;;
-            E|e)
+            $((i + 2))) hy2_stats_ensure_config >/dev/null 2>&1 || true; hy2_quota_reconcile || true; pause_return ;;
+            $((i + 3))) opt_notify_menu; pause_return ;;
+            $((i + 1)))
                 local n='' _ef=''
                 _ef=$(umask 077; mktemp /tmp/A-Box-export.XXXXXX 2>/dev/null) || _ef=''
                 if [[ -n "$_ef" ]]; then
@@ -68451,14 +68451,14 @@ node_sni_menu() {
             printf '%3d. %-40s %-11s :%-6s %s: %s\n' "$i" "$(protocol_label "$tag" "$proto" 2>/dev/null || printf '%s' "$tag")" "$core" "$port" "$(tr_msg nsni_cur)" "$cur"
         done <<< "$rows"
         if (( i == 0 )); then msg "${YELLOW}$(tr_msg nsni_none)${NC}"; fi
-        msg "  ${CYAN}P.${NC} $(tr_msg opt_menu_patrol)"
+        printf '  %s%d.%s %s\n' "$CYAN" $((i + 1)) "$NC" "$(tr_msg opt_menu_patrol)"
         msg "  ${CYAN}0.${NC} $(tr_msg mu_back_word)"
         local c=''
-        read -r -p "$(tr_msg select_prompt) [0-${i}/P]: " c || return 0
+        read -r -p "$(tr_msg select_prompt) [0-$((i + 1))]: " c || return 0
         c=$(normalize_fa_ar_digits "$c")
         case "$c" in
             0|'') return 0 ;;
-            P|p) opt_reality_patrol force || true; pause_return ;;
+            $((i + 1))) opt_reality_patrol force || true; pause_return ;;
             *[!0-9]*) msg "${RED}$(tr_msg invalid_input)${NC}"; sleep 1 ;;
             *)
                 if valid_decimal_upto "$c" "$i" && (( 10#$c >= 1 && 10#$c <= i )); then
@@ -94384,7 +94384,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                        ${CYAN}16.${NC}  Specified-IP access (only listed IPs connect)"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                       ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  Back"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)           ${CYAN}0.${NC}  Back"
             ;;
         ru)
             msg "${BOLD}${GREEN}Инструменты${NC}"
@@ -94401,7 +94401,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                      ${CYAN}16.${NC}  Доступ только с указанных IP"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  Назад"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)       ${CYAN}0.${NC}  Назад"
             ;;
         fa)
             msg "${BOLD}${GREEN}جعبه ابزار${NC}"
@@ -94418,7 +94418,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                          ${CYAN}16.${NC}  اتصال فقط از IPهای مشخص"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                         ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  بازگشت"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)  ${CYAN}0.${NC}  بازگشت"
             ;;
         zh-tw)
             msg "${BOLD}${GREEN}綜合工具箱${NC}"
@@ -94435,7 +94435,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 連接（只讓名單 IP 連）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                            ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  返回主選單"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)                      ${CYAN}0.${NC}  返回主選單"
             ;;
         ja)
             msg "${BOLD}${GREEN}ツールボックス${NC}"
@@ -94452,7 +94452,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                    ${CYAN}16.${NC}  指定IP接続（リスト内のIPだけ接続可）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  メインメニューに戻る"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)             ${CYAN}0.${NC}  メインメニューに戻る"
             ;;
         *)
             msg "${BOLD}${GREEN}综合工具箱${NC}"
@@ -94469,7 +94469,7 @@ vps_benchmark_menu() {
         msg "${CYAN}12.${NC}  $(tr_msg tb_nsni)                           ${CYAN}16.${NC}  指定 IP 连接（只让名单 IP 连）"
             msg ""
             msg " ${CYAN}17.${NC}  $(tr_msg tb_shortcut)                          ${CYAN}18.${NC}  $(tr_msg ssh_key_only_item)"
-            msg " ${CYAN}0.${NC}  返回主菜单"
+            msg "${CYAN}19.${NC}  $(tr_msg cn_block_title)                      ${CYAN}0.${NC}  返回主菜单"
             ;;
     esac
     local bench_choice select_prompt
@@ -110898,6 +110898,10 @@ EOF_L2
     done
     grep -Fq '19) cn_block_menu' "$source_body_file" || { echo 'FAIL: toolbox 19 cn_block missing'; failures=$((failures + 1)); }
     grep -Fq '19) optbatch_menu' "$source_body_file" && { echo 'FAIL: duplicate toolbox 19 optbatch still present'; failures=$((failures + 1)); }
+    # Toolbox display: every language shows 19 (cn_block) on the last
+    # row with 0 opposite it (symmetric columns, 0 last).
+    [[ $(grep -Fc '19.${NC}  $(tr_msg cn_block_title)' "$source_body_file") == 6 ]] || { echo 'FAIL: toolbox 19 display row must exist in all 6 languages'; failures=$((failures + 1)); }
+    grep -Eq '\$\{CYAN\}[A-Z]\.' "$source_body_file" && { echo 'FAIL: letter-numbered menu item still present'; failures=$((failures + 1)); }
     grep -Fq 'trafficStats:' "$source_body_file" || { echo 'FAIL: optbatch hy2 trafficStats missing'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.11.9 || { echo 'FAIL: optbatch floor xray current'; failures=$((failures + 1)); }
     core_version_floor_ok xray 26.1.1 && { echo 'FAIL: optbatch floor xray old must reject'; failures=$((failures + 1)); }

@@ -364,7 +364,9 @@ opt_cert_inventory() {
         _found=1
         local _end _epoch _days _san
         _end=$(openssl x509 -in "$_f" -noout -enddate 2>/dev/null | cut -d= -f2-)
-        _epoch=$(date -d "$_end" +%s 2>/dev/null || printf '')
+        # BusyBox date -d rejects the openssl date format; the
+        # shared helper rewrites it to ISO first (src/07).
+        _epoch=$(_abox_openssl_date_to_epoch "$_end" 2>/dev/null || printf '')
         _san=$(openssl x509 -in "$_f" -noout -ext subjectAltName 2>/dev/null \
                | tail -n 1 | tr -d ' ' | cut -c1-80)
         if [[ "$_epoch" =~ ^[0-9]+$ ]]; then

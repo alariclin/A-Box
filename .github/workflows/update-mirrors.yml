@@ -44,9 +44,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # F-05: Ed25519 signing key for mirror metadata (base64 raw 32-byte seed).
-      # Absent in forks: Wallos signing fails closed (refuses to publish
-      # unsigned manifests); test-tools signing fails on manual dispatch
-      # and skips with a notice only on scheduled runs.
+      # Absent in forks: Wallos and test-tools signing both fail
+      # closed (refuse to publish unsigned manifests) on every event.
       ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
     steps:
       - name: Check out repository
@@ -467,12 +466,13 @@ jobs:
             echo "Signed: SHA256SUMS.sig (pubkey verified)"
             shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
           else
-            # Fail on manual trigger, notice on scheduled run
-            if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
-              echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV not set; cannot publish unsigned test-tools"
-              exit 1
-            fi
-            echo "::notice::ABOX_SIGNING_PRIVKEY_B64_ENV not set; skipping test-tools signing."
+            # Fail closed on every event (neon-final 20261211): this
+            # step only runs on workflow_dispatch today, but a future
+            # trigger change must not silently publish unsigned
+            # test-tools; the publish step also refuses a missing
+            # SHA256SUMS.sig.
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV not set; refusing to publish unsigned test-tools"
+            exit 1
           fi
 
       - name: Publish Wallos stable recovery Release
@@ -566,6 +566,15 @@ jobs:
           } > "$notes"
 
           asset_dir="$GITHUB_WORKSPACE/dist/test-tools"
+          # Fail closed (neon-final 20261211): never publish unsigned
+          # test-tools, whatever path produced this asset dir. The
+          # signature rides with the payload assets below (uploaded
+          # before SHA256SUMS), so no window serves a new manifest
+          # against a stale or missing signature.
+          [[ -f "$asset_dir/SHA256SUMS.sig" ]] || {
+            echo "::error::$asset_dir/SHA256SUMS.sig missing; refusing to publish unsigned test-tools"
+            exit 1
+          }
           mapfile -t all_assets < <(find "$asset_dir" -maxdepth 1 -type f -print | sort)
           assets=()
           for asset in "${all_assets[@]}"; do
@@ -584,7 +593,6 @@ jobs:
           # As above, publish payload first and checksum manifest last.
           gh release upload "$tag" "${assets[@]}" --clobber
           gh release upload "$tag" "$asset_dir/SHA256SUMS" --clobber
-          [[ -f "$asset_dir/SHA256SUMS.sig" ]] && gh release upload "$tag" "$asset_dir/SHA256SUMS.sig" --clobber
 
           gh release edit "$tag" --draft=false --latest=false
           echo "Published ${title}: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"

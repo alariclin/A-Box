@@ -182,8 +182,8 @@ cn_policy_set_bool() { # $1=field $2=true|false
 # Preserve owner/mode of the config being replaced: service users read
 # their configs via group, a fresh root:root 0600 breaks startup.
 cn_preserve_meta() { # $1=tmp $2=original
-    chown --reference="$2" "$1" 2>/dev/null || true
-    chmod --reference="$2" "$1" 2>/dev/null || chmod 640 "$1" || return 1
+    _abox_chown_like "$1" "$2" 2>/dev/null || true
+    _abox_chmod_like "$1" "$2" 2>/dev/null || chmod 640 "$1" || return 1
 }
 cn_inject_xray() {
     local _cfg="$1" _mode="$2" _tmp _dir _wl _universe _hktwmo=false

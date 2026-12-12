@@ -141,7 +141,7 @@ users_registries_remove_core() {
     local _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _f='' _prefix _prefixes=''
     case "$1" in
         hysteria) _prefixes='hy2 hysteria' ;;
-        xray|sing-box) _prefixes="$1" ;;
+        xray|sing-box|shadowsocks|xray-latest) _prefixes="$1" ;;
         *) return 0 ;;
     esac
     # R8-F04-2: refuse a symlinked registry dir before the glob can
@@ -799,6 +799,8 @@ core_family_binary_of() {
         xray) printf '%s\n' /usr/local/bin/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver ;;
+        xray-latest) printf '%s\n' /usr/local/bin/xray-latest ;;
         *) return 1 ;;
     esac
 }
@@ -811,6 +813,8 @@ core_family_residue_paths() {
         xray) printf '%s\n' /usr/local/bin/xray /usr/local/etc/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box /etc/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria /etc/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver /etc/shadowsocks ;;
+        xray-latest) printf '%s\n' /usr/local/bin/xray-latest /etc/ddr/xray-latest ;;
         *) return 1 ;;
     esac
 }
@@ -1600,6 +1604,7 @@ remove_all_owned_core_families() {
     else
         failed=1
     fi
+    remove_owned_core_family shadowsocks "$force_heal" || failed=1
     remove_owned_core_family xray-latest "$force_heal" || failed=1
     (( failed == 0 ))
 }
@@ -2379,7 +2384,7 @@ shortcut_build_wrapper() {
     local _tmp="$1" _target
     _target=$(printf '%q' "${ABOX_DIR:-/etc/ddr}/A-Box.sh")
     cat > "$_tmp" <<EOS || return 1
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 if [[ \$EUID -eq 0 ]]; then
     exec bash $_target "\$@"
@@ -3461,7 +3466,7 @@ build_status_str() {
         fi
         case "$state" in
             1)
-                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
+                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; shadowsocks) status_str+="${GREEN}Shadowsocks${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
                 ;;
             0) ;;
             *) unknown=1 ;;
@@ -3768,6 +3773,19 @@ print_port_occupancy() { # read-only: port -> protocol/owner map
                 port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
                 [[ -n "$port" ]] || continue
                 msg "  ${port} -> ${proto} [${tag}] (xray)"
+                case "$_transport" in tcp+udp) known+=" tcp:$port udp:$port" ;; *) known+=" $_transport:$port" ;; esac
+                any=1
+            done
+        fi
+        cfg='/etc/shadowsocks/config.json'
+        if [[ -f "$cfg" ]]; then
+            local -a _rows3=()
+            mapfile -t _rows3 < <(_port_occupancy_config_rows "$cfg" 'select(.server_port != null) | [(.server_port|tostring), "shadowsocks", "ss", (if .mode == "tcp_only" then "tcp" elif .mode == "udp_only" then "udp" else "tcp+udp" end)] | @tsv')
+            local _row='' _rest=''
+            for _row in "${_rows3[@]}"; do
+                port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
+                [[ -n "$port" ]] || continue
+                msg "  ${port} -> ${proto} [${tag}] (shadowsocks)"
                 case "$_transport" in tcp+udp) known+=" tcp:$port udp:$port" ;; *) known+=" $_transport:$port" ;; esac
                 any=1
             done
@@ -4400,7 +4418,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         # already accepted, so a validation failure or a kill needs no
         # rollback at all (the live config was never touched).
         case "$1" in
-            xray) /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
+            xray) XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
             sing-box) /usr/local/bin/sing-box check -c "$merged" >/dev/null 2>&1 || continue ;;
             *) : ;;
         esac
@@ -4834,12 +4852,19 @@ write_abox_firewall_restore_script() {
     fi
     tmp=$(mktemp "$ABOX_DIR/.firewall_restore.XXXXXX") || return 1
     cat > "$tmp" <<'EOF_ABOX_FW_RESTORE'
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
 set -o pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# Neon-final sweep (20261211): OpenRC mirror of the systemd
+# Requires=A-Box-firewall.service drop-in. Core OpenRC units gate
+# start_pre on this marker; clear any stale marker up front so a
+# failed restore can never leave a previous success standing, and
+# write it only on the single success exit below. /run is tmpfs, so
+# the marker is per-boot by construction.
+rm -f -- /run/A-Box-firewall.ok 2>/dev/null || true
 # Neon3: _abox_flock_wait/_run duplicated from src/03 -- this
 # generated script must be self-contained (cross-boundary gate).
 # Neon3 (20261211): BusyBox flock has no -w/--timeout, and
@@ -4866,7 +4891,9 @@ _abox_flock_wait() {
         fi
         (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
         _i=$(( _i + 1 ))
-        sleep 0.2
+        # BusyBox sleep without FANCY_SLEEP rejects fractions; fall
+        # back to 1s and charge the extra 0.8s to the retry budget.
+        sleep 0.2 2>/dev/null || { sleep 1; _i=$(( _i + 4 )); }
     done
 }
 
@@ -6731,6 +6758,10 @@ if command -v ip6tables >/dev/null 2>&1; then
         exit 1
     fi
 fi
+(umask 077; : > /run/A-Box-firewall.ok) 2>/dev/null || {
+    echo 'A-Box firewall restore: rules restored but success marker could not be written.' >&2
+    exit 1
+}
 exit 0
 EOF_ABOX_FW_RESTORE
     [[ $? -eq 0 ]] || { rm -f "$tmp"; return 1; }
@@ -6751,9 +6782,10 @@ EOF_ABOX_FW_RESTORE
 # regular file carrying the A-Box marker (the same ownership rule as
 # service_is_abox_managed, re-checked here against the given unit dir
 # so the helpers stay testable without a live systemd). The helpers take
-# an optional unit-dir argument ($1, default /etc/systemd/system); the
-# OpenRC side has no drop-in mechanism and is unchanged (residual gap,
-# see the arb-a final report).
+# an optional unit-dir argument ($1, default /etc/systemd/system). The
+# OpenRC side has no drop-in mechanism; its mirror is the start_pre
+# marker gate in each core unit (/run/A-Box-firewall.ok, written by
+# firewall_restore.sh on success; Neon-final sweep 20261211).
 __abox_fw_dropin_cores() {
     printf '%s\n' xray sing-box hysteria shadowsocks xray-latest
 }
@@ -7150,7 +7182,7 @@ install_abox_firewall_persistence_service() {
 [Unit]
 Description=A-Box isolated firewall rule restore
 After=network-pre.target iptables.service ip6tables.service nftables.service ufw.service firewalld.service
-Before=xray.service sing-box.service hysteria.service xray-latest.service
+Before=xray.service sing-box.service hysteria.service shadowsocks.service xray-latest.service
 
 [Service]
 Type=oneshot
@@ -7198,6 +7230,11 @@ EOF_ABOX_FW_OPENRC
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
             return 1
         fi
+        # The caller just applied and saved the live rules, so the
+        # per-boot success marker is valid for this boot; without it
+        # the core start_pre gate would block every core restart
+        # until the next reboot's restore run.
+        (umask 077; : > /run/A-Box-firewall.ok) 2>/dev/null || true
         if ! chmod 755 /etc/init.d/A-Box-firewall || ! rc-update add A-Box-firewall default >/dev/null 2>&1; then
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi

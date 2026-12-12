@@ -5398,7 +5398,7 @@ try_latest_cores_danger() {
     local answer targets=() t latest
     clear
     msg "${RED}${BOLD}$(tr_msg try_latest_cores_danger_title)${NC}"
-    msg "$(tprintf tl_body "${ABOX_XRAY_DEFAULT_VERSION}" "${ABOX_SINGBOX_DEFAULT_VERSION}" "${ABOX_HYSTERIA_DEFAULT_VERSION}")"
+    msg "$(tprintf tl_body "${ABOX_XRAY_DEFAULT_VERSION}" "${ABOX_SINGBOX_DEFAULT_VERSION}" "${ABOX_HYSTERIA_DEFAULT_VERSION}" "${ABOX_SHADOWSOCKS_DEFAULT_VERSION}")"
     msg "$(tr_msg tl_risk)"
     read -r -p "$(tr_msg tl_type_yes)" answer
     [[ "$answer" == 'YES' ]] || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
@@ -5407,6 +5407,7 @@ try_latest_cores_danger() {
     if abox_owns_service xray && [[ -x /usr/local/bin/xray ]]; then targets+=(xray); fi
     if abox_owns_service sing-box && [[ -x /usr/local/bin/sing-box ]]; then targets+=(singbox); fi
     if abox_owns_service hysteria && [[ -x /usr/local/bin/hysteria ]]; then targets+=(hysteria); fi
+    if abox_owns_service shadowsocks && [[ -x /usr/local/bin/ssserver ]]; then targets+=(shadowsocks); fi
     (( ${#targets[@]} > 0 )) || { msg "${YELLOW}$(tr_msg tl_no_owned)${NC}"; pause_return; return 0; }
     # Each core gets an independent transaction in a subshell, with a
     # rollback-status file like upgrade_current_cores_only (M-11): a
@@ -5884,7 +5885,7 @@ _tz_restore_file() {
     local _src="$1" _dst="$2" _stage="${2}.abox-restore.$BASHPID.$RANDOM"
     rm -f -- "$_stage" 2>/dev/null || return 1
     cp -a -- "$_src" "$_stage" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
-    mv -f -T -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
+    _abox_mv_replace "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
     return 0
 }
 
@@ -6025,7 +6026,7 @@ timezone_apply_with_rollback() {
             fi
             return 1
         }
-        mv -T -- "$_rb_old" "$_rb_aside" || {
+        _abox_mv_replace "$_rb_old" "$_rb_aside" || {
             if ! restore_timezone_snapshot "$snap"; then
                 msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
             else
@@ -6034,7 +6035,7 @@ timezone_apply_with_rollback() {
             return 1
         }
     fi
-    mv -T -- "$stage" "$ABOX_DIR/.tz-rollback" || {
+    _abox_mv_replace "$stage" "$ABOX_DIR/.tz-rollback" || {
         if [[ -n "$_rb_aside" ]]; then
             # R-N15 (audit-20261201): a failed move-back must not be
             # swallowed with `|| true`. The old rollback point then
@@ -6042,7 +6043,7 @@ timezone_apply_with_rollback() {
             # rollback path never looks at -- report its path loudly
             # (and keep the directory) instead of treating the
             # rollback point as restored.
-            if ! mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null; then
+            if ! _abox_mv_replace "$_rb_aside" "$_rb_old" 2>/dev/null; then
                 # q10-N6: the manual-recovery hint was hard-coded
                 # English; same inline ABOX_LANG case block as the
                 # other messages in this function.
@@ -6893,7 +6894,7 @@ restore_dns_snapshot_body() {
             # restores the saved target's mode best-effort (a plain
             # `>` would create it 644).
             cat "$dir/resolved.conf-target" > /etc/systemd/resolved.conf || return 1
-            chmod --reference="$dir/resolved.conf-target" /etc/systemd/resolved.conf 2>/dev/null || true
+            _abox_chmod_like /etc/systemd/resolved.conf "$dir/resolved.conf-target" 2>/dev/null || true
         fi
     elif [[ -f "$dir/resolved.conf.absent" ]]; then rm -f /etc/systemd/resolved.conf || return 1; fi
     if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" || -L "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
@@ -6908,7 +6909,7 @@ restore_dns_snapshot_body() {
             # Audit 20261203 DNS-07 (re-review): same write-through
             # as resolved.conf above -- cp refuses a dangling link.
             cat "$dir/resolved.conf.d/99-abox-dns.conf-target" > /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
-            chmod --reference="$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
+            _abox_chmod_like /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf-target" 2>/dev/null || true
         fi
     else
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true

@@ -1948,7 +1948,7 @@ EOF_MIHOMO_SINGLE
     (( _emit_rc == 0 )) || { rm -f -- "$tmp_out"; return 1; }
     chmod 600 "$tmp_out" || { rm -f -- "$tmp_out"; return 1; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
-    mv -f -T -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; return 1; }
+    _abox_mv_replace "$tmp_out" "$out" || { rm -f -- "$tmp_out"; return 1; }
     chmod 600 "$out" || return 1
     printf '%s\n' "$out"
 }
@@ -5791,6 +5791,44 @@ except Exception:
 PY_FLOCK_PROBE
 }
 
+# Neon-final (20261211): same tri-state probe without python3, via
+# /proc/locks (0 = free, 10 = held, 20 = unknown/fail closed). Used
+# when neither a -w-capable flock nor python3 exists: the old code
+# died flock_unverifiable even though the fallback lock was already
+# held, breaking bootstrap on minimal Alpine/BusyBox hosts. A FLOCK
+# line (holder or blocked waiter, READ or WRITE -- an exclusive
+# probe conflicts with both, matching the python probe) whose
+# major:minor:inode names LOCK_FILE means held. Unlike the python
+# probe this does not briefly take the lock, so the probe/proceed
+# race window is the same class the post-publish recheck already
+# accepts. Any parse/stat failure is unknown, never free.
+probe_runtime_flock_holder_proc() {
+    local _id='' _dev='' _maj=0 _min=0 _ino='' _lmaj='' _lmin='' _lino=''
+    local -a _f=()
+    [[ -r /proc/locks ]] || return 20
+    if [[ ! -e "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then return 0; fi
+    [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]] || return 20
+    # stat %t/%T would be the file's own rdev (0:0 for a regular
+    # file), not the filesystem device /proc/locks prints; decode
+    # major/minor from the dev_t in %d (Linux encoding).
+    _id=$(stat -c '%d:%i' -- "$LOCK_FILE" 2>/dev/null) || return 20
+    IFS=: read -r _dev _ino <<< "$_id"
+    [[ "$_dev" =~ ^[0-9]+$ && "$_ino" =~ ^[0-9]+$ ]] || return 20
+    _maj=$(( ((_dev >> 8) & 0xfff) | ((_dev >> 32) & ~0xfff) ))
+    _min=$(( (_dev & 0xff) | ((_dev >> 12) & ~0xff) ))
+    while read -r -a _f; do
+        # Blocked-waiter lines carry a leading '->' field.
+        [[ "${_f[1]:-}" == '->' ]] && _f=("${_f[@]:1}")
+        [[ "${_f[1]:-}" == FLOCK ]] || continue
+        IFS=: read -r _lmaj _lmin _lino <<< "${_f[5]:-}"
+        [[ "$_lmaj" =~ ^[0-9a-fA-F]+$ && "$_lmin" =~ ^[0-9a-fA-F]+$ && "$_lino" =~ ^[0-9]+$ ]] || return 20
+        if (( 16#$_lmaj == _maj && 16#$_lmin == _min )) && [[ "$_lino" == "$_ino" ]]; then
+            return 10
+        fi
+    done < /proc/locks
+    return 0
+}
+
 upgrade_runtime_lock_to_flock_if_possible() {
 # After ensure_commands may have installed flock, promote a session that
     # started on LOCK_FALLBACK_DIR onto LOCK_FILE so helpers and main share one object.
@@ -5912,10 +5950,13 @@ acquire_runtime_lock() {
             upgrade_runtime_lock_to_flock_if_possible || { runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_another_instance_after_fallback)"; }
         else
             local _flock_probe_rc=0
-            if ! command -v python3 >/dev/null 2>&1; then
-                runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_flock_unverifiable)"
+            if command -v python3 >/dev/null 2>&1; then
+                probe_runtime_flock_holder || _flock_probe_rc=$?
+            else
+                # No python3: /proc/locks fallback probe (same
+                # tri-state); unknown still refuses below.
+                probe_runtime_flock_holder_proc || _flock_probe_rc=$?
             fi
-            probe_runtime_flock_holder || _flock_probe_rc=$?
             case "$_flock_probe_rc" in
                 0) : ;;
                 10) runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_flock_holder)" ;;

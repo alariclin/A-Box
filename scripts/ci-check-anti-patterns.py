@@ -12,7 +12,11 @@ per-rule source issue, defect shape and correct form):
          (M-2, GEO-F2)
   AP-04  RETURN trap without the save/restore idiom (C-2 / L10)
   AP-05  mktemp template with a suffix after XXXXXX (H-6)
-  AP-06  flock -w/--wait/--timeout (BusyBox flock has no -w)
+  AP-06  GNU-only options BusyBox applets reject: flock -w,
+         mv/cp -T/--no-target-directory, cp --preserve,
+         chmod/chown --reference, sync -f, date +%-<spec> / +%N,
+         sort -V/--version-sort, find -printf, grep -P,
+         truncate -s <relative>
 
 Allowlist policy: every exemption is a per-item entry in the
 ALLOWLIST tables below, keyed by enclosing function + a regex on the
@@ -102,18 +106,45 @@ AP02_ALLOWLIST = {}  # no bare stdin-cmp may remain unguarded
 # The only suffixed mktemp template in main is the H-6 capability
 # probe itself, which tests that exact template on purpose.
 # ---------------------------------------------------------------- AP-06
-# BusyBox flock has no -w/--wait/--timeout, and ensure_commands only
-# best-effort installs util-linux when the capability probe fails, so
-# a BusyBox flock can still be the runtime flock. Timed waits go
-# through _abox_flock_wait / _abox_flock_wait_run (flock -n retry
-# loop). The only legitimate flock -w left is the capability probe
-# itself, whose failure IS the signal.
+# GNU-only options BusyBox applets reject (or, for date %-<spec>, a
+# glibc strftime extension). ensure_commands probes a few of these
+# capabilities (_abox_flock_w_ok, _abox_mv_t_ok) but only best-effort
+# installs the GNU package when a probe fails (install failure is
+# swallowed; the final required check is presence-only), so a BusyBox
+# applet can still be the runtime binary and the option then fails at
+# the call site. New call sites must use a portable form (flock -n
+# retry via _abox_flock_wait, plain mv with a directory-target guard,
+# cp -a + explicit chmod/chown, _abox_sync_file, date +%m with the
+# leading zero stripped in shell, POSIX field sort, python3 walk
+# instead of find -printf). The entries below are the reviewed
+# pre-existing sites (2026-12-11 extension survey of install.sh);
+# each pattern is pinned to the exact operands so a NEW occurrence --
+# even in the same function -- still fails.
 AP06_ALLOWLIST = {
     "_abox_flock_w_ok": [
         (r"""flock -w 0 9""",
          "capability probe by design: it runs flock -w to detect a "
          "BusyBox flock (rc=1) vs util-linux (rc=0); the probe "
          "failing IS the signal, and it returns 1 on failure"),
+    ],
+    "_abox_mv_replace": [
+        (r"""mv -f -T -- "\$_src" "\$_dst\"""",
+         "the portable wrapper itself: this GNU path runs only when "
+         "_abox_mv_t_ok probed mv -T present; otherwise the wrapper "
+         "refuses a directory destination and uses plain mv -f with "
+         "a post-check"),
+    ],
+    "__abox_fw_dropins_rollback": [
+        (r"""cp -a -T -- "\$tx_dir/dropin-""",
+         "reviewed existing cp site (2026-12-11): no capability "
+         "probe exists, but failure sets _fail=1, so a BusyBox cp "
+         "fails closed instead of silently copying wrong"),
+    ],
+    "_abox_sync_file": [
+        (r"""sync -f "\$target\"""",
+         "the portable wrapper itself: it classifies an "
+         "invalid/unrecognized-option error (BusyBox sync without "
+         "-f) as unsupported and returns 0, real I/O errors return 1"),
     ],
 }
 
@@ -639,28 +670,236 @@ def check_ap05(logical, func_of, verbose):
 
 
 # ---------------------------------------------------------------- AP-06
+def _subst_end(s, start):
+    """End index (exclusive) of the $(...) starting at start, or None."""
+    depth = 0
+    i = start + 1  # at '('
+    while i < len(s):
+        ch = s[i]
+        if ch == "'":
+            j = s.find("'", i + 1)
+            if j == -1:
+                return None
+            i = j + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < len(s) and s[i] != '"':
+                if s[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def clean_for_ap06(line):
+    """Strip comments and string text, keep executable code.
+
+    Single-token quoted spans survive as that token (``date '+%-m'``,
+    ``grep -q -- '-T'`` -- the latter is then rejected by the
+    command-position test, not here); multi-word quoted spans
+    (help text, jq/awk programs, grep patterns) are dropped, except
+    that $(...) and `...` substitutions inside double quotes are
+    code and survive (``"$(date +%-m)"``).  A '#' only starts a
+    comment at a word boundary, so ${#arr[@]} does not truncate
+    the line.
+    """
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "'":
+            j = line.find("'", i + 1)
+            if j == -1:
+                break
+            inner = line[i + 1:j]
+            if inner and not re.search(r"[\s$`]", inner):
+                out.append(inner)
+            else:
+                out.append(" ")
+            i = j + 1
+            continue
+        if ch == '"':
+            j = i + 1
+            inner_parts = []
+            substs = []
+            while j < n:
+                if line[j] == "\\":
+                    inner_parts.append(line[j:j + 2])
+                    j += 2
+                    continue
+                if line[j] == '"':
+                    break
+                if line.startswith("$(", j) and \
+                        not line.startswith("$((", j):
+                    end = _subst_end(line, j)
+                    if end is not None:
+                        substs.append(line[j + 2:end - 1])
+                        inner_parts.append(" ")
+                        j = end
+                        continue
+                if line[j] == "`":
+                    k = line.find("`", j + 1)
+                    if k != -1:
+                        substs.append(line[j + 1:k])
+                        inner_parts.append(" ")
+                        j = k + 1
+                        continue
+                inner_parts.append(line[j])
+                j += 1
+            inner = "".join(inner_parts)
+            if substs:
+                for sub in substs:
+                    out.append(" $(" + clean_for_ap06(sub) + ") ")
+            elif inner and not re.search(r"[\s`]", inner) \
+                    and "$(" not in inner:
+                out.append(inner)
+            else:
+                out.append(" ")
+            i = j + 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# A gated command only counts in command position: start of line,
+# after a boundary (; | & ( { ` $( || &&), after a shell keyword,
+# after env assignments, or after command/exec/sudo.  This keeps
+# `echo mv -T`, `grep -q -- '-T'` and help text from matching.
+_AP06_CMD_RE = re.compile(
+    r"(?:^|[;|&({`]|\|\||&&|\$\()"
+    r"\s*(?:(?:if|then|else|elif|do|while|until|!|time)\s+)*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+    r"(?:(?:command|exec|sudo)\s+)?"
+    r"(mv|cp|chmod|chown|sync|date|sort|find|flock|grep|truncate)"
+    r"(?![A-Za-z0-9_-])")
+
+
+def _ap06_bad_token(cmd, toks):
+    """First GNU-only token in one invocation's argument list."""
+    prev = None
+    for t in toks:
+        if t == "--":
+            break
+        short = re.match(r"^-([A-Za-z]+)$", t)
+        if cmd in ("mv", "cp"):
+            if t == "--no-target-directory" or \
+                    (short and "T" in short.group(1)):
+                return t
+            if cmd == "cp" and (t == "--preserve" or
+                                t.startswith("--preserve=")):
+                return t
+        elif cmd in ("chmod", "chown"):
+            if t == "--reference" or t.startswith("--reference="):
+                return t
+        elif cmd == "sync":
+            if t == "--file-system" or \
+                    (short and "f" in short.group(1)):
+                return t
+        elif cmd == "sort":
+            if t == "--version-sort" or \
+                    (short and "V" in short.group(1)):
+                return t
+        elif cmd == "find":
+            # `find . -name '-printf'` names a file, not a predicate.
+            if t == "-printf" and prev not in (
+                    "-name", "-iname", "-path", "-ipath", "-regex",
+                    "-iregex", "-lname", "-ilname"):
+                return t
+        elif cmd == "flock":
+            if t in ("--wait", "--timeout") or \
+                    t.startswith("--wait=") or \
+                    t.startswith("--timeout=") or \
+                    (short and "w" in short.group(1)) or \
+                    re.match(r"^-[A-Za-z]*w[0-9]", t):
+                return t
+        elif cmd == "grep":
+            if t == "--perl-regexp" or \
+                    (short and "P" in short.group(1)):
+                return t
+        elif cmd == "truncate":
+            # GNU relative size (-s -1 / -s +1K / --size=-1);
+            # BusyBox truncate rejects it ("invalid number").
+            # Absolute sizes are portable. prev is the prior token.
+            if prev in ("-s", "--size") and \
+                    re.match(r"^[+-]", t):
+                return prev + " " + t
+            if re.match(r"^--size=[+-]", t) or \
+                    re.match(r"^-s[+-]", t):
+                return t
+        elif cmd == "date" and t.startswith("+"):
+            if "%N" in t:
+                # BusyBox date prints a literal N (no nanoseconds).
+                return t
+            # Parse %-specs properly: +%Y-%m-%d is portable (the '-'
+            # is a literal), +%-m / +%Y-%-m are the GNU extension.
+            k = 1
+            while k < len(t):
+                if t[k] != "%":
+                    k += 1
+                    continue
+                k += 1
+                flags = ""
+                while k < len(t) and t[k] in "-_0^#":
+                    flags += t[k]
+                    k += 1
+                if "-" in flags and k < len(t):
+                    return t
+                k += 1  # the conversion character
+        prev = t
+    return None
+
+
+_AP06_HINT = {
+    "flock": "BusyBox flock has no -w and util-linux is only "
+             "best-effort installed; use _abox_flock_wait / "
+             "_abox_flock_wait_run (flock -n retry loop)",
+    "mv": "BusyBox mv has no -T/--no-target-directory; guard the "
+          "target-is-directory case explicitly and use plain mv",
+    "cp": "BusyBox cp has no -T/--preserve; use cp -a plus explicit "
+          "chmod/chown, with a directory-target guard",
+    "chmod": "BusyBox chmod has no --reference; stat the mode and "
+             "chmod it explicitly (best-effort || true)",
+    "chown": "BusyBox chown has no --reference; stat owner:group "
+             "and chown explicitly (best-effort || true)",
+    "sync": "BusyBox sync may have no -f; use _abox_sync_file",
+    "date": "%-<spec> is a glibc strftime extension; use the "
+            "zero-padded form and strip the zero in shell",
+    "sort": "BusyBox sort may have no -V; use POSIX field-numeric "
+            "sort (-t. -k1,1n ...)",
+    "find": "BusyBox find has no -printf; walk with python3 "
+            "(already a hard dependency)",
+    "grep": "BusyBox grep has no -P (PCRE); use -E/-F or python3",
+    "truncate": "BusyBox truncate rejects a relative -s size; "
+                "compute the absolute size (stat -c %s) or use "
+                "_abox_truncate_last_byte",
+}
+
+
 def check_ap06(logical, func_of, verbose):
-    """flock -w/--wait/--timeout (BusyBox flock lacks -w)."""
+    """GNU-only options BusyBox applets reject (see AP06_ALLOWLIST)."""
     violations = []
     for lineno, raw in logical:
-        cleaned = strip_strings_comments(raw)
-        for m in re.finditer(r"(?<![A-Za-z0-9_-])flock(?![A-Za-z0-9_-])",
-                             cleaned):
+        cleaned = clean_for_ap06(raw)
+        for m in _AP06_CMD_RE.finditer(cleaned):
+            cmd = m.group(1)
             rest = cleaned[m.end():]
-            # Only this flock invocation's own flags: stop at the
+            # Only this invocation's own arguments: stop at the
             # next command boundary.
             rest = re.split(r"[;|&(){}<>]", rest, maxsplit=1)[0]
-            toks = rest.split()
-            bad = None
-            for t in toks:
-                if t in ("-w", "--wait", "--timeout") or \
-                        re.match(r"^-w[0-9]", t) or \
-                        t.startswith("--wait=") or \
-                        t.startswith("--timeout="):
-                    bad = t
-                    break
-                if not t.startswith("-"):
-                    break
+            bad = _ap06_bad_token(cmd, rest.split())
             if not bad:
                 continue
             func = func_of(lineno)
@@ -668,14 +907,11 @@ def check_ap06(logical, func_of, verbose):
             if reason:
                 if verbose:
                     print(f"  AP-06 allowlisted L{lineno} [{func}]: "
-                          f"{reason[:80]}")
+                          f"{cmd} {bad} -- {reason[:80]}")
                 continue
             violations.append(
-                f"AP-06 L{lineno} [{func}]: flock {bad} -- BusyBox "
-                f"flock has no -w and util-linux is only best-effort "
-                f"installed; use _abox_flock_wait / "
-                f"_abox_flock_wait_run (flock -n retry loop) "
-                f":: {raw.strip()[:140]}")
+                f"AP-06 L{lineno} [{func}]: {cmd} {bad} -- "
+                f"{_AP06_HINT[cmd]} :: {raw.strip()[:140]}")
     return violations
 
 

@@ -2117,7 +2117,7 @@ _vless_enc_env_delete_key() {
     (( _expected - _got == 1 )) || { rm -f -- "$_tmp"; return 1; }
     # An empty temp file is already the right result (a one-line .env
     # with no trailing newline); truncating it would fail.
-    if (( _nonl == 1 )) && [[ -s "$_tmp" ]]; then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+    if (( _nonl == 1 )) && [[ -s "$_tmp" ]]; then _abox_truncate_last_byte "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
     chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     return 0
@@ -4019,6 +4019,13 @@ output_log="/var/log/A-Box-shadowsocks.log"
 error_log="/var/log/A-Box-shadowsocks.log"
 pidfile="/run/shadowsocks.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/shadowsocks || die "$(tr_msg ss_native_initd_chmod_fail)"
     fi
@@ -4189,10 +4196,26 @@ deploy_official_hy2() {
     # tmpfiles.d entry only persists it on systemd; OpenRC recreates
     # the lock root:root 0600 at every boot).
     local _hy2_lock_grant_pre='' _hy2_lock_grant_start_pre=''
+    # OpenRC firewall marker gate (see firewall_restore.sh); the hop
+    # variant additionally re-applies the xtables-lock grant.
+    _hy2_lock_grant_start_pre='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    return 0
+}'
     if [[ "${HY2_HOP:-false}" == true && "${HY2_HOP_IMPL:-none}" == official ]]; then
         write_hy2_xtables_lock_grant_script || die "$(tprintf hy2b_hop_lock)"
         _hy2_lock_grant_pre='ExecStartPre=-+/usr/local/bin/abox-hy2-xtables-lock-grant'
-        _hy2_lock_grant_start_pre='start_pre() { /usr/local/bin/abox-hy2-xtables-lock-grant || true; }'
+        _hy2_lock_grant_start_pre='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    /usr/local/bin/abox-hy2-xtables-lock-grant || true
+    return 0
+}'
     fi
 
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -5086,6 +5109,8 @@ _tx_family_config_path() {
         sing-box) printf '%s\n' /etc/sing-box/config.json ;;
         xray) printf '%s\n' /usr/local/etc/xray/config.json ;;
         hysteria) printf '%s\n' /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n' /etc/shadowsocks/config.json ;;
+        xray-latest) printf '%s\n' /etc/ddr/xray-latest/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -5101,6 +5126,8 @@ _tx_family_config_archive_member() {
         sing-box) printf '%s\n' root/etc/sing-box/config.json ;;
         xray) printf '%s\n' root/usr/local/etc/xray/config.json ;;
         hysteria) printf '%s\n' root/etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n' root/etc/shadowsocks/config.json ;;
+        xray-latest) printf '%s\n' root/etc/ddr/xray-latest/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -5114,6 +5141,8 @@ _tx_family_unit_path() {
         xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
         sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
         hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        shadowsocks) case "$init" in systemd) printf '%s\n' /etc/systemd/system/shadowsocks.service ;; openrc) printf '%s\n' /etc/init.d/shadowsocks ;; *) return 1 ;; esac ;;
+        xray-latest) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray-latest.service ;; openrc) printf '%s\n' /etc/init.d/xray-latest ;; *) return 1 ;; esac ;;
         *) return 1 ;;
     esac
 }
@@ -5290,6 +5319,8 @@ _tx_family_binary_matches_backup() {
         xray) bin='/usr/local/bin/xray' ;;
         sing-box) bin='/usr/local/bin/sing-box' ;;
         hysteria) bin='/usr/local/bin/hysteria' ;;
+        shadowsocks) bin='/usr/local/bin/ssserver' ;;
+        xray-latest) bin='/usr/local/bin/xray-latest' ;;
         *) return 2 ;;
     esac
     member="root${bin}"
@@ -6844,9 +6875,9 @@ preserve_uninstall_transaction_backup() {
         cp -- "$tx_backup$_sfx" "$dest$_sfx.tmp.$$" 2>/dev/null || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
         chmod 600 "$dest$_sfx.tmp.$$" 2>/dev/null || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
     done
-    mv -f -T -- "$dest.tmp.$$" "$dest" || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
-    mv -f -T -- "$dest.sha256.tmp.$$" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
-    mv -f -T -- "$dest.hmac.tmp.$$" "$dest.hmac" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.tmp.$$" "$dest" || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.sha256.tmp.$$" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.hmac.tmp.$$" "$dest.hmac" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac.tmp.$$"; return 1; }
     backup_checksum_verify "$dest" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac"; return 1; }
     key_path="/root/A-Box-backup-keys/$base.key"
     if [[ -f "$key_path" && ! -L "$key_path" ]]; then
@@ -7150,6 +7181,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/sing-box || return 1
     fi
@@ -7393,6 +7431,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -7642,6 +7687,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/xray || return 1
     fi
@@ -8398,6 +8450,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -8693,6 +8752,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -9020,6 +9086,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -9274,6 +9347,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -9560,6 +9640,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi

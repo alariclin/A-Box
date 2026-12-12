@@ -367,7 +367,7 @@ env_set_value() {
         # R-N14 (20261201): the old `&& truncate ... || true` masked a
         # truncate failure the same way. Fail instead of publishing a
         # temp file whose trailing-newline state is wrong.
-        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+        if (( _nonl == 1 )); then _abox_truncate_last_byte "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
         chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
@@ -2412,7 +2412,7 @@ setup_health_monitor() {
     msg "${YELLOW}[*] $(tr_msg setup_health_monitor_injecting_probe)${NC}"
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg hm_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/socket_probe.sh" 700 <<'EOF_PROBE' || die "$(tr_msg setup_health_monitor_probe_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -3368,7 +3368,7 @@ setup_geo_cron() {
     fi
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg gc_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/geo_update.sh" 700 <<'EOF_GEO' || die "$(tr_msg setup_geo_cron_script_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -3492,10 +3492,29 @@ acquire_abox_runtime_guard() {
 # sessions via the 15s relock wait. Acquired just before txn_stage instead.
 is_systemd() { [[ "${INIT_SYS_EXPECTED:-${INIT_SYS:-}}" == systemd ]]; }
 xray_owned() { local u; if is_systemd; then u=/etc/systemd/system/xray.service; else u=/etc/init.d/xray; fi; [[ -f "$u" && ! -L "$u" ]] && grep -Fxq '# Managed by A-Box' "$u"; }
+# Neon-final (20261211): geo data also feeds the CN blacklist on
+# sing-box/Hysteria/SS, and setup_geo_cron keeps this cron installed
+# while that policy is on even without an Xray stack -- but the
+# xray_owned/desired/active gates below exited 0 forever on such a
+# host, so the .dat pair (and every derived artifact) never updated.
+# Mirror of cn_block_enabled in src/15 (policy file next to this
+# script, same as DESIRED/PAIR_STATE above).
+cn_block_enabled() { local _f="$SCRIPT_DIR/.cn-block-policy.json"; [[ -f "$_f" && ! -L "$_f" ]] || return 1; jq -e '.version == 1 and .cn_block == true' "$_f" >/dev/null 2>&1; }
+geo_xray_running() { xray_owned || return 1; if is_systemd; then systemctl is-active --quiet xray; else rc-service xray status >/dev/null 2>&1; fi; }
 update_geo_ownership() {
-    python3 -I - "$ABOX_CORE_OWNERSHIP" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
+    # Two-segment split: the geo-data segment above does not depend
+    # on Xray; only the restart segment is Xray-only. Ownership
+    # follows the consumer: with no owned Xray the .dat pair belongs
+    # to cn-block, so removing the Xray family can never delete the
+    # data the blacklist on other cores still reads (and vice versa
+    # the row migrates back to xray when Xray is owned again).
+    local _geo_fam='cn-block'
+    xray_owned && _geo_fam='xray'
+    python3 -I - "$ABOX_CORE_OWNERSHIP" "$_geo_fam" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
 import hashlib, os, stat, sys, tempfile
-manifest, *targets = sys.argv[1:]
+manifest, family, *targets = sys.argv[1:]
+if family not in {'xray', 'cn-block'}:
+    raise SystemExit(1)
 try:
     st = os.lstat(manifest)
 except FileNotFoundError:
@@ -3523,17 +3542,21 @@ for target in targets:
     with open(target, 'rb') as f:
         for chunk in iter(lambda: f.read(1024*1024), b''):
             h.update(chunk)
-    matches = [r for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] == target]
-    if len(matches) > 1:
-        raise SystemExit(1)
+    matches = [r for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] == target]
     if not matches:
         # H-22 (Carbon R3): a host installed by an older minimal flow
         # has the geo files but no manifest rows for them; add the
         # missing row instead of failing (the old len != 1 check
         # failed legacy hosts).
-        rows.append(['F', 'xray', target, h.hexdigest()])
+        rows.append(['F', family, target, h.hexdigest()])
     else:
+        # Migrate the row to the current consumer family and collapse
+        # any duplicate-family row for the same target (recording the
+        # xray family while cn-block rows existed could create one).
+        matches[0][1] = family
         matches[0][3] = h.hexdigest()
+        for _extra in matches[1:]:
+            rows.remove(_extra)
 # R26b-M2: cap the published OUTPUT, not just the input. Adding the
 # missing geo rows can push a near-limit manifest over 4 MiB, and the
 # published file would then be refused by this helper's own input
@@ -3598,9 +3621,9 @@ def _load(path, required):
     return rows, raws, True
 snap_rows, _, _ = _load(snap, mode == 'snapshot') if mode == 'snapshot' else ([], [], False)
 cur_rows, cur_raws, cur_exists = _load(manifest, False)
-geo = [r for r in snap_rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets]
+geo = [r for r in snap_rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets]
 kept_raws = [raw for row, raw in zip(cur_rows, cur_raws)
-             if not (row[0] == 'F' and row[1] == 'xray' and row[2] in targets)]
+             if not (row[0] == 'F' and row[1] in {'xray', 'cn-block'} and row[2] in targets)]
 if not geo and not kept_raws:
     if not cur_exists:
         raise SystemExit(0)
@@ -3656,7 +3679,7 @@ with open(manifest, 'r', encoding='utf-8') as f:
         rows.append(parts)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
-kept = [r for r in rows if not (r[0] == 'F' and r[1] == 'xray' and r[2] in targets)]
+kept = [r for r in rows if not (r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets)]
 if len(kept) == len(rows):
     raise SystemExit(0)
 dirname = os.path.dirname(manifest) or '.'
@@ -3739,7 +3762,7 @@ def _geo_rows(path, required):
             rows.append(parts)
     if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
         raise SystemExit(2)
-    return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
+    return [tuple(r) for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets], True
 def _decide():
     if had == '1':
         snap_rows, _ = _geo_rows(snap, True)
@@ -3903,7 +3926,7 @@ fetch_one() {
     ! head -c 256 "$out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
 }
 [[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+xray_owned || cn_block_enabled || exit 0
 # Recover if the previous process died between GeoDB renames or during restart.
 if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     [[ -d "$GEO_TXN" && ! -L "$GEO_TXN" && "$(stat -c %u:%g "$GEO_TXN" 2>/dev/null)" == 0:0 ]] || exit 1
@@ -3946,7 +3969,7 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     esac
     # A restart here only flushes data the interrupted run may have loaded
     # into memory; it must never revive a service meant to stay down.
-    if [[ "$desired" == RUNNING ]]; then
+    if [[ "$desired" == RUNNING ]] && xray_owned; then
         if is_systemd; then
             systemctl restart xray >/dev/null 2>&1 || { exec 10>&-; exit 1; }
         else
@@ -3960,6 +3983,16 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     _geo_remove_transaction || { exec 10>&-; exit 1; }
     exec 10>&-
 fi
+desired=RUNNING
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
 desired=RUNNING
 if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
     # S23: a pair file that exists but fails safety checks is an error:
@@ -3983,6 +4016,8 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
 fi
 [[ "$desired" == RUNNING ]] || exit 0
 if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
 tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
 trap 'rm -rf -- "$tmpdir"' EXIT
 release_file="$tmpdir/release.json"
@@ -3998,7 +4033,17 @@ acquire_abox_runtime_guard
 # A-07-FIX: Revalidate state AFTER downloads (admin may have uninstalled/stopped
 # Xray during the download window). If state changed, exit safely without writing.
 [[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+xray_owned || cn_block_enabled || exit 0
+desired=RUNNING
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
 desired=RUNNING
 if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
     # S23: a pair file that exists but fails safety checks is an error:
@@ -4022,6 +4067,8 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
 fi
 [[ "$desired" == RUNNING ]] || exit 0
 if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
 txn_stage=$(umask 077; mktemp -d "$GEO_DIR/.A-Box-geo-txn-new.XXXXXX") || exit 1
 chmod 700 "$txn_stage" || { rm -rf -- "$txn_stage"; exit 1; }
 if [[ -L "$GEO_DIR/geoip.dat" ]]; then
@@ -4137,30 +4184,25 @@ mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; res
 [[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
-# Fusion: without an Xray unit (CN blacklist on other cores only) there is
-# nothing to restart here; the derived-artifact refresh below restarts the
-# affected cores. A present-but-failing Xray still rolls the generation back.
-if is_systemd; then
-    if [[ -f /etc/systemd/system/xray.service ]]; then
-        systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
-    else
-        restart_ok=1
-    fi
+# Fusion: without a running owned Xray (CN blacklist on other cores
+# only, or Xray stopped) there is nothing to restart here; the
+# derived-artifact refresh below restarts the affected cores. A
+# running-but-failing Xray still rolls the generation back.
+if [[ "${_geo_restart_xray:-0}" != 1 ]]; then
+    restart_ok=1
+elif is_systemd; then
+    systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
 else
-    if [[ -x /etc/init.d/xray ]]; then
-        rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
-    else
-        restart_ok=1
-    fi
+    rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
 fi
 if [[ "$restart_ok" != 1 ]]; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 if ! update_geo_ownership; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 _geo_remove_transaction || exit 1

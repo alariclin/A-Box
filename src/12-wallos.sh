@@ -2178,14 +2178,14 @@ wallos_create_backup() {
     # R9C15-01: full validation before publishing; a backup with
     # links must fail here, not at restore after rotation.
     wallos_validate_backup "$temp" || { rm -f -- "$temp"; return 1; }
-    sync -f "$temp" || { rm -f -- "$temp"; return 1; }
+    _abox_sync_file "$temp" || { rm -f -- "$temp"; return 1; }
     # R27-F14-02: refuse a directory (or symlink-to-directory) backup
     # target: mv without -T would move the archive INTO the directory
     # and still return 0, reporting a "successful" backup path that can
     # never be restored. A regular-file target is still overwritten.
     [[ -d "$backup" ]] && { rm -f -- "$temp"; return 1; }
     mv -f "$temp" "$backup" || { rm -f -- "$temp"; return 1; }
-    sync -f "$WALLOS_DIR/backups" || { rm -f -- "$backup"; return 1; }
+    _abox_sync_file "$WALLOS_DIR/backups" || { rm -f -- "$backup"; return 1; }
     # D-07: BusyBox find (Alpine) lacks -printf; python3 is already a hard
     # dependency, so rotate by mtime in python. Keeps the newest 5 backups.
     # Rotation is best-effort: the backup itself already succeeded above.
@@ -6101,7 +6101,7 @@ _wallos_db_repair_restore_snapshot() {
     fi
     _tmp="$WALLOS_DIR/db/.${_side}.restore.$$"
     rm -f -- "$_tmp" 2>/dev/null || true
-    cp --preserve=mode,ownership,timestamps -- "$_rb/$_snap" "$_tmp" || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
+    cp -p -- "$_rb/$_snap" "$_tmp" || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
     _muid="${_meta%%:*}"; _rest="${_meta#*:}"; _mgid="${_rest%%:*}"; _mmode="${_rest#*:}"
     chown "$_muid:$_mgid" -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
     chmod "$_mmode" -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
@@ -6396,7 +6396,7 @@ _wallos_db_repair_delete_recorded_sidecars_locked() {
         exec {_fd}<"$WALLOS_DIR/db/$_side" || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         _ident=$(_wallos_db_repair_file_identity_fd "$_fd") || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         [[ "$_side:$_ident" == "$_rec" ]] || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
-        cp --preserve=mode,ownership,timestamps -- "/proc/self/fd/$_fd" "$_rbdir/$_snap" 2>/dev/null || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
+        cp -p -- "/proc/self/fd/$_fd" "$_rbdir/$_snap" 2>/dev/null || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         eval "exec ${_fd}>&-" || true
         _sident=$(_wallos_db_repair_file_identity "$_rbdir/$_snap") || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         [[ "$_side:$_sident" == "$_rec" ]] || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
@@ -7052,7 +7052,7 @@ wallos_db_repair_poisoned() {
     # fails closed instead of silently copying on EXDEV.
     [[ ! -L "$_db" ]] || { msg "${RED}$(tprintf wl_repair_abort 'live database is a symlink')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     [[ "$(stat -c %d -- "$_staged" 2>/dev/null || echo x)" == "$(stat -c %d -- "$WALLOS_DIR/db" 2>/dev/null || echo y)" ]] || { msg "${RED}$(tprintf wl_repair_abort 'staging directory is on another filesystem')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
-    mv -fT -- "$_staged" "$_db" || { msg "${RED}$(tprintf wl_repair_abort 'replacement install failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
+    _abox_mv_replace "$_staged" "$_db" || { msg "${RED}$(tprintf wl_repair_abort 'replacement install failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     rm -rf -- "$_stage_dir" 2>/dev/null || true
     # P2-15 (GPT arbitration): a hash read that fails on both sides
     # yields two empty strings, which would compare equal. Require a

@@ -6167,7 +6167,7 @@ core_fetch_upstream_release_asset() {
                 msg "${YELLOW}[!] $(tprintf core_fetch_upstream_release_asset_dest_is_dir "${dest_file}")${NC}" >&2
                 return 1
             fi
-            mv -fT -- "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
+            _abox_mv_replace "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
 
             # Best-effort post-commit check before updating resolved state.
             # This does not prevent a later concurrent replacement.
@@ -6734,7 +6734,7 @@ fetch_geo_data() {
     # plain mv would silently move the validated file INTO it and report
     # success while the expected file path never materializes.
     [[ ! -L "$out" && ! -d "$out" ]] || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
-    mv -fT -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
+    _abox_mv_replace "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
     # Post-commit verification: even a final-microsecond swap must not
     # pass silently. If $out is now a directory, the file landed inside
     # it; remove the misplaced file and fail loudly.
@@ -7188,14 +7188,14 @@ update_traffic_state_atomically() {
     _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
-    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    _abox_mv_replace "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
     if ! _abox_sync_file "$ABOX_DIR"; then
         # The new .env is visible but its durability is unproven:
         # restore the snapshot so a reported failure means
         # "unchanged". A failed restore keeps the backup file for a
         # manual recovery and warns that the new configuration is
         # visible but its durability is unknown.
-        if mv -fT "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
+        if _abox_mv_replace "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
             _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
             return 1
         fi
@@ -7248,7 +7248,11 @@ _abox_sync_file() {
     # and be misjudged as an IO failure.
     err=$(LC_ALL=C sync -f "$target" 2>&1) || {
         case "$err" in
-            *'invalid option'*|*'unrecognized option'*|*'illegal option'*) return 0 ;;
+            *'invalid option'*|*'unrecognized option'*|*'illegal option'*|*'unknown option'*)
+                # BusyBox sync has no -f: fall back to a plain sync
+                # (whole-filesystem, a superset of the per-file one)
+                # instead of reporting durability we never asked for.
+                sync ;;
             *) return 1 ;;
         esac
     }

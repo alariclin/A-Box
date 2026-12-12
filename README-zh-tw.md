@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>Linux 網路服務一鍵部署與管理工具箱</b> — 單一檔案 Bash 腳本 · Xray / sing-box / Hysteria 2 · 六種語言選單</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -38,7 +38,7 @@ XHTTP-CDN（選單 18 → 8 → 2）：
 ![XHTTP-CDN](docs/showcase-xhttp-cdn-zh-tw.png)
 選項：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
-大陸黑名單（工具箱第 5 項）：
+大陸黑名單（工具箱第 19 項）：
 
 ![cn-block](docs/showcase-cn-block-zh-tw.png)
 
@@ -120,17 +120,18 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 | 6 | 交換記憶體（zram / Swap）| 14 | 多用戶 / 訂閱連結匯出 |
 | 7 | VPS 一鍵優化 | 15 | Wallos 安裝 / 升級 / 備份 |
 | 8 | IP / DNS / 時區 / 下載源設定 | 16 | 指定 IP 連接（只讓名單 IP 連） |
-| 0 | 返回主選單 | 17 | 自訂快捷鍵 |
+| 17 | 自訂快捷鍵 | 18 | SSH 只用金鑰登入（關密碼） |
+| 19 | 屏蔽大陸域名與 IP | 0 | 返回主選單 |
 
 第 2、3 項的測試腳本預設拉取上游最新版並做結構校驗；拉取或校驗失敗時，回退到經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名與 SHA-256 雙重校驗）；兩者都不可用時不執行任何腳本。第 1 項 A-Check 則只執行經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名 SHA256SUMS + SHA-256 + 結構校驗）；任一校驗失敗即不執行，不即時拉取、也不回退本機快取。
 
 第 1 項 **A-Check** 是配套專案 [A-Check](https://github.com/alariclin/A-Check) 的 IP 純淨度檢測工具。腳本只執行經校驗的 `test-tools-mirror` 發布中的釘版備份：須與 Ed25519 簽名的 SHA256SUMS 條目一致並通過結構校驗（shebang、VERSION 標記、大小、py_compile）才執行，且從校驗過的暫存檔執行、而非共用快取路徑（校驗過的副本同時會安裝到 `/etc/ddr/tools`）。任一校驗失敗即不執行，不從 A-Check 倉庫即時拉取、也不回退舊快取。需要 Python 3.8 或更高版本。
 
-**多用戶管理（工具箱 14）。** 每個已部署的節點——組合與獨立協定均可，涵蓋 Xray、sing-box 與 Hy2 官方版——都能新增多個命名用戶，每人獨立憑據、獨立分享連結與 QR 碼。可按用戶設定每月流量限額 (GB)、到期天數與可用時段；背景每 5 分鐘檢查一次並自動執行：到期、超限額或時段外的用戶會被自動撤銷（Xray 家族為熱撤銷、無需重啟）。按用戶流量統計與限額執行僅 Xray 家族可用 (StatsService)；sing-box 官方版無按用戶統計，該核心上僅到期與時段規則生效；Hy2 官方版已接入按用戶流量統計做只讀對賬（工具箱 19，到 80% 提醒、不踢人），硬限額執行等數字驗準後再開。全部用戶連結可一鍵匯出為訂閱檔案。
+**多用戶管理（工具箱 14）。** 每個已部署的節點——組合與獨立協定均可，涵蓋 Xray、sing-box 與 Hy2 官方版——都能新增多個命名用戶，每人獨立憑據、獨立分享連結與 QR 碼。可按用戶設定每月流量限額 (GB)、到期天數與可用時段；背景每 5 分鐘檢查一次並自動執行：到期、超限額或時段外的用戶會被自動撤銷（Xray 家族為熱撤銷、無需重啟）。按用戶流量統計與限額執行僅 Xray 家族可用 (StatsService)；sing-box 官方版無按用戶統計，該核心上僅到期與時段規則生效；Hy2 官方版已接入按用戶流量統計做只讀對賬（工具箱 14，到 80% 提醒、不踢人），硬限額執行等數字驗準後再開。全部用戶連結可一鍵匯出為訂閱檔案。
 
 **同協定多實例。** 某獨立協定在某核心上已存在時，其部署入口會提供「新增一個實例」：新實例有獨立的埠、憑據與用戶名單（標籤後綴 -2、-3……），可獨立管理與刪除。
 
-**安全與警示（工具箱 19）。** Hysteria 2 每用戶流量唯讀對帳（達到 80% 時發出警告，絕不強制斷開），外發警示（Telegram/ntfy/Webhook/電子郵件，僅通知），每小時 Reality 目標巡查（僅在連續 3 次失敗後才切換至已驗證的備用方案），核心版本安全底線（回滾絕不會降級至危險的建置版本）， 僅限 SSH 金鑰的 10 分鐘試用期（若未確認則自動還原，防止鎖定），包含憑證清單的唯讀安全稽核，以及需主動啟用的自動安全更新（絕不自動重新啟動）。
+**安全與警示（按功能歸類，沒有獨立子選單）。** Hysteria 2 每用戶流量唯讀對帳（達到 80% 時警告，絕不強制斷開）與外發警示（Telegram/ntfy/Webhook/電子郵件，僅通知）在多用戶管理裡（工具箱 14）；每小時 Reality 目標巡查（連續 3 次失敗後才切換至已驗證備用）在修改節點 SNI 裡（工具箱 12）；核心版本安全底線（回滾不會降級至危險版本）在核心升級/回退裡（主選單 14）；SSH 只用金鑰與 10 分鐘試用期（未確認自動還原防鎖定）在工具箱 18；唯讀安全稽核與憑證清單在診斷裡（工具箱 4）；自動安全更新（需主動啟用、絕不自動重新啟動）在 VPS 一鍵優化裡（工具箱 7）。工具箱 19 只有大陸黑名單。
 
 ## 子系統
 
@@ -140,7 +141,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **WARP 與分流。** 一鍵把 Cloudflare WARP 作為原生 WireGuard 出站部署，帶串流、CN 直連與全域三種預設，外加自訂網域分流規則和多主機 SOCKS5 出站。匿名 WARP 註冊須顯式啟用：互動使用時先詢問確認，自動化須設定 `ABOX_WARP_ENABLE=1`（已有持久化帳號無需再次同意）。
 
-**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、米哈遊、極驗、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 5 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
+**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、米哈遊、極驗、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 19 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
 
 **指定 IP 連接（工具箱第 16 項）。** 選一個已部署的代理連接埠（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只讓名單裡的 IP 連這個連接埠，其他 IP 連不上；沒選的連接埠不受影響。落地機填前置節點 IP、直連填本地出口 IP，填錯會把自己鎖在外面，所以每次改動都是試運行：限時內確認才保留，沒確認自動撤銷；目前 SSH 來源 IP 可以一鍵加入。只支援原生 iptables/ip6tables 後端，UFW、firewalld、原生 nftables 會明確拒絕、不會偷偷寫入。這和上面的大陸黑名單不是一回事：那個管流量去哪裡，這個管誰能連進來。
 
@@ -208,4 +209,4 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 ## 回饋與授權
 
 - 問題回饋：[GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- 本專案以 [Apache License 2.0](LICENSE) 發布。
+- 本專案以 [GNU General Public License v3.0 (GPLv3)](LICENSE) 發布。

@@ -69,6 +69,7 @@ export PATH="$BIN:/usr/bin:/bin"
 # Extract real functions (optional ones may not exist pre-fix).
 : > "$EXT/functions.sh"
 for _fn in _abox_flock_w_ok _abox_flock_wait _abox_flock_wait_run \
+           _abox_chown_like _abox_chmod_like \
            _abox_fw_state_lock _abox_fw_state_unlock \
            users_reg_lock_file users_reg_encode_component \
            users_reg_lock_acquire users_reg_lock_release \

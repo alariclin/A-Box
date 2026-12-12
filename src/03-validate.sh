@@ -1886,7 +1886,7 @@ remove_optional_package() {
     [[ -n "$pkg" ]] || return 1
     case "${release:-}" in
         debian|ubuntu) command -v apt-get >/dev/null 2>&1 && apt-get -y remove "$pkg" >/dev/null 2>&1 ;;
-        centos) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
+        centos|fedora) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
         alpine) command -v apk >/dev/null 2>&1 && apk del "$pkg" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -2011,18 +2011,23 @@ _abox_mv_replace() {
 # Neon-final (20261211): BusyBox chown/chmod have no --reference.
 # Copy owner/mode via stat -c (already used throughout this script;
 # BusyBox stat supports -c) + numeric chown/chmod. $1=target $2=ref.
-# stat follows symlinks, matching --reference.
+# stat -L dereferences the reference like --reference does; without
+# -L a symlink ref reports the link itself (mode 777, link owner),
+# which would widen the target to 777. A symlink TARGET is refused:
+# chown/chmod would follow it and rewrite the victim's owner/mode.
 _abox_chown_like() {
     local _meta=''
-    _meta=$(stat -c '%u:%g' -- "${2:-}" 2>/dev/null) || return 1
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _meta=$(stat -L -c '%u:%g' -- "$2" 2>/dev/null) || return 1
     [[ "$_meta" =~ ^[0-9]+:[0-9]+$ ]] || return 1
-    chown "$_meta" -- "${1:-}"
+    chown "$_meta" -- "$1"
 }
 _abox_chmod_like() {
     local _mode=''
-    _mode=$(stat -c '%a' -- "${2:-}" 2>/dev/null) || return 1
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _mode=$(stat -L -c '%a' -- "$2" 2>/dev/null) || return 1
     [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || return 1
-    chmod "$_mode" -- "${1:-}"
+    chmod "$_mode" -- "$1"
 }
 
 # Neon-final sweep (20261211): GNU truncate accepts a relative size
@@ -2722,7 +2727,7 @@ rows=[]
 with open(manifest, 'r', encoding='utf-8') as f:
     for line in f:
         p=line.rstrip('\n').split('\t')
-        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','xray-latest','cn-block'} or not p[2].startswith('/') or '\x00' in line:
+        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','shadowsocks','xray-latest','cn-block'} or not p[2].startswith('/') or '\x00' in line:
             raise SystemExit(1)
         rows.append(p)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):

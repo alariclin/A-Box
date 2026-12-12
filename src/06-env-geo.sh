@@ -3925,6 +3925,123 @@ fetch_one() {
     [[ "$size" =~ ^[0-9]+$ && "$size" -gt 500000 ]] || return 1
     ! head -c 256 "$out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
 }
+
+# Signed-mirror fallback: when the upstream API/asset leg fails, pull
+# from the A-Box geo-mirror Release and verify BEFORE anything lands
+# in GEO_DIR -- detached Ed25519 signature over SHA256SUMS first,
+# then the signed manifest hash + freshness, then the asset hash.
+# Same trust model as fetch_geo_data in the main script; the pubkey
+# below must stay in sync with ABOX_SIGNING_PUBKEYS there (this
+# generated script never sources install.sh and never fetches a key
+# from the Release it verifies). Any verification failure refuses
+# the mirror file; the live .dat pair is untouched.
+GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+GEO_SIGNING_PUBKEYS=(
+    'release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
+)
+GEO_SIGNING_MIN_TIMESTAMP_UTC='20261015225900'
+geo_verify_ed25519() { # $1=file $2=sigfile(base64 raw sig)
+    local _file="$1" _sig="$2" _dir _entry _pub _pem _bin
+    [[ -f "$_file" && -f "$_sig" && ! -L "$_file" && ! -L "$_sig" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    command -v base64 >/dev/null 2>&1 || return 1
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-ed25519.XXXXXX) || return 1
+    _pem="$_dir/pub.pem"; _bin="$_dir/sig.bin"
+    if ! base64 -d "$_sig" > "$_bin" 2>/dev/null || [[ $(wc -c < "$_bin") -ne 64 ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    for _entry in "${GEO_SIGNING_PUBKEYS[@]}"; do
+        _pub="${_entry#*:}"
+        [[ -n "$_pub" && "$_pub" != "$_entry" ]] || continue
+        python3 -I -c "
+import base64, sys
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+except Exception:
+    sys.exit(1)
+if len(raw) != 32:
+    sys.exit(1)
+der = bytes.fromhex('302a300506032b6570032100') + raw
+pem = '-----BEGIN PUBLIC KEY-----' + chr(10) + base64.encodebytes(der).decode().strip() + chr(10) + '-----END PUBLIC KEY-----' + chr(10)
+open(sys.argv[2], 'w').write(pem)
+" "$_pub" "$_pem" 2>/dev/null || continue
+        if openssl pkeyutl -verify -pubin -inkey "$_pem" -rawin -in "$_file" -sigfile "$_bin" >/dev/null 2>&1; then
+            rm -rf -- "$_dir"; return 0
+        fi
+    done
+    rm -rf -- "$_dir"; return 1
+}
+fetch_mirror_one() { # $1=asset $2=out(tmp, pre-install)
+    local _asset="$1" _out="$2" _base _dir _sums _sig _manifest
+    local _expected='' _expected_manifest='' _actual='' _retrieved='' _repo='' _line _size
+    case "$_asset" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
+    _base="${ABOX_GEO_MIRROR_BASE:-$GEO_MIRROR_BASE_DEFAULT}"
+    case "$_base" in https://*) ;; *) return 1 ;; esac
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-mirror.XXXXXX) || return 1
+    _sums="$_dir/SHA256SUMS"; _sig="$_dir/SHA256SUMS.sig"; _manifest="$_dir/geo-manifest.txt"
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS" -o "$_sums" 2>/dev/null \
+       || ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS.sig" -o "$_sig" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    # Verify the signature before trusting any hash inside SHA256SUMS.
+    if ! geo_verify_ed25519 "$_sums" "$_sig"; then
+        echo "geo_update: geo-mirror SHA256SUMS signature verification failed; refusing mirror $_asset" >&2
+        rm -rf -- "$_dir"; return 1
+    fi
+    if [[ "$(awk -v f="$_asset" '$2==f || $2==("*" f) {n++} END {print n+0}' "$_sums")" != '1' ]] \
+       || [[ "$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {n++} END {print n+0}' "$_sums")" != '1' ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _expected=$(awk -v f="$_asset" '$2==f || $2==("*" f) {print $1; exit}' "$_sums")
+    _expected_manifest=$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {print $1; exit}' "$_sums")
+    [[ "$_expected" =~ ^[A-Fa-f0-9]{64}$ && "$_expected_manifest" =~ ^[A-Fa-f0-9]{64}$ ]] \
+        || { rm -rf -- "$_dir"; return 1; }
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/geo-manifest.txt" -o "$_manifest" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _actual=$(sha256sum < "$_manifest" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected_manifest,,}" ]] || { rm -rf -- "$_dir"; return 1; }
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        case "$_line" in
+            upstream_repo=*) _repo="${_line#upstream_repo=}" ;;
+            retrieved_at_utc=*) _retrieved="${_line#retrieved_at_utc=}" ;;
+        esac
+    done < "$_manifest"
+    [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || { rm -rf -- "$_dir"; return 1; }
+    # Freshness + anti-replay floor on the signed retrieval instant:
+    # a dead mirror CI must never silently serve ancient routing data.
+    python3 -I - "$_retrieved" "$GEO_SIGNING_MIN_TIMESTAMP_UTC" <<'PY_GEO_MIRROR_AGE' || { rm -rf -- "$_dir"; return 1; }
+import datetime, sys
+try:
+    ts = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    floor = datetime.datetime.strptime(sys.argv[2], "%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
+    age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+except Exception:
+    sys.exit(1)
+sys.exit(0 if ts >= floor and -86400 <= age <= 30 * 86400 else 1)
+PY_GEO_MIRROR_AGE
+    if ! abox_run_wait "$(geo_download_label)" curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/$_asset" -o "$_out"; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    rm -rf -- "$_dir"
+    _actual=$(sha256sum < "$_out" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected,,}" ]] || return 1
+    _size=$(wc -c < "$_out" 2>/dev/null | tr -d ' ')
+    [[ "$_size" =~ ^[0-9]+$ && "$_size" -gt 500000 ]] || return 1
+    ! head -c 256 "$_out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
+}
+fetch_mirror_pair() { # $1=tmpdir; both files, one signed generation
+    local _attempt
+    for _attempt in 1 2 3; do
+        if fetch_mirror_one geoip.dat "$1/geoip.dat" \
+           && fetch_mirror_one geosite.dat "$1/geosite.dat"; then
+            return 0
+        fi
+        (( _attempt < 3 )) && sleep 5
+    done
+    return 1
+}
 [[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
 xray_owned || cn_block_enabled || exit 0
 # Recover if the previous process died between GeoDB renames or during restart.
@@ -4022,10 +4139,23 @@ tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
 trap 'rm -rf -- "$tmpdir"' EXIT
 release_file="$tmpdir/release.json"
 api="https://api.github.com/repos/${GEO_REPO}/releases/latest"
-curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" || exit 1
-GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) || exit 1
-fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" || exit 1
-fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file" || exit 1
+# Upstream leg first (GitHub API asset digest verified in fetch_one,
+# before the install transaction below). On any upstream failure,
+# fall back to the signed geo-mirror: signature, manifest freshness
+# and asset hashes are all verified in fetch_mirror_one before the
+# pair is allowed anywhere near GEO_DIR. Both legs failing exits
+# with the live pair untouched.
+_geo_fetch_ok=0
+if curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" \
+   && GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) \
+   && fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" \
+   && fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file"; then
+    _geo_fetch_ok=1
+fi
+if (( _geo_fetch_ok == 0 )); then
+    echo "geo_update: upstream geo fetch failed; trying signed geo-mirror" >&2
+    fetch_mirror_pair "$tmpdir" || exit 1
+fi
 # A-07: Acquire the shared runtime lock ONLY for the file-modification phase
 # (txn_stage creation, geo file replacement, xray restart, ownership update).
 # Downloads above ran under geo-update.lock only.

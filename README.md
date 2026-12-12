@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>One-click deployment and management toolkit for Linux network services</b> — single Bash script · Xray / sing-box / Hysteria 2 · six-language menu</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -38,7 +38,7 @@ XHTTP-CDN (menu 18 -> 8 -> 2):
 ![XHTTP-CDN](docs/showcase-xhttp-cdn-en.png)
 Options: Trojan-Reality (Xray/sing-box), TUIC (sing-box), AnyTLS (sing-box), SOCKS5/Mixed (Xray/sing-box), ShadowTLS (sing-box), Argo (CDN), Snell-V6 (sing-box), VLESS-XHTTP-Reality, Shadowsocks-2022 (shadowsocks-rust)
 
-Mainland blacklist (toolbox item 5):
+Mainland blacklist (toolbox item 19):
 
 ![cn-block](docs/showcase-cn-block-en.png)
 
@@ -120,17 +120,18 @@ The top of the menu shows a 16-cell status matrix (running / not started / fault
 | 6 | Swap memory (zram / swap file) | 14 | Multi-user / subscription export |
 | 7 | VPS one-click optimization | 15 | Wallos install / upgrade / backup |
 | 8 | IP / DNS / timezone / source settings | 16 | Specified-IP access (only listed IPs connect) |
-| 0 | Back to main menu | 17 | Custom shortcut |
+| 17 | Custom shortcut | 18 | SSH key-only login (disable password) |
+| 19 | Block mainland domains & IPs | 0 | Back to main menu |
 
 The test scripts (items 2–3) run the latest upstream version by default after a structural sanity check. If the upstream fetch or check fails, they fall back to the pinned copies in the verified `test-tools-mirror` release (Ed25519 signature + SHA-256 verified); if both are unavailable, nothing is executed. A-Check (item 1) instead runs only the pinned copy from the verified `test-tools-mirror` release (Ed25519-signed SHA256SUMS + SHA-256 + structural checks); if any check fails, nothing is executed — there is no live fetch and no fallback to a local cache.
 
 Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](https://github.com/alariclin/A-Check) project. The script runs only the pinned copy from the verified `test-tools-mirror` release: it must match the Ed25519-signed SHA256SUMS entry and pass structural checks (shebang, VERSION marker, size, py_compile) before it runs, and it is executed from the verified temporary file rather than the shared cache path (a verified copy is also installed under `/etc/ddr/tools`). If any check fails, nothing is executed — there is no live fetch from the A-Check repository and no fallback to a previously cached copy. It requires Python 3.8 or newer.
 
-**Multi-user management (toolbox item 14).** Every deployed node — combos and standalone protocols alike, on Xray, sing-box and the official Hysteria 2 — can carry multiple named users, each with its own credential and share link / QR code. Per user you can set a monthly traffic quota (GB), an expiry (in days) and an allowed time window. A background check runs every 5 minutes and enforces them: expired, over-quota or out-of-window users are revoked automatically (on Xray cores the revocation is hot, with no restart). Per-user traffic statistics and quota enforcement exist on the Xray family (StatsService); the official sing-box binary exposes no per-user statistics, so on sing-box only expiry and time-window rules apply. The official Hysteria 2 binary does provide a per-user Traffic Stats API, but this script does not currently consume any statistics source, so quotas do not take effect on Hysteria 2 either. All user links can be exported at once as subscription files.
+**Multi-user management (toolbox item 14).** Every deployed node — combos and standalone protocols alike, on Xray, sing-box and the official Hysteria 2 — can carry multiple named users, each with its own credential and share link / QR code. Per user you can set a monthly traffic quota (GB), an expiry (in days) and an allowed time window. A background check runs every 5 minutes and enforces them: expired, over-quota or out-of-window users are revoked automatically (on Xray cores the revocation is hot, with no restart). Per-user traffic statistics and quota enforcement exist on the Xray family (StatsService); the official sing-box binary exposes no per-user statistics, so on sing-box only expiry and time-window rules apply. The official Hysteria 2 per-user traffic statistics are wired in as read-only reconciliation (toolbox item 14, warns at 80%, never kicks); hard quota enforcement waits until the numbers are verified. All user links can be exported at once as subscription files.
 
 **Multiple instances of one protocol.** When a standalone protocol already exists on a core, its deploy entry now offers "add another instance": the extra copy gets its own port, credentials and user list (tags suffixed -2, -3, ...) and is managed and deleted independently.
 
-**Safety & alerts (toolbox 19).** Hysteria 2 per-user traffic read-only reconciliation (warns at 80%, never kicks), outbound alerts (Telegram/ntfy/Webhook/email, notify-only), hourly Reality target patrol (switches to a verified backup only after 3 consecutive failures), a core version safety floor (rollback never lands on a dangerous build), SSH key-only 10-minute trial (auto-reverts if unconfirmed, anti-lockout), read-only security audit with certificate inventory, and opt-in automatic security updates (never auto-reboots).
+**Safety & alerts, placed with the feature they belong to (no separate submenu).** Hysteria 2 per-user traffic read-only reconciliation (warns at 80%, never kicks) and outbound alerts (Telegram/ntfy/Webhook/email, notify-only) live in multi-user management (toolbox 14); the hourly Reality target patrol (switches to a verified backup only after 3 consecutive failures) is in Edit node SNI (toolbox 12); the core version safety floor (rollback never lands on a dangerous build) applies in core upgrade/rollback (main menu 14); SSH key-only login and its 10-minute trial (auto-reverts if unconfirmed, anti-lockout) are in toolbox 18; the read-only security audit with certificate inventory is under diagnostics (toolbox 4); opt-in automatic security updates (never auto-reboots) are in VPS one-click optimization (toolbox 7). Toolbox 19 is the mainland blacklist alone.
 
 ## Subsystems
 
@@ -140,7 +141,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **WARP & split routing.** One-click Cloudflare WARP egress as a native WireGuard outbound/endpoint, with streaming, CN-direct and global presets, plus custom domain routing rules and multi-host SOCKS5 outbounds. Anonymous WARP registration requires explicit enablement: interactive use asks for confirmation first, and automation must set `ABOX_WARP_ENABLE=1` (an existing persisted account needs no new consent).
 
-**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. in the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 5, or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
+**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. in the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 19, or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
 
 **Specified-IP access (toolbox item 16).** Pick a deployed proxy port (VLESS, Hysteria 2, TUIC, AnyTLS, ShadowTLS, Snell, Shadowsocks, SOCKS5, Trojan and the rest) and only the IPs on your list may connect to that port; every other IP cannot connect, and ports you do not pick are unaffected. On a landing server list the frontend node IP, for direct use list your local egress IP — a wrong entry locks you out, so every change is a trial that must be confirmed within the time limit or it is automatically undone, and the current SSH source IP can be added in one pick. Native iptables/ip6tables backend only; UFW, firewalld and native nftables are refused explicitly rather than written under. This is not the mainland block above: that controls where traffic goes, this controls who may connect in.
 
@@ -208,4 +209,4 @@ The software is provided "as is", without warranty of any kind. Review the scrip
 ## Feedback and license
 
 - Issues: [GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- Released under the [Apache License 2.0](LICENSE).
+- Released under the [GNU General Public License v3.0 (GPLv3)](LICENSE).

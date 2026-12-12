@@ -63,8 +63,10 @@ cn_policy_bool() { # $1=field $2=default(true|false)
         [[ "$2" == 'true' ]]
     fi
 }
-# Whitelist tiers: essential (60) / full (198 + optional packs) / off
-# (strict block-everything). Default full per user decision 2026-12-09.
+# Whitelist tiers: essential (60) / full (198) / off (strict
+# block-everything); enabled optional packs are added on top of both
+# essential and full, disabled packs never leak in. Default full per
+# user decision 2026-12-09.
 cn_whitelist_tier() {
     local _f _t=''
     _f=$(cn_policy_file)
@@ -100,14 +102,15 @@ cn_effective_whitelist() {
     _tier=$(cn_whitelist_tier)
     case "$_tier" in
         off) return 0 ;;
-        essential) printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" ;;
-        full)
-            _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED"
-            for _p in $ABOX_CN_PACKS; do
-                _out="$_out $(cn_pack_domains "$_p")"
-            done
-            printf '%s' "$_out" ;;
+        essential) _out="$ABOX_CN_WHITELIST_ESSENTIAL" ;;
+        full) _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED" ;;
     esac
+    for _p in $ABOX_CN_PACKS; do
+        if cn_pack_enabled "$_p"; then
+            _out="$_out $(cn_pack_domains "$_p")"
+        fi
+    done
+    printf '%s' "$_out"
 }
 # Every domain any whitelist variant may contain (strip universe).
 cn_whitelist_universe() {
@@ -181,6 +184,16 @@ cn_policy_set_bool() { # $1=field $2=true|false
 # so disabling restores a jq-formatted config byte for byte.
 # Preserve owner/mode of the config being replaced: service users read
 # their configs via group, a fresh root:root 0600 breaks startup.
+# Live configs may carry JSONC comments (hand-edited); jq alone would
+# refuse them and the CN segment would never land. Strip first, the
+# same way every other config reader in the script does.
+cn_jsonc_cat() { # $1=file
+    if declare -F jsonc_strip_comments >/dev/null 2>&1; then
+        jsonc_strip_comments "$1"
+    else
+        cat -- "$1"
+    fi
+}
 cn_preserve_meta() { # $1=tmp $2=original
     _abox_chown_like "$1" "$2" 2>/dev/null || true
     _abox_chmod_like "$1" "$2" 2>/dev/null || chmod 640 "$1" || return 1
@@ -192,7 +205,7 @@ cn_inject_xray() {
     cn_block_hktwmo_enabled && _hktwmo=true
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-xray.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
+    if ! cn_jsonc_cat "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
             --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
         def cn_wl_rule: {type:"field", domain:(($wl | split(" ") | map(select(length > 0))) | map("full:" + .)), outboundTag:"direct"};
@@ -237,7 +250,7 @@ cn_inject_xray() {
           else
             .routing.rules = $rest
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -263,7 +276,7 @@ cn_inject_singbox() {
     _ref=$(cn_singbox_ruleset_ref abox-cn) || return 1
     _ref_hk=$(cn_singbox_ruleset_ref abox-hktwmo) || return 1
     _tmp=$(mktemp "$_dir/.A-Box-cn-sb.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
+    if ! cn_jsonc_cat "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
             --arg wl "$_wl" --arg universe "$_universe" --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"];
         def cn_wl_rule: {domain:($wl | split(" ") | map(select(length > 0))), outbound:"direct"};
@@ -304,7 +317,7 @@ cn_inject_singbox() {
             .route.rules = $rest
             | if ($rs_rest | length) > 0 then .route.rule_set = $rs_rest else del(.route.rule_set) end
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -341,15 +354,140 @@ cn_sync_json_config() {
 # for the weekly new-entry alert). Whole-generation atomic switch; any
 # failure keeps the previous generation. New full entries since the
 # previous generation are recorded in .new-full-alert, never silent.
+
+# Ownership manifest row for the geo .dat pair: when derive replaces
+# geoip.dat (merged install / official restore) or fetches a missing
+# pair on a non-Xray host, the manifest row must migrate to the
+# current consumer family (xray when an A-Box Xray unit exists, else
+# cn-block) and its hash must match the live file, or later
+# ownership/residue checks certify a stale hash and removing one
+# family could delete data the other still reads. Mirrors
+# update_geo_ownership in the geo updater script. A missing manifest
+# means no rows to refresh (same contract as the updater).
+cn_geo_ownership_update() {
+    local _geo _fam='cn-block' _unit
+    _geo=$(cn_geo_dir)
+    for _unit in /etc/systemd/system/xray.service /etc/init.d/xray; do
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            _fam='xray'; break
+        fi
+    done
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -I - "${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}" \
+        "$_fam" "$_geo/geoip.dat" "$_geo/geosite.dat" <<'PY_CN_GEO_OWNER'
+import hashlib, os, stat, sys, tempfile
+manifest, family, *targets = sys.argv[1:]
+if family not in {'xray', 'cn-block'}:
+    raise SystemExit(1)
+try:
+    st = os.lstat(manifest)
+except FileNotFoundError:
+    raise SystemExit(0)
+if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) \
+        or st.st_mode & 0o077 or st.st_size > 4 * 1024 * 1024 \
+        or (os.geteuid() == 0 and (st.st_uid != 0 or st.st_gid != 0)):
+    raise SystemExit(1)
+rows = []
+with open(manifest, 'r', encoding='utf-8') as f:
+    for line in f:
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) != 4 or parts[0] not in {'F', 'D'} \
+                or not parts[2].startswith('/') or '\x00' in line:
+            raise SystemExit(1)
+        rows.append(parts)
+if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
+    raise SystemExit(1)
+for target in targets:
+    if not os.path.lexists(target):
+        continue
+    st = os.lstat(target)
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) \
+            or st.st_mode & 0o022 or st.st_nlink != 1 \
+            or (os.geteuid() == 0 and (st.st_uid != 0 or st.st_gid != 0)):
+        raise SystemExit(1)
+    h = hashlib.sha256()
+    with open(target, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    matches = [r for r in rows if r[0] == 'F'
+               and r[1] in {'xray', 'cn-block'} and r[2] == target]
+    if not matches:
+        rows.append(['F', family, target, h.hexdigest()])
+    else:
+        matches[0][1] = family
+        matches[0][3] = h.hexdigest()
+        for _extra in matches[1:]:
+            rows.remove(_extra)
+out = ''.join('\t'.join(row) + '\n'
+              for row in sorted(rows, key=lambda r: (r[1], os.fsencode(r[2]))))
+if len(out.encode('utf-8')) > 4 * 1024 * 1024:
+    raise SystemExit(1)
+dirname = os.path.dirname(manifest) or '.'
+fd, tmp = tempfile.mkstemp(prefix='.managed-core-files.geo.', dir=dirname, text=True)
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+        f.flush(); os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, manifest)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY_CN_GEO_OWNER
+}
+
+# A non-Xray host (sing-box/Hysteria/SS only) may never have fetched
+# the Loyalsoldier pair; derive must pull the missing file(s) through
+# the existing verified fetch path instead of failing forever.
+cn_geo_ensure_dat() {
+    local _geo _f _tmp _missing=0
+    _geo=$(cn_geo_dir)
+    for _f in geoip.dat geosite.dat; do
+        if [[ -e "$_geo/$_f" || -L "$_geo/$_f" ]]; then
+            [[ -f "$_geo/$_f" && ! -L "$_geo/$_f" ]] || return 1
+        else
+            _missing=1
+        fi
+    done
+    (( _missing == 0 )) && return 0
+    declare -F fetch_geo_data >/dev/null 2>&1 || return 1
+    install -d -m 755 -- "$_geo" || return 1
+    _tmp=$(mktemp -d) || return 1
+    for _f in geoip.dat geosite.dat; do
+        [[ -f "$_geo/$_f" ]] && continue
+        # fetch_geo_data dies on failure; keep that inside a subshell
+        # so derive can report failure instead of killing the menu.
+        if ! ( fetch_geo_data "$_f" \
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_f" \
+                "$_tmp/$_f" ); then
+            rm -rf -- "$_tmp"; return 1
+        fi
+        if declare -F install_file_atomically >/dev/null 2>&1; then
+            install_file_atomically "$_tmp/$_f" "$_geo/$_f" 644 \
+                || { rm -rf -- "$_tmp"; return 1; }
+        else
+            install -m 644 -- "$_tmp/$_f" "$_geo/$_f" \
+                || { rm -rf -- "$_tmp"; return 1; }
+        fi
+    done
+    rm -rf -- "$_tmp"
+    [[ -f "$_geo/geoip.dat" && -f "$_geo/geosite.dat" ]] || return 1
+    cn_geo_ownership_update
+}
+
 cn_derive_artifacts() {
     local _geo _dir _stage _old
     _geo=$(cn_geo_dir); _dir=$(cn_block_dir)
-    [[ -f "$_geo/geosite.dat" && -f "$_geo/geoip.dat" ]] || return 1
+    cn_geo_ensure_dat || return 1
     # Merge off: restore the official dat first, or the merged CN set
     # would feed back into this derivation as if it were Loyalsoldier's.
     if ! cn_ip_merge_enabled && [[ -f "$_dir/geoip-official.dat" && -f "$_dir/geoip-merged.dat" ]] \
        && cmp -s -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null; then
         cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
+        cn_geo_ownership_update || return 1
     fi
     command -v python3 >/dev/null 2>&1 || return 1
     install -d -m 755 -- "$(dirname -- "$_dir")" || return 1
@@ -758,6 +896,7 @@ PY_CN_DERIVE
         cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
         chmod 644 "$_geo/geoip.dat" 2>/dev/null || true
     fi
+    cn_geo_ownership_update || return 1
     return 0
 }
 
@@ -1058,7 +1197,7 @@ cn_block_menu() {
             3) cn_block_refresh && msg "${GREEN}$(tr_msg cn_block_enabled_done)${NC}" || msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"; pause_return ;;
             4) cn_whitelist_tier_cycle || true; pause_return ;;
             5) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
-            6) if cn_block_enabled; then cn_policy_toggle ip_merge_apnic >/dev/null && cn_derive_artifacts && cn_block_sync_live && cn_restart_affected || true; else cn_policy_toggle ip_merge_apnic >/dev/null || true; fi; pause_return ;;
+            6) cn_policy_toggle ip_merge_apnic >/dev/null || true; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -1583,8 +1722,12 @@ fusion_manifest_validate() {
         and ([.. | objects | keys[] | select(. != "secrets_file")]
             | map(select(test("(?i)password|secret|token|private_key|uuid")))
             | length == 0)
-        and ((.deploy.core // "xray") | IN("xray","singbox","hysteria"))
-        and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP"))
+        and ((.deploy.core // "xray") | IN("xray","singbox","hysteria","shadowsocks"))
+        and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP","SOCKS"))
+        and (([(.deploy.core // "xray"), (.deploy.mode // "ALL")] | join(":"))
+             | IN("xray:VISION","xray:XHTTP","xray:SS","xray:ALL","xray:VLESS_SS","xray:SOCKS",
+                  "singbox:VISION","singbox:SS","singbox:VLESS_SS","singbox:HY2","singbox:ALL","singbox:SOCKS",
+                  "hysteria:HY2","shadowsocks:SS"))
         and ((.deploy.cn_block // null) | IN(null,true,false))
         and ((.deploy.ports // {}) | type == "object"
              and ([.[] | select((type != "number") or (. != floor) or (. < 1) or (. > 65535))] | length == 0))
@@ -1649,7 +1792,9 @@ fusion_cli_plan() {
             local _wl_want
             _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
             _detail="cn_block: $_cur -> $_want; whitelist_enabled=$_wl_want; warp_preset=$_preset; rules_to_ensure=$_rules"
-            if [[ "$_preset" == 'cn-direct' && "$_want" == 'true' ]]; then
+            if [[ "$_preset" == 'cn-direct' \
+                  && ( "$_want" == 'true' || ( "$_want" == 'keep' && "$_cur" == 'true' ) ) ]] \
+               || { [[ "$_want" == 'true' ]] && cn_direct_rule_present; }; then
                 fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
                 return 3
             fi
@@ -1661,6 +1806,10 @@ fusion_cli_plan() {
             _cn=$(jq -r 'if .deploy.cn_block == null then "keep" else (.deploy.cn_block | tostring) end' "$_f")
             load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" >/dev/null 2>&1 || true
             _detail="deploy $_core/$_mode (current ${CORE:-none}/${MODE:-none}); cn_block=$_cn"
+            if [[ "$_cn" == 'true' ]] && cn_direct_rule_present; then
+                fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
+                return 3
+            fi
             ;;
         upgrade)
             local _cores _c _v
@@ -1676,6 +1825,20 @@ fusion_cli_plan() {
     return 0
 }
 
+# whitelist_enabled=false means strict preset-off, never a tier cycle
+# (full -> essential would keep exemptions the manifest turned off);
+# true only lifts preset-off back to full, essential stays essential.
+fusion_cli_whitelist_converge() { # $1=true|false
+    case "$1" in
+        false)
+            [[ "$(cn_whitelist_tier)" == 'off' ]] || cn_whitelist_tier_set off ;;
+        true)
+            [[ "$(cn_whitelist_tier)" == 'off' ]] || return 0
+            cn_whitelist_tier_set full ;;
+        *) return 1 ;;
+    esac
+}
+
 fusion_cli_apply_policy() {
     local _f="$1" _rc=0 _partial=0
     local _want
@@ -1688,10 +1851,7 @@ fusion_cli_apply_policy() {
     local _wl_want
     _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
     if [[ "$_wl_want" != 'keep' ]]; then
-        local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
-        if [[ "$_wl_want" != "$_wl_cur" ]]; then
-            cn_whitelist_toggle || _rc=4
-        fi
+        fusion_cli_whitelist_converge "$_wl_want" || _rc=4
     fi
     local _field _want_f _cur_f
     for _field in suggested_enabled block_hktwmo ip_merge_apnic; do
@@ -1800,10 +1960,7 @@ fusion_cli_apply_deploy() {
             cn_block_disable || _prc=4
         fi
         if [[ -n "$_wl" ]]; then
-            local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
-            if [[ "$_wl" != "$_wl_cur" ]]; then
-                cn_whitelist_toggle || _prc=4
-            fi
+            fusion_cli_whitelist_converge "$_wl" || _prc=4
         fi
         if (( _prc != 0 )); then
             fusion_cli_emit 4 apply 'policy converge failed'
@@ -1862,9 +2019,14 @@ fusion_cli_apply_deploy() {
     export ABOX_ANSWERS_FILE ABOX_FAST
     local _rc=0
     case "$_core" in
-        xray) deploy_xray "$_mode" || _rc=4 ;;
-        singbox) deploy_singbox "$_mode" || _rc=4 ;;
+        xray)
+            if [[ "$_mode" == 'SOCKS' ]]; then deploy_socks5_landing || _rc=4
+            else deploy_xray "$_mode" || _rc=4; fi ;;
+        singbox)
+            if [[ "$_mode" == 'SOCKS' ]]; then deploy_singbox_socks5_landing || _rc=4
+            else deploy_singbox "$_mode" || _rc=4; fi ;;
         hysteria) deploy_official_hy2 NORMAL || _rc=4 ;;
+        shadowsocks) deploy_native_ss_standalone || _rc=4 ;;
     esac
     rm -f -- "$_answers"
     unset ABOX_ANSWERS_FILE
@@ -1912,19 +2074,33 @@ fusion_cli_apply_upgrade() {
 # Entry: fusion_cli deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
 fusion_cli() {
     local _cmd="${1:-}"; shift || true
-    local _manifest='' _mode='' _json=0
+    local _manifest='' _mode='' _json=0 _arg
+    # --json anywhere in argv means even argv errors answer in JSON.
+    for _arg in "$@"; do [[ "$_arg" == '--json' ]] && _json=1; done
+    ABOX_CLI_JSON="$_json"
+    local _action='cli'
+    case "$_cmd" in deploy|policy|upgrade) _action="$_cmd" ;; esac
     while (( $# > 0 )); do
         case "$1" in
-            --manifest) [[ $# -ge 2 ]] || return 2; _manifest="$2"; shift 2 ;;
-            --plan) [[ -z "$_mode" ]] || return 2; _mode=plan; shift ;;
-            --apply) [[ -z "$_mode" ]] || return 2; _mode=apply; shift ;;
-            --json) _json=1; shift ;;
-            *) return 2 ;;
+            --manifest)
+                [[ $# -ge 2 ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _manifest="$2"; shift 2 ;;
+            --plan)
+                [[ -z "$_mode" ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _mode=plan; shift ;;
+            --apply)
+                [[ -z "$_mode" ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _mode=apply; shift ;;
+            --json) shift ;;
+            *) fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2 ;;
         esac
     done
-    case "$_cmd" in deploy|policy|upgrade) ;; *) return 2 ;; esac
-    [[ -n "$_manifest" && -n "$_mode" ]] || return 2
-    ABOX_CLI_JSON="$_json"
+    case "$_cmd" in
+        deploy|policy|upgrade) ;;
+        *) fusion_cli_emit 2 cli 'invalid arguments'; return 2 ;;
+    esac
+    [[ -n "$_manifest" && -n "$_mode" ]] \
+        || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
     fusion_manifest_validate "$_manifest" || {
         fusion_cli_emit 2 "$_mode" 'manifest invalid'
         return 2
@@ -1945,34 +2121,104 @@ fusion_cli() {
 
 # SSH key-only hardening guide: verify a working key login exists
 # before disabling password auth; never lock the operator out.
+# A non-empty authorized_keys is not proof: every candidate line is
+# parsed and the key blob validated, StrictModes writability is
+# checked, and the effective config is re-read with sshd -T after
+# the drop-in lands (first-obtained value wins in sshd, so the
+# drop-in is 00- prefixed to beat any later-sorting user drop-in).
+ssh_authorized_keys_has_valid() { # $1=authorized_keys path
+    local _ak="$1" _line _tok _type='' _blob='' _tmp
+    [[ -f "$_ak" && ! -L "$_ak" && -s "$_ak" ]] || return 1
+    # StrictModes: home, ~/.ssh and the file itself must not be
+    # group/world-writable, or sshd silently ignores the keys.
+    local _dir _home _mode
+    _dir=$(dirname -- "$_ak"); _home=$(dirname -- "$_dir")
+    for _mode in "$_home" "$_dir" "$_ak"; do
+        local _m
+        _m=$(stat -c %a -- "$_mode" 2>/dev/null || stat -f %Lp -- "$_mode" 2>/dev/null) || return 1
+        [[ "$_m" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$_m & 8#022) == 0 )) || return 1
+    done
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _type=''; _blob=''
+        for _tok in $_line; do
+            case "$_tok" in
+                ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com|ssh-ed25519-cert-v01@openssh.com|ssh-rsa-cert-v01@openssh.com|ecdsa-sha2-nistp256-cert-v01@openssh.com|ecdsa-sha2-nistp384-cert-v01@openssh.com|ecdsa-sha2-nistp521-cert-v01@openssh.com)
+                    _type="$_tok" ;;
+                *)
+                    if [[ -n "$_type" && -z "$_blob" ]]; then _blob="$_tok"; fi ;;
+            esac
+        done
+        [[ -n "$_type" && -n "$_blob" ]] || continue
+        if command -v ssh-keygen >/dev/null 2>&1; then
+            _tmp=$(mktemp) || return 1
+            printf '%s %s\n' "$_type" "$_blob" > "$_tmp"
+            if ssh-keygen -l -f "$_tmp" >/dev/null 2>&1; then
+                rm -f -- "$_tmp"; return 0
+            fi
+            rm -f -- "$_tmp"
+        elif command -v python3 >/dev/null 2>&1; then
+            if python3 -I - "$_type" "$_blob" <<'PY_SSH_KEY_CHECK' 2>/dev/null
+import base64, struct, sys
+try:
+    raw = base64.b64decode(sys.argv[2], validate=True)
+    (ln,) = struct.unpack('>I', raw[:4])
+    embedded = raw[4:4 + ln].decode('ascii')
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if embedded == sys.argv[1] and len(raw) > 4 + ln else 1)
+PY_SSH_KEY_CHECK
+            then
+                return 0
+            fi
+        fi
+    done < "$_ak"
+    return 1
+}
+
 ssh_key_only_guide() {
     msg "$(tr_msg ssh_key_only_explain)"
+    local _sshd=''
+    _sshd=$(command -v sshd 2>/dev/null || true)
+    [[ -n "$_sshd" && -x "$_sshd" ]] || _sshd=/usr/sbin/sshd
+    [[ -x "$_sshd" ]] || _sshd=/usr/local/sbin/sshd
     local _ak='' _u _home
-    for _u in "${SUDO_USER:-}" root; do
+    for _u in "${SUDO_USER:-}" "${USER:-}" root; do
         [[ -n "$_u" ]] || continue
         _home=$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)
-        if [[ -n "$_home" && -s "$_home/.ssh/authorized_keys" ]]; then
+        if [[ -n "$_home" ]] && ssh_authorized_keys_has_valid "$_home/.ssh/authorized_keys"; then
             _ak="$_home/.ssh/authorized_keys"; break
         fi
     done
-    if [[ -z "$_ak" ]] || ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+    if [[ -z "$_ak" || ! -x "$_sshd" ]] \
+       || ! "$_sshd" -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
         msg "${RED}$(tr_msg ssh_key_only_no_key)${NC}"
         return 1
     fi
     msg "$(tr_msg ssh_key_only_key_found)"
     confirm_yes_no "$(tr_msg ssh_key_only_confirm)" || return 0
-    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
-    install -d -m 755 /etc/ssh/sshd_config.d || return 1
+    local _drop_dir="${ABOX_SSH_DROPIN_DIR:-/etc/ssh/sshd_config.d}"
+    local _drop="$_drop_dir/00-a-box-key-only.conf"
+    install -d -m 755 -- "$_drop_dir" || return 1
+    [[ ! -L "$_drop" ]] || return 1
     printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
         'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" || return 1
     chmod 644 "$_drop" || return 1
-    if ! sshd -t 2>/dev/null; then
+    # Re-read the effective config: sshd -t alone cannot see a
+    # Match block or an earlier drop-in overriding these values.
+    local _eff
+    _eff=$("$_sshd" -T 2>/dev/null) || _eff=''
+    if ! "$_sshd" -t 2>/dev/null \
+       || ! grep -qi '^passwordauthentication no' <<<"$_eff" \
+       || ! grep -qi '^kbdinteractiveauthentication no' <<<"$_eff" \
+       || ! grep -qi '^pubkeyauthentication yes' <<<"$_eff"; then
         rm -f -- "$_drop"
         msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
         return 1
     fi
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-        || service ssh reload 2>/dev/null || true
+        || rc-service sshd reload 2>/dev/null || rc-service ssh reload 2>/dev/null \
+        || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || true
     msg "${GREEN}$(tr_msg ssh_key_only_done)${NC}"
 }
 
@@ -2002,14 +2248,14 @@ _TR_MSG['ru:ssh_key_only_item']='Вход только с помощью SSH-к�
 _TR_MSG['ru:ssh_key_only_explain']='Если вход по паролю через SSH отключен, войти в систему можно только с помощью ключа, и подбор пароля бесполезен. Сначала убедитесь, что вход с помощью ключа работает, и оставьте этот сеанс открытым.'
 _TR_MSG['ru:ssh_key_only_no_key']='Не найден подходящий открытый ключ SSH; операция отменена, изменения не внесены. Добавьте свой открытый ключ в файл `authorized_keys`, проверьте вход с помощью ключа, а затем отключите пароли.'
 _TR_MSG['ru:ssh_key_only_key_found']='Общедоступный ключ найден. Перед тем как продолжить, пожалуйста, убедитесь, что вход с помощью ключа работает в новом окне.'
-_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [да/нет] (Enter = «Нет»): '
+_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [y/n] (Enter = «Нет»): '
 _TR_MSG['ru:ssh_key_only_failed']='Проверка конфигурации SSH завершилась неудачно; изменения отменены, ничего не вступило в силу.'
 _TR_MSG['ru:ssh_key_only_done']='Вход по паролю через SSH отключен; возможен только вход с помощью ключа. Это не затрагивает данный сеанс.'
 _TR_MSG['fa:ssh_key_only_item']='ورود تنها با کلید SSH (غیرفعال کردن رمز عبور)'
 _TR_MSG['fa:ssh_key_only_explain']='با غیرفعال کردن ورود با رمز عبور SSH، تنها کلید شما می‌تواند وارد شود و حدس زدن رمز عبور بی‌فایده است. ابتدا مطمئن شوید ورود با کلیدتان کار می‌کند و این جلسه را باز نگه دارید.'
 _TR_MSG['fa:ssh_key_only_no_key']='هیچ کلید عمومی SSH قابل استفاده‌ای یافت نشد؛ لغو شد، هیچ تغییری اعمال نشد. کلید عمومی خود را به فایل authorized_keys اضافه کنید، ورود با کلید را آزمایش کنید، سپس رمزهای عبور را غیرفعال کنید.'
 _TR_MSG['fa:ssh_key_only_key_found']='کلید عمومی یافت شد. لطفاً قبل از ادامه، تأیید کنید که ورود با کلید در پنجره‌ای جدید کار می‌کند.'
-_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [b/n] (Enter = خیر): '
+_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [y/n] (Enter = خیر): '
 _TR_MSG['fa:ssh_key_only_failed']='اعتبارسنجی پیکربندی SSH ناموفق بود؛ بازگشت به حالت اولیه، هیچ تغییری اعمال نشد.'
 _TR_MSG['fa:ssh_key_only_done']='ورود با رمز عبور SSH غیرفعال است؛ فقط ورود با کلید مجاز است. این جلسه تحت تأثیر قرار نمی‌گیرد.'
 _TR_MSG['ja:ssh_key_only_item']='SSHキーのみによるログイン（パスワードを無効化）'
@@ -2240,9 +2486,9 @@ _TR_MSG['ja:cn_block_whitelist_off_done']='プリセットのホワイトリス�
 _TR_MSG['zh:cn_block_suggested_toggle_item']='开关建议白名单（商店/地图/天气等常用域名放行）'
 _TR_MSG['en:cn_block_suggested_toggle_item']='Toggle the suggested whitelist (store/maps/weather and other common domains let through)'
 _TR_MSG['zh-tw:cn_block_suggested_toggle_item']='開關建議白名單（商店/地圖/天氣等常用域名放行）'
-_TR_MSG['zh:cn_block_suggested_state_on']='建议白名单：开（51 个常用域名放行）'
-_TR_MSG['en:cn_block_suggested_state_on']='Suggested whitelist: on (51 common domains let through)'
-_TR_MSG['zh-tw:cn_block_suggested_state_on']='建議白名單：開（51 個常用域名放行）'
+_TR_MSG['zh:cn_block_suggested_state_on']='建议白名单：开（138 个常用域名放行）'
+_TR_MSG['en:cn_block_suggested_state_on']='Suggested whitelist: on (138 common domains let through)'
+_TR_MSG['zh-tw:cn_block_suggested_state_on']='建議白名單：開（138 個常用域名放行）'
 _TR_MSG['zh:cn_block_suggested_state_off']='建议白名单：关'
 _TR_MSG['en:cn_block_suggested_state_off']='Suggested whitelist: off'
 _TR_MSG['zh-tw:cn_block_suggested_state_off']='建議白名單：關'
@@ -2256,13 +2502,13 @@ _TR_MSG['zh:cn_block_hktwmo_state_off']='港澳台：不屏蔽（默认）'
 _TR_MSG['en:cn_block_hktwmo_state_off']='Hong Kong/Taiwan/Macau: not blocked (default)'
 _TR_MSG['zh-tw:cn_block_hktwmo_state_off']='港澳台：不屏蔽（預設）'
 _TR_MSG['zh:cn_block_packs_state']='可选包已开：%s'
-_TR_MSG['en:cn_block_packs_state']='Optional packs on:%s'
+_TR_MSG['en:cn_block_packs_state']='Optional packs on: %s'
 _TR_MSG['zh-tw:cn_block_packs_state']='可選包已開：%s'
 _TR_MSG['zh:cn_block_full_alert']='提醒：大陆名单本周新增 %s 个精确域名，请复核白名单是否需要增补。'
 _TR_MSG['en:cn_block_full_alert']='Note: the mainland list gained %s new exact domains this week; please review whether the whitelist needs additions.'
 _TR_MSG['zh-tw:cn_block_full_alert']='提醒：大陸名單本週新增 %s 個精確域名，請複核白名單是否需要增補。'
 _TR_MSG['ru:cn_block_suggested_toggle_item']='Включить/выключить предложенный белый список (допускается доступ к магазинам, картам, сайтам о погоде и другим распространенным доменам)'
-_TR_MSG['ru:cn_block_suggested_state_on']='Рекомендуемый белый список: включен (доступ разрешен для 51 распространённого домена)'
+_TR_MSG['ru:cn_block_suggested_state_on']='Рекомендуемый белый список: включен (доступ разрешен для 138 распространённых доменов)'
 _TR_MSG['ru:cn_block_suggested_state_off']='Рекомендуемый белый список: отключен'
 _TR_MSG['ru:cn_block_hktwmo_toggle_item']='Включить также блокировку Гонконга / Тайваня / Макао (по умолчанию не заблокировано)'
 _TR_MSG['ru:cn_block_hktwmo_state_on']='Гонконг/Тайвань/Макао: также заблокировано'
@@ -2270,7 +2516,7 @@ _TR_MSG['ru:cn_block_hktwmo_state_off']='Гонконг/Тайвань/Мака�
 _TR_MSG['ru:cn_block_packs_state']='Дополнительные пакеты: %s'
 _TR_MSG['ru:cn_block_full_alert']='Примечание: на этой неделе в список континентальных доменов было добавлено %s новых точных доменов; пожалуйста, проверьте, не требуется ли пополнить белый список.'
 _TR_MSG['fa:cn_block_suggested_toggle_item']='فهرست سفید پیشنهادی را فعال/غیرفعال کنید (فهرست دامنه‌های رایجی مانند فروشگاه/نقشه‌ها/هوا و غیره که مجاز هستند)'
-_TR_MSG['fa:cn_block_suggested_state_on']='فهرست سفید پیشنهادی: روشن (۵۱ دامنهٔ عمومی مجاز)'
+_TR_MSG['fa:cn_block_suggested_state_on']='فهرست سفید پیشنهادی: روشن (۱۳۸ دامنهٔ عمومی مجاز)'
 _TR_MSG['fa:cn_block_suggested_state_off']='فهرست سفید پیشنهادی: خاموش'
 _TR_MSG['fa:cn_block_hktwmo_toggle_item']='مسدود کردن هنگ‌کنگ/تایوان/ماکائو را نیز فعال/غیرفعال کنید (به طور پیش‌فرض مسدود نیست)'
 _TR_MSG['fa:cn_block_hktwmo_state_on']='هنگ‌کنگ/تایوان/ماکائو: همچنین مسدود شده'
@@ -2278,12 +2524,12 @@ _TR_MSG['fa:cn_block_hktwmo_state_off']='هنگ‌کنگ/تایوان/ماکائ
 _TR_MSG['fa:cn_block_packs_state']='پک‌های اختیاری فعال: %s'
 _TR_MSG['fa:cn_block_full_alert']='توجه: فهرست سرزمین اصلی این هفته %s دامنهٔ دقیق جدید کسب کرد؛ لطفاً بررسی کنید که آیا فهرست سفید نیاز به افزودن دارد.'
 _TR_MSG['ja:cn_block_suggested_toggle_item']='推奨されるホワイトリストを有効／無効に切り替える（store、maps、weather などの一般的なドメインは通過させる）'
-_TR_MSG['ja:cn_block_suggested_state_on']='推奨ホワイトリスト：有効（51の一般的なドメインを通過させる）'
+_TR_MSG['ja:cn_block_suggested_state_on']='推奨ホワイトリスト：有効（138の一般的なドメインを通過させる）'
 _TR_MSG['ja:cn_block_suggested_state_off']='推奨されるホワイトリスト設定：オフ'
 _TR_MSG['ja:cn_block_hktwmo_toggle_item']='香港・台湾・マカオもブロックするように切り替える（デフォルトではブロックされていません）'
 _TR_MSG['ja:cn_block_hktwmo_state_on']='香港・台湾・マカオ：こちらもアクセスが制限されています'
 _TR_MSG['ja:cn_block_hktwmo_state_off']='香港／台湾／マカオ：ブロックなし（デフォルト）'
-_TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
+_TR_MSG['ja:cn_block_packs_state']='有効なオプションパック：%s'
 _TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
 _TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单融合（APNIC 注册 + 地理补漏，默认开）'
 _TR_MSG['en:cn_block_ip_merge_toggle_item']='Toggle IP list fusion (APNIC registration + geography fill, on by default)'
@@ -2306,26 +2552,26 @@ _TR_MSG['ja:cn_block_ip_merge_state_off']='IPリスト：Loyalsoldierのみ（�
 _TR_MSG['zh:cn_block_tier_toggle_item']='切换白名单档位（必需档/大全档/关闭预置）'
 _TR_MSG['en:cn_block_tier_toggle_item']='Cycle whitelist tier (essential / full / preset off)'
 _TR_MSG['zh-tw:cn_block_tier_toggle_item']='切換白名單檔位（必需檔/大全檔/關閉預置）'
-_TR_MSG['zh:cn_block_tier_state_essential']='白名单档位：必需档（60 个域名放行，暴露面最小）'
-_TR_MSG['en:cn_block_tier_state_essential']='Whitelist tier: essential (60 domains let through, smallest exposure)'
-_TR_MSG['zh-tw:cn_block_tier_state_essential']='白名單檔位：必需檔（60 個域名放行，暴露面最小）'
-_TR_MSG['zh:cn_block_tier_state_full']='白名单档位：大全档（198 个域名 + 可选包放行，日常最不断网，能连到大陆 IP 的域名也最多）'
-_TR_MSG['en:cn_block_tier_state_full']='Whitelist tier: full (198 domains + optional packs let through; daily use breaks least, but the most domains may reach mainland IPs)'
-_TR_MSG['zh-tw:cn_block_tier_state_full']='白名單檔位：大全檔（198 個域名 + 可選包放行，日常最不斷網，能連到大陸 IP 的域名也最多）'
+_TR_MSG['zh:cn_block_tier_state_essential']='白名单档位：必需档（60 个域名 + 已启用可选包放行，暴露面最小）'
+_TR_MSG['en:cn_block_tier_state_essential']='Whitelist tier: essential (60 domains + enabled optional packs let through, smallest exposure)'
+_TR_MSG['zh-tw:cn_block_tier_state_essential']='白名單檔位：必需檔（60 個域名 + 已啟用可選包放行，暴露面最小）'
+_TR_MSG['zh:cn_block_tier_state_full']='白名单档位：大全档（198 个域名 + 已启用可选包放行，日常最不断网，能连到大陆 IP 的域名也最多）'
+_TR_MSG['en:cn_block_tier_state_full']='Whitelist tier: full (198 domains + enabled optional packs let through; daily use breaks least, but the most domains may reach mainland IPs)'
+_TR_MSG['zh-tw:cn_block_tier_state_full']='白名單檔位：大全檔（198 個域名 + 已啟用可選包放行，日常最不斷網，能連到大陸 IP 的域名也最多）'
 _TR_MSG['zh:cn_block_tier_state_off']='白名单档位：关闭预置（极致全拦，测速/推送/系统更新可能异常）'
 _TR_MSG['en:cn_block_tier_state_off']='Whitelist tier: preset off (strict block-everything; connectivity checks, push and system updates may misbehave)'
 _TR_MSG['zh-tw:cn_block_tier_state_off']='白名單檔位：關閉預置（極致全攔，測速/推送/系統更新可能異常）'
 _TR_MSG['ru:cn_block_tier_toggle_item']='Уровень белого списка цикла (необходимый / полный / отключен по умолчанию)'
-_TR_MSG['ru:cn_block_tier_state_essential']='Уровень «белого списка»: обязательный (пропускается 60 доменов, минимальный риск)'
-_TR_MSG['ru:cn_block_tier_state_full']='Уровень «белого списка»: полный (пропускаются 198 доменов + дополнительные пакеты; при ежедневном использовании нарушений происходит меньше всего, но наибольшее количество доменов может достигать IP-адресов на материке)'
+_TR_MSG['ru:cn_block_tier_state_essential']='Уровень «белого списка»: обязательный (пропускается 60 доменов + включённые дополнительные пакеты, минимальный риск)'
+_TR_MSG['ru:cn_block_tier_state_full']='Уровень «белого списка»: полный (пропускаются 198 доменов + включённые дополнительные пакеты; при ежедневном использовании нарушений происходит меньше всего, но наибольшее количество доменов может достигать IP-адресов на материке)'
 _TR_MSG['ru:cn_block_tier_state_off']='Уровень «Белый список»: по умолчанию выключен (строгий режим «блокировать всё»; проверки подключения, push-уведомления и системные обновления могут работать некорректно)'
 _TR_MSG['fa:cn_block_tier_toggle_item']='سطح لیست سفید چرخه (ضروری / کامل / پیش‌تنظیم خاموش)'
-_TR_MSG['fa:cn_block_tier_state_essential']='سطح لیست سفید: ضروری (عبور ۶۰ دامنه، کمترین میزان در معرض دید)'
-_TR_MSG['fa:cn_block_tier_state_full']='سطح لیست سفید: کامل (۱۹۸ دامنه + بسته‌های اختیاری مجاز؛ استفاده روزانه کمترین اختلال را ایجاد می‌کند، اما بیشترین دامنه‌ها ممکن است به آی‌پی‌های سرزمین اصلی برسند)'
+_TR_MSG['fa:cn_block_tier_state_essential']='سطح لیست سفید: ضروری (عبور ۶۰ دامنه + بسته‌های اختیاری فعال، کمترین میزان در معرض دید)'
+_TR_MSG['fa:cn_block_tier_state_full']='سطح لیست سفید: کامل (۱۹۸ دامنه + بسته‌های اختیاری فعال مجاز؛ استفاده روزانه کمترین اختلال را ایجاد می‌کند، اما بیشترین دامنه‌ها ممکن است به آی‌پی‌های سرزمین اصلی برسند)'
 _TR_MSG['fa:cn_block_tier_state_off']='سطح لیست سفید: پیش‌تنظیم خاموش (مسدودسازی سخت‌گیرانه همه‌چیز؛ بررسی‌های اتصال، به‌روزرسانی‌های پوش و سیستم ممکن است دچار اختلال شوند)'
 _TR_MSG['ja:cn_block_tier_toggle_item']='サイクルホワイトリストのレベル（必須／完全／プリセットオフ）'
-_TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメインを通過させ、リスクが最小限）'
-_TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋オプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
+_TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメイン＋有効なオプションパックを通過させ、リスクが最小限）'
+_TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋有効なオプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
 _TR_MSG['ja:cn_block_tier_state_off']='ホワイトリストのレベル：プリセットオフ（すべてを厳格にブロック。接続チェック、プッシュ通知、システムアップデートが正常に動作しない場合があります）'
 _TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
 _TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'

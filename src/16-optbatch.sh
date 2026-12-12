@@ -99,7 +99,19 @@ hy2_stats_ensure_config() {
            printf '%s\n' "$_block"; } > "$_tmp"; then
         rm -f -- "$_tmp"; return 1
     fi
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    # The service runs as abox-hysteria and reads this config as
+    # root:abox-hysteria 0640 (prepare_abox_runtime_read_file); a
+    # 0600 root:root replacement would lock it out on restart.
+    # Preserve the live owner/mode via chown/chmod_like, then
+    # normalize to root:abox-hysteria 0640 when running as root
+    # with the runtime group present (also heals a config a prior
+    # 0600 rewrite already broke).
+    _abox_chown_like "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+    _abox_chmod_like "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+    if (( EUID == 0 )) && getent group abox-hysteria >/dev/null 2>&1; then
+        chown root:abox-hysteria "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        chmod 640 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    fi
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     return 3
 }
@@ -135,11 +147,15 @@ hy2_stats_snapshot() {
 # dir: delta = raw-last when raw>=last, else raw (restart reset).
 # Traffic between the last reconcile and a restart is unobservable
 # and lost; that bound is inherent to the stats API. First sight of
-# a user baselines cumulative=raw. Prints cumulative stats in the
-# hy2_stats_snapshot shape; rc 1 = persistence unavailable (caller
-# falls back to raw counters, the pre-Neon3 behaviour).
+# a user baselines cumulative=raw. Cumulative totals are monthly
+# (per-entry YYYY-MM stamp, reset on month change; see below).
+# Prints cumulative stats in the hy2_stats_snapshot shape; rc 1 =
+# persistence unavailable (caller falls back to raw counters, the
+# pre-Neon3 behaviour).
 hy2_traffic_cumulative() {
-    local _raw="$1" _f _prev='{}' _merged _fd=''
+    local _raw="$1" _f _prev='{}' _merged _fd='' _month
+    _month=$(date +%Y-%m)
+    [[ "$_month" =~ ^[0-9]{4}-[0-9]{2}$ ]] || return 1
     opt_ensure_state_dir || return 1
     _f="$(opt_state_dir)/hy2-traffic.json"
     # Serialize menu vs guard-tick reconciles: two concurrent merges
@@ -152,8 +168,19 @@ hy2_traffic_cumulative() {
     if [[ -f "$_f" && ! -L "$_f" ]] && jq -e 'type == "object"' "$_f" >/dev/null 2>&1; then
         _prev=$(cat -- "$_f" 2>/dev/null)
     fi
-    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" '
-        reduce ($raw | to_entries[]) as $e ($prev;
+    # Quotas are monthly: an entry stamped with an older YYYY-MM
+    # resets its cumulative to zero (last_* kept, so only the delta
+    # since the previous reconcile counts toward the new month;
+    # traffic between that reconcile and the month boundary is
+    # attributed to the new month -- the same unobservable-window
+    # bound as a restart). Legacy entries without a month adopt the
+    # current month without resetting.
+    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" --arg month "$_month" '
+        ($prev | map_values(
+            if (.month // $month) != $month
+            then .up = 0 | .down = 0 | .month = $month
+            else .month = $month end)) as $base
+        | reduce ($raw | to_entries[]) as $e ($base;
             .[$e.key] = {
                 up:   ((.[$e.key].up   // 0) + (if $e.value.up   >= (.[$e.key].last_up   // 0)
                                                  then $e.value.up   - (.[$e.key].last_up   // 0)
@@ -162,7 +189,8 @@ hy2_traffic_cumulative() {
                                                  then $e.value.down - (.[$e.key].last_down // 0)
                                                  else $e.value.down end)),
                 last_up: $e.value.up,
-                last_down: $e.value.down
+                last_down: $e.value.down,
+                month: $month
             })' 2>/dev/null)
     if [[ -z "$_merged" ]] || ! printf '%s' "$_merged" | opt_write_state "$_f"; then
         eval "exec ${_fd}>&-" 2>/dev/null || true
@@ -441,21 +469,24 @@ opt_reality_patrol() {
     if [[ "$_force" != 'force' ]] && (( _now - _last < 3600 )); then return 0; fi
     # enumerate reality inbounds: core, tag, kind, cfg, sni
     local _rows=()
-    local _xcfg="${ABOX_XRAY_CFG:-/etc/xray/config.json}"
+    local _xcfg="${ABOX_XRAY_CFG:-/usr/local/etc/xray/config.json}"
     local _scfg="${ABOX_SINGBOX_CFG:-/etc/sing-box/config.json}"
+    # Both cores accept JSONC comments that jq rejects; read through
+    # jsonc_strip_comments like every other config reader, or a
+    # commented config silently enumerates zero patrol targets.
     if [[ -f "$_xcfg" ]] && command -v jq >/dev/null 2>&1; then
         while IFS=$'\t' read -r _tag _sni; do
             [[ -n "$_tag" && -n "$_sni" ]] && _rows+=("xray"$'\t'"$_tag"$'\t'"reality-xray"$'\t'"$_xcfg"$'\t'"$_sni")
-        done < <(jq -r '.inbounds[]? | select(.streamSettings.realitySettings)
+        done < <(jsonc_strip_comments "$_xcfg" 2>/dev/null | jq -r '.inbounds[]? | select(.streamSettings.realitySettings)
                         | [.tag, (.streamSettings.realitySettings.serverNames[0] // "")] | @tsv' \
-                    "$_xcfg" 2>/dev/null)
+                    2>/dev/null)
     fi
     if [[ -f "$_scfg" ]] && command -v jq >/dev/null 2>&1; then
         while IFS=$'\t' read -r _tag _sni; do
             [[ -n "$_tag" && -n "$_sni" ]] && _rows+=("sing-box"$'\t'"$_tag"$'\t'"reality-sb"$'\t'"$_scfg"$'\t'"$_sni")
-        done < <(jq -r '.inbounds[]? | select(.tls.reality.enabled == true)
+        done < <(jsonc_strip_comments "$_scfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tls.reality.enabled == true)
                         | [.tag, (.tls.server_name // .tls.reality.handshake.server // "")] | @tsv' \
-                    "$_scfg" 2>/dev/null)
+                    2>/dev/null)
     fi
     local _row _core _tag _kind _cfg _sni _tier _fails _cool
     for _row in "${_rows[@]}"; do
@@ -551,6 +582,17 @@ opt_trial_confirm() {
     msg "${GREEN}$(tprintf opt_trial_confirmed "$_label")${NC}"
 }
 
+# Reload sshd across init systems: systemd (ssh|sshd unit),
+# OpenRC (rc-service sshd|ssh, e.g. Alpine), SysV service fallback.
+_opt_sshd_reload() {
+    systemctl reload ssh 2>/dev/null \
+        || systemctl reload sshd 2>/dev/null \
+        || rc-service sshd reload 2>/dev/null \
+        || rc-service ssh reload 2>/dev/null \
+        || service ssh reload 2>/dev/null \
+        || service sshd reload 2>/dev/null
+}
+
 # Called from the guard tick: restore on expired unconfirmed trial.
 opt_trial_check() {
     local _f; _f=$(opt_trial_file)
@@ -568,10 +610,10 @@ opt_trial_check() {
         local _tmp; _tmp=$(mktemp "$(dirname -- "$_file")/.trial.XXXXXX") || return 1
         if cat -- "$_snap" > "$_tmp" && chmod "$_mode" "$_tmp" && mv -f -- "$_tmp" "$_file"; then
             # SSH drop-in trials need a reload to take effect again.
-            if [[ "$_file" == /etc/ssh/* ]] && command -v sshd >/dev/null 2>&1; then
-                sshd -t 2>/dev/null && { systemctl reload ssh 2>/dev/null \
-                    || systemctl reload sshd 2>/dev/null \
-                    || service ssh reload 2>/dev/null || true; }
+            if [[ "$_file" == /etc/ssh/* \
+                  || "$_file" == "${ABOX_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}/"* ]] \
+               && command -v sshd >/dev/null 2>&1; then
+                sshd -t 2>/dev/null && { _opt_sshd_reload || true; }
             fi
             opt_notify_once "trial-rollback-${_deadline}" 0 \
                 "$(tr_msg opt_alert_trial_title)" \
@@ -586,26 +628,60 @@ opt_trial_check() {
 
 # SSH key-only with trial net: verify key login material exists first,
 # snapshot sshd drop-in dir file, apply, 10-minute confirm window.
+# The drop-in uses a 00- prefix: sshd takes the FIRST obtained value
+# for most options and reads sshd_config.d in lexical order, so a
+# 99- file loses to cloud-init/50- drop-ins that enable passwords.
+# A legacy 99-a-box-key-only.conf is left in place: it is part of
+# the pre-trial state a rollback must preserve.
 opt_ssh_key_only_trial() {
-    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
-    local _keys=''
-    for _keys in /root/.ssh/authorized_keys "${HOME:-/root}/.ssh/authorized_keys"; do
-        [[ -s "$_keys" ]] && break
-        _keys=''
+    local _dropdir="${ABOX_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
+    local _drop="$_dropdir/00-a-box-key-only.conf"
+    local _keys='' _home='' _cand
+    local -a _homes=(/root "${HOME:-/root}")
+    # Run via sudo, HOME is /root and the login user's keys live in
+    # their own home; check SUDO_USER's authorized_keys too.
+    if [[ "${SUDO_USER:-}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+        _home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+        [[ "$_home" == /* ]] && _homes+=("$_home")
+    fi
+    for _home in "${_homes[@]}"; do
+        for _cand in "$_home/.ssh/authorized_keys" "$_home/.ssh/authorized_keys2"; do
+            [[ -s "$_cand" ]] && { _keys="$_cand"; break 2; }
+        done
     done
     [[ -n "$_keys" ]] || { msg "${RED}$(tr_msg opt_trial_no_key)${NC}"; return 1; }
-    mkdir -p /etc/ssh/sshd_config.d || return 1
-    [[ -f "$_drop" ]] || { : > "$_drop"; chmod 600 "$_drop"; }
+    [[ ! -L "$_dropdir" ]] || return 1
+    mkdir -p -- "$_dropdir" || return 1
+    [[ ! -L "$_drop" ]] || return 1
+    if [[ ! -f "$_drop" ]]; then
+        # noclobber create: never truncate through a planted symlink.
+        ( umask 077; set -C; : > "$_drop" ) 2>/dev/null || return 1
+        chmod 600 "$_drop" || return 1
+    fi
     opt_trial_begin 'ssh-key-only' "$_drop" 10 || return 1
-    printf '# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
-        > "$_drop" || return 1
-    chmod 600 "$_drop"
-    if ! sshd -t 2>/dev/null; then
+    local _tmp
+    _tmp=$(mktemp "$_dropdir/.a-box-key-only.XXXXXX") || { opt_trial_check_now || true; return 1; }
+    if ! printf '# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+            > "$_tmp" || ! chmod 600 "$_tmp" || ! mv -f -- "$_tmp" "$_drop"; then
+        rm -f -- "$_tmp"
+        opt_trial_check_now || true
+        return 1
+    fi
+    # sshd -t only proves the config parses; sshd -T proves the
+    # effective values actually disable password/keyboard-interactive
+    # auth (an earlier drop-in or main-config setting could win).
+    local _eff=''
+    _eff=$(sshd -T 2>/dev/null) || _eff=''
+    if ! sshd -t 2>/dev/null \
+       || ! grep -qi '^passwordauthentication no$' <<<"$_eff" \
+       || ! grep -qi '^kbdinteractiveauthentication no$' <<<"$_eff"; then
         opt_trial_check_now || true
         msg "${RED}$(tr_msg opt_trial_sshd_bad)${NC}"; return 1
     fi
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-        || service ssh reload 2>/dev/null || true
+    if ! _opt_sshd_reload; then
+        opt_trial_check_now || true
+        msg "${RED}$(tr_msg opt_trial_sshd_bad)${NC}"; return 1
+    fi
     msg "${YELLOW}$(tr_msg opt_trial_ssh_applied)${NC}"
 }
 
@@ -879,15 +955,15 @@ _TR_MSG['fa:opt_hy2_stats_unavail']='نمی‌توان آمار ترافیک Hys
 _TR_MSG['ja:opt_hy2_stats_unavail']='「Hysteria 2」のトラフィック統計を読み取れません（サービスが停止しているか、統計APIが有効になっていません）。'
 _TR_MSG['zh:opt_hy2_no_registry']='没有 Hysteria 2 多用户记录。'
 _TR_MSG['en:opt_hy2_no_registry']='No Hysteria 2 multi-user registry found.'
-_TR_MSG['zh-tw:opt_hy2_no_registry']='未找到《No Hysteria 2》的多使用者登錄檔。'
-_TR_MSG['ru:opt_hy2_no_registry']='Реестр No Hysteria 2 для нескольких пользователей не найден.'
-_TR_MSG['fa:opt_hy2_no_registry']='هیچ رجیستری چندکاربره No Hysteria 2 یافت نشد.'
-_TR_MSG['ja:opt_hy2_no_registry']='「No Hysteria 2」のマルチユーザーレジストリが見つかりませんでした。'
+_TR_MSG['zh-tw:opt_hy2_no_registry']='沒有 Hysteria 2 多使用者記錄。'
+_TR_MSG['ru:opt_hy2_no_registry']='Реестр Hysteria 2 для нескольких пользователей не найден.'
+_TR_MSG['fa:opt_hy2_no_registry']='هیچ رجیستری چندکاربره Hysteria 2 یافت نشد.'
+_TR_MSG['ja:opt_hy2_no_registry']='Hysteria 2 のマルチユーザーレジストリが見つかりませんでした。'
 _TR_MSG['zh:opt_hy2_quota_line']='用户 %s：已用 %s GB / 限额 %s GB（%s%%）'
 _TR_MSG['en:opt_hy2_quota_line']='User %s: used %s GB / quota %s GB (%s%%)'
 _TR_MSG['zh-tw:opt_hy2_quota_line']='使用者 %s：已使用 %s GB / 配額 %s GB (%s%%)'
 _TR_MSG['ru:opt_hy2_quota_line']='Пользователь %s: использовано %s ГБ / квота %s ГБ (%s%%)'
-_TR_MSG['fa:opt_hy2_quota_line']='کاربر %s: مصرف %s گیگابایت / سهمیه %s گیگابایت (%s__درصد__)'
+_TR_MSG['fa:opt_hy2_quota_line']='کاربر %s: مصرف %s گیگابایت / سهمیه %s گیگابایت (%s%%)'
 _TR_MSG['ja:opt_hy2_quota_line']='ユーザー %s：使用量 %s GB / 割り当て量 %s GB (%s%%)'
 _TR_MSG['zh:opt_hy2_readonly_note']='只读对账：只提醒不踢人、不停用；限额硬执行等数字验准后再开。'
 _TR_MSG['en:opt_hy2_readonly_note']='Read-only reconciliation: warns only, never kicks or disables; hard quota waits until the numbers are proven.'
@@ -1065,10 +1141,10 @@ _TR_MSG['fa:opt_patrol_line']='گشت %s/%s هدف %s: سطح %s، %s شکست�
 _TR_MSG['ja:opt_patrol_line']='パトロール %s/%s ターゲット %s：ティア %s、%s 回連続の失敗'
 _TR_MSG['zh:opt_patrol_no_candidate']='Reality 目标 %s 连续巡检失败，且没有已验证的备用目标可换，请进 SNI 优选手动换。'
 _TR_MSG['en:opt_patrol_no_candidate']='Reality target %s keeps failing patrol and no verified backup target is available; pick one manually in SNI selection.'
-_TR_MSG['zh-tw:opt_patrol_no_candidate']='實際目標 %s 持續未能通過巡邏檢查，且沒有可用的已驗證備用目標；請在 SNI 選擇中手動選取一個。'
-_TR_MSG['ru:opt_patrol_no_candidate']='Цель «Реальность» %s постоянно не проходит проверку патрулирования, и подходящей альтернативной цели нет; выберите её вручную в меню выбора SNI.'
-_TR_MSG['fa:opt_patrol_no_candidate']='هدف واقعی %s همچنان در گشت‌زنی شکست می‌خورد و هیچ هدف پشتیبان تأییدشده‌ای در دسترس نیست؛ یکی را به‌صورت دستی در انتخاب SNI انتخاب کنید.'
-_TR_MSG['ja:opt_patrol_no_candidate']='リアリティターゲット %s はパトロールに繰り返し失敗しており、検証済みのバックアップターゲットも利用できません。SNI 選択画面で手動で1つ選択してください。'
+_TR_MSG['zh-tw:opt_patrol_no_candidate']='Reality 目標 %s 持續巡檢失敗，且沒有已驗證的備用目標可換，請進 SNI 優選手動換。'
+_TR_MSG['ru:opt_patrol_no_candidate']='Цель Reality %s постоянно не проходит патрульную проверку, и проверенной запасной цели нет; выберите её вручную в меню выбора SNI.'
+_TR_MSG['fa:opt_patrol_no_candidate']='هدف Reality %s همچنان در گشت‌زنی شکست می‌خورد و هیچ هدف پشتیبان تأییدشده‌ای در دسترس نیست؛ یکی را به‌صورت دستی در انتخاب SNI انتخاب کنید.'
+_TR_MSG['ja:opt_patrol_no_candidate']='Reality ターゲット %s はパトロールに繰り返し失敗しており、検証済みのバックアップターゲットも利用できません。SNI 選択画面で手動で1つ選択してください。'
 _TR_MSG['zh:opt_patrol_candidate_bad']='备用目标 %s 巡检等级 %s 不合格，未切换。'
 _TR_MSG['en:opt_patrol_candidate_bad']='Backup target %s probes tier %s, not good enough; not switching.'
 _TR_MSG['zh-tw:opt_patrol_candidate_bad']='備份目標 %s 偵測到層級 %s，表現未達標；不會進行切換。'
@@ -1077,16 +1153,16 @@ _TR_MSG['fa:opt_patrol_candidate_bad']='هدف پشتیبان %s لایه %s ر�
 _TR_MSG['ja:opt_patrol_candidate_bad']='バックアップ先 %s がティア %s を検出しましたが、不十分です。切り替えを行いません。'
 _TR_MSG['zh:opt_patrol_switched']='Reality 目标已从 %s 自动切换到已验证的 %s，客户端链接里的 sni 需要同步更新。'
 _TR_MSG['en:opt_patrol_switched']='Reality target auto-switched from %s to verified %s; update the sni in client links to match.'
-_TR_MSG['zh-tw:opt_patrol_switched']='實體目標已自動從 %s 切換至已驗證的 %s；請更新客戶端連結中的 SNI 以配合此變更。'
-_TR_MSG['ru:opt_patrol_switched']='Целевой адрес в реальности был автоматически сменён с %s на проверенный %s; обновите SNI в клиентских соединениях соответствующим образом.'
-_TR_MSG['fa:opt_patrol_switched']='هدف واقعیت به‌طور خودکار از %s به %s تأییدشده سوئیچ شد؛ sni در لینک‌های کلاینت را برای مطابقت به‌روزرسانی کنید.'
-_TR_MSG['ja:opt_patrol_switched']='リアリティターゲットが %s から検証済みの %s に自動切り替えられました。これに合わせて、クライアントリンクの SNI を更新してください。'
+_TR_MSG['zh-tw:opt_patrol_switched']='Reality 目標已從 %s 自動切換到已驗證的 %s，客戶端連結裡的 sni 需要同步更新。'
+_TR_MSG['ru:opt_patrol_switched']='Цель Reality автоматически переключена с %s на проверенную %s; обновите sni в клиентских ссылках.'
+_TR_MSG['fa:opt_patrol_switched']='هدف Reality به‌طور خودکار از %s به %s تأییدشده سوئیچ شد؛ sni در لینک‌های کلاینت را برای مطابقت به‌روزرسانی کنید.'
+_TR_MSG['ja:opt_patrol_switched']='Reality ターゲットが %s から検証済みの %s に自動切り替えられました。これに合わせて、クライアントリンクの SNI を更新してください。'
 _TR_MSG['zh:opt_patrol_switch_fail']='Reality 目标从 %s 切换到 %s 失败，已保持原样。'
 _TR_MSG['en:opt_patrol_switch_fail']='Switching Reality target from %s to %s failed; original kept.'
-_TR_MSG['zh-tw:opt_patrol_switch_fail']='將「現實目標」從 %s 切換至 %s 失敗；維持原始設定。'
+_TR_MSG['zh-tw:opt_patrol_switch_fail']='Reality 目標從 %s 切換至 %s 失敗，已保持原樣。'
 _TR_MSG['ru:opt_patrol_switch_fail']='Не удалось сменить цель Reality с %s на %s; сохранена исходная цель.'
-_TR_MSG['fa:opt_patrol_switch_fail']='تغییر هدف واقعیت از %s به %s ناموفق بود؛ هدف اصلی حفظ شد.'
-_TR_MSG['ja:opt_patrol_switch_fail']='現実のターゲットを %s から %s へ切り替えることに失敗しました。元のターゲットが維持されました。'
+_TR_MSG['fa:opt_patrol_switch_fail']='تغییر هدف Reality از %s به %s ناموفق بود؛ هدف اصلی حفظ شد.'
+_TR_MSG['ja:opt_patrol_switch_fail']='Reality ターゲットを %s から %s へ切り替えることに失敗しました。元のターゲットが維持されました。'
 _TR_MSG['zh:opt_trial_none']='当前没有待确认的试运行变更。'
 _TR_MSG['en:opt_trial_none']='No trial change awaiting confirmation.'
 _TR_MSG['zh-tw:opt_trial_none']='尚無待確認的試用變更。'
@@ -1173,10 +1249,10 @@ _TR_MSG['fa:opt_alert_reboot_title']='راه‌اندازی مجدد سیستم 
 _TR_MSG['ja:opt_alert_reboot_title']='システムの再起動が必要です'
 _TR_MSG['zh:opt_alert_sni_title']='Reality 目标巡检'
 _TR_MSG['en:opt_alert_sni_title']='Reality target patrol'
-_TR_MSG['zh-tw:opt_alert_sni_title']='現實目標巡邏'
-_TR_MSG['ru:opt_alert_sni_title']='Патрулирование реальных целей'
-_TR_MSG['fa:opt_alert_sni_title']='گشت هدف واقعیت'
-_TR_MSG['ja:opt_alert_sni_title']='実戦目標パトロール'
+_TR_MSG['zh-tw:opt_alert_sni_title']='Reality 目標巡檢'
+_TR_MSG['ru:opt_alert_sni_title']='Патруль цели Reality'
+_TR_MSG['fa:opt_alert_sni_title']='گشت هدف Reality'
+_TR_MSG['ja:opt_alert_sni_title']='Reality ターゲット巡回'
 _TR_MSG['zh:opt_alert_trial_title']='试运行自动恢复'
 _TR_MSG['en:opt_alert_trial_title']='Trial change auto-reverted'
 _TR_MSG['zh-tw:opt_alert_trial_title']='試行變更已自動還原'

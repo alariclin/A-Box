@@ -367,7 +367,7 @@ env_set_value() {
         # R-N14 (20261201): the old `&& truncate ... || true` masked a
         # truncate failure the same way. Fail instead of publishing a
         # temp file whose trailing-newline state is wrong.
-        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+        if (( _nonl == 1 )); then _abox_truncate_last_byte "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
         chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
@@ -2412,7 +2412,7 @@ setup_health_monitor() {
     msg "${YELLOW}[*] $(tr_msg setup_health_monitor_injecting_probe)${NC}"
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg hm_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/socket_probe.sh" 700 <<'EOF_PROBE' || die "$(tr_msg setup_health_monitor_probe_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -3368,7 +3368,7 @@ setup_geo_cron() {
     fi
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg gc_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/geo_update.sh" 700 <<'EOF_GEO' || die "$(tr_msg setup_geo_cron_script_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -3492,10 +3492,29 @@ acquire_abox_runtime_guard() {
 # sessions via the 15s relock wait. Acquired just before txn_stage instead.
 is_systemd() { [[ "${INIT_SYS_EXPECTED:-${INIT_SYS:-}}" == systemd ]]; }
 xray_owned() { local u; if is_systemd; then u=/etc/systemd/system/xray.service; else u=/etc/init.d/xray; fi; [[ -f "$u" && ! -L "$u" ]] && grep -Fxq '# Managed by A-Box' "$u"; }
+# Neon-final (20261211): geo data also feeds the CN blacklist on
+# sing-box/Hysteria/SS, and setup_geo_cron keeps this cron installed
+# while that policy is on even without an Xray stack -- but the
+# xray_owned/desired/active gates below exited 0 forever on such a
+# host, so the .dat pair (and every derived artifact) never updated.
+# Mirror of cn_block_enabled in src/15 (policy file next to this
+# script, same as DESIRED/PAIR_STATE above).
+cn_block_enabled() { local _f="$SCRIPT_DIR/.cn-block-policy.json"; [[ -f "$_f" && ! -L "$_f" ]] || return 1; jq -e '.version == 1 and .cn_block == true' "$_f" >/dev/null 2>&1; }
+geo_xray_running() { xray_owned || return 1; if is_systemd; then systemctl is-active --quiet xray; else rc-service xray status >/dev/null 2>&1; fi; }
 update_geo_ownership() {
-    python3 -I - "$ABOX_CORE_OWNERSHIP" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
+    # Two-segment split: the geo-data segment above does not depend
+    # on Xray; only the restart segment is Xray-only. Ownership
+    # follows the consumer: with no owned Xray the .dat pair belongs
+    # to cn-block, so removing the Xray family can never delete the
+    # data the blacklist on other cores still reads (and vice versa
+    # the row migrates back to xray when Xray is owned again).
+    local _geo_fam='cn-block'
+    xray_owned && _geo_fam='xray'
+    python3 -I - "$ABOX_CORE_OWNERSHIP" "$_geo_fam" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
 import hashlib, os, stat, sys, tempfile
-manifest, *targets = sys.argv[1:]
+manifest, family, *targets = sys.argv[1:]
+if family not in {'xray', 'cn-block'}:
+    raise SystemExit(1)
 try:
     st = os.lstat(manifest)
 except FileNotFoundError:
@@ -3523,17 +3542,21 @@ for target in targets:
     with open(target, 'rb') as f:
         for chunk in iter(lambda: f.read(1024*1024), b''):
             h.update(chunk)
-    matches = [r for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] == target]
-    if len(matches) > 1:
-        raise SystemExit(1)
+    matches = [r for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] == target]
     if not matches:
         # H-22 (Carbon R3): a host installed by an older minimal flow
         # has the geo files but no manifest rows for them; add the
         # missing row instead of failing (the old len != 1 check
         # failed legacy hosts).
-        rows.append(['F', 'xray', target, h.hexdigest()])
+        rows.append(['F', family, target, h.hexdigest()])
     else:
+        # Migrate the row to the current consumer family and collapse
+        # any duplicate-family row for the same target (recording the
+        # xray family while cn-block rows existed could create one).
+        matches[0][1] = family
         matches[0][3] = h.hexdigest()
+        for _extra in matches[1:]:
+            rows.remove(_extra)
 # R26b-M2: cap the published OUTPUT, not just the input. Adding the
 # missing geo rows can push a near-limit manifest over 4 MiB, and the
 # published file would then be refused by this helper's own input
@@ -3598,9 +3621,9 @@ def _load(path, required):
     return rows, raws, True
 snap_rows, _, _ = _load(snap, mode == 'snapshot') if mode == 'snapshot' else ([], [], False)
 cur_rows, cur_raws, cur_exists = _load(manifest, False)
-geo = [r for r in snap_rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets]
+geo = [r for r in snap_rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets]
 kept_raws = [raw for row, raw in zip(cur_rows, cur_raws)
-             if not (row[0] == 'F' and row[1] == 'xray' and row[2] in targets)]
+             if not (row[0] == 'F' and row[1] in {'xray', 'cn-block'} and row[2] in targets)]
 if not geo and not kept_raws:
     if not cur_exists:
         raise SystemExit(0)
@@ -3656,7 +3679,7 @@ with open(manifest, 'r', encoding='utf-8') as f:
         rows.append(parts)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
-kept = [r for r in rows if not (r[0] == 'F' and r[1] == 'xray' and r[2] in targets)]
+kept = [r for r in rows if not (r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets)]
 if len(kept) == len(rows):
     raise SystemExit(0)
 dirname = os.path.dirname(manifest) or '.'
@@ -3739,7 +3762,7 @@ def _geo_rows(path, required):
             rows.append(parts)
     if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
         raise SystemExit(2)
-    return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
+    return [tuple(r) for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets], True
 def _decide():
     if had == '1':
         snap_rows, _ = _geo_rows(snap, True)
@@ -3902,8 +3925,125 @@ fetch_one() {
     [[ "$size" =~ ^[0-9]+$ && "$size" -gt 500000 ]] || return 1
     ! head -c 256 "$out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
 }
+
+# Signed-mirror fallback: when the upstream API/asset leg fails, pull
+# from the A-Box geo-mirror Release and verify BEFORE anything lands
+# in GEO_DIR -- detached Ed25519 signature over SHA256SUMS first,
+# then the signed manifest hash + freshness, then the asset hash.
+# Same trust model as fetch_geo_data in the main script; the pubkey
+# below must stay in sync with ABOX_SIGNING_PUBKEYS there (this
+# generated script never sources install.sh and never fetches a key
+# from the Release it verifies). Any verification failure refuses
+# the mirror file; the live .dat pair is untouched.
+GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+GEO_SIGNING_PUBKEYS=(
+    'release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
+)
+GEO_SIGNING_MIN_TIMESTAMP_UTC='20261015225900'
+geo_verify_ed25519() { # $1=file $2=sigfile(base64 raw sig)
+    local _file="$1" _sig="$2" _dir _entry _pub _pem _bin
+    [[ -f "$_file" && -f "$_sig" && ! -L "$_file" && ! -L "$_sig" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    command -v base64 >/dev/null 2>&1 || return 1
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-ed25519.XXXXXX) || return 1
+    _pem="$_dir/pub.pem"; _bin="$_dir/sig.bin"
+    if ! base64 -d "$_sig" > "$_bin" 2>/dev/null || [[ $(wc -c < "$_bin") -ne 64 ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    for _entry in "${GEO_SIGNING_PUBKEYS[@]}"; do
+        _pub="${_entry#*:}"
+        [[ -n "$_pub" && "$_pub" != "$_entry" ]] || continue
+        python3 -I -c "
+import base64, sys
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+except Exception:
+    sys.exit(1)
+if len(raw) != 32:
+    sys.exit(1)
+der = bytes.fromhex('302a300506032b6570032100') + raw
+pem = '-----BEGIN PUBLIC KEY-----' + chr(10) + base64.encodebytes(der).decode().strip() + chr(10) + '-----END PUBLIC KEY-----' + chr(10)
+open(sys.argv[2], 'w').write(pem)
+" "$_pub" "$_pem" 2>/dev/null || continue
+        if openssl pkeyutl -verify -pubin -inkey "$_pem" -rawin -in "$_file" -sigfile "$_bin" >/dev/null 2>&1; then
+            rm -rf -- "$_dir"; return 0
+        fi
+    done
+    rm -rf -- "$_dir"; return 1
+}
+fetch_mirror_one() { # $1=asset $2=out(tmp, pre-install)
+    local _asset="$1" _out="$2" _base _dir _sums _sig _manifest
+    local _expected='' _expected_manifest='' _actual='' _retrieved='' _repo='' _line _size
+    case "$_asset" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
+    _base="${ABOX_GEO_MIRROR_BASE:-$GEO_MIRROR_BASE_DEFAULT}"
+    case "$_base" in https://*) ;; *) return 1 ;; esac
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-mirror.XXXXXX) || return 1
+    _sums="$_dir/SHA256SUMS"; _sig="$_dir/SHA256SUMS.sig"; _manifest="$_dir/geo-manifest.txt"
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS" -o "$_sums" 2>/dev/null \
+       || ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS.sig" -o "$_sig" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    # Verify the signature before trusting any hash inside SHA256SUMS.
+    if ! geo_verify_ed25519 "$_sums" "$_sig"; then
+        echo "geo_update: geo-mirror SHA256SUMS signature verification failed; refusing mirror $_asset" >&2
+        rm -rf -- "$_dir"; return 1
+    fi
+    if [[ "$(awk -v f="$_asset" '$2==f || $2==("*" f) {n++} END {print n+0}' "$_sums")" != '1' ]] \
+       || [[ "$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {n++} END {print n+0}' "$_sums")" != '1' ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _expected=$(awk -v f="$_asset" '$2==f || $2==("*" f) {print $1; exit}' "$_sums")
+    _expected_manifest=$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {print $1; exit}' "$_sums")
+    [[ "$_expected" =~ ^[A-Fa-f0-9]{64}$ && "$_expected_manifest" =~ ^[A-Fa-f0-9]{64}$ ]] \
+        || { rm -rf -- "$_dir"; return 1; }
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/geo-manifest.txt" -o "$_manifest" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _actual=$(sha256sum < "$_manifest" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected_manifest,,}" ]] || { rm -rf -- "$_dir"; return 1; }
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        case "$_line" in
+            upstream_repo=*) _repo="${_line#upstream_repo=}" ;;
+            retrieved_at_utc=*) _retrieved="${_line#retrieved_at_utc=}" ;;
+        esac
+    done < "$_manifest"
+    [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || { rm -rf -- "$_dir"; return 1; }
+    # Freshness + anti-replay floor on the signed retrieval instant:
+    # a dead mirror CI must never silently serve ancient routing data.
+    python3 -I - "$_retrieved" "$GEO_SIGNING_MIN_TIMESTAMP_UTC" <<'PY_GEO_MIRROR_AGE' || { rm -rf -- "$_dir"; return 1; }
+import datetime, sys
+try:
+    ts = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    floor = datetime.datetime.strptime(sys.argv[2], "%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
+    age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+except Exception:
+    sys.exit(1)
+sys.exit(0 if ts >= floor and -86400 <= age <= 30 * 86400 else 1)
+PY_GEO_MIRROR_AGE
+    if ! abox_run_wait "$(geo_download_label)" curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/$_asset" -o "$_out"; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    rm -rf -- "$_dir"
+    _actual=$(sha256sum < "$_out" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected,,}" ]] || return 1
+    _size=$(wc -c < "$_out" 2>/dev/null | tr -d ' ')
+    [[ "$_size" =~ ^[0-9]+$ && "$_size" -gt 500000 ]] || return 1
+    ! head -c 256 "$_out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
+}
+fetch_mirror_pair() { # $1=tmpdir; both files, one signed generation
+    local _attempt
+    for _attempt in 1 2 3; do
+        if fetch_mirror_one geoip.dat "$1/geoip.dat" \
+           && fetch_mirror_one geosite.dat "$1/geosite.dat"; then
+            return 0
+        fi
+        (( _attempt < 3 )) && sleep 5
+    done
+    return 1
+}
 [[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+xray_owned || cn_block_enabled || exit 0
 # Recover if the previous process died between GeoDB renames or during restart.
 if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     [[ -d "$GEO_TXN" && ! -L "$GEO_TXN" && "$(stat -c %u:%g "$GEO_TXN" 2>/dev/null)" == 0:0 ]] || exit 1
@@ -3946,7 +4086,7 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     esac
     # A restart here only flushes data the interrupted run may have loaded
     # into memory; it must never revive a service meant to stay down.
-    if [[ "$desired" == RUNNING ]]; then
+    if [[ "$desired" == RUNNING ]] && xray_owned; then
         if is_systemd; then
             systemctl restart xray >/dev/null 2>&1 || { exec 10>&-; exit 1; }
         else
@@ -3961,44 +4101,15 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     exec 10>&-
 fi
 desired=RUNNING
-if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
-    # S23: a pair file that exists but fails safety checks is an error:
-    # exit here, never fall through to legacy/default RUNNING.
-    [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || exit 0
-    [[ "$(stat -c %u:%g "$PAIR_STATE" 2>/dev/null)" == 0:0 ]] || exit 0
-    mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || exit 0
-    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
-    IFS= read -r _pair < "$PAIR_STATE" || exit 0
-    [[ "$_pair" == *'|'* ]] || exit 0
-    desired=${_pair%%|*}
-    _pair_period=${_pair#*|}
-    if [[ -n "$_pair_period" && ! "$_pair_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then exit 0; fi
-    case "$desired" in RUNNING|TRAFFIC_BLOCKED|MANUAL_STOPPED|MAINTENANCE) ;; *) exit 0 ;; esac
-elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
-    [[ -r "$DESIRED" && -f "$DESIRED" && ! -L "$DESIRED" ]] || exit 0
-    [[ "$(stat -c %u:%g "$DESIRED" 2>/dev/null)" == 0:0 ]] || exit 0
-    mode=$(stat -c %a "$DESIRED" 2>/dev/null) || exit 0
-    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
-    IFS= read -r desired < "$DESIRED" || exit 0
-fi
-[[ "$desired" == RUNNING ]] || exit 0
-if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
-tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
-trap 'rm -rf -- "$tmpdir"' EXIT
-release_file="$tmpdir/release.json"
-api="https://api.github.com/repos/${GEO_REPO}/releases/latest"
-curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" || exit 1
-GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) || exit 1
-fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" || exit 1
-fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file" || exit 1
-# A-07: Acquire the shared runtime lock ONLY for the file-modification phase
-# (txn_stage creation, geo file replacement, xray restart, ownership update).
-# Downloads above ran under geo-update.lock only.
-acquire_abox_runtime_guard
-# A-07-FIX: Revalidate state AFTER downloads (admin may have uninstalled/stopped
-# Xray during the download window). If state changed, exit safely without writing.
-[[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
 desired=RUNNING
 if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
     # S23: a pair file that exists but fails safety checks is an error:
@@ -4022,6 +4133,72 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
 fi
 [[ "$desired" == RUNNING ]] || exit 0
 if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
+tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
+trap 'rm -rf -- "$tmpdir"' EXIT
+release_file="$tmpdir/release.json"
+api="https://api.github.com/repos/${GEO_REPO}/releases/latest"
+# Upstream leg first (GitHub API asset digest verified in fetch_one,
+# before the install transaction below). On any upstream failure,
+# fall back to the signed geo-mirror: signature, manifest freshness
+# and asset hashes are all verified in fetch_mirror_one before the
+# pair is allowed anywhere near GEO_DIR. Both legs failing exits
+# with the live pair untouched.
+_geo_fetch_ok=0
+if curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" \
+   && GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) \
+   && fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" \
+   && fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file"; then
+    _geo_fetch_ok=1
+fi
+if (( _geo_fetch_ok == 0 )); then
+    echo "geo_update: upstream geo fetch failed; trying signed geo-mirror" >&2
+    fetch_mirror_pair "$tmpdir" || exit 1
+fi
+# A-07: Acquire the shared runtime lock ONLY for the file-modification phase
+# (txn_stage creation, geo file replacement, xray restart, ownership update).
+# Downloads above ran under geo-update.lock only.
+acquire_abox_runtime_guard
+# A-07-FIX: Revalidate state AFTER downloads (admin may have uninstalled/stopped
+# Xray during the download window). If state changed, exit safely without writing.
+[[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
+xray_owned || cn_block_enabled || exit 0
+desired=RUNNING
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
+desired=RUNNING
+if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
+    # S23: a pair file that exists but fails safety checks is an error:
+    # exit here, never fall through to legacy/default RUNNING.
+    [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || exit 0
+    [[ "$(stat -c %u:%g "$PAIR_STATE" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r _pair < "$PAIR_STATE" || exit 0
+    [[ "$_pair" == *'|'* ]] || exit 0
+    desired=${_pair%%|*}
+    _pair_period=${_pair#*|}
+    if [[ -n "$_pair_period" && ! "$_pair_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then exit 0; fi
+    case "$desired" in RUNNING|TRAFFIC_BLOCKED|MANUAL_STOPPED|MAINTENANCE) ;; *) exit 0 ;; esac
+elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
+    [[ -r "$DESIRED" && -f "$DESIRED" && ! -L "$DESIRED" ]] || exit 0
+    [[ "$(stat -c %u:%g "$DESIRED" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$DESIRED" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r desired < "$DESIRED" || exit 0
+fi
+[[ "$desired" == RUNNING ]] || exit 0
+if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
 txn_stage=$(umask 077; mktemp -d "$GEO_DIR/.A-Box-geo-txn-new.XXXXXX") || exit 1
 chmod 700 "$txn_stage" || { rm -rf -- "$txn_stage"; exit 1; }
 if [[ -L "$GEO_DIR/geoip.dat" ]]; then
@@ -4137,30 +4314,25 @@ mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; res
 [[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
-# Fusion: without an Xray unit (CN blacklist on other cores only) there is
-# nothing to restart here; the derived-artifact refresh below restarts the
-# affected cores. A present-but-failing Xray still rolls the generation back.
-if is_systemd; then
-    if [[ -f /etc/systemd/system/xray.service ]]; then
-        systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
-    else
-        restart_ok=1
-    fi
+# Fusion: without a running owned Xray (CN blacklist on other cores
+# only, or Xray stopped) there is nothing to restart here; the
+# derived-artifact refresh below restarts the affected cores. A
+# running-but-failing Xray still rolls the generation back.
+if [[ "${_geo_restart_xray:-0}" != 1 ]]; then
+    restart_ok=1
+elif is_systemd; then
+    systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
 else
-    if [[ -x /etc/init.d/xray ]]; then
-        rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
-    else
-        restart_ok=1
-    fi
+    rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
 fi
 if [[ "$restart_ok" != 1 ]]; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 if ! update_geo_ownership; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 _geo_remove_transaction || exit 1

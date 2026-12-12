@@ -40,7 +40,7 @@ run_self_tests() {
     local tmp failures=0 real_abox_sig='' real_abox_exists=0 selftest_prev_exit_trap selftest_prev_umask selftest_sni_seed='' selftest_script_dir=''
     selftest_prev_umask=$(umask)
     umask 077
-    tmp=$(mktemp -d /tmp/A-Box-selftest.XXXXXX) || { umask "$selftest_prev_umask"; exit 1; }
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/A-Box-selftest.XXXXXX") || { umask "$selftest_prev_umask"; exit 1; }
     selftest_prev_exit_trap=$(trap -p EXIT || true)
     # Capture the absolute temp path in the EXIT trap itself. Bash function-local
     # variables may be out of scope when an unexpected exit reaches a trap.
@@ -209,7 +209,112 @@ PY_ABOX_SIG
         echo 'FAIL: static source extraction for regression guards'; failures=$((failures + 1))
     elif [[ ! -s "$source_body_file" ]] || grep -q '^run_self_tests() {$' "$source_body_file"; then
         echo 'FAIL: static source snapshot inconsistent (empty or contains self-test region)'; failures=$((failures + 1))
+    elif ! grep -Fxq -- "$(tail -n 1 "$0")" "$source_body_file"; then
+        # Truncated snapshot (e.g. ENOSPC mid-sed on a full tmpfs):
+        # the last line of $0 sits after the excluded self-test
+        # region, so its absence proves the snapshot is incomplete
+        # and every later guard would report a misleading missing
+        # needle. Fail once, clearly, instead of hundreds of times.
+        echo 'FAIL: static source snapshot truncated (tail sentinel missing)'; failures=$((failures + 1))
     fi
+    # ENOSPC preflight: the snapshot plus fixtures need tens of MB
+    # under $tmp. On a nearly-full shared tmpfs the run otherwise
+    # degrades into hundreds of misleading guard failures (fixture
+    # writes fail, grep then reports existing needles as missing).
+    # Abort once with the real cause. Unparseable df output does
+    # not block the run (the guards themselves still fail closed).
+    local _st_avail_kb=''
+    _st_avail_kb=$(df -Pk "$tmp" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [[ "$_st_avail_kb" =~ ^[0-9]+$ ]] && (( _st_avail_kb < 32768 )); then
+        echo "FAIL: insufficient free space for self-test temp dir ($tmp: ${_st_avail_kb}KB free, need >=32768KB); free space or point TMPDIR elsewhere and re-run"
+        failures=$((failures + 1))
+        selftest_cleanup
+        return 1
+    fi
+    # Core-family completeness guard: every core family must be mapped
+    # at every dispatch site below. shadowsocks was missing from all
+    # of them (remove-all, binary, residue, user registries, status
+    # label, firewall Before=, and the four _tx_family mappings) while
+    # the other families were present, so a shadowsocks stack survived
+    # the uninstall/rollback paths keyed off these tables. Enumerate
+    # the full family set and fail once per missing mapping. Pure
+    # mapping functions are called for real; destructive or
+    # environment-dependent sites are checked in the source snapshot
+    # above, which excludes this self-test region, so an assertion can
+    # never match itself. Comment lines are stripped from extracted
+    # bodies so a mention in a comment cannot fake a mapping.
+    local _cf_fam='' _cf_out='' _cf_rc=0 _cf_dir='' _cf_body='' _cf_archive=''
+    # Heredoc-aware body extraction: a bare } inside a heredoc (e.g.
+    # an OpenRC start_pre() in a unit heredoc) must not truncate the
+    # body, or every needle after it reports missing. Heredoc bodies
+    # are skipped entirely, so a needle inside one cannot fake a hit.
+    _corefam_body() {
+        awk -v fn="$1" '
+            $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
+            in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d }
+                    print line }
+        ' "$source_body_file"
+    }
+    _cf_archive="$tmp/corefam-empty.tar.gz"
+    if selftest_has python3; then
+        python3 -I -c 'import sys, tarfile; tarfile.open(sys.argv[1], "w:gz").close()' "$_cf_archive" 2>/dev/null || _cf_archive=''
+    else
+        _cf_archive=''
+    fi
+    for _cf_fam in xray sing-box hysteria shadowsocks xray-latest; do
+        # remove_all_owned_core_families is destructive: static check
+        # for the per-family removal call.
+        _cf_body=$(_corefam_body remove_all_owned_core_families)
+        grep -Fq "remove_owned_core_family $_cf_fam " <<< "$_cf_body" || { echo "FAIL: core family $_cf_fam missing from remove_all_owned_core_families"; failures=$((failures + 1)); }
+        # core_family_binary_of: pure mapping, call it.
+        _cf_out=$(core_family_binary_of "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from core_family_binary_of"; failures=$((failures + 1)); }
+        # core_family_residue_paths: pure mapping, call it; a mapping
+        # yields at least the binary and the config dir (two lines).
+        _cf_out=$(core_family_residue_paths "$_cf_fam" 2>/dev/null) && [[ "$_cf_out" == *$'\n'* ]] || { echo "FAIL: core family $_cf_fam missing from core_family_residue_paths"; failures=$((failures + 1)); }
+        # users_registries_remove_core: behavioral fixture in $tmp.
+        # Hysteria registries carry both hy2 and hysteria prefixes;
+        # every other family uses its own name as the prefix. A
+        # missing mapping is a silent no-op (rc 0, file left behind),
+        # so assert the fixture files are actually gone.
+        _cf_dir="$tmp/corefam-users-$_cf_fam"
+        mkdir -p "$_cf_dir"
+        if [[ "$_cf_fam" == 'hysteria' ]]; then
+            printf '%s' '{}' > "$_cf_dir/hy2__corefam.json"
+            printf '%s' '{}' > "$_cf_dir/hysteria__corefam.json"
+        else
+            printf '%s' '{}' > "$_cf_dir/${_cf_fam}__corefam.json"
+        fi
+        ( ABOX_USERS_DIR="$_cf_dir" users_registries_remove_core "$_cf_fam" ) >/dev/null 2>&1; _cf_rc=$?
+        if (( _cf_rc != 0 )) || [[ -n "$(ls -A "$_cf_dir" 2>/dev/null)" ]]; then
+            echo "FAIL: core family $_cf_fam missing from users_registries_remove_core"; failures=$((failures + 1))
+        fi
+        # build_status_str needs owned live services: static check
+        # that the family is both iterated and has a display label.
+        _cf_body=$(_corefam_body build_status_str)
+        { grep -Eq "^[[:space:]]*for srv in (.*[[:space:]])?${_cf_fam}([[:space:]]|;)" <<< "$_cf_body" && grep -Fq "${_cf_fam})" <<< "$_cf_body"; } || { echo "FAIL: core family $_cf_fam missing from build_status_str"; failures=$((failures + 1)); }
+        # Firewall unit Before= ordering (heredoc in the snapshot).
+        grep -Eq "^Before=(.*[[:space:]])?${_cf_fam}\\.service([[:space:]]|\$)" "$source_body_file" || { echo "FAIL: core family $_cf_fam missing from firewall unit Before="; failures=$((failures + 1)); }
+        # The four _tx_family mappings.
+        _cf_out=$(_tx_family_config_path "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from _tx_family_config_path"; failures=$((failures + 1)); }
+        _cf_out=$(_tx_family_config_archive_member "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from _tx_family_config_archive_member"; failures=$((failures + 1)); }
+        { _cf_out=$( effective_init_system() { printf '%s\n' systemd; }; _tx_family_unit_path "$_cf_fam" 2>/dev/null ) && [[ -n "$_cf_out" ]] && _cf_out=$( effective_init_system() { printf '%s\n' openrc; }; _tx_family_unit_path "$_cf_fam" 2>/dev/null ) && [[ -n "$_cf_out" ]]; } || { echo "FAIL: core family $_cf_fam missing from _tx_family_unit_path"; failures=$((failures + 1)); }
+        # _tx_family_binary_matches_backup: rc 2 means unknown family
+        # (fail closed); against an empty archive a mapped family
+        # returns 0 or 1 depending on whether a live binary exists.
+        # Without python3 for the archive fixture, fall back to the
+        # case-label check in the snapshot.
+        if [[ -n "$_cf_archive" ]]; then
+            _tx_family_binary_matches_backup "$_cf_fam" "$_cf_archive" >/dev/null 2>&1; _cf_rc=$?
+            (( _cf_rc != 2 )) || { echo "FAIL: core family $_cf_fam missing from _tx_family_binary_matches_backup"; failures=$((failures + 1)); }
+        else
+            _cf_body=$(_corefam_body _tx_family_binary_matches_backup)
+            grep -Eq "^[[:space:]]*${_cf_fam}\)" <<< "$_cf_body" || { echo "FAIL: core family $_cf_fam missing from _tx_family_binary_matches_backup"; failures=$((failures + 1)); }
+        fi
+    done
     # BusyBox tar rejects GNU --owner/--group; prefer GNU flags, else python, else plain tar.
     # Third arg force_root=1 rewrites members to uid/gid 0 (good/bad fixtures). Default preserves
     # on-disk ownership (needed for ACME runtime-owned backup acceptance tests).
@@ -5230,13 +5335,19 @@ PY_F05_TPUB
     # can never match their own assertion lines. The closing brace is
     # matched as a bare `}` line: deploy_singbox embeds lines starting
     # with }" inside a quoted string, which a /^}/ end would mistake
-    # for the function's closing brace.
+    # for the function's closing brace. Heredoc bodies are tracked
+    # and skipped for the same reason: unit heredocs now embed an
+    # OpenRC start_pre() whose closing brace is a bare `}` line, and
+    # truncating there made every later needle report missing
+    # (13 ordering guards, 2026-12-12).
     g2_ordered_in_func() {
         awk -v fn="$1" -v before="$2" -v after="$3" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && bl == 0 && index(line, before) { bl = NR }
             in_fn && al == 0 && index(line, after) { al = NR }
             END { exit (bl > 0 && al > 0 && bl < al) ? 0 : 1 }
@@ -5245,9 +5356,11 @@ PY_F05_TPUB
     g2_func_contains() {
         awk -v fn="$1" -v pat="$2" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && index(line, pat) { found = 1; exit 0 }
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
@@ -5264,9 +5377,11 @@ PY_F05_TPUB
     g2_func_count() {
         awk -v fn="$1" -v pat="$2" -v want="$3" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && index(line, pat) { n++ }
             END { exit(n == want ? 0 : 1) }
         ' "$source_body_file"

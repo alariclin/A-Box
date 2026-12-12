@@ -1886,7 +1886,7 @@ remove_optional_package() {
     [[ -n "$pkg" ]] || return 1
     case "${release:-}" in
         debian|ubuntu) command -v apt-get >/dev/null 2>&1 && apt-get -y remove "$pkg" >/dev/null 2>&1 ;;
-        centos) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
+        centos|fedora) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
         alpine) command -v apk >/dev/null 2>&1 && apk del "$pkg" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -1941,7 +1941,10 @@ _abox_flock_wait() {
         fi
         (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
         _i=$(( _i + 1 ))
-        sleep 0.2
+        # BusyBox sleep without FANCY_SLEEP rejects fractions; fall
+        # back to 1s and charge the extra 0.8s to the retry budget
+        # (5 ticks = 1s) so the total wait stays ~$_wait seconds.
+        sleep 0.2 2>/dev/null || { sleep 1; _i=$(( _i + 4 )); }
     done
 }
 
@@ -1965,6 +1968,79 @@ _abox_flock_wait_run() {
 _abox_mv_t_ok() {
     command -v mv >/dev/null 2>&1 || return 1
     mv --help 2>&1 | grep -q -- '-T'
+}
+
+# Neon-final (20261211): ensure_commands only BEST-EFFORT installs
+# coreutils when the mv -T probe fails (install failure is swallowed),
+# so BusyBox mv can still be the mv at runtime and every `mv -T` site
+# would die with "invalid option" on Alpine. _abox_mv_replace is the
+# portable exact-destination rename: GNU mv -T when probed present;
+# otherwise refuse a directory (or symlink-to-directory) destination
+# up front -- plain mv would move the source INTO it and still return
+# 0 -- then mv -f and verify the source is gone and the destination
+# was not swallowed. A symlink-to-file destination is replaced as a
+# link (rename semantics, e.g. /etc/localtime). Residual: a directory
+# swapped in between the check and the mv is caught by the post-check
+# (real directory), a symlink-to-directory swapped in that window is
+# not; that window is the same one the plain-mv idiom elsewhere in
+# this script already accepts. Directory source onto an existing
+# empty directory is refused on the BusyBox path (fail closed; every
+# caller stages onto a nonexistent destination).
+_abox_mv_replace() {
+    local _src="${1:-}" _dst="${2:-}" _src_dir=0
+    [[ -n "$_src" && -n "$_dst" ]] || return 1
+    if [[ -z "${_ABOX_MV_T_OK:-}" ]]; then
+        if _abox_mv_t_ok; then _ABOX_MV_T_OK=1; else _ABOX_MV_T_OK=0; fi
+    fi
+    if [[ "$_ABOX_MV_T_OK" == 1 ]]; then
+        mv -f -T -- "$_src" "$_dst"
+        return $?
+    fi
+    [[ -d "$_src" && ! -L "$_src" ]] && _src_dir=1
+    [[ ! -d "$_dst" ]] || return 1
+    mv -f -- "$_src" "$_dst" || return 1
+    [[ ! -e "$_src" && ! -L "$_src" ]] || return 1
+    [[ -e "$_dst" || -L "$_dst" ]] || return 1
+    if (( _src_dir == 1 )); then
+        [[ -d "$_dst" && ! -L "$_dst" ]]
+    else
+        [[ -L "$_dst" || ! -d "$_dst" ]]
+    fi
+}
+
+# Neon-final (20261211): BusyBox chown/chmod have no --reference.
+# Copy owner/mode via stat -c (already used throughout this script;
+# BusyBox stat supports -c) + numeric chown/chmod. $1=target $2=ref.
+# stat -L dereferences the reference like --reference does; without
+# -L a symlink ref reports the link itself (mode 777, link owner),
+# which would widen the target to 777. A symlink TARGET is refused:
+# chown/chmod would follow it and rewrite the victim's owner/mode.
+_abox_chown_like() {
+    local _meta=''
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _meta=$(stat -L -c '%u:%g' -- "$2" 2>/dev/null) || return 1
+    [[ "$_meta" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    chown "$_meta" -- "$1"
+}
+_abox_chmod_like() {
+    local _mode=''
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _mode=$(stat -L -c '%a' -- "$2" 2>/dev/null) || return 1
+    [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    chmod "$_mode" -- "$1"
+}
+
+# Neon-final sweep (20261211): GNU truncate accepts a relative size
+# (truncate -s -1 drops the last byte); BusyBox truncate rejects it
+# ("invalid number '-1'", verified busybox 1.36.1) and ensure_commands
+# only best-effort installs coreutils, so the .env rewrite paths died
+# on Alpine whenever the source had no trailing newline. Compute the
+# absolute size instead; both forms accept it. $1 = file (non-empty).
+_abox_truncate_last_byte() {
+    local _sz=''
+    _sz=$(stat -c %s -- "${1:-}" 2>/dev/null) || return 1
+    [[ "$_sz" =~ ^[0-9]+$ ]] && (( _sz >= 1 )) || return 1
+    truncate -s $(( _sz - 1 )) -- "$1"
 }
 
 _abox_mktemp_json_ok() {
@@ -2651,7 +2727,7 @@ rows=[]
 with open(manifest, 'r', encoding='utf-8') as f:
     for line in f:
         p=line.rstrip('\n').split('\t')
-        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','xray-latest'} or not p[2].startswith('/') or '\x00' in line:
+        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','shadowsocks','xray-latest','cn-block'} or not p[2].startswith('/') or '\x00' in line:
             raise SystemExit(1)
         rows.append(p)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):

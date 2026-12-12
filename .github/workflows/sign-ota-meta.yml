@@ -1,30 +1,126 @@
+# Sign an OTA meta JSON with the release-2026 Ed25519 key.
+#
+# Protocol abox-ota-meta-v1:
+#   - The meta file is a JSON object carrying "protocol":
+#     "abox-ota-meta-v1" plus the OTA fields (build, epoch, sha256,
+#     url, ...). It must not already carry a non-empty "signature".
+#   - Canonical bytes = the object WITHOUT the "signature" field,
+#     serialized as compact JSON with keys sorted recursively,
+#     UTF-8, no trailing newline (python json.dumps with
+#     sort_keys=True, separators=(",", ":"), ensure_ascii=False).
+#     The protocol field inside the signed bytes is the domain
+#     separator; verifiers must reject any other protocol value.
+#   - "signature" = base64 of the raw 64-byte Ed25519 signature
+#     over the canonical bytes.
+#   - Output artifact ota-meta.signed.json is the same object with
+#     "signature" inserted (sorted keys, 2-space indent). Verifiers
+#     re-canonicalize after removing "signature"; file formatting
+#     is not part of the signed bytes.
+#
+# The dispatch input reaches the shell only through env (never
+# interpolated into run:), and is whitelist-validated as a relative
+# repo path before any use. The signing secret is the same
+# ABOX_SIGNING_PRIVKEY_B64_ENV (base64 of the raw 32-byte seed) the
+# other signing workflows use; key material lives in a mktemp file
+# removed by an EXIT trap on every path.
 name: sign-ota-meta
 on:
   workflow_dispatch:
     inputs:
       meta_path:
-        description: OTA meta JSON path in repo
+        description: OTA meta JSON path in repo (relative, e.g. ota/meta.json)
         required: true
+        type: string
 permissions:
   contents: read
 jobs:
   sign:
     runs-on: ubuntu-latest
     environment: signing
+    timeout-minutes: 10
+    env:
+      META_PATH: ${{ inputs.meta_path }}
+      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
+      # Must match the release-2026 entry in install.sh ABOX_SIGNING_PUBKEYS.
+      ABOX_SIGNING_PUBKEY_B64: 7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=
     steps:
-      - uses: actions/checkout@v4
-      - name: Sign OTA meta (staged enforcement, gray rounds)
-        env:
-          SIGNING_KEY_PEM: ${{ secrets.ABOX_SIGNING_KEY_PEM }}
-        run: |
-          test -n "$SIGNING_KEY_PEM" || { echo "signing secret missing"; exit 1; }
-          printf '%s' "$SIGNING_KEY_PEM" > /tmp/signing.pem
-          chmod 600 /tmp/signing.pem
-          echo "meta: ${{ inputs.meta_path }}"
-          openssl pkeyutl -sign -inkey /tmp/signing.pem -rawin -in "${{ inputs.meta_path }}" -out /tmp/meta.sig
-          base64 -w0 /tmp/meta.sig > meta.sig.b64
-          rm -f /tmp/signing.pem
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
         with:
-          name: ota-meta-signature
-          path: meta.sig.b64
+          persist-credentials: false
+      - name: Sign OTA meta (abox-ota-meta-v1 canonical + signature field)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Whitelist: relative repo path, safe charset, .json, no
+          # traversal/absolute/symlink escape from the workspace.
+          if [[ ! "$META_PATH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*\.json$ ]] \
+             || [[ "$META_PATH" == *".."* ]] || [[ "$META_PATH" == *"//"* ]]; then
+            echo "::error::meta_path is not an allowed relative .json path"
+            exit 1
+          fi
+          [[ -f "$META_PATH" && ! -L "$META_PATH" ]] \
+            || { echo "::error::meta file missing or a symlink"; exit 1; }
+          _real="$(realpath -- "$META_PATH")"
+          case "$_real" in
+            "$GITHUB_WORKSPACE"/*) ;;
+            *) echo "::error::meta path escapes the workspace"; exit 1 ;;
+          esac
+          if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
+            echo "::error::ABOX_SIGNING_PRIVKEY_B64_ENV secret is not set; cannot sign."
+            exit 1
+          fi
+          umask 077
+          _work="$(mktemp -d)"
+          trap 'shred -u "$_work/sign-priv.pem" 2>/dev/null; rm -rf -- "$_work"' EXIT
+          # Canonicalize + validate protocol; refuse pre-signed meta.
+          python3 - "$META_PATH" "$_work/canonical.json" <<'PY_CANON'
+          import json, sys
+          with open(sys.argv[1], 'r', encoding='utf-8') as f:
+              meta = json.load(f)
+          if not isinstance(meta, dict):
+              raise SystemExit('::error::OTA meta is not a JSON object')
+          if meta.get('protocol') != 'abox-ota-meta-v1':
+              raise SystemExit('::error::OTA meta protocol is not abox-ota-meta-v1')
+          if meta.get('signature'):
+              raise SystemExit('::error::OTA meta already carries a signature; refusing to re-sign')
+          meta.pop('signature', None)
+          canon = json.dumps(meta, sort_keys=True, separators=(',', ':'),
+                             ensure_ascii=False).encode('utf-8')
+          with open(sys.argv[2], 'wb') as f:
+              f.write(canon)
+          PY_CANON
+          # Raw 32-byte seed -> Ed25519 PKCS8 PEM (same construction
+          # as sign-core-mirror-metadata.yml).
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' \
+            > "$_work/sign-priv.pem"
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PUBKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' \
+            > "$_work/verify-pub.pem"
+          # The signing key must be the release-2026 key clients trust.
+          _derived="$(openssl pkey -in "$_work/sign-priv.pem" -pubout 2>/dev/null \
+            | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)"
+          [[ "$_derived" == "$ABOX_SIGNING_PUBKEY_B64" ]] \
+            || { echo "::error::signing key does not match release-2026 pubkey"; exit 1; }
+          openssl pkeyutl -sign -inkey "$_work/sign-priv.pem" -rawin \
+            -in "$_work/canonical.json" -out "$_work/meta.sig"
+          [[ "$(wc -c < "$_work/meta.sig")" -eq 64 ]] \
+            || { echo "::error::signature is not 64 raw bytes"; exit 1; }
+          openssl pkeyutl -verify -pubin -inkey "$_work/verify-pub.pem" \
+            -rawin -in "$_work/canonical.json" -sigfile "$_work/meta.sig" \
+            || { echo "::error::self-verify failed"; exit 1; }
+          # Insert the signature field; formatting is not signed.
+          python3 - "$META_PATH" "$_work/meta.sig" ota-meta.signed.json <<'PY_SIGN'
+          import base64, json, sys
+          with open(sys.argv[1], 'r', encoding='utf-8') as f:
+              meta = json.load(f)
+          with open(sys.argv[2], 'rb') as f:
+              meta['signature'] = base64.b64encode(f.read()).decode('ascii')
+          with open(sys.argv[3], 'w', encoding='utf-8') as f:
+              json.dump(meta, f, sort_keys=True, indent=2, ensure_ascii=False)
+              f.write('\n')
+          PY_SIGN
+          echo "Signed $META_PATH -> ota-meta.signed.json (abox-ota-meta-v1)"
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: ota-meta-signed
+          path: ota-meta.signed.json
+          if-no-files-found: error

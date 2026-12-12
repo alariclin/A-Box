@@ -354,8 +354,8 @@ PUBLIC_IP_CACHE_TTL=600
 BACKUP_RETENTION_COUNT=${BACKUP_RETENTION_COUNT:-10}
 LOCK_FALLBACK_DIR='/run/A-Box.lock.d'
 ABOX_LANG='zh'
-ABOX_BUILD='2026-11-10-arbitrated-fix-v193'
-ABOX_BUILD_EPOCH=20261110193
+ABOX_BUILD='2026-12-11-neon-final-fix-v194'
+ABOX_BUILD_EPOCH=20261211194
 WALLOS_DIR='/opt/wallos'
 # P2-03 (hardening, not a confirmed vulnerability): one shared Docker
 # launch-hardening profile for every Wallos container (install,
@@ -5929,12 +5929,12 @@ _TR_MSG['ru:pi_acme_port_advice']='Сначала освободите 80/tcp и
 _TR_MSG['fa:pi_acme_port_advice']='ابتدا 80/tcp را آزاد کنید، یا پیش از استقرار گواهی دامنه HY2 به Cloudflare DNS-01 ACME تغییر دهید.'
 _TR_MSG['zh-tw:pi_acme_port_advice']='請先釋放 80/tcp，或改用 Cloudflare DNS-01 ACME 後再部署 HY2 網域憑證。'
 _TR_MSG['ja:pi_acme_port_advice']='先に 80/tcp を解放するか、Cloudflare DNS-01 ACME に切り替えてから HY2 のドメイン証明書をデプロイしてください。'
-_TR_MSG['zh:tl_body']='日常部署：Xray、sing-box 与 Hysteria 默认跟随最新正式稳定版。显式选择 pinned 策略时，三者的固定目标依次为：%s / %s / %s。'
-_TR_MSG['en:tl_body']='Routine deployment: Xray, sing-box and Hysteria default to the latest official stable release. When the pinned policy is explicitly selected, their fixed targets, in the same order, are: %s / %s / %s.'
-_TR_MSG['ru:tl_body']='При обычном развёртывании Xray, sing-box и Hysteria по умолчанию используют последний официальный стабильный выпуск. При явном выборе политики pinned фиксированные версии в том же порядке: %s / %s / %s.'
-_TR_MSG['fa:tl_body']='در استقرار عادی، Xray، sing-box و Hysteria به‌طور پیش‌فرض آخرین نسخه پایدار رسمی را انتخاب می‌کنند. با انتخاب صریح سیاست pinned، نسخه‌های ثابت به همان ترتیب عبارت‌اند از: %s / %s / %s.'
-_TR_MSG['zh-tw:tl_body']='日常部署：Xray、sing-box 與 Hysteria 預設跟隨最新正式穩定版。明確選擇 pinned 策略時，三者的固定目標依序為：%s / %s / %s。'
-_TR_MSG['ja:tl_body']='通常のデプロイでは、Xray、sing-box、Hysteria は既定で最新の正式安定版を選択します。pinned ポリシーを明示的に選択した場合、固定対象は同じ順で %s / %s / %s です。'
+_TR_MSG['zh:tl_body']='日常部署：Xray、sing-box、Hysteria 与 Shadowsocks 默认跟随最新正式稳定版。显式选择 pinned 策略时，四者的固定目标依次为：%s / %s / %s / %s。'
+_TR_MSG['en:tl_body']='Routine deployment: Xray, sing-box, Hysteria and Shadowsocks default to the latest official stable release. When the pinned policy is explicitly selected, their fixed targets, in the same order, are: %s / %s / %s / %s.'
+_TR_MSG['ru:tl_body']='При обычном развёртывании Xray, sing-box, Hysteria и Shadowsocks по умолчанию используют последний официальный стабильный выпуск. При явном выборе политики pinned фиксированные версии в том же порядке: %s / %s / %s / %s.'
+_TR_MSG['fa:tl_body']='در استقرار عادی، Xray، sing-box، Hysteria و Shadowsocks به‌طور پیش‌فرض آخرین نسخه پایدار رسمی را انتخاب می‌کنند. با انتخاب صریح سیاست pinned، نسخه‌های ثابت به همان ترتیب عبارت‌اند از: %s / %s / %s / %s.'
+_TR_MSG['zh-tw:tl_body']='日常部署：Xray、sing-box、Hysteria 與 Shadowsocks 預設跟隨最新正式穩定版。明確選擇 pinned 策略時，四者的固定目標依序為：%s / %s / %s / %s。'
+_TR_MSG['ja:tl_body']='通常のデプロイでは、Xray、sing-box、Hysteria、Shadowsocks は既定で最新の正式安定版を選択します。pinned ポリシーを明示的に選択した場合、固定対象は同じ順で %s / %s / %s / %s です。'
 _TR_MSG['zh:tl_risk']='这条自选路径可能破坏 Shadowrocket/Mihomo 的兼容性（例如 Xray ML-KEM）。失败会触发已有的核心升级事务回滚。'
 _TR_MSG['en:tl_risk']='This opt-in path may break Shadowrocket/Mihomo (e.g. Xray ML-KEM). Failure triggers the existing core-upgrade transaction rollback.'
 _TR_MSG['ru:tl_risk']='Этот необязательный путь может нарушить совместимость Shadowrocket/Mihomo (например, Xray ML-KEM). При сбое сработает существующий транзакционный откат обновления ядра.'
@@ -15952,7 +15952,7 @@ remove_optional_package() {
     [[ -n "$pkg" ]] || return 1
     case "${release:-}" in
         debian|ubuntu) command -v apt-get >/dev/null 2>&1 && apt-get -y remove "$pkg" >/dev/null 2>&1 ;;
-        centos) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
+        centos|fedora) if command -v dnf >/dev/null 2>&1; then dnf -y remove "$pkg" >/dev/null 2>&1; elif command -v yum >/dev/null 2>&1; then yum -y remove "$pkg" >/dev/null 2>&1; else return 1; fi ;;
         alpine) command -v apk >/dev/null 2>&1 && apk del "$pkg" >/dev/null 2>&1 ;;
         *) return 1 ;;
     esac
@@ -16007,7 +16007,10 @@ _abox_flock_wait() {
         fi
         (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
         _i=$(( _i + 1 ))
-        sleep 0.2
+        # BusyBox sleep without FANCY_SLEEP rejects fractions; fall
+        # back to 1s and charge the extra 0.8s to the retry budget
+        # (5 ticks = 1s) so the total wait stays ~$_wait seconds.
+        sleep 0.2 2>/dev/null || { sleep 1; _i=$(( _i + 4 )); }
     done
 }
 
@@ -16031,6 +16034,79 @@ _abox_flock_wait_run() {
 _abox_mv_t_ok() {
     command -v mv >/dev/null 2>&1 || return 1
     mv --help 2>&1 | grep -q -- '-T'
+}
+
+# Neon-final (20261211): ensure_commands only BEST-EFFORT installs
+# coreutils when the mv -T probe fails (install failure is swallowed),
+# so BusyBox mv can still be the mv at runtime and every `mv -T` site
+# would die with "invalid option" on Alpine. _abox_mv_replace is the
+# portable exact-destination rename: GNU mv -T when probed present;
+# otherwise refuse a directory (or symlink-to-directory) destination
+# up front -- plain mv would move the source INTO it and still return
+# 0 -- then mv -f and verify the source is gone and the destination
+# was not swallowed. A symlink-to-file destination is replaced as a
+# link (rename semantics, e.g. /etc/localtime). Residual: a directory
+# swapped in between the check and the mv is caught by the post-check
+# (real directory), a symlink-to-directory swapped in that window is
+# not; that window is the same one the plain-mv idiom elsewhere in
+# this script already accepts. Directory source onto an existing
+# empty directory is refused on the BusyBox path (fail closed; every
+# caller stages onto a nonexistent destination).
+_abox_mv_replace() {
+    local _src="${1:-}" _dst="${2:-}" _src_dir=0
+    [[ -n "$_src" && -n "$_dst" ]] || return 1
+    if [[ -z "${_ABOX_MV_T_OK:-}" ]]; then
+        if _abox_mv_t_ok; then _ABOX_MV_T_OK=1; else _ABOX_MV_T_OK=0; fi
+    fi
+    if [[ "$_ABOX_MV_T_OK" == 1 ]]; then
+        mv -f -T -- "$_src" "$_dst"
+        return $?
+    fi
+    [[ -d "$_src" && ! -L "$_src" ]] && _src_dir=1
+    [[ ! -d "$_dst" ]] || return 1
+    mv -f -- "$_src" "$_dst" || return 1
+    [[ ! -e "$_src" && ! -L "$_src" ]] || return 1
+    [[ -e "$_dst" || -L "$_dst" ]] || return 1
+    if (( _src_dir == 1 )); then
+        [[ -d "$_dst" && ! -L "$_dst" ]]
+    else
+        [[ -L "$_dst" || ! -d "$_dst" ]]
+    fi
+}
+
+# Neon-final (20261211): BusyBox chown/chmod have no --reference.
+# Copy owner/mode via stat -c (already used throughout this script;
+# BusyBox stat supports -c) + numeric chown/chmod. $1=target $2=ref.
+# stat -L dereferences the reference like --reference does; without
+# -L a symlink ref reports the link itself (mode 777, link owner),
+# which would widen the target to 777. A symlink TARGET is refused:
+# chown/chmod would follow it and rewrite the victim's owner/mode.
+_abox_chown_like() {
+    local _meta=''
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _meta=$(stat -L -c '%u:%g' -- "$2" 2>/dev/null) || return 1
+    [[ "$_meta" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    chown "$_meta" -- "$1"
+}
+_abox_chmod_like() {
+    local _mode=''
+    [[ -n "${1:-}" && -n "${2:-}" && ! -L "$1" ]] || return 1
+    _mode=$(stat -L -c '%a' -- "$2" 2>/dev/null) || return 1
+    [[ "$_mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    chmod "$_mode" -- "$1"
+}
+
+# Neon-final sweep (20261211): GNU truncate accepts a relative size
+# (truncate -s -1 drops the last byte); BusyBox truncate rejects it
+# ("invalid number '-1'", verified busybox 1.36.1) and ensure_commands
+# only best-effort installs coreutils, so the .env rewrite paths died
+# on Alpine whenever the source had no trailing newline. Compute the
+# absolute size instead; both forms accept it. $1 = file (non-empty).
+_abox_truncate_last_byte() {
+    local _sz=''
+    _sz=$(stat -c %s -- "${1:-}" 2>/dev/null) || return 1
+    [[ "$_sz" =~ ^[0-9]+$ ]] && (( _sz >= 1 )) || return 1
+    truncate -s $(( _sz - 1 )) -- "$1"
 }
 
 _abox_mktemp_json_ok() {
@@ -16717,7 +16793,7 @@ rows=[]
 with open(manifest, 'r', encoding='utf-8') as f:
     for line in f:
         p=line.rstrip('\n').split('\t')
-        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','xray-latest'} or not p[2].startswith('/') or '\x00' in line:
+        if len(p)!=4 or p[0] not in {'F','D'} or p[1] not in {'xray','sing-box','hysteria','shadowsocks','xray-latest','cn-block'} or not p[2].startswith('/') or '\x00' in line:
             raise SystemExit(1)
         rows.append(p)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
@@ -18152,7 +18228,7 @@ users_registries_remove_core() {
     local _dir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _f='' _prefix _prefixes=''
     case "$1" in
         hysteria) _prefixes='hy2 hysteria' ;;
-        xray|sing-box) _prefixes="$1" ;;
+        xray|sing-box|shadowsocks|xray-latest) _prefixes="$1" ;;
         *) return 0 ;;
     esac
     # R8-F04-2: refuse a symlinked registry dir before the glob can
@@ -18810,6 +18886,8 @@ core_family_binary_of() {
         xray) printf '%s\n' /usr/local/bin/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver ;;
+        xray-latest) printf '%s\n' /usr/local/bin/xray-latest ;;
         *) return 1 ;;
     esac
 }
@@ -18822,6 +18900,8 @@ core_family_residue_paths() {
         xray) printf '%s\n' /usr/local/bin/xray /usr/local/etc/xray ;;
         sing-box) printf '%s\n' /usr/local/bin/sing-box /etc/sing-box ;;
         hysteria) printf '%s\n' /usr/local/bin/hysteria /etc/hysteria ;;
+        shadowsocks) printf '%s\n' /usr/local/bin/ssserver /etc/shadowsocks ;;
+        xray-latest) printf '%s\n' /usr/local/bin/xray-latest /etc/ddr/xray-latest ;;
         *) return 1 ;;
     esac
 }
@@ -19611,6 +19691,7 @@ remove_all_owned_core_families() {
     else
         failed=1
     fi
+    remove_owned_core_family shadowsocks "$force_heal" || failed=1
     remove_owned_core_family xray-latest "$force_heal" || failed=1
     (( failed == 0 ))
 }
@@ -20390,7 +20471,7 @@ shortcut_build_wrapper() {
     local _tmp="$1" _target
     _target=$(printf '%q' "${ABOX_DIR:-/etc/ddr}/A-Box.sh")
     cat > "$_tmp" <<EOS || return 1
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 if [[ \$EUID -eq 0 ]]; then
     exec bash $_target "\$@"
@@ -21472,7 +21553,7 @@ build_status_str() {
         fi
         case "$state" in
             1)
-                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
+                case "$srv" in xray) status_str+="${GREEN}Xray${NC} ";; sing-box) status_str+="${CYAN}Sing-Box${NC} ";; hysteria) status_str+="${GREEN}Hy2${NC} ";; shadowsocks) status_str+="${GREEN}Shadowsocks${NC} ";; xray-latest) status_str+="${GREEN}xray-latest${NC} ";; esac
                 ;;
             0) ;;
             *) unknown=1 ;;
@@ -21779,6 +21860,19 @@ print_port_occupancy() { # read-only: port -> protocol/owner map
                 port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
                 [[ -n "$port" ]] || continue
                 msg "  ${port} -> ${proto} [${tag}] (xray)"
+                case "$_transport" in tcp+udp) known+=" tcp:$port udp:$port" ;; *) known+=" $_transport:$port" ;; esac
+                any=1
+            done
+        fi
+        cfg='/etc/shadowsocks/config.json'
+        if [[ -f "$cfg" ]]; then
+            local -a _rows3=()
+            mapfile -t _rows3 < <(_port_occupancy_config_rows "$cfg" 'select(.server_port != null) | [(.server_port|tostring), "shadowsocks", "ss", (if .mode == "tcp_only" then "tcp" elif .mode == "udp_only" then "udp" else "tcp+udp" end)] | @tsv')
+            local _row='' _rest=''
+            for _row in "${_rows3[@]}"; do
+                port="${_row%%$'\t'*}"; _rest="${_row#*$'\t'}"; proto="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"; tag="${_rest%%$'\t'*}"; _transport="${_rest#*$'\t'}"
+                [[ -n "$port" ]] || continue
+                msg "  ${port} -> ${proto} [${tag}] (shadowsocks)"
                 case "$_transport" in tcp+udp) known+=" tcp:$port udp:$port" ;; *) known+=" $_transport:$port" ;; esac
                 any=1
             done
@@ -22411,7 +22505,7 @@ standalone_preserve_restore() { # $1 = core, $2 = config path; never dies
         # already accepted, so a validation failure or a kill needs no
         # rollback at all (the live config was never touched).
         case "$1" in
-            xray) /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
+            xray) XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -config "$merged" >/dev/null 2>&1 || continue ;;
             sing-box) /usr/local/bin/sing-box check -c "$merged" >/dev/null 2>&1 || continue ;;
             *) : ;;
         esac
@@ -22845,12 +22939,19 @@ write_abox_firewall_restore_script() {
     fi
     tmp=$(mktemp "$ABOX_DIR/.firewall_restore.XXXXXX") || return 1
     cat > "$tmp" <<'EOF_ABOX_FW_RESTORE'
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
 set -o pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# Neon-final sweep (20261211): OpenRC mirror of the systemd
+# Requires=A-Box-firewall.service drop-in. Core OpenRC units gate
+# start_pre on this marker; clear any stale marker up front so a
+# failed restore can never leave a previous success standing, and
+# write it only on the single success exit below. /run is tmpfs, so
+# the marker is per-boot by construction.
+rm -f -- /run/A-Box-firewall.ok 2>/dev/null || true
 # Neon3: _abox_flock_wait/_run duplicated from src/03 -- this
 # generated script must be self-contained (cross-boundary gate).
 # Neon3 (20261211): BusyBox flock has no -w/--timeout, and
@@ -22877,7 +22978,9 @@ _abox_flock_wait() {
         fi
         (( _i >= _max )) && { [[ -n "$_err" ]] && printf '%s\n' "$_err" >&2; return 1; }
         _i=$(( _i + 1 ))
-        sleep 0.2
+        # BusyBox sleep without FANCY_SLEEP rejects fractions; fall
+        # back to 1s and charge the extra 0.8s to the retry budget.
+        sleep 0.2 2>/dev/null || { sleep 1; _i=$(( _i + 4 )); }
     done
 }
 
@@ -24742,6 +24845,10 @@ if command -v ip6tables >/dev/null 2>&1; then
         exit 1
     fi
 fi
+(umask 077; : > /run/A-Box-firewall.ok) 2>/dev/null || {
+    echo 'A-Box firewall restore: rules restored but success marker could not be written.' >&2
+    exit 1
+}
 exit 0
 EOF_ABOX_FW_RESTORE
     [[ $? -eq 0 ]] || { rm -f "$tmp"; return 1; }
@@ -24762,9 +24869,10 @@ EOF_ABOX_FW_RESTORE
 # regular file carrying the A-Box marker (the same ownership rule as
 # service_is_abox_managed, re-checked here against the given unit dir
 # so the helpers stay testable without a live systemd). The helpers take
-# an optional unit-dir argument ($1, default /etc/systemd/system); the
-# OpenRC side has no drop-in mechanism and is unchanged (residual gap,
-# see the arb-a final report).
+# an optional unit-dir argument ($1, default /etc/systemd/system). The
+# OpenRC side has no drop-in mechanism; its mirror is the start_pre
+# marker gate in each core unit (/run/A-Box-firewall.ok, written by
+# firewall_restore.sh on success; Neon-final sweep 20261211).
 __abox_fw_dropin_cores() {
     printf '%s\n' xray sing-box hysteria shadowsocks xray-latest
 }
@@ -25161,7 +25269,7 @@ install_abox_firewall_persistence_service() {
 [Unit]
 Description=A-Box isolated firewall rule restore
 After=network-pre.target iptables.service ip6tables.service nftables.service ufw.service firewalld.service
-Before=xray.service sing-box.service hysteria.service xray-latest.service
+Before=xray.service sing-box.service hysteria.service shadowsocks.service xray-latest.service
 
 [Service]
 Type=oneshot
@@ -25209,6 +25317,11 @@ EOF_ABOX_FW_OPENRC
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
             return 1
         fi
+        # The caller just applied and saved the live rules, so the
+        # per-boot success marker is valid for this boot; without it
+        # the core start_pre gate would block every core restart
+        # until the next reboot's restore run.
+        (umask 077; : > /run/A-Box-firewall.ok) 2>/dev/null || true
         if ! chmod 755 /etc/init.d/A-Box-firewall || ! rc-update add A-Box-firewall default >/dev/null 2>&1; then
             __abox_firewall_persistence_rollback "$old_restore" "$tx_dir" "$old_unit" "$old_unit_path" "$old_unit_enabled" || rollback_rc=1
             if (( rollback_rc == 0 )); then rm -rf -- "$tx_dir"; else printf '%s\n' "A-Box firewall persistence rollback FAILED; recovery backup preserved at $tx_dir (restore firewall_restore.sh and the A-Box-firewall unit from it manually)" >&2; fi
@@ -31385,7 +31498,7 @@ core_fetch_upstream_release_asset() {
                 msg "${YELLOW}[!] $(tprintf core_fetch_upstream_release_asset_dest_is_dir "${dest_file}")${NC}" >&2
                 return 1
             fi
-            mv -fT -- "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
+            _abox_mv_replace "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
 
             # Best-effort post-commit check before updating resolved state.
             # This does not prevent a later concurrent replacement.
@@ -31952,7 +32065,7 @@ fetch_geo_data() {
     # plain mv would silently move the validated file INTO it and report
     # success while the expected file path never materializes.
     [[ ! -L "$out" && ! -d "$out" ]] || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
-    mv -fT -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
+    _abox_mv_replace "$tmp_out" "$out" || { rm -f -- "$tmp_out"; (( out_created == 1 )) && rm -f -- "$out"; die "$(tprintf gd_commit "$file_name")"; }
     # Post-commit verification: even a final-microsecond swap must not
     # pass silently. If $out is now a directory, the file landed inside
     # it; remove the misplaced file and fail loudly.
@@ -32406,14 +32519,14 @@ update_traffic_state_atomically() {
     _abox_sync_file "$_env_backup" || { rm -f "$tmp" "$_env_backup"; return 1; }
     # M3-B2 (P1-25): -T -- a directory swapped in for $ABOX_ENV
     # between the check and the publish must fail, not swallow $tmp.
-    mv -fT "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
+    _abox_mv_replace "$tmp" "$ABOX_ENV" || { rm -f "$tmp" "$_env_backup"; return 1; }
     if ! _abox_sync_file "$ABOX_DIR"; then
         # The new .env is visible but its durability is unproven:
         # restore the snapshot so a reported failure means
         # "unchanged". A failed restore keeps the backup file for a
         # manual recovery and warns that the new configuration is
         # visible but its durability is unknown.
-        if mv -fT "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
+        if _abox_mv_replace "$_env_backup" "$ABOX_ENV" 2>/dev/null; then
             _abox_sync_file "$ABOX_DIR" 2>/dev/null || true
             return 1
         fi
@@ -32466,7 +32579,11 @@ _abox_sync_file() {
     # and be misjudged as an IO failure.
     err=$(LC_ALL=C sync -f "$target" 2>&1) || {
         case "$err" in
-            *'invalid option'*|*'unrecognized option'*|*'illegal option'*) return 0 ;;
+            *'invalid option'*|*'unrecognized option'*|*'illegal option'*|*'unknown option'*)
+                # BusyBox sync has no -f: fall back to a plain sync
+                # (whole-filesystem, a superset of the per-file one)
+                # instead of reporting durability we never asked for.
+                sync ;;
             *) return 1 ;;
         esac
     }
@@ -32838,7 +32955,7 @@ env_set_value() {
         # R-N14 (20261201): the old `&& truncate ... || true` masked a
         # truncate failure the same way. Fail instead of publishing a
         # temp file whose trailing-newline state is wrong.
-        if (( _nonl == 1 )); then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+        if (( _nonl == 1 )); then _abox_truncate_last_byte "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
         chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
         mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     else
@@ -34883,7 +35000,7 @@ setup_health_monitor() {
     msg "${YELLOW}[*] $(tr_msg setup_health_monitor_injecting_probe)${NC}"
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg hm_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/socket_probe.sh" 700 <<'EOF_PROBE' || die "$(tr_msg setup_health_monitor_probe_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -35839,7 +35956,7 @@ setup_geo_cron() {
     fi
     install -d -m 711 "$ABOX_DIR" || die "$(tr_msg gc_dir)"
     write_file_atomically_from_stdin "$ABOX_DIR/geo_update.sh" 700 <<'EOF_GEO' || die "$(tr_msg setup_geo_cron_script_write_failed)"
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -35963,10 +36080,29 @@ acquire_abox_runtime_guard() {
 # sessions via the 15s relock wait. Acquired just before txn_stage instead.
 is_systemd() { [[ "${INIT_SYS_EXPECTED:-${INIT_SYS:-}}" == systemd ]]; }
 xray_owned() { local u; if is_systemd; then u=/etc/systemd/system/xray.service; else u=/etc/init.d/xray; fi; [[ -f "$u" && ! -L "$u" ]] && grep -Fxq '# Managed by A-Box' "$u"; }
+# Neon-final (20261211): geo data also feeds the CN blacklist on
+# sing-box/Hysteria/SS, and setup_geo_cron keeps this cron installed
+# while that policy is on even without an Xray stack -- but the
+# xray_owned/desired/active gates below exited 0 forever on such a
+# host, so the .dat pair (and every derived artifact) never updated.
+# Mirror of cn_block_enabled in src/15 (policy file next to this
+# script, same as DESIRED/PAIR_STATE above).
+cn_block_enabled() { local _f="$SCRIPT_DIR/.cn-block-policy.json"; [[ -f "$_f" && ! -L "$_f" ]] || return 1; jq -e '.version == 1 and .cn_block == true' "$_f" >/dev/null 2>&1; }
+geo_xray_running() { xray_owned || return 1; if is_systemd; then systemctl is-active --quiet xray; else rc-service xray status >/dev/null 2>&1; fi; }
 update_geo_ownership() {
-    python3 -I - "$ABOX_CORE_OWNERSHIP" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
+    # Two-segment split: the geo-data segment above does not depend
+    # on Xray; only the restart segment is Xray-only. Ownership
+    # follows the consumer: with no owned Xray the .dat pair belongs
+    # to cn-block, so removing the Xray family can never delete the
+    # data the blacklist on other cores still reads (and vice versa
+    # the row migrates back to xray when Xray is owned again).
+    local _geo_fam='cn-block'
+    xray_owned && _geo_fam='xray'
+    python3 -I - "$ABOX_CORE_OWNERSHIP" "$_geo_fam" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat <<'PY_GEO_OWNER'
 import hashlib, os, stat, sys, tempfile
-manifest, *targets = sys.argv[1:]
+manifest, family, *targets = sys.argv[1:]
+if family not in {'xray', 'cn-block'}:
+    raise SystemExit(1)
 try:
     st = os.lstat(manifest)
 except FileNotFoundError:
@@ -35994,17 +36130,21 @@ for target in targets:
     with open(target, 'rb') as f:
         for chunk in iter(lambda: f.read(1024*1024), b''):
             h.update(chunk)
-    matches = [r for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] == target]
-    if len(matches) > 1:
-        raise SystemExit(1)
+    matches = [r for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] == target]
     if not matches:
         # H-22 (Carbon R3): a host installed by an older minimal flow
         # has the geo files but no manifest rows for them; add the
         # missing row instead of failing (the old len != 1 check
         # failed legacy hosts).
-        rows.append(['F', 'xray', target, h.hexdigest()])
+        rows.append(['F', family, target, h.hexdigest()])
     else:
+        # Migrate the row to the current consumer family and collapse
+        # any duplicate-family row for the same target (recording the
+        # xray family while cn-block rows existed could create one).
+        matches[0][1] = family
         matches[0][3] = h.hexdigest()
+        for _extra in matches[1:]:
+            rows.remove(_extra)
 # R26b-M2: cap the published OUTPUT, not just the input. Adding the
 # missing geo rows can push a near-limit manifest over 4 MiB, and the
 # published file would then be refused by this helper's own input
@@ -36069,9 +36209,9 @@ def _load(path, required):
     return rows, raws, True
 snap_rows, _, _ = _load(snap, mode == 'snapshot') if mode == 'snapshot' else ([], [], False)
 cur_rows, cur_raws, cur_exists = _load(manifest, False)
-geo = [r for r in snap_rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets]
+geo = [r for r in snap_rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets]
 kept_raws = [raw for row, raw in zip(cur_rows, cur_raws)
-             if not (row[0] == 'F' and row[1] == 'xray' and row[2] in targets)]
+             if not (row[0] == 'F' and row[1] in {'xray', 'cn-block'} and row[2] in targets)]
 if not geo and not kept_raws:
     if not cur_exists:
         raise SystemExit(0)
@@ -36127,7 +36267,7 @@ with open(manifest, 'r', encoding='utf-8') as f:
         rows.append(parts)
 if len({(r[0],r[1],r[2]) for r in rows}) != len(rows):
     raise SystemExit(1)
-kept = [r for r in rows if not (r[0] == 'F' and r[1] == 'xray' and r[2] in targets)]
+kept = [r for r in rows if not (r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets)]
 if len(kept) == len(rows):
     raise SystemExit(0)
 dirname = os.path.dirname(manifest) or '.'
@@ -36210,7 +36350,7 @@ def _geo_rows(path, required):
             rows.append(parts)
     if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
         raise SystemExit(2)
-    return [tuple(r) for r in rows if r[0] == 'F' and r[1] == 'xray' and r[2] in targets], True
+    return [tuple(r) for r in rows if r[0] == 'F' and r[1] in {'xray', 'cn-block'} and r[2] in targets], True
 def _decide():
     if had == '1':
         snap_rows, _ = _geo_rows(snap, True)
@@ -36373,8 +36513,125 @@ fetch_one() {
     [[ "$size" =~ ^[0-9]+$ && "$size" -gt 500000 ]] || return 1
     ! head -c 256 "$out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
 }
+
+# Signed-mirror fallback: when the upstream API/asset leg fails, pull
+# from the A-Box geo-mirror Release and verify BEFORE anything lands
+# in GEO_DIR -- detached Ed25519 signature over SHA256SUMS first,
+# then the signed manifest hash + freshness, then the asset hash.
+# Same trust model as fetch_geo_data in the main script; the pubkey
+# below must stay in sync with ABOX_SIGNING_PUBKEYS there (this
+# generated script never sources install.sh and never fetches a key
+# from the Release it verifies). Any verification failure refuses
+# the mirror file; the live .dat pair is untouched.
+GEO_MIRROR_BASE_DEFAULT='https://github.com/alariclin/A-Box/releases/download/geo-mirror'
+GEO_SIGNING_PUBKEYS=(
+    'release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
+)
+GEO_SIGNING_MIN_TIMESTAMP_UTC='20261015225900'
+geo_verify_ed25519() { # $1=file $2=sigfile(base64 raw sig)
+    local _file="$1" _sig="$2" _dir _entry _pub _pem _bin
+    [[ -f "$_file" && -f "$_sig" && ! -L "$_file" && ! -L "$_sig" ]] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    command -v base64 >/dev/null 2>&1 || return 1
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-ed25519.XXXXXX) || return 1
+    _pem="$_dir/pub.pem"; _bin="$_dir/sig.bin"
+    if ! base64 -d "$_sig" > "$_bin" 2>/dev/null || [[ $(wc -c < "$_bin") -ne 64 ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    for _entry in "${GEO_SIGNING_PUBKEYS[@]}"; do
+        _pub="${_entry#*:}"
+        [[ -n "$_pub" && "$_pub" != "$_entry" ]] || continue
+        python3 -I -c "
+import base64, sys
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+except Exception:
+    sys.exit(1)
+if len(raw) != 32:
+    sys.exit(1)
+der = bytes.fromhex('302a300506032b6570032100') + raw
+pem = '-----BEGIN PUBLIC KEY-----' + chr(10) + base64.encodebytes(der).decode().strip() + chr(10) + '-----END PUBLIC KEY-----' + chr(10)
+open(sys.argv[2], 'w').write(pem)
+" "$_pub" "$_pem" 2>/dev/null || continue
+        if openssl pkeyutl -verify -pubin -inkey "$_pem" -rawin -in "$_file" -sigfile "$_bin" >/dev/null 2>&1; then
+            rm -rf -- "$_dir"; return 0
+        fi
+    done
+    rm -rf -- "$_dir"; return 1
+}
+fetch_mirror_one() { # $1=asset $2=out(tmp, pre-install)
+    local _asset="$1" _out="$2" _base _dir _sums _sig _manifest
+    local _expected='' _expected_manifest='' _actual='' _retrieved='' _repo='' _line _size
+    case "$_asset" in geoip.dat|geosite.dat) ;; *) return 1 ;; esac
+    _base="${ABOX_GEO_MIRROR_BASE:-$GEO_MIRROR_BASE_DEFAULT}"
+    case "$_base" in https://*) ;; *) return 1 ;; esac
+    _dir=$(umask 077; mktemp -d /tmp/A-Box-geo-mirror.XXXXXX) || return 1
+    _sums="$_dir/SHA256SUMS"; _sig="$_dir/SHA256SUMS.sig"; _manifest="$_dir/geo-manifest.txt"
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS" -o "$_sums" 2>/dev/null \
+       || ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/SHA256SUMS.sig" -o "$_sig" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    # Verify the signature before trusting any hash inside SHA256SUMS.
+    if ! geo_verify_ed25519 "$_sums" "$_sig"; then
+        echo "geo_update: geo-mirror SHA256SUMS signature verification failed; refusing mirror $_asset" >&2
+        rm -rf -- "$_dir"; return 1
+    fi
+    if [[ "$(awk -v f="$_asset" '$2==f || $2==("*" f) {n++} END {print n+0}' "$_sums")" != '1' ]] \
+       || [[ "$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {n++} END {print n+0}' "$_sums")" != '1' ]]; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _expected=$(awk -v f="$_asset" '$2==f || $2==("*" f) {print $1; exit}' "$_sums")
+    _expected_manifest=$(awk '$2=="geo-manifest.txt" || $2=="*geo-manifest.txt" {print $1; exit}' "$_sums")
+    [[ "$_expected" =~ ^[A-Fa-f0-9]{64}$ && "$_expected_manifest" =~ ^[A-Fa-f0-9]{64}$ ]] \
+        || { rm -rf -- "$_dir"; return 1; }
+    if ! curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/geo-manifest.txt" -o "$_manifest" 2>/dev/null; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    _actual=$(sha256sum < "$_manifest" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected_manifest,,}" ]] || { rm -rf -- "$_dir"; return 1; }
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        case "$_line" in
+            upstream_repo=*) _repo="${_line#upstream_repo=}" ;;
+            retrieved_at_utc=*) _retrieved="${_line#retrieved_at_utc=}" ;;
+        esac
+    done < "$_manifest"
+    [[ "$_repo" == 'Loyalsoldier/v2ray-rules-dat' ]] || { rm -rf -- "$_dir"; return 1; }
+    # Freshness + anti-replay floor on the signed retrieval instant:
+    # a dead mirror CI must never silently serve ancient routing data.
+    python3 -I - "$_retrieved" "$GEO_SIGNING_MIN_TIMESTAMP_UTC" <<'PY_GEO_MIRROR_AGE' || { rm -rf -- "$_dir"; return 1; }
+import datetime, sys
+try:
+    ts = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    floor = datetime.datetime.strptime(sys.argv[2], "%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
+    age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+except Exception:
+    sys.exit(1)
+sys.exit(0 if ts >= floor and -86400 <= age <= 30 * 86400 else 1)
+PY_GEO_MIRROR_AGE
+    if ! abox_run_wait "$(geo_download_label)" curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 90 "${_base%/}/$_asset" -o "$_out"; then
+        rm -rf -- "$_dir"; return 1
+    fi
+    rm -rf -- "$_dir"
+    _actual=$(sha256sum < "$_out" 2>/dev/null | awk '{print $1}')
+    [[ "${_actual,,}" == "${_expected,,}" ]] || return 1
+    _size=$(wc -c < "$_out" 2>/dev/null | tr -d ' ')
+    [[ "$_size" =~ ^[0-9]+$ && "$_size" -gt 500000 ]] || return 1
+    ! head -c 256 "$_out" 2>/dev/null | grep -Eiq '<(html|!doctype)'
+}
+fetch_mirror_pair() { # $1=tmpdir; both files, one signed generation
+    local _attempt
+    for _attempt in 1 2 3; do
+        if fetch_mirror_one geoip.dat "$1/geoip.dat" \
+           && fetch_mirror_one geosite.dat "$1/geosite.dat"; then
+            return 0
+        fi
+        (( _attempt < 3 )) && sleep 5
+    done
+    return 1
+}
 [[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+xray_owned || cn_block_enabled || exit 0
 # Recover if the previous process died between GeoDB renames or during restart.
 if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     [[ -d "$GEO_TXN" && ! -L "$GEO_TXN" && "$(stat -c %u:%g "$GEO_TXN" 2>/dev/null)" == 0:0 ]] || exit 1
@@ -36417,7 +36674,7 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     esac
     # A restart here only flushes data the interrupted run may have loaded
     # into memory; it must never revive a service meant to stay down.
-    if [[ "$desired" == RUNNING ]]; then
+    if [[ "$desired" == RUNNING ]] && xray_owned; then
         if is_systemd; then
             systemctl restart xray >/dev/null 2>&1 || { exec 10>&-; exit 1; }
         else
@@ -36432,44 +36689,15 @@ if [[ -e "$GEO_TXN" || -L "$GEO_TXN" ]]; then
     exec 10>&-
 fi
 desired=RUNNING
-if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
-    # S23: a pair file that exists but fails safety checks is an error:
-    # exit here, never fall through to legacy/default RUNNING.
-    [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || exit 0
-    [[ "$(stat -c %u:%g "$PAIR_STATE" 2>/dev/null)" == 0:0 ]] || exit 0
-    mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || exit 0
-    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
-    IFS= read -r _pair < "$PAIR_STATE" || exit 0
-    [[ "$_pair" == *'|'* ]] || exit 0
-    desired=${_pair%%|*}
-    _pair_period=${_pair#*|}
-    if [[ -n "$_pair_period" && ! "$_pair_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then exit 0; fi
-    case "$desired" in RUNNING|TRAFFIC_BLOCKED|MANUAL_STOPPED|MAINTENANCE) ;; *) exit 0 ;; esac
-elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
-    [[ -r "$DESIRED" && -f "$DESIRED" && ! -L "$DESIRED" ]] || exit 0
-    [[ "$(stat -c %u:%g "$DESIRED" 2>/dev/null)" == 0:0 ]] || exit 0
-    mode=$(stat -c %a "$DESIRED" 2>/dev/null) || exit 0
-    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
-    IFS= read -r desired < "$DESIRED" || exit 0
-fi
-[[ "$desired" == RUNNING ]] || exit 0
-if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
-tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
-trap 'rm -rf -- "$tmpdir"' EXIT
-release_file="$tmpdir/release.json"
-api="https://api.github.com/repos/${GEO_REPO}/releases/latest"
-curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" || exit 1
-GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) || exit 1
-fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" || exit 1
-fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file" || exit 1
-# A-07: Acquire the shared runtime lock ONLY for the file-modification phase
-# (txn_stage creation, geo file replacement, xray restart, ownership update).
-# Downloads above ran under geo-update.lock only.
-acquire_abox_runtime_guard
-# A-07-FIX: Revalidate state AFTER downloads (admin may have uninstalled/stopped
-# Xray during the download window). If state changed, exit safely without writing.
-[[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
-xray_owned || exit 0
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
 desired=RUNNING
 if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
     # S23: a pair file that exists but fails safety checks is an error:
@@ -36493,6 +36721,72 @@ elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
 fi
 [[ "$desired" == RUNNING ]] || exit 0
 if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
+tmpdir=$(umask 077; mktemp -d /tmp/A-Box-geo.XXXXXX) || exit 1
+trap 'rm -rf -- "$tmpdir"' EXIT
+release_file="$tmpdir/release.json"
+api="https://api.github.com/repos/${GEO_REPO}/releases/latest"
+# Upstream leg first (GitHub API asset digest verified in fetch_one,
+# before the install transaction below). On any upstream failure,
+# fall back to the signed geo-mirror: signature, manifest freshness
+# and asset hashes are all verified in fetch_mirror_one before the
+# pair is allowed anywhere near GEO_DIR. Both legs failing exits
+# with the live pair untouched.
+_geo_fetch_ok=0
+if curl -fLsS --proto =https --proto-redir =https --connect-timeout 10 -m 60 -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' "$api" -o "$release_file" \
+   && GEO_RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(type=="string" and test("^[A-Za-z0-9._-]+$"))' "$release_file" 2>/dev/null) \
+   && fetch_one geoip.dat "$tmpdir/geoip.dat" "$release_file" \
+   && fetch_one geosite.dat "$tmpdir/geosite.dat" "$release_file"; then
+    _geo_fetch_ok=1
+fi
+if (( _geo_fetch_ok == 0 )); then
+    echo "geo_update: upstream geo fetch failed; trying signed geo-mirror" >&2
+    fetch_mirror_pair "$tmpdir" || exit 1
+fi
+# A-07: Acquire the shared runtime lock ONLY for the file-modification phase
+# (txn_stage creation, geo file replacement, xray restart, ownership update).
+# Downloads above ran under geo-update.lock only.
+acquire_abox_runtime_guard
+# A-07-FIX: Revalidate state AFTER downloads (admin may have uninstalled/stopped
+# Xray during the download window). If state changed, exit safely without writing.
+[[ -d "$GEO_DIR" && ! -L "$GEO_DIR" ]] || exit 0
+xray_owned || cn_block_enabled || exit 0
+desired=RUNNING
+_geo_restart_xray=0
+if cn_block_enabled; then
+    # CN blacklist on non-Xray cores consumes geo too: the Xray
+    # desired/active gates must not block the update. Restart Xray
+    # after the swap only if it is actually running now (the
+    # --cn-block-refresh below also restarts running cores); a
+    # stopped Xray stays stopped.
+    geo_xray_running && _geo_restart_xray=1
+else
+desired=RUNNING
+if [[ -e "$PAIR_STATE" || -L "$PAIR_STATE" ]]; then
+    # S23: a pair file that exists but fails safety checks is an error:
+    # exit here, never fall through to legacy/default RUNNING.
+    [[ -r "$PAIR_STATE" && -f "$PAIR_STATE" && ! -L "$PAIR_STATE" ]] || exit 0
+    [[ "$(stat -c %u:%g "$PAIR_STATE" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$PAIR_STATE" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r _pair < "$PAIR_STATE" || exit 0
+    [[ "$_pair" == *'|'* ]] || exit 0
+    desired=${_pair%%|*}
+    _pair_period=${_pair#*|}
+    if [[ -n "$_pair_period" && ! "$_pair_period" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then exit 0; fi
+    case "$desired" in RUNNING|TRAFFIC_BLOCKED|MANUAL_STOPPED|MAINTENANCE) ;; *) exit 0 ;; esac
+elif [[ -e "$DESIRED" || -L "$DESIRED" ]]; then
+    [[ -r "$DESIRED" && -f "$DESIRED" && ! -L "$DESIRED" ]] || exit 0
+    [[ "$(stat -c %u:%g "$DESIRED" 2>/dev/null)" == 0:0 ]] || exit 0
+    mode=$(stat -c %a "$DESIRED" 2>/dev/null) || exit 0
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#077) == 0 )) || exit 0
+    IFS= read -r desired < "$DESIRED" || exit 0
+fi
+[[ "$desired" == RUNNING ]] || exit 0
+if is_systemd; then systemctl is-active --quiet xray || exit 0; else rc-service xray status >/dev/null 2>&1 || exit 0; fi
+_geo_restart_xray=1
+fi
 txn_stage=$(umask 077; mktemp -d "$GEO_DIR/.A-Box-geo-txn-new.XXXXXX") || exit 1
 chmod 700 "$txn_stage" || { rm -rf -- "$txn_stage"; exit 1; }
 if [[ -L "$GEO_DIR/geoip.dat" ]]; then
@@ -36608,30 +36902,25 @@ mv -f "$stage_ip" "$GEO_DIR/geoip.dat" || { rm -f "$stage_ip" "$stage_site"; res
 [[ ! -e "$GEO_DIR/geosite.dat" || -f "$GEO_DIR/geosite.dat" ]] || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 mv -f "$stage_site" "$GEO_DIR/geosite.dat" || { rm -f "$stage_site"; restore_geo_transaction || true; exit 1; }
 restart_ok=0
-# Fusion: without an Xray unit (CN blacklist on other cores only) there is
-# nothing to restart here; the derived-artifact refresh below restarts the
-# affected cores. A present-but-failing Xray still rolls the generation back.
-if is_systemd; then
-    if [[ -f /etc/systemd/system/xray.service ]]; then
-        systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
-    else
-        restart_ok=1
-    fi
+# Fusion: without a running owned Xray (CN blacklist on other cores
+# only, or Xray stopped) there is nothing to restart here; the
+# derived-artifact refresh below restarts the affected cores. A
+# running-but-failing Xray still rolls the generation back.
+if [[ "${_geo_restart_xray:-0}" != 1 ]]; then
+    restart_ok=1
+elif is_systemd; then
+    systemctl restart xray >/dev/null 2>&1 && systemctl is-active --quiet xray && restart_ok=1
 else
-    if [[ -x /etc/init.d/xray ]]; then
-        rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
-    else
-        restart_ok=1
-    fi
+    rc-service xray restart >/dev/null 2>&1 9>&- 10>&- && rc-service xray status >/dev/null 2>&1 && restart_ok=1
 fi
 if [[ "$restart_ok" != 1 ]]; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 if ! update_geo_ownership; then
     restore_geo_transaction || exit 1
-    if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi
+    if [[ "${_geo_restart_xray:-0}" == 1 ]]; then if is_systemd; then systemctl restart xray >/dev/null 2>&1 || true; else rc-service xray restart >/dev/null 2>&1 9>&- 10>&- || true; fi; fi
     exit 1
 fi
 _geo_remove_transaction || exit 1
@@ -38772,7 +39061,7 @@ _vless_enc_env_delete_key() {
     (( _expected - _got == 1 )) || { rm -f -- "$_tmp"; return 1; }
     # An empty temp file is already the right result (a one-line .env
     # with no trailing newline); truncating it would fail.
-    if (( _nonl == 1 )) && [[ -s "$_tmp" ]]; then truncate -s -1 "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
+    if (( _nonl == 1 )) && [[ -s "$_tmp" ]]; then _abox_truncate_last_byte "$_tmp" 2>/dev/null || { rm -f -- "$_tmp"; return 1; }; fi
     chmod "$_mode" "$_tmp" || { rm -f -- "$_tmp"; return 1; }
     mv -f -- "$_tmp" "$_envf" || { rm -f -- "$_tmp"; return 1; }
     return 0
@@ -40674,6 +40963,13 @@ output_log="/var/log/A-Box-shadowsocks.log"
 error_log="/var/log/A-Box-shadowsocks.log"
 pidfile="/run/shadowsocks.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/shadowsocks || die "$(tr_msg ss_native_initd_chmod_fail)"
     fi
@@ -40844,10 +41140,26 @@ deploy_official_hy2() {
     # tmpfiles.d entry only persists it on systemd; OpenRC recreates
     # the lock root:root 0600 at every boot).
     local _hy2_lock_grant_pre='' _hy2_lock_grant_start_pre=''
+    # OpenRC firewall marker gate (see firewall_restore.sh); the hop
+    # variant additionally re-applies the xtables-lock grant.
+    _hy2_lock_grant_start_pre='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    return 0
+}'
     if [[ "${HY2_HOP:-false}" == true && "${HY2_HOP_IMPL:-none}" == official ]]; then
         write_hy2_xtables_lock_grant_script || die "$(tprintf hy2b_hop_lock)"
         _hy2_lock_grant_pre='ExecStartPre=-+/usr/local/bin/abox-hy2-xtables-lock-grant'
-        _hy2_lock_grant_start_pre='start_pre() { /usr/local/bin/abox-hy2-xtables-lock-grant || true; }'
+        _hy2_lock_grant_start_pre='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    /usr/local/bin/abox-hy2-xtables-lock-grant || true
+    return 0
+}'
     fi
 
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -41741,6 +42053,8 @@ _tx_family_config_path() {
         sing-box) printf '%s\n' /etc/sing-box/config.json ;;
         xray) printf '%s\n' /usr/local/etc/xray/config.json ;;
         hysteria) printf '%s\n' /etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n' /etc/shadowsocks/config.json ;;
+        xray-latest) printf '%s\n' /etc/ddr/xray-latest/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -41756,6 +42070,8 @@ _tx_family_config_archive_member() {
         sing-box) printf '%s\n' root/etc/sing-box/config.json ;;
         xray) printf '%s\n' root/usr/local/etc/xray/config.json ;;
         hysteria) printf '%s\n' root/etc/hysteria/config.yaml ;;
+        shadowsocks) printf '%s\n' root/etc/shadowsocks/config.json ;;
+        xray-latest) printf '%s\n' root/etc/ddr/xray-latest/config.json ;;
         *) return 1 ;;
     esac
 }
@@ -41769,6 +42085,8 @@ _tx_family_unit_path() {
         xray) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray.service ;; openrc) printf '%s\n' /etc/init.d/xray ;; *) return 1 ;; esac ;;
         sing-box) case "$init" in systemd) printf '%s\n' /etc/systemd/system/sing-box.service ;; openrc) printf '%s\n' /etc/init.d/sing-box ;; *) return 1 ;; esac ;;
         hysteria) case "$init" in systemd) printf '%s\n' /etc/systemd/system/hysteria.service ;; openrc) printf '%s\n' /etc/init.d/hysteria ;; *) return 1 ;; esac ;;
+        shadowsocks) case "$init" in systemd) printf '%s\n' /etc/systemd/system/shadowsocks.service ;; openrc) printf '%s\n' /etc/init.d/shadowsocks ;; *) return 1 ;; esac ;;
+        xray-latest) case "$init" in systemd) printf '%s\n' /etc/systemd/system/xray-latest.service ;; openrc) printf '%s\n' /etc/init.d/xray-latest ;; *) return 1 ;; esac ;;
         *) return 1 ;;
     esac
 }
@@ -41945,6 +42263,8 @@ _tx_family_binary_matches_backup() {
         xray) bin='/usr/local/bin/xray' ;;
         sing-box) bin='/usr/local/bin/sing-box' ;;
         hysteria) bin='/usr/local/bin/hysteria' ;;
+        shadowsocks) bin='/usr/local/bin/ssserver' ;;
+        xray-latest) bin='/usr/local/bin/xray-latest' ;;
         *) return 2 ;;
     esac
     member="root${bin}"
@@ -43499,9 +43819,9 @@ preserve_uninstall_transaction_backup() {
         cp -- "$tx_backup$_sfx" "$dest$_sfx.tmp.$$" 2>/dev/null || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
         chmod 600 "$dest$_sfx.tmp.$$" 2>/dev/null || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
     done
-    mv -f -T -- "$dest.tmp.$$" "$dest" || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
-    mv -f -T -- "$dest.sha256.tmp.$$" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
-    mv -f -T -- "$dest.hmac.tmp.$$" "$dest.hmac" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.tmp.$$" "$dest" || { rm -f -- "$dest.tmp.$$" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.sha256.tmp.$$" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256.tmp.$$" "$dest.hmac.tmp.$$"; return 1; }
+    _abox_mv_replace "$dest.hmac.tmp.$$" "$dest.hmac" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac.tmp.$$"; return 1; }
     backup_checksum_verify "$dest" "$dest.sha256" || { rm -f -- "$dest" "$dest.sha256" "$dest.hmac"; return 1; }
     key_path="/root/A-Box-backup-keys/$base.key"
     if [[ -f "$key_path" && ! -L "$key_path" ]]; then
@@ -43805,6 +44125,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/sing-box || return 1
     fi
@@ -44048,6 +44375,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -44297,6 +44631,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/xray || return 1
     fi
@@ -45053,6 +45394,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -45348,6 +45696,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -45675,6 +46030,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -45929,6 +46291,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -46215,6 +46584,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -48703,6 +49079,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -49076,6 +49459,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -50027,6 +50417,13 @@ users_reg_is_live() {
         hy2|hysteria)
             [[ -f '/etc/hysteria/config.yaml' && ! -L '/etc/hysteria/config.yaml' ]] && return 0
             return 1 ;;
+        shadowsocks)
+            # Native SS config has no inbounds array; a live server
+            # port is the presence proof (mirrors protocol_inventory).
+            cfg=$(users_cfg_of shadowsocks 2>/dev/null || true)
+            [[ -n "$cfg" && -f "$cfg" && ! -L "$cfg" ]] || return 1
+            [[ -n "$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.server_port // empty' 2>/dev/null | head -n 1)" ]]
+            return $? ;;
         *) return 1 ;;
     esac
     [[ -n "$cfg" && -f "$cfg" && ! -L "$cfg" ]] || return 1
@@ -50314,7 +50711,7 @@ _menu_info_collect() {
     local _udir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _rf='' _us=''
     local -a _rfiles=()
     local _oc
-    for _oc in xray sing-box hy2; do
+    for _oc in xray sing-box hy2 shadowsocks; do
         for _rf in "$_udir/${_oc}__"*.json; do [[ -f "$_rf" && ! -L "$_rf" ]] && _rfiles+=("$_rf"); done
     done
     if (( ${#_rfiles[@]} > 0 )); then
@@ -50327,11 +50724,12 @@ _menu_info_collect() {
         # per core, inbounds in config order; leftovers by filename.
         local -a _ordered_rf=()
         local _ocore='' _otags='' _ot='' _orf=''
-        for _ocore in xray sing-box hy2; do
+        for _ocore in xray sing-box hy2 shadowsocks; do
             case "$_ocore" in
                 xray) _otags=$(jq -r '.inbounds[]?.tag' "$_mi_xr_cfg" 2>/dev/null) ;;
                 sing-box) _otags=$(jq -r '.inbounds[]?.tag' "$_mi_sb_cfg" 2>/dev/null) ;;
                 hy2) _otags='hy2' ;;
+                shadowsocks) _otags='ss' ;;
             esac
             for _ot in $_otags; do
                 # D1: tags go through the encoder — a raw build never
@@ -50388,6 +50786,9 @@ _menu_info_collect() {
                         fi
                     fi ;;
                 hy2) _rseg="Hy2:${HY2_BASE_PORT:-?}" ;;
+                shadowsocks)
+                    _rseg="SS:$(jq -r '.server_port // "?"' /etc/shadowsocks/config.json 2>/dev/null)"
+                    [[ "$_rseg" == 'SS:' ]] && _rseg='SS:?' ;;
             esac
             _usegbuf=$'SEG\t'"${_rseg}"$'\n'; _uhit=0
             while IFS= read -r _ut; do
@@ -52623,6 +53024,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/xray || die "$(tr_msg dp_xray_chmod)"
         fi
@@ -53714,6 +54122,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/xray || die "$(tr_msg dp_xray_chmod)"
     fi
@@ -54274,6 +54689,10 @@ deploy_singbox() {
 ExecStartPre=+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -A PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT'"
         SB_POST_STOP="ExecStopPost=-+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true'"
         SB_RC_PRE="start_pre() {
+  if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+    printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+    return 1
+  fi
   $IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true
   $IPT ${IPT_W_FLAG} -t nat -A PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT || return 1"
         SB_RC_POST="stop_post() {
@@ -54296,6 +54715,18 @@ ExecStopPost=-+/bin/sh -c '$IPT6 ${IPT6_W_FLAG} -t nat -D PREROUTING -i $INGRESS
         SB_RC_POST+="
   return 0
 }"
+    fi
+    # OpenRC firewall marker gate (see firewall_restore.sh): the hop
+    # start_pre above already carries it; without hop, emit the
+    # gate-only start_pre.
+    if [[ -z "$SB_RC_PRE" ]]; then
+        SB_RC_PRE='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    return 0
+}'
     fi
 
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -54558,7 +54989,7 @@ setup_traffic_monitor() {
     local _tm_tmp='' _ab_esc=''
     _tm_tmp=$(mktemp) || { msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmpfile_failed)${NC}" >&2; return 1; }
     cat > "$_tm_tmp" <<'EOF_TRAFFIC' || { rm -f -- "$_tm_tmp"; msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmp_write_failed)${NC}" >&2; return 1; }
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -54927,8 +55358,8 @@ month_bytes() {
             fi
         fi
         # R6C10-02: 1.x months entries are KiB; normalize to bytes.
-        rx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$(date +%-m)" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.rx * 1024) else .rx end)' <<< "$json" 2>/dev/null)
-        tx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$(date +%-m)" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.tx * 1024) else .tx end)' <<< "$json" 2>/dev/null)
+        rx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.rx * 1024) else .rx end)' <<< "$json" 2>/dev/null)
+        tx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.tx * 1024) else .tx end)' <<< "$json" 2>/dev/null)
         if [[ "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]]; then
             case "$mode" in
                 rx) echo "$rx" ;;
@@ -55073,7 +55504,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest|cn-block) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -63368,7 +63799,7 @@ fetch_abox_mirror_asset() {
     if (( _core_ver_rc == 2 )); then msg "${YELLOW}[!] recovery binary cannot be executed (not a version mismatch); check the workdir mount options (/tmp noexec is common) or TMPDIR${NC}" >&2; rm -f -- "$tmp_file"; return 1; fi
     if (( _core_ver_rc != 0 )); then msg "${YELLOW}[!] recovery binary version does not match requested version ${requested_version}${NC}" >&2; rm -f -- "$tmp_file"; return 1; fi
     if [[ -d "$dest_file" ]]; then msg "${YELLOW}[!] recovery destination is a directory, refusing to move asset into it${NC}" >&2; rm -f -- "$tmp_file"; return 1; fi
-    mv -fT -- "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
+    _abox_mv_replace "$tmp_file" "$dest_file" || { rm -f -- "$tmp_file"; return 1; }
     msg "${GREEN}   recovery SHA-256 and actual binary version verified: ${requested_version}${NC}"
     return 0
 }
@@ -68768,7 +69199,7 @@ try_latest_cores_danger() {
     local answer targets=() t latest
     clear
     msg "${RED}${BOLD}$(tr_msg try_latest_cores_danger_title)${NC}"
-    msg "$(tprintf tl_body "${ABOX_XRAY_DEFAULT_VERSION}" "${ABOX_SINGBOX_DEFAULT_VERSION}" "${ABOX_HYSTERIA_DEFAULT_VERSION}")"
+    msg "$(tprintf tl_body "${ABOX_XRAY_DEFAULT_VERSION}" "${ABOX_SINGBOX_DEFAULT_VERSION}" "${ABOX_HYSTERIA_DEFAULT_VERSION}" "${ABOX_SHADOWSOCKS_DEFAULT_VERSION}")"
     msg "$(tr_msg tl_risk)"
     read -r -p "$(tr_msg tl_type_yes)" answer
     [[ "$answer" == 'YES' ]] || { msg "${YELLOW}$(tr_msg tl_cancelled)${NC}"; pause_return; return 0; }
@@ -68777,6 +69208,7 @@ try_latest_cores_danger() {
     if abox_owns_service xray && [[ -x /usr/local/bin/xray ]]; then targets+=(xray); fi
     if abox_owns_service sing-box && [[ -x /usr/local/bin/sing-box ]]; then targets+=(singbox); fi
     if abox_owns_service hysteria && [[ -x /usr/local/bin/hysteria ]]; then targets+=(hysteria); fi
+    if abox_owns_service shadowsocks && [[ -x /usr/local/bin/ssserver ]]; then targets+=(shadowsocks); fi
     (( ${#targets[@]} > 0 )) || { msg "${YELLOW}$(tr_msg tl_no_owned)${NC}"; pause_return; return 0; }
     # Each core gets an independent transaction in a subshell, with a
     # rollback-status file like upgrade_current_cores_only (M-11): a
@@ -69254,7 +69686,7 @@ _tz_restore_file() {
     local _src="$1" _dst="$2" _stage="${2}.abox-restore.$BASHPID.$RANDOM"
     rm -f -- "$_stage" 2>/dev/null || return 1
     cp -a -- "$_src" "$_stage" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
-    mv -f -T -- "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
+    _abox_mv_replace "$_stage" "$_dst" || { rm -f -- "$_stage" 2>/dev/null || true; return 1; }
     return 0
 }
 
@@ -69395,7 +69827,7 @@ timezone_apply_with_rollback() {
             fi
             return 1
         }
-        mv -T -- "$_rb_old" "$_rb_aside" || {
+        _abox_mv_replace "$_rb_old" "$_rb_aside" || {
             if ! restore_timezone_snapshot "$snap"; then
                 msg "${RED}Timezone rollback failed; snapshot kept at $snap${NC}"
             else
@@ -69404,7 +69836,7 @@ timezone_apply_with_rollback() {
             return 1
         }
     fi
-    mv -T -- "$stage" "$ABOX_DIR/.tz-rollback" || {
+    _abox_mv_replace "$stage" "$ABOX_DIR/.tz-rollback" || {
         if [[ -n "$_rb_aside" ]]; then
             # R-N15 (audit-20261201): a failed move-back must not be
             # swallowed with `|| true`. The old rollback point then
@@ -69412,7 +69844,7 @@ timezone_apply_with_rollback() {
             # rollback path never looks at -- report its path loudly
             # (and keep the directory) instead of treating the
             # rollback point as restored.
-            if ! mv -T -- "$_rb_aside" "$_rb_old" 2>/dev/null; then
+            if ! _abox_mv_replace "$_rb_aside" "$_rb_old" 2>/dev/null; then
                 # q10-N6: the manual-recovery hint was hard-coded
                 # English; same inline ABOX_LANG case block as the
                 # other messages in this function.
@@ -70263,7 +70695,7 @@ restore_dns_snapshot_body() {
             # restores the saved target's mode best-effort (a plain
             # `>` would create it 644).
             cat "$dir/resolved.conf-target" > /etc/systemd/resolved.conf || return 1
-            chmod --reference="$dir/resolved.conf-target" /etc/systemd/resolved.conf 2>/dev/null || true
+            _abox_chmod_like /etc/systemd/resolved.conf "$dir/resolved.conf-target" 2>/dev/null || true
         fi
     elif [[ -f "$dir/resolved.conf.absent" ]]; then rm -f /etc/systemd/resolved.conf || return 1; fi
     if [[ -f "$dir/resolved.conf.d/99-abox-dns.conf" || -L "$dir/resolved.conf.d/99-abox-dns.conf" ]]; then
@@ -70278,7 +70710,7 @@ restore_dns_snapshot_body() {
             # Audit 20261203 DNS-07 (re-review): same write-through
             # as resolved.conf above -- cp refuses a dangling link.
             cat "$dir/resolved.conf.d/99-abox-dns.conf-target" > /etc/systemd/resolved.conf.d/99-abox-dns.conf || return 1
-            chmod --reference="$dir/resolved.conf.d/99-abox-dns.conf-target" /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
+            _abox_chmod_like /etc/systemd/resolved.conf.d/99-abox-dns.conf "$dir/resolved.conf.d/99-abox-dns.conf-target" 2>/dev/null || true
         fi
     else
         rm -f /etc/systemd/resolved.conf.d/99-abox-dns.conf 2>/dev/null || true
@@ -76743,7 +77175,7 @@ rollback_abox_new_swap() {
         chmod "$_orig_mode" "$rollback_tmp" || { rm -f "$rollback_tmp";
             return 1
         }
-        chown --reference=/etc/fstab "$rollback_tmp" 2>/dev/null || true
+        _abox_chown_like "$rollback_tmp" /etc/fstab 2>/dev/null || true
         mv -f "$rollback_tmp" /etc/fstab || { rm -f "$rollback_tmp"; return 1; }
     fi
     swapfile_active_state
@@ -76925,7 +77357,7 @@ setup_swap_2g() {
                 rm -f "$fstab_backup" || true
                 die "$(tr_msg setup_swap_2g_fstab_perm_failed_rolled_back)"
             }
-            chown --reference=/etc/fstab "$fstab_tmp" 2>/dev/null || true
+            _abox_chown_like "$fstab_tmp" /etc/fstab 2>/dev/null || true
             if ! mv -f "$fstab_tmp" /etc/fstab; then
                 rm -f "$fstab_tmp"
                 if ! rollback_abox_new_swap "$fstab_backup"; then
@@ -77837,7 +78269,7 @@ remove_abox_swap() {
     chmod "$_orig_mode" "$tmp" || { rm -f "$tmp";
         rm -f "$backup"; return 1
     }
-    chown --reference=/etc/fstab "$tmp" 2>/dev/null || true
+    _abox_chown_like "$tmp" /etc/fstab 2>/dev/null || true
     mv -f "$tmp" /etc/fstab || { rm -f "$tmp" "$backup"; return 1; }
 
 
@@ -80172,7 +80604,7 @@ write_private_sidecar() {
     # 07a-M2: the re-check above still leaves a window before mv, so
     # publish with -T as well: a directory appearing in that window
     # must fail loudly instead of swallowing the tmp file inside it.
-    mv -Tf -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
+    _abox_mv_replace "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
 }
 
 ensure_backup_auth_key() {
@@ -81287,7 +81719,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest|cn-block) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -81542,6 +81974,14 @@ normalize_restored_runtime_ownership() {
             [[ -d /usr/local/etc/xray && ! -L /usr/local/etc/xray ]] || return 1
             chown -R "root:$group" /usr/local/etc/xray || return 1
             chmod 750 /usr/local/etc/xray || return 1
+            ;;
+        shadowsocks)
+            # Neon-final sweep (20261211): this branch was missing, so
+            # restoring a shadowsocks family always failed here
+            # (restore_core_family_from_backup loops all four cores).
+            [[ -d /etc/shadowsocks && ! -L /etc/shadowsocks ]] || return 1
+            chown -R "root:$group" /etc/shadowsocks || return 1
+            chmod 750 /etc/shadowsocks || return 1
             ;;
         xray-latest)
             [[ -d /etc/ddr/xray-latest && ! -L /etc/ddr/xray-latest ]] || return 1
@@ -82712,7 +83152,7 @@ backup_current_config() {
     # error). The fallback now mixes in $RANDOM and nanoseconds,
     # and publication below refuses a pre-existing destination
     # instead of overwriting it with mv -f.
-    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$(date +%N)")
+    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM")
     backup_dir="${1:-$ABOX_DIR/backups}"
     [[ "$backup_dir" == /* ]] || die 'Backup directory must be an absolute path.'
     path_parent_chain_safe "$backup_dir/.A-Box-backup-destination" || die 'Backup directory parent chain is unsafe.'
@@ -86370,14 +86810,14 @@ wallos_create_backup() {
     # R9C15-01: full validation before publishing; a backup with
     # links must fail here, not at restore after rotation.
     wallos_validate_backup "$temp" || { rm -f -- "$temp"; return 1; }
-    sync -f "$temp" || { rm -f -- "$temp"; return 1; }
+    _abox_sync_file "$temp" || { rm -f -- "$temp"; return 1; }
     # R27-F14-02: refuse a directory (or symlink-to-directory) backup
     # target: mv without -T would move the archive INTO the directory
     # and still return 0, reporting a "successful" backup path that can
     # never be restored. A regular-file target is still overwritten.
     [[ -d "$backup" ]] && { rm -f -- "$temp"; return 1; }
     mv -f "$temp" "$backup" || { rm -f -- "$temp"; return 1; }
-    sync -f "$WALLOS_DIR/backups" || { rm -f -- "$backup"; return 1; }
+    _abox_sync_file "$WALLOS_DIR/backups" || { rm -f -- "$backup"; return 1; }
     # D-07: BusyBox find (Alpine) lacks -printf; python3 is already a hard
     # dependency, so rotate by mtime in python. Keeps the newest 5 backups.
     # Rotation is best-effort: the backup itself already succeeded above.
@@ -90293,7 +90733,7 @@ _wallos_db_repair_restore_snapshot() {
     fi
     _tmp="$WALLOS_DIR/db/.${_side}.restore.$$"
     rm -f -- "$_tmp" 2>/dev/null || true
-    cp --preserve=mode,ownership,timestamps -- "$_rb/$_snap" "$_tmp" || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
+    cp -p -- "$_rb/$_snap" "$_tmp" || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
     _muid="${_meta%%:*}"; _rest="${_meta#*:}"; _mgid="${_rest%%:*}"; _mmode="${_rest#*:}"
     chown "$_muid:$_mgid" -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
     chmod "$_mmode" -- "$_tmp" 2>/dev/null || { rm -f -- "$_tmp" 2>/dev/null || true; return 1; }
@@ -90588,7 +91028,7 @@ _wallos_db_repair_delete_recorded_sidecars_locked() {
         exec {_fd}<"$WALLOS_DIR/db/$_side" || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         _ident=$(_wallos_db_repair_file_identity_fd "$_fd") || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         [[ "$_side:$_ident" == "$_rec" ]] || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
-        cp --preserve=mode,ownership,timestamps -- "/proc/self/fd/$_fd" "$_rbdir/$_snap" 2>/dev/null || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
+        cp -p -- "/proc/self/fd/$_fd" "$_rbdir/$_snap" 2>/dev/null || { eval "exec ${_fd}>&-" || true; rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         eval "exec ${_fd}>&-" || true
         _sident=$(_wallos_db_repair_file_identity "$_rbdir/$_snap") || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
         [[ "$_side:$_sident" == "$_rec" ]] || { rm -rf -- "$_rbdir" 2>/dev/null || true; return 1; }
@@ -91244,7 +91684,7 @@ wallos_db_repair_poisoned() {
     # fails closed instead of silently copying on EXDEV.
     [[ ! -L "$_db" ]] || { msg "${RED}$(tprintf wl_repair_abort 'live database is a symlink')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     [[ "$(stat -c %d -- "$_staged" 2>/dev/null || echo x)" == "$(stat -c %d -- "$WALLOS_DIR/db" 2>/dev/null || echo y)" ]] || { msg "${RED}$(tprintf wl_repair_abort 'staging directory is on another filesystem')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
-    mv -fT -- "$_staged" "$_db" || { msg "${RED}$(tprintf wl_repair_abort 'replacement install failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
+    _abox_mv_replace "$_staged" "$_db" || { msg "${RED}$(tprintf wl_repair_abort 'replacement install failed')${NC}"; _wallos_db_repair_abort "$_cid" "$_was_running" "$_journal" "$_stage_dir"; return 1; }
     rm -rf -- "$_stage_dir" 2>/dev/null || true
     # P2-15 (GPT arbitration): a hash read that fails on both sides
     # yields two empty strings, which would compare equal. Require a
@@ -97013,7 +97453,7 @@ EOF_MIHOMO_SINGLE
     (( _emit_rc == 0 )) || { rm -f -- "$tmp_out"; return 1; }
     chmod 600 "$tmp_out" || { rm -f -- "$tmp_out"; return 1; }
     [[ $EUID -eq 0 ]] && chown root:root "$tmp_out" || true
-    mv -f -T -- "$tmp_out" "$out" || { rm -f -- "$tmp_out"; return 1; }
+    _abox_mv_replace "$tmp_out" "$out" || { rm -f -- "$tmp_out"; return 1; }
     chmod 600 "$out" || return 1
     printf '%s\n' "$out"
 }
@@ -100856,6 +101296,44 @@ except Exception:
 PY_FLOCK_PROBE
 }
 
+# Neon-final (20261211): same tri-state probe without python3, via
+# /proc/locks (0 = free, 10 = held, 20 = unknown/fail closed). Used
+# when neither a -w-capable flock nor python3 exists: the old code
+# died flock_unverifiable even though the fallback lock was already
+# held, breaking bootstrap on minimal Alpine/BusyBox hosts. A FLOCK
+# line (holder or blocked waiter, READ or WRITE -- an exclusive
+# probe conflicts with both, matching the python probe) whose
+# major:minor:inode names LOCK_FILE means held. Unlike the python
+# probe this does not briefly take the lock, so the probe/proceed
+# race window is the same class the post-publish recheck already
+# accepts. Any parse/stat failure is unknown, never free.
+probe_runtime_flock_holder_proc() {
+    local _id='' _dev='' _maj=0 _min=0 _ino='' _lmaj='' _lmin='' _lino=''
+    local -a _f=()
+    [[ -r /proc/locks ]] || return 20
+    if [[ ! -e "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then return 0; fi
+    [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]] || return 20
+    # stat %t/%T would be the file's own rdev (0:0 for a regular
+    # file), not the filesystem device /proc/locks prints; decode
+    # major/minor from the dev_t in %d (Linux encoding).
+    _id=$(stat -c '%d:%i' -- "$LOCK_FILE" 2>/dev/null) || return 20
+    IFS=: read -r _dev _ino <<< "$_id"
+    [[ "$_dev" =~ ^[0-9]+$ && "$_ino" =~ ^[0-9]+$ ]] || return 20
+    _maj=$(( ((_dev >> 8) & 0xfff) | ((_dev >> 32) & ~0xfff) ))
+    _min=$(( (_dev & 0xff) | ((_dev >> 12) & ~0xff) ))
+    while read -r -a _f; do
+        # Blocked-waiter lines carry a leading '->' field.
+        [[ "${_f[1]:-}" == '->' ]] && _f=("${_f[@]:1}")
+        [[ "${_f[1]:-}" == FLOCK ]] || continue
+        IFS=: read -r _lmaj _lmin _lino <<< "${_f[5]:-}"
+        [[ "$_lmaj" =~ ^[0-9a-fA-F]+$ && "$_lmin" =~ ^[0-9a-fA-F]+$ && "$_lino" =~ ^[0-9]+$ ]] || return 20
+        if (( 16#$_lmaj == _maj && 16#$_lmin == _min )) && [[ "$_lino" == "$_ino" ]]; then
+            return 10
+        fi
+    done < /proc/locks
+    return 0
+}
+
 upgrade_runtime_lock_to_flock_if_possible() {
 # After ensure_commands may have installed flock, promote a session that
     # started on LOCK_FALLBACK_DIR onto LOCK_FILE so helpers and main share one object.
@@ -100977,10 +101455,13 @@ acquire_runtime_lock() {
             upgrade_runtime_lock_to_flock_if_possible || { runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_another_instance_after_fallback)"; }
         else
             local _flock_probe_rc=0
-            if ! command -v python3 >/dev/null 2>&1; then
-                runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_flock_unverifiable)"
+            if command -v python3 >/dev/null 2>&1; then
+                probe_runtime_flock_holder || _flock_probe_rc=$?
+            else
+                # No python3: /proc/locks fallback probe (same
+                # tri-state); unknown still refuses below.
+                probe_runtime_flock_holder_proc || _flock_probe_rc=$?
             fi
-            probe_runtime_flock_holder || _flock_probe_rc=$?
             case "$_flock_probe_rc" in
                 0) : ;;
                 10) runtime_lock_cleanup; die "$(tr_msg acquire_runtime_lock_flock_holder)" ;;
@@ -101541,8 +102022,10 @@ cn_policy_bool() { # $1=field $2=default(true|false)
         [[ "$2" == 'true' ]]
     fi
 }
-# Whitelist tiers: essential (60) / full (198 + optional packs) / off
-# (strict block-everything). Default full per user decision 2026-12-09.
+# Whitelist tiers: essential (60) / full (198) / off (strict
+# block-everything); enabled optional packs are added on top of both
+# essential and full, disabled packs never leak in. Default full per
+# user decision 2026-12-09.
 cn_whitelist_tier() {
     local _f _t=''
     _f=$(cn_policy_file)
@@ -101578,14 +102061,15 @@ cn_effective_whitelist() {
     _tier=$(cn_whitelist_tier)
     case "$_tier" in
         off) return 0 ;;
-        essential) printf '%s' "$ABOX_CN_WHITELIST_ESSENTIAL" ;;
-        full)
-            _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED"
-            for _p in $ABOX_CN_PACKS; do
-                _out="$_out $(cn_pack_domains "$_p")"
-            done
-            printf '%s' "$_out" ;;
+        essential) _out="$ABOX_CN_WHITELIST_ESSENTIAL" ;;
+        full) _out="$ABOX_CN_WHITELIST_ESSENTIAL $ABOX_CN_WHITELIST_SUGGESTED" ;;
     esac
+    for _p in $ABOX_CN_PACKS; do
+        if cn_pack_enabled "$_p"; then
+            _out="$_out $(cn_pack_domains "$_p")"
+        fi
+    done
+    printf '%s' "$_out"
 }
 # Every domain any whitelist variant may contain (strip universe).
 cn_whitelist_universe() {
@@ -101659,9 +102143,19 @@ cn_policy_set_bool() { # $1=field $2=true|false
 # so disabling restores a jq-formatted config byte for byte.
 # Preserve owner/mode of the config being replaced: service users read
 # their configs via group, a fresh root:root 0600 breaks startup.
+# Live configs may carry JSONC comments (hand-edited); jq alone would
+# refuse them and the CN segment would never land. Strip first, the
+# same way every other config reader in the script does.
+cn_jsonc_cat() { # $1=file
+    if declare -F jsonc_strip_comments >/dev/null 2>&1; then
+        jsonc_strip_comments "$1"
+    else
+        cat -- "$1"
+    fi
+}
 cn_preserve_meta() { # $1=tmp $2=original
-    chown --reference="$2" "$1" 2>/dev/null || true
-    chmod --reference="$2" "$1" 2>/dev/null || chmod 640 "$1" || return 1
+    _abox_chown_like "$1" "$2" 2>/dev/null || true
+    _abox_chmod_like "$1" "$2" 2>/dev/null || chmod 640 "$1" || return 1
 }
 cn_inject_xray() {
     local _cfg="$1" _mode="$2" _tmp _dir _wl _universe _hktwmo=false
@@ -101670,7 +102164,7 @@ cn_inject_xray() {
     cn_block_hktwmo_enabled && _hktwmo=true
     _dir=$(dirname -- "$_cfg")
     _tmp=$(mktemp "$_dir/.A-Box-cn-xray.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
+    if ! cn_jsonc_cat "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --arg wl "$_wl" --arg universe "$_universe" \
             --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","::1/128","fc00::/7","fe80::/10"];
         def cn_wl_rule: {type:"field", domain:(($wl | split(" ") | map(select(length > 0))) | map("full:" + .)), outboundTag:"direct"};
@@ -101715,7 +102209,7 @@ cn_inject_xray() {
           else
             .routing.rules = $rest
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -101741,7 +102235,7 @@ cn_inject_singbox() {
     _ref=$(cn_singbox_ruleset_ref abox-cn) || return 1
     _ref_hk=$(cn_singbox_ruleset_ref abox-hktwmo) || return 1
     _tmp=$(mktemp "$_dir/.A-Box-cn-sb.XXXXXX") || return 1
-    if ! jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
+    if ! cn_jsonc_cat "$_cfg" 2>/dev/null | jq --arg mode "$_mode" --argjson ref "$_ref" --argjson ref_hk "$_ref_hk" \
             --arg wl "$_wl" --arg universe "$_universe" --argjson hktwmo "$_hktwmo" '
         def cn_priv: ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"];
         def cn_wl_rule: {domain:($wl | split(" ") | map(select(length > 0))), outbound:"direct"};
@@ -101782,7 +102276,7 @@ cn_inject_singbox() {
             .route.rules = $rest
             | if ($rs_rest | length) > 0 then .route.rule_set = $rs_rest else del(.route.rule_set) end
           end
-    ' "$_cfg" > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
+    ' > "$_tmp" 2>/dev/null; then rm -f -- "$_tmp"; return 1; fi
     [[ -s "$_tmp" ]] || { rm -f -- "$_tmp"; return 1; }
     jq empty "$_tmp" >/dev/null 2>&1 || { rm -f -- "$_tmp"; return 1; }
     cn_preserve_meta "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
@@ -101819,15 +102313,140 @@ cn_sync_json_config() {
 # for the weekly new-entry alert). Whole-generation atomic switch; any
 # failure keeps the previous generation. New full entries since the
 # previous generation are recorded in .new-full-alert, never silent.
+
+# Ownership manifest row for the geo .dat pair: when derive replaces
+# geoip.dat (merged install / official restore) or fetches a missing
+# pair on a non-Xray host, the manifest row must migrate to the
+# current consumer family (xray when an A-Box Xray unit exists, else
+# cn-block) and its hash must match the live file, or later
+# ownership/residue checks certify a stale hash and removing one
+# family could delete data the other still reads. Mirrors
+# update_geo_ownership in the geo updater script. A missing manifest
+# means no rows to refresh (same contract as the updater).
+cn_geo_ownership_update() {
+    local _geo _fam='cn-block' _unit
+    _geo=$(cn_geo_dir)
+    for _unit in /etc/systemd/system/xray.service /etc/init.d/xray; do
+        if [[ -f "$_unit" && ! -L "$_unit" ]] && grep -Fxq '# Managed by A-Box' "$_unit" 2>/dev/null; then
+            _fam='xray'; break
+        fi
+    done
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -I - "${ABOX_CORE_OWNERSHIP:-/etc/ddr/.managed-core-files.tsv}" \
+        "$_fam" "$_geo/geoip.dat" "$_geo/geosite.dat" <<'PY_CN_GEO_OWNER'
+import hashlib, os, stat, sys, tempfile
+manifest, family, *targets = sys.argv[1:]
+if family not in {'xray', 'cn-block'}:
+    raise SystemExit(1)
+try:
+    st = os.lstat(manifest)
+except FileNotFoundError:
+    raise SystemExit(0)
+if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) \
+        or st.st_mode & 0o077 or st.st_size > 4 * 1024 * 1024 \
+        or (os.geteuid() == 0 and (st.st_uid != 0 or st.st_gid != 0)):
+    raise SystemExit(1)
+rows = []
+with open(manifest, 'r', encoding='utf-8') as f:
+    for line in f:
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) != 4 or parts[0] not in {'F', 'D'} \
+                or not parts[2].startswith('/') or '\x00' in line:
+            raise SystemExit(1)
+        rows.append(parts)
+if len({(r[0], r[1], r[2]) for r in rows}) != len(rows):
+    raise SystemExit(1)
+for target in targets:
+    if not os.path.lexists(target):
+        continue
+    st = os.lstat(target)
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) \
+            or st.st_mode & 0o022 or st.st_nlink != 1 \
+            or (os.geteuid() == 0 and (st.st_uid != 0 or st.st_gid != 0)):
+        raise SystemExit(1)
+    h = hashlib.sha256()
+    with open(target, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    matches = [r for r in rows if r[0] == 'F'
+               and r[1] in {'xray', 'cn-block'} and r[2] == target]
+    if not matches:
+        rows.append(['F', family, target, h.hexdigest()])
+    else:
+        matches[0][1] = family
+        matches[0][3] = h.hexdigest()
+        for _extra in matches[1:]:
+            rows.remove(_extra)
+out = ''.join('\t'.join(row) + '\n'
+              for row in sorted(rows, key=lambda r: (r[1], os.fsencode(r[2]))))
+if len(out.encode('utf-8')) > 4 * 1024 * 1024:
+    raise SystemExit(1)
+dirname = os.path.dirname(manifest) or '.'
+fd, tmp = tempfile.mkstemp(prefix='.managed-core-files.geo.', dir=dirname, text=True)
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(out)
+        f.flush(); os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, manifest)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY_CN_GEO_OWNER
+}
+
+# A non-Xray host (sing-box/Hysteria/SS only) may never have fetched
+# the Loyalsoldier pair; derive must pull the missing file(s) through
+# the existing verified fetch path instead of failing forever.
+cn_geo_ensure_dat() {
+    local _geo _f _tmp _missing=0
+    _geo=$(cn_geo_dir)
+    for _f in geoip.dat geosite.dat; do
+        if [[ -e "$_geo/$_f" || -L "$_geo/$_f" ]]; then
+            [[ -f "$_geo/$_f" && ! -L "$_geo/$_f" ]] || return 1
+        else
+            _missing=1
+        fi
+    done
+    (( _missing == 0 )) && return 0
+    declare -F fetch_geo_data >/dev/null 2>&1 || return 1
+    install -d -m 755 -- "$_geo" || return 1
+    _tmp=$(mktemp -d) || return 1
+    for _f in geoip.dat geosite.dat; do
+        [[ -f "$_geo/$_f" ]] && continue
+        # fetch_geo_data dies on failure; keep that inside a subshell
+        # so derive can report failure instead of killing the menu.
+        if ! ( fetch_geo_data "$_f" \
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_f" \
+                "$_tmp/$_f" ); then
+            rm -rf -- "$_tmp"; return 1
+        fi
+        if declare -F install_file_atomically >/dev/null 2>&1; then
+            install_file_atomically "$_tmp/$_f" "$_geo/$_f" 644 \
+                || { rm -rf -- "$_tmp"; return 1; }
+        else
+            install -m 644 -- "$_tmp/$_f" "$_geo/$_f" \
+                || { rm -rf -- "$_tmp"; return 1; }
+        fi
+    done
+    rm -rf -- "$_tmp"
+    [[ -f "$_geo/geoip.dat" && -f "$_geo/geosite.dat" ]] || return 1
+    cn_geo_ownership_update
+}
+
 cn_derive_artifacts() {
     local _geo _dir _stage _old
     _geo=$(cn_geo_dir); _dir=$(cn_block_dir)
-    [[ -f "$_geo/geosite.dat" && -f "$_geo/geoip.dat" ]] || return 1
+    cn_geo_ensure_dat || return 1
     # Merge off: restore the official dat first, or the merged CN set
     # would feed back into this derivation as if it were Loyalsoldier's.
     if ! cn_ip_merge_enabled && [[ -f "$_dir/geoip-official.dat" && -f "$_dir/geoip-merged.dat" ]] \
        && cmp -s -- "$_dir/geoip-merged.dat" "$_geo/geoip.dat" 2>/dev/null; then
         cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
+        cn_geo_ownership_update || return 1
     fi
     command -v python3 >/dev/null 2>&1 || return 1
     install -d -m 755 -- "$(dirname -- "$_dir")" || return 1
@@ -102236,6 +102855,7 @@ PY_CN_DERIVE
         cp -- "$_dir/geoip-official.dat" "$_geo/geoip.dat" 2>/dev/null || true
         chmod 644 "$_geo/geoip.dat" 2>/dev/null || true
     fi
+    cn_geo_ownership_update || return 1
     return 0
 }
 
@@ -102536,7 +103156,7 @@ cn_block_menu() {
             3) cn_block_refresh && msg "${GREEN}$(tr_msg cn_block_enabled_done)${NC}" || msg "${RED}$(tr_msg cn_block_derive_fail)${NC}"; pause_return ;;
             4) cn_whitelist_tier_cycle || true; pause_return ;;
             5) cn_policy_toggle block_hktwmo >/dev/null || true; pause_return ;;
-            6) if cn_block_enabled; then cn_policy_toggle ip_merge_apnic >/dev/null && cn_derive_artifacts && cn_block_sync_live && cn_restart_affected || true; else cn_policy_toggle ip_merge_apnic >/dev/null || true; fi; pause_return ;;
+            6) cn_policy_toggle ip_merge_apnic >/dev/null || true; pause_return ;;
             ""|0) return 0 ;;
             *) msg "${RED}$(tr_msg invalid_input): $_choice${NC}"; sleep 1 ;;
         esac
@@ -103061,8 +103681,12 @@ fusion_manifest_validate() {
         and ([.. | objects | keys[] | select(. != "secrets_file")]
             | map(select(test("(?i)password|secret|token|private_key|uuid")))
             | length == 0)
-        and ((.deploy.core // "xray") | IN("xray","singbox","hysteria"))
-        and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP"))
+        and ((.deploy.core // "xray") | IN("xray","singbox","hysteria","shadowsocks"))
+        and ((.deploy.mode // "ALL") | IN("ALL","VISION","VLESS_SS","SS","HY2","XHTTP","SOCKS"))
+        and (([(.deploy.core // "xray"), (.deploy.mode // "ALL")] | join(":"))
+             | IN("xray:VISION","xray:XHTTP","xray:SS","xray:ALL","xray:VLESS_SS","xray:SOCKS",
+                  "singbox:VISION","singbox:SS","singbox:VLESS_SS","singbox:HY2","singbox:ALL","singbox:SOCKS",
+                  "hysteria:HY2","shadowsocks:SS"))
         and ((.deploy.cn_block // null) | IN(null,true,false))
         and ((.deploy.ports // {}) | type == "object"
              and ([.[] | select((type != "number") or (. != floor) or (. < 1) or (. > 65535))] | length == 0))
@@ -103127,7 +103751,9 @@ fusion_cli_plan() {
             local _wl_want
             _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
             _detail="cn_block: $_cur -> $_want; whitelist_enabled=$_wl_want; warp_preset=$_preset; rules_to_ensure=$_rules"
-            if [[ "$_preset" == 'cn-direct' && "$_want" == 'true' ]]; then
+            if [[ "$_preset" == 'cn-direct' \
+                  && ( "$_want" == 'true' || ( "$_want" == 'keep' && "$_cur" == 'true' ) ) ]] \
+               || { [[ "$_want" == 'true' ]] && cn_direct_rule_present; }; then
                 fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
                 return 3
             fi
@@ -103139,6 +103765,10 @@ fusion_cli_plan() {
             _cn=$(jq -r 'if .deploy.cn_block == null then "keep" else (.deploy.cn_block | tostring) end' "$_f")
             load_abox_env "${ABOX_ENV:-/etc/ddr/.env}" >/dev/null 2>&1 || true
             _detail="deploy $_core/$_mode (current ${CORE:-none}/${MODE:-none}); cn_block=$_cn"
+            if [[ "$_cn" == 'true' ]] && cn_direct_rule_present; then
+                fusion_cli_emit 3 plan "$_detail; conflict: cn-direct vs cn_block"
+                return 3
+            fi
             ;;
         upgrade)
             local _cores _c _v
@@ -103154,6 +103784,20 @@ fusion_cli_plan() {
     return 0
 }
 
+# whitelist_enabled=false means strict preset-off, never a tier cycle
+# (full -> essential would keep exemptions the manifest turned off);
+# true only lifts preset-off back to full, essential stays essential.
+fusion_cli_whitelist_converge() { # $1=true|false
+    case "$1" in
+        false)
+            [[ "$(cn_whitelist_tier)" == 'off' ]] || cn_whitelist_tier_set off ;;
+        true)
+            [[ "$(cn_whitelist_tier)" == 'off' ]] || return 0
+            cn_whitelist_tier_set full ;;
+        *) return 1 ;;
+    esac
+}
+
 fusion_cli_apply_policy() {
     local _f="$1" _rc=0 _partial=0
     local _want
@@ -103166,10 +103810,7 @@ fusion_cli_apply_policy() {
     local _wl_want
     _wl_want=$(jq -r 'if .policy.whitelist_enabled == null then "keep" else (.policy.whitelist_enabled | tostring) end' "$_f")
     if [[ "$_wl_want" != 'keep' ]]; then
-        local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
-        if [[ "$_wl_want" != "$_wl_cur" ]]; then
-            cn_whitelist_toggle || _rc=4
-        fi
+        fusion_cli_whitelist_converge "$_wl_want" || _rc=4
     fi
     local _field _want_f _cur_f
     for _field in suggested_enabled block_hktwmo ip_merge_apnic; do
@@ -103278,10 +103919,7 @@ fusion_cli_apply_deploy() {
             cn_block_disable || _prc=4
         fi
         if [[ -n "$_wl" ]]; then
-            local _wl_cur=true; cn_whitelist_enabled || _wl_cur=false
-            if [[ "$_wl" != "$_wl_cur" ]]; then
-                cn_whitelist_toggle || _prc=4
-            fi
+            fusion_cli_whitelist_converge "$_wl" || _prc=4
         fi
         if (( _prc != 0 )); then
             fusion_cli_emit 4 apply 'policy converge failed'
@@ -103340,9 +103978,14 @@ fusion_cli_apply_deploy() {
     export ABOX_ANSWERS_FILE ABOX_FAST
     local _rc=0
     case "$_core" in
-        xray) deploy_xray "$_mode" || _rc=4 ;;
-        singbox) deploy_singbox "$_mode" || _rc=4 ;;
+        xray)
+            if [[ "$_mode" == 'SOCKS' ]]; then deploy_socks5_landing || _rc=4
+            else deploy_xray "$_mode" || _rc=4; fi ;;
+        singbox)
+            if [[ "$_mode" == 'SOCKS' ]]; then deploy_singbox_socks5_landing || _rc=4
+            else deploy_singbox "$_mode" || _rc=4; fi ;;
         hysteria) deploy_official_hy2 NORMAL || _rc=4 ;;
+        shadowsocks) deploy_native_ss_standalone || _rc=4 ;;
     esac
     rm -f -- "$_answers"
     unset ABOX_ANSWERS_FILE
@@ -103390,19 +104033,33 @@ fusion_cli_apply_upgrade() {
 # Entry: fusion_cli deploy|policy|upgrade --manifest FILE (--plan|--apply) [--json]
 fusion_cli() {
     local _cmd="${1:-}"; shift || true
-    local _manifest='' _mode='' _json=0
+    local _manifest='' _mode='' _json=0 _arg
+    # --json anywhere in argv means even argv errors answer in JSON.
+    for _arg in "$@"; do [[ "$_arg" == '--json' ]] && _json=1; done
+    ABOX_CLI_JSON="$_json"
+    local _action='cli'
+    case "$_cmd" in deploy|policy|upgrade) _action="$_cmd" ;; esac
     while (( $# > 0 )); do
         case "$1" in
-            --manifest) [[ $# -ge 2 ]] || return 2; _manifest="$2"; shift 2 ;;
-            --plan) [[ -z "$_mode" ]] || return 2; _mode=plan; shift ;;
-            --apply) [[ -z "$_mode" ]] || return 2; _mode=apply; shift ;;
-            --json) _json=1; shift ;;
-            *) return 2 ;;
+            --manifest)
+                [[ $# -ge 2 ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _manifest="$2"; shift 2 ;;
+            --plan)
+                [[ -z "$_mode" ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _mode=plan; shift ;;
+            --apply)
+                [[ -z "$_mode" ]] || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
+                _mode=apply; shift ;;
+            --json) shift ;;
+            *) fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2 ;;
         esac
     done
-    case "$_cmd" in deploy|policy|upgrade) ;; *) return 2 ;; esac
-    [[ -n "$_manifest" && -n "$_mode" ]] || return 2
-    ABOX_CLI_JSON="$_json"
+    case "$_cmd" in
+        deploy|policy|upgrade) ;;
+        *) fusion_cli_emit 2 cli 'invalid arguments'; return 2 ;;
+    esac
+    [[ -n "$_manifest" && -n "$_mode" ]] \
+        || { fusion_cli_emit 2 "$_action" 'invalid arguments'; return 2; }
     fusion_manifest_validate "$_manifest" || {
         fusion_cli_emit 2 "$_mode" 'manifest invalid'
         return 2
@@ -103423,34 +104080,104 @@ fusion_cli() {
 
 # SSH key-only hardening guide: verify a working key login exists
 # before disabling password auth; never lock the operator out.
+# A non-empty authorized_keys is not proof: every candidate line is
+# parsed and the key blob validated, StrictModes writability is
+# checked, and the effective config is re-read with sshd -T after
+# the drop-in lands (first-obtained value wins in sshd, so the
+# drop-in is 00- prefixed to beat any later-sorting user drop-in).
+ssh_authorized_keys_has_valid() { # $1=authorized_keys path
+    local _ak="$1" _line _tok _type='' _blob='' _tmp
+    [[ -f "$_ak" && ! -L "$_ak" && -s "$_ak" ]] || return 1
+    # StrictModes: home, ~/.ssh and the file itself must not be
+    # group/world-writable, or sshd silently ignores the keys.
+    local _dir _home _mode
+    _dir=$(dirname -- "$_ak"); _home=$(dirname -- "$_dir")
+    for _mode in "$_home" "$_dir" "$_ak"; do
+        local _m
+        _m=$(stat -c %a -- "$_mode" 2>/dev/null || stat -f %Lp -- "$_mode" 2>/dev/null) || return 1
+        [[ "$_m" =~ ^[0-7]{3,4}$ ]] || return 1
+        (( (8#$_m & 8#022) == 0 )) || return 1
+    done
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _type=''; _blob=''
+        for _tok in $_line; do
+            case "$_tok" in
+                ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com|ssh-ed25519-cert-v01@openssh.com|ssh-rsa-cert-v01@openssh.com|ecdsa-sha2-nistp256-cert-v01@openssh.com|ecdsa-sha2-nistp384-cert-v01@openssh.com|ecdsa-sha2-nistp521-cert-v01@openssh.com)
+                    _type="$_tok" ;;
+                *)
+                    if [[ -n "$_type" && -z "$_blob" ]]; then _blob="$_tok"; fi ;;
+            esac
+        done
+        [[ -n "$_type" && -n "$_blob" ]] || continue
+        if command -v ssh-keygen >/dev/null 2>&1; then
+            _tmp=$(mktemp) || return 1
+            printf '%s %s\n' "$_type" "$_blob" > "$_tmp"
+            if ssh-keygen -l -f "$_tmp" >/dev/null 2>&1; then
+                rm -f -- "$_tmp"; return 0
+            fi
+            rm -f -- "$_tmp"
+        elif command -v python3 >/dev/null 2>&1; then
+            if python3 -I - "$_type" "$_blob" <<'PY_SSH_KEY_CHECK' 2>/dev/null
+import base64, struct, sys
+try:
+    raw = base64.b64decode(sys.argv[2], validate=True)
+    (ln,) = struct.unpack('>I', raw[:4])
+    embedded = raw[4:4 + ln].decode('ascii')
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if embedded == sys.argv[1] and len(raw) > 4 + ln else 1)
+PY_SSH_KEY_CHECK
+            then
+                return 0
+            fi
+        fi
+    done < "$_ak"
+    return 1
+}
+
 ssh_key_only_guide() {
     msg "$(tr_msg ssh_key_only_explain)"
+    local _sshd=''
+    _sshd=$(command -v sshd 2>/dev/null || true)
+    [[ -n "$_sshd" && -x "$_sshd" ]] || _sshd=/usr/sbin/sshd
+    [[ -x "$_sshd" ]] || _sshd=/usr/local/sbin/sshd
     local _ak='' _u _home
-    for _u in "${SUDO_USER:-}" root; do
+    for _u in "${SUDO_USER:-}" "${USER:-}" root; do
         [[ -n "$_u" ]] || continue
         _home=$(getent passwd "$_u" 2>/dev/null | cut -d: -f6)
-        if [[ -n "$_home" && -s "$_home/.ssh/authorized_keys" ]]; then
+        if [[ -n "$_home" ]] && ssh_authorized_keys_has_valid "$_home/.ssh/authorized_keys"; then
             _ak="$_home/.ssh/authorized_keys"; break
         fi
     done
-    if [[ -z "$_ak" ]] || ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+    if [[ -z "$_ak" || ! -x "$_sshd" ]] \
+       || ! "$_sshd" -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
         msg "${RED}$(tr_msg ssh_key_only_no_key)${NC}"
         return 1
     fi
     msg "$(tr_msg ssh_key_only_key_found)"
     confirm_yes_no "$(tr_msg ssh_key_only_confirm)" || return 0
-    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
-    install -d -m 755 /etc/ssh/sshd_config.d || return 1
+    local _drop_dir="${ABOX_SSH_DROPIN_DIR:-/etc/ssh/sshd_config.d}"
+    local _drop="$_drop_dir/00-a-box-key-only.conf"
+    install -d -m 755 -- "$_drop_dir" || return 1
+    [[ ! -L "$_drop" ]] || return 1
     printf '%s\n' '# Managed by A-Box' 'PasswordAuthentication no' \
         'KbdInteractiveAuthentication no' 'PubkeyAuthentication yes' > "$_drop" || return 1
     chmod 644 "$_drop" || return 1
-    if ! sshd -t 2>/dev/null; then
+    # Re-read the effective config: sshd -t alone cannot see a
+    # Match block or an earlier drop-in overriding these values.
+    local _eff
+    _eff=$("$_sshd" -T 2>/dev/null) || _eff=''
+    if ! "$_sshd" -t 2>/dev/null \
+       || ! grep -qi '^passwordauthentication no' <<<"$_eff" \
+       || ! grep -qi '^kbdinteractiveauthentication no' <<<"$_eff" \
+       || ! grep -qi '^pubkeyauthentication yes' <<<"$_eff"; then
         rm -f -- "$_drop"
         msg "${RED}$(tr_msg ssh_key_only_failed)${NC}"
         return 1
     fi
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-        || service ssh reload 2>/dev/null || true
+        || rc-service sshd reload 2>/dev/null || rc-service ssh reload 2>/dev/null \
+        || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || true
     msg "${GREEN}$(tr_msg ssh_key_only_done)${NC}"
 }
 
@@ -103480,14 +104207,14 @@ _TR_MSG['ru:ssh_key_only_item']='Вход только с помощью SSH-к�
 _TR_MSG['ru:ssh_key_only_explain']='Если вход по паролю через SSH отключен, войти в систему можно только с помощью ключа, и подбор пароля бесполезен. Сначала убедитесь, что вход с помощью ключа работает, и оставьте этот сеанс открытым.'
 _TR_MSG['ru:ssh_key_only_no_key']='Не найден подходящий открытый ключ SSH; операция отменена, изменения не внесены. Добавьте свой открытый ключ в файл `authorized_keys`, проверьте вход с помощью ключа, а затем отключите пароли.'
 _TR_MSG['ru:ssh_key_only_key_found']='Общедоступный ключ найден. Перед тем как продолжить, пожалуйста, убедитесь, что вход с помощью ключа работает в новом окне.'
-_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [да/нет] (Enter = «Нет»): '
+_TR_MSG['ru:ssh_key_only_confirm']='Подтвердить, что вход с помощью ключа работает, и отключить вход по паролю через SSH? [y/n] (Enter = «Нет»): '
 _TR_MSG['ru:ssh_key_only_failed']='Проверка конфигурации SSH завершилась неудачно; изменения отменены, ничего не вступило в силу.'
 _TR_MSG['ru:ssh_key_only_done']='Вход по паролю через SSH отключен; возможен только вход с помощью ключа. Это не затрагивает данный сеанс.'
 _TR_MSG['fa:ssh_key_only_item']='ورود تنها با کلید SSH (غیرفعال کردن رمز عبور)'
 _TR_MSG['fa:ssh_key_only_explain']='با غیرفعال کردن ورود با رمز عبور SSH، تنها کلید شما می‌تواند وارد شود و حدس زدن رمز عبور بی‌فایده است. ابتدا مطمئن شوید ورود با کلیدتان کار می‌کند و این جلسه را باز نگه دارید.'
 _TR_MSG['fa:ssh_key_only_no_key']='هیچ کلید عمومی SSH قابل استفاده‌ای یافت نشد؛ لغو شد، هیچ تغییری اعمال نشد. کلید عمومی خود را به فایل authorized_keys اضافه کنید، ورود با کلید را آزمایش کنید، سپس رمزهای عبور را غیرفعال کنید.'
 _TR_MSG['fa:ssh_key_only_key_found']='کلید عمومی یافت شد. لطفاً قبل از ادامه، تأیید کنید که ورود با کلید در پنجره‌ای جدید کار می‌کند.'
-_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [b/n] (Enter = خیر): '
+_TR_MSG['fa:ssh_key_only_confirm']='آیا ورود با کلید کار می‌کند و ورود با رمز عبور SSH را غیرفعال کنید؟ [y/n] (Enter = خیر): '
 _TR_MSG['fa:ssh_key_only_failed']='اعتبارسنجی پیکربندی SSH ناموفق بود؛ بازگشت به حالت اولیه، هیچ تغییری اعمال نشد.'
 _TR_MSG['fa:ssh_key_only_done']='ورود با رمز عبور SSH غیرفعال است؛ فقط ورود با کلید مجاز است. این جلسه تحت تأثیر قرار نمی‌گیرد.'
 _TR_MSG['ja:ssh_key_only_item']='SSHキーのみによるログイン（パスワードを無効化）'
@@ -103718,9 +104445,9 @@ _TR_MSG['ja:cn_block_whitelist_off_done']='プリセットのホワイトリス�
 _TR_MSG['zh:cn_block_suggested_toggle_item']='开关建议白名单（商店/地图/天气等常用域名放行）'
 _TR_MSG['en:cn_block_suggested_toggle_item']='Toggle the suggested whitelist (store/maps/weather and other common domains let through)'
 _TR_MSG['zh-tw:cn_block_suggested_toggle_item']='開關建議白名單（商店/地圖/天氣等常用域名放行）'
-_TR_MSG['zh:cn_block_suggested_state_on']='建议白名单：开（51 个常用域名放行）'
-_TR_MSG['en:cn_block_suggested_state_on']='Suggested whitelist: on (51 common domains let through)'
-_TR_MSG['zh-tw:cn_block_suggested_state_on']='建議白名單：開（51 個常用域名放行）'
+_TR_MSG['zh:cn_block_suggested_state_on']='建议白名单：开（138 个常用域名放行）'
+_TR_MSG['en:cn_block_suggested_state_on']='Suggested whitelist: on (138 common domains let through)'
+_TR_MSG['zh-tw:cn_block_suggested_state_on']='建議白名單：開（138 個常用域名放行）'
 _TR_MSG['zh:cn_block_suggested_state_off']='建议白名单：关'
 _TR_MSG['en:cn_block_suggested_state_off']='Suggested whitelist: off'
 _TR_MSG['zh-tw:cn_block_suggested_state_off']='建議白名單：關'
@@ -103734,13 +104461,13 @@ _TR_MSG['zh:cn_block_hktwmo_state_off']='港澳台：不屏蔽（默认）'
 _TR_MSG['en:cn_block_hktwmo_state_off']='Hong Kong/Taiwan/Macau: not blocked (default)'
 _TR_MSG['zh-tw:cn_block_hktwmo_state_off']='港澳台：不屏蔽（預設）'
 _TR_MSG['zh:cn_block_packs_state']='可选包已开：%s'
-_TR_MSG['en:cn_block_packs_state']='Optional packs on:%s'
+_TR_MSG['en:cn_block_packs_state']='Optional packs on: %s'
 _TR_MSG['zh-tw:cn_block_packs_state']='可選包已開：%s'
 _TR_MSG['zh:cn_block_full_alert']='提醒：大陆名单本周新增 %s 个精确域名，请复核白名单是否需要增补。'
 _TR_MSG['en:cn_block_full_alert']='Note: the mainland list gained %s new exact domains this week; please review whether the whitelist needs additions.'
 _TR_MSG['zh-tw:cn_block_full_alert']='提醒：大陸名單本週新增 %s 個精確域名，請複核白名單是否需要增補。'
 _TR_MSG['ru:cn_block_suggested_toggle_item']='Включить/выключить предложенный белый список (допускается доступ к магазинам, картам, сайтам о погоде и другим распространенным доменам)'
-_TR_MSG['ru:cn_block_suggested_state_on']='Рекомендуемый белый список: включен (доступ разрешен для 51 распространённого домена)'
+_TR_MSG['ru:cn_block_suggested_state_on']='Рекомендуемый белый список: включен (доступ разрешен для 138 распространённых доменов)'
 _TR_MSG['ru:cn_block_suggested_state_off']='Рекомендуемый белый список: отключен'
 _TR_MSG['ru:cn_block_hktwmo_toggle_item']='Включить также блокировку Гонконга / Тайваня / Макао (по умолчанию не заблокировано)'
 _TR_MSG['ru:cn_block_hktwmo_state_on']='Гонконг/Тайвань/Макао: также заблокировано'
@@ -103748,7 +104475,7 @@ _TR_MSG['ru:cn_block_hktwmo_state_off']='Гонконг/Тайвань/Мака�
 _TR_MSG['ru:cn_block_packs_state']='Дополнительные пакеты: %s'
 _TR_MSG['ru:cn_block_full_alert']='Примечание: на этой неделе в список континентальных доменов было добавлено %s новых точных доменов; пожалуйста, проверьте, не требуется ли пополнить белый список.'
 _TR_MSG['fa:cn_block_suggested_toggle_item']='فهرست سفید پیشنهادی را فعال/غیرفعال کنید (فهرست دامنه‌های رایجی مانند فروشگاه/نقشه‌ها/هوا و غیره که مجاز هستند)'
-_TR_MSG['fa:cn_block_suggested_state_on']='فهرست سفید پیشنهادی: روشن (۵۱ دامنهٔ عمومی مجاز)'
+_TR_MSG['fa:cn_block_suggested_state_on']='فهرست سفید پیشنهادی: روشن (۱۳۸ دامنهٔ عمومی مجاز)'
 _TR_MSG['fa:cn_block_suggested_state_off']='فهرست سفید پیشنهادی: خاموش'
 _TR_MSG['fa:cn_block_hktwmo_toggle_item']='مسدود کردن هنگ‌کنگ/تایوان/ماکائو را نیز فعال/غیرفعال کنید (به طور پیش‌فرض مسدود نیست)'
 _TR_MSG['fa:cn_block_hktwmo_state_on']='هنگ‌کنگ/تایوان/ماکائو: همچنین مسدود شده'
@@ -103756,12 +104483,12 @@ _TR_MSG['fa:cn_block_hktwmo_state_off']='هنگ‌کنگ/تایوان/ماکائ
 _TR_MSG['fa:cn_block_packs_state']='پک‌های اختیاری فعال: %s'
 _TR_MSG['fa:cn_block_full_alert']='توجه: فهرست سرزمین اصلی این هفته %s دامنهٔ دقیق جدید کسب کرد؛ لطفاً بررسی کنید که آیا فهرست سفید نیاز به افزودن دارد.'
 _TR_MSG['ja:cn_block_suggested_toggle_item']='推奨されるホワイトリストを有効／無効に切り替える（store、maps、weather などの一般的なドメインは通過させる）'
-_TR_MSG['ja:cn_block_suggested_state_on']='推奨ホワイトリスト：有効（51の一般的なドメインを通過させる）'
+_TR_MSG['ja:cn_block_suggested_state_on']='推奨ホワイトリスト：有効（138の一般的なドメインを通過させる）'
 _TR_MSG['ja:cn_block_suggested_state_off']='推奨されるホワイトリスト設定：オフ'
 _TR_MSG['ja:cn_block_hktwmo_toggle_item']='香港・台湾・マカオもブロックするように切り替える（デフォルトではブロックされていません）'
 _TR_MSG['ja:cn_block_hktwmo_state_on']='香港・台湾・マカオ：こちらもアクセスが制限されています'
 _TR_MSG['ja:cn_block_hktwmo_state_off']='香港／台湾／マカオ：ブロックなし（デフォルト）'
-_TR_MSG['ja:cn_block_packs_state']='%sのオプションパック：'
+_TR_MSG['ja:cn_block_packs_state']='有効なオプションパック：%s'
 _TR_MSG['ja:cn_block_full_alert']='注：今週、本土のリストに %s 件の新しい完全一致ドメインが追加されました。ホワイトリストへの追加が必要かどうかご確認ください。'
 _TR_MSG['zh:cn_block_ip_merge_toggle_item']='开关 IP 名单融合（APNIC 注册 + 地理补漏，默认开）'
 _TR_MSG['en:cn_block_ip_merge_toggle_item']='Toggle IP list fusion (APNIC registration + geography fill, on by default)'
@@ -103784,26 +104511,26 @@ _TR_MSG['ja:cn_block_ip_merge_state_off']='IPリスト：Loyalsoldierのみ（�
 _TR_MSG['zh:cn_block_tier_toggle_item']='切换白名单档位（必需档/大全档/关闭预置）'
 _TR_MSG['en:cn_block_tier_toggle_item']='Cycle whitelist tier (essential / full / preset off)'
 _TR_MSG['zh-tw:cn_block_tier_toggle_item']='切換白名單檔位（必需檔/大全檔/關閉預置）'
-_TR_MSG['zh:cn_block_tier_state_essential']='白名单档位：必需档（60 个域名放行，暴露面最小）'
-_TR_MSG['en:cn_block_tier_state_essential']='Whitelist tier: essential (60 domains let through, smallest exposure)'
-_TR_MSG['zh-tw:cn_block_tier_state_essential']='白名單檔位：必需檔（60 個域名放行，暴露面最小）'
-_TR_MSG['zh:cn_block_tier_state_full']='白名单档位：大全档（198 个域名 + 可选包放行，日常最不断网，能连到大陆 IP 的域名也最多）'
-_TR_MSG['en:cn_block_tier_state_full']='Whitelist tier: full (198 domains + optional packs let through; daily use breaks least, but the most domains may reach mainland IPs)'
-_TR_MSG['zh-tw:cn_block_tier_state_full']='白名單檔位：大全檔（198 個域名 + 可選包放行，日常最不斷網，能連到大陸 IP 的域名也最多）'
+_TR_MSG['zh:cn_block_tier_state_essential']='白名单档位：必需档（60 个域名 + 已启用可选包放行，暴露面最小）'
+_TR_MSG['en:cn_block_tier_state_essential']='Whitelist tier: essential (60 domains + enabled optional packs let through, smallest exposure)'
+_TR_MSG['zh-tw:cn_block_tier_state_essential']='白名單檔位：必需檔（60 個域名 + 已啟用可選包放行，暴露面最小）'
+_TR_MSG['zh:cn_block_tier_state_full']='白名单档位：大全档（198 个域名 + 已启用可选包放行，日常最不断网，能连到大陆 IP 的域名也最多）'
+_TR_MSG['en:cn_block_tier_state_full']='Whitelist tier: full (198 domains + enabled optional packs let through; daily use breaks least, but the most domains may reach mainland IPs)'
+_TR_MSG['zh-tw:cn_block_tier_state_full']='白名單檔位：大全檔（198 個域名 + 已啟用可選包放行，日常最不斷網，能連到大陸 IP 的域名也最多）'
 _TR_MSG['zh:cn_block_tier_state_off']='白名单档位：关闭预置（极致全拦，测速/推送/系统更新可能异常）'
 _TR_MSG['en:cn_block_tier_state_off']='Whitelist tier: preset off (strict block-everything; connectivity checks, push and system updates may misbehave)'
 _TR_MSG['zh-tw:cn_block_tier_state_off']='白名單檔位：關閉預置（極致全攔，測速/推送/系統更新可能異常）'
 _TR_MSG['ru:cn_block_tier_toggle_item']='Уровень белого списка цикла (необходимый / полный / отключен по умолчанию)'
-_TR_MSG['ru:cn_block_tier_state_essential']='Уровень «белого списка»: обязательный (пропускается 60 доменов, минимальный риск)'
-_TR_MSG['ru:cn_block_tier_state_full']='Уровень «белого списка»: полный (пропускаются 198 доменов + дополнительные пакеты; при ежедневном использовании нарушений происходит меньше всего, но наибольшее количество доменов может достигать IP-адресов на материке)'
+_TR_MSG['ru:cn_block_tier_state_essential']='Уровень «белого списка»: обязательный (пропускается 60 доменов + включённые дополнительные пакеты, минимальный риск)'
+_TR_MSG['ru:cn_block_tier_state_full']='Уровень «белого списка»: полный (пропускаются 198 доменов + включённые дополнительные пакеты; при ежедневном использовании нарушений происходит меньше всего, но наибольшее количество доменов может достигать IP-адресов на материке)'
 _TR_MSG['ru:cn_block_tier_state_off']='Уровень «Белый список»: по умолчанию выключен (строгий режим «блокировать всё»; проверки подключения, push-уведомления и системные обновления могут работать некорректно)'
 _TR_MSG['fa:cn_block_tier_toggle_item']='سطح لیست سفید چرخه (ضروری / کامل / پیش‌تنظیم خاموش)'
-_TR_MSG['fa:cn_block_tier_state_essential']='سطح لیست سفید: ضروری (عبور ۶۰ دامنه، کمترین میزان در معرض دید)'
-_TR_MSG['fa:cn_block_tier_state_full']='سطح لیست سفید: کامل (۱۹۸ دامنه + بسته‌های اختیاری مجاز؛ استفاده روزانه کمترین اختلال را ایجاد می‌کند، اما بیشترین دامنه‌ها ممکن است به آی‌پی‌های سرزمین اصلی برسند)'
+_TR_MSG['fa:cn_block_tier_state_essential']='سطح لیست سفید: ضروری (عبور ۶۰ دامنه + بسته‌های اختیاری فعال، کمترین میزان در معرض دید)'
+_TR_MSG['fa:cn_block_tier_state_full']='سطح لیست سفید: کامل (۱۹۸ دامنه + بسته‌های اختیاری فعال مجاز؛ استفاده روزانه کمترین اختلال را ایجاد می‌کند، اما بیشترین دامنه‌ها ممکن است به آی‌پی‌های سرزمین اصلی برسند)'
 _TR_MSG['fa:cn_block_tier_state_off']='سطح لیست سفید: پیش‌تنظیم خاموش (مسدودسازی سخت‌گیرانه همه‌چیز؛ بررسی‌های اتصال، به‌روزرسانی‌های پوش و سیستم ممکن است دچار اختلال شوند)'
 _TR_MSG['ja:cn_block_tier_toggle_item']='サイクルホワイトリストのレベル（必須／完全／プリセットオフ）'
-_TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメインを通過させ、リスクが最小限）'
-_TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋オプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
+_TR_MSG['ja:cn_block_tier_state_essential']='ホワイトリストのレベル：必須（60ドメイン＋有効なオプションパックを通過させ、リスクが最小限）'
+_TR_MSG['ja:cn_block_tier_state_full']='ホワイトリストのレベル：フル（198ドメイン＋有効なオプションパックが通過可能。日常的な利用では制限が最も少ないが、本土のIPアドレスに到達するドメイン数が最も多くなる可能性がある）'
 _TR_MSG['ja:cn_block_tier_state_off']='ホワイトリストのレベル：プリセットオフ（すべてを厳格にブロック。接続チェック、プッシュ通知、システムアップデートが正常に動作しない場合があります）'
 _TR_MSG['zh:cn_block_unmanaged_acl']='检测到 Hysteria 2 或 Shadowsocks-2022 配置里已有手工 ACL，未开启大陆黑名单，以免覆盖你的规则；请先移除手工 ACL 再开启。'
 _TR_MSG['en:cn_block_unmanaged_acl']='A hand-written ACL already exists in the Hysteria 2 or Shadowsocks-2022 config, so the mainland blacklist was not enabled, to avoid overwriting your rules. Remove the hand-written ACL first, then enable it.'
@@ -103908,7 +104635,19 @@ hy2_stats_ensure_config() {
            printf '%s\n' "$_block"; } > "$_tmp"; then
         rm -f -- "$_tmp"; return 1
     fi
-    chmod 600 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    # The service runs as abox-hysteria and reads this config as
+    # root:abox-hysteria 0640 (prepare_abox_runtime_read_file); a
+    # 0600 root:root replacement would lock it out on restart.
+    # Preserve the live owner/mode via chown/chmod_like, then
+    # normalize to root:abox-hysteria 0640 when running as root
+    # with the runtime group present (also heals a config a prior
+    # 0600 rewrite already broke).
+    _abox_chown_like "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+    _abox_chmod_like "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
+    if (( EUID == 0 )) && getent group abox-hysteria >/dev/null 2>&1; then
+        chown root:abox-hysteria "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+        chmod 640 "$_tmp" || { rm -f -- "$_tmp"; return 1; }
+    fi
     mv -f -- "$_tmp" "$_cfg" || { rm -f -- "$_tmp"; return 1; }
     return 3
 }
@@ -103944,11 +104683,15 @@ hy2_stats_snapshot() {
 # dir: delta = raw-last when raw>=last, else raw (restart reset).
 # Traffic between the last reconcile and a restart is unobservable
 # and lost; that bound is inherent to the stats API. First sight of
-# a user baselines cumulative=raw. Prints cumulative stats in the
-# hy2_stats_snapshot shape; rc 1 = persistence unavailable (caller
-# falls back to raw counters, the pre-Neon3 behaviour).
+# a user baselines cumulative=raw. Cumulative totals are monthly
+# (per-entry YYYY-MM stamp, reset on month change; see below).
+# Prints cumulative stats in the hy2_stats_snapshot shape; rc 1 =
+# persistence unavailable (caller falls back to raw counters, the
+# pre-Neon3 behaviour).
 hy2_traffic_cumulative() {
-    local _raw="$1" _f _prev='{}' _merged _fd=''
+    local _raw="$1" _f _prev='{}' _merged _fd='' _month
+    _month=$(date +%Y-%m)
+    [[ "$_month" =~ ^[0-9]{4}-[0-9]{2}$ ]] || return 1
     opt_ensure_state_dir || return 1
     _f="$(opt_state_dir)/hy2-traffic.json"
     # Serialize menu vs guard-tick reconciles: two concurrent merges
@@ -103961,8 +104704,19 @@ hy2_traffic_cumulative() {
     if [[ -f "$_f" && ! -L "$_f" ]] && jq -e 'type == "object"' "$_f" >/dev/null 2>&1; then
         _prev=$(cat -- "$_f" 2>/dev/null)
     fi
-    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" '
-        reduce ($raw | to_entries[]) as $e ($prev;
+    # Quotas are monthly: an entry stamped with an older YYYY-MM
+    # resets its cumulative to zero (last_* kept, so only the delta
+    # since the previous reconcile counts toward the new month;
+    # traffic between that reconcile and the month boundary is
+    # attributed to the new month -- the same unobservable-window
+    # bound as a restart). Legacy entries without a month adopt the
+    # current month without resetting.
+    _merged=$(jq -cn --argjson raw "$_raw" --argjson prev "$_prev" --arg month "$_month" '
+        ($prev | map_values(
+            if (.month // $month) != $month
+            then .up = 0 | .down = 0 | .month = $month
+            else .month = $month end)) as $base
+        | reduce ($raw | to_entries[]) as $e ($base;
             .[$e.key] = {
                 up:   ((.[$e.key].up   // 0) + (if $e.value.up   >= (.[$e.key].last_up   // 0)
                                                  then $e.value.up   - (.[$e.key].last_up   // 0)
@@ -103971,7 +104725,8 @@ hy2_traffic_cumulative() {
                                                  then $e.value.down - (.[$e.key].last_down // 0)
                                                  else $e.value.down end)),
                 last_up: $e.value.up,
-                last_down: $e.value.down
+                last_down: $e.value.down,
+                month: $month
             })' 2>/dev/null)
     if [[ -z "$_merged" ]] || ! printf '%s' "$_merged" | opt_write_state "$_f"; then
         eval "exec ${_fd}>&-" 2>/dev/null || true
@@ -104173,7 +104928,9 @@ opt_cert_inventory() {
         _found=1
         local _end _epoch _days _san
         _end=$(openssl x509 -in "$_f" -noout -enddate 2>/dev/null | cut -d= -f2-)
-        _epoch=$(date -d "$_end" +%s 2>/dev/null || printf '')
+        # BusyBox date -d rejects the openssl date format; the
+        # shared helper rewrites it to ISO first (src/07).
+        _epoch=$(_abox_openssl_date_to_epoch "$_end" 2>/dev/null || printf '')
         _san=$(openssl x509 -in "$_f" -noout -ext subjectAltName 2>/dev/null \
                | tail -n 1 | tr -d ' ' | cut -c1-80)
         if [[ "$_epoch" =~ ^[0-9]+$ ]]; then
@@ -104248,21 +105005,24 @@ opt_reality_patrol() {
     if [[ "$_force" != 'force' ]] && (( _now - _last < 3600 )); then return 0; fi
     # enumerate reality inbounds: core, tag, kind, cfg, sni
     local _rows=()
-    local _xcfg="${ABOX_XRAY_CFG:-/etc/xray/config.json}"
+    local _xcfg="${ABOX_XRAY_CFG:-/usr/local/etc/xray/config.json}"
     local _scfg="${ABOX_SINGBOX_CFG:-/etc/sing-box/config.json}"
+    # Both cores accept JSONC comments that jq rejects; read through
+    # jsonc_strip_comments like every other config reader, or a
+    # commented config silently enumerates zero patrol targets.
     if [[ -f "$_xcfg" ]] && command -v jq >/dev/null 2>&1; then
         while IFS=$'\t' read -r _tag _sni; do
             [[ -n "$_tag" && -n "$_sni" ]] && _rows+=("xray"$'\t'"$_tag"$'\t'"reality-xray"$'\t'"$_xcfg"$'\t'"$_sni")
-        done < <(jq -r '.inbounds[]? | select(.streamSettings.realitySettings)
+        done < <(jsonc_strip_comments "$_xcfg" 2>/dev/null | jq -r '.inbounds[]? | select(.streamSettings.realitySettings)
                         | [.tag, (.streamSettings.realitySettings.serverNames[0] // "")] | @tsv' \
-                    "$_xcfg" 2>/dev/null)
+                    2>/dev/null)
     fi
     if [[ -f "$_scfg" ]] && command -v jq >/dev/null 2>&1; then
         while IFS=$'\t' read -r _tag _sni; do
             [[ -n "$_tag" && -n "$_sni" ]] && _rows+=("sing-box"$'\t'"$_tag"$'\t'"reality-sb"$'\t'"$_scfg"$'\t'"$_sni")
-        done < <(jq -r '.inbounds[]? | select(.tls.reality.enabled == true)
+        done < <(jsonc_strip_comments "$_scfg" 2>/dev/null | jq -r '.inbounds[]? | select(.tls.reality.enabled == true)
                         | [.tag, (.tls.server_name // .tls.reality.handshake.server // "")] | @tsv' \
-                    "$_scfg" 2>/dev/null)
+                    2>/dev/null)
     fi
     local _row _core _tag _kind _cfg _sni _tier _fails _cool
     for _row in "${_rows[@]}"; do
@@ -104358,6 +105118,17 @@ opt_trial_confirm() {
     msg "${GREEN}$(tprintf opt_trial_confirmed "$_label")${NC}"
 }
 
+# Reload sshd across init systems: systemd (ssh|sshd unit),
+# OpenRC (rc-service sshd|ssh, e.g. Alpine), SysV service fallback.
+_opt_sshd_reload() {
+    systemctl reload ssh 2>/dev/null \
+        || systemctl reload sshd 2>/dev/null \
+        || rc-service sshd reload 2>/dev/null \
+        || rc-service ssh reload 2>/dev/null \
+        || service ssh reload 2>/dev/null \
+        || service sshd reload 2>/dev/null
+}
+
 # Called from the guard tick: restore on expired unconfirmed trial.
 opt_trial_check() {
     local _f; _f=$(opt_trial_file)
@@ -104375,10 +105146,10 @@ opt_trial_check() {
         local _tmp; _tmp=$(mktemp "$(dirname -- "$_file")/.trial.XXXXXX") || return 1
         if cat -- "$_snap" > "$_tmp" && chmod "$_mode" "$_tmp" && mv -f -- "$_tmp" "$_file"; then
             # SSH drop-in trials need a reload to take effect again.
-            if [[ "$_file" == /etc/ssh/* ]] && command -v sshd >/dev/null 2>&1; then
-                sshd -t 2>/dev/null && { systemctl reload ssh 2>/dev/null \
-                    || systemctl reload sshd 2>/dev/null \
-                    || service ssh reload 2>/dev/null || true; }
+            if [[ "$_file" == /etc/ssh/* \
+                  || "$_file" == "${ABOX_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}/"* ]] \
+               && command -v sshd >/dev/null 2>&1; then
+                sshd -t 2>/dev/null && { _opt_sshd_reload || true; }
             fi
             opt_notify_once "trial-rollback-${_deadline}" 0 \
                 "$(tr_msg opt_alert_trial_title)" \
@@ -104393,26 +105164,60 @@ opt_trial_check() {
 
 # SSH key-only with trial net: verify key login material exists first,
 # snapshot sshd drop-in dir file, apply, 10-minute confirm window.
+# The drop-in uses a 00- prefix: sshd takes the FIRST obtained value
+# for most options and reads sshd_config.d in lexical order, so a
+# 99- file loses to cloud-init/50- drop-ins that enable passwords.
+# A legacy 99-a-box-key-only.conf is left in place: it is part of
+# the pre-trial state a rollback must preserve.
 opt_ssh_key_only_trial() {
-    local _drop='/etc/ssh/sshd_config.d/99-a-box-key-only.conf'
-    local _keys=''
-    for _keys in /root/.ssh/authorized_keys "${HOME:-/root}/.ssh/authorized_keys"; do
-        [[ -s "$_keys" ]] && break
-        _keys=''
+    local _dropdir="${ABOX_SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}"
+    local _drop="$_dropdir/00-a-box-key-only.conf"
+    local _keys='' _home='' _cand
+    local -a _homes=(/root "${HOME:-/root}")
+    # Run via sudo, HOME is /root and the login user's keys live in
+    # their own home; check SUDO_USER's authorized_keys too.
+    if [[ "${SUDO_USER:-}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+        _home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+        [[ "$_home" == /* ]] && _homes+=("$_home")
+    fi
+    for _home in "${_homes[@]}"; do
+        for _cand in "$_home/.ssh/authorized_keys" "$_home/.ssh/authorized_keys2"; do
+            [[ -s "$_cand" ]] && { _keys="$_cand"; break 2; }
+        done
     done
     [[ -n "$_keys" ]] || { msg "${RED}$(tr_msg opt_trial_no_key)${NC}"; return 1; }
-    mkdir -p /etc/ssh/sshd_config.d || return 1
-    [[ -f "$_drop" ]] || { : > "$_drop"; chmod 600 "$_drop"; }
+    [[ ! -L "$_dropdir" ]] || return 1
+    mkdir -p -- "$_dropdir" || return 1
+    [[ ! -L "$_drop" ]] || return 1
+    if [[ ! -f "$_drop" ]]; then
+        # noclobber create: never truncate through a planted symlink.
+        ( umask 077; set -C; : > "$_drop" ) 2>/dev/null || return 1
+        chmod 600 "$_drop" || return 1
+    fi
     opt_trial_begin 'ssh-key-only' "$_drop" 10 || return 1
-    printf '# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
-        > "$_drop" || return 1
-    chmod 600 "$_drop"
-    if ! sshd -t 2>/dev/null; then
+    local _tmp
+    _tmp=$(mktemp "$_dropdir/.a-box-key-only.XXXXXX") || { opt_trial_check_now || true; return 1; }
+    if ! printf '# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+            > "$_tmp" || ! chmod 600 "$_tmp" || ! mv -f -- "$_tmp" "$_drop"; then
+        rm -f -- "$_tmp"
+        opt_trial_check_now || true
+        return 1
+    fi
+    # sshd -t only proves the config parses; sshd -T proves the
+    # effective values actually disable password/keyboard-interactive
+    # auth (an earlier drop-in or main-config setting could win).
+    local _eff=''
+    _eff=$(sshd -T 2>/dev/null) || _eff=''
+    if ! sshd -t 2>/dev/null \
+       || ! grep -qi '^passwordauthentication no$' <<<"$_eff" \
+       || ! grep -qi '^kbdinteractiveauthentication no$' <<<"$_eff"; then
         opt_trial_check_now || true
         msg "${RED}$(tr_msg opt_trial_sshd_bad)${NC}"; return 1
     fi
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
-        || service ssh reload 2>/dev/null || true
+    if ! _opt_sshd_reload; then
+        opt_trial_check_now || true
+        msg "${RED}$(tr_msg opt_trial_sshd_bad)${NC}"; return 1
+    fi
     msg "${YELLOW}$(tr_msg opt_trial_ssh_applied)${NC}"
 }
 
@@ -104686,15 +105491,15 @@ _TR_MSG['fa:opt_hy2_stats_unavail']='نمی‌توان آمار ترافیک Hys
 _TR_MSG['ja:opt_hy2_stats_unavail']='「Hysteria 2」のトラフィック統計を読み取れません（サービスが停止しているか、統計APIが有効になっていません）。'
 _TR_MSG['zh:opt_hy2_no_registry']='没有 Hysteria 2 多用户记录。'
 _TR_MSG['en:opt_hy2_no_registry']='No Hysteria 2 multi-user registry found.'
-_TR_MSG['zh-tw:opt_hy2_no_registry']='未找到《No Hysteria 2》的多使用者登錄檔。'
-_TR_MSG['ru:opt_hy2_no_registry']='Реестр No Hysteria 2 для нескольких пользователей не найден.'
-_TR_MSG['fa:opt_hy2_no_registry']='هیچ رجیستری چندکاربره No Hysteria 2 یافت نشد.'
-_TR_MSG['ja:opt_hy2_no_registry']='「No Hysteria 2」のマルチユーザーレジストリが見つかりませんでした。'
+_TR_MSG['zh-tw:opt_hy2_no_registry']='沒有 Hysteria 2 多使用者記錄。'
+_TR_MSG['ru:opt_hy2_no_registry']='Реестр Hysteria 2 для нескольких пользователей не найден.'
+_TR_MSG['fa:opt_hy2_no_registry']='هیچ رجیستری چندکاربره Hysteria 2 یافت نشد.'
+_TR_MSG['ja:opt_hy2_no_registry']='Hysteria 2 のマルチユーザーレジストリが見つかりませんでした。'
 _TR_MSG['zh:opt_hy2_quota_line']='用户 %s：已用 %s GB / 限额 %s GB（%s%%）'
 _TR_MSG['en:opt_hy2_quota_line']='User %s: used %s GB / quota %s GB (%s%%)'
 _TR_MSG['zh-tw:opt_hy2_quota_line']='使用者 %s：已使用 %s GB / 配額 %s GB (%s%%)'
 _TR_MSG['ru:opt_hy2_quota_line']='Пользователь %s: использовано %s ГБ / квота %s ГБ (%s%%)'
-_TR_MSG['fa:opt_hy2_quota_line']='کاربر %s: مصرف %s گیگابایت / سهمیه %s گیگابایت (%s__درصد__)'
+_TR_MSG['fa:opt_hy2_quota_line']='کاربر %s: مصرف %s گیگابایت / سهمیه %s گیگابایت (%s%%)'
 _TR_MSG['ja:opt_hy2_quota_line']='ユーザー %s：使用量 %s GB / 割り当て量 %s GB (%s%%)'
 _TR_MSG['zh:opt_hy2_readonly_note']='只读对账：只提醒不踢人、不停用；限额硬执行等数字验准后再开。'
 _TR_MSG['en:opt_hy2_readonly_note']='Read-only reconciliation: warns only, never kicks or disables; hard quota waits until the numbers are proven.'
@@ -104872,10 +105677,10 @@ _TR_MSG['fa:opt_patrol_line']='گشت %s/%s هدف %s: سطح %s، %s شکست�
 _TR_MSG['ja:opt_patrol_line']='パトロール %s/%s ターゲット %s：ティア %s、%s 回連続の失敗'
 _TR_MSG['zh:opt_patrol_no_candidate']='Reality 目标 %s 连续巡检失败，且没有已验证的备用目标可换，请进 SNI 优选手动换。'
 _TR_MSG['en:opt_patrol_no_candidate']='Reality target %s keeps failing patrol and no verified backup target is available; pick one manually in SNI selection.'
-_TR_MSG['zh-tw:opt_patrol_no_candidate']='實際目標 %s 持續未能通過巡邏檢查，且沒有可用的已驗證備用目標；請在 SNI 選擇中手動選取一個。'
-_TR_MSG['ru:opt_patrol_no_candidate']='Цель «Реальность» %s постоянно не проходит проверку патрулирования, и подходящей альтернативной цели нет; выберите её вручную в меню выбора SNI.'
-_TR_MSG['fa:opt_patrol_no_candidate']='هدف واقعی %s همچنان در گشت‌زنی شکست می‌خورد و هیچ هدف پشتیبان تأییدشده‌ای در دسترس نیست؛ یکی را به‌صورت دستی در انتخاب SNI انتخاب کنید.'
-_TR_MSG['ja:opt_patrol_no_candidate']='リアリティターゲット %s はパトロールに繰り返し失敗しており、検証済みのバックアップターゲットも利用できません。SNI 選択画面で手動で1つ選択してください。'
+_TR_MSG['zh-tw:opt_patrol_no_candidate']='Reality 目標 %s 持續巡檢失敗，且沒有已驗證的備用目標可換，請進 SNI 優選手動換。'
+_TR_MSG['ru:opt_patrol_no_candidate']='Цель Reality %s постоянно не проходит патрульную проверку, и проверенной запасной цели нет; выберите её вручную в меню выбора SNI.'
+_TR_MSG['fa:opt_patrol_no_candidate']='هدف Reality %s همچنان در گشت‌زنی شکست می‌خورد و هیچ هدف پشتیبان تأییدشده‌ای در دسترس نیست؛ یکی را به‌صورت دستی در انتخاب SNI انتخاب کنید.'
+_TR_MSG['ja:opt_patrol_no_candidate']='Reality ターゲット %s はパトロールに繰り返し失敗しており、検証済みのバックアップターゲットも利用できません。SNI 選択画面で手動で1つ選択してください。'
 _TR_MSG['zh:opt_patrol_candidate_bad']='备用目标 %s 巡检等级 %s 不合格，未切换。'
 _TR_MSG['en:opt_patrol_candidate_bad']='Backup target %s probes tier %s, not good enough; not switching.'
 _TR_MSG['zh-tw:opt_patrol_candidate_bad']='備份目標 %s 偵測到層級 %s，表現未達標；不會進行切換。'
@@ -104884,16 +105689,16 @@ _TR_MSG['fa:opt_patrol_candidate_bad']='هدف پشتیبان %s لایه %s ر�
 _TR_MSG['ja:opt_patrol_candidate_bad']='バックアップ先 %s がティア %s を検出しましたが、不十分です。切り替えを行いません。'
 _TR_MSG['zh:opt_patrol_switched']='Reality 目标已从 %s 自动切换到已验证的 %s，客户端链接里的 sni 需要同步更新。'
 _TR_MSG['en:opt_patrol_switched']='Reality target auto-switched from %s to verified %s; update the sni in client links to match.'
-_TR_MSG['zh-tw:opt_patrol_switched']='實體目標已自動從 %s 切換至已驗證的 %s；請更新客戶端連結中的 SNI 以配合此變更。'
-_TR_MSG['ru:opt_patrol_switched']='Целевой адрес в реальности был автоматически сменён с %s на проверенный %s; обновите SNI в клиентских соединениях соответствующим образом.'
-_TR_MSG['fa:opt_patrol_switched']='هدف واقعیت به‌طور خودکار از %s به %s تأییدشده سوئیچ شد؛ sni در لینک‌های کلاینت را برای مطابقت به‌روزرسانی کنید.'
-_TR_MSG['ja:opt_patrol_switched']='リアリティターゲットが %s から検証済みの %s に自動切り替えられました。これに合わせて、クライアントリンクの SNI を更新してください。'
+_TR_MSG['zh-tw:opt_patrol_switched']='Reality 目標已從 %s 自動切換到已驗證的 %s，客戶端連結裡的 sni 需要同步更新。'
+_TR_MSG['ru:opt_patrol_switched']='Цель Reality автоматически переключена с %s на проверенную %s; обновите sni в клиентских ссылках.'
+_TR_MSG['fa:opt_patrol_switched']='هدف Reality به‌طور خودکار از %s به %s تأییدشده سوئیچ شد؛ sni در لینک‌های کلاینت را برای مطابقت به‌روزرسانی کنید.'
+_TR_MSG['ja:opt_patrol_switched']='Reality ターゲットが %s から検証済みの %s に自動切り替えられました。これに合わせて、クライアントリンクの SNI を更新してください。'
 _TR_MSG['zh:opt_patrol_switch_fail']='Reality 目标从 %s 切换到 %s 失败，已保持原样。'
 _TR_MSG['en:opt_patrol_switch_fail']='Switching Reality target from %s to %s failed; original kept.'
-_TR_MSG['zh-tw:opt_patrol_switch_fail']='將「現實目標」從 %s 切換至 %s 失敗；維持原始設定。'
+_TR_MSG['zh-tw:opt_patrol_switch_fail']='Reality 目標從 %s 切換至 %s 失敗，已保持原樣。'
 _TR_MSG['ru:opt_patrol_switch_fail']='Не удалось сменить цель Reality с %s на %s; сохранена исходная цель.'
-_TR_MSG['fa:opt_patrol_switch_fail']='تغییر هدف واقعیت از %s به %s ناموفق بود؛ هدف اصلی حفظ شد.'
-_TR_MSG['ja:opt_patrol_switch_fail']='現実のターゲットを %s から %s へ切り替えることに失敗しました。元のターゲットが維持されました。'
+_TR_MSG['fa:opt_patrol_switch_fail']='تغییر هدف Reality از %s به %s ناموفق بود؛ هدف اصلی حفظ شد.'
+_TR_MSG['ja:opt_patrol_switch_fail']='Reality ターゲットを %s から %s へ切り替えることに失敗しました。元のターゲットが維持されました。'
 _TR_MSG['zh:opt_trial_none']='当前没有待确认的试运行变更。'
 _TR_MSG['en:opt_trial_none']='No trial change awaiting confirmation.'
 _TR_MSG['zh-tw:opt_trial_none']='尚無待確認的試用變更。'
@@ -104980,10 +105785,10 @@ _TR_MSG['fa:opt_alert_reboot_title']='راه‌اندازی مجدد سیستم 
 _TR_MSG['ja:opt_alert_reboot_title']='システムの再起動が必要です'
 _TR_MSG['zh:opt_alert_sni_title']='Reality 目标巡检'
 _TR_MSG['en:opt_alert_sni_title']='Reality target patrol'
-_TR_MSG['zh-tw:opt_alert_sni_title']='現實目標巡邏'
-_TR_MSG['ru:opt_alert_sni_title']='Патрулирование реальных целей'
-_TR_MSG['fa:opt_alert_sni_title']='گشت هدف واقعیت'
-_TR_MSG['ja:opt_alert_sni_title']='実戦目標パトロール'
+_TR_MSG['zh-tw:opt_alert_sni_title']='Reality 目標巡檢'
+_TR_MSG['ru:opt_alert_sni_title']='Патруль цели Reality'
+_TR_MSG['fa:opt_alert_sni_title']='گشت هدف Reality'
+_TR_MSG['ja:opt_alert_sni_title']='Reality ターゲット巡回'
 _TR_MSG['zh:opt_alert_trial_title']='试运行自动恢复'
 _TR_MSG['en:opt_alert_trial_title']='Trial change auto-reverted'
 _TR_MSG['zh-tw:opt_alert_trial_title']='試行變更已自動還原'
@@ -105029,7 +105834,7 @@ run_self_tests() {
     local tmp failures=0 real_abox_sig='' real_abox_exists=0 selftest_prev_exit_trap selftest_prev_umask selftest_sni_seed='' selftest_script_dir=''
     selftest_prev_umask=$(umask)
     umask 077
-    tmp=$(mktemp -d /tmp/A-Box-selftest.XXXXXX) || { umask "$selftest_prev_umask"; exit 1; }
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/A-Box-selftest.XXXXXX") || { umask "$selftest_prev_umask"; exit 1; }
     selftest_prev_exit_trap=$(trap -p EXIT || true)
     # Capture the absolute temp path in the EXIT trap itself. Bash function-local
     # variables may be out of scope when an unexpected exit reaches a trap.
@@ -105198,7 +106003,112 @@ PY_ABOX_SIG
         echo 'FAIL: static source extraction for regression guards'; failures=$((failures + 1))
     elif [[ ! -s "$source_body_file" ]] || grep -q '^run_self_tests() {$' "$source_body_file"; then
         echo 'FAIL: static source snapshot inconsistent (empty or contains self-test region)'; failures=$((failures + 1))
+    elif ! grep -Fxq -- "$(tail -n 1 "$0")" "$source_body_file"; then
+        # Truncated snapshot (e.g. ENOSPC mid-sed on a full tmpfs):
+        # the last line of $0 sits after the excluded self-test
+        # region, so its absence proves the snapshot is incomplete
+        # and every later guard would report a misleading missing
+        # needle. Fail once, clearly, instead of hundreds of times.
+        echo 'FAIL: static source snapshot truncated (tail sentinel missing)'; failures=$((failures + 1))
     fi
+    # ENOSPC preflight: the snapshot plus fixtures need tens of MB
+    # under $tmp. On a nearly-full shared tmpfs the run otherwise
+    # degrades into hundreds of misleading guard failures (fixture
+    # writes fail, grep then reports existing needles as missing).
+    # Abort once with the real cause. Unparseable df output does
+    # not block the run (the guards themselves still fail closed).
+    local _st_avail_kb=''
+    _st_avail_kb=$(df -Pk "$tmp" 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [[ "$_st_avail_kb" =~ ^[0-9]+$ ]] && (( _st_avail_kb < 32768 )); then
+        echo "FAIL: insufficient free space for self-test temp dir ($tmp: ${_st_avail_kb}KB free, need >=32768KB); free space or point TMPDIR elsewhere and re-run"
+        failures=$((failures + 1))
+        selftest_cleanup
+        return 1
+    fi
+    # Core-family completeness guard: every core family must be mapped
+    # at every dispatch site below. shadowsocks was missing from all
+    # of them (remove-all, binary, residue, user registries, status
+    # label, firewall Before=, and the four _tx_family mappings) while
+    # the other families were present, so a shadowsocks stack survived
+    # the uninstall/rollback paths keyed off these tables. Enumerate
+    # the full family set and fail once per missing mapping. Pure
+    # mapping functions are called for real; destructive or
+    # environment-dependent sites are checked in the source snapshot
+    # above, which excludes this self-test region, so an assertion can
+    # never match itself. Comment lines are stripped from extracted
+    # bodies so a mention in a comment cannot fake a mapping.
+    local _cf_fam='' _cf_out='' _cf_rc=0 _cf_dir='' _cf_body='' _cf_archive=''
+    # Heredoc-aware body extraction: a bare } inside a heredoc (e.g.
+    # an OpenRC start_pre() in a unit heredoc) must not truncate the
+    # body, or every needle after it reports missing. Heredoc bodies
+    # are skipped entirely, so a needle inside one cannot fake a hit.
+    _corefam_body() {
+        awk -v fn="$1" '
+            $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
+            in_fn && $0 == "}" { exit }
+            in_fn && $0 ~ /^[[:space:]]*#/ { next }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d }
+                    print line }
+        ' "$source_body_file"
+    }
+    _cf_archive="$tmp/corefam-empty.tar.gz"
+    if selftest_has python3; then
+        python3 -I -c 'import sys, tarfile; tarfile.open(sys.argv[1], "w:gz").close()' "$_cf_archive" 2>/dev/null || _cf_archive=''
+    else
+        _cf_archive=''
+    fi
+    for _cf_fam in xray sing-box hysteria shadowsocks xray-latest; do
+        # remove_all_owned_core_families is destructive: static check
+        # for the per-family removal call.
+        _cf_body=$(_corefam_body remove_all_owned_core_families)
+        grep -Fq "remove_owned_core_family $_cf_fam " <<< "$_cf_body" || { echo "FAIL: core family $_cf_fam missing from remove_all_owned_core_families"; failures=$((failures + 1)); }
+        # core_family_binary_of: pure mapping, call it.
+        _cf_out=$(core_family_binary_of "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from core_family_binary_of"; failures=$((failures + 1)); }
+        # core_family_residue_paths: pure mapping, call it; a mapping
+        # yields at least the binary and the config dir (two lines).
+        _cf_out=$(core_family_residue_paths "$_cf_fam" 2>/dev/null) && [[ "$_cf_out" == *$'\n'* ]] || { echo "FAIL: core family $_cf_fam missing from core_family_residue_paths"; failures=$((failures + 1)); }
+        # users_registries_remove_core: behavioral fixture in $tmp.
+        # Hysteria registries carry both hy2 and hysteria prefixes;
+        # every other family uses its own name as the prefix. A
+        # missing mapping is a silent no-op (rc 0, file left behind),
+        # so assert the fixture files are actually gone.
+        _cf_dir="$tmp/corefam-users-$_cf_fam"
+        mkdir -p "$_cf_dir"
+        if [[ "$_cf_fam" == 'hysteria' ]]; then
+            printf '%s' '{}' > "$_cf_dir/hy2__corefam.json"
+            printf '%s' '{}' > "$_cf_dir/hysteria__corefam.json"
+        else
+            printf '%s' '{}' > "$_cf_dir/${_cf_fam}__corefam.json"
+        fi
+        ( ABOX_USERS_DIR="$_cf_dir" users_registries_remove_core "$_cf_fam" ) >/dev/null 2>&1; _cf_rc=$?
+        if (( _cf_rc != 0 )) || [[ -n "$(ls -A "$_cf_dir" 2>/dev/null)" ]]; then
+            echo "FAIL: core family $_cf_fam missing from users_registries_remove_core"; failures=$((failures + 1))
+        fi
+        # build_status_str needs owned live services: static check
+        # that the family is both iterated and has a display label.
+        _cf_body=$(_corefam_body build_status_str)
+        { grep -Eq "^[[:space:]]*for srv in (.*[[:space:]])?${_cf_fam}([[:space:]]|;)" <<< "$_cf_body" && grep -Fq "${_cf_fam})" <<< "$_cf_body"; } || { echo "FAIL: core family $_cf_fam missing from build_status_str"; failures=$((failures + 1)); }
+        # Firewall unit Before= ordering (heredoc in the snapshot).
+        grep -Eq "^Before=(.*[[:space:]])?${_cf_fam}\\.service([[:space:]]|\$)" "$source_body_file" || { echo "FAIL: core family $_cf_fam missing from firewall unit Before="; failures=$((failures + 1)); }
+        # The four _tx_family mappings.
+        _cf_out=$(_tx_family_config_path "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from _tx_family_config_path"; failures=$((failures + 1)); }
+        _cf_out=$(_tx_family_config_archive_member "$_cf_fam" 2>/dev/null) && [[ -n "$_cf_out" ]] || { echo "FAIL: core family $_cf_fam missing from _tx_family_config_archive_member"; failures=$((failures + 1)); }
+        { _cf_out=$( effective_init_system() { printf '%s\n' systemd; }; _tx_family_unit_path "$_cf_fam" 2>/dev/null ) && [[ -n "$_cf_out" ]] && _cf_out=$( effective_init_system() { printf '%s\n' openrc; }; _tx_family_unit_path "$_cf_fam" 2>/dev/null ) && [[ -n "$_cf_out" ]]; } || { echo "FAIL: core family $_cf_fam missing from _tx_family_unit_path"; failures=$((failures + 1)); }
+        # _tx_family_binary_matches_backup: rc 2 means unknown family
+        # (fail closed); against an empty archive a mapped family
+        # returns 0 or 1 depending on whether a live binary exists.
+        # Without python3 for the archive fixture, fall back to the
+        # case-label check in the snapshot.
+        if [[ -n "$_cf_archive" ]]; then
+            _tx_family_binary_matches_backup "$_cf_fam" "$_cf_archive" >/dev/null 2>&1; _cf_rc=$?
+            (( _cf_rc != 2 )) || { echo "FAIL: core family $_cf_fam missing from _tx_family_binary_matches_backup"; failures=$((failures + 1)); }
+        else
+            _cf_body=$(_corefam_body _tx_family_binary_matches_backup)
+            grep -Eq "^[[:space:]]*${_cf_fam}\)" <<< "$_cf_body" || { echo "FAIL: core family $_cf_fam missing from _tx_family_binary_matches_backup"; failures=$((failures + 1)); }
+        fi
+    done
     # BusyBox tar rejects GNU --owner/--group; prefer GNU flags, else python, else plain tar.
     # Third arg force_root=1 rewrites members to uid/gid 0 (good/bad fixtures). Default preserves
     # on-disk ownership (needed for ACME runtime-owned backup acceptance tests).
@@ -110219,13 +111129,19 @@ PY_F05_TPUB
     # can never match their own assertion lines. The closing brace is
     # matched as a bare `}` line: deploy_singbox embeds lines starting
     # with }" inside a quoted string, which a /^}/ end would mistake
-    # for the function's closing brace.
+    # for the function's closing brace. Heredoc bodies are tracked
+    # and skipped for the same reason: unit heredocs now embed an
+    # OpenRC start_pre() whose closing brace is a bare `}` line, and
+    # truncating there made every later needle report missing
+    # (13 ordering guards, 2026-12-12).
     g2_ordered_in_func() {
         awk -v fn="$1" -v before="$2" -v after="$3" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && bl == 0 && index(line, before) { bl = NR }
             in_fn && al == 0 && index(line, after) { al = NR }
             END { exit (bl > 0 && al > 0 && bl < al) ? 0 : 1 }
@@ -110234,9 +111150,11 @@ PY_F05_TPUB
     g2_func_contains() {
         awk -v fn="$1" -v pat="$2" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && index(line, pat) { found = 1; exit 0 }
             END { exit(found ? 0 : 1) }
         ' "$source_body_file"
@@ -110253,9 +111171,11 @@ PY_F05_TPUB
     g2_func_count() {
         awk -v fn="$1" -v pat="$2" -v want="$3" '
             $0 == fn "() {" { in_fn = 1; next }
+            in_fn && hd != "" { t = $0; sub(/^[[:space:]]+/, "", t); if (t == hd) hd = ""; next }
             in_fn && $0 == "}" { exit }
             in_fn && $0 ~ /^[[:space:]]*#/ { next }
-            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line) }
+            in_fn { line = $0; sub(/[[:space:]]#.*$/, "", line)
+                    if (match(line, /<<-?[^A-Za-z_[:space:]]?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(line, RSTART, RLENGTH); gsub(/[^A-Za-z0-9_]/, "", d); hd = d } }
             in_fn && index(line, pat) { n++ }
             END { exit(n == want ? 0 : 1) }
         ' "$source_body_file"

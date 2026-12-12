@@ -3300,7 +3300,7 @@ rollback_abox_new_swap() {
         chmod "$_orig_mode" "$rollback_tmp" || { rm -f "$rollback_tmp";
             return 1
         }
-        chown --reference=/etc/fstab "$rollback_tmp" 2>/dev/null || true
+        _abox_chown_like "$rollback_tmp" /etc/fstab 2>/dev/null || true
         mv -f "$rollback_tmp" /etc/fstab || { rm -f "$rollback_tmp"; return 1; }
     fi
     swapfile_active_state
@@ -3482,7 +3482,7 @@ setup_swap_2g() {
                 rm -f "$fstab_backup" || true
                 die "$(tr_msg setup_swap_2g_fstab_perm_failed_rolled_back)"
             }
-            chown --reference=/etc/fstab "$fstab_tmp" 2>/dev/null || true
+            _abox_chown_like "$fstab_tmp" /etc/fstab 2>/dev/null || true
             if ! mv -f "$fstab_tmp" /etc/fstab; then
                 rm -f "$fstab_tmp"
                 if ! rollback_abox_new_swap "$fstab_backup"; then
@@ -4394,7 +4394,7 @@ remove_abox_swap() {
     chmod "$_orig_mode" "$tmp" || { rm -f "$tmp";
         rm -f "$backup"; return 1
     }
-    chown --reference=/etc/fstab "$tmp" 2>/dev/null || true
+    _abox_chown_like "$tmp" /etc/fstab 2>/dev/null || true
     mv -f "$tmp" /etc/fstab || { rm -f "$tmp" "$backup"; return 1; }
 
 
@@ -6729,7 +6729,7 @@ write_private_sidecar() {
     # 07a-M2: the re-check above still leaves a window before mv, so
     # publish with -T as well: a directory appearing in that window
     # must fail loudly instead of swallowing the tmp file inside it.
-    mv -Tf -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
+    _abox_mv_replace "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
 }
 
 ensure_backup_auth_key() {
@@ -7844,7 +7844,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest|cn-block) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;
@@ -8099,6 +8099,14 @@ normalize_restored_runtime_ownership() {
             [[ -d /usr/local/etc/xray && ! -L /usr/local/etc/xray ]] || return 1
             chown -R "root:$group" /usr/local/etc/xray || return 1
             chmod 750 /usr/local/etc/xray || return 1
+            ;;
+        shadowsocks)
+            # Neon-final sweep (20261211): this branch was missing, so
+            # restoring a shadowsocks family always failed here
+            # (restore_core_family_from_backup loops all four cores).
+            [[ -d /etc/shadowsocks && ! -L /etc/shadowsocks ]] || return 1
+            chown -R "root:$group" /etc/shadowsocks || return 1
+            chmod 750 /etc/shadowsocks || return 1
             ;;
         xray-latest)
             [[ -d /etc/ddr/xray-latest && ! -L /etc/ddr/xray-latest ]] || return 1
@@ -9269,7 +9277,7 @@ backup_current_config() {
     # error). The fallback now mixes in $RANDOM and nanoseconds,
     # and publication below refuses a pre-existing destination
     # instead of overwriting it with mv -f.
-    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$(date +%N)")
+    ts=$(date +%Y%m%d-%H%M%S); unique=$(openssl rand -hex 3 2>/dev/null || printf '%s-%s-%s' "$$" "$RANDOM" "$RANDOM")
     backup_dir="${1:-$ABOX_DIR/backups}"
     [[ "$backup_dir" == /* ]] || die 'Backup directory must be an absolute path.'
     path_parent_chain_safe "$backup_dir/.A-Box-backup-destination" || die 'Backup directory parent chain is unsafe.'

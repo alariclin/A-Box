@@ -3,7 +3,7 @@
   <h1>A-Box</h1>
   <p><b>Linux 网络服务一键部署与管理工具箱</b> — 单文件 Bash 脚本 · Xray / sing-box / Hysteria 2 · 六种语言菜单</p>
   <p>
-    <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="license">
+    <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
     <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
@@ -38,27 +38,27 @@ XHTTP-CDN（菜单 18 → 8 → 2）：
 ![XHTTP-CDN](docs/showcase-xhttp-cdn-zh.png)
 选项：Trojan-Reality (Xray/sing-box)、TUIC (sing-box)、AnyTLS (sing-box)、SOCKS5/Mixed (Xray/sing-box)、ShadowTLS (sing-box)、Argo (CDN)、Snell-V6 (sing-box)、VLESS-XHTTP-Reality、Shadowsocks-2022 (shadowsocks-rust)
 
-大陆黑名单（工具箱第 5 项）：
+大陆黑名单（工具箱第 19 项）：
 
 ![cn-block](docs/showcase-cn-block-zh.png)
 
 ## 这是什么
 
-A-Box 是一个单文件 Bash 脚本（`install.sh`，约 111,470 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
+A-Box 是一个单文件 Bash 脚本（`install.sh`，约 112,390 行），用于在 Linux VPS 上部署和维护代理与网络服务。它负责安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，脚本不会部署任何东西；破坏性操作都会先要求确认。
 
 ## 快速开始
 
 官方来源，命令已锁定到不可变的提交：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/5f06aea35b930b6b44826ad27193a561088a6ebb/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方镜像（与上面是同一个锁定文件，仅作传输通道，不是官方入口）。不要直接运行：先下载，再与官方来源逐字节比对，通过后才运行。仅在信任该代理时使用镜像；未经核对的镜像文件不得用于生产：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/5f06aea35b930b6b44826ad27193a561088a6ebb/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/5f06aea35b930b6b44826ad27193a561088a6ebb/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
@@ -120,17 +120,18 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | 6 | 交换内存（zram / Swap）| 14 | 多用户 / 订阅链接导出 |
 | 7 | VPS 一键优化 | 15 | Wallos 安装 / 升级 / 备份 |
 | 8 | IP / DNS / 时区 / 下载源设置 | 16 | 指定 IP 连接（只让名单 IP 连） |
-| 0 | 返回主菜单 | 17 | 自定义快捷键 |
+| 17 | 自定义快捷键 | 18 | SSH 只用密钥登录（关密码） |
+| 19 | 屏蔽大陆域名与 IP | 0 | 返回主菜单 |
 
 第 2、3 项的测试脚本默认拉取上游最新版并做结构校验；拉取或校验失败时，回退到经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名与 SHA-256 双重校验）；两者都不可用时不执行任何脚本。第 1 项 A-Check 则只运行经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名 SHA256SUMS + SHA-256 + 结构校验）；任一校验失败即不执行，不实时拉取、也不回退本机缓存。
 
 第 1 项 **A-Check** 是配套项目 [A-Check](https://github.com/alariclin/A-Check) 的 IP 纯净度检测工具。脚本只运行经校验的 `test-tools-mirror` 发布中的钉版备份：须与 Ed25519 签名的 SHA256SUMS 条目一致并通过结构校验（shebang、VERSION 标记、大小、py_compile）才运行，且从校验过的临时文件执行、而非共享缓存路径（校验过的副本同时会安装到 `/etc/ddr/tools`）。任一校验失败即不执行，不从 A-Check 仓库实时拉取、也不回退旧缓存。需要 Python 3.8 或更高版本。
 
-**多用户管理（工具箱 14）。** 每个已部署的节点——组合与独立协议均可，覆盖 Xray、sing-box 与 Hy2 官方版——都能添加多个命名用户，每人独立凭据、独立分享链接与二维码。可按用户设置每月流量限额 (GB)、到期天数与可用时段；后台每 5 分钟检查一次并自动执行：到期、超限额或时段外的用户会被自动吊销（Xray 家族为热吊销、无需重启）。按用户流量统计与限额执行仅 Xray 家族可用 (StatsService)；sing-box 官方二进制无按用户统计，该核心上仅到期与时段规则生效；Hy2 官方版已接入按用户流量统计做只读对账（工具箱 19，到 80% 提醒、不踢人），硬限额执行等数字验准后再开。全部用户链接可一键导出为订阅文件。
+**多用户管理（工具箱 14）。** 每个已部署的节点——组合与独立协议均可，覆盖 Xray、sing-box 与 Hy2 官方版——都能添加多个命名用户，每人独立凭据、独立分享链接与二维码。可按用户设置每月流量限额 (GB)、到期天数与可用时段；后台每 5 分钟检查一次并自动执行：到期、超限额或时段外的用户会被自动吊销（Xray 家族为热吊销、无需重启）。按用户流量统计与限额执行仅 Xray 家族可用 (StatsService)；sing-box 官方二进制无按用户统计，该核心上仅到期与时段规则生效；Hy2 官方版已接入按用户流量统计做只读对账（工具箱 14，到 80% 提醒、不踢人），硬限额执行等数字验准后再开。全部用户链接可一键导出为订阅文件。
 
 **同协议多实例。** 某独立协议在某核心上已存在时，其部署入口会提供「新增一个实例」：新实例有独立的端口、凭据与用户名单（标签后缀 -2、-3……），可独立管理与删除。
 
-**安全与告警（工具箱 19）。** Hysteria 2 用户流量只读对账（到 80% 提醒、不踢人）、出站告警（Telegram/ntfy/Webhook/邮件，只通知不远程管理）、Reality 目标每小时巡检（连败 3 次才换已验证备用）、核心版本安全下限（回退不落危险版）、SSH 只用密钥 10 分钟试运行（没确认自动恢复防锁死）、只读安全审计与证书清单、系统自动安全更新（可选开、永不自动重启）。
+**安全与告警（按功能归类，没有独立子菜单）。** Hysteria 2 用户流量只读对账（到 80% 提醒、不踢人）与出站告警（Telegram/ntfy/Webhook/邮件，只通知）在多用户管理里（工具箱 14）；Reality 目标每小时巡检（连败 3 次才换已验证备用）在修改节点 SNI 里（工具箱 12）；核心版本安全下限（回退不落危险版）在核心升级/回退里（主菜单 14）；SSH 只用密钥与 10 分钟试运行（没确认自动恢复防锁死）在工具箱 18；只读安全审计与证书清单在诊断里（工具箱 4）；系统自动安全更新（可选开、永不自动重启）在 VPS 一键优化里（工具箱 7）。工具箱 19 只有大陆黑名单。
 
 ## 子系统
 
@@ -140,7 +141,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **WARP 与分流。** 一键把 Cloudflare WARP 作为原生 WireGuard 出站部署，带流媒体、CN 直连与全局三种预设，外加自定义域名分流规则和多主机 SOCKS5 出站。匿名 WARP 注册须显式启用：交互使用时先询问确认，自动化须设置 `ABOX_WARP_ENABLE=1`（已有持久化账号无需再次同意）。
 
-**大陆黑名单（可选，默认关闭）。** 手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 大全档放行 198 个必要域名（必需 60 + 建议 138）加可选包（Kaspersky、Lenovo、米哈游、极验、大陆 AI），另有必需档与关闭预置极致全拦，港澳台默认不拦、需要时单独开启，不受影响。它覆盖全部协议（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 数据、每周更新；关掉后配置原样恢复。注意 Shadowsocks-2022 弱一档：放行名单在这个协议上做不到，推送、更新等域名走它时也可能被拦；其他协议不受影响。在工具箱第 5 项管理，或部署时回答询问。它与 CN 直连预设互斥。 预置白名单也可以在同一菜单关掉，变成极致全拦，代价是测速、推送、系统更新可能异常。
+**大陆黑名单（可选，默认关闭）。** 手机或电脑上的应用偷偷向大陆服务器上报信息（位置、设备、用量）时，在服务器这边直接拦掉，不让它连上。代价：大陆网站和 App 通过这个节点会打不开。连通性检测、推送、系统更新、证书校验这 大全档放行 198 个必要域名（必需 60 + 建议 138）加可选包（Kaspersky、Lenovo、米哈游、极验、大陆 AI），另有必需档与关闭预置极致全拦，港澳台默认不拦、需要时单独开启，不受影响。它覆盖全部协议（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 数据、每周更新；关掉后配置原样恢复。注意 Shadowsocks-2022 弱一档：放行名单在这个协议上做不到，推送、更新等域名走它时也可能被拦；其他协议不受影响。在工具箱第 19 项管理，或部署时回答询问。它与 CN 直连预设互斥。 预置白名单也可以在同一菜单关掉，变成极致全拦，代价是测速、推送、系统更新可能异常。
 
 **指定 IP 连接（工具箱第 16 项）。** 选一个已部署的代理端口（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只让名单里的 IP 连这个端口，其他 IP 连不上；没选的端口不受影响。落地机填前置节点 IP、直连填本地出口 IP，填错会把自己锁在外面，所以每次改动都是试运行：限时内确认才保留，没确认自动撤销；当前 SSH 来源 IP 可以一键加入。只支持原生 iptables/ip6tables 后端，UFW、firewalld、原生 nftables 会明确拒绝、不会偷偷写入。这和上面的大陆黑名单不是一回事：那个管流量去哪里，这个管谁能连进来。
 
@@ -208,4 +209,4 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 ## 反馈与许可
 
 - 问题反馈：[GitHub Issues](https://github.com/alariclin/A-Box/issues)
-- 本项目以 [Apache License 2.0](LICENSE) 发布。
+- 本项目以 [GNU General Public License v3.0 (GPLv3)](LICENSE) 发布。

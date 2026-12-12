@@ -106,25 +106,45 @@ for the self-test exclusion are missing.
   Self-test grep patterns mentioning suffixed templates (L71461,
   L71559) are strings, not invocations, and are not flagged.
 
-## AP-06 — `flock -w` (BusyBox flock has no `-w`)
+## AP-06 — GNU-only options BusyBox applets reject
 
 - **Source:** Neon third-round audit, 2026-12-11 (`_abox_fw_state_lock`
-  in src/05 used `flock -w 30`). BusyBox `flock` supports `-s/-x/-u/-n`
-  only; `-w/--wait/--timeout` is a util-linux extension.
-  `ensure_commands` probes the capability (`_abox_flock_w_ok`) but only
-  best-effort installs util-linux when the probe fails (install failure
-  is swallowed; the final required check is presence-only), so a
-  BusyBox flock can still be the flock at runtime — the timed lock then
-  fails instantly instead of queueing.
-- **Defect shape:** any `flock` invocation carrying `-w`, `-w<N>`,
-  `--wait` or `--timeout` in install.sh.
-- **Correct form:** `_abox_flock_wait <seconds> <fd>` or
-  `_abox_flock_wait_run <seconds> <lockfile> <cmd...>` (src/03) —
-  `flock -n` in a bounded 0.2 s retry loop, preserving the
-  contention-vs-permanent rc distinction. Same idiom as
-  `_hy2hop_history_lock` (src/09) and the zram lock (src/11).
-- **Allowlist:** the single capability probe inside `_abox_flock_w_ok`
-  (`flock -w 0 9`); its failure is the signal. `scripts/prune-core-mirror.sh`
-  keeps `flock -w 120`: it runs only on GitHub ubuntu runners /
-  maintainer machines with util-linux flock, never on a BusyBox VPS,
-  and is outside this gate's install.sh scope.
+  in src/05 used `flock -w 30`), extended the same day to the whole
+  GNU-only family found in the neon-final sweep. `ensure_commands`
+  probes a few capabilities (`_abox_flock_w_ok`, `_abox_mv_t_ok`) but
+  only best-effort installs the GNU package when a probe fails
+  (install failure is swallowed; the final required check is
+  presence-only), so a BusyBox applet can still be the runtime binary
+  and the option then fails at the call site.
+- **Defect shapes** (command position only; comments, quoted text and
+  grep patterns never match, `$(...)` inside double quotes does):
+  `flock -w/-w<N>/--wait/--timeout`, `mv|cp -T` (incl. bundled
+  `-fT`/`-Tf`) and `--no-target-directory`, `cp --preserve[=...]`,
+  `chmod|chown --reference[=...]`, `sync -f/--file-system`,
+  `date +%-<spec>` (parsed per conversion: `+%Y-%m-%d` is portable,
+  the `-` there is a literal) and `date +%N` (BusyBox prints a
+  literal `N`), `sort -V/--version-sort`,
+  `find ... -printf` (but not `find . -name '-printf'`),
+  `grep -P/--perl-regexp`, and `truncate -s <relative>`
+  (`-s -1`/`-s +1K`/`--size=-1`; BusyBox truncate: "invalid
+  number '-1'", verified busybox 1.36.1 in the 2026-12-11 category
+  sweep, which found the two `.env` rewrite sites).
+- **Correct forms:** `_abox_flock_wait` / `_abox_flock_wait_run`
+  (flock -n retry loop), `_abox_mv_replace` (probed `mv -T`, else
+  directory-target guard + plain `mv -f` + post-check), `cp -a` plus
+  explicit chmod/chown, `_abox_chown_like` / `_abox_chmod_like`
+  (stat -c + numeric), `_abox_sync_file`, zero-padded `date +%m`
+  with the zero stripped in shell, POSIX field-numeric sort,
+  python3 walk instead of `find -printf`, `grep -E/-F` instead of
+  `-P`, absolute truncate size via `stat -c %s`
+  (`_abox_truncate_last_byte`).
+- **Allowlist:** `AP06_ALLOWLIST`, per function + exact-operand
+  regex, currently 4 entries: the `_abox_flock_w_ok` capability
+  probe, the probed GNU path inside `_abox_mv_replace`, the
+  `_abox_sync_file` wrapper itself, and one reviewed
+  `cp -a -T` in `__abox_fw_dropins_rollback` (failure sets
+  `_fail=1`, fail-closed). A new occurrence — even in an allowlisted
+  function — still fails. `scripts/prune-core-mirror.sh` keeps
+  `flock -w 120`: it runs only on GitHub ubuntu runners / maintainer
+  machines with util-linux flock, never on a BusyBox VPS, and is
+  outside this gate's install.sh scope.

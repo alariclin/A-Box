@@ -935,6 +935,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -1308,6 +1315,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/sing-box.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/sing-box || die "$(tr_msg dp_sb_chmod)"
         fi
@@ -2259,6 +2273,13 @@ users_reg_is_live() {
         hy2|hysteria)
             [[ -f '/etc/hysteria/config.yaml' && ! -L '/etc/hysteria/config.yaml' ]] && return 0
             return 1 ;;
+        shadowsocks)
+            # Native SS config has no inbounds array; a live server
+            # port is the presence proof (mirrors protocol_inventory).
+            cfg=$(users_cfg_of shadowsocks 2>/dev/null || true)
+            [[ -n "$cfg" && -f "$cfg" && ! -L "$cfg" ]] || return 1
+            [[ -n "$(jsonc_strip_comments "$cfg" 2>/dev/null | jq -r '.server_port // empty' 2>/dev/null | head -n 1)" ]]
+            return $? ;;
         *) return 1 ;;
     esac
     [[ -n "$cfg" && -f "$cfg" && ! -L "$cfg" ]] || return 1
@@ -2546,7 +2567,7 @@ _menu_info_collect() {
     local _udir="${ABOX_USERS_DIR:-/etc/ddr/users.d}" _rf='' _us=''
     local -a _rfiles=()
     local _oc
-    for _oc in xray sing-box hy2; do
+    for _oc in xray sing-box hy2 shadowsocks; do
         for _rf in "$_udir/${_oc}__"*.json; do [[ -f "$_rf" && ! -L "$_rf" ]] && _rfiles+=("$_rf"); done
     done
     if (( ${#_rfiles[@]} > 0 )); then
@@ -2559,11 +2580,12 @@ _menu_info_collect() {
         # per core, inbounds in config order; leftovers by filename.
         local -a _ordered_rf=()
         local _ocore='' _otags='' _ot='' _orf=''
-        for _ocore in xray sing-box hy2; do
+        for _ocore in xray sing-box hy2 shadowsocks; do
             case "$_ocore" in
                 xray) _otags=$(jq -r '.inbounds[]?.tag' "$_mi_xr_cfg" 2>/dev/null) ;;
                 sing-box) _otags=$(jq -r '.inbounds[]?.tag' "$_mi_sb_cfg" 2>/dev/null) ;;
                 hy2) _otags='hy2' ;;
+                shadowsocks) _otags='ss' ;;
             esac
             for _ot in $_otags; do
                 # D1: tags go through the encoder — a raw build never
@@ -2620,6 +2642,9 @@ _menu_info_collect() {
                         fi
                     fi ;;
                 hy2) _rseg="Hy2:${HY2_BASE_PORT:-?}" ;;
+                shadowsocks)
+                    _rseg="SS:$(jq -r '.server_port // "?"' /etc/shadowsocks/config.json 2>/dev/null)"
+                    [[ "$_rseg" == 'SS:' ]] && _rseg='SS:?' ;;
             esac
             _usegbuf=$'SEG\t'"${_rseg}"$'\n'; _uhit=0
             while IFS= read -r _ut; do
@@ -4855,6 +4880,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
             chmod +x /etc/init.d/xray || die "$(tr_msg dp_xray_chmod)"
         fi
@@ -5946,6 +5978,13 @@ capabilities="^cap_net_bind_service"
 umask=077
 pidfile="/run/xray.pid"
 depend() { need net; }
+start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+        return 1
+    fi
+    return 0
+}
 EOF_SVC
         chmod +x /etc/init.d/xray || die "$(tr_msg dp_xray_chmod)"
     fi
@@ -6506,6 +6545,10 @@ deploy_singbox() {
 ExecStartPre=+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -A PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT'"
         SB_POST_STOP="ExecStopPost=-+/bin/sh -c '$IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true'"
         SB_RC_PRE="start_pre() {
+  if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+    printf '%s\n' 'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart' >&2
+    return 1
+  fi
   $IPT ${IPT_W_FLAG} -t nat -D PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT 2>/dev/null || true
   $IPT ${IPT_W_FLAG} -t nat -A PREROUTING -i $INGRESS_IF -p udp --dport ${HY2_RANGE_START}:${HY2_RANGE_END} -m comment --comment \"A-Box-HY2-HOP\" -j REDIRECT --to-ports $HY2_BASE_PORT || return 1"
         SB_RC_POST="stop_post() {
@@ -6528,6 +6571,18 @@ ExecStopPost=-+/bin/sh -c '$IPT6 ${IPT6_W_FLAG} -t nat -D PREROUTING -i $INGRESS
         SB_RC_POST+="
   return 0
 }"
+    fi
+    # OpenRC firewall marker gate (see firewall_restore.sh): the hop
+    # start_pre above already carries it; without hop, emit the
+    # gate-only start_pre.
+    if [[ -z "$SB_RC_PRE" ]]; then
+        SB_RC_PRE='start_pre() {
+    if [ -e /etc/init.d/A-Box-firewall ] && [ ! -f /run/A-Box-firewall.ok ]; then
+        printf '"'"'%s\n'"'"' '"'"'A-Box: firewall rules not restored (/run/A-Box-firewall.ok missing); run: rc-service A-Box-firewall restart'"'"' >&2
+        return 1
+    fi
+    return 0
+}'
     fi
 
     if [[ "${INIT_SYS:-}" == 'systemd' ]]; then
@@ -6790,7 +6845,7 @@ setup_traffic_monitor() {
     local _tm_tmp='' _ab_esc=''
     _tm_tmp=$(mktemp) || { msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmpfile_failed)${NC}" >&2; return 1; }
     cat > "$_tm_tmp" <<'EOF_TRAFFIC' || { rm -f -- "$_tm_tmp"; msg "${RED}[!] $(tr_msg setup_traffic_monitor_tmp_write_failed)${NC}" >&2; return 1; }
-#!/usr/bin/env bash
+#!/bin/bash
 # Managed by A-Box
 # A-06: umask 077 ensures lock/temp files are 0600 (not world-readable 0644).
 umask 077
@@ -7159,8 +7214,8 @@ month_bytes() {
             fi
         fi
         # R6C10-02: 1.x months entries are KiB; normalize to bytes.
-        rx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$(date +%-m)" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.rx * 1024) else .rx end)' <<< "$json" 2>/dev/null)
-        tx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$(date +%-m)" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.tx * 1024) else .tx end)' <<< "$json" 2>/dev/null)
+        rx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.rx * 1024) else .rx end)' <<< "$json" 2>/dev/null)
+        tx=$(jq -r --argjson y "$(date +%Y)" --argjson m "$((10#$(date +%m)))" '([.interfaces[0].traffic.month[]? | . + {__unit: "B"}] + [.interfaces[0].traffic.months[]? | . + {__unit: "KiB"}] | map(select(((.year // .date.year // 0) == $y) and ((.month // .date.month // 0) == $m))) | last | if . == null then empty elif .__unit == "KiB" then (.tx * 1024) else .tx end)' <<< "$json" 2>/dev/null)
         if [[ "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]]; then
             case "$mode" in
                 rx) echo "$rx" ;;
@@ -7305,7 +7360,7 @@ _manifest_rows_valid() {
         IFS=$'\t' read -r t f p h rest <<< "$line"
         [[ -z "${rest:-}" ]] || return 1
         case "$t" in F|D) ;; *) return 1 ;; esac
-        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest) ;; *) return 1 ;; esac
+        case "$f" in xray|sing-box|hysteria|shadowsocks|xray-latest|cn-block) ;; *) return 1 ;; esac
         [[ "$p" == /* ]] || return 1
         case "$t" in
             F) [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1 ;;

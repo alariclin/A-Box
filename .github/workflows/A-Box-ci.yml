@@ -269,8 +269,13 @@ jobs:
     # (AP-01 bare jq on live JSONC config, AP-02 bare cmp for NUL
     # validation, AP-03 curl -L without --proto/--proto-redir,
     # AP-04 RETURN trap without save/restore, AP-05 mktemp template
-    # with a suffix after XXXXXX, AP-06 flock -w BusyBox). Pure Python, no docker.
+    # with a suffix after XXXXXX, AP-06 GNU-only options BusyBox
+    # rejects). Pure Python, no docker.
     # Rules and allowlist evidence: scripts/ci-anti-pattern-rules.md.
+    # The metadata gate (same job) checks ABOX_BUILD_EPOCH
+    # monotonicity vs origin/main, signing-pubkey anchor consistency
+    # (canonical: src/01-bootstrap.sh) and the shebang whitelist;
+    # fetch-depth 0 above gives it the base ref.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
@@ -279,6 +284,8 @@ jobs:
           persist-credentials: false
       - name: Static anti-pattern gate
         run: python3 scripts/ci-check-anti-patterns.py install.sh
+      - name: Release metadata gate (epoch, pubkey, shebangs)
+        run: python3 scripts/ci-check-metadata.py --verbose
   fixture-compat-matrix:
     # P1-06 (GPT A'): minimal cross-distro fixture-compatibility matrix.
     # NOT a real runtime matrix: --self-test is fixture/static assertions,

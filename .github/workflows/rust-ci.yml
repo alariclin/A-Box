@@ -231,7 +231,7 @@ jobs:
   fixture-compat:
     # Fixed-name summary gate: keeps the existing ruleset required
     # check "fixture-compat" satisfied without a ruleset edit.
-    name: fixture-compat
+    name: shell-regression
     needs: [check, build-musl, container-self-test]
     if: always()
     runs-on: ubuntu-latest

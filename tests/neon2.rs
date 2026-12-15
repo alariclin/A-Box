@@ -664,7 +664,12 @@ fn nft_native_no_misjudge() {
 fn atomic_write_owned_new_file() {
     let r = root("owned");
     let p = r.join("etc/sing-box/config.json");
-    tx::atomic_write_owned(&p, b"{}\n", 0o600, Some((1000, 1000))).unwrap();
+    let owner = if unsafe { libc::geteuid() } == 0 {
+        (1000, 1000)
+    } else {
+        (unsafe { libc::geteuid() }, unsafe { libc::getegid() })
+    };
+    tx::atomic_write_owned(&p, b"{}\n", 0o600, Some(owner)).unwrap();
     let m = fs::metadata(&p).unwrap();
     if unsafe { libc::geteuid() } == 0 {
         assert_eq!((m.uid(), m.gid()), (1000, 1000));
@@ -676,7 +681,7 @@ fn atomic_write_owned_new_file() {
         "etc/sing-box/config.json",
         b"{\"x\":1}\n",
         0o600,
-        Some((1000, 1000)),
+        Some(owner),
     )
     .unwrap();
     t.rollback().unwrap();

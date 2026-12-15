@@ -1,0 +1,6 @@
+listen: :443
+auth:
+  type: password
+  password: sample
+acl:
+  file: /etc/hysteria/abox-cn.acl

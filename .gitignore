@@ -1,2 +1,5 @@
 mirrors/staging/
 mirror-staging/
+/target/
+dist/
+*.unsigned.json

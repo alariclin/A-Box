@@ -1,0 +1,529 @@
+//! Fusion manifest validation + plan, replicating `fusion_manifest_validate`
+//! and `fusion_cli_plan` (15-fusion) field for field. Unknown keys are
+//! tolerated (as in Bash) but reported. Secrets in the manifest are
+//! rejected at any depth, exactly like the jq program.
+
+use serde_json::Value;
+
+pub const TOP_KNOWN: &[&str] = &["version", "deploy", "policy", "upgrade", "secrets_file"];
+pub const DEPLOY_KNOWN: &[&str] = &[
+    "core",
+    "mode",
+    "ports",
+    "sni",
+    "hy2_domain",
+    "cn_block",
+    "listen",
+    "whitelist_enabled",
+    // consumed by apply's answers builder, not validated by jq:
+    "hy2_acme_dns",
+    "hy2_hop",
+    "hy2_down",
+    "hy2_up",
+    "hy2_masq",
+    "ss_whitelist",
+    "keepalive",
+    "replace_choice",
+    "impl",
+];
+pub const POLICY_KNOWN: &[&str] = &[
+    "cn_block",
+    "whitelist_enabled",
+    "suggested_enabled",
+    "block_hktwmo",
+    "ip_merge_apnic",
+    "whitelist_tier",
+    "optional_packs",
+    "preset",
+    "split_preset",
+    "rules",
+];
+pub const UPGRADE_KNOWN: &[&str] = &["cores", "rollback", "pin"];
+
+fn is_null_or_bool(v: Option<&Value>) -> bool {
+    matches!(v, None | Some(Value::Null) | Some(Value::Bool(_)))
+}
+
+fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                let lk = k.to_lowercase();
+                if k != "secrets_file"
+                    && (lk.contains("password")
+                        || lk.contains("secret")
+                        || lk.contains("token")
+                        || lk.contains("private_key")
+                        || lk.contains("uuid"))
+                {
+                    out.push(format!("{path}.{k}"));
+                }
+                secret_key_found(val, &format!("{path}.{k}"), out);
+            }
+        }
+        Value::Array(items) => {
+            for (i, val) in items.iter().enumerate() {
+                secret_key_found(val, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn valid_domain(v: &str) -> bool {
+    // routing_valid_domain: lowercase, >=1 dot, total 3..=253.
+    if v.len() < 3 || v.len() > 253 || !v.contains('.') {
+        return false;
+    }
+    v.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+fn valid_cidr(v: &str) -> bool {
+    let Some((ip, pfx)) = v.rsplit_once('/') else {
+        return false;
+    };
+    if pfx.is_empty() || pfx.len() > 3 || !pfx.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let p: u32 = pfx.parse().unwrap_or(999);
+    if ip.contains(':') {
+        p <= 128 && ip.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+    } else {
+        if p > 32 {
+            return false;
+        }
+        let parts: Vec<&str> = ip.split('.').collect();
+        parts.len() == 4
+            && parts.iter().all(|o| {
+                !o.is_empty()
+                    && o.len() <= 3
+                    && o.bytes().all(|b| b.is_ascii_digit())
+                    && o.parse::<u32>().map(|n| n <= 255).unwrap_or(false)
+            })
+    }
+}
+
+/// routing_validate_match_csv
+pub fn valid_match_csv(csv: &str) -> bool {
+    if csv.replace(',', "").is_empty() {
+        return false;
+    }
+    let toks: Vec<&str> = csv.split(',').collect();
+    for tok in &toks {
+        if tok.is_empty() {
+            return false;
+        }
+        let ok = if *tok == "all" {
+            toks.len() == 1
+        } else if let Some(rest) = tok.strip_prefix("geosite:").or(tok.strip_prefix("geoip:")) {
+            let (name, attr) = match rest.split_once('@') {
+                Some((n, a)) => (n, Some(a)),
+                None => (rest, None),
+            };
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .next()
+                    .map(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    .unwrap_or(false)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                && attr
+                    .map(|a| {
+                        !a.is_empty()
+                            && a.bytes().all(|b| {
+                                b.is_ascii_lowercase()
+                                    || b.is_ascii_digit()
+                                    || b == b'_'
+                                    || b == b'-'
+                            })
+                    })
+                    .unwrap_or(true)
+        } else if let Some(rest) = tok.strip_prefix("full:") {
+            valid_domain(rest)
+        } else if let Some(rest) = tok.strip_prefix("keyword:") {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        } else if tok.contains('/') {
+            valid_cidr(tok)
+        } else {
+            valid_domain(tok)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn pin_version_ok(v: &str) -> bool {
+    let s = v.strip_prefix("app/").unwrap_or(v);
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Validate a parsed manifest. Returns precise problems (empty = valid)
+/// plus unknown-key report (tolerated, as in Bash).
+pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut unknown = Vec::new();
+    let Some(obj) = m.as_object() else {
+        return (vec!["manifest is not a JSON object".into()], unknown);
+    };
+    unknown.extend(
+        crate::jsonc::unknown_keys(m, TOP_KNOWN)
+            .into_iter()
+            .map(|k| format!("$.{k}")),
+    );
+    if obj.get("version") != Some(&Value::from(1)) {
+        problems.push("version must be 1".into());
+    }
+    for section in ["deploy", "policy", "upgrade"] {
+        if let Some(v) = obj.get(section) {
+            if !v.is_object() && !v.is_null() {
+                problems.push(format!("{section} must be an object"));
+            }
+        }
+    }
+    let mut secrets = Vec::new();
+    secret_key_found(m, "$", &mut secrets);
+    for s in secrets {
+        problems.push(format!("secret-like key forbidden in manifest: {s}"));
+    }
+    let deploy = obj.get("deploy").cloned().unwrap_or(Value::Null);
+    let policy = obj.get("policy").cloned().unwrap_or(Value::Null);
+    let upgrade = obj.get("upgrade").cloned().unwrap_or(Value::Null);
+    unknown.extend(
+        crate::jsonc::unknown_keys(&deploy, DEPLOY_KNOWN)
+            .into_iter()
+            .map(|k| format!("$.deploy.{k}")),
+    );
+    unknown.extend(
+        crate::jsonc::unknown_keys(&policy, POLICY_KNOWN)
+            .into_iter()
+            .map(|k| format!("$.policy.{k}")),
+    );
+    unknown.extend(
+        crate::jsonc::unknown_keys(&upgrade, UPGRADE_KNOWN)
+            .into_iter()
+            .map(|k| format!("$.upgrade.{k}")),
+    );
+
+    // deploy
+    let core = deploy
+        .get("core")
+        .and_then(|v| v.as_str())
+        .unwrap_or("xray");
+    if deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
+        && !matches!(core, "xray" | "singbox" | "hysteria")
+    {
+        problems.push(format!("deploy.core '{core}' not in xray|singbox|hysteria"));
+    }
+    let mode = deploy.get("mode").and_then(|v| v.as_str()).unwrap_or("ALL");
+    if deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
+        && !matches!(mode, "ALL" | "VISION" | "VLESS_SS" | "SS" | "HY2" | "XHTTP")
+    {
+        problems.push(format!("deploy.mode '{mode}' invalid"));
+    }
+    if mode == "XHTTP" && core != "xray" {
+        problems.push("deploy.mode XHTTP requires deploy.core xray".into());
+    }
+    if !is_null_or_bool(deploy.get("cn_block")) {
+        problems.push("deploy.cn_block must be null|true|false".into());
+    }
+    if !is_null_or_bool(deploy.get("whitelist_enabled")) {
+        problems.push("deploy.whitelist_enabled must be null|true|false".into());
+    }
+    if let Some(ports) = deploy.get("ports") {
+        match ports.as_object() {
+            None => problems.push("deploy.ports must be an object".into()),
+            Some(map) => {
+                for (k, v) in map {
+                    let ok = v
+                        .as_f64()
+                        .map(|n| n.fract() == 0.0 && (1.0..=65535.0).contains(&n))
+                        .unwrap_or(false);
+                    if !ok {
+                        problems.push(format!("deploy.ports.{k} must be integer 1-65535"));
+                    }
+                }
+            }
+        }
+    }
+    for k in ["sni", "hy2_domain", "listen"] {
+        if let Some(v) = deploy.get(k) {
+            if !v.is_string() && !v.is_null() {
+                problems.push(format!("deploy.{k} must be a string"));
+            }
+        }
+    }
+
+    // policy
+    for k in [
+        "cn_block",
+        "whitelist_enabled",
+        "suggested_enabled",
+        "block_hktwmo",
+        "ip_merge_apnic",
+    ] {
+        if !is_null_or_bool(policy.get(k)) {
+            problems.push(format!("policy.{k} must be null|true|false"));
+        }
+    }
+    if let Some(t) = policy.get("whitelist_tier") {
+        if !t.is_null() && !matches!(t.as_str(), Some("essential") | Some("full") | Some("off")) {
+            problems.push("policy.whitelist_tier must be null|essential|full|off".into());
+        }
+    }
+    if let Some(packs) = policy.get("optional_packs") {
+        match packs.as_array() {
+            None if !packs.is_null() => {
+                problems.push("policy.optional_packs must be an array".into())
+            }
+            Some(items) => {
+                for it in items {
+                    if !matches!(
+                        it.as_str(),
+                        Some("kaspersky")
+                            | Some("lenovo")
+                            | Some("hoyoverse")
+                            | Some("geetest")
+                            | Some("cnai")
+                    ) {
+                        problems.push(format!("policy.optional_packs entry {it} unknown"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(warp) = policy.pointer("/preset/warp") {
+        if !warp.is_null()
+            && !matches!(
+                warp.as_str(),
+                Some("streaming") | Some("cn-direct") | Some("global")
+            )
+        {
+            problems.push("policy.preset.warp must be null|streaming|cn-direct|global".into());
+        }
+    }
+    if let Some(sp) = policy.get("split_preset") {
+        if !sp.is_null() {
+            let name_ok = matches!(
+                sp.get("name").and_then(|v| v.as_str()),
+                Some("ai") | Some("streaming") | Some("social")
+            );
+            let out_ok = sp
+                .get("outbound")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if !sp.is_object() || !name_ok || !out_ok {
+                problems.push(
+                    "policy.split_preset needs name ai|streaming|social and non-empty outbound"
+                        .into(),
+                );
+            }
+        }
+    }
+    if let Some(rules) = policy.get("rules") {
+        match rules.as_array() {
+            None if !rules.is_null() => problems.push("policy.rules must be an array".into()),
+            Some(items) => {
+                for (i, r) in items.iter().enumerate() {
+                    if !r.is_object() {
+                        problems.push(format!("policy.rules[{i}] must be an object"));
+                        continue;
+                    }
+                    let m = r.get("match").and_then(|v| v.as_str()).unwrap_or("");
+                    if m.is_empty() {
+                        problems.push(format!("policy.rules[{i}].match must be non-empty string"));
+                    } else if !valid_match_csv(m) {
+                        problems.push(format!(
+                            "policy.rules[{i}].match '{m}' fails routing match validation"
+                        ));
+                    }
+                    let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    if action.is_empty()
+                        || !action
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    {
+                        problems.push(format!("policy.rules[{i}].action '{action}' invalid"));
+                    }
+                    let owner = r.get("owner").and_then(|v| v.as_str()).unwrap_or("custom");
+                    if r.get("owner").map(|v| !v.is_string()).unwrap_or(false)
+                        || owner.is_empty()
+                        || !owner
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+                    {
+                        problems.push(format!("policy.rules[{i}].owner '{owner}' invalid"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // upgrade
+    const CORES: &[&str] = &[
+        "xray",
+        "singbox",
+        "sing-box",
+        "hysteria",
+        "shadowsocks",
+        "ssserver",
+    ];
+    if let Some(cores) = upgrade.get("cores") {
+        match cores.as_array() {
+            None if !cores.is_null() => problems.push("upgrade.cores must be an array".into()),
+            Some(items) => {
+                for it in items {
+                    if !it.as_str().map(|s| CORES.contains(&s)).unwrap_or(false) {
+                        problems.push(format!("upgrade.cores entry {it} unknown"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(rb) = upgrade.get("rollback") {
+        if !rb.is_null() && !rb.as_str().map(|s| CORES.contains(&s)).unwrap_or(false) {
+            problems.push("upgrade.rollback unknown core".into());
+        }
+    }
+    if let Some(pin) = upgrade.get("pin") {
+        match pin.as_object() {
+            None if !pin.is_null() => problems.push("upgrade.pin must be an object".into()),
+            Some(map) => {
+                for (k, v) in map {
+                    if !matches!(
+                        k.as_str(),
+                        "xray" | "sing-box" | "singbox" | "hysteria" | "shadowsocks"
+                    ) {
+                        problems.push(format!("upgrade.pin key '{k}' unknown"));
+                    }
+                    if !v.as_str().map(pin_version_ok).unwrap_or(false) {
+                        problems.push(format!("upgrade.pin.{k} version format invalid"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    unknown.sort();
+    (problems, unknown)
+}
+
+fn tri(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => "keep".to_string(),
+    }
+}
+
+/// Current-state facts the plan diff needs, supplied by state.rs.
+pub struct PlanCurrent {
+    pub cn_block: bool,
+    pub core: String, // "" = none
+    pub mode: String,
+    /// core name -> (current version or "-", pin or "-")
+    pub core_versions: Vec<(String, String, String)>,
+}
+
+/// Returns (exit_code, detail) byte-identical to fusion_cli_plan.
+pub fn plan(cmd: &str, m: &Value, cur: &PlanCurrent) -> (i32, String) {
+    match cmd {
+        "policy" => {
+            let want = tri(m.pointer("/policy/cn_block"));
+            let preset = m
+                .pointer("/policy/preset/warp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let rules = m
+                .pointer("/policy/rules")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let wl = tri(m.pointer("/policy/whitelist_enabled"));
+            let detail = format!(
+                "cn_block: {} -> {}; whitelist_enabled={}; warp_preset={}; rules_to_ensure={}",
+                cur.cn_block, want, wl, preset, rules
+            );
+            if preset == "cn-direct" && want == "true" {
+                return (3, format!("{detail}; conflict: cn-direct vs cn_block"));
+            }
+            (0, detail)
+        }
+        "deploy" => {
+            let core = m
+                .pointer("/deploy/core")
+                .and_then(|v| v.as_str())
+                .unwrap_or("xray");
+            let mode = m
+                .pointer("/deploy/mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ALL");
+            let cn = tri(m.pointer("/deploy/cn_block"));
+            let cur_core = if cur.core.is_empty() {
+                "none"
+            } else {
+                &cur.core
+            };
+            let cur_mode = if cur.mode.is_empty() {
+                "none"
+            } else {
+                &cur.mode
+            };
+            (
+                0,
+                format!("deploy {core}/{mode} (current {cur_core}/{cur_mode}); cn_block={cn}"),
+            )
+        }
+        "upgrade" => {
+            let cores: Vec<String> = m
+                .pointer("/upgrade/cores")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut detail = format!(
+                "upgrade cores: {}",
+                if cores.is_empty() {
+                    "none".to_string()
+                } else {
+                    cores.join(",")
+                }
+            );
+            for c in &cores {
+                let (ver, pin) = cur
+                    .core_versions
+                    .iter()
+                    .find(|(n, _, _)| n == c)
+                    .map(|(_, v, p)| (v.clone(), p.clone()))
+                    .unwrap_or(("-".into(), "-".into()));
+                detail.push_str(&format!("; {c} current={ver} pin={pin}"));
+            }
+            (0, detail)
+        }
+        _ => (2, "manifest invalid".into()),
+    }
+}

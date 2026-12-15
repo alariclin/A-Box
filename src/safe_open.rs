@@ -1,0 +1,904 @@
+//! Read-only safe file opening under a state root.
+//!
+//! Preferred: `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+//! RESOLVE_NO_XDEV` (kernel >= 5.6). Fallback on ENOSYS/EPERM (old kernels
+//! 4.18/4.19 in the support matrix, or seccomp): walk component by
+//! component with `openat(O_NOFOLLOW|O_RDONLY)` and verify `st_dev` never
+//! changes (cross-mount rejection) via `fstat`.
+//!
+//! Every open is O_RDONLY. This module has no write path at all.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
+use std::path::{Component, Path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMethod {
+    Openat2,
+    Fallback,
+}
+
+impl OpenMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenMethod::Openat2 => "openat2",
+            OpenMethod::Fallback => "openat-nofollow-fallback",
+        }
+    }
+}
+
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+fn cstring(s: &str) -> io::Result<CString> {
+    CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+}
+
+/// Open the root directory itself read-only, refusing a symlink root.
+pub fn open_root(root: &Path) -> io::Result<File> {
+    let c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root"))?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn fstat(fd: i32) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// Validate a relative path: no absolute, no `..`, no empty components.
+pub fn check_rel(rel: &str) -> io::Result<Vec<String>> {
+    if rel.is_empty() || rel.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a relative state path: {rel}"),
+        ));
+    }
+    let mut parts = Vec::new();
+    for c in Path::new(rel).components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe component in state path: {rel}"),
+                ))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty state path",
+        ));
+    }
+    Ok(parts)
+}
+
+fn openat2(root_fd: i32, rel: &str) -> io::Result<File> {
+    let c = cstring(rel)?;
+    let how = OpenHow {
+        // O_NONBLOCK: a planted FIFO/device must not hang the open;
+        // regular-file check happens on the handle afterwards.
+        flags: (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root_fd,
+            c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+/// Component-wise fallback. `force` is only for tests of the fallback path.
+pub fn open_fallback(root: &File, parts: &[String]) -> io::Result<File> {
+    use std::os::unix::io::AsRawFd;
+    let root_dev = fstat(root.as_raw_fd())?.st_dev;
+    let mut cur_fd = unsafe { libc::dup(root.as_raw_fd()) };
+    if cur_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        let c = match cstring(part) {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { libc::close(cur_fd) };
+                return Err(e);
+            }
+        };
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !last {
+            flags |= libc::O_DIRECTORY;
+        }
+        let fd = unsafe { libc::openat(cur_fd, c.as_ptr(), flags) };
+        unsafe { libc::close(cur_fd) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match fstat(fd) {
+            Ok(st) if st.st_dev == root_dev => {}
+            Ok(_) => {
+                unsafe { libc::close(fd) };
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            Err(e) => {
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
+        }
+        cur_fd = fd;
+    }
+    Ok(unsafe { File::from_raw_fd(cur_fd) })
+}
+
+/// Open `rel` under `root` read-only. Returns the file and the method used.
+/// `force_fallback` exists so tests (and old-kernel simulation) can prove
+/// the degraded path rejects the same attacks.
+pub fn open_under(root: &File, rel: &str, force_fallback: bool) -> io::Result<(File, OpenMethod)> {
+    use std::os::unix::io::AsRawFd;
+    let parts = check_rel(rel)?;
+    if !force_fallback {
+        match openat2(root.as_raw_fd(), rel) {
+            Ok(f) => return Ok((f, OpenMethod::Openat2)),
+            Err(e) => {
+                let raw = e.raw_os_error().unwrap_or(0);
+                // ENOSYS: kernel < 5.6. EPERM/EINVAL: seccomp or a kernel
+                // that rejects the resolve flags. Anything else (ELOOP,
+                // EXDEV, ENOENT, EACCES...) is a real verdict: keep it.
+                if raw != libc::ENOSYS && raw != libc::EPERM && raw != libc::EINVAL {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok((open_fallback(root, &parts)?, OpenMethod::Fallback))
+}
+
+/// Read a whole file under root with a size cap. Read-only.
+pub fn read_under(
+    root: &File,
+    rel: &str,
+    max_bytes: u64,
+    force_fallback: bool,
+) -> io::Result<(Vec<u8>, OpenMethod, libc::stat)> {
+    use std::os::unix::io::AsRawFd;
+    let (mut f, method) = open_under(root, rel, force_fallback)?;
+    let st = fstat(f.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {rel}"),
+        ));
+    }
+    if st.st_size < 0 || st.st_size as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file too large: {rel} ({} > {max_bytes})", st.st_size),
+        ));
+    }
+    let mut buf = Vec::with_capacity(st.st_size as usize);
+    // Cap the read itself, not just the fstat size: a file growing
+    // between fstat and read (or reporting size 0 like procfs)
+    // must not break through max_bytes. take(max+1) bounds memory
+    // and the extra byte proves overflow.
+    (&mut f)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file too large: {rel} (grew past {max_bytes} while reading)"),
+        ));
+    }
+    Ok((buf, method, st))
+}
+
+/// List one directory under root (names only, sorted). Read-only.
+/// Directory entries that are symlinks are reported, never followed here;
+/// opening them later goes through open_under and is rejected there.
+pub fn list_under(root: &File, rel: &str, force_fallback: bool) -> io::Result<Vec<String>> {
+    use std::os::unix::io::AsRawFd;
+    let (dir, _) = if rel == "." {
+        let fd = unsafe { libc::dup(root.as_raw_fd()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        (unsafe { File::from_raw_fd(fd) }, OpenMethod::Fallback)
+    } else {
+        open_under(root, rel, force_fallback)?
+    };
+    let st = fstat(dir.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a directory: {rel}"),
+        ));
+    }
+    let fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(fd) };
+        return Err(io::Error::last_os_error());
+    }
+    let mut names = Vec::new();
+    loop {
+        // Distinguish EOF from a readdir error: a partial listing
+        // returned as success would hide entries from callers.
+        unsafe { *libc::__errno_location() = 0 };
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(0) {
+                unsafe { libc::closedir(dirp) };
+                return Err(e);
+            }
+            break;
+        }
+        let raw = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        // Lossy conversion would invent a name that opens a
+        // different (or no) file; refuse non-UTF8 entries loudly.
+        let name = match std::str::from_utf8(raw) {
+            Ok(n) => n.to_string(),
+            Err(_) => {
+                unsafe { libc::closedir(dirp) };
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-UTF8 directory entry",
+                ));
+            }
+        };
+        if name != "." && name != ".." {
+            names.push(name);
+        }
+    }
+    unsafe { libc::closedir(dirp) };
+    names.sort();
+    Ok(names)
+}
+
+// ---------------------------------------------------------- capped reads
+/// Config/state files: generous vs every legitimate config (xray/
+/// sing-box JSON, .env, routing state, subscriptions are all far
+/// below this) while bounding a planted/foreign multi-GB file.
+pub const CAP_CONFIG_BYTES: u64 = 16 << 20;
+/// Binaries, archives, geo .dat, backup payloads, downloads.
+pub const CAP_LARGE_BYTES: u64 = 256 << 20;
+
+fn read_handle_capped(mut f: File, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    if md.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file too large: {} ({} > {max})", path.display(), md.len()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(md.len().min(max) as usize);
+    // take(max+1): growth between metadata and read cannot break cap.
+    (&mut f).take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file too large: {} (grew past {max} while reading)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// `fs::read` with a hard cap. Follows a final symlink (system files
+/// like /etc/resolv.conf legitimately are symlinks); use
+/// `read_capped_nofollow` for state/config under a managed root.
+pub fn read_capped(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.as_ref();
+    // O_NONBLOCK so a FIFO/device cannot hang the open before the
+    // regular-file check on the handle rejects it.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    read_handle_capped(f, path, max)
+}
+
+/// Capped read refusing a final symlink (O_NOFOLLOW handle: check
+/// and read hit the same inode, no swap race).
+pub fn read_capped_nofollow(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.as_ref();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    read_handle_capped(f, path, max)
+}
+
+/// `fs::read_to_string` with a hard cap (same UTF-8 error kind).
+pub fn read_capped_string(path: impl AsRef<Path>, max: u64) -> io::Result<String> {
+    String::from_utf8(read_capped(path, max)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// `read_capped_string` refusing a final symlink (same-handle
+/// check+read, no swap race).
+pub fn read_capped_string_nofollow(path: impl AsRef<Path>, max: u64) -> io::Result<String> {
+    String::from_utf8(read_capped_nofollow(path, max)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+// ---------------------------------------------------------- chown nofollow
+/// chown (+ optional exact mode) via an O_NOFOLLOW handle: a final
+/// symlink is refused (ELOOP) instead of chowning its target, and
+/// fchown/fchmod act on the opened inode, so a path swap between
+/// check and chown cannot redirect ownership/mode to a victim file.
+/// Works for files and directories.
+pub fn chown_nofollow(path: &Path, uid: u32, gid: u32, mode: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() && !md.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chown target is not a regular file or directory",
+        ));
+    }
+    if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(mode) = mode {
+        if unsafe { libc::fchmod(f.as_raw_fd(), (mode & 0o777) as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------- PATH hardening
+/// Only root-owned system dirs may resolve a bare program name.
+/// Caller PATH (cron/systemd/user shell, possibly containing
+/// writable or relative entries) is never consulted: a planted
+/// `curl`/`systemctl` earlier in PATH must not run as root.
+pub const TRUSTED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const TRUSTED_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// Resolve a bare name in trusted dirs only. Names with `/` are not
+/// resolved here (callers validate absolute paths themselves).
+fn trusted_executable(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // Root-owned and not group/world-writable: a binary a non-root
+    // user can replace in a "trusted" dir is not trusted.
+    std::fs::metadata(path)
+        .map(|m| {
+            m.is_file()
+                && m.uid() == 0
+                && m.permissions().mode() & 0o111 != 0
+                && m.permissions().mode() & 0o022 == 0
+        })
+        .unwrap_or(false)
+}
+
+pub fn resolve_trusted_program(name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    for d in TRUSTED_DIRS {
+        let cand = Path::new(d).join(name);
+        if trusted_executable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn program_in_trusted_path(name: &str) -> bool {
+    if name.contains('/') {
+        // Absolute paths only count inside a trusted dir; the old
+        // shape accepted any executable anywhere (e.g. /tmp/x).
+        let p = Path::new(name);
+        return p
+            .parent()
+            .is_some_and(|d| TRUSTED_DIRS.iter().any(|t| Path::new(t) == d))
+            && trusted_executable(p);
+    }
+    resolve_trusted_program(name).is_some()
+}
+
+/// Create the O_EXCL random download tmp next to `dest`
+/// (leg2 residual 4): curl -o must never write to the
+/// predictable dest path itself, where a planted symlink --
+/// or a swap between the pre-check and curl's open -- would
+/// truncate the link target as root. curl writes to this
+/// unpredictable 0600 tmp; `finish_download_tmp` renames it
+/// over dest (rename replaces a symlink itself, never its
+/// target).
+pub fn create_download_tmp(dest: &Path) -> io::Result<std::path::PathBuf> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let leaf = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".into());
+    for _ in 0..64 {
+        let mut rand = [0u8; 8];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+        let tmp = parent.join(format!(
+            ".{leaf}.dl-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(rand)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            Ok(_) => return Ok(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot create download tmp",
+    ))
+}
+
+/// Install a finished download tmp over `dest`: the tmp must
+/// still be a regular non-symlink file (a swap during the
+/// transfer is refused and the tmp removed), then rename.
+pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
+    let ok = std::fs::symlink_metadata(tmp)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_file(tmp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "download tmp is not a regular file; refusing to install",
+        ));
+    }
+    std::fs::rename(tmp, dest)?;
+    if let Some(parent) = dest.parent() {
+        if let Ok(d) = std::fs::File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Bounded child capture: spawn via `hardened_command`, feed
+/// `stdin_data` on a writer thread, drain stdout/stderr
+/// concurrently with hard caps, kill on timeout. The unbounded
+/// `.output()` / `wait_with_output()` shape buffered a hostile
+/// child's whole output before any size check and had no
+/// deadline (deep-audit leg2 residuals 1-2). Returns
+/// (exit_code, stdout, stderr); exit_code is -1 when the child
+/// died by signal. Output past a cap is an Err, never a silently
+/// truncated success.
+pub fn run_bounded(
+    prog: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: std::time::Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    run_bounded_env(prog, args, stdin_data, timeout, stdout_cap, stderr_cap, &[])
+}
+
+/// run_bounded with extra environment pairs (hardened_command
+/// clears the environment; callers add back exactly what the
+/// child needs, e.g. XRAY_LOCATION_ASSET for xray -test).
+#[allow(clippy::too_many_arguments)]
+pub fn run_bounded_env(
+    prog: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout: std::time::Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+    envs: &[(&str, &str)],
+) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = hardened_command(prog);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let (wtx, wrx) = std::sync::mpsc::channel::<io::Result<()>>();
+    if let Some(data) = stdin_data {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("child stdin was not piped"))?;
+        let owned = data.to_vec();
+        std::thread::spawn(move || {
+            let r = pipe.write_all(&owned).and_then(|()| pipe.flush());
+            let _ = wtx.send(r);
+        });
+    } else {
+        let _ = wtx.send(Ok(()));
+    }
+    fn drain(
+        pipe: impl Read + Send + 'static,
+        cap: usize,
+    ) -> std::sync::mpsc::Receiver<io::Result<(Vec<u8>, bool)>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut exceeded = false;
+            let mut chunk = [0u8; 64 * 1024];
+            let r = loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break Ok((buf, exceeded)),
+                    Ok(n) => {
+                        if buf.len() <= cap {
+                            let keep = (cap + 1 - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..keep]);
+                            if keep < n || buf.len() > cap {
+                                exceeded = true;
+                            }
+                        } else {
+                            exceeded = true;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
+            let _ = tx.send(r);
+        });
+        rx
+    }
+    let orx = drain(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("child stdout was not piped"))?,
+        stdout_cap,
+    );
+    let erx = drain(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("child stderr was not piped"))?,
+        stderr_cap,
+    );
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{prog} timed out after {timeout:?}"),
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    // Bounded drain grace: a grandchild holding a pipe must not
+    // hang us after the child itself exited.
+    let grace_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let wait = |end: std::time::Instant| end.saturating_duration_since(std::time::Instant::now());
+    match wrx.recv_timeout(wait(grace_end)) {
+        Ok(Ok(())) => {}
+        // Broken pipe: child exited without reading all stdin;
+        // its exit code below is the verdict.
+        Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{prog} stdin pipe held open after exit"),
+            ))
+        }
+    }
+    let (out, out_over) = orx.recv_timeout(wait(grace_end)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{prog} stdout pipe held open after exit"),
+        )
+    })??;
+    let (err, err_over) = erx.recv_timeout(wait(grace_end)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{prog} stderr pipe held open after exit"),
+        )
+    })??;
+    if out_over || err_over {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{prog} {} exceeds capture cap; refusing truncated output",
+                if out_over { "stdout" } else { "stderr" }
+            ),
+        ));
+    }
+    Ok((status.code().unwrap_or(-1), out, err))
+}
+
+/// Command with PATH-hijack surface closed: bare names resolve to
+/// the trusted absolute path (or stay bare with only TRUSTED_PATH
+/// in the child env, so spawn fails rather than finding a planted
+/// binary), child PATH is pinned, and loader-injection env vars
+/// inherited from the caller are stripped.
+pub fn hardened_command(prog: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let prog = prog.as_ref();
+    let resolved = prog.to_str().and_then(resolve_trusted_program);
+    let mut cmd = match &resolved {
+        Some(p) => std::process::Command::new(p),
+        None => std::process::Command::new(prog),
+    };
+    cmd.env("PATH", TRUSTED_PATH);
+    for k in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        // Shell startup hooks (sh -c / bash children) and
+        // tool-redirect env that would silently retarget a
+        // validated argv (docker daemon, curl home/config,
+        // openssl config/engines, interpreter module paths).
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "CURL_HOME",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PERL5LIB",
+        "RUBYLIB",
+        "NODE_OPTIONS",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod legf_tests {
+    use super::*;
+
+    #[test]
+    fn read_under_caps_growth_after_fstat() {
+        // /proc/version reports st_size 0 but yields more bytes on
+        // read: the same shape as a regular file growing between
+        // fstat and read_to_end. The cap must hold on bytes read,
+        // not only on the fstat size.
+        let root = open_root(Path::new("/proc")).unwrap();
+        let err = read_under(&root, "version", 4, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        // Exactly-at-cap content still reads fine.
+        let (buf, _, _) = read_under(&root, "version", 1 << 20, false).unwrap();
+        assert!(buf.len() > 4);
+        let exact = buf.len() as u64;
+        let (buf2, _, _) = read_under(&root, "version", exact, false).unwrap();
+        assert_eq!(buf2.len() as u64, exact);
+    }
+    #[test]
+    fn capped_reads_enforce_limit_and_nofollow() {
+        let dir = std::env::temp_dir().join(format!("abox-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("big");
+        std::fs::write(&f, vec![b'x'; 4096]).unwrap();
+        assert!(read_capped(&f, 1024).is_err());
+        assert_eq!(read_capped(&f, 4096).unwrap().len(), 4096);
+        assert!(read_capped_string(&f, 1024).is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_capped(&link, 4096).is_ok(), "follow variant");
+        assert!(
+            read_capped_nofollow(&link, 4096).is_err(),
+            "nofollow refuses"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chown_nofollow_refuses_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("abox-chown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"v").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        assert!(chown_nofollow(&link, uid, gid, Some(0o777)).is_err());
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        chown_nofollow(&victim, uid, gid, Some(0o600)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        chown_nofollow(&dir, uid, gid, Some(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leg2_fifo_reads_do_not_hang() {
+        let dir = std::env::temp_dir().join(format!("abox-leg2-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // Each of these blocked forever on a FIFO before O_NONBLOCK.
+        assert!(read_capped(&fifo, 1024).is_err());
+        assert!(read_capped_nofollow(&fifo, 1024).is_err());
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        assert!(chown_nofollow(&fifo, uid, gid, Some(0o777)).is_err());
+        let root = open_root(&dir).unwrap();
+        assert!(read_under(&root, "pipe", 1024, false).is_err());
+        assert!(read_under(&root, "pipe", 1024, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn run_bounded_caps_timeout_and_exit_code() {
+        use std::time::Duration;
+        // Exit code + stdout/stderr separation.
+        let (code, out, err) = run_bounded(
+            "sh",
+            &["-c", "echo hi; echo oops >&2; exit 23"],
+            None,
+            Duration::from_secs(10),
+            1024,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(code, 23);
+        assert_eq!(out, b"hi\n");
+        assert_eq!(err, b"oops\n");
+        // Output past cap is an error, not truncated success.
+        assert!(run_bounded(
+            "sh",
+            &["-c", "head -c 100000 /dev/zero"],
+            None,
+            Duration::from_secs(10),
+            1024,
+            1024,
+        )
+        .is_err());
+        // Timeout kills promptly even though a grandchild holds
+        // the pipes (sleep inherits stdout/stderr).
+        let started = std::time::Instant::now();
+        let e = run_bounded(
+            "sh",
+            &["-c", "sleep 10 & wait"],
+            None,
+            Duration::from_millis(300),
+            1024,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Large stdin + large stdout concurrently: no pipe
+        // deadlock (the old openssl shape).
+        let data = vec![b'x'; 300_000];
+        let (code, out, _) = run_bounded(
+            "cat",
+            &[],
+            Some(&data),
+            Duration::from_secs(10),
+            400_000,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), data.len());
+    }
+    #[test]
+    fn leg2_program_in_trusted_path_rejects_outside() {
+        assert!(!program_in_trusted_path("/tmp/sh"));
+        assert!(!program_in_trusted_path("./sh"));
+    }
+    #[test]
+    fn trusted_path_ignores_caller_path() {
+        // A bare name that only exists in a caller-writable dir must
+        // not resolve; system tools resolve to trusted absolute paths.
+        assert!(resolve_trusted_program("abox-definitely-not-a-real-tool").is_none());
+        assert!(resolve_trusted_program("../bin/sh").is_none());
+        if let Some(sh) = resolve_trusted_program("sh") {
+            assert!(TRUSTED_DIRS.iter().any(|d| sh.starts_with(d)), "{sh:?}");
+        }
+        let out = hardened_command("sh")
+            .args(["-c", "echo $PATH"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), TRUSTED_PATH);
+    }
+}

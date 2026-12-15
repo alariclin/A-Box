@@ -1,0 +1,3123 @@
+//! Phase5 leg5 ops equivalence: Clash YAML emit, QR matrix, swap/zram
+//! plan, notify message construction, read-only security audit, and
+//! cron guard schedule planning.
+//!
+//! Bash sources of truth:
+//! - Clash YAML: src/13-clients.sh write_clash_yaml /
+//!   emit_mihomo_vless_proxy_block / _clash_default_nameservers.
+//! - QR: src/13-clients.sh generate_qr (qrencode -s 1 -m 2 -t UTF8);
+//!   here a dependency-free byte-mode QR encoder (EC level M,
+//!   versions 1..=20) replaces the external qrencode binary.
+//! - Swap/zram: src/11-dns-backup.sh setup_swap_2g / setup_zram_swap.
+//! - Notify/audit/periodic: src/16-optbatch.sh opt_notify_* /
+//!   opt_security_audit / opt_cert_inventory / opt_periodic_checks.
+//! - Cron blocks: src/06-env-geo.sh setup_health_monitor /
+//!   setup_geo_cron, src/10-users-dns.sh USERGUARD block,
+//!   src/11-dns-backup.sh _abox_cron_block_known_lines.
+//!
+//! Almost everything here is a pure function over caller-supplied
+//! facts. The one exception is the email sender below
+//! (`send_email_message`): Bash sends mail through the local MTA, so
+//! the Rust equivalent must spawn it -- argv array, no shell, mail
+//! on stdin, bounded by a timeout. No secret is ever formatted into
+//! an error string, and notify messages redact secrets in Debug.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+
+// =====================================================================
+// Shared escaping
+// =====================================================================
+
+/// JSON/YAML double-quoted scalar escaping, mirroring Bash json_escape
+/// usage for Clash password/name fields: the result includes the
+/// surrounding double quotes and is valid both as JSON and as a YAML
+/// double-quoted scalar.
+pub fn yaml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Plain YAML scalar when byte-identical to the Bash heredoc output
+/// is safe (simple token), quoted otherwise.
+pub fn yaml_plain_or_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        && !matches!(s, "true" | "false" | "null" | "~");
+    if plain {
+        s.to_string()
+    } else {
+        yaml_quote(s)
+    }
+}
+
+/// JSON string escaping without surrounding quotes (webhook payloads).
+pub fn json_escape(s: &str) -> String {
+    let q = yaml_quote(s);
+    q[1..q.len() - 1].to_string()
+}
+
+// =====================================================================
+// 1. Clash / Mihomo YAML subscription generation
+// =====================================================================
+
+/// Bootstrap nameservers for the Clash YAML by VPS country
+/// (Bash _clash_default_nameservers): CN gets mainland resolvers,
+/// everything else (including unknown) gets global defaults. Chinese
+/// defaults must never be hard-coded for a non-CN VPS.
+pub fn clash_default_nameservers(country: Option<&str>) -> [&'static str; 2] {
+    match country {
+        Some(c) if c.eq_ignore_ascii_case("CN") => ["223.5.5.5", "119.29.29.29"],
+        _ => ["1.1.1.1", "8.8.8.8"],
+    }
+}
+
+/// One publishable Clash node. Callers must apply the Bash live gates
+/// (inbound confirmed live, credential usable) before constructing a
+/// node; this layer only refuses structurally unpublishable nodes
+/// (empty/N/A host, port 0, empty credential), mirroring the per-leg
+/// skip gates in write_clash_yaml.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClashNode {
+    Vision {
+        name: String,
+        server: String,
+        port: u16,
+        uuid: String,
+        sni: String,
+        public_key: String,
+        short_id: String,
+        mlkem: bool,
+    },
+    Xhttp {
+        name: String,
+        server: String,
+        port: u16,
+        uuid: String,
+        sni: String,
+        public_key: String,
+        short_id: String,
+        mlkem: bool,
+        path: String,
+        mode: String,
+    },
+    Hy2 {
+        name: String,
+        server: String,
+        port: u16,
+        /// Port-hopping range ("20000-30000"); None = plain node.
+        ports: Option<String>,
+        password: String,
+        /// Domain nodes carry a real cert (sni set, no pin);
+        /// IP nodes are self-signed (skip-cert-verify + fingerprint).
+        sni: Option<String>,
+        fingerprint: Option<String>,
+        obfs_password: Option<String>,
+    },
+    Ss {
+        name: String,
+        server: String,
+        port: u16,
+        cipher: String,
+        password: String,
+    },
+}
+
+impl ClashNode {
+    pub fn name(&self) -> &str {
+        match self {
+            ClashNode::Vision { name, .. }
+            | ClashNode::Xhttp { name, .. }
+            | ClashNode::Hy2 { name, .. }
+            | ClashNode::Ss { name, .. } => name,
+        }
+    }
+    fn server_port(&self) -> (&str, u16) {
+        match self {
+            ClashNode::Vision { server, port, .. }
+            | ClashNode::Xhttp { server, port, .. }
+            | ClashNode::Hy2 { server, port, .. }
+            | ClashNode::Ss { server, port, .. } => (server, *port),
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        let (server, port) = self.server_port();
+        // Bash G10a-15: empty or 'N/A' host is not a usable address.
+        if server.is_empty() || server == "N/A" {
+            return Err(format!("node {}: unusable server host", self.name()));
+        }
+        if port == 0 {
+            return Err(format!("node {}: invalid port 0", self.name()));
+        }
+        if self.name().is_empty() {
+            return Err("node with empty name".to_string());
+        }
+        match self {
+            ClashNode::Vision { uuid, .. } | ClashNode::Xhttp { uuid, .. } => {
+                if uuid.is_empty() {
+                    return Err(format!("node {}: empty uuid", self.name()));
+                }
+            }
+            ClashNode::Hy2 {
+                password, ports, ..
+            } => {
+                if password.is_empty() {
+                    return Err(format!("node {}: empty password", self.name()));
+                }
+                if let Some(p) = ports {
+                    if !valid_hop_ports(p) {
+                        return Err(format!("node {}: invalid hop ports", self.name()));
+                    }
+                }
+            }
+            ClashNode::Ss {
+                cipher, password, ..
+            } => {
+                if cipher.is_empty() || password.is_empty() {
+                    return Err(format!("node {}: empty cipher/password", self.name()));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn render(&self, out: &mut String) {
+        match self {
+            ClashNode::Vision {
+                name,
+                server,
+                port,
+                uuid,
+                sni,
+                public_key,
+                short_id,
+                mlkem,
+            } => {
+                out.push_str(&format!(
+                    "  - name: {}\n    type: vless\n    server: {}\n    port: {port}\n    uuid: {}\n    udp: true\n    tls: true\n    servername: {}\n    client-fingerprint: chrome\n    encryption: \"\"\n    network: tcp\n    flow: xtls-rprx-vision\n    packet-encoding: xudp\n    reality-opts:\n      public-key: {}\n      short-id: {}\n      support-x25519mlkem768: {mlkem}\n    smux:\n      enabled: false\n",
+                    yaml_quote(name), yaml_quote(server), yaml_quote(uuid),
+                    yaml_quote(sni), yaml_quote(public_key), yaml_quote(short_id),
+                ));
+            }
+            ClashNode::Xhttp {
+                name,
+                server,
+                port,
+                uuid,
+                sni,
+                public_key,
+                short_id,
+                mlkem,
+                path,
+                mode,
+            } => {
+                out.push_str(&format!(
+                    "  - name: {}\n    type: vless\n    server: {}\n    port: {port}\n    uuid: {}\n    udp: true\n    tls: true\n    servername: {}\n    client-fingerprint: chrome\n    encryption: \"\"\n    network: xhttp\n    alpn:\n      - h2\n    reality-opts:\n      public-key: {}\n      short-id: {}\n      support-x25519mlkem768: {mlkem}\n    xhttp-opts:\n      path: {}\n      host: {}\n      mode: {}\n    smux:\n      enabled: false\n",
+                    yaml_quote(name), yaml_quote(server), yaml_quote(uuid),
+                    yaml_quote(sni), yaml_quote(public_key), yaml_quote(short_id),
+                    yaml_plain_or_quote(path), yaml_quote(sni), yaml_plain_or_quote(mode),
+                ));
+            }
+            ClashNode::Hy2 {
+                name,
+                server,
+                port,
+                ports,
+                password,
+                sni,
+                fingerprint,
+                obfs_password,
+            } => {
+                out.push_str(&format!(
+                    "  - name: {}\n    type: hysteria2\n    server: {}\n    port: {port}\n",
+                    yaml_quote(name),
+                    yaml_quote(server),
+                ));
+                if let Some(p) = ports {
+                    out.push_str(&format!("    ports: {p}\n    hop-interval: 30\n"));
+                }
+                out.push_str(&format!(
+                    "    password: {}\n    alpn:\n      - h3\n",
+                    yaml_quote(password)
+                ));
+                if let Some(sni) = sni {
+                    out.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                } else {
+                    out.push_str("    skip-cert-verify: true\n");
+                    if let Some(fp) = fingerprint {
+                        out.push_str(&format!("    fingerprint: {}\n", yaml_quote(fp)));
+                    }
+                }
+                if let Some(obfs) = obfs_password {
+                    if !obfs.is_empty() {
+                        out.push_str(&format!(
+                            "    obfs: salamander\n    obfs-password: {}\n",
+                            yaml_quote(obfs)
+                        ));
+                    }
+                }
+            }
+            ClashNode::Ss {
+                name,
+                server,
+                port,
+                cipher,
+                password,
+            } => {
+                out.push_str(&format!(
+                    "  - name: {}\n    type: ss\n    server: {}\n    port: {port}\n    cipher: {}\n    password: {}\n    udp: true\n    smux:\n      enabled: false\n",
+                    yaml_quote(name), yaml_quote(server), yaml_plain_or_quote(cipher),
+                    yaml_quote(password),
+                ));
+            }
+        }
+    }
+}
+
+/// Hy2 hop ports: "start-end" with 1 <= start <= end <= 65535, or a
+/// single port. Mirrors the Bash valid_hy2_clash_ports gate shape.
+pub fn valid_hop_ports(s: &str) -> bool {
+    let mut it = s.splitn(2, '-');
+    let a = it.next().unwrap_or("");
+    let parse = |x: &str| -> Option<u32> {
+        if x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        x.parse().ok()
+    };
+    match (parse(a), it.next()) {
+        (Some(lo), None) => (1..=65535).contains(&lo),
+        (Some(lo), Some(b)) => match parse(b) {
+            Some(hi) => lo >= 1 && lo <= hi && hi <= 65535,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Render a complete Clash/Mihomo subscription YAML.
+///
+/// Fail-closed like Bash write_clash_yaml: an empty node list is an
+/// error (never emit a proxy-less config), duplicate names are an
+/// error (proxy-groups would be ambiguous), and any structurally
+/// invalid node fails the whole render so the caller keeps the last
+/// good file instead of publishing a partial one. The proxy-group
+/// lists exactly the emitted node names plus DIRECT.
+pub fn render_clash_yaml(nodes: &[ClashNode], country: Option<&str>) -> Result<String, String> {
+    if nodes.is_empty() {
+        return Err("refusing to emit Clash YAML with no proxies".to_string());
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        n.validate()?;
+        if seen.contains(&n.name()) {
+            return Err(format!("duplicate proxy name {}", n.name()));
+        }
+        seen.push(n.name());
+    }
+    let [ns1, ns2] = clash_default_nameservers(country);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: true\n\ndns:\n  enable: true\n  listen: 127.0.0.1:1053\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  default-nameserver:\n    - {ns1}\n    - {ns2}\n  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.internal\"\n    - \"*.example\"\n    - \"localhost\"\n    - \"time.apple.com\"\n    - \"captive.apple.com\"\n    - \"detectportal.firefox.com\"\n    - \"msftconnecttest.com\"\n    - \"www.msftconnecttest.com\"\n    - \"msftncsi.com\"\n    - \"www.msftncsi.com\"\n    - \"connectivitycheck.platform.hicloud.com\"\n    - \"connectivitycheck.gstatic.com\"\n    - \"ntp.tencent.com\"\n  nameserver:\n    - https://dns.google/dns-query\n    - https://cloudflare-dns.com/dns-query\n  fallback:\n    - tls://8.8.4.4\n    - tls://1.1.1.1\n\nproxies:\n"
+    ));
+    for n in nodes {
+        n.render(&mut out);
+    }
+    out.push_str("\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n");
+    for n in nodes {
+        out.push_str(&format!("      - {}\n", yaml_plain_or_quote(n.name())));
+    }
+    out.push_str("      - DIRECT\n\nrules:\n  - MATCH,PROXY\n");
+    Ok(out)
+}
+
+// =====================================================================
+// 2. QR code matrix generation (byte mode, EC level M, versions 1..=20)
+// =====================================================================
+//
+// Dependency-free replacement for `qrencode -t UTF8` (Bash
+// generate_qr). Reed-Solomon over GF(256) with primitive polynomial
+// x^8+x^4+x^3+x^2+1 (0x11D), standard function patterns, all 8 masks
+// evaluated with the four ISO penalty rules, lowest penalty wins.
+// Capacity at v20-M is 666 bytes, far above any share URI.
+
+/// EC codewords per block, level M, versions 1..=20.
+const QR_ECC_PER_BLOCK_M: [usize; 20] = [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+];
+/// Number of EC blocks, level M, versions 1..=20.
+const QR_NUM_BLOCKS_M: [usize; 20] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+];
+/// Alignment pattern center coordinates, versions 2..=20.
+const QR_ALIGN_M: [&[i32]; 19] = [
+    &[6, 18],
+    &[6, 22],
+    &[6, 26],
+    &[6, 30],
+    &[6, 34],
+    &[6, 22, 38],
+    &[6, 24, 42],
+    &[6, 26, 46],
+    &[6, 28, 50],
+    &[6, 30, 54],
+    &[6, 32, 58],
+    &[6, 34, 62],
+    &[6, 26, 46, 66],
+    &[6, 26, 48, 70],
+    &[6, 26, 50, 74],
+    &[6, 30, 54, 78],
+    &[6, 30, 56, 82],
+    &[6, 30, 58, 86],
+    &[6, 34, 62, 90],
+];
+
+pub const QR_MAX_VERSION: u8 = 20;
+
+/// A finished QR symbol: `size` x `size` modules, row-major,
+/// true = dark. No quiet zone; renderers add the margin
+/// (qrencode used -m 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub version: u8,
+    pub mask: u8,
+    pub size: usize,
+    pub modules: Vec<bool>,
+}
+
+impl QrMatrix {
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        self.modules[y * self.size + x]
+    }
+    /// Terminal rendering with a 2-module quiet zone, two vertical
+    /// modules per character cell (like qrencode -t UTF8).
+    pub fn to_utf8(&self) -> String {
+        let m = 2usize;
+        let n = self.size + 2 * m;
+        let dark = |x: usize, y: usize| -> bool {
+            x >= m && y >= m && x < m + self.size && y < m + self.size && self.get(x - m, y - m)
+        };
+        let mut out = String::new();
+        let mut y = 0;
+        while y < n {
+            for x in 0..n {
+                let top = dark(x, y);
+                let bot = y + 1 < n && dark(x, y + 1);
+                out.push(match (top, bot) {
+                    (true, true) => '\u{2588}',
+                    (true, false) => '\u{2580}',
+                    (false, true) => '\u{2584}',
+                    (false, false) => ' ',
+                });
+            }
+            out.push('\n');
+            y += 2;
+        }
+        out
+    }
+}
+
+fn qr_num_raw_data_modules(ver: usize) -> usize {
+    let mut result = (16 * ver + 128) * ver + 64;
+    if ver >= 2 {
+        let num_align = ver / 7 + 2;
+        result -= (25 * num_align - 10) * num_align - 55;
+        if ver >= 7 {
+            result -= 36;
+        }
+    }
+    result
+}
+
+fn qr_data_capacity_codewords(ver: usize) -> usize {
+    qr_num_raw_data_modules(ver) / 8 - QR_ECC_PER_BLOCK_M[ver - 1] * QR_NUM_BLOCKS_M[ver - 1]
+}
+
+/// Byte-mode payload capacity in bytes for a version (level M).
+pub fn qr_byte_capacity(ver: u8) -> Option<usize> {
+    if ver == 0 || ver > QR_MAX_VERSION {
+        return None;
+    }
+    let cap_bits = qr_data_capacity_codewords(ver as usize) * 8;
+    let len_bits = if ver <= 9 { 8 } else { 16 };
+    Some((cap_bits - 4 - len_bits) / 8)
+}
+
+/// Smallest version (1..=20) that fits `len` payload bytes, if any.
+pub fn qr_min_version(len: usize) -> Option<u8> {
+    (1..=QR_MAX_VERSION).find(|&v| qr_byte_capacity(v).is_some_and(|c| len <= c))
+}
+
+// --- GF(256) Reed-Solomon ---
+
+fn gf_mul(mut x: u8, mut y: u8) -> u8 {
+    let mut z: u8 = 0;
+    for _ in 0..8 {
+        z = (z << 1) ^ if z >> 7 != 0 { 0x1D } else { 0 };
+        if y >> 7 != 0 {
+            z ^= x;
+        }
+        y <<= 1;
+    }
+    let _ = &mut x;
+    z
+}
+
+/// RS generator polynomial coefficients (highest degree first,
+/// leading 1 omitted), degree = `deg`.
+fn rs_divisor(deg: usize) -> Vec<u8> {
+    let mut result = vec![0u8; deg - 1];
+    result.push(1);
+    let mut root: u8 = 1;
+    for _ in 0..deg {
+        for j in 0..result.len() {
+            result[j] = gf_mul(result[j], root);
+            if j + 1 < result.len() {
+                result[j] ^= result[j + 1];
+            }
+        }
+        root = gf_mul(root, 0x02);
+    }
+    result
+}
+
+fn rs_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
+    let mut result = vec![0u8; divisor.len()];
+    for &b in data {
+        let factor = b ^ result.remove(0);
+        result.push(0);
+        for (i, &coef) in divisor.iter().enumerate() {
+            result[i] ^= gf_mul(coef, factor);
+        }
+    }
+    result
+}
+
+/// Encode payload into interleaved data+EC codewords for `ver`.
+fn qr_codewords(data: &[u8], ver: usize) -> Vec<u8> {
+    let cap_cw = qr_data_capacity_codewords(ver);
+    let mut bits: Vec<bool> = Vec::with_capacity(cap_cw * 8);
+    let push = |val: u32, len: usize, bits: &mut Vec<bool>| {
+        for i in (0..len).rev() {
+            bits.push((val >> i) & 1 != 0);
+        }
+    };
+    push(0b0100, 4, &mut bits); // byte mode
+    push(data.len() as u32, if ver <= 9 { 8 } else { 16 }, &mut bits);
+    for &b in data {
+        push(b as u32, 8, &mut bits);
+    }
+    // Terminator + byte alignment + pad bytes 0xEC/0x11.
+    let cap_bits = cap_cw * 8;
+    let term = std::cmp::min(4, cap_bits - bits.len());
+    bits.extend(std::iter::repeat_n(false, term));
+    bits.resize(bits.len().next_multiple_of(8), false);
+    let mut pad = 0xECu32;
+    while bits.len() < cap_bits {
+        push(pad, 8, &mut bits);
+        pad ^= 0xEC ^ 0x11;
+    }
+    let mut dat = vec![0u8; cap_cw];
+    for (i, chunk) in bits.chunks(8).enumerate() {
+        dat[i] = chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b as u8);
+    }
+    // Split into blocks, compute EC, interleave.
+    let num_blocks = QR_NUM_BLOCKS_M[ver - 1];
+    let ecc_len = QR_ECC_PER_BLOCK_M[ver - 1];
+    let raw_cw = qr_num_raw_data_modules(ver) / 8;
+    let num_short = num_blocks - raw_cw % num_blocks;
+    let short_len = raw_cw / num_blocks;
+    let divisor = rs_divisor(ecc_len);
+    let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(num_blocks);
+    let mut k = 0usize;
+    for i in 0..num_blocks {
+        let dat_len = short_len - ecc_len + usize::from(i >= num_short);
+        let block_dat = &dat[k..k + dat_len];
+        k += dat_len;
+        let ecc = rs_remainder(block_dat, &divisor);
+        let mut block = block_dat.to_vec();
+        if i < num_short {
+            block.push(0); // placeholder skipped during interleave
+        }
+        block.extend_from_slice(&ecc);
+        blocks.push(block);
+    }
+    let mut result = Vec::with_capacity(raw_cw);
+    for i in 0..blocks[0].len() {
+        for (j, block) in blocks.iter().enumerate() {
+            if i != short_len - ecc_len || j >= num_short {
+                result.push(block[i]);
+            }
+        }
+    }
+    result
+}
+
+// --- Matrix construction ---
+
+struct QrCanvas {
+    size: usize,
+    modules: Vec<bool>,
+    is_function: Vec<bool>,
+}
+
+impl QrCanvas {
+    fn new(ver: usize) -> Self {
+        let size = ver * 4 + 17;
+        QrCanvas {
+            size,
+            modules: vec![false; size * size],
+            is_function: vec![false; size * size],
+        }
+    }
+    fn set(&mut self, x: i32, y: i32, dark: bool) {
+        if x >= 0 && x < self.size as i32 && y >= 0 && y < self.size as i32 {
+            let i = y as usize * self.size + x as usize;
+            self.modules[i] = dark;
+            self.is_function[i] = true;
+        }
+    }
+    fn draw_function_patterns(&mut self, ver: usize) {
+        let size = self.size as i32;
+        // Timing patterns.
+        for i in 0..size {
+            let dark = i % 2 == 0;
+            self.set(6, i, dark);
+            self.set(i, 6, dark);
+        }
+        // Finder patterns with separators.
+        self.draw_finder(3, 3);
+        self.draw_finder(size - 4, 3);
+        self.draw_finder(3, size - 4);
+        // Alignment patterns.
+        if ver >= 2 {
+            let pos = QR_ALIGN_M[ver - 2];
+            let n = pos.len();
+            for (i, &cy) in pos.iter().enumerate() {
+                for (j, &cx) in pos.iter().enumerate() {
+                    if !((i == 0 && j == 0) || (i == 0 && j == n - 1) || (i == n - 1 && j == 0)) {
+                        self.draw_alignment(cx, cy);
+                    }
+                }
+            }
+        }
+        // Reserve format bits (drawn for real after mask choice)
+        // and draw version info for v >= 7.
+        self.draw_format_bits(0);
+        if ver >= 7 {
+            let mut rem = ver as u32;
+            for _ in 0..12 {
+                rem = (rem << 1) ^ if rem >> 11 != 0 { 0x1F25 } else { 0 };
+            }
+            let bits = (ver as u32) << 12 | rem;
+            for i in 0..18 {
+                let dark = (bits >> i) & 1 != 0;
+                self.set(size - 11 + i % 3, i / 3, dark);
+                self.set(i / 3, size - 11 + i % 3, dark);
+            }
+        }
+    }
+    fn draw_finder(&mut self, cx: i32, cy: i32) {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let dist = dx.abs().max(dy.abs());
+                self.set(cx + dx, cy + dy, dist != 2 && dist != 4);
+            }
+        }
+    }
+    fn draw_alignment(&mut self, cx: i32, cy: i32) {
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                self.set(cx + dx, cy + dy, dx.abs().max(dy.abs()) != 1);
+            }
+        }
+    }
+    fn draw_format_bits(&mut self, mask: u8) {
+        let size = self.size as i32;
+        // EC level M format indicator = 0b00.
+        let data: u32 = mask as u32;
+        let mut rem = data;
+        for _ in 0..10 {
+            rem = (rem << 1) ^ if rem >> 9 != 0 { 0x537 } else { 0 };
+        }
+        let bits = ((data << 10) | rem) ^ 0x5412;
+        let get = |i: u32| (bits >> i) & 1 != 0;
+        for i in 0..6 {
+            self.set(8, i, get(i as u32));
+        }
+        self.set(8, 7, get(6));
+        self.set(8, 8, get(7));
+        self.set(7, 8, get(8));
+        for i in 9..15 {
+            self.set(14 - i, 8, get(i as u32));
+        }
+        for i in 0..8 {
+            self.set(size - 1 - i, 8, get(i as u32));
+        }
+        for i in 8..15 {
+            self.set(8, size - 15 + i, get(i as u32));
+        }
+        self.set(8, size - 8, true); // dark module
+    }
+    fn place_data(&mut self, codewords: &[u8]) {
+        let size = self.size as i32;
+        let total_bits = codewords.len() * 8;
+        let mut i = 0usize; // bit index
+        let mut right = size - 1;
+        while right >= 1 {
+            if right == 6 {
+                right = 5;
+            }
+            for vert in 0..size {
+                for j in 0..2 {
+                    let x = right - j;
+                    let upward = ((right + 1) & 2) == 0;
+                    let y = if upward { size - 1 - vert } else { vert };
+                    let idx = y as usize * self.size + x as usize;
+                    if !self.is_function[idx] {
+                        let mut dark = false;
+                        if i < total_bits {
+                            dark = (codewords[i >> 3] >> (7 - (i & 7))) & 1 != 0;
+                            i += 1;
+                        }
+                        self.modules[idx] = dark;
+                    }
+                }
+            }
+            right -= 2;
+        }
+    }
+    fn apply_mask(&mut self, mask: u8) {
+        for y in 0..self.size {
+            for x in 0..self.size {
+                let idx = y * self.size + x;
+                if self.is_function[idx] {
+                    continue;
+                }
+                let (x, y) = (x as i32, y as i32);
+                let invert = match mask {
+                    0 => (x + y) % 2 == 0,
+                    1 => y % 2 == 0,
+                    2 => x % 3 == 0,
+                    3 => (x + y) % 3 == 0,
+                    4 => (x / 3 + y / 2) % 2 == 0,
+                    5 => (x * y) % 2 + (x * y) % 3 == 0,
+                    6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+                    _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+                };
+                if invert {
+                    self.modules[idx] = !self.modules[idx];
+                }
+            }
+        }
+    }
+    fn penalty(&self) -> i32 {
+        let size = self.size;
+        let m = &self.modules;
+        let mut result = 0i32;
+        // Adjacent modules in row/column with same color, runs >= 5.
+        for y in 0..size {
+            let mut run_color = m[y * size];
+            let mut run = 1i32;
+            for x in 1..size {
+                if m[y * size + x] == run_color {
+                    run += 1;
+                } else {
+                    if run >= 5 {
+                        result += run - 2;
+                    }
+                    run_color = m[y * size + x];
+                    run = 1;
+                }
+            }
+            if run >= 5 {
+                result += run - 2;
+            }
+        }
+        for x in 0..size {
+            let mut run_color = m[x];
+            let mut run = 1i32;
+            for y in 1..size {
+                if m[y * size + x] == run_color {
+                    run += 1;
+                } else {
+                    if run >= 5 {
+                        result += run - 2;
+                    }
+                    run_color = m[y * size + x];
+                    run = 1;
+                }
+            }
+            if run >= 5 {
+                result += run - 2;
+            }
+        }
+        // 2x2 blocks of same color.
+        for y in 0..size - 1 {
+            for x in 0..size - 1 {
+                let c = m[y * size + x];
+                if c == m[y * size + x + 1]
+                    && c == m[(y + 1) * size + x]
+                    && c == m[(y + 1) * size + x + 1]
+                {
+                    result += 3;
+                }
+            }
+        }
+        // Finder-like patterns in rows/columns.
+        let pat1: [bool; 11] = [
+            true, false, true, true, true, false, true, false, false, false, false,
+        ];
+        let pat2: [bool; 11] = [
+            false, false, false, false, true, false, true, true, true, false, true,
+        ];
+        for y in 0..size {
+            for x in 0..=size - 11 {
+                let row = &m[y * size + x..y * size + x + 11];
+                if row == pat1 || row == pat2 {
+                    result += 40;
+                }
+            }
+        }
+        for x in 0..size {
+            for y in 0..=size - 11 {
+                let col: Vec<bool> = (0..11).map(|k| m[(y + k) * size + x]).collect();
+                if col == pat1 || col == pat2 {
+                    result += 40;
+                }
+            }
+        }
+        // Balance of dark modules.
+        let dark = m.iter().filter(|&&b| b).count() as i32;
+        let total = (size * size) as i32;
+        let k = ((dark * 20 - total * 10).abs() + total - 1) / total - 1;
+        result + k * 10
+    }
+}
+
+/// Encode text (UTF-8 bytes, byte mode) into a QR matrix at the
+/// smallest fitting version. Errors when the payload exceeds
+/// v20-M capacity (666 bytes) instead of truncating.
+pub fn qr_encode(text: &str) -> Result<QrMatrix, String> {
+    qr_encode_bytes(text.as_bytes())
+}
+
+pub fn qr_encode_bytes(data: &[u8]) -> Result<QrMatrix, String> {
+    let ver = qr_min_version(data.len())
+        .ok_or_else(|| format!("payload {} bytes exceeds QR v20-M capacity", data.len()))?
+        as usize;
+    let codewords = qr_codewords(data, ver);
+    let mut best: Option<(i32, u8, Vec<bool>)> = None;
+    for mask in 0..8u8 {
+        let mut canvas = QrCanvas::new(ver);
+        canvas.draw_function_patterns(ver);
+        canvas.place_data(&codewords);
+        canvas.apply_mask(mask);
+        canvas.draw_format_bits(mask);
+        let score = canvas.penalty();
+        if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+            best = Some((score, mask, canvas.modules));
+        }
+    }
+    let (_, mask, modules) = best.ok_or("qr: no mask candidate evaluated")?;
+    Ok(QrMatrix {
+        version: ver as u8,
+        mask,
+        size: ver * 4 + 17,
+        modules,
+    })
+}
+
+// =====================================================================
+// 3. Swap / zram plan determination
+// =====================================================================
+
+pub const SWAPFILE_PATH: &str = "/swapfile";
+pub const SWAP_SIZE_MIB: u64 = 2048;
+/// Bash setup_swap_2g refuses creation below this root free space.
+pub const SWAP_MIN_FREE_KIB: u64 = 2_300_000;
+pub const SWAP_FSTAB_BLOCK: &str =
+    "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n";
+pub const ZRAM_PRIORITY: i32 = 100;
+pub const ZRAM_ALGOS: [&str; 4] = ["zstd", "lz4", "lzo-rle", "lzo"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapfileState {
+    Absent,
+    Symlink,
+    NotRegular,
+    Present { uid: u32, gid: u32, mode: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveState {
+    Active,
+    Inactive,
+    /// Query failed: Bash refuses destructive swap operations.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapFacts {
+    /// /etc/fstab is root-owned regular file, not group/other-writable.
+    pub fstab_safe: bool,
+    pub swapfile: SwapfileState,
+    pub root_free_kib: Option<u64>,
+    pub root_fs_type: String,
+    pub active: ActiveState,
+    /// fstab already carries the marked A-Box swap block.
+    pub fstab_has_abox_block: bool,
+    /// fstab carries any /swapfile swap entry.
+    pub fstab_has_swapfile_entry: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwapPlan {
+    /// Create 2 GiB file (NOCOW first on btrfs), mkswap, swapon,
+    /// append the marked fstab block, write ownership marker.
+    Create {
+        nocow: bool,
+    },
+    /// Existing valid file: swapon it; persist only when it is ours
+    /// (marked fstab block) - an unmarked foreign file is activated
+    /// but never adopted into fstab/marker (Bash behaviour).
+    ActivateExisting {
+        persist: bool,
+    },
+    AlreadyActive {
+        persist: bool,
+    },
+    Refuse(&'static str),
+}
+
+/// Mirror of Bash setup_swap_2g decision order. Pure: the caller
+/// executes the plan with its own transactional file handling.
+pub fn plan_swap(f: &SwapFacts) -> SwapPlan {
+    if !f.fstab_safe {
+        return SwapPlan::Refuse("fstab_not_safe");
+    }
+    let created = match f.swapfile {
+        SwapfileState::Symlink => return SwapPlan::Refuse("swapfile_symlink"),
+        SwapfileState::NotRegular => return SwapPlan::Refuse("swapfile_not_regular"),
+        SwapfileState::Present { uid, gid, mode } => {
+            if uid != 0 || gid != 0 {
+                return SwapPlan::Refuse("swapfile_not_root_owned");
+            }
+            if mode & 0o7777 != 0o600 {
+                return SwapPlan::Refuse("swapfile_perm_not_0600");
+            }
+            false
+        }
+        SwapfileState::Absent => {
+            match f.root_free_kib {
+                Some(free) if free >= SWAP_MIN_FREE_KIB => {}
+                _ => return SwapPlan::Refuse("root_free_low"),
+            }
+            true
+        }
+    };
+    let persist = created || f.fstab_has_abox_block;
+    match f.active {
+        ActiveState::Active => SwapPlan::AlreadyActive { persist },
+        ActiveState::Inactive => {
+            if created {
+                SwapPlan::Create {
+                    nocow: f.root_fs_type == "btrfs",
+                }
+            } else {
+                SwapPlan::ActivateExisting { persist }
+            }
+        }
+        ActiveState::Unknown => SwapPlan::Refuse("swap_active_unknown"),
+    }
+}
+
+/// zram size: half of RAM clamped to [256, 2048] MiB
+/// (Bash: mem_kb/1024/2, floor 256, cap 2048).
+pub fn zram_size_mb(mem_kb: u64) -> u64 {
+    (mem_kb / 1024 / 2).clamp(256, 2048)
+}
+
+/// Pick the best supported compression algorithm in Bash preference
+/// order zstd > lz4 > lzo-rle > lzo; blind fallback is lz4 when the
+/// supported list is unreadable (empty).
+pub fn zram_pick_algo(supported: &[&str]) -> &'static str {
+    for cand in ZRAM_ALGOS {
+        if supported.contains(&cand) {
+            return cand;
+        }
+    }
+    "lz4"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZramFacts {
+    /// Devices currently active as swap, e.g. ["/dev/zram0"].
+    pub active_zram_devs: Vec<String>,
+    /// Recorded device from /etc/ddr/zram.state, if any.
+    pub recorded_dev: Option<String>,
+    pub recorded_boot: Option<String>,
+    pub current_boot: Option<String>,
+    pub kernel_support: bool,
+    pub mem_kb: u64,
+    pub supported_algos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZramPlan {
+    /// Allocate a fresh device at priority 100 + install persistence.
+    Create {
+        size_mb: u64,
+        algo: &'static str,
+    },
+    /// Our recorded device for this boot is already active: only
+    /// repair persistence (unit/helper/config), never disturb it.
+    RepairPersistence,
+    /// A foreign (distro-managed or stale-record) zram device is
+    /// active; installing a second manager would allocate another
+    /// device at next boot. Refuse, naming the device.
+    RefuseForeignActive {
+        dev: String,
+    },
+    RefuseNoKernelSupport,
+}
+
+pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
+    if !f.active_zram_devs.is_empty() {
+        let ours = match (&f.recorded_dev, &f.recorded_boot, &f.current_boot) {
+            (Some(dev), Some(rb), Some(cb)) => {
+                !rb.is_empty() && rb == cb && f.active_zram_devs.iter().any(|d| d == dev)
+            }
+            _ => false,
+        };
+        if ours {
+            return ZramPlan::RepairPersistence;
+        }
+        return ZramPlan::RefuseForeignActive {
+            dev: f.active_zram_devs[0].clone(),
+        };
+    }
+    if !f.kernel_support {
+        return ZramPlan::RefuseNoKernelSupport;
+    }
+    let supported: Vec<&str> = f.supported_algos.iter().map(|s| s.as_str()).collect();
+    ZramPlan::Create {
+        size_mb: zram_size_mb(f.mem_kb),
+        algo: zram_pick_algo(&supported),
+    }
+}
+
+/// Render /etc/ddr/zram.conf (0600) exactly as Bash writes it.
+pub fn render_zram_conf(size_mb: u64, algo: &str) -> String {
+    format!("SIZE_MB={size_mb}\nALGO={algo}\n")
+}
+
+/// Strict zram.conf parse mirroring the Bash helper: every non-empty
+/// line must be SIZE_MB=<digits> or ALGO=<known>; last value wins;
+/// defaults 512/zstd when a key is absent. Any other line is an
+/// error (the helper refuses to run on a tampered config).
+pub fn parse_zram_conf(text: &str) -> Result<(u64, String), String> {
+    let mut size_mb: u64 = 512;
+    let mut algo = "zstd".to_string();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("SIZE_MB=") {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("bad zram.conf line: {line}"));
+            }
+            size_mb = v
+                .parse()
+                .map_err(|_| format!("bad zram.conf line: {line}"))?;
+        } else if let Some(v) = line.strip_prefix("ALGO=") {
+            if !ZRAM_ALGOS.contains(&v) {
+                return Err(format!("bad zram.conf line: {line}"));
+            }
+            algo = v.to_string();
+        } else {
+            return Err(format!("bad zram.conf line: {line}"));
+        }
+    }
+    Ok((size_mb, algo))
+}
+
+/// Swap optimisation verdict for the toolbox: is more swap worth
+/// adding on this box, and which kind first? zram (priority 100)
+/// is preferred over a disk swapfile when RAM is small and no swap
+/// exists; a box that already has >= RAM-sized swap needs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapAdvice {
+    Sufficient,
+    AddZram { size_mb: u64 },
+    AddSwapfile,
+}
+
+pub fn swap_advice(mem_kb: u64, swap_total_kb: u64, zram_active: bool) -> SwapAdvice {
+    if mem_kb == 0 {
+        return SwapAdvice::Sufficient;
+    }
+    if swap_total_kb >= mem_kb {
+        return SwapAdvice::Sufficient;
+    }
+    if !zram_active && mem_kb <= 4 * 1024 * 1024 {
+        return SwapAdvice::AddZram {
+            size_mb: zram_size_mb(mem_kb),
+        };
+    }
+    if swap_total_kb < 512 * 1024 {
+        return SwapAdvice::AddSwapfile;
+    }
+    SwapAdvice::Sufficient
+}
+
+// =====================================================================
+// 4. Notification message construction + dedupe
+// =====================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyConfig {
+    pub telegram_token: String,
+    pub telegram_chat_id: String,
+    pub ntfy_url: String,
+    pub webhook_url: String,
+    pub email: String,
+}
+
+impl NotifyConfig {
+    /// Bash opt_notify_configured: any channel field non-empty.
+    pub fn configured(&self) -> bool {
+        !self.telegram_token.is_empty()
+            || !self.ntfy_url.is_empty()
+            || !self.webhook_url.is_empty()
+            || !self.email.is_empty()
+    }
+}
+
+/// Telegram bot token shape ^[0-9]+:[A-Za-z0-9_-]+$ (Bash gate).
+pub fn valid_telegram_token(t: &str) -> bool {
+    let mut it = t.splitn(2, ':');
+    let (id, secret) = match (it.next(), it.next()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && !secret.is_empty()
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Secret-bearing URL gate (Bash/Neon3): https only, and no quote,
+/// backslash, or control character, so the value can ride a curl
+/// --config stdin line without breaking out of the quoted string.
+pub fn valid_secret_url(u: &str) -> bool {
+    u.starts_with("https://")
+        && u.len() > "https://".len()
+        && !u.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
+/// curl --config stdin line carrying a secret URL off argv
+/// (ps shows argv to every local user). Caller must have validated
+/// with valid_secret_url / valid_telegram_token first.
+pub fn curl_config_url_line(url: &str) -> String {
+    format!("url = \"{url}\"\n")
+}
+
+pub fn telegram_api_url(token: &str) -> String {
+    format!("https://api.telegram.org/bot{token}/sendMessage")
+}
+
+/// One ready-to-send notification. Secrets live in the fields the
+/// sender needs; Debug is hand-written to redact them.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NotifyMessage {
+    Telegram {
+        token: String,
+        chat_id: String,
+        text: String,
+    },
+    Ntfy {
+        url: String,
+        title_header: String,
+        body: String,
+    },
+    Webhook {
+        url: String,
+        json_payload: String,
+    },
+    Email {
+        to: String,
+        subject: String,
+        body: String,
+    },
+}
+
+impl fmt::Debug for NotifyMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotifyMessage::Telegram { chat_id, text, .. } => f
+                .debug_struct("Telegram")
+                .field("token", &"<redacted>")
+                .field("chat_id", chat_id)
+                .field("text", text)
+                .finish(),
+            NotifyMessage::Ntfy {
+                title_header, body, ..
+            } => f
+                .debug_struct("Ntfy")
+                .field("url", &"<redacted>")
+                .field("title_header", title_header)
+                .field("body", body)
+                .finish(),
+            NotifyMessage::Webhook { json_payload, .. } => f
+                .debug_struct("Webhook")
+                .field("url", &"<redacted>")
+                .field("json_payload", json_payload)
+                .finish(),
+            NotifyMessage::Email { to, subject, body } => f
+                .debug_struct("Email")
+                .field("to", to)
+                .field("subject", subject)
+                .field("body", body)
+                .finish(),
+        }
+    }
+}
+
+impl NotifyMessage {
+    pub fn channel(&self) -> &'static str {
+        match self {
+            NotifyMessage::Telegram { .. } => "telegram",
+            NotifyMessage::Ntfy { .. } => "ntfy",
+            NotifyMessage::Webhook { .. } => "webhook",
+            NotifyMessage::Email { .. } => "email",
+        }
+    }
+}
+
+/// Strip CR/LF and other controls from a value destined for an HTTP
+/// header (ntfy Title) or mail Subject: header injection guard.
+pub fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Telegram sendMessage text cap is 4096 chars; truncate on a char
+/// boundary with an ellipsis marker instead of failing the send.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(1);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Build every sendable message for (host, title, body), applying
+/// the Bash per-channel validation gates. Channels whose config is
+/// present but invalid are skipped (reported via `skipped`), never
+/// sent half-valid. Text shape matches Bash: "[A-Box <host>] <title>
+/// \n<body>"; webhook payload {source,host,title,body}.
+pub fn build_notify_messages(
+    cfg: &NotifyConfig,
+    host: &str,
+    title: &str,
+    body: &str,
+) -> (Vec<NotifyMessage>, Vec<&'static str>) {
+    let host = if host.is_empty() { "vps" } else { host };
+    let text = truncate_chars(&format!("[A-Box {host}] {title}\n{body}"), 4096);
+    let mut msgs = Vec::new();
+    let mut skipped = Vec::new();
+    if !cfg.telegram_token.is_empty() || !cfg.telegram_chat_id.is_empty() {
+        if valid_telegram_token(&cfg.telegram_token) && !cfg.telegram_chat_id.is_empty() {
+            msgs.push(NotifyMessage::Telegram {
+                token: cfg.telegram_token.clone(),
+                chat_id: cfg.telegram_chat_id.clone(),
+                text: text.clone(),
+            });
+        } else {
+            skipped.push("telegram");
+        }
+    }
+    if !cfg.ntfy_url.is_empty() {
+        if valid_secret_url(&cfg.ntfy_url) {
+            msgs.push(NotifyMessage::Ntfy {
+                url: cfg.ntfy_url.clone(),
+                title_header: sanitize_header_value(&format!("A-Box {title}")),
+                body: body.to_string(),
+            });
+        } else {
+            skipped.push("ntfy");
+        }
+    }
+    if !cfg.webhook_url.is_empty() {
+        if valid_secret_url(&cfg.webhook_url) {
+            msgs.push(NotifyMessage::Webhook {
+                url: cfg.webhook_url.clone(),
+                json_payload: format!(
+                    "{{\"source\":\"a-box\",\"host\":\"{}\",\"title\":\"{}\",\"body\":\"{}\"}}",
+                    json_escape(host),
+                    json_escape(title),
+                    json_escape(body)
+                ),
+            });
+        } else {
+            skipped.push("webhook");
+        }
+    }
+    if !cfg.email.is_empty() {
+        if cfg.email.contains('@') && !cfg.email.chars().any(|c| c.is_control() || c == ' ') {
+            msgs.push(NotifyMessage::Email {
+                to: cfg.email.clone(),
+                subject: sanitize_header_value(&format!("[A-Box] {title}")),
+                body: body.to_string(),
+            });
+        } else {
+            skipped.push("email");
+        }
+    }
+    (msgs, skipped)
+}
+
+/// Dedupe key for opt_notify_once: readable "kind-subject" with
+/// control/whitespace folded to '-', so it is a safe JSON object key
+/// (Bash uses e.g. "cert-/etc/hysteria/server.crt", "reboot-required").
+pub fn notify_dedupe_key(kind: &str, subject: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_control() || c.is_whitespace() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
+    if subject.is_empty() {
+        clean(kind)
+    } else {
+        format!("{}-{}", clean(kind), clean(subject))
+    }
+}
+
+/// opt_notify_once decision: send when never sent or TTL elapsed.
+/// Clock going backwards (now < last) counts as not elapsed.
+pub fn dedupe_should_send(last_sent: Option<i64>, now: i64, ttl_secs: i64) -> bool {
+    match last_sent {
+        None => true,
+        Some(last) => now - last >= ttl_secs,
+    }
+}
+
+// =====================================================================
+// 4b. Email sending via the local MTA (Bash opt_notify_send email leg)
+// =====================================================================
+//
+// Bash: `printf 'To: %s\nSubject: [A-Box] %s\n\n%s\n' | sendmail -t`,
+// silently skipped when sendmail is absent. Rust keeps the message
+// shape, widens detection to msmtp/mailx (many minimal images ship
+// only one of the three), and -- unlike Bash -- reports a missing
+// MTA as an explicit error instead of pretending the mail went out.
+// The recipient/subject/body never ride a shell: argv array only,
+// message bytes on stdin.
+
+/// Local mail transfer agents we know how to drive, in probe order.
+/// sendmail first for Bash parity (on many systems it is a symlink
+/// to postfix/msmtp anyway), then msmtp, then mailx.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtaKind {
+    Sendmail,
+    Msmtp,
+    Mailx,
+}
+
+impl MtaKind {
+    pub fn program_name(self) -> &'static str {
+        match self {
+            MtaKind::Sendmail => "sendmail",
+            MtaKind::Msmtp => "msmtp",
+            MtaKind::Mailx => "mailx",
+        }
+    }
+}
+
+/// One detected MTA binary. `program` is an absolute path found by
+/// probing, never a bare name re-resolved through a caller PATH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mta {
+    pub kind: MtaKind,
+    pub program: std::path::PathBuf,
+}
+
+fn is_executable_file(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Probe `dirs` for sendmail/msmtp/mailx, in that priority order.
+/// Returns every hit (one per kind, first directory wins) so the
+/// sender can fall through on a spawn failure.
+pub fn detect_mtas_in(dirs: &[std::path::PathBuf]) -> Vec<Mta> {
+    let mut out = Vec::new();
+    for kind in [MtaKind::Sendmail, MtaKind::Msmtp, MtaKind::Mailx] {
+        for d in dirs {
+            let cand = d.join(kind.program_name());
+            if is_executable_file(&cand) {
+                out.push(Mta {
+                    kind,
+                    program: cand,
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Probe the real system: PATH plus the sbin dirs sendmail lives in
+/// even when PATH is a stripped service PATH.
+pub fn detect_mtas() -> Vec<Mta> {
+    // Trusted dirs only: caller PATH must not plant a fake MTA
+    // that receives mail payloads (possibly with tokens) as root.
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for d in [
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        let d = std::path::PathBuf::from(d);
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    detect_mtas_in(&dirs)
+}
+
+/// Recipient gate for the send path, stricter than the build gate:
+/// one bare addr-spec, no header/list syntax, no leading '-' (argv
+/// injection into mailx), no whitespace or controls (header
+/// injection into sendmail -t).
+pub fn valid_email_recipient(to: &str) -> bool {
+    to.contains('@')
+        && !to.starts_with('-')
+        && !to.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"' | '\'')
+        })
+}
+
+/// RFC822-ish message for sendmail -t / msmtp -t, Bash shape:
+/// "To: <to>\nSubject: <subject>\n\n<body>\n". Subject is
+/// header-sanitized here as defense in depth (build already did).
+pub fn render_email_message(to: &str, subject: &str, body: &str) -> String {
+    let mut out = format!(
+        "To: {to}\nSubject: {}\n\n{body}",
+        sanitize_header_value(subject)
+    );
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// argv (after argv[0]) + stdin payload per MTA kind.
+/// sendmail/msmtp read recipients from the To: header (-t);
+/// sendmail also gets -i so a lone "." body line cannot truncate
+/// the mail. mailx takes subject/recipient as argv and the bare
+/// body on stdin.
+fn mta_invocation(kind: MtaKind, to: &str, subject: &str, body: &str) -> (Vec<String>, String) {
+    match kind {
+        MtaKind::Sendmail => (
+            vec!["-t".into(), "-i".into()],
+            render_email_message(to, subject, body),
+        ),
+        MtaKind::Msmtp => (vec!["-t".into()], render_email_message(to, subject, body)),
+        MtaKind::Mailx => {
+            let mut payload = body.to_string();
+            if !payload.ends_with('\n') {
+                payload.push('\n');
+            }
+            (
+                vec!["-s".into(), sanitize_header_value(subject), to.to_string()],
+                payload,
+            )
+        }
+    }
+}
+
+/// Run one MTA to completion with `payload` on stdin. Ok(false) is
+/// a spawn failure (caller may try the next MTA); a process that
+/// started and then failed/timed out is Err -- the mail may already
+/// be queued, so silently re-sending via another MTA could double
+/// it.
+fn run_mta(
+    mta: &Mta,
+    args: &[String],
+    payload: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    // ETXTBSY can strike when a sibling thread forked while the
+    // program file was open for writing; retry briefly.
+    let mut child = {
+        let mut attempt = 0;
+        loop {
+            match crate::safe_open::hardened_command(&mta.program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+    };
+    // Feed stdin and drain stderr on threads: a full pipe on either
+    // side must not deadlock the wait loop.
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let payload = payload.to_string();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(payload.as_bytes());
+    });
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Do not join writer/reader here: a grandchild of
+                // the killed MTA may hold the pipes open, and
+                // joining would block past the timeout. The
+                // detached threads exit when the pipes close.
+                drop(writer);
+                drop(reader);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "email: {} did not finish within {}s; message not confirmed sent",
+                        mta.kind.program_name(),
+                        timeout.as_secs_f64()
+                    ),
+                ));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let _ = writer.join();
+    let err_bytes = reader.join().unwrap_or_default();
+    if status.success() {
+        return Ok(true);
+    }
+    // Stderr is the MTA's own words, capped and control-stripped; it
+    // never contains our payload (we do not echo to/subject/body).
+    let detail: String = String::from_utf8_lossy(&err_bytes)
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(200)
+        .collect();
+    Err(std::io::Error::other(format!(
+        "email: {} exited with {}{}",
+        mta.kind.program_name(),
+        status,
+        if detail.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", detail.trim())
+        }
+    )))
+}
+
+/// Send one email through the first usable MTA in `mtas`.
+/// Empty `mtas` (no MTA on the box) is an explicit NotFound error,
+/// never a silent success. Spawn failures fall through to the next
+/// candidate; a started-but-failed MTA is final (see run_mta).
+pub fn send_email_with(
+    mtas: &[Mta],
+    to: &str,
+    subject: &str,
+    body: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<MtaKind> {
+    if !valid_email_recipient(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "email: invalid recipient address; message not sent",
+        ));
+    }
+    if mtas.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "email: no local MTA found (looked for sendmail, msmtp, mailx); message not sent",
+        ));
+    }
+    for mta in mtas {
+        let (args, payload) = mta_invocation(mta.kind, to, subject, body);
+        if run_mta(mta, &args, &payload, timeout)? {
+            return Ok(mta.kind);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "email: every detected MTA failed to start; message not sent",
+    ))
+}
+
+/// Default per-send timeout, matching the 10s curl cap Bash puts on
+/// the other notify channels.
+pub const EMAIL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Send a built NotifyMessage::Email through the system MTA.
+/// Non-email variants are a caller bug and error out.
+pub fn send_email_message(msg: &NotifyMessage) -> std::io::Result<MtaKind> {
+    match msg {
+        NotifyMessage::Email { to, subject, body } => {
+            send_email_with(&detect_mtas(), to, subject, body, EMAIL_SEND_TIMEOUT)
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("email: not an email message (channel {})", other.channel()),
+        )),
+    }
+}
+
+// =====================================================================
+// 5. Read-only security audit checklist + findings
+// =====================================================================
+
+/// Core version floors (Bash core_version_floor, 16-optbatch).
+pub fn core_version_floor(core: &str) -> Option<&'static str> {
+    match core {
+        "xray" => Some("26.10.31"),
+        "sing-box" | "singbox" => Some("1.12.0"),
+        "hysteria" | "hy2" => Some("2.9.2"),
+        "shadowsocks" | "ssserver" | "ss" => Some("1.23.0"),
+        _ => None,
+    }
+}
+
+/// Dotted-numeric version compare: -1/0/1, None when unparseable.
+/// A leading 'v' and any suffix after the numeric dotted prefix
+/// (e.g. "1.12.0-beta") are ignored, matching how core --version
+/// strings arrive.
+pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
+    fn parse(s: &str) -> Option<Vec<u64>> {
+        let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let mut parts = Vec::new();
+        for seg in s.split('.') {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                return None;
+            }
+            parts.push(digits.parse().ok()?);
+            if digits.len() != seg.len() {
+                break; // suffix reached, stop
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    }
+    let (pa, pb) = (parse(a)?, parse(b)?);
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return Some(if x < y { -1 } else { 1 });
+        }
+    }
+    Some(0)
+}
+
+/// rc semantics of Bash core_version_floor_ok: 0 at/above floor,
+/// 1 below floor, 2 unparseable/unknown core.
+pub fn core_version_floor_rc(core: &str, version: &str) -> i32 {
+    let floor = match core_version_floor(core) {
+        Some(f) => f,
+        None => return 2,
+    };
+    match compare_versions(version, floor) {
+        Some(c) if c >= 0 => 0,
+        Some(_) => 1,
+        None => 2,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warn,
+    Critical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFinding {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// One row of the static audit checklist. Every check is read-only
+/// and never reads key material (Bash opt_security_audit contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditCheck {
+    pub id: &'static str,
+    pub description: &'static str,
+    pub read_only: bool,
+}
+
+pub fn audit_checklist() -> &'static [AuditCheck] {
+    &[
+        AuditCheck {
+            id: "sshd",
+            description:
+                "sshd effective port/passwordauth/permitrootlogin/maxauthtries/pubkeyauth (sshd -T)",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "fail2ban",
+            description: "fail2ban jail list, or absent",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "ports",
+            description: "listening TCP/UDP ports summary (ss -tulnH, capped 40)",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "disk",
+            description: "root filesystem used% and free space",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "reboot",
+            description: "pending reboot marker /var/run/reboot-required",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "core-floors",
+            description: "xray/sing-box/hysteria/shadowsocks versions vs security floors",
+            read_only: true,
+        },
+        AuditCheck {
+            id: "certs",
+            description: "certificate inventory: SAN + days to expiry, alert < 14d",
+            read_only: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditFacts {
+    /// Effective sshd values; None = sshd absent/unreadable.
+    pub sshd: Option<BTreeMap<String, String>>,
+    /// fail2ban jail names; None = fail2ban absent.
+    pub fail2ban_jails: Option<Vec<String>>,
+    pub listening_ports: Vec<u16>,
+    pub disk_used_pct: Option<u32>,
+    pub reboot_required: bool,
+    /// (core, version) for installed cores.
+    pub cores: Vec<(String, String)>,
+    /// (path, days_left); days_left None = expiry unparseable.
+    pub certs: Vec<(String, Option<i64>)>,
+}
+
+/// Evaluate audit facts into findings. Unknown facts produce Info
+/// "unknown" findings, never a silent pass.
+pub fn audit_evaluate(f: &AuditFacts) -> Vec<AuditFinding> {
+    let mut out: Vec<AuditFinding> = Vec::new();
+    let mut push = |severity, code, detail: String| {
+        out.push(AuditFinding {
+            severity,
+            code,
+            detail,
+        });
+    };
+    match &f.sshd {
+        None => push(
+            Severity::Info,
+            "sshd-unknown",
+            "sshd effective config unreadable".into(),
+        ),
+        Some(m) => {
+            if m.get("passwordauthentication").map(|s| s.as_str()) == Some("yes") {
+                push(
+                    Severity::Warn,
+                    "sshd-password-auth",
+                    "PasswordAuthentication yes".into(),
+                );
+            }
+            if m.get("permitrootlogin").map(|s| s.as_str()) == Some("yes") {
+                push(
+                    Severity::Warn,
+                    "sshd-root-login",
+                    "PermitRootLogin yes".into(),
+                );
+            }
+            if let Some(v) = m.get("maxauthtries") {
+                if v.parse::<u32>().is_ok_and(|n| n > 4) {
+                    push(
+                        Severity::Warn,
+                        "sshd-maxauthtries",
+                        format!("MaxAuthTries {v} > 4"),
+                    );
+                }
+            }
+            if m.get("pubkeyauthentication").map(|s| s.as_str()) == Some("no") {
+                push(
+                    Severity::Warn,
+                    "sshd-no-pubkey",
+                    "PubkeyAuthentication no".into(),
+                );
+            }
+        }
+    }
+    match &f.fail2ban_jails {
+        None => push(
+            Severity::Warn,
+            "fail2ban-absent",
+            "fail2ban not installed".into(),
+        ),
+        Some(j) if j.is_empty() => push(
+            Severity::Warn,
+            "fail2ban-no-jails",
+            "fail2ban running with no jails".into(),
+        ),
+        Some(_) => {}
+    }
+    if f.listening_ports.len() > 40 {
+        push(
+            Severity::Info,
+            "ports-many",
+            format!(
+                "{} listening ports (summary capped at 40)",
+                f.listening_ports.len()
+            ),
+        );
+    }
+    match f.disk_used_pct {
+        Some(p) if p >= 95 => push(
+            Severity::Critical,
+            "disk-full",
+            format!("root filesystem {p}% used"),
+        ),
+        Some(p) if p >= 85 => push(
+            Severity::Warn,
+            "disk-high",
+            format!("root filesystem {p}% used"),
+        ),
+        Some(_) => {}
+        None => push(
+            Severity::Info,
+            "disk-unknown",
+            "disk usage unreadable".into(),
+        ),
+    }
+    if f.reboot_required {
+        push(
+            Severity::Warn,
+            "reboot-pending",
+            "reboot required (kernel/glibc update)".into(),
+        );
+    }
+    for (core, ver) in &f.cores {
+        match core_version_floor_rc(core, ver) {
+            1 => push(
+                Severity::Critical,
+                "core-below-floor",
+                format!(
+                    "{core} {ver} below floor {}",
+                    core_version_floor(core).unwrap_or("?")
+                ),
+            ),
+            2 => push(
+                Severity::Info,
+                "core-version-unknown",
+                format!("{core} version {ver:?} unparseable"),
+            ),
+            _ => {}
+        }
+    }
+    for (path, days) in &f.certs {
+        match days {
+            Some(d) if *d < 0 => push(
+                Severity::Critical,
+                "cert-expired",
+                format!("{path} expired {}d ago", -d),
+            ),
+            Some(d) if *d < 14 => push(
+                Severity::Warn,
+                "cert-expiring",
+                format!("{path} expires in {d}d"),
+            ),
+            Some(_) => {}
+            None => push(
+                Severity::Info,
+                "cert-expiry-unknown",
+                format!("{path} expiry unparseable"),
+            ),
+        }
+    }
+    out
+}
+
+/// (critical, warn, info) counts for a findings list.
+pub fn audit_summary(findings: &[AuditFinding]) -> (usize, usize, usize) {
+    let mut counts = (0, 0, 0);
+    for f in findings {
+        match f.severity {
+            Severity::Critical => counts.0 += 1,
+            Severity::Warn => counts.1 += 1,
+            Severity::Info => counts.2 += 1,
+        }
+    }
+    counts
+}
+
+/// Cert paths the inventory scans (Bash opt_cert_inventory roots;
+/// glob roots are expanded by the caller).
+pub const CERT_INVENTORY_ROOTS: [&str; 6] = [
+    "/etc/hysteria/server.crt",
+    "/etc/sing-box/hy2.crt",
+    "/etc/sing-box/tuic.crt",
+    "/etc/sing-box/tuic-*.crt",
+    "/etc/hysteria/acme/*.crt",
+    "/etc/ddr/wallos-caddy/data/caddy/certificates/*/*/*.crt",
+];
+
+// =====================================================================
+// 6. Cron guard plan (geo update / patrol / backup schedule table)
+// =====================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CronBlock {
+    Probe,
+    Geo,
+    Traffic,
+    UserGuard,
+}
+
+impl CronBlock {
+    pub fn name(&self) -> &'static str {
+        match self {
+            CronBlock::Probe => "PROBE",
+            CronBlock::Geo => "GEO",
+            CronBlock::Traffic => "TRAFFIC",
+            CronBlock::UserGuard => "USERGUARD",
+        }
+    }
+    pub fn all() -> [CronBlock; 4] {
+        [
+            CronBlock::Probe,
+            CronBlock::Geo,
+            CronBlock::Traffic,
+            CronBlock::UserGuard,
+        ]
+    }
+    /// Current install schedule line: the Rust binary's own guard
+    /// runner (never the legacy Bash scripts). The canonical
+    /// runtime dir maps to /usr/local/bin/abox-rs; a relocated
+    /// dir expects the binary inside it. The two env gates ride
+    /// the line so cron runs pass the same prod/live gates as an
+    /// operator invocation -- the gates are not weakened.
+    pub fn schedule_line(&self, abox_dir: &str) -> String {
+        let runner = if abox_dir == "/etc/ddr" {
+            "/usr/local/bin/abox-rs".to_string()
+        } else {
+            format!("{abox_dir}/abox-rs")
+        };
+        let env = "ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1";
+        match self {
+            CronBlock::Probe => {
+                format!("* * * * * {env} {runner} guard probe --root / --live >/dev/null 2>&1")
+            }
+            CronBlock::Geo => {
+                format!("17 3 * * * {env} {runner} guard geo --root / --live >/dev/null 2>&1")
+            }
+            CronBlock::Traffic => {
+                format!("* * * * * {env} {runner} guard traffic --root / --live >/dev/null 2>&1")
+            }
+            CronBlock::UserGuard => {
+                format!("*/5 * * * * {env} {runner} guard tick --root / --live >/dev/null 2>&1")
+            }
+        }
+    }
+    /// All recognised schedule lines at the canonical dir: the
+    /// current Rust-runner line first, then legacy Bash lines
+    /// (including flock/weekly variants) so migration can strip
+    /// bare legacy entries. Bash _abox_cron_block_known_lines.
+    pub fn known_lines(&self) -> &'static [&'static str] {
+        match self {
+            CronBlock::Probe => &[
+                "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard probe --root / --live >/dev/null 2>&1",
+                "* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1",
+                "* * * * * /usr/bin/flock -n /run/A-Box-probe-cron.lock /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1",
+            ],
+            CronBlock::Geo => &[
+                "17 3 * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard geo --root / --live >/dev/null 2>&1",
+                "17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1",
+                "17 3 * * * /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1",
+                "0 3 * * 1 /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1",
+                "0 3 * * 1 /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1",
+            ],
+            CronBlock::Traffic => &[
+                "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard traffic --root / --live >/dev/null 2>&1",
+                "* * * * * /bin/bash /etc/ddr/traffic_monitor.sh >/dev/null 2>&1",
+            ],
+            CronBlock::UserGuard => &[
+                "*/5 * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard tick --root / --live >/dev/null 2>&1",
+                "*/5 * * * * /bin/bash /etc/ddr/user-guard-runner.sh --user-guard-tick >/dev/null 2>&1",
+            ],
+        }
+    }
+    pub fn begin_marker(&self) -> String {
+        format!("# A-Box {} BEGIN", self.name())
+    }
+    pub fn end_marker(&self) -> String {
+        format!("# A-Box {} END", self.name())
+    }
+    /// Full marked block text as installed into the crontab.
+    pub fn block_text(&self, abox_dir: &str) -> String {
+        format!(
+            "{}\n{}\n{}\n",
+            self.begin_marker(),
+            self.schedule_line(abox_dir),
+            self.end_marker()
+        )
+    }
+    /// Marked block text in /etc/cron.d format: identical to
+    /// block_text except the job line carries the mandatory user
+    /// column (`root`) between the 5 schedule fields and command.
+    pub fn cron_d_block_text(&self, abox_dir: &str) -> String {
+        format!(
+            "{}\n{}\n{}\n",
+            self.begin_marker(),
+            cron_d_line(&self.schedule_line(abox_dir)),
+            self.end_marker()
+        )
+    }
+}
+
+/// Insert the cron.d user column (`root`) after the 5 schedule
+/// fields of a user-crontab job line. Schedule fields may contain
+/// `/` (steps like `*/5`), `-` ranges and `,` lists; counting
+/// whitespace-separated fields handles all of them (a naive
+/// "field contains no /" check silently drops the user column
+/// for `*/5` lines, producing an invalid cron.d entry).
+/// Comment/blank/short lines pass through unchanged.
+pub fn cron_d_line(line: &str) -> String {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut fields = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && fields < 5 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields += 1;
+    }
+    if fields < 5 {
+        return line.to_string();
+    }
+    let rest = line[i..].trim_start();
+    if rest.is_empty() {
+        return line.to_string();
+    }
+    format!("{} root {}", &line[..i], rest)
+}
+
+/// Render the install set as one /etc/cron.d file body (root user
+/// column on every job line, markers untouched).
+pub fn render_cron_d_text(blocks: &[CronBlock], abox_dir: &str) -> String {
+    blocks
+        .iter()
+        .map(|b| b.cron_d_block_text(abox_dir))
+        .collect()
+}
+
+/// Fold a relocated runtime dir back to /etc/ddr at a directory
+/// boundary only (Bash _abox_cron_normalize_line): a bare prefix
+/// fold would corrupt paths when abox_dir prefixes /etc/ddr.
+pub fn cron_normalize_line(line: &str, abox_dir: &str) -> String {
+    if abox_dir.is_empty() || abox_dir == "/etc/ddr" || abox_dir == "/" {
+        return line.to_string();
+    }
+    // Relocated Rust runner folds to the canonical install path.
+    let relocated = format!("{abox_dir}/abox-rs");
+    let line_owned;
+    let line = if line.contains(&relocated) {
+        line_owned = line.replace(&relocated, "/usr/local/bin/abox-rs");
+        &line_owned
+    } else {
+        line
+    };
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(abox_dir) {
+            if tail.is_empty() {
+                out.push_str("/etc/ddr");
+                rest = "";
+                continue;
+            }
+            if let Some(after) = tail.strip_prefix('/') {
+                out.push_str("/etc/ddr/");
+                rest = after;
+                continue;
+            }
+        }
+        let mut chars = rest.chars();
+        out.push(chars.next().expect("while !rest.is_empty()"));
+        rest = chars.as_str();
+    }
+    out
+}
+
+/// Owner of a bare (unmarked) cron line, or None for external lines.
+/// External lines never match: only exact known schedules do.
+pub fn cron_bare_line_owner(line: &str, abox_dir: &str) -> Option<CronBlock> {
+    let norm = cron_normalize_line(line.trim(), abox_dir);
+    CronBlock::all()
+        .into_iter()
+        .find(|b| b.known_lines().contains(&norm.as_str()))
+}
+
+/// Interpret `crontab -l` (Bash read_crontab_to_file): success =
+/// content; a "no crontab" diagnostic = empty; any other failure
+/// is an error -- treating it as empty would wipe the user's
+/// crontab on the merge that follows.
+pub fn crontab_read_result(ok: bool, stdout: &str, stderr: &str) -> io::Result<String> {
+    if ok {
+        return Ok(stdout.to_string());
+    }
+    let e = stderr.to_ascii_lowercase();
+    if e.contains("no crontab") || e.contains("can't open") && e.contains("no such file") {
+        return Ok(String::new());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "cannot read existing crontab; refusing to overwrite user tasks: {}",
+            stderr.trim()
+        ),
+    ))
+}
+
+/// Merge the desired blocks into a user crontab (Bash
+/// _merge_abox_cron_from_expectations + strip_abox_cron_blocks):
+/// foreign lines verbatim, every marked A-Box block and recognised
+/// bare legacy line stripped, exactly the install set appended in
+/// canonical order. Malformed markers (nested/mismatched/unclosed
+/// BEGIN, END without BEGIN, duplicate block) abort instead of
+/// silently swallowing the rest of the file.
+pub fn merge_crontab(current: &str, install: &[CronBlock], abox_dir: &str) -> io::Result<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut open: Option<CronBlock> = None;
+    let mut seen: Vec<CronBlock> = Vec::new();
+    for line in current.lines() {
+        let t = line.trim();
+        if let Some(b) = CronBlock::all().into_iter().find(|b| t == b.begin_marker()) {
+            if open.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "crontab: nested A-Box {} BEGIN; aborting to protect scheduled tasks",
+                        b.name()
+                    ),
+                ));
+            }
+            if seen.contains(&b) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("crontab: duplicate A-Box {} block; aborting", b.name()),
+                ));
+            }
+            seen.push(b);
+            open = Some(b);
+            continue;
+        }
+        if let Some(b) = CronBlock::all().into_iter().find(|b| t == b.end_marker()) {
+            if open != Some(b) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "crontab: A-Box {} END without matching BEGIN; aborting",
+                        b.name()
+                    ),
+                ));
+            }
+            open = None;
+            continue;
+        }
+        if open.is_some() {
+            continue;
+        }
+        if cron_bare_line_owner(t, abox_dir).is_some() {
+            continue;
+        }
+        kept.push(line);
+    }
+    if let Some(b) = open {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "crontab: unclosed A-Box {} block; aborting to protect scheduled tasks",
+                b.name()
+            ),
+        ));
+    }
+    let mut merged = kept.join("\n");
+    if !merged.is_empty() {
+        merged.push('\n');
+    }
+    for b in CronBlock::all() {
+        if install.contains(&b) {
+            merged.push_str(&b.block_text(abox_dir));
+        }
+    }
+    Ok(merged)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CronFacts {
+    pub owns_xray: bool,
+    pub cn_block_enabled: bool,
+    pub traffic_monitor_enabled: bool,
+    pub multi_user_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CronAction {
+    Install(CronBlock),
+    Remove(CronBlock),
+}
+
+/// Desired cron block set. GEO stays while Xray is owned OR the CN
+/// blacklist is on (geo data feeds both); otherwise it is removed
+/// (Bash setup_geo_cron). PROBE is unconditional. TRAFFIC/USERGUARD
+/// follow their feature flags.
+pub fn plan_cron_blocks(f: &CronFacts) -> Vec<CronAction> {
+    let mut out = vec![CronAction::Install(CronBlock::Probe)];
+    if f.owns_xray || f.cn_block_enabled {
+        out.push(CronAction::Install(CronBlock::Geo));
+    } else {
+        out.push(CronAction::Remove(CronBlock::Geo));
+    }
+    if f.traffic_monitor_enabled {
+        out.push(CronAction::Install(CronBlock::Traffic));
+    } else {
+        out.push(CronAction::Remove(CronBlock::Traffic));
+    }
+    if f.multi_user_enabled {
+        out.push(CronAction::Install(CronBlock::UserGuard));
+    } else {
+        out.push(CronAction::Remove(CronBlock::UserGuard));
+    }
+    out
+}
+
+/// One row of the guard schedule table: what runs, how often, and
+/// how repeats are suppressed. Period 0 = event-driven (no cron).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardTask {
+    pub id: &'static str,
+    pub period_secs: i64,
+    pub dedupe_ttl_secs: i64,
+    pub description: &'static str,
+}
+
+/// Schedule table for everything hung off the cron guard ticks
+/// (Bash opt_periodic_checks + setup_geo_cron + auto_backup_silent).
+/// Backup is event-driven in Bash (post-deploy snapshot), not a
+/// cron job; it is listed with period 0 so the table is complete
+/// without inventing a schedule Bash does not have.
+pub fn guard_schedule() -> &'static [GuardTask] {
+    &[
+        GuardTask {
+            id: "probe",
+            period_secs: 60,
+            dedupe_ttl_secs: 0,
+            description: "socket probe / health monitor (PROBE cron, every minute)",
+        },
+        GuardTask {
+            id: "user-guard",
+            period_secs: 300,
+            dedupe_ttl_secs: 0,
+            description: "quota fold + periodic checks tick (USERGUARD cron, every 5 min)",
+        },
+        GuardTask {
+            id: "trial-check",
+            period_secs: 60,
+            dedupe_ttl_secs: 0,
+            description:
+                "SSH trial auto-rollback check (etc/cron.d/abox-ssh-trial every minute while a trial is pending; PROBE tick is the second net)",
+        },
+        GuardTask {
+            id: "reality-patrol",
+            period_secs: 3600,
+            dedupe_ttl_secs: 0,
+            description:
+                "Reality SNI patrol: hourly gate, switch after 3 consecutive failures, 6h cooldown",
+        },
+        GuardTask {
+            id: "geo-update",
+            period_secs: 86400,
+            dedupe_ttl_secs: 0,
+            description: "geoip/geosite update (GEO cron daily 03:17, flock-guarded)",
+        },
+        GuardTask {
+            id: "cert-expiry",
+            period_secs: 300,
+            dedupe_ttl_secs: 86400,
+            description: "certificate expiry <14d notify, daily dedupe",
+        },
+        GuardTask {
+            id: "reboot-notify",
+            period_secs: 300,
+            dedupe_ttl_secs: 86400,
+            description: "reboot-required notify, daily dedupe",
+        },
+        GuardTask {
+            id: "hy2-quota-warn",
+            period_secs: 300,
+            dedupe_ttl_secs: 86400,
+            description: "Hy2 quota warnings, daily dedupe inside reconcile",
+        },
+        GuardTask {
+            id: "backup-snapshot",
+            period_secs: 0,
+            dedupe_ttl_secs: 0,
+            description:
+                "auto backup snapshot after deploy/disable/remove (event-driven, no cron in Bash)",
+        },
+    ]
+}
+
+/// Is a periodic guard task due? Event-driven tasks (period 0) are
+/// never time-due. First run (last = None) is always due.
+pub fn guard_task_due(task: &GuardTask, last_run: Option<i64>, now: i64) -> bool {
+    if task.period_secs <= 0 {
+        return false;
+    }
+    match last_run {
+        None => true,
+        Some(last) => now - last >= task.period_secs,
+    }
+}
+
+/// Reality patrol switch decision constants (Bash opt_reality_patrol).
+pub const PATROL_FAIL_THRESHOLD: u32 = 3;
+pub const PATROL_COOLDOWN_SECS: i64 = 6 * 3600;
+
+pub fn patrol_should_switch(
+    consecutive_failures: u32,
+    last_switch: Option<i64>,
+    now: i64,
+    replacement_verified: bool,
+) -> bool {
+    if consecutive_failures < PATROL_FAIL_THRESHOLD || !replacement_verified {
+        return false;
+    }
+    match last_switch {
+        None => true,
+        Some(t) => now - t >= PATROL_COOLDOWN_SECS,
+    }
+}
+
+// =====================================================================
+// Tests
+// =====================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vision() -> ClashNode {
+        ClashNode::Vision {
+            name: "Vision".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            sni: "www.example.com".into(),
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: "0123456789abcdef".into(),
+            mlkem: true,
+        }
+    }
+
+    #[test]
+    fn clash_yaml_shape_and_group() {
+        let nodes = vec![
+            vision(),
+            ClashNode::Ss {
+                name: "SS".into(),
+                server: "203.0.113.7".into(),
+                port: 8443,
+                cipher: "2022-blake3-aes-128-gcm".into(),
+                password: "p\"a\\ss".into(),
+            },
+            ClashNode::Hy2 {
+                name: "Hy2".into(),
+                server: "203.0.113.7".into(),
+                port: 443,
+                ports: Some("20000-30000".into()),
+                password: "secret".into(),
+                sni: None,
+                fingerprint: Some("AB12".into()),
+                obfs_password: Some("obfs".into()),
+            },
+        ];
+        let y = render_clash_yaml(&nodes, Some("US")).unwrap();
+        assert!(y.starts_with("mixed-port: 7890\nallow-lan: false\n"));
+        assert!(y.contains("    - 1.1.1.1\n    - 8.8.8.8\n"));
+        assert!(y.contains("flow: xtls-rprx-vision"));
+        assert!(y.contains("support-x25519mlkem768: true"));
+        assert!(y.contains("cipher: 2022-blake3-aes-128-gcm"));
+        assert!(y.contains("password: \"p\\\"a\\\\ss\"")); // escaped
+        assert!(y.contains("ports: 20000-30000\n    hop-interval: 30"));
+        assert!(y.contains("skip-cert-verify: true\n    fingerprint: \"AB12\""));
+        assert!(y.contains("obfs: salamander"));
+        // group lists exactly emitted nodes + DIRECT, rules last
+        assert!(y.contains("      - Vision\n      - SS\n      - Hy2\n      - DIRECT\n"));
+        assert!(y.ends_with("rules:\n  - MATCH,PROXY\n"));
+    }
+
+    #[test]
+    fn clash_yaml_cn_nameservers_and_fail_closed() {
+        let y = render_clash_yaml(&[vision()], Some("CN")).unwrap();
+        assert!(y.contains("    - 223.5.5.5\n    - 119.29.29.29\n"));
+        assert!(render_clash_yaml(&[], None).is_err());
+        let mut bad = vision();
+        if let ClashNode::Vision { server, .. } = &mut bad {
+            *server = "N/A".into();
+        }
+        assert!(render_clash_yaml(&[bad], None).is_err());
+        assert!(render_clash_yaml(&[vision(), vision()], None).is_err()); // dup name
+        assert!(valid_hop_ports("20000-30000"));
+        assert!(!valid_hop_ports("30000-20000"));
+        assert!(!valid_hop_ports("0-100"));
+        assert!(!valid_hop_ports("70000"));
+        assert!(!valid_hop_ports("abc"));
+    }
+
+    #[test]
+    fn qr_capacities_and_version_choice() {
+        // Known byte-mode capacities, EC level M.
+        assert_eq!(qr_byte_capacity(1), Some(14));
+        assert_eq!(qr_byte_capacity(5), Some(84));
+        assert_eq!(qr_byte_capacity(10), Some(213));
+        assert_eq!(qr_byte_capacity(20), Some(666));
+        assert_eq!(qr_byte_capacity(0), None);
+        assert_eq!(qr_byte_capacity(21), None);
+        assert_eq!(qr_min_version(14), Some(1));
+        assert_eq!(qr_min_version(15), Some(2));
+        assert_eq!(qr_min_version(667), None);
+        assert!(qr_encode(&"x".repeat(667)).is_err());
+    }
+
+    #[test]
+    fn qr_structure_is_decodable_shape() {
+        let qr = qr_encode(
+            "vless://11111111-2222-3333-4444-555555555555@203.0.113.7:443?security=reality#Vision",
+        )
+        .unwrap();
+        assert_eq!(qr.size, qr.version as usize * 4 + 17);
+        assert_eq!(qr.modules.len(), qr.size * qr.size);
+        // Finder patterns: dark border + center, light ring.
+        for (cx, cy) in [(3usize, 3usize), (qr.size - 4, 3), (3, qr.size - 4)] {
+            assert!(qr.get(cx, cy));
+            assert!(qr.get(cx - 3, cy - 3));
+            assert!(!qr.get(cx - 2, cy));
+            assert!(qr.get(cx - 1, cy));
+        }
+        // Timing patterns alternate.
+        for i in 8..qr.size - 8 {
+            assert_eq!(qr.get(i, 6), i % 2 == 0);
+            assert_eq!(qr.get(6, i), i % 2 == 0);
+        }
+        // Dark module always set.
+        assert!(qr.get(8, qr.size - 8));
+        // Format bits: unmask and verify BCH divisibility + mask id.
+        let mut bits: u32 = 0;
+        for i in 0..6 {
+            bits |= (qr.get(8, i) as u32) << i;
+        }
+        bits |= (qr.get(8, 7) as u32) << 6;
+        bits |= (qr.get(8, 8) as u32) << 7;
+        bits |= (qr.get(7, 8) as u32) << 8;
+        for i in 9..15 {
+            bits |= (qr.get(14 - i, 8) as u32) << i;
+        }
+        let unmasked = bits ^ 0x5412;
+        assert_eq!((unmasked >> 10) & 0b111, qr.mask as u32);
+        assert_eq!(unmasked >> 13, 0); // EC level M indicator 00
+        let mut rem = unmasked;
+        for i in (10..15).rev() {
+            if (rem >> i) & 1 != 0 {
+                rem ^= 0x537 << (i - 10);
+            }
+        }
+        assert_eq!(rem, 0, "format BCH remainder must be zero");
+        // UTF8 render has quiet zone and sane dimensions.
+        let art = qr.to_utf8();
+        assert!(art.lines().count() >= (qr.size + 4) / 2);
+    }
+
+    #[test]
+    fn qr_rs_remainder_known_vector() {
+        // RS over GF(256)/0x11D: remainder of data+ecc is zero.
+        let data: Vec<u8> = (0..20u8).collect();
+        let div = rs_divisor(10);
+        let ecc = rs_remainder(&data, &div);
+        let mut full = data.clone();
+        full.extend_from_slice(&ecc);
+        assert_eq!(rs_remainder(&full, &div), vec![0u8; 10]);
+        // Deterministic encoding.
+        assert_eq!(qr_encode("hello").unwrap(), qr_encode("hello").unwrap());
+        assert_eq!(qr_encode("hello").unwrap().version, 1);
+    }
+
+    fn swap_facts() -> SwapFacts {
+        SwapFacts {
+            fstab_safe: true,
+            swapfile: SwapfileState::Absent,
+            root_free_kib: Some(10_000_000),
+            root_fs_type: "ext4".into(),
+            active: ActiveState::Inactive,
+            fstab_has_abox_block: false,
+            fstab_has_swapfile_entry: false,
+        }
+    }
+
+    #[test]
+    fn swap_plan_decisions() {
+        assert_eq!(plan_swap(&swap_facts()), SwapPlan::Create { nocow: false });
+        let mut f = swap_facts();
+        f.root_fs_type = "btrfs".into();
+        assert_eq!(plan_swap(&f), SwapPlan::Create { nocow: true });
+        f = swap_facts();
+        f.root_free_kib = Some(2_299_999);
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("root_free_low"));
+        f = swap_facts();
+        f.fstab_safe = false;
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("fstab_not_safe"));
+        f = swap_facts();
+        f.swapfile = SwapfileState::Symlink;
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_symlink"));
+        f.swapfile = SwapfileState::Present {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+        };
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_perm_not_0600"));
+        f.swapfile = SwapfileState::Present {
+            uid: 1000,
+            gid: 0,
+            mode: 0o600,
+        };
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_not_root_owned"));
+        // Foreign existing file: activate but do not persist/adopt.
+        f.swapfile = SwapfileState::Present {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+        };
+        assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: false });
+        f.fstab_has_abox_block = true;
+        assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: true });
+        f.active = ActiveState::Active;
+        assert_eq!(plan_swap(&f), SwapPlan::AlreadyActive { persist: true });
+        f.active = ActiveState::Unknown;
+        assert_eq!(plan_swap(&f), SwapPlan::Refuse("swap_active_unknown"));
+    }
+
+    #[test]
+    fn zram_plan_and_conf() {
+        assert_eq!(zram_size_mb(512 * 1024), 256);
+        assert_eq!(zram_size_mb(2 * 1024 * 1024), 1024);
+        assert_eq!(zram_size_mb(64 * 1024 * 1024), 2048);
+        assert_eq!(zram_pick_algo(&["lz4", "zstd"]), "zstd");
+        assert_eq!(zram_pick_algo(&["lzo"]), "lzo");
+        assert_eq!(zram_pick_algo(&[]), "lz4");
+        let base = ZramFacts {
+            active_zram_devs: vec![],
+            recorded_dev: None,
+            recorded_boot: None,
+            current_boot: Some("boot-1".into()),
+            kernel_support: true,
+            mem_kb: 2 * 1024 * 1024,
+            supported_algos: vec!["lz4".into(), "zstd".into()],
+        };
+        assert_eq!(
+            plan_zram(&base),
+            ZramPlan::Create {
+                size_mb: 1024,
+                algo: "zstd"
+            }
+        );
+        let mut f = base.clone();
+        f.kernel_support = false;
+        assert_eq!(plan_zram(&f), ZramPlan::RefuseNoKernelSupport);
+        // Foreign active device refused; ours (same boot) repaired.
+        f = base.clone();
+        f.active_zram_devs = vec!["/dev/zram0".into()];
+        assert!(matches!(
+            plan_zram(&f),
+            ZramPlan::RefuseForeignActive { .. }
+        ));
+        f.recorded_dev = Some("/dev/zram0".into());
+        f.recorded_boot = Some("boot-1".into());
+        assert_eq!(plan_zram(&f), ZramPlan::RepairPersistence);
+        f.recorded_boot = Some("boot-0".into()); // stale record
+        assert!(matches!(
+            plan_zram(&f),
+            ZramPlan::RefuseForeignActive { .. }
+        ));
+        // conf round-trip + strictness
+        assert_eq!(render_zram_conf(1024, "zstd"), "SIZE_MB=1024\nALGO=zstd\n");
+        assert_eq!(
+            parse_zram_conf("SIZE_MB=1024\nALGO=lz4\n").unwrap(),
+            (1024, "lz4".into())
+        );
+        assert_eq!(parse_zram_conf("").unwrap(), (512, "zstd".into()));
+        assert!(parse_zram_conf("SIZE_MB=1;rm\n").is_err());
+        assert!(parse_zram_conf("ALGO=zip\n").is_err());
+        assert!(parse_zram_conf("EVIL=1\n").is_err());
+        assert_eq!(
+            swap_advice(1024 * 1024, 0, false),
+            SwapAdvice::AddZram { size_mb: 512 }
+        );
+        assert_eq!(
+            swap_advice(1024 * 1024, 2 * 1024 * 1024, false),
+            SwapAdvice::Sufficient
+        );
+    }
+
+    #[test]
+    fn notify_build_validate_dedupe() {
+        let cfg = NotifyConfig {
+            telegram_token: "123456:ABC-DEF_123".into(),
+            telegram_chat_id: "42".into(),
+            ntfy_url: "https://ntfy.example.com/topic".into(),
+            webhook_url: "https://hooks.example.com/x".into(),
+            email: "ops@example.com".into(),
+        };
+        assert!(cfg.configured());
+        let (msgs, skipped) = build_notify_messages(&cfg, "vps1", "Cert expiring", "line1\nline2");
+        assert_eq!(msgs.len(), 4);
+        assert!(skipped.is_empty());
+        match &msgs[0] {
+            NotifyMessage::Telegram { text, .. } => {
+                assert!(text.starts_with("[A-Box vps1] Cert expiring\n"))
+            }
+            _ => panic!("telegram first"),
+        }
+        match &msgs[2] {
+            NotifyMessage::Webhook { json_payload, .. } => assert_eq!(
+                json_payload,
+                "{\"source\":\"a-box\",\"host\":\"vps1\",\"title\":\"Cert expiring\",\"body\":\"line1\\nline2\"}"
+            ),
+            _ => panic!("webhook third"),
+        }
+        // Secrets never in Debug.
+        let dbg = format!("{:?}", msgs);
+        assert!(!dbg.contains("ABC-DEF_123"));
+        assert!(!dbg.contains("ntfy.example.com"));
+        // Invalid channels skipped, not sent.
+        let bad = NotifyConfig {
+            telegram_token: "not-a-token".into(),
+            telegram_chat_id: "42".into(),
+            ntfy_url: "http://insecure.example.com/t".into(),
+            webhook_url: "https://x.example.com/\";evil".into(),
+            email: "no-at-sign".into(),
+        };
+        let (msgs, skipped) = build_notify_messages(&bad, "h", "t", "b");
+        assert!(msgs.is_empty());
+        assert_eq!(skipped.len(), 4);
+        assert!(valid_telegram_token("1:a"));
+        assert!(!valid_telegram_token("a:b"));
+        assert!(!valid_secret_url("https://x/y z\n"));
+        // Header injection stripped.
+        assert_eq!(sanitize_header_value("a\r\nBcc: x"), "aBcc: x");
+        // Dedupe.
+        assert!(dedupe_should_send(None, 100, 86400));
+        assert!(!dedupe_should_send(Some(100), 100 + 86399, 86400));
+        assert!(dedupe_should_send(Some(100), 100 + 86400, 86400));
+        assert!(!dedupe_should_send(Some(100), 50, 86400)); // clock back
+        assert_eq!(
+            notify_dedupe_key("cert", "/etc/hysteria/server.crt"),
+            "cert-/etc/hysteria/server.crt"
+        );
+        assert_eq!(notify_dedupe_key("reboot-required", ""), "reboot-required");
+    }
+
+    #[test]
+    fn audit_findings_and_floors() {
+        assert_eq!(core_version_floor_rc("xray", "26.10.31"), 0);
+        assert_eq!(core_version_floor_rc("xray", "v26.9.9"), 1);
+        assert_eq!(core_version_floor_rc("sing-box", "1.12.0-beta"), 0);
+        assert_eq!(core_version_floor_rc("nope", "1.0"), 2);
+        assert_eq!(core_version_floor_rc("hy2", "garbage"), 2);
+        assert!(audit_checklist().iter().all(|c| c.read_only));
+        let mut sshd = BTreeMap::new();
+        sshd.insert("passwordauthentication".to_string(), "yes".to_string());
+        sshd.insert(
+            "permitrootlogin".to_string(),
+            "prohibit-password".to_string(),
+        );
+        sshd.insert("maxauthtries".to_string(), "6".to_string());
+        let facts = AuditFacts {
+            sshd: Some(sshd),
+            fail2ban_jails: None,
+            listening_ports: vec![22, 443],
+            disk_used_pct: Some(96),
+            reboot_required: true,
+            cores: vec![
+                ("xray".into(), "26.1.1".into()),
+                ("sing-box".into(), "1.13.0".into()),
+            ],
+            certs: vec![
+                ("/etc/hysteria/server.crt".into(), Some(3)),
+                ("/etc/sing-box/hy2.crt".into(), Some(-1)),
+                ("/etc/sing-box/tuic.crt".into(), Some(90)),
+            ],
+        };
+        let findings = audit_evaluate(&facts);
+        let codes: Vec<&str> = findings.iter().map(|f| f.code).collect();
+        for want in [
+            "sshd-password-auth",
+            "sshd-maxauthtries",
+            "fail2ban-absent",
+            "disk-full",
+            "reboot-pending",
+            "core-below-floor",
+            "cert-expiring",
+            "cert-expired",
+        ] {
+            assert!(codes.contains(&want), "missing {want}: {codes:?}");
+        }
+        assert_eq!(audit_summary(&findings), (3, 5, 0));
+        // Clean facts -> no findings; unknown -> info, not pass.
+        let clean = AuditFacts {
+            sshd: Some(BTreeMap::new()),
+            fail2ban_jails: Some(vec!["sshd".into()]),
+            disk_used_pct: Some(40),
+            ..Default::default()
+        };
+        assert!(audit_evaluate(&clean).is_empty());
+        let unknown = audit_evaluate(&AuditFacts::default());
+        assert!(unknown
+            .iter()
+            .all(|f| f.severity == Severity::Info || f.code == "fail2ban-absent"));
+    }
+
+    #[test]
+    fn cron_plan_and_recognition() {
+        assert_eq!(
+            CronBlock::Geo.schedule_line("/etc/ddr"),
+            "17 3 * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard geo --root / --live >/dev/null 2>&1"
+        );
+        // Rust runner lines and legacy Bash lines both recognised.
+        assert_eq!(
+            cron_bare_line_owner(&CronBlock::UserGuard.schedule_line("/etc/ddr"), "/etc/ddr"),
+            Some(CronBlock::UserGuard)
+        );
+        assert_eq!(
+            cron_bare_line_owner(&CronBlock::Probe.schedule_line("/opt/abox"), "/opt/abox"),
+            Some(CronBlock::Probe)
+        );
+        assert_eq!(
+            cron_bare_line_owner(
+                "0 3 * * 1 /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1",
+                "/etc/ddr"
+            ),
+            Some(CronBlock::Geo)
+        );
+        assert_eq!(
+            cron_bare_line_owner("*/5 * * * * /bin/bash /opt/abox/user-guard-runner.sh --user-guard-tick >/dev/null 2>&1", "/opt/abox"),
+            Some(CronBlock::UserGuard)
+        );
+        // External lines never match; prefix-fold corruption avoided.
+        assert_eq!(
+            cron_bare_line_owner("0 3 * * 1 /bin/bash /etc/ddr/evil.sh", "/etc/ddr"),
+            None
+        );
+        assert_eq!(
+            cron_normalize_line("/etc/ddr/geo_update.sh", "/etc/dd"),
+            "/etc/ddr/geo_update.sh"
+        );
+        let plan = plan_cron_blocks(&CronFacts {
+            owns_xray: false,
+            cn_block_enabled: true,
+            traffic_monitor_enabled: false,
+            multi_user_enabled: true,
+        });
+        assert!(plan.contains(&CronAction::Install(CronBlock::Geo))); // CN block keeps GEO
+        assert!(plan.contains(&CronAction::Remove(CronBlock::Traffic)));
+        let plan = plan_cron_blocks(&CronFacts {
+            owns_xray: false,
+            cn_block_enabled: false,
+            traffic_monitor_enabled: false,
+            multi_user_enabled: false,
+        });
+        assert!(plan.contains(&CronAction::Remove(CronBlock::Geo)));
+        assert!(plan.contains(&CronAction::Install(CronBlock::Probe)));
+        // Schedule table: geo daily, patrol hourly, backup event-driven.
+        let sched = guard_schedule();
+        let geo = sched.iter().find(|t| t.id == "geo-update").unwrap();
+        assert_eq!(geo.period_secs, 86400);
+        // Trial rollback runs on its own per-minute cron.d timer
+        // (etc/cron.d/abox-ssh-trial), not the 5-min guard tick.
+        let trial = sched.iter().find(|t| t.id == "trial-check").unwrap();
+        assert_eq!(trial.period_secs, 60);
+        assert!(
+            trial.description.contains("etc/cron.d/abox-ssh-trial"),
+            "{}",
+            trial.description
+        );
+        let backup = sched.iter().find(|t| t.id == "backup-snapshot").unwrap();
+        assert_eq!(backup.period_secs, 0);
+        assert!(!guard_task_due(backup, None, 1_000_000));
+        assert!(guard_task_due(geo, None, 0));
+        assert!(!guard_task_due(geo, Some(100), 100 + 86399));
+        assert!(guard_task_due(geo, Some(100), 100 + 86400));
+        assert!(!patrol_should_switch(2, None, 0, true));
+        assert!(patrol_should_switch(3, None, 0, true));
+        assert!(!patrol_should_switch(3, Some(0), 3600, true)); // cooldown
+        assert!(!patrol_should_switch(3, None, 0, false)); // unverified replacement
+    }
+
+    #[test]
+    fn cron_d_render_inserts_root_column() {
+        // */5 step fields contain '/': the user column must still
+        // be inserted (regression: naive no-slash field check).
+        let text = render_cron_d_text(&CronBlock::all(), "/etc/ddr");
+        for line in text.lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields[5], "root", "{line}");
+        }
+        assert!(text.contains("*/5 * * * * root ABOX_RS_ALLOW_LIVE=1"));
+        assert!(text.contains("* * * * * root ABOX_RS_ALLOW_LIVE=1"));
+        assert!(text.contains("17 3 * * * root ABOX_RS_ALLOW_LIVE=1"));
+        assert!(text.contains("# A-Box USERGUARD BEGIN\n"));
+        // Comments/blanks/short lines pass through; ranges/lists ok.
+        assert_eq!(cron_d_line("# comment"), "# comment");
+        assert_eq!(cron_d_line(""), "");
+        assert_eq!(
+            cron_d_line("0,30 1-5 * * 1-5 /bin/true"),
+            "0,30 1-5 * * 1-5 root /bin/true"
+        );
+    }
+
+    // ---- email MTA sending (leg B) ----
+    fn fake_mta(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    fn mta_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-mta-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn email_detect_order_and_no_mta_is_explicit_error() {
+        let d = mta_tmp("detect");
+        assert!(detect_mtas_in(std::slice::from_ref(&d)).is_empty());
+        let e = send_email_with(
+            &[],
+            "ops@example.com",
+            "[A-Box] t",
+            "b",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(e.to_string().contains("no local MTA"), "{e}");
+        assert!(e.to_string().contains("not sent"), "{e}");
+        fake_mta(&d, "mailx", "#!/bin/sh\nexit 0\n");
+        fake_mta(&d, "msmtp", "#!/bin/sh\nexit 0\n");
+        fake_mta(&d, "sendmail", "#!/bin/sh\nexit 0\n");
+        let kinds: Vec<MtaKind> = detect_mtas_in(std::slice::from_ref(&d))
+            .iter()
+            .map(|m| m.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![MtaKind::Sendmail, MtaKind::Msmtp, MtaKind::Mailx]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn email_sendmail_and_msmtp_get_headers_via_stdin_no_shell() {
+        for (name, kind) in [("sendmail", MtaKind::Sendmail), ("msmtp", MtaKind::Msmtp)] {
+            let d = mta_tmp(name);
+            let cap = d.join("cap");
+            let prog = fake_mta(
+                &d,
+                name,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.argv'\ncat > '{0}.stdin'\n",
+                    cap.display()
+                ),
+            );
+            let mta = Mta {
+                kind,
+                program: prog,
+            };
+            let got = send_email_with(
+                &[mta],
+                "ops@example.com",
+                "[A-Box] Cert; rm -rf /",
+                "line1\n.\nline2",
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(got, kind);
+            let argv = crate::safe_open::read_capped_string(
+                d.join("cap.argv"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap();
+            assert!(argv.lines().any(|l| l == "-t"), "{name} argv={argv:?}");
+            let stdin = crate::safe_open::read_capped_string(
+                d.join("cap.stdin"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap();
+            assert_eq!(
+                stdin,
+                "To: ops@example.com\nSubject: [A-Box] Cert; rm -rf /\n\nline1\n.\nline2\n"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn email_mailx_subject_and_recipient_are_argv_body_is_stdin() {
+        let d = mta_tmp("mailx");
+        let cap = d.join("cap");
+        let prog = fake_mta(
+            &d,
+            "mailx",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.argv'\ncat > '{0}.stdin'\n",
+                cap.display()
+            ),
+        );
+        let mta = Mta {
+            kind: MtaKind::Mailx,
+            program: prog,
+        };
+        send_email_with(
+            &[mta],
+            "ops@example.com",
+            "[A-Box] hi there",
+            "body",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let argv = crate::safe_open::read_capped_string(
+            d.join("cap.argv"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        assert_eq!(argv, "-s\n[A-Box] hi there\nops@example.com\n");
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                d.join("cap.stdin"),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "body\n"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn email_nonzero_exit_and_timeout_are_errors_not_success() {
+        let d = mta_tmp("fail");
+        let prog = fake_mta(
+            &d,
+            "sendmail",
+            "#!/bin/sh\ncat >/dev/null\necho boom >&2\nexit 3\n",
+        );
+        let e = send_email_with(
+            &[Mta {
+                kind: MtaKind::Sendmail,
+                program: prog,
+            }],
+            "ops@example.com",
+            "s",
+            "b",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("sendmail"), "{e}");
+        assert!(
+            !e.to_string().contains("ops@example.com"),
+            "no addr echo: {e}"
+        );
+        let prog = fake_mta(&d, "msmtp", "#!/bin/sh\nsleep 5\n");
+        let t0 = std::time::Instant::now();
+        let e = send_email_with(
+            &[Mta {
+                kind: MtaKind::Msmtp,
+                program: prog,
+            }],
+            "ops@example.com",
+            "s",
+            "b",
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn email_header_injection_rejected_and_spawn_failure_falls_back() {
+        let d = mta_tmp("inject");
+        let prog = fake_mta(&d, "sendmail", "#!/bin/sh\ncat >/dev/null\n");
+        let m = [Mta {
+            kind: MtaKind::Sendmail,
+            program: prog,
+        }];
+        for bad in ["a@b\nBcc: x@y", "-oQ/tmp/@x", "no-at", "a b@c", "a@b,c@d"] {
+            assert!(
+                send_email_with(&m, bad, "s", "b", std::time::Duration::from_secs(5)).is_err(),
+                "{bad:?} must reject"
+            );
+        }
+        // Subject CR/LF stripped, never a second header.
+        assert_eq!(
+            render_email_message("ops@example.com", "hi\r\nBcc: x@y", "b"),
+            "To: ops@example.com\nSubject: hiBcc: x@y\n\nb\n"
+        );
+        // Broken interpreter (spawn ENOENT) falls through to next MTA;
+        // a nonzero exit does not (mail may already be queued).
+        let broken = fake_mta(&d, "sendmail2", "#!/nonexistent/interp\nexit 0\n");
+        let good = fake_mta(&d, "msmtp", "#!/bin/sh\ncat >/dev/null\n");
+        let got = send_email_with(
+            &[
+                Mta {
+                    kind: MtaKind::Sendmail,
+                    program: broken,
+                },
+                Mta {
+                    kind: MtaKind::Msmtp,
+                    program: good,
+                },
+            ],
+            "ops@example.com",
+            "s",
+            "b",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(got, MtaKind::Msmtp);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cron_merge_keeps_foreign_strips_legacy_and_refuses_malformed() {
+        let cur = "0 1 * * * /usr/bin/backup\n# A-Box PROBE BEGIN\n* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1\n# A-Box PROBE END\n17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1\n";
+        let merged =
+            merge_crontab(cur, &[CronBlock::Probe, CronBlock::UserGuard], "/etc/ddr").unwrap();
+        assert!(merged.contains("/usr/bin/backup"), "{merged}");
+        assert!(!merged.contains("socket_probe.sh"), "{merged}");
+        assert!(
+            !merged.contains("geo_update.sh"),
+            "bare legacy GEO kept: {merged}"
+        );
+        assert!(
+            merged.contains("guard probe") && merged.contains("guard tick"),
+            "{merged}"
+        );
+        assert!(
+            !merged.contains("guard geo"),
+            "removed block reinstalled: {merged}"
+        );
+        // Malformed markers abort, never swallow foreign lines.
+        assert!(merge_crontab(
+            "# A-Box PROBE BEGIN\n0 1 * * * x\n",
+            &[CronBlock::Probe],
+            "/etc/ddr"
+        )
+        .is_err());
+        assert!(merge_crontab("# A-Box PROBE END\n", &[CronBlock::Probe], "/etc/ddr").is_err());
+        assert!(merge_crontab(
+            "# A-Box PROBE BEGIN\n# A-Box GEO BEGIN\n# A-Box GEO END\n# A-Box PROBE END\n",
+            &[CronBlock::Probe],
+            "/etc/ddr"
+        )
+        .is_err());
+        // Read failure != empty crontab.
+        assert_eq!(
+            crontab_read_result(false, "", "no crontab for root").unwrap(),
+            ""
+        );
+        assert!(crontab_read_result(false, "", "permission denied").is_err());
+        assert_eq!(crontab_read_result(true, "x\n", "").unwrap(), "x\n");
+    }
+}

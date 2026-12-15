@@ -1,0 +1,1 @@
+{"version": 1, "upgrade": {"cores": ["xray", "sing-box"], "pin": {"xray": "v26.11.9"}}}

@@ -1,0 +1,1941 @@
+//! Phase5B toolbox + geo/subscription helpers.
+//! - geo-update: Loyalsoldier geoip/geosite .dat download (executor
+//!   curl, https-only), parse-verify before install, atomic swap,
+//!   cn-block derive, ownership re-record.
+//! - subscription rebuild: main links (from .env + spec in
+//!   .env) + per-user links -> etc/ddr/subscribe/uri-list.txt (+ .b64).
+//! - shortcut: /usr/local/bin/A-Box wrapper; ssh-key-only drop-in.
+
+use crate::apply::Executor;
+use crate::cnblock;
+use crate::core;
+use crate::ed25519;
+use crate::health::{self, IpPref};
+use crate::schema::{self, Init};
+use crate::tx;
+use crate::users;
+use std::fs;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+pub const GEOIP_URL: &str =
+    "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat";
+pub const GEOSITE_URL: &str =
+    "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat";
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// Install already-downloaded .dat bytes after parse verification.
+/// Empty CN sets refuse (a truncated download must never replace a
+/// working pair). Returns notes.
+pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result<Vec<String>> {
+    let cn_site = cnblock::parse_geosite(geosite, "CN");
+    let cn_ip = cnblock::parse_geoip(geoip, "CN");
+    if cn_site.suffix.is_empty() || cn_ip.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "geo pair parse empty (suffix={} cidr={}); refusing install",
+                cn_site.suffix.len(),
+                cn_ip.len()
+            ),
+        ));
+    }
+    let dir = "usr/local/share/xray";
+    tx::atomic_write(&root.join(dir).join("geosite.dat"), geosite, 0o644)?;
+    tx::atomic_write(&root.join(dir).join("geoip.dat"), geoip, 0o644)?;
+    let mut notes = vec![format!(
+        "geo pair installed suffix={} full={} cidr={}",
+        cn_site.suffix.len(),
+        cn_site.full.len(),
+        cn_ip.len()
+    )];
+    notes.extend(cnblock::derive_artifacts(root, dir)?);
+    let init = Init::detect(root);
+    match schema::record_family(root, "xray", init) {
+        Ok(n) => notes.extend(n),
+        Err(e) => notes.push(format!("ownership xray: {e}")),
+    }
+    Ok(notes)
+}
+
+/// Download via executor curl (argv, https proto pinned). Caller
+/// enforces the live gate; RecordExecutor just records in tests.
+pub fn geo_update(root: &Path, exec: &mut dyn Executor) -> io::Result<Vec<String>> {
+    // Private exclusive stage (0700, urandom name): a fixed
+    // .geo-stage path lets a pre-planted symlink redirect the
+    // curl -o writes and the read-back.
+    let stage = stage_dir(root, "geo")?;
+    let result = (|| -> io::Result<Vec<String>> {
+        let mut downloaded = Vec::new();
+        for (name, url) in [("geosite.dat", GEOSITE_URL), ("geoip.dat", GEOIP_URL)] {
+            let dest = stage.join(name);
+            let dest_s = dest.to_string_lossy().into_owned();
+            exec.run(&[
+                "curl",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "120",
+                "--max-filesize",
+                "67108864",
+                "-o",
+                &dest_s,
+                url,
+            ])?;
+            downloaded.push(crate::safe_open::read_capped(
+                &dest,
+                crate::safe_open::CAP_LARGE_BYTES,
+            )?);
+        }
+        install_geo_pair(root, &downloaded[0], &downloaded[1])
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+/// Rebuild subscribe/uri-list.txt (+ subscription.base64) from
+/// main spec (.env CORE/MODE/ports/SNI/HY2_ACME_*) + secrets +
+/// enabled registry users, MERGED into the existing file: add-on
+/// protocol links (trojan/tuic/anytls/shadowtls/snell/enc/argo/
+/// xhttp-cdn/socks) are preserved, stale main links and revoked
+/// registry-user links are stripped. Server falls back to .env
+/// LINK_IP when not passed.
+pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>> {
+    let env_text = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
+    let env = crate::envfile::parse_env(&env_text);
+    let server_owned;
+    let server = if server.is_empty() {
+        server_owned = env.get("LINK_IP").to_string();
+        if server_owned.is_empty() || server_owned == "N/A" {
+            return Err(invalid(
+                "--server required for subscription rebuild (no LINK_IP in .env)",
+            ));
+        }
+        &server_owned
+    } else {
+        server
+    };
+    let get_port = |k: &str, d: u16| env.get(k).parse::<u16>().unwrap_or(d);
+    let mut spec = core::DeploySpec {
+        core: core::CoreKind::parse(if env.get("CORE").is_empty() {
+            "xray"
+        } else {
+            env.get("CORE")
+        })?,
+        mode: if env.get("MODE").is_empty() {
+            "ALL".into()
+        } else {
+            env.get("MODE").to_string()
+        },
+        vless_port: get_port("VLESS_PORT", 443),
+        xhttp_port: get_port("XHTTP_PORT", 2053),
+        ss_port: get_port("SS_PORT", 8443),
+        hy2_port: get_port("HY2_BASE_PORT", 443),
+        api_port: core::xray_api_port(root),
+        sni: if env.get("MODE") == "XHTTP" && !env.get("XHTTP_SNI").is_empty() {
+            env.get("XHTTP_SNI").to_string()
+        } else if env.get("VLESS_SNI").is_empty() {
+            "www.microsoft.com".into()
+        } else {
+            env.get("VLESS_SNI").to_string()
+        },
+        hy2_domain: env.get("HY2_DOMAIN").to_string(),
+        acme_type: env.get("HY2_ACME_TYPE").to_ascii_lowercase(),
+        acme_provider: env.get("HY2_ACME_DNS_PROVIDER").to_ascii_lowercase(),
+        acme_token: env.get("HY2_ACME_DNS_CF_API_TOKEN").to_string(),
+        cn_block: false,
+        hy2_up_mbps: env.get("HY2_UP").parse().unwrap_or(100),
+        hy2_down_mbps: env.get("HY2_DOWN").parse().unwrap_or(1000),
+        hy2_masq_url: if env.get("HY2_MASQ_URL").is_empty() {
+            "https://www.samsung.com/".into()
+        } else {
+            env.get("HY2_MASQ_URL").to_string()
+        },
+        server: server.to_string(),
+        listen: "::".into(),
+    };
+    if spec.mode.is_empty() {
+        spec.mode = "ALL".into();
+    }
+    // HTTP-01 carries no provider/token in .env by construction;
+    // a stale pair must not fail the whole rebuild.
+    if spec.acme_type != "dns" {
+        spec.acme_provider.clear();
+        spec.acme_token.clear();
+    }
+    let secrets = core::load_secrets(root);
+    core::subscription_links(&spec, &secrets)?;
+    let hy2_pin = core::ensure_hy2_self_signed_cert(root, &spec)?;
+    let mut links = core::subscription_links_with_pin(&spec, &secrets, hy2_pin.as_deref())?;
+    let mut notes = Vec::new();
+    // A main inbound deleted singly (inbound remove) must not be
+    // resurrected by a rebuild: MODE is too coarse to name every
+    // remainder, so when any core config exists, main links are
+    // kept only for tags actually present in a live config.
+    // Env-only roots (no config at all) keep the old behavior.
+    {
+        let mut present: Vec<String> = Vec::new();
+        let mut any_config = false;
+        for rel in ["usr/local/etc/xray/config.json", "etc/sing-box/config.json"] {
+            if let Ok(text) = crate::safe_open::read_capped_string(
+                root.join(rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                any_config = true;
+                if let Ok(cfg) = crate::jsonc::parse_jsonc(&text) {
+                    if let Some(a) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+                        for ib in a {
+                            if let Some(t) = ib.get("tag").and_then(|v| v.as_str()) {
+                                present.push(if t == "vision" {
+                                    "vless-in".into()
+                                } else {
+                                    t.to_string()
+                                }); // legacy Bash tag alias
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(y) = crate::safe_open::read_capped_string(
+            root.join("etc/hysteria/config.yaml"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            any_config = true;
+            if y.lines().any(|l| l.trim_start().starts_with("listen:")) {
+                present.push("hy2-in".into());
+            }
+        }
+        if any_config {
+            let want_tag = |id: &(String, String)| -> Option<&'static str> {
+                match (id.0.as_str(), id.1.as_str()) {
+                    ("vless", "A-Box-VLESS") => Some("vless-in"),
+                    ("vless", "XHTTP") => Some("xhttp"),
+                    ("ss", "A-Box-SS2022") => Some("ss-in"),
+                    ("hysteria2", "A-Box-Hy2") => Some("hy2-in"),
+                    _ => None,
+                }
+            };
+            let before = links.len();
+            links.retain(|l| match want_tag(&core::subscription::identity(l)) {
+                Some(tag) => present.iter().any(|t| t == tag),
+                None => true,
+            });
+            if links.len() != before {
+                notes.push(
+                    "main link(s) for absent inbound(s) not regenerated (config is truth)".into(),
+                );
+            }
+        }
+    }
+    // Hy2 multi-user: server auth is userpass, so the main link
+    // must carry main:<password>, not the bare password.
+    let registries = users::list_registries(root)?;
+    let hy2_users = registries.iter().any(|reg| {
+        let proto = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        (proto.contains("hysteria") || proto.contains("hy2"))
+            && reg
+                .get("users")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| {
+                    a.iter().any(|u| {
+                        u.get("disabled").and_then(|v| v.as_bool()) != Some(true)
+                            && u.get("name").and_then(|v| v.as_str()) != Some("main")
+                    })
+                })
+    });
+    if hy2_users {
+        for l in links.iter_mut() {
+            if l.starts_with("hysteria2://") {
+                if let Some((_, rest)) = l.split_once('@') {
+                    *l = format!(
+                        "hysteria2://{}@{rest}",
+                        core::pct_encode(&format!("main:{}", secrets.hy2_password))
+                    );
+                }
+            }
+        }
+    }
+    // Per-user links for every registry; failures are reported,
+    // never silently dropped (a missing user link is a broken
+    // subscription, and the operator must see which registry).
+    for reg in &registries {
+        let c = reg.get("core").and_then(|v| v.as_str()).unwrap_or("");
+        let t = reg.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let protocol = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        let port = if protocol.contains("hysteria") || protocol.contains("hy2") {
+            spec.hy2_port
+        } else if protocol.contains("shadowsocks") || protocol == "ss" {
+            spec.ss_port
+        } else if protocol.contains("trojan") {
+            get_port("TROJAN_PORT", spec.vless_port)
+        } else if protocol.contains("socks") || protocol.contains("mixed") {
+            get_port("SOCKS_PORT", 1080)
+        } else {
+            spec.vless_port
+        };
+        match users::user_links(
+            root,
+            c,
+            t,
+            server,
+            port,
+            &spec.sni,
+            &secrets.reality_public_key,
+            &secrets.reality_short_id,
+        ) {
+            Ok(mut user_links) => links.append(&mut user_links),
+            Err(e) => notes.push(format!(
+                "warning: user links {c}/{t} ({protocol}) skipped: {e}"
+            )),
+        }
+    }
+    // Merge into existing: preserve add-on links, strip stale main
+    // identities and registry-user identities no longer enabled.
+    let existing = core::subscription::read_existing(root);
+    let regenerated: Vec<(String, String)> = links
+        .iter()
+        .map(|l| core::subscription::identity(l))
+        .collect();
+    let mut strip: Vec<(String, String)> = core::subscription::MAIN
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    for line in existing.lines() {
+        let id = core::subscription::identity(line);
+        if core::subscription::is_user_identity(&id) && !regenerated.contains(&id) {
+            strip.push(id);
+        }
+    }
+    let text = core::subscription::merge_owned(&existing, &strip, &links);
+    let total = core::subscription::count(&text);
+    for (rel, data) in core::subscription::files(&text) {
+        tx::atomic_write(&root.join(&rel), &data, 0o600)?;
+    }
+    notes.push(format!(
+        "subscription rebuilt: {total} link(s) -> etc/ddr/subscribe/uri-list.txt (+ subscription.base64)"
+    ));
+    Ok(notes)
+}
+
+/// /usr/local/bin/A-Box shortcut wrapper pointing at the Rust binary
+/// path the operator passes (default /usr/local/bin/abox-rs).
+pub fn install_shortcut(root: &Path, target: &str) -> io::Result<Vec<String>> {
+    // The target lands in a shell script: whitelist the path
+    // charset outright (`;id`, `$(id)`, backticks, `&&`, `>` all
+    // refused). No shell metacharacter survives the whitelist, so
+    // the historical unquoted exec form stays safe.
+    if !target.starts_with('/')
+        || target.len() > 4096
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+        || target.split('/').any(|c| c == "..")
+    {
+        return Err(invalid(format!("bad shortcut target {target:?}")));
+    }
+    let script = format!("#!/bin/sh\n# Managed by A-Box\nexec {target} \"$@\"\n");
+    tx::atomic_write(&root.join("usr/local/bin/A-Box"), script.as_bytes(), 0o755)?;
+    Ok(vec![format!("shortcut /usr/local/bin/A-Box -> {target}")])
+}
+
+/// Locale name shape for etc/locale.conf (`LANG=<loc>`): `C`,
+/// `POSIX`, `C.UTF-8`, or `ll[_CC][.codeset][@modifier]`. Anything
+/// with whitespace/newline/`=`/`;`/`$()` is refused before it can
+/// inject extra keys into a file other tools parse (or source).
+pub fn valid_locale_name(loc: &str) -> bool {
+    if loc.is_empty() || loc.len() > 64 {
+        return false;
+    }
+    let (base, modifier) = match loc.split_once('@') {
+        Some((b, m)) => (b, Some(m)),
+        None => (loc, None),
+    };
+    if let Some(m) = modifier {
+        if m.is_empty() || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+    }
+    let (lang_territory, codeset) = match base.split_once('.') {
+        Some((b, c)) => (b, Some(c)),
+        None => (base, None),
+    };
+    if let Some(c) = codeset {
+        if c.is_empty() || !c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+    }
+    if matches!(lang_territory, "C" | "POSIX") {
+        return true;
+    }
+    let mut parts = lang_territory.split('_');
+    let lang = parts.next().unwrap_or("");
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next() {
+        None => parts.next().is_none(),
+        Some(territory) => {
+            parts.next().is_none()
+                && territory.len() == 2
+                && territory.bytes().all(|b| b.is_ascii_uppercase())
+        }
+    }
+}
+
+/// Write etc/locale.conf with a validated locale (see above).
+/// The menu locale page calls this; never write the file raw.
+pub fn write_locale_conf(root: &Path, loc: &str) -> io::Result<Vec<String>> {
+    if !valid_locale_name(loc) {
+        return Err(invalid(format!("bad locale name {loc:?}")));
+    }
+    tx::atomic_write(
+        &root.join("etc/locale.conf"),
+        format!("LANG={loc}\n").as_bytes(),
+        0o644,
+    )?;
+    Ok(vec![format!("locale written: LANG={loc}")])
+}
+
+/// YAML plain-scalar mapping key shape (hy2 userpass usernames and
+/// friends): a key emitted unquoted as `name: 'secret'` must not
+/// contain `: `, ` #`, flow indicators, quotes, or controls --
+/// otherwise one crafted name injects whole extra YAML mappings.
+/// Callers generating YAML keys must gate on this
+/// (users.rs sync_hy2_yaml does).
+pub fn valid_yaml_plain_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key.trim() == key
+        && !key.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`',
+        ])
+        && !key.contains(": ")
+        && !key.contains(" #")
+        && !key.ends_with(':')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+}
+
+/// SSH key-only drop-in (etc/ssh/sshd_config.d/60-abox-key-only.conf).
+/// Lockout guard reuses bootstrap_guard::ssh_valid_key_users --
+/// the same judgement as the trial path: any login user from
+/// etc/passwd (plus root/ubuntu fallbacks) holding a key sshd
+/// would actually accept (valid key blob, StrictModes-safe
+/// .ssh/file modes, ownership on the production root). A stray
+/// non-empty authorized_keys with garbage lines, or a valid key
+/// belonging to `admin`/`debian` only, is judged correctly
+/// instead of the old root/ubuntu non-empty-line check.
+/// --force in caller bypasses by passing force=true.
+pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
+    let key_users = crate::bootstrap_guard::ssh_valid_key_users(root);
+    if key_users.is_empty() && !force {
+        return Err(invalid(
+            "no valid authorized public key for any login user; refusing key-only (lockout guard, --force to override)",
+        ));
+    }
+    let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
+    let content = "# Managed by A-Box\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
+    tx::atomic_write(&root.join(rel), content.as_bytes(), 0o644)?;
+    Ok(vec![format!(
+        "{rel} written (valid key users: {}); reload sshd to apply (systemctl reload ssh/sshd)",
+        if key_users.is_empty() {
+            "none, forced".to_string()
+        } else {
+            key_users.join(",")
+        }
+    )])
+}
+
+pub fn ssh_key_only_remove(root: &Path) -> io::Result<Vec<String>> {
+    let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
+    match fs::remove_file(root.join(rel)) {
+        Ok(()) => Ok(vec![format!("{rel} removed; reload sshd to apply")]),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec!["key-only drop-in absent".into()]),
+        Err(e) => Err(e),
+    }
+}
+
+// ============================================================ Leg C: toolbox 1/2/3/8
+// Bash parity: 1 run_acheck_tool (12-wallos.sh), 2/3
+// run_mirrored_test_script (11-dns-backup.sh), 8 host_network_menu
+// (10-users-dns.sh: ip-pref / timezone / fast-mode+download-source;
+// DNS itself already lives in dns.rs).
+//
+// Trust model, unchanged from Bash: A-Check only ever runs from the
+// pinned test-tools-mirror release after the Ed25519-signed
+// SHA256SUMS verifies (fail-closed, no stale-cache execution).
+// bench.sh / Check.Place run latest-upstream-first after structural
+// validation + `bash -n`, falling back to the same signed mirror.
+// Staging and execution are separate functions so the menu leg owns
+// the [y/n] confirmation (Bash confirms 2/3, not 1); execute_staged
+// re-verifies the staged file's SHA256 before running, closing the
+// stage-to-execute window. Downloads go through Executor curl argv
+// (https-pinned); script execution cannot (Executor whitelist has
+// no python3/bash), so run_controlled below is the exact, narrow
+// runner: allowlisted program, argv only, cleared environment.
+
+pub const TEST_TOOLS_MIRROR_BASE: &str =
+    "https://github.com/alariclin/A-Box/releases/download/test-tools-mirror";
+pub const BENCH_UPSTREAM_URL: &str = "https://bench.sh";
+pub const CHECK_PLACE_UPSTREAM_URL: &str = "https://Check.Place";
+/// Built-in IP-info provider (toolbox 3 without Check.Place).
+pub const IP_INFO_URL: &str = "https://ipwho.is/";
+/// Built-in download-speed leg target (10 MB, Cloudflare speed test).
+pub const BENCH_NET_URL: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
+
+/// A downloaded, verified tool ready for the menu to confirm+run.
+#[derive(Debug, Clone)]
+pub struct StagedTool {
+    pub label: String,
+    /// Human source line: upstream LIVE vs signed mirror + release.
+    pub source: String,
+    pub sha256: String,
+    /// Staged file inside `stage_dir` (the file that will run).
+    pub path: PathBuf,
+    pub stage_dir: PathBuf,
+    /// Exact argv execute_staged will run (no shell).
+    pub argv: Vec<String>,
+    /// External commands that must exist before execution.
+    pub requires: Vec<&'static str>,
+    pub notes: Vec<String>,
+}
+
+impl StagedTool {
+    /// Remove the stage directory (Bash rm -rf "$work" on every exit).
+    pub fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.stage_dir);
+    }
+    /// Required commands missing from PATH (Bash W4-tb2/tb3b upfront
+    /// refusal: bench.sh needs wget, Check.Place.sh needs whiptail).
+    pub fn missing_requires(&self) -> Vec<&'static str> {
+        self.requires
+            .iter()
+            .copied()
+            .filter(|c| !program_in_path(c))
+            .collect()
+    }
+}
+
+pub fn program_in_path(name: &str) -> bool {
+    if name.contains('/') {
+        return is_executable_file(Path::new(name));
+    }
+    // Trusted dirs only, matching run_controlled's pinned PATH:
+    // a tool only in caller PATH would not be found at exec time.
+    crate::safe_open::program_in_trusted_path(name)
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// The one controlled runner for toolbox execution. Allowlist:
+/// python3 / bash / timedatectl (bare name or /bin,/usr/bin,
+/// /usr/local/bin). No shell, cleared env (PATH/HOME/LANG/TERM
+/// only, mirroring Bash `env -i`), hard timeout with kill.
+/// `inherit=true` gives the child the terminal (interactive
+/// scripts: A-Check, Check.Place whiptail menu) and returns empty
+/// stdout; otherwise stdout is captured, stdin closed.
+pub fn run_controlled(
+    argv: &[String],
+    timeout: Duration,
+    inherit: bool,
+) -> io::Result<(i32, String)> {
+    let Some(prog) = argv.first() else {
+        return Err(invalid("empty argv"));
+    };
+    let base = if prog.starts_with('/') {
+        let (dir, base) = prog.rsplit_once('/').unwrap_or(("", prog.as_str()));
+        if !matches!(dir, "/bin" | "/usr/bin" | "/usr/local/bin") {
+            return Err(invalid(format!("program path refused: {prog}")));
+        }
+        base
+    } else if prog.contains('/') {
+        return Err(invalid(format!("relative program path refused: {prog}")));
+    } else {
+        prog.as_str()
+    };
+    if !matches!(base, "python3" | "bash" | "timedatectl") {
+        return Err(invalid(format!(
+            "program not in toolbox allowlist (python3|bash|timedatectl): {prog}"
+        )));
+    }
+    if argv
+        .iter()
+        .any(|a| a.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')))
+    {
+        return Err(invalid("control character in argv"));
+    }
+    let mut cmd = crate::safe_open::hardened_command(prog);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", "/root")
+        .env("LANG", "C.UTF-8")
+        .env(
+            "TERM",
+            std::env::var("TERM").unwrap_or_else(|_| "xterm".into()),
+        );
+    if inherit {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    // Drain stdout concurrently: waiting for exit before reading
+    // deadlocked against any child printing more than the pipe
+    // buffer (it blocked on write, we blocked on wait, and the
+    // timeout then killed a healthy run). Retention capped at
+    // 1MiB; excess is read and discarded.
+    let (otx, orx) = std::sync::mpsc::channel::<String>();
+    if !inherit {
+        if let Some(mut so) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    match so.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < (1 << 20) {
+                                let keep = ((1 << 20) - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                        }
+                    }
+                }
+                let _ = otx.send(String::from_utf8_lossy(&buf).into_owned());
+            });
+        }
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let out = if inherit {
+                String::new()
+            } else {
+                // Bounded: a grandchild holding stdout must not
+                // hang us after the child exited.
+                orx.recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_default()
+            };
+            return Ok((status.code().unwrap_or(-1), out));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{prog} timed out after {timeout:?}; killed"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn stage_dir(root: &Path, tag: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    // Under etc/ddr (managed, root-owned on live hosts) rather than
+    // /tmp: interpreters read the file, so noexec mounts do not
+    // matter, and no world-writable base is involved. Exclusive
+    // create with an urandom suffix at mode 0700: the old
+    // pid+sequence name was predictable and create_dir_all
+    // followed a pre-planted symlink, letting downloads and the
+    // executed script land in an attacker-chosen directory.
+    let base = root.join("etc/ddr");
+    fs::create_dir_all(&base)?;
+    for _ in 0..64 {
+        let mut rand = [0u8; 8];
+        {
+            use std::io::Read as _;
+            fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+        }
+        let dir = base.join(format!(
+            ".tool-stage-{tag}-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(rand)
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot create toolbox stage dir",
+    ))
+}
+
+fn curl_download(
+    exec: &mut dyn Executor,
+    url: &str,
+    dest: &Path,
+    max_time: u32,
+    max_bytes: u64,
+) -> io::Result<()> {
+    if let Ok(m) = fs::symlink_metadata(dest) {
+        if m.file_type().is_symlink() || !m.is_file() {
+            return Err(invalid(format!(
+                "download dest {} is a symlink/non-regular file; refusing",
+                dest.display()
+            )));
+        }
+    }
+    let tmp = crate::safe_open::create_download_tmp(dest)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let mt = max_time.to_string();
+    let max_filesize = max_bytes.to_string();
+    let r = exec.run(&[
+        "curl",
+        "-fLsS",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        &mt,
+        "--max-filesize",
+        &max_filesize,
+        "-o",
+        &tmp_s,
+        url,
+    ]);
+    match r {
+        Ok(()) => crate::safe_open::finish_download_tmp(&tmp, dest),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn curl_stdout(exec: &mut dyn Executor, argv: &[&str]) -> io::Result<String> {
+    exec.run_stdin(argv, b"")
+}
+
+/// Download SHA256SUMS + .sig from the pinned mirror and verify the
+/// Ed25519 signature fail-closed (Bash P3-02: direct verify, never
+/// the degradable gate). Returns the sums text.
+fn fetch_verified_sums(exec: &mut dyn Executor, stage: &Path, keys: &[&str]) -> io::Result<String> {
+    let sums_path = stage.join("SHA256SUMS");
+    let sig_path = stage.join("SHA256SUMS.sig");
+    curl_download(
+        exec,
+        &format!("{TEST_TOOLS_MIRROR_BASE}/SHA256SUMS"),
+        &sums_path,
+        45,
+        1 << 20,
+    )?;
+    curl_download(
+        exec,
+        &format!("{TEST_TOOLS_MIRROR_BASE}/SHA256SUMS.sig"),
+        &sig_path,
+        45,
+        1 << 20,
+    )?;
+    let sums = crate::safe_open::read_capped(&sums_path, crate::safe_open::CAP_LARGE_BYTES)?;
+    let sig = crate::safe_open::read_capped_string(&sig_path, crate::safe_open::CAP_CONFIG_BYTES)?;
+    if !ed25519::verify_any_entries(keys, &sums, sig.trim()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SHA256SUMS Ed25519 signature verification failed; refusing download",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&sums).into_owned())
+}
+
+fn sha256_of_file(path: &Path) -> io::Result<String> {
+    // Streamed (Q7) from an O_NOFOLLOW handle: staged scripts are
+    // re-hashed right before execution, so the bytes hashed must
+    // be the bytes of that inode, not a swapped symlink target.
+    let f = core::cert::open_regular_nofollow(path)?;
+    core::cert::sha256_hex_reader(f)
+}
+
+/// Toolbox 1: stage A-Check from the pinned signed mirror.
+/// Production entry (hardcoded trust root).
+pub fn stage_acheck(root: &Path, exec: &mut dyn Executor) -> io::Result<StagedTool> {
+    stage_acheck_with_keys(root, exec, ed25519::ABOX_SIGNING_PUBKEYS)
+}
+
+/// [`stage_acheck`] with explicit trust-root entries (tests inject
+/// their own key; production must use the hardcoded table).
+pub fn stage_acheck_with_keys(
+    root: &Path,
+    exec: &mut dyn Executor,
+    keys: &[&str],
+) -> io::Result<StagedTool> {
+    if !program_in_path("python3") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "python3 not found: A-Check requires Python 3.8 or newer",
+        ));
+    }
+    let (rc, ver) = run_controlled(
+        &[
+            "python3".into(),
+            "-I".into(),
+            "-c".into(),
+            "import sys;print('%d.%d'%sys.version_info[:2])".into(),
+        ],
+        Duration::from_secs(10),
+        false,
+    )?;
+    let py_ok = rc == 0
+        && ver
+            .trim()
+            .split_once('.')
+            .map(|(a, b)| {
+                let major: u32 = a.parse().unwrap_or(0);
+                let minor: u32 = b.parse().unwrap_or(0);
+                major > 3 || (major == 3 && minor >= 8)
+            })
+            .unwrap_or(false);
+    if !py_ok {
+        return Err(invalid(format!(
+            "python3 {} is older than 3.8; A-Check not run",
+            ver.trim()
+        )));
+    }
+    let stage = stage_dir(root, "acheck")?;
+    let result = (|| -> io::Result<StagedTool> {
+        let sums = fetch_verified_sums(exec, &stage, keys)?;
+        let expected = health::sha256sums_entry(&sums, "acheck.py").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no acheck.py entry in signed SHA256SUMS",
+            )
+        })?;
+        let path = stage.join("acheck.py");
+        curl_download(
+            exec,
+            &format!("{TEST_TOOLS_MIRROR_BASE}/acheck.py"),
+            &path,
+            120,
+            16 << 20,
+        )?;
+        let data = crate::safe_open::read_capped(&path, crate::safe_open::CAP_LARGE_BYTES)?;
+        let sha = tx::sha256_hex(&data);
+        if sha != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("acheck.py sha256 mismatch: got {sha}, signed {expected}"),
+            ));
+        }
+        let version = health::acheck_structural_version(&data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // py_compile gate (Bash _acheck_file_valid tail).
+        let (rc, _) = run_controlled(
+            &[
+                "python3".into(),
+                "-I".into(),
+                "-c".into(),
+                "import sys; compile(open(sys.argv[1], 'rb').read(), 'acheck.py', 'exec')".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+            Duration::from_secs(30),
+            false,
+        )?;
+        if rc != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "acheck.py failed py_compile; not run",
+            ));
+        }
+        // Install cache copy 0600; dest must be absent or a plain
+        // regular file (R8C16-N01). Install failure refuses the run
+        // rather than falling back to a stale cache.
+        let cache = root.join("etc/ddr/tools/acheck.py");
+        if let Ok(md) = fs::symlink_metadata(&cache) {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(invalid(
+                    "etc/ddr/tools/acheck.py exists and is not a plain file; refusing",
+                ));
+            }
+        }
+        tx::atomic_write(&cache, &data, 0o600)?;
+        Ok(StagedTool {
+            label: "A-Check IP reputation check".into(),
+            source: "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
+            sha256: sha,
+            argv: vec![
+                "python3".into(),
+                "-I".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+            path,
+            stage_dir: stage.clone(),
+            requires: vec!["python3"],
+            notes: vec![format!(
+                "A-Check version {version}; cache etc/ddr/tools/acheck.py (0600)"
+            )],
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Toolbox 2/3 script kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestScriptKind {
+    Benchmark,
+    IpQuality,
+}
+
+impl TestScriptKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TestScriptKind::Benchmark => "System benchmark and download speed",
+            TestScriptKind::IpQuality => "IP quality, streaming unlock and route test",
+        }
+    }
+    pub fn upstream_url(&self) -> &'static str {
+        match self {
+            TestScriptKind::Benchmark => BENCH_UPSTREAM_URL,
+            TestScriptKind::IpQuality => CHECK_PLACE_UPSTREAM_URL,
+        }
+    }
+    pub fn asset(&self) -> &'static str {
+        match self {
+            TestScriptKind::Benchmark => "bench.sh",
+            TestScriptKind::IpQuality => "Check.Place.sh",
+        }
+    }
+    pub fn requires(&self) -> Vec<&'static str> {
+        match self {
+            // bench.sh downloads speedtest-cli with wget;
+            // Check.Place.sh needs whiptail for its menu.
+            TestScriptKind::Benchmark => vec!["wget"],
+            TestScriptKind::IpQuality => vec!["whiptail"],
+        }
+    }
+    fn extra_args(&self) -> Vec<String> {
+        match self {
+            TestScriptKind::Benchmark => vec![],
+            TestScriptKind::IpQuality => vec!["-I".into()],
+        }
+    }
+}
+
+fn bash_syntax_ok(path: &Path) -> io::Result<bool> {
+    let (rc, _) = run_controlled(
+        &[
+            "bash".into(),
+            "-n".into(),
+            path.to_string_lossy().into_owned(),
+        ],
+        Duration::from_secs(15),
+        false,
+    )?;
+    Ok(rc == 0)
+}
+
+/// Toolbox 2/3: stage bench.sh / Check.Place.sh, upstream latest
+/// first (structural + bash -n), signed pinned mirror as fallback.
+pub fn stage_test_script(
+    root: &Path,
+    exec: &mut dyn Executor,
+    kind: TestScriptKind,
+) -> io::Result<StagedTool> {
+    stage_test_script_with_keys(root, exec, kind, ed25519::ABOX_SIGNING_PUBKEYS)
+}
+
+pub fn stage_test_script_with_keys(
+    root: &Path,
+    exec: &mut dyn Executor,
+    kind: TestScriptKind,
+    keys: &[&str],
+) -> io::Result<StagedTool> {
+    let stage = stage_dir(root, kind.asset())?;
+    let result = (|| -> io::Result<StagedTool> {
+        let mut notes = Vec::new();
+        // Upstream latest-first (user directive in Bash).
+        let upstream = stage.join("upstream.sh");
+        let upstream_ok = curl_download(exec, kind.upstream_url(), &upstream, 180, 16 << 20)
+            .and_then(|()| {
+                let data =
+                    crate::safe_open::read_capped(&upstream, crate::safe_open::CAP_LARGE_BYTES)?;
+                health::test_script_structural_ok(&data)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+            .and_then(|()| bash_syntax_ok(&upstream))
+            .unwrap_or(false);
+        let (path, source) = if upstream_ok {
+            (
+                upstream,
+                format!(
+                    "{} (LIVE latest, structural+bash -n checked)",
+                    kind.upstream_url()
+                ),
+            )
+        } else {
+            let _ = fs::remove_file(&upstream);
+            notes.push(
+                "upstream latest unavailable or failed validation; using pinned signed mirror"
+                    .into(),
+            );
+            let sums = fetch_verified_sums(exec, &stage, keys)?;
+            // Manifest is covered by the signed sums; a digest
+            // mismatch drops the manifest, not the asset gate.
+            let manifest = stage.join("manifest.txt");
+            if curl_download(
+                exec,
+                &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
+                &manifest,
+                45,
+                1 << 20,
+            )
+            .is_ok()
+            {
+                let want = health::sha256sums_entry(&sums, "test-tools-manifest.txt");
+                let got = sha256_of_file(&manifest).ok();
+                if want.is_none() || want != got {
+                    let _ = fs::remove_file(&manifest);
+                    notes.push("mirror manifest digest mismatch; manifest ignored".into());
+                } else if let Ok(text) = crate::safe_open::read_capped_string(
+                    &manifest,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    notes.extend(text.lines().take(12).map(str::to_string));
+                }
+            }
+            let expected = health::sha256sums_entry(&sums, kind.asset()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("no {} entry in signed SHA256SUMS", kind.asset()),
+                )
+            })?;
+            let mirror = stage.join("mirror.sh");
+            curl_download(
+                exec,
+                &format!("{TEST_TOOLS_MIRROR_BASE}/{}", kind.asset()),
+                &mirror,
+                180,
+                16 << 20,
+            )?;
+            let data = crate::safe_open::read_capped(&mirror, crate::safe_open::CAP_LARGE_BYTES)?;
+            let sha = tx::sha256_hex(&data);
+            if sha != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} sha256 mismatch: got {sha}, signed {expected}",
+                        kind.asset()
+                    ),
+                ));
+            }
+            health::test_script_structural_ok(&data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if !bash_syntax_ok(&mirror)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} failed bash -n; not run", kind.asset()),
+                ));
+            }
+            (
+                mirror,
+                "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
+            )
+        };
+        let sha256 = sha256_of_file(&path)?;
+        let mut argv = vec!["bash".to_string(), path.to_string_lossy().into_owned()];
+        argv.extend(kind.extra_args());
+        Ok(StagedTool {
+            label: kind.label().into(),
+            source,
+            sha256,
+            path,
+            stage_dir: stage.clone(),
+            argv,
+            requires: kind.requires(),
+            notes,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Run a staged tool after the menu's confirmation. Re-verifies
+/// the staged file SHA256 (stage-to-execute window) and refuses
+/// upfront when a required command is missing. Interactive:
+/// inherits the terminal. Caller cleans up afterwards.
+pub fn execute_staged(tool: &StagedTool, timeout: Duration) -> io::Result<i32> {
+    let missing = tool.missing_requires();
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} needs {} ; install it and retry (nothing was run)",
+                tool.label,
+                missing.join(", ")
+            ),
+        ));
+    }
+    let sha = sha256_of_file(&tool.path)?;
+    if sha != tool.sha256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged file changed since verification (sha {sha} != {}); refusing to run",
+                tool.sha256
+            ),
+        ));
+    }
+    let (rc, _) = run_controlled(&tool.argv, timeout, true)?;
+    Ok(rc)
+}
+
+/// Toolbox 2 built-in leg: CPU (single-thread integer loop),
+/// disk write/read (32 MiB under etc/ddr, fsync on write), and an
+/// optional network download leg via Executor curl. `net_url=None`
+/// leaves the net fields None; a failed net leg is an Err, never a
+/// silently-zero report. This is a quick local gauge, not bench.sh
+/// (no multi-location speedtest, no Geekbench-style suite).
+pub fn run_builtin_benchmark(
+    root: &Path,
+    exec: &mut dyn Executor,
+    net_url: Option<&str>,
+) -> io::Result<health::BenchReport> {
+    // CPU: xorshift64* mix for ~300 ms.
+    let cpu_mops = {
+        let start = Instant::now();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut iters: u64 = 0;
+        while start.elapsed() < Duration::from_millis(300) {
+            for _ in 0..100_000 {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                x = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            }
+            iters += 100_000;
+        }
+        std::hint::black_box(x);
+        iters as f64 / 1_000_000.0 / start.elapsed().as_secs_f64()
+    };
+    // Disk: 32 MiB write+fsync, then read back and verify.
+    let (disk_write_mbps, disk_read_mbps) = {
+        use std::io::{Read, Write};
+        let dir = root.join("etc/ddr");
+        fs::create_dir_all(&dir)?;
+        // O_EXCL + urandom name at 0600: File::create on a
+        // predictable pid path truncates a pre-planted symlink
+        // target with 32 MiB of bench data.
+        let (file, mut f) = {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut created = None;
+            for _ in 0..64 {
+                let mut rand = [0u8; 8];
+                fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+                let path = dir.join(format!(
+                    ".bench-disk-{}-{:016x}",
+                    std::process::id(),
+                    u64::from_le_bytes(rand)
+                ));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(f) => {
+                        created = Some((path, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            created.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "cannot create bench file")
+            })?
+        };
+        let chunk = vec![0xa5u8; 1 << 20];
+        let t0 = Instant::now();
+        {
+            for _ in 0..32 {
+                f.write_all(&chunk)?;
+            }
+            f.sync_all()?;
+        }
+        drop(f);
+        let write_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let mut total: u64 = 0;
+        {
+            let mut f = core::cert::open_regular_nofollow(&file)?;
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+        }
+        let read_s = t1.elapsed().as_secs_f64();
+        let _ = fs::remove_file(&file);
+        if total != 32 * (1 << 20) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "disk bench read back {total} bytes, expected {}",
+                    32 * (1 << 20)
+                ),
+            ));
+        }
+        (
+            32.0 * 1_048_576.0 / 1_000_000.0 / write_s,
+            32.0 * 1_048_576.0 / 1_000_000.0 / read_s,
+        )
+    };
+    let (net_down_mbps, net_latency_ms) = match net_url {
+        None => (None, None),
+        Some(url) => {
+            if !url.starts_with("https://") {
+                return Err(invalid(format!("benchmark net URL must be https: {url}")));
+            }
+            let stage = stage_dir(root, "bench-net")?;
+            let dest = stage.join("payload.bin");
+            let dest_s = dest.to_string_lossy().into_owned();
+            let out = curl_stdout(
+                exec,
+                &[
+                    "curl",
+                    "-fLsS",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "60",
+                    "--max-filesize",
+                    "67108864",
+                    "-w",
+                    "%{size_download} %{time_total} %{time_connect}",
+                    "-o",
+                    &dest_s,
+                    url,
+                ],
+            );
+            let _ = fs::remove_dir_all(&stage);
+            let out = out?;
+            let mut it = out.split_whitespace();
+            let bytes: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let secs: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let connect: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let mbps = health::throughput_mbps(bytes, secs).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("benchmark download returned no usable timing: {out:?}"),
+                )
+            })?;
+            (Some(mbps), (connect > 0.0).then_some(connect * 1000.0))
+        }
+    };
+    Ok(health::BenchReport {
+        cpu_mops,
+        disk_write_mbps,
+        disk_read_mbps,
+        net_down_mbps,
+        net_latency_ms,
+    })
+}
+
+/// Toolbox 3 built-in leg: IP-info lookup (geo/ISP/hosting/proxy
+/// flags as the provider reports them). Streaming unlock and
+/// return-route are not measured here; use the Check.Place script.
+pub fn fetch_ip_info(exec: &mut dyn Executor, ip: Option<&str>) -> io::Result<health::IpInfo> {
+    let url = match ip {
+        None => IP_INFO_URL.to_string(),
+        Some(ip) => {
+            let parsed: IpAddr = ip
+                .parse()
+                .map_err(|_| invalid(format!("not an IP address: {ip}")))?;
+            format!("{IP_INFO_URL}{parsed}")
+        }
+    };
+    let body = curl_stdout(
+        exec,
+        &[
+            "curl",
+            "-fLsS",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "1048576",
+            &url,
+        ],
+    )?;
+    health::parse_ip_info_json(&body).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IP-info provider returned no usable record",
+        )
+    })
+}
+
+// ---------------------------------------------------------- toolbox 8: IP pref / public IP
+
+const IP_PREF_REL: &str = "etc/ddr/.ip-pref";
+const FAST_MODE_REL: &str = "etc/ddr/.fast-mode";
+const PUBLIC_IP_CACHE_REL: &str = "etc/ddr/.public_ip.cache";
+pub const PUBLIC_IP_CACHE_TTL_SECS: i64 = 600;
+
+/// Read a small state file with Bash trust gates: plain file, not
+/// a symlink, not group/other-writable. (Owner 0:0 is a live-host
+/// property; root-relative sandbox roots cannot assert it.)
+fn read_state_file(root: &Path, rel: &str) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+    // O_NOFOLLOW handle + fstat: mode check and read hit the same
+    // inode (no check-then-read symlink swap).
+    let mut f = core::cert::open_regular_nofollow(&root.join(rel)).ok()?;
+    let md = f.metadata().ok()?;
+    if md.permissions().mode() & 0o022 != 0 || md.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    io::Read::by_ref(&mut f)
+        .take(4097)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= 4096).then_some(text)
+}
+
+pub fn read_ip_pref(root: &Path) -> IpPref {
+    read_state_file(root, IP_PREF_REL)
+        .and_then(|t| IpPref::parse(t.trim()))
+        .unwrap_or(IpPref::Dual)
+}
+
+pub fn save_ip_pref(root: &Path, pref: IpPref) -> io::Result<Vec<String>> {
+    tx::atomic_write(
+        &root.join(IP_PREF_REL),
+        format!("{}\n", pref.as_str()).as_bytes(),
+        0o600,
+    )?;
+    Ok(vec![format!(
+        "IP preference saved: {} (listener {} for future deployments; running nodes need redeploy/restart)",
+        pref.as_str(),
+        pref.listener()
+    )])
+}
+
+pub fn read_fast_mode(root: &Path) -> bool {
+    read_state_file(root, FAST_MODE_REL)
+        .map(|t| t.trim() == "1")
+        .unwrap_or(false)
+}
+
+pub fn save_fast_mode(root: &Path, fast: bool) -> io::Result<Vec<String>> {
+    tx::atomic_write(
+        &root.join(FAST_MODE_REL),
+        if fast { b"1\n" } else { b"0\n" },
+        0o600,
+    )?;
+    Ok(vec![format!(
+        "{} mode saved{}",
+        if fast { "fast" } else { "strict" },
+        if fast {
+            " (skips only non-critical confirmations)"
+        } else {
+            ""
+        }
+    )])
+}
+
+/// Download-source policy lines (Bash ux_mode_menu item 3 /
+/// show_core_pin_docs, condensed to the stable facts).
+pub fn download_source_lines() -> Vec<String> {
+    vec![
+        "core order: official stable (latest) -> fixed recovery mirror".into(),
+        "test tools (A-Check/bench.sh/Check.Place): upstream latest where applicable, else pinned test-tools-mirror".into(),
+        "mirror metadata (SHA256SUMS) is Ed25519-signed; verification is fail-closed".into(),
+        "every candidate must pass SHA-256, structure and version checks before it runs".into(),
+    ]
+}
+
+const PUBLIC_IP_V4_ENDPOINTS: &[&str] = &[
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+];
+const PUBLIC_IP_V6_ENDPOINTS: &[&str] = &[
+    "https://api64.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+];
+
+/// Fresh public-IP probe (Bash get_public_ip_fresh): per-family
+/// echo endpoints, family-enforced, public-only, 4096-byte cap.
+pub fn probe_public_ip(exec: &mut dyn Executor, pref: IpPref) -> io::Result<IpAddr> {
+    let legs: &[(&[&str], bool)] = match pref {
+        IpPref::Ipv4 => &[(PUBLIC_IP_V4_ENDPOINTS, false)],
+        IpPref::Ipv6 => &[(PUBLIC_IP_V6_ENDPOINTS, true)],
+        IpPref::Dual => &[
+            (PUBLIC_IP_V4_ENDPOINTS, false),
+            (PUBLIC_IP_V6_ENDPOINTS, true),
+        ],
+    };
+    let mut last_err = String::new();
+    for (endpoints, v6) in legs {
+        for url in *endpoints {
+            let fam = if *v6 { "-6" } else { "-4" };
+            match curl_stdout(
+                exec,
+                &[
+                    "curl",
+                    "-fsS",
+                    fam,
+                    "--noproxy",
+                    "*",
+                    "--connect-timeout",
+                    "3",
+                    "--max-time",
+                    "6",
+                    "--max-filesize",
+                    "4096",
+                    url,
+                ],
+            ) {
+                Ok(body) => {
+                    if let Some(ip) = health::parse_public_ip_body(body.as_bytes(), Some(*v6)) {
+                        return Ok(ip);
+                    }
+                    last_err = format!("{url}: answer not a valid public IP");
+                }
+                Err(e) => last_err = format!("{url}: {e}"),
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("public IP probe failed on all endpoints ({last_err})"),
+    ))
+}
+
+pub fn cache_public_ip(root: &Path, ip: IpAddr) -> io::Result<()> {
+    if !health::valid_public_ip(&ip.to_string()) {
+        return Err(invalid(format!("refusing to cache non-public IP {ip}")));
+    }
+    tx::atomic_write(
+        &root.join(PUBLIC_IP_CACHE_REL),
+        format!("{ip}\n").as_bytes(),
+        0o600,
+    )
+}
+
+/// Cached public IP with Bash gates: plain file, mode exactly
+/// 0600, family matches preference, age within TTL, content
+/// stable across two reads. Stale entries are refused, never
+/// silently served for link generation.
+pub fn read_cached_public_ip(root: &Path, pref: IpPref, now_epoch: i64) -> Option<IpAddr> {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+    // O_NOFOLLOW handle: mode/mtime/content all from one inode.
+    let mut file = core::cert::open_regular_nofollow(&root.join(PUBLIC_IP_CACHE_REL)).ok()?;
+    let md = file.metadata().ok()?;
+    if md.permissions().mode() & 0o777 != 0o600 {
+        return None;
+    }
+    let mut first = String::new();
+    io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_string(&mut first)
+        .ok()?;
+    if first.len() > 4096 {
+        return None;
+    }
+    let ip = health::parse_public_ip_body(first.as_bytes(), None)?;
+    match pref {
+        IpPref::Ipv4 if ip.is_ipv6() => return None,
+        IpPref::Ipv6 if ip.is_ipv4() => return None,
+        _ => {}
+    }
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let age = now_epoch - mtime;
+    if !(0..=PUBLIC_IP_CACHE_TTL_SECS).contains(&age) {
+        return None;
+    }
+    Some(ip)
+}
+
+// ---------------------------------------------------------- toolbox 8: timezone
+
+fn zoneinfo_file(root: &Path, tz: &str) -> Option<PathBuf> {
+    if !health::valid_timezone_name_shape(tz) {
+        return None;
+    }
+    for base in ["usr/share/zoneinfo", "usr/share/zoneinfo/posix"] {
+        let p = root.join(base).join(tz);
+        if let Ok(mut f) = fs::File::open(&p) {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_ok() && &magic == b"TZif" {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Current zone name root-relative: /etc/localtime symlink target,
+/// else /etc/timezone, else "UTC" (Bash current_timezone_name
+/// minus the timedatectl leg, which is live-host only).
+pub fn current_timezone(root: &Path) -> String {
+    if let Ok(target) = fs::read_link(root.join("etc/localtime")) {
+        let t = target.to_string_lossy();
+        if let Some((_, zone)) = t.rsplit_once("zoneinfo/") {
+            if health::valid_timezone_name_shape(zone) {
+                return zone.to_string();
+            }
+        }
+    }
+    if let Ok(text) = crate::safe_open::read_capped_string(
+        root.join("etc/timezone"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        let zone = text.trim();
+        if health::valid_timezone_name_shape(zone) {
+            return zone.to_string();
+        }
+    }
+    "UTC".into()
+}
+
+/// Installed zones under root/usr/share/zoneinfo (Bash
+/// timezone_list_entries find fallback). Empty tree -> ["UTC"].
+pub fn list_timezones(root: &Path) -> Vec<String> {
+    let base = root.join("usr/share/zoneinfo");
+    let mut out = Vec::new();
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(rel) = p.strip_prefix(base) else {
+                continue;
+            };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if rel_s.starts_with("posix/")
+                || rel_s.starts_with("right/")
+                || rel_s.starts_with("SystemV/")
+            {
+                continue;
+            }
+            let ft = e.file_type();
+            if ft.map(|t| t.is_dir()).unwrap_or(false) {
+                walk(base, &p, out);
+            } else if health::valid_timezone_name_shape(&rel_s)
+                && !matches!(
+                    rel_s.as_str(),
+                    "zone" | "iso3166" | "tzdata" | "leap" | "localtime" | "posixrules" | "Factory"
+                )
+            {
+                out.push(rel_s);
+            }
+        }
+    }
+    walk(&base, &base, &mut out);
+    out.sort();
+    out.dedup();
+    if out.is_empty() {
+        out.push("UTC".into());
+    }
+    out
+}
+
+/// Validate a target zone and describe exactly what applying it
+/// will do (menu shows this before confirming).
+pub fn timezone_plan(root: &Path, tz: &str) -> io::Result<Vec<String>> {
+    if zoneinfo_file(root, tz).is_none() {
+        return Err(invalid(format!("invalid or not-installed timezone: {tz}")));
+    }
+    Ok(vec![
+        format!("timezone: {} -> {tz}", current_timezone(root)),
+        "snapshot: etc/ddr/.tz-rollback (restore_timezone rolls back)".into(),
+        format!("live systemd host: timedatectl set-timezone {tz} (preferred when usable)"),
+        format!("fallback: etc/localtime -> /usr/share/zoneinfo/{tz} + etc/timezone"),
+    ])
+}
+
+const TZ_ROLLBACK_REL: &str = "etc/ddr/.tz-rollback";
+
+fn snapshot_timezone(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = root.join(TZ_ROLLBACK_REL);
+    // A pre-planted symlink at the fixed rollback path must be
+    // unlinked, never followed into remove_dir_all/write-through.
+    match fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            let _ = fs::remove_file(&dir);
+        }
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Err(_) => {}
+    }
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fs::write(
+        dir.join("timezone"),
+        format!("{}\n", current_timezone(root)),
+    )?;
+    let localtime = root.join("etc/localtime");
+    if let Ok(target) = fs::read_link(&localtime) {
+        fs::write(
+            dir.join("localtime-link"),
+            target.to_string_lossy().as_bytes(),
+        )?;
+    } else if localtime.is_file() {
+        fs::copy(&localtime, dir.join("localtime-copy"))?;
+    } else {
+        fs::write(dir.join("localtime.absent"), b"")?;
+    }
+    let etc_tz = root.join("etc/timezone");
+    if etc_tz.is_file() && !etc_tz.is_symlink() {
+        fs::copy(&etc_tz, dir.join("etc-timezone"))?;
+    } else if etc_tz.is_symlink() {
+        // Apply writes through the link; save target content.
+        let content = crate::safe_open::read_capped(&etc_tz, crate::safe_open::CAP_LARGE_BYTES)
+            .unwrap_or_default();
+        fs::write(dir.join("etc-timezone"), content)?;
+        fs::write(dir.join("etc-timezone.was-symlink"), b"")?;
+    } else {
+        fs::write(dir.join("etc-timezone.absent"), b"")?;
+    }
+    Ok(())
+}
+
+fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
+    let localtime = root.join("etc/localtime");
+    if let Ok(md) = fs::symlink_metadata(&localtime) {
+        if md.is_dir() && !md.file_type().is_symlink() {
+            return Err(invalid("etc/localtime is a directory; refusing"));
+        }
+        fs::remove_file(&localtime)?;
+    }
+    std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{tz}"), &localtime)?;
+    // A failed etc/timezone write must fail the apply (R15-F12-03).
+    tx::atomic_write(
+        &root.join("etc/timezone"),
+        format!("{tz}\n").as_bytes(),
+        0o644,
+    )
+}
+
+/// Apply a timezone with snapshot + rollback-on-failure.
+/// `use_timedatectl=true` is for the live host (root="/"): tries
+/// `timedatectl set-timezone` first, falls back to the zoneinfo
+/// file method with a note (Bash apply_timezone_name). Sandbox
+/// roots must pass false.
+pub fn apply_timezone(root: &Path, tz: &str, use_timedatectl: bool) -> io::Result<Vec<String>> {
+    let mut notes = timezone_plan(root, tz)?;
+    snapshot_timezone(root)?;
+    let mut applied_via = "zoneinfo files";
+    if use_timedatectl && program_in_path("timedatectl") {
+        match run_controlled(
+            &["timedatectl".into(), "set-timezone".into(), tz.into()],
+            Duration::from_secs(15),
+            false,
+        ) {
+            Ok((0, _)) => applied_via = "timedatectl",
+            Ok((rc, _)) => {
+                notes.push(format!(
+                    "timedatectl set-timezone exited {rc}; falling back to zoneinfo files"
+                ));
+            }
+            Err(e) => {
+                notes.push(format!(
+                    "timedatectl unusable ({e}); falling back to zoneinfo files"
+                ));
+            }
+        }
+    }
+    if applied_via == "zoneinfo files" {
+        if let Err(e) = apply_timezone_files(root, tz) {
+            let _ = restore_timezone(root);
+            return Err(e);
+        }
+    }
+    notes.push(format!("timezone set to {tz} via {applied_via}"));
+    Ok(notes)
+}
+
+/// Restore the pre-apply snapshot (Bash restore_timezone_snapshot,
+/// file method; on a live systemd host the menu may re-apply the
+/// recorded name via timedatectl afterwards).
+pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
+    let dir = root.join(TZ_ROLLBACK_REL);
+    if !dir.join("timezone").is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no timezone rollback snapshot available",
+        ));
+    }
+    let name = crate::safe_open::read_capped_string(
+        dir.join("timezone"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string();
+    let localtime = root.join("etc/localtime");
+    if let Ok(target) = crate::safe_open::read_capped_string(
+        dir.join("localtime-link"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        let _ = fs::remove_file(&localtime);
+        std::os::unix::fs::symlink(target.trim(), &localtime)?;
+    } else if dir.join("localtime-copy").is_file() {
+        let data = crate::safe_open::read_capped(
+            dir.join("localtime-copy"),
+            crate::safe_open::CAP_LARGE_BYTES,
+        )?;
+        let _ = fs::remove_file(&localtime);
+        tx::atomic_write(&localtime, &data, 0o644)?;
+    } else if dir.join("localtime.absent").exists() {
+        let _ = fs::remove_file(&localtime);
+    }
+    if dir.join("etc-timezone").is_file() {
+        let data = crate::safe_open::read_capped(
+            dir.join("etc-timezone"),
+            crate::safe_open::CAP_LARGE_BYTES,
+        )?;
+        tx::atomic_write(&root.join("etc/timezone"), &data, 0o644)?;
+    } else if dir.join("etc-timezone.absent").exists() {
+        let _ = fs::remove_file(root.join("etc/timezone"));
+    }
+    Ok(vec![format!(
+        "previous timezone restored ({name}) via zoneinfo files"
+    )])
+}
+
+#[cfg(test)]
+mod leg_d_tests {
+    #[test]
+    fn leg2_run_controlled_large_output_no_deadlock() {
+        // >pipe-buffer stdout: old wait-then-read shape deadlocked
+        // until the timeout killed a healthy child.
+        let argv = vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            "import sys; sys.stdout.write('x'*300000)".to_string(),
+        ];
+        let (rc, out) = super::run_controlled(&argv, std::time::Duration::from_secs(20), false)
+            .expect("run_controlled");
+        assert_eq!(rc, 0);
+        assert_eq!(out.len(), 300000);
+    }
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-toolbox-legd-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    #[test]
+    fn leg_d_install_shortcut_shell_injection_refused() {
+        let root = temp_root("shortcut");
+        for bad in [
+            "/bin/true;id",
+            "/bin/true&&id",
+            "/bin/true|id",
+            "/bin/$(id)",
+            "/bin/`id`",
+            "/bin/true>owned",
+            "/bin/true\nid",
+            "/bin/true id",
+            "/bin/'true'",
+            "/bin/\"true\"",
+            "relative/abox-rs",
+            "/usr/local/bin/abox-rs;rm -rf /",
+        ] {
+            assert!(
+                install_shortcut(&root, bad).is_err(),
+                "injection target accepted: {bad:?}"
+            );
+        }
+        install_shortcut(&root, "/usr/local/bin/abox-rs").unwrap();
+        let script = crate::safe_open::read_capped_string(
+            root.join("usr/local/bin/A-Box"),
+            crate::safe_open::CAP_LARGE_BYTES,
+        )
+        .unwrap();
+        assert!(
+            script.contains("exec /usr/local/bin/abox-rs \"$@\""),
+            "{script}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leg_d_stage_dir_preplanted_symlink_not_followed() {
+        let root = temp_root("stage");
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        // Pre-plant symlinks at every predictable stage name.
+        let base = root.join("etc/ddr");
+        fs::create_dir_all(&base).unwrap();
+        for n in 0..256 {
+            let p = base.join(format!(".tool-stage-legd-{}-{n}", std::process::id()));
+            let _ = std::os::unix::fs::symlink(&victim, &p);
+        }
+        let dir = stage_dir(&root, "legd").unwrap();
+        assert_ne!(dir, victim);
+        assert!(
+            !fs::symlink_metadata(&dir).unwrap().file_type().is_symlink(),
+            "stage dir is a symlink: {}",
+            dir.display()
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "victim dir was chmodded through pre-planted symlink"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod leg_d_tests2 {
+    use super::*;
+
+    #[test]
+    fn leg_d_locale_and_yaml_key_validation() {
+        for ok in [
+            "C",
+            "POSIX",
+            "C.UTF-8",
+            "en_US.UTF-8",
+            "zh_CN.UTF-8",
+            "de_DE@euro",
+            "en",
+        ] {
+            assert!(valid_locale_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "en_US.UTF-8\nLANG=C",
+            "en_US;id",
+            "$(id)",
+            "en US",
+            "EN_US.UTF-8",
+            "en_USA.UTF-8",
+            "en_US.UTF-8@",
+            "en_US.UTF-8\nMALICIOUS=1",
+            "../../etc/passwd",
+        ] {
+            assert!(!valid_locale_name(bad), "{bad:?}");
+        }
+        let root = std::env::temp_dir().join(format!(
+            "abox-toolbox-legd-locale-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        assert!(write_locale_conf(&root, "en_US.UTF-8\nX=1").is_err());
+        write_locale_conf(&root, "en_US.UTF-8").unwrap();
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                root.join("etc/locale.conf"),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "LANG=en_US.UTF-8\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        for ok in ["main", "user-1", "a.b_c", "user@example"] {
+            assert!(valid_yaml_plain_key(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a: b",
+            "a #comment",
+            "x\ninjected: y",
+            "- item",
+            "? key",
+            "a:",
+            "a'b",
+            "a\"b",
+            "[a]",
+            "{a}",
+            "a b",
+            "a,b",
+        ] {
+            assert!(!valid_yaml_plain_key(bad), "{bad:?}");
+        }
+    }
+}

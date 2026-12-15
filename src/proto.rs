@@ -1,0 +1,1376 @@
+//! Phase5 next increment: Trojan + SOCKS5 add-on inbounds.
+//!
+//! Equivalence model (from .env semantics): TROJAN_PORT /
+//! SOCKS_PORT+SOCKS_USER+SOCKS_PASS+SOCKS_PROTO are add-on inbounds
+//! merged into the running core config by tag, not a MODE of their
+//! own (MODE=SOCKS is the sole-inbound special case of the same
+//! generator). Merge is idempotent: re-running replaces the
+//! trojan-landing / socks-in inbound in place and preserves every
+//! other inbound; a missing config gets a minimal valid skeleton.
+//! Trojan is Trojan-Reality exactly as Bash
+//! deploy_xray_trojan_landing / deploy_singbox_trojan_landing
+//! (tag trojan-landing, fresh X25519 keypair + 8-hex short id,
+//! no TLS certificate); the legacy Rust Trojan-TLS trojan-in
+//! inbound is removed on apply/remove so it cannot linger.
+//! Config + .env + subscription link land in one Tx. Passwords are
+//! never echoed in notes (the link lives in subscribe/uri-list.txt 0600).
+
+use crate::apply::env_lossless_edit_checked;
+use crate::core::{pct_encode, subscription, CoreKind};
+use crate::tx::{self, Tx};
+use serde_json::{json, Value};
+#[cfg(test)]
+use std::fs;
+use std::io;
+use std::path::Path;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+pub(crate) fn valid_domain(v: &str) -> bool {
+    v.len() >= 3
+        && v.len() <= 253
+        && v.contains('.')
+        && v.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+}
+
+fn check_secret(name: &str, v: &str) -> io::Result<()> {
+    if v.is_empty() || v.contains(['\n', '\r', '\0']) {
+        return Err(invalid(format!("{name} missing or contains newline")));
+    }
+    Ok(())
+}
+
+/// Bash tag for the standalone Trojan-Reality inbound (both cores).
+pub const TROJAN_TAG: &str = "trojan-landing";
+/// Pre-alignment Rust Trojan-TLS tag; cleaned up on apply/remove.
+const TROJAN_LEGACY_TAG: &str = "trojan-in";
+
+pub(crate) fn valid_reality_key(v: &str) -> bool {
+    // Mirror core::valid_reality_key: 43-char unpadded base64url.
+    let core = v.trim_end_matches('=');
+    core.len() == 43
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn valid_short_id(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 16
+        && v.len().is_multiple_of(2)
+        && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug)]
+pub struct TrojanSpec {
+    pub core: CoreKind, // Xray | SingBox
+    pub port: u16,
+    pub password: String,
+    pub sni: String,
+    /// Reality X25519 private key (base64url); Bash generates a
+    /// fresh keypair per deploy (xray x25519 / sing-box generate
+    /// reality-keypair), the caller does the same.
+    pub reality_private_key: String,
+    /// Matching public key, carried only for the subscription link.
+    pub reality_public_key: String,
+    /// Reality short id; Bash: `openssl rand -hex 4` (8 hex chars).
+    pub short_id: String,
+    pub listen: String,
+    pub server: String, // for the subscription link; may be empty
+}
+
+impl TrojanSpec {
+    pub fn validate(&self) -> io::Result<()> {
+        if !matches!(self.core, CoreKind::Xray | CoreKind::SingBox) {
+            return Err(invalid("trojan core must be xray|sing-box"));
+        }
+        if self.port == 0 {
+            return Err(invalid("trojan port must be 1-65535"));
+        }
+        check_secret("trojan password", &self.password)?;
+        if !valid_domain(&self.sni.to_ascii_lowercase()) {
+            return Err(invalid(format!(
+                "trojan sni {:?} is not a valid domain",
+                self.sni
+            )));
+        }
+        for (name, key) in [
+            ("reality_private_key", &self.reality_private_key),
+            ("reality_public_key", &self.reality_public_key),
+        ] {
+            if !valid_reality_key(key) {
+                return Err(invalid(format!(
+                    "trojan {name} missing/invalid: supply base64url X25519 key"
+                )));
+            }
+        }
+        if !valid_short_id(&self.short_id) {
+            return Err(invalid(
+                "trojan short_id must be even-length hex, <=16 chars",
+            ));
+        }
+        if self.listen.parse::<std::net::IpAddr>().is_err() {
+            return Err(invalid(format!(
+                "listen {:?} is not an IP literal",
+                self.listen
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inbound object byte-equivalent in shape to the Bash jq
+    /// generators (07-core-deploy.sh deploy_*_trojan_landing).
+    pub fn inbound(&self) -> io::Result<Value> {
+        self.validate()?;
+        let sni = self.sni.to_ascii_lowercase();
+        Ok(match self.core {
+            CoreKind::Xray => json!({
+                "tag": TROJAN_TAG,
+                "port": self.port,
+                "listen": self.listen,
+                "protocol": "trojan",
+                "settings": {"clients": [{
+                    "password": self.password,
+                    "email": format!("{TROJAN_TAG}/main")
+                }]},
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "target": format!("{sni}:443"),
+                        "serverNames": [sni],
+                        "privateKey": self.reality_private_key,
+                        "shortIds": [self.short_id],
+                        "minClientVer": "1.8.2"
+                    }
+                }
+            }),
+            _ => json!({
+                "type": "trojan",
+                "tag": TROJAN_TAG,
+                "listen": self.listen,
+                "listen_port": self.port,
+                "users": [{"password": self.password}],
+                "tls": {
+                    "enabled": true,
+                    "server_name": sni,
+                    "reality": {
+                        "enabled": true,
+                        "handshake": {"server": sni, "server_port": 443},
+                        "private_key": self.reality_private_key,
+                        "short_id": [self.short_id]
+                    }
+                }
+            }),
+        })
+    }
+
+    pub fn link(&self) -> io::Result<Option<String>> {
+        self.validate()?;
+        if self.server.is_empty() {
+            return Ok(None);
+        }
+        let host = if self.server.contains(':') {
+            format!("[{}]", self.server)
+        } else {
+            self.server.clone()
+        };
+        // Bash: trojan://<pass>@<host>:<port>?security=reality
+        // &sni=<sni>&fp=chrome&pbk=<pbk>&sid=<sid>&type=tcp#Trojan-Reality
+        Ok(Some(format!(
+            "trojan://{}@{host}:{}?security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#Trojan-Reality",
+            pct_encode(&self.password),
+            self.port,
+            pct_encode(&self.sni.to_ascii_lowercase()),
+            pct_encode(&self.reality_public_key),
+            pct_encode(&self.short_id)
+        )))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SocksSpec {
+    pub core: CoreKind, // Xray | SingBox
+    pub port: u16,
+    pub user: String,     // both empty = noauth
+    pub password: String, // both empty = noauth
+    pub proto: String,    // socks | mixed (mixed is sing-box only)
+    pub listen: String,
+    pub server: String,
+}
+
+impl SocksSpec {
+    pub fn validate(&self) -> io::Result<()> {
+        if !matches!(self.core, CoreKind::Xray | CoreKind::SingBox) {
+            return Err(invalid("socks5 core must be xray|sing-box"));
+        }
+        if self.port == 0 {
+            return Err(invalid("socks5 port must be 1-65535"));
+        }
+        if self.port == 10085 {
+            return Err(invalid("socks5 port collides with xray api port 10085"));
+        }
+        if self.user.is_empty() != self.password.is_empty() {
+            return Err(invalid(
+                "SOCKS_USER/SOCKS_PASS must be both set or both empty",
+            ));
+        }
+        if !self.user.is_empty() {
+            check_secret("socks5 user", &self.user)?;
+            check_secret("socks5 password", &self.password)?;
+        }
+        match self.proto.as_str() {
+            "socks" => {}
+            "mixed" if self.core == CoreKind::SingBox => {}
+            "mixed" => return Err(invalid("mixed inbound is sing-box only (xray: socks)")),
+            other => return Err(invalid(format!("SOCKS_PROTO '{other}' not in socks|mixed"))),
+        }
+        if self.listen.parse::<std::net::IpAddr>().is_err() {
+            return Err(invalid(format!(
+                "listen {:?} is not an IP literal",
+                self.listen
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn inbound(&self) -> io::Result<Value> {
+        self.validate()?;
+        let authed = !self.user.is_empty();
+        Ok(match self.core {
+            CoreKind::Xray => {
+                let mut settings = json!({
+                    "auth": if authed { "password" } else { "noauth" },
+                    "udp": true
+                });
+                if authed {
+                    settings["accounts"] = json!([{"user": self.user, "pass": self.password}]);
+                }
+                json!({
+                    "tag": "socks-in",
+                    "listen": self.listen,
+                    "port": self.port,
+                    "protocol": "socks",
+                    "settings": settings
+                })
+            }
+            _ => {
+                let mut v = json!({
+                    "type": self.proto,
+                    "tag": "socks-in",
+                    "listen": self.listen,
+                    "listen_port": self.port
+                });
+                if authed {
+                    v["users"] = json!([{"username": self.user, "password": self.password}]);
+                }
+                v
+            }
+        })
+    }
+
+    pub fn link(&self) -> io::Result<Option<String>> {
+        self.validate()?;
+        if self.server.is_empty() {
+            return Ok(None);
+        }
+        let host = if self.server.contains(':') {
+            format!("[{}]", self.server)
+        } else {
+            self.server.clone()
+        };
+        let auth = if self.user.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}@", pct_encode(&self.user), pct_encode(&self.password))
+        };
+        Ok(Some(format!(
+            "socks5://{auth}{host}:{}#A-Box-SOCKS5",
+            self.port
+        )))
+    }
+}
+
+fn skeleton(core: CoreKind) -> Value {
+    match core {
+        CoreKind::SingBox => json!({
+            "log": {"level": "warn", "timestamp": true},
+            "inbounds": [],
+            "outbounds": [{"type": "direct", "tag": "direct"}, {"type": "block", "tag": "block"}],
+            "route": {"final": "direct", "auto_detect_interface": true, "rules": []}
+        }),
+        _ => json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"},
+                          {"tag": "block", "protocol": "blackhole"}],
+            "routing": {"domainStrategy": "AsIs", "rules": []}
+        }),
+    }
+}
+
+fn port_of(ib: &Value) -> Option<u64> {
+    ib.get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| ib.get("listen_port").and_then(|v| v.as_u64()))
+}
+
+/// (tcp, udp) bind transports of an inbound. Shadowsocks binds
+/// both (xray network tcp,udp; sing-box likewise), hy2/tuic are
+/// UDP-only, everything else here is TCP.
+fn transports(ib: &Value) -> (bool, bool) {
+    let kind = ib
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| ib.get("protocol").and_then(|v| v.as_str()));
+    match kind {
+        Some("hysteria2" | "tuic" | "hysteria") => (false, true),
+        Some("shadowsocks") => (true, true),
+        _ => (true, false),
+    }
+}
+
+fn transports_overlap(a: &Value, b: &Value) -> bool {
+    let (at, au) = transports(a);
+    let (bt, bu) = transports(b);
+    (at && bt) || (au && bu)
+}
+
+/// Cross-core port collision gate (Sydney 2026-12-14 bug 2):
+/// merge_inbound only sees the target core's config, so a
+/// sing-box trojan could take the xray vless-in TCP port (and
+/// vice versa) and both cores would fight at bind time. Check
+/// every other core's live config: xray/sing-box inbounds,
+/// shadowsocks server_port (TCP+UDP), native hysteria listen
+/// (UDP, incl. port-hopping ranges). TCP and UDP-only inbounds
+/// may still share a number. A present-but-unparseable other
+/// config fails closed: its ports are unknown, not free.
+pub fn check_cross_core_collision(
+    root: &Path,
+    target: CoreKind,
+    inbound: &Value,
+) -> io::Result<()> {
+    let Some(new_port) = port_of(inbound) else {
+        return Ok(());
+    };
+    let new_tag = inbound.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    let new_udp = transports(inbound).1;
+    let collide = |core_name: &str, other_tag: &str| {
+        invalid(format!(
+            "inbound {new_tag} port {new_port} collides with existing inbound {other_tag} ({core_name} config); remove it or pick another port"
+        ))
+    };
+    for core in [CoreKind::Xray, CoreKind::SingBox] {
+        if core == target {
+            continue;
+        }
+        let rel = core.config_rel();
+        let text = match crate::safe_open::read_capped_string(
+            root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) if !t.trim().is_empty() => t,
+            _ => continue,
+        };
+        let cfg = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel} unparseable ({e}); refusing to guess its ports are free"),
+            )
+        })?;
+        if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+            for ib in inbounds {
+                if port_of(ib) == Some(new_port) && transports_overlap(ib, inbound) {
+                    return Err(collide(
+                        core.name(),
+                        ib.get("tag").and_then(|v| v.as_str()).unwrap_or("?"),
+                    ));
+                }
+            }
+        }
+    }
+    if target != CoreKind::Shadowsocks {
+        // ssserver binds TCP+UDP on server_port: any new inbound
+        // on that number collides.
+        if let Ok(text) = crate::safe_open::read_capped_string(
+            root.join(CoreKind::Shadowsocks.config_rel()),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            if let Ok(cfg) = crate::jsonc::parse_jsonc(&text) {
+                if cfg.get("server_port").and_then(|v| v.as_u64()) == Some(new_port) {
+                    return Err(collide("shadowsocks", "ss-in"));
+                }
+            }
+        }
+    }
+    if target != CoreKind::Hysteria && new_udp {
+        // Native hysteria listen: ":443" or ":443,20000-30000"
+        // (port hopping). Top-level line only; trafficStats
+        // listen is loopback TCP and indented.
+        if let Ok(text) = crate::safe_open::read_capped_string(
+            root.join(CoreKind::Hysteria.config_rel()),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            for line in text.lines() {
+                let Some(rest) = line.strip_prefix("listen:") else {
+                    continue;
+                };
+                let spec = rest.trim().trim_matches(['"', '\'']);
+                let Some((_, ports)) = spec.rsplit_once(':') else {
+                    continue;
+                };
+                for part in ports.split(',') {
+                    let part = part.trim();
+                    let hit = match part.split_once('-') {
+                        Some((a, b)) => {
+                            let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else {
+                                continue;
+                            };
+                            (a..=b).contains(&new_port)
+                        }
+                        None => part.parse::<u64>() == Ok(new_port),
+                    };
+                    if hit {
+                        return Err(collide("hysteria", "hy2-in"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace-or-append `inbound` by tag inside a parsed core config.
+/// Returns true when an existing inbound was replaced.
+pub fn merge_inbound(cfg: &mut Value, inbound: Value) -> io::Result<bool> {
+    let tag = inbound
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if tag.is_empty() {
+        return Err(invalid("inbound has no tag"));
+    }
+    if !cfg.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "core config is not an object",
+        ));
+    }
+    if cfg.get("inbounds").map(|v| !v.is_array()).unwrap_or(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "core config inbounds is not an array",
+        ));
+    }
+    let inbounds = cfg
+        .as_object_mut()
+        .ok_or_else(|| invalid("core config is not an object"))?
+        .entry("inbounds")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| invalid("core config inbounds is not an array"))?;
+    // Port collision against a different-tag inbound (incl.
+    // the xray api inbound on its configured port): merging
+    // would produce a config that cannot bind. UDP-only types
+    // (hysteria2/tuic) may share a number with TCP inbounds.
+    if let Some(new_port) = port_of(&inbound) {
+        for ib in inbounds.iter() {
+            let other_tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if other_tag != tag && port_of(ib) == Some(new_port) && transports_overlap(ib, &inbound)
+            {
+                return Err(invalid(format!(
+                    "inbound {tag} port {new_port} collides with existing inbound {other_tag}"
+                )));
+            }
+        }
+    }
+    if let Some(slot) = inbounds
+        .iter_mut()
+        .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag.as_str()))
+    {
+        *slot = inbound;
+        Ok(true)
+    } else {
+        inbounds.push(inbound);
+        Ok(false)
+    }
+}
+
+/// Remove an inbound by tag; returns whether one was present.
+pub fn remove_inbound(cfg: &mut Value, tag: &str) -> bool {
+    if let Some(arr) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        arr.retain(|i| i.get("tag").and_then(|v| v.as_str()) != Some(tag));
+        return arr.len() != before;
+    }
+    false
+}
+
+fn load_or_skeleton(root: &Path, core: CoreKind) -> io::Result<Value> {
+    let rel = core.config_rel();
+    match crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) if !text.trim().is_empty() => crate::jsonc::parse_jsonc(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: {e}"))),
+        _ => Ok(skeleton(core)),
+    }
+}
+
+/// Shared apply path: merge inbound + .env pairs + subscription
+/// link in one Tx. `link_prefix` strips stale links of this proto.
+#[allow(clippy::too_many_arguments)]
+fn apply_addon(
+    root: &Path,
+    core: CoreKind,
+    inbound: Value,
+    env_pairs: &[(String, String)],
+    link: Option<String>,
+    link_fragment: &str,
+    label: &str,
+    also_remove: &[&str],
+) -> io::Result<Vec<String>> {
+    let rel = core.config_rel().to_string();
+    check_cross_core_collision(root, core, &inbound)?;
+    let mut cfg = load_or_skeleton(root, core)?;
+    let replaced = merge_inbound(&mut cfg, inbound)?;
+    // Legacy tags of the same add-on (e.g. pre-alignment trojan-in)
+    // must not survive alongside the aligned inbound.
+    for tag in also_remove {
+        remove_inbound(&mut cfg, tag);
+    }
+    let cfg_text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
+    );
+
+    let env_cur = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
+    let env_text = env_lossless_edit_checked(&env_cur, env_pairs)?;
+
+    // Replace only this add-on's main identity; multi-user and
+    // other protocols' links survive verbatim.
+    let scheme = if link_fragment == "Trojan-Reality" {
+        "trojan"
+    } else {
+        "socks5"
+    };
+    let sub_text = subscription::merge(
+        &subscription::read_existing(root),
+        &[(scheme, link_fragment)],
+        link.as_slice(),
+    );
+
+    let mut tx = Tx::begin(root)?;
+    let r = (|| -> io::Result<()> {
+        tx.write_owned(
+            &rel,
+            cfg_text.as_bytes(),
+            0o600,
+            tx::owned_for_rel(root, &rel),
+        )?;
+        tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
+        for (rel2, data) in subscription::files(&sub_text) {
+            tx.write(&rel2, &data, 0o600)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    let _ = tx::chown_service_config(root, &rel);
+    if core == CoreKind::Xray {
+        crate::tx::publish_xray_desired(root);
+    }
+    Ok(vec![format!(
+        "{label} {} in {rel}; .env updated; subscription {}",
+        if replaced { "updated" } else { "added" },
+        if link.is_some() {
+            "link refreshed"
+        } else {
+            "no link (--server unset)"
+        }
+    )])
+}
+
+pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
+    let mut inbound = spec.inbound()?;
+    let link = spec.link()?;
+    // Bash uniqueness gate + multi-user preservation: an existing
+    // trojan-landing must be a single genuine Trojan inbound (a
+    // foreign/duplicated tag is refused, never silently replaced),
+    // and clients[1:] / users[1:] survive the redeploy.
+    let cfg = load_or_skeleton(root, spec.core)?;
+    let same: Vec<&Value> = cfg
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|i| i.get("tag").and_then(|v| v.as_str()) == Some(TROJAN_TAG))
+                .collect()
+        })
+        .unwrap_or_default();
+    if same.len() > 1
+        || same.first().is_some_and(|i| {
+            let kind = match spec.core {
+                CoreKind::Xray => i.get("protocol").and_then(|v| v.as_str()),
+                _ => i.get("type").and_then(|v| v.as_str()),
+            };
+            kind != Some("trojan")
+        })
+    {
+        return Err(invalid(format!(
+            "tag '{TROJAN_TAG}' is already used by an independent inbound (not a Trojan inbound) or appears more than once; refusing to replace it"
+        )));
+    }
+    if let Some(old) = same.first() {
+        let (old_users, slot) = match spec.core {
+            CoreKind::Xray => (
+                old.pointer("/settings/clients").and_then(|v| v.as_array()),
+                inbound.pointer_mut("/settings/clients"),
+            ),
+            _ => (
+                old.get("users").and_then(|v| v.as_array()),
+                inbound.get_mut("users"),
+            ),
+        };
+        if let (Some(old_users), Some(Value::Array(new_users))) = (old_users, slot) {
+            if old_users.len() > 1 && !new_users.is_empty() {
+                new_users.extend(old_users[1..].iter().cloned());
+            }
+        }
+    }
+    apply_addon(
+        root,
+        spec.core,
+        inbound,
+        &[("TROJAN_PORT".into(), spec.port.to_string())],
+        link,
+        "Trojan-Reality",
+        &format!("trojan-reality {}:{}", spec.core.name(), spec.port),
+        &[TROJAN_LEGACY_TAG],
+    )
+}
+
+pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
+    let inbound = spec.inbound()?;
+    let link = spec.link()?;
+    apply_addon(
+        root,
+        spec.core,
+        inbound,
+        &[
+            ("SOCKS_PORT".into(), spec.port.to_string()),
+            ("SOCKS_USER".into(), spec.user.clone()),
+            ("SOCKS_PASS".into(), spec.password.clone()),
+            ("SOCKS_PROTO".into(), spec.proto.clone()),
+        ],
+        link,
+        "A-Box-SOCKS5",
+        &format!("socks5 {}:{}", spec.core.name(), spec.port),
+        &[],
+    )
+}
+
+/// Remove trojan-landing (+ legacy trojan-in) / socks-in, clear
+/// its .env port and drop its link.
+pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<String>> {
+    let (tags, env_pairs, prefix): (&[&str], Vec<(String, String)>, &str) = match kind {
+        "trojan" => (
+            &[TROJAN_TAG, TROJAN_LEGACY_TAG],
+            vec![("TROJAN_PORT".into(), String::new())],
+            "Trojan-Reality",
+        ),
+        "socks5" | "socks" => (
+            &["socks-in"],
+            vec![
+                ("SOCKS_PORT".into(), String::new()),
+                ("SOCKS_USER".into(), String::new()),
+                ("SOCKS_PASS".into(), String::new()),
+                ("SOCKS_PROTO".into(), String::new()),
+            ],
+            "A-Box-SOCKS5",
+        ),
+        other => return Err(invalid(format!("unknown addon {other} (trojan|socks5)"))),
+    };
+    if !matches!(core, CoreKind::Xray | CoreKind::SingBox) {
+        return Err(invalid("core must be xray|sing-box"));
+    }
+    let rel = core.config_rel().to_string();
+    let mut cfg = load_or_skeleton(root, core)?;
+    // No short-circuit: every tag must be removed, not just the first hit.
+    let mut removed = false;
+    for tag in tags {
+        removed = remove_inbound(&mut cfg, tag) || removed;
+    }
+    let cfg_text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
+    );
+    let env_cur = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
+    let env_text = env_lossless_edit_checked(&env_cur, &env_pairs)?;
+    // Strip only the add-on main identity (prefix holds its
+    // fragment now); same-scheme registry-user links survive.
+    let scheme = if prefix == "Trojan-Reality" {
+        "trojan"
+    } else {
+        "socks5"
+    };
+    let sub_text = subscription::strip(&subscription::read_existing(root), &[(scheme, prefix)]);
+    let mut tx = Tx::begin(root)?;
+    let r = (|| -> io::Result<()> {
+        tx.write_owned(
+            &rel,
+            cfg_text.as_bytes(),
+            0o600,
+            tx::owned_for_rel(root, &rel),
+        )?;
+        tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
+        for (rel2, data) in subscription::files(&sub_text) {
+            tx.write(&rel2, &data, 0o600)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    Ok(vec![format!(
+        "{kind} {} from {rel}; .env cleared",
+        if removed { "removed" } else { "absent" }
+    )])
+}
+
+/// Main-stack inbound tags a single delete may target. Add-on
+/// tags keep their own remove legs (trojan/socks5/tuic/...);
+/// `api` is the loopback management inbound, never a node.
+pub const MAIN_INBOUND_TAGS: &[&str] = &["vless-in", "xhttp", "ss-in", "hy2-in"];
+
+fn main_link_identity(tag: &str) -> Option<(&'static str, &'static str)> {
+    match tag {
+        "vless-in" => Some(("vless", "A-Box-VLESS")),
+        "xhttp" => Some(("vless", "XHTTP")),
+        "ss-in" => Some(("ss", "A-Box-SS2022")),
+        "hy2-in" => Some(("hysteria2", "A-Box-Hy2")),
+        _ => None,
+    }
+}
+
+/// Tags present in one JSON core config; missing/unparseable
+/// config contributes none (the delete target itself is loaded
+/// strictly by the caller).
+fn config_tags(root: &Path, core: CoreKind) -> Vec<String> {
+    let rel = core.config_rel();
+    let Ok(text) =
+        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(cfg) = crate::jsonc::parse_jsonc(&text) else {
+        return Vec::new();
+    };
+    cfg.get("inbounds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i.get("tag").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn hy2_yaml_present(root: &Path) -> bool {
+    crate::safe_open::read_capped_string(
+        root.join("etc/hysteria/config.yaml"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map(|y| y.lines().any(|l| l.trim_start().starts_with("listen:")))
+    .unwrap_or(false)
+}
+
+/// Drop `tag` from routing-rule inbound references (xray
+/// `routing.rules[].inboundTag`, sing-box
+/// `route.rules[].inbound` string-or-array). A rule left with
+/// no inbound reference is dropped whole: keeping it would
+/// silently widen it to match every inbound.
+fn strip_routing_refs(cfg: &mut Value, tag: &str) -> usize {
+    let mut dropped = 0;
+    for (parent, key, field) in [
+        ("routing", "rules", "inboundTag"),
+        ("route", "rules", "inbound"),
+    ] {
+        let Some(rules) = cfg
+            .get_mut(parent)
+            .and_then(|v| v.get_mut(key))
+            .and_then(|v| v.as_array_mut())
+        else {
+            continue;
+        };
+        let before = rules.len();
+        rules.retain_mut(|rule| {
+            let Some(obj) = rule.as_object_mut() else {
+                return true;
+            };
+            match obj.get_mut(field) {
+                Some(Value::Array(tags)) => {
+                    tags.retain(|t| t.as_str() != Some(tag));
+                    !tags.is_empty()
+                }
+                Some(Value::String(t)) => t != tag,
+                _ => true,
+            }
+        });
+        dropped += before - rules.len();
+    }
+    dropped
+}
+
+/// Non-main registry users on (core, tag): deleting the inbound
+/// under them would orphan their accounts, so the delete is
+/// refused until they are removed (users remove). Reads the
+/// registry file directly; identity is content-checked.
+fn registry_user_count(root: &Path, core_name: &str, tag: &str) -> io::Result<usize> {
+    let enc = |s: &str| s.replace('%', "%25").replace('/', "%2F");
+    let rel = format!("etc/ddr/users.d/{}__{}.json", enc(core_name), enc(tag));
+    let text = match crate::safe_open::read_capped_string(
+        root.join(&rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let reg: Value = serde_json::from_str(&text)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: {e}")))?;
+    if reg.get("core").and_then(|v| v.as_str()) != Some(core_name)
+        || reg.get("tag").and_then(|v| v.as_str()) != Some(tag)
+    {
+        return Err(invalid(format!(
+            "registry {rel} identity mismatch; refusing inbound delete"
+        )));
+    }
+    Ok(reg
+        .get("users")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|u| u.get("name").and_then(|v| v.as_str()) != Some("main"))
+                .count()
+        })
+        .unwrap_or(0))
+}
+
+/// Delete ONE main-stack inbound (vless-in / xhttp / ss-in /
+/// hy2-in) from one core, leaving every other inbound, core,
+/// add-on and secret untouched. Config + .env + subscription
+/// land in one Tx. Semantics:
+/// - absent tag, duplicate tag, `api`, add-on tags and a
+///   missing config are refused (never a fake success, never a
+///   skeleton config created by a delete);
+/// - routing rules referencing the tag are narrowed/dropped;
+/// - the subscription link and .env port/SNI keys are cleared
+///   only when the tag no longer exists in ANY core (the same
+///   tag in the other core still serves the same link);
+/// - MODE is rewritten to the representable remaining mode, or
+///   cleared when the remainder has no MODE name (subscription
+///   rebuild filters main links by live config tags, so a
+///   cleared MODE cannot resurrect the deleted link);
+/// - secrets (UUID/passwords/Reality keys) are kept for a
+///   later redeploy, exactly like add-on removes keep theirs;
+/// - standalone hysteria: the yaml IS the inbound, so the file
+///   is deleted in the same Tx (certificates are kept).
+///
+/// Service restart is the caller's live step.
+pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result<Vec<String>> {
+    if tag == "api" {
+        return Err(invalid(
+            "inbound 'api' is the loopback management inbound, not a node; refusing to delete it",
+        ));
+    }
+    if !MAIN_INBOUND_TAGS.contains(&tag) {
+        return Err(invalid(format!(
+            "inbound {tag:?} is not a main-stack inbound ({}); add-ons have their own remove command",
+            MAIN_INBOUND_TAGS.join("|")
+        )));
+    }
+    if core == CoreKind::Shadowsocks {
+        return Err(invalid(
+            "standalone shadowsocks has a single inbound; use uninstall --family shadowsocks",
+        ));
+    }
+    if core == CoreKind::Hysteria && tag != "hy2-in" {
+        return Err(invalid("hysteria core only carries the hy2-in inbound"));
+    }
+    if core == CoreKind::Xray && tag == "hy2-in" {
+        return Err(invalid("xray has no hy2-in inbound (sing-box|hysteria)"));
+    }
+    let registry_core = if core == CoreKind::Hysteria {
+        "hy2"
+    } else {
+        core.name()
+    };
+    let users = registry_user_count(root, registry_core, tag)?;
+    if users > 0 {
+        return Err(invalid(format!(
+            "{}/{tag} still has {users} registry user(s); remove them first (users remove --core {registry_core} --tag {tag})",
+            core.name()
+        )));
+    }
+
+    let rel = core.config_rel().to_string();
+    // Remaining main tags across every core AFTER this delete,
+    // computed from the pre-delete state minus the target.
+    let mut remaining: Vec<String> = Vec::new();
+    for c in [CoreKind::Xray, CoreKind::SingBox] {
+        for t in config_tags(root, c) {
+            if MAIN_INBOUND_TAGS.contains(&t.as_str()) && !remaining.contains(&t) {
+                remaining.push(t);
+            }
+        }
+    }
+    if hy2_yaml_present(root) && !remaining.iter().any(|t| t == "hy2-in") {
+        remaining.push("hy2-in".into());
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    let mut cfg_text: Option<String> = None;
+    if core == CoreKind::Hysteria {
+        if !hy2_yaml_present(root) {
+            return Err(invalid(format!(
+                "hysteria/hy2-in not found ({rel} missing or has no listen:)"
+            )));
+        }
+        remaining.retain(|t| t != "hy2-in");
+        notes.push(format!(
+            "hysteria/hy2-in removed ({rel} deleted; certificates kept)"
+        ));
+    } else {
+        let text = crate::safe_open::read_capped_string(
+            root.join(&rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .map_err(|e| {
+            invalid(format!(
+                "{}/{tag} not found: config {rel} unreadable ({e}); nothing deleted",
+                core.name()
+            ))
+        })?;
+        let mut cfg = crate::jsonc::parse_jsonc(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: {e}")))?;
+        let count = cfg
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
+                    .count()
+            })
+            .unwrap_or(0);
+        if count == 0 {
+            return Err(invalid(format!(
+                "{}/{tag} not found in {rel}; nothing deleted",
+                core.name()
+            )));
+        }
+        if count > 1 {
+            return Err(invalid(format!(
+                "{}/{tag} appears {count} times in {rel}; refusing ambiguous delete",
+                core.name()
+            )));
+        }
+        remove_inbound(&mut cfg, tag);
+        let dropped = strip_routing_refs(&mut cfg, tag);
+        if dropped > 0 {
+            notes.push(format!(
+                "dropped {dropped} routing rule(s) that referenced only {tag}"
+            ));
+        }
+        // The tag may still live in the other core; only then
+        // does it leave the remaining set.
+        let other = if core == CoreKind::Xray {
+            CoreKind::SingBox
+        } else {
+            CoreKind::Xray
+        };
+        let still_elsewhere = config_tags(root, other).iter().any(|t| t == tag)
+            || (tag == "hy2-in" && hy2_yaml_present(root));
+        if !still_elsewhere {
+            remaining.retain(|t| t != tag);
+        } else {
+            notes.push(format!(
+                "{tag} still present in another core; its link and .env keys are kept"
+            ));
+        }
+        cfg_text = Some(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
+        ));
+        notes.push(format!("{}/{tag} removed from {rel}", core.name()));
+    }
+
+    let has = |t: &str| remaining.iter().any(|r| r == t);
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    let clear = |k: &str, env_pairs: &mut Vec<(String, String)>| {
+        env_pairs.push((k.to_string(), String::new()));
+    };
+    // Only the deleted tag's own keys, and only once the tag is
+    // gone from every core.
+    if !has(tag) {
+        match tag {
+            "vless-in" => {
+                clear("VLESS_PORT", &mut env_pairs);
+                clear("VISION_SNI", &mut env_pairs);
+                if !has("xhttp") {
+                    clear("VLESS_SNI", &mut env_pairs);
+                }
+            }
+            "xhttp" => {
+                clear("XHTTP_PORT", &mut env_pairs);
+                clear("XHTTP_SNI", &mut env_pairs);
+                if !has("vless-in") {
+                    clear("VLESS_SNI", &mut env_pairs);
+                }
+            }
+            "ss-in" => clear("SS_PORT", &mut env_pairs),
+            "hy2-in" => clear("HY2_BASE_PORT", &mut env_pairs),
+            _ => {}
+        }
+    }
+    // MODE: only rewritten when one is recorded; the remainder
+    // either has a MODE name or MODE is cleared (see doc).
+    let env_cur = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
+    let cur_mode = env_cur
+        .lines()
+        .find_map(|l| l.strip_prefix("MODE="))
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    if !cur_mode.is_empty() {
+        let mut set: Vec<&str> = remaining.iter().map(|s| s.as_str()).collect();
+        set.sort_unstable();
+        let new_mode = match set.as_slice() {
+            ["hy2-in", "ss-in", "vless-in"] => "ALL",
+            ["ss-in", "vless-in"] => "VLESS_SS",
+            ["vless-in"] => "VISION",
+            ["ss-in"] => "SS",
+            ["hy2-in"] => "HY2",
+            ["xhttp"] => "XHTTP",
+            _ => "",
+        };
+        if new_mode != cur_mode {
+            notes.push(format!(
+                "MODE {cur_mode} -> {}",
+                if new_mode.is_empty() {
+                    "(cleared; remainder has no MODE name)"
+                } else {
+                    new_mode
+                }
+            ));
+            env_pairs.push(("MODE".into(), new_mode.to_string()));
+        }
+    }
+    let env_text = env_lossless_edit_checked(&env_cur, &env_pairs)?;
+
+    let strip: Vec<(&str, &str)> = match main_link_identity(tag) {
+        Some(id) if !has(tag) => vec![id],
+        _ => Vec::new(),
+    };
+    let sub_text = subscription::strip(&subscription::read_existing(root), &strip);
+
+    let mut tx = Tx::begin(root)?;
+    let r = (|| -> io::Result<()> {
+        match &cfg_text {
+            Some(text) => {
+                tx.write_owned(&rel, text.as_bytes(), 0o600, tx::owned_for_rel(root, &rel))?
+            }
+            None => tx.delete(&rel)?,
+        }
+        tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
+        for (rel2, data) in subscription::files(&sub_text) {
+            tx.write(&rel2, &data, 0o600)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    let _ = tx::chown_service_config(root, &rel);
+    if remaining.is_empty() {
+        notes.push("no main inbound remains in any core (add-ons, if any, are untouched)".into());
+    } else {
+        notes.push(format!(
+            "remaining main inbound(s): {}",
+            remaining.join(", ")
+        ));
+    }
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod trojan_reality_tests {
+    use super::*;
+
+    fn spec(core: CoreKind) -> TrojanSpec {
+        TrojanSpec {
+            core,
+            port: 8443,
+            password: "p@ss word".into(),
+            sni: "Example.COM".into(),
+            reality_private_key: "A".repeat(43),
+            reality_public_key: "B".repeat(43),
+            short_id: "0123abcd".into(),
+            listen: "::".into(),
+            server: "203.0.113.7".into(),
+        }
+    }
+
+    #[test]
+    fn xray_inbound_is_trojan_reality_not_tls() {
+        let x = spec(CoreKind::Xray).inbound().unwrap();
+        assert_eq!(x["tag"], json!("trojan-landing"));
+        assert_eq!(x["protocol"], json!("trojan"));
+        assert_eq!(x["port"], json!(8443));
+        assert_eq!(
+            x["settings"]["clients"][0],
+            json!({"password": "p@ss word", "email": "trojan-landing/main"})
+        );
+        let ss = &x["streamSettings"];
+        assert_eq!(ss["network"], json!("tcp"));
+        assert_eq!(ss["security"], json!("reality"));
+        assert!(ss.get("tlsSettings").is_none(), "{ss}");
+        assert_eq!(
+            ss["realitySettings"],
+            json!({
+                "target": "example.com:443",
+                "serverNames": ["example.com"],
+                "privateKey": "A".repeat(43),
+                "shortIds": ["0123abcd"],
+                "minClientVer": "1.8.2"
+            })
+        );
+    }
+
+    #[test]
+    fn singbox_inbound_is_trojan_reality_not_tls() {
+        let sb = spec(CoreKind::SingBox).inbound().unwrap();
+        assert_eq!(sb["type"], json!("trojan"));
+        assert_eq!(sb["tag"], json!("trojan-landing"));
+        assert_eq!(sb["listen_port"], json!(8443));
+        assert_eq!(sb["users"][0]["password"], json!("p@ss word"));
+        assert_eq!(sb["tls"]["enabled"], json!(true));
+        assert_eq!(sb["tls"]["server_name"], json!("example.com"));
+        assert!(sb["tls"].get("certificate_path").is_none());
+        assert_eq!(
+            sb["tls"]["reality"],
+            json!({
+                "enabled": true,
+                "handshake": {"server": "example.com", "server_port": 443},
+                "private_key": "A".repeat(43),
+                "short_id": ["0123abcd"]
+            })
+        );
+    }
+
+    #[test]
+    fn link_matches_bash_trojan_reality_shape() {
+        for core in [CoreKind::Xray, CoreKind::SingBox] {
+            assert_eq!(
+                spec(core).link().unwrap().unwrap(),
+                format!(
+                    "trojan://p%40ss%20word@203.0.113.7:8443?security=reality\
+                     &sni=example.com&fp=chrome&pbk={}&sid=0123abcd&type=tcp#Trojan-Reality",
+                    "B".repeat(43)
+                )
+            );
+        }
+        let mut no_server = spec(CoreKind::Xray);
+        no_server.server = String::new();
+        assert_eq!(no_server.link().unwrap(), None);
+    }
+
+    #[test]
+    fn validation_refuses_bad_reality_material() {
+        let mut bad = spec(CoreKind::Xray);
+        bad.reality_private_key = "short".into();
+        assert!(bad.inbound().is_err());
+        let mut bad = spec(CoreKind::Xray);
+        bad.reality_public_key = String::new();
+        assert!(bad.link().is_err());
+        for sid in ["", "abc", "zzzzzzzz", "0123456789abcdef00"] {
+            let mut bad = spec(CoreKind::SingBox);
+            bad.short_id = sid.into();
+            assert!(bad.inbound().is_err(), "sid {sid:?}");
+        }
+        let bad = spec(CoreKind::Hysteria);
+        assert!(bad.inbound().is_err());
+        let mut bad = spec(CoreKind::Xray);
+        bad.sni = "not a domain".into();
+        assert!(bad.inbound().is_err());
+    }
+
+    #[test]
+    fn apply_preserves_extra_clients_drops_legacy_and_refuses_foreign_tag() {
+        let root = std::env::temp_dir().join(format!("abox-trojan-reality-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_rel = "usr/local/etc/xray/config.json";
+        fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(
+            root.join(cfg_rel),
+            json!({"inbounds": [
+                {"tag": "vless-in", "protocol": "vless", "port": 443},
+                {"tag": "trojan-in", "protocol": "trojan", "port": 9443,
+                 "streamSettings": {"security": "tls"}},
+                {"tag": "trojan-landing", "protocol": "trojan", "port": 8443,
+                 "settings": {"clients": [
+                     {"password": "old-main", "email": "trojan-landing/main"},
+                     {"password": "alice-pw", "email": "trojan-landing/alice"}
+                 ]}}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        apply_trojan(&root, &spec(CoreKind::Xray)).unwrap();
+        let cfg: Value = serde_json::from_str(
+            &crate::safe_open::read_capped_string(
+                root.join(cfg_rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let tags: Vec<&str> = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["tag"].as_str())
+            .collect();
+        assert_eq!(tags, vec!["vless-in", "trojan-landing"], "{cfg}");
+        let clients = &cfg["inbounds"][1]["settings"]["clients"];
+        assert_eq!(clients[0]["password"], json!("p@ss word"));
+        assert_eq!(clients[1]["password"], json!("alice-pw"));
+        let env = crate::safe_open::read_capped_string(
+            root.join("etc/ddr/.env"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        assert!(env.contains("TROJAN_PORT='8443'"), "{env}");
+        let sub = crate::safe_open::read_capped_string(
+            root.join("etc/ddr/subscribe/uri-list.txt"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        assert!(sub.contains("security=reality"), "{sub}");
+        assert!(sub.contains("#Trojan-Reality"), "{sub}");
+        // Foreign inbound squatting on trojan-landing: refuse, no write.
+        fs::write(
+            root.join(cfg_rel),
+            json!({"inbounds": [
+                {"tag": "trojan-landing", "protocol": "vless", "port": 443}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(apply_trojan(&root, &spec(CoreKind::Xray)).is_err());
+        // Remove clears trojan-landing and legacy trojan-in alike.
+        fs::write(
+            root.join(cfg_rel),
+            json!({"inbounds": [
+                {"tag": "trojan-landing", "protocol": "trojan", "port": 8443},
+                {"tag": "trojan-in", "protocol": "trojan", "port": 9443}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        remove_addon(&root, CoreKind::Xray, "trojan").unwrap();
+        let cfg: Value = serde_json::from_str(
+            &crate::safe_open::read_capped_string(
+                root.join(cfg_rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod cross_core_collision_tests {
+    use super::*;
+
+    fn root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("abox-xcore-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(dir.join("etc/sing-box")).unwrap();
+        fs::create_dir_all(dir.join("etc/hysteria")).unwrap();
+        fs::create_dir_all(dir.join("etc/shadowsocks")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cross_core_tcp_udp_and_ss_collisions() {
+        let dir = root("a");
+        fs::write(
+            dir.join("usr/local/etc/xray/config.json"),
+            json!({"inbounds": [
+                {"tag": "vless-in", "protocol": "vless", "port": 25301},
+                {"tag": "ss-in", "protocol": "shadowsocks", "port": 25302}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("etc/hysteria/config.yaml"), "listen: :25303\n").unwrap();
+        // sing-box trojan (TCP) on xray vless port: collide.
+        let trojan = json!({"tag": "trojan-landing", "type": "trojan", "listen_port": 25301});
+        assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &trojan).is_err());
+        // TCP on native hy2 UDP port: allowed.
+        let trojan_udp_port =
+            json!({"tag": "trojan-landing", "type": "trojan", "listen_port": 25303});
+        assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &trojan_udp_port).is_ok());
+        // TUIC (UDP) on native hy2 port: collide.
+        let tuic = json!({"tag": "tuic-in", "type": "tuic", "listen_port": 25303});
+        assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &tuic).is_err());
+        // TUIC (UDP) on xray SS port (tcp+udp): collide.
+        let tuic_ss = json!({"tag": "tuic-in", "type": "tuic", "listen_port": 25302});
+        assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &tuic_ss).is_err());
+        // Free port: allowed. Same-core config is merge_inbound's job.
+        let free = json!({"tag": "trojan-landing", "type": "trojan", "listen_port": 25999});
+        assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &free).is_ok());
+        assert!(check_cross_core_collision(&dir, CoreKind::Xray, &trojan).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

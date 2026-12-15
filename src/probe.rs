@@ -1,0 +1,2186 @@
+//! Leg4 liveness probes, Bash parity:
+//! - DNS: `dns_probe_once` (10-users-dns.sh) plain UDP query, strict
+//!   response validation (id match, QR set, rcode 0, >=1 answer).
+//!   DoT/DoH probes (`dns_dot_probe_once` / `dns_doh_probe_once`)
+//!   speak real TLS through the system `openssl s_client` / `curl`
+//!   (argv, no shell; both already on the live-executor whitelist),
+//!   mirroring Bash's python3-ssl probes: certificate chain AND
+//!   hostname verification are mandatory and fail-closed
+//!   (`-verify_return_error -verify_hostname`, curl's default
+//!   verification), the query is a real example.com A query, and
+//!   the response must pass the same `dns_response_ok`. A missing
+//!   openssl/curl is an error, never a fake pass. The whole
+//!   exchange is bounded by one deadline and a 128 KiB output cap
+//!   (Bash DNS-10 trickle bound); a complete DoT response ends the
+//!   probe immediately because real DoT servers keep the
+//!   connection open after answering.
+//! - SSH: sshd banner probe + port discovery order from the
+//!   fail2ban setup (ss -tlnp sshd ports, else `sshd -T` port,
+//!   else 22).
+//! - SNI: `sni_probe_domain` (11-dns-backup.sh) curl argv +
+//!   metrics validation (pinned resolve, remote_ip must equal the
+//!   validated target, strict decimal timings, appconnect > 0).
+//!   Scoring stays in health.rs (sni_probe_penalty/sni_raw_score).
+//! - Traffic: `core_expected_tls_tcp_targets` +
+//!   `core_tls_smoke_probe` (13-clients.sh): per-inbound TLS target
+//!   enumeration (diagnosed, never silently skipped) and the raw
+//!   TLS 1.2 ClientHello record check (0x16, or 0x15 only for
+//!   REALITY / fatal protocol_version 02 46 on plain TLS).
+
+use serde_json::Value;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+// ---------- DNS ----------
+
+/// Build the Bash probe query: RD set, one A/IN question.
+pub fn dns_query_packet(name: &str, ident: u16) -> io::Result<Vec<u8>> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || !name.is_ascii() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "dns name"));
+    }
+    let mut pkt = Vec::with_capacity(name.len() + 18);
+    pkt.extend_from_slice(&ident.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&[0; 6]);
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "dns label"));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+    Ok(pkt)
+}
+
+/// Bash validation, verbatim: len>=12, id match, QR, rcode 0, an>=1.
+pub fn dns_response_ok(resp: &[u8], ident: u16) -> bool {
+    if resp.len() < 12 {
+        return false;
+    }
+    let rid = u16::from_be_bytes([resp[0], resp[1]]);
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    let an = u16::from_be_bytes([resp[6], resp[7]]);
+    rid == ident && flags & 0x8000 != 0 && flags & 0x000f == 0 && an >= 1
+}
+
+fn random_u16() -> u16 {
+    let mut b = [0u8; 2];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut b).is_ok() {
+            return u16::from_be_bytes(b);
+        }
+    }
+    // Fallback only if urandom is unavailable; id is not a secret.
+    (std::process::id() as u16) ^ 0x5a5a
+}
+
+/// One plain-UDP DNS probe (Bash timeout 1.8s). Stricter than Bash
+/// in one place: the reply must come from the queried server
+/// address (Bash accepted any source with a matching id).
+pub fn dns_probe_once(
+    server: IpAddr,
+    port: u16,
+    name: &str,
+    timeout: Duration,
+) -> io::Result<Duration> {
+    let ident = random_u16();
+    let pkt = dns_query_packet(name, ident)?;
+    let bind: SocketAddr = if server.is_ipv6() {
+        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let sock = UdpSocket::bind(bind)?;
+    sock.set_read_timeout(Some(timeout))?;
+    let target = SocketAddr::new(server, port);
+    let start = Instant::now();
+    sock.send_to(&pkt, target)?;
+    let mut buf = [0u8; 4096];
+    let (n, from) = sock.recv_from(&mut buf)?;
+    let elapsed = start.elapsed();
+    if from != target {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns reply from unexpected source",
+        ));
+    }
+    if !dns_response_ok(&buf[..n], ident) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns query failed validation",
+        ));
+    }
+    Ok(elapsed)
+}
+
+/// Spawn argv (no shell), feed stdin, collect stdout incrementally
+/// until `complete(stdout)` holds, the child exits, the output cap
+/// trips, or the deadline passes. Returns (stdout, elapsed). The
+/// child is killed as soon as the answer is complete: a DoT
+/// server legitimately holds the TLS connection open after
+/// answering, so waiting for EOF would burn the whole deadline
+/// on every successful probe (verified against a local TLS
+/// server). Exit status is NOT the verdict -- openssl s_client
+/// exits 1 on a server's abrupt close even after a complete,
+/// verified response; callers validate the bytes themselves.
+fn run_probe_process(
+    argv: &[String],
+    stdin_data: &[u8],
+    timeout: Duration,
+    complete: &dyn Fn(&[u8]) -> bool,
+) -> io::Result<(Vec<u8>, Duration)> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    const CAP: usize = 128 * 1024;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut child = crate::safe_open::hardened_command(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{} probe needs {} on PATH: {e}", argv[0], argv[0]),
+            )
+        })?;
+    if let Some(mut sin) = child.stdin.take() {
+        let data = stdin_data.to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+            let _ = sin.flush();
+            // Dropping sin closes stdin: s_client/curl see EOF
+            // after the query, exactly like Bash's sendall+read.
+        });
+    }
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut sout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match sout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        if complete(&out) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((out, start.elapsed()));
+        }
+        if out.len() > CAP {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "probe output exceeds cap",
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "probe deadline"));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    // Child exited, but the reader thread may not
+                    // have forwarded the final chunk(s) yet: a
+                    // try_recv drain here races it and intermittently
+                    // returns a truncated reply (the DoH loopback
+                    // flake: missing "\n200" marker). Drain until
+                    // the reader disconnects (pipe EOF), bounded by
+                    // a short grace so a grandchild holding the pipe
+                    // cannot hang the probe.
+                    let grace = Instant::now() + Duration::from_millis(500);
+                    loop {
+                        if complete(&out) || Instant::now() >= grace {
+                            break;
+                        }
+                        match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(chunk) => out.extend_from_slice(&chunk),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    }
+                    return Ok((out, start.elapsed()));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.wait();
+                return Ok((out, start.elapsed()));
+            }
+        }
+    }
+}
+
+/// openssl s_client argv for one DoT query. Verification is
+/// fail-closed: `-verify_return_error` aborts the handshake on
+/// any chain error and `-verify_hostname` pins the certificate to
+/// the DoT authentication name (Bash python ssl
+/// create_default_context + server_hostname). `ca_file` is a
+/// test-only override; production uses the system trust store.
+pub fn dot_openssl_args(
+    server: IpAddr,
+    port: u16,
+    host: &str,
+    ca_file: Option<&str>,
+) -> Vec<String> {
+    let connect = if server.is_ipv6() {
+        format!("[{server}]:{port}")
+    } else {
+        format!("{server}:{port}")
+    };
+    let mut args: Vec<String> = vec![
+        "openssl".into(),
+        "s_client".into(),
+        "-connect".into(),
+        connect,
+        "-servername".into(),
+        host.into(),
+        "-verify_hostname".into(),
+        host.into(),
+        "-verify_return_error".into(),
+        "-quiet".into(),
+    ];
+    if let Some(ca) = ca_file {
+        args.push("-CAfile".into());
+        args.push(ca.into());
+    }
+    args
+}
+
+/// One DoT probe (Bash `dns_dot_probe_once`): TLS to server:853
+/// with SNI/verification name `host`, one length-prefixed query,
+/// response validated by `dns_response_ok`. Elapsed includes the
+/// TLS handshake, as in Bash.
+pub fn dns_dot_probe_once(
+    server: IpAddr,
+    host: &str,
+    name: &str,
+    timeout: Duration,
+) -> io::Result<Duration> {
+    dns_dot_probe_at(server, 853, host, name, timeout, None)
+}
+
+fn dns_dot_probe_at(
+    server: IpAddr,
+    port: u16,
+    host: &str,
+    name: &str,
+    timeout: Duration,
+    ca_file: Option<&str>,
+) -> io::Result<Duration> {
+    if !sni_probe_domain_shape(host) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("DoT hostname {host:?} is not a valid domain"),
+        ));
+    }
+    let ident = random_u16();
+    let query = dns_query_packet(name, ident)?;
+    let mut framed = Vec::with_capacity(query.len() + 2);
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&query);
+    let args = dot_openssl_args(server, port, host, ca_file);
+    let (out, elapsed) = run_probe_process(&args, &framed, timeout, &|buf: &[u8]| {
+        buf.len() >= 2 && buf.len() >= 2 + u16::from_be_bytes([buf[0], buf[1]]) as usize
+    })?;
+    if out.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoT probe: no response (TLS verification or connect failed)",
+        ));
+    }
+    let rlen = u16::from_be_bytes([out[0], out[1]]) as usize;
+    if rlen < 12 || out.len() < 2 + rlen {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoT probe: truncated response",
+        ));
+    }
+    if !dns_response_ok(&out[2..2 + rlen], ident) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoT response failed validation",
+        ));
+    }
+    Ok(elapsed)
+}
+
+/// curl argv for one DoH query (Bash `dns_doh_probe_once`):
+/// POST application/dns-message to https://host/dns-query pinned
+/// to `server` via --resolve, no proxy, certificate verification
+/// on (curl default). The trailing write-out marker carries the
+/// HTTP status after the binary body so a non-200 is refused
+/// exactly as Bash refuses it. `ca_file` is test-only.
+pub fn doh_curl_args(
+    server: IpAddr,
+    port: u16,
+    host: &str,
+    timeout: Duration,
+    ca_file: Option<&str>,
+) -> Vec<String> {
+    let resolve = if server.is_ipv6() {
+        format!("{host}:{port}:[{server}]")
+    } else {
+        format!("{host}:{port}:{server}")
+    };
+    let total_s = timeout.as_secs().max(1);
+    let connect_s = total_s.min(4);
+    let mut args: Vec<String> = vec![
+        "curl".into(),
+        "--noproxy".into(),
+        "*".into(),
+        "-sS".into(),
+        "--connect-timeout".into(),
+        connect_s.to_string(),
+        "--max-time".into(),
+        total_s.to_string(),
+        "--resolve".into(),
+        resolve,
+        "-H".into(),
+        "Content-Type: application/dns-message".into(),
+        "-H".into(),
+        "Accept: application/dns-message".into(),
+        "--data-binary".into(),
+        "@-".into(),
+        // A DNS message is at most 65535 bytes; cap the body at
+        // the source as well as in run_probe_process.
+        "--max-filesize".into(),
+        "65536".into(),
+        "-w".into(),
+        "\n%{http_code}".into(),
+    ];
+    if let Some(ca) = ca_file {
+        args.push("--cacert".into());
+        args.push(ca.into());
+    }
+    let url = if port == 443 {
+        format!("https://{host}/dns-query")
+    } else {
+        format!("https://{host}:{port}/dns-query")
+    };
+    args.push(url);
+    args
+}
+
+/// One DoH probe (Bash `dns_doh_probe_once`): HTTPS POST to
+/// server:443 with SNI/verification name `host`; HTTP 200 plus a
+/// `dns_response_ok` body is the only pass. Elapsed includes the
+/// TLS handshake, as in Bash.
+pub fn dns_doh_probe_once(
+    server: IpAddr,
+    host: &str,
+    name: &str,
+    timeout: Duration,
+) -> io::Result<Duration> {
+    dns_doh_probe_at(server, 443, host, name, timeout, None)
+}
+
+fn dns_doh_probe_at(
+    server: IpAddr,
+    port: u16,
+    host: &str,
+    name: &str,
+    timeout: Duration,
+    ca_file: Option<&str>,
+) -> io::Result<Duration> {
+    if !sni_probe_domain_shape(host) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("DoH hostname {host:?} is not a valid domain"),
+        ));
+    }
+    let ident = random_u16();
+    let query = dns_query_packet(name, ident)?;
+    let args = doh_curl_args(server, port, host, timeout, ca_file);
+    let (out, elapsed) = run_probe_process(&args, &query, timeout, &|_| false)?;
+    // Strip the "\nNNN" status marker curl appends after the body.
+    if out.len() < 4 || out[out.len() - 4] != b'\n' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoH probe: no response (TLS verification or connect failed)",
+        ));
+    }
+    let code = std::str::from_utf8(&out[out.len() - 3..])
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    if code != Some(200) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("DoH probe: HTTP status {code:?}, want 200"),
+        ));
+    }
+    let body = &out[..out.len() - 4];
+    if body.len() > 65535 || !dns_response_ok(body, ident) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DoH response failed validation",
+        ));
+    }
+    Ok(elapsed)
+}
+
+/// At-least-2/3 availability gate (dns_measure_v6_pair / prefer rounds):
+/// returns (successes, median_ms of successes) and pass means at least 2.
+pub fn dns_rounds_verdict(samples_ms: &[Option<f64>]) -> (usize, Option<f64>, bool) {
+    let mut ok: Vec<f64> = samples_ms.iter().flatten().copied().collect();
+    let successes = ok.len();
+    let median = if ok.is_empty() {
+        None
+    } else {
+        ok.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = ok.len() / 2;
+        Some(if ok.len() % 2 == 1 {
+            ok[mid]
+        } else {
+            (ok[mid - 1] + ok[mid]) / 2.0
+        })
+    };
+    (successes, median, successes >= 2)
+}
+
+// ---------- SSH ----------
+
+/// Ports from `ss -tlnp` output lines owned by sshd (fail2ban
+/// discovery step 1). Sorted, deduped.
+pub fn ssh_ports_from_ss(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for line in text.lines() {
+        if !line.contains("sshd") {
+            continue;
+        }
+        // Local Address:Port is field 4 (0-indexed 3) in ss -tlnp.
+        let Some(local) = line.split_whitespace().nth(3) else {
+            continue;
+        };
+        if let Some((_, p)) = local.rsplit_once(':') {
+            if let Ok(p) = p.parse::<u16>() {
+                if p > 0 && !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+
+/// Ports from `sshd -T` output (`port N` lines, step 2).
+pub fn ssh_ports_from_sshd_t(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("port") {
+            if let Some(p) = it.next().and_then(|v| v.parse::<u16>().ok()) {
+                if p > 0 && !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+
+/// Bash order: ss sshd ports, else sshd -T, else [22].
+pub fn ssh_ports_discover(ss_text: &str, sshd_t_text: &str) -> Vec<u16> {
+    let p = ssh_ports_from_ss(ss_text);
+    if !p.is_empty() {
+        return p;
+    }
+    let p = ssh_ports_from_sshd_t(sshd_t_text);
+    if !p.is_empty() {
+        return p;
+    }
+    vec![22]
+}
+
+/// SSH banner liveness: connect, read one line (<=255 bytes per
+/// RFC 4253), require the `SSH-` identification prefix.
+pub fn ssh_banner_probe(addr: SocketAddr, timeout: Duration) -> io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while buf.len() < 255 {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh banner"));
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+    if line.starts_with("SSH-") {
+        Ok(line)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not an SSH banner: {line:?}"),
+        ))
+    }
+}
+
+// ---------- SNI (curl leg) ----------
+
+/// Bash domain gate for sni_probe_domain.
+pub fn sni_probe_domain_shape(domain: &str) -> bool {
+    if domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2 || tld.len() > 63 || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    })
+}
+
+/// Bash `sni_resolve_public_ip` multi-answer screening: dedupe
+/// the resolver's answers (first-seen order), then EVERY answer
+/// must be public -- one private/loopback/reserved answer in the
+/// set refuses the whole domain, because pinning curl to the
+/// public one would validate a different endpoint than a client
+/// resolving the name might reach. The chosen target is the
+/// first answer. Empty answer set refuses too. `is_public` is
+/// the caller's Bash `valid_public_ip` (health.rs); it is a
+/// predicate here so this file stays standalone-mountable.
+pub fn sni_choose_public_ip(
+    answers: &[IpAddr],
+    is_public: &dyn Fn(IpAddr) -> bool,
+) -> Option<IpAddr> {
+    let mut deduped: Vec<IpAddr> = Vec::new();
+    for ip in answers {
+        if !deduped.contains(ip) {
+            deduped.push(*ip);
+        }
+    }
+    if deduped.is_empty() || !deduped.iter().all(|ip| is_public(*ip)) {
+        return None;
+    }
+    deduped.first().copied()
+}
+
+/// curl argv exactly as Bash builds it (pinned --resolve to the
+/// already-validated public IP, no proxy, HEAD, metrics TSV).
+pub fn sni_curl_args(
+    domain: &str,
+    target_ip: IpAddr,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+) -> Vec<String> {
+    let resolve = if target_ip.is_ipv6() {
+        format!("{domain}:443:[{target_ip}]")
+    } else {
+        format!("{domain}:443:{target_ip}")
+    };
+    let mut args: Vec<String> = vec![
+        "curl".into(),
+        "--noproxy".into(),
+        "*".into(),
+        "--resolve".into(),
+        resolve,
+        "-sSI".into(),
+    ];
+    if tls13 {
+        args.push("--tlsv1.3".into());
+    }
+    if http2 {
+        args.push("--http2".into());
+    }
+    args.extend([
+        "--connect-timeout".into(),
+        timeout_s.to_string(),
+        "--max-time".into(),
+        (timeout_s + 4).to_string(),
+        "-o".into(),
+        "/dev/null".into(),
+        "-w".into(),
+        "%{http_code}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t%{http_version}\t%{remote_ip}".into(),
+        format!("https://{domain}/"),
+    ]);
+    args
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SniMetrics {
+    pub http_code: u32,
+    pub app_s: f64,
+    pub start_s: f64,
+    pub total_s: f64,
+    pub http_version: String,
+    pub remote_ip: IpAddr,
+}
+
+fn strict_decimal(s: &str) -> Option<f64> {
+    // Bash R3-08: ^[0-9]+(\.[0-9]+)?$ — "0.030.1" must not parse.
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(f) = frac {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    s.parse().ok()
+}
+
+/// Parse + validate one curl metrics line; None = probe produced
+/// no usable evidence (Bash returns silently, candidate skipped).
+pub fn parse_sni_metrics(line: &str, target_ip: IpAddr) -> Option<SniMetrics> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    if f.len() != 7 {
+        return None;
+    }
+    let remote_ip: IpAddr = f[6].parse().ok()?;
+    if remote_ip != target_ip {
+        return None;
+    }
+    let app_s = strict_decimal(f[2])?;
+    let start_s = strict_decimal(f[3])?;
+    let total_s = strict_decimal(f[4])?;
+    if app_s <= 0.0 {
+        return None;
+    }
+    Some(SniMetrics {
+        http_code: f[0].parse().ok()?,
+        app_s,
+        start_s,
+        total_s,
+        http_version: f[5].to_string(),
+        remote_ip,
+    })
+}
+
+/// Resolve `domain` once and screen every answer (Bash
+/// `sni_resolve_public_ip`): any non-public answer refuses the
+/// domain. `is_public` is health::valid_public_ip at the caller.
+pub fn sni_resolve_public_ip(domain: &str, is_public: &dyn Fn(IpAddr) -> bool) -> Option<IpAddr> {
+    use std::net::ToSocketAddrs;
+    if !sni_probe_domain_shape(domain) {
+        return None;
+    }
+    // Bash wraps getent in `timeout 5`: a hanging resolver must
+    // not stall the whole probe batch. The resolver thread is
+    // detached on timeout (std has no cancellable DNS).
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<IpAddr>>();
+    let host = format!("{domain}:443");
+    std::thread::spawn(move || {
+        let answers: Vec<IpAddr> = host
+            .to_socket_addrs()
+            .map(|it| it.map(|a| a.ip()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(answers);
+    });
+    let answers = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    sni_choose_public_ip(&answers, is_public)
+}
+
+/// Bash feature probe: `--tlsv1.3` / `--http2` are only passed
+/// when this curl build advertises them (`curl --help all`), so
+/// an old curl degrades to a plain probe instead of failing
+/// every candidate on an unknown option.
+pub fn sni_curl_features() -> (bool, bool) {
+    let args: Vec<String> = vec!["curl".into(), "--help".into(), "all".into()];
+    match run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
+        Ok((out, _)) => {
+            let text = String::from_utf8_lossy(&out);
+            (text.contains("--tlsv1.3"), text.contains("--http2"))
+        }
+        Err(_) => (false, false),
+    }
+}
+
+/// Stage-1 real probe of one candidate (Bash `sni_probe_domain`):
+/// resolve + all-public screen, then curl pinned to the chosen
+/// IP. `pinned_ip` skips DNS (operator-supplied, still screened
+/// public by the caller predicate). None = no usable evidence,
+/// candidate skipped exactly like Bash's silent return.
+pub fn sni_stage1_probe(
+    domain: &str,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+    pinned_ip: Option<IpAddr>,
+    is_public: &dyn Fn(IpAddr) -> bool,
+) -> Option<(IpAddr, SniMetrics)> {
+    let target = match pinned_ip {
+        Some(ip) if is_public(ip) => ip,
+        Some(_) => return None,
+        None => sni_resolve_public_ip(domain, is_public)?,
+    };
+    let args = sni_curl_args(domain, target, timeout_s, tls13, http2);
+    // curl's own --max-time is timeout+4; the process deadline
+    // adds slack for startup so a hung curl cannot stall a batch.
+    let (out, _) =
+        run_probe_process(&args, b"", Duration::from_secs(timeout_s + 8), &|_| false).ok()?;
+    let line = String::from_utf8_lossy(&out).into_owned();
+    let metrics = parse_sni_metrics(line.trim(), target)?;
+    Some((target, metrics))
+}
+
+/// Stage-2 openssl verdict (Bash `sni_openssl_check`).
+/// `tls13`/`san` None = unknown (openssl unavailable): Bash
+/// prints the literal `unknown`, which health.rs tiers as U
+/// (unverified), never as a pass or a hard failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniStage2 {
+    pub tls13: Option<bool>,
+    pub alpn: String,
+    pub san: Option<bool>,
+}
+
+impl SniStage2 {
+    pub fn unknown() -> SniStage2 {
+        SniStage2 {
+            tls13: None,
+            alpn: "unknown".into(),
+            san: None,
+        }
+    }
+    pub fn failed() -> SniStage2 {
+        SniStage2 {
+            tls13: Some(false),
+            alpn: "none".into(),
+            san: Some(false),
+        }
+    }
+}
+
+/// Bash `sni_san_matches_domain`: exact SAN match, or a wildcard
+/// covering exactly one label. Names are compared as values,
+/// never assembled into a regex from domain text.
+pub fn sni_san_matches_domain(domain: &str, san_ext_text: &str) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    if !sni_probe_domain_shape(&domain) {
+        return false;
+    }
+    // Extract DNS:<name> tokens the way Bash's awk does.
+    let mut rest = san_ext_text;
+    while let Some(pos) = rest.find("DNS:") {
+        let tail = &rest[pos + 4..];
+        let end = tail
+            .find(|c: char| c == ',' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let name = tail[..end].to_ascii_lowercase();
+        if name == domain {
+            return true;
+        }
+        if let Some(suffix) = name.strip_prefix("*.") {
+            if let Some((_, parent)) = domain.split_once('.') {
+                if parent == suffix {
+                    return true;
+                }
+            }
+        }
+        rest = &tail[end..];
+    }
+    false
+}
+
+/// Parse `openssl s_client -showcerts` output: (tls13, alpn,
+/// first certificate PEM). ALPN defaults to "none" (Bash).
+pub fn parse_sni_openssl_output(out: &str) -> (bool, String, Option<String>) {
+    let lower = out.to_ascii_lowercase();
+    let tls13 = lower.contains("protocol  : tlsv1.3")
+        || lower.contains("protocol: tlsv1.3")
+        || lower.contains("protocol version: tlsv1.3")
+        || lower.contains("new, tlsv1.3");
+    let mut alpn = "none".to_string();
+    for line in out.lines() {
+        if let Some((_, v)) = line.split_once("ALPN protocol") {
+            let v = v.trim().trim_start_matches(':').trim();
+            if !v.is_empty() {
+                alpn = v.to_string();
+            }
+            break;
+        }
+    }
+    let cert = (|| {
+        let start = out.find("-----BEGIN CERTIFICATE-----")?;
+        let tail = &out[start..];
+        let end = tail.find("-----END CERTIFICATE-----")? + "-----END CERTIFICATE-----".len();
+        Some(tail[..end].to_string())
+    })();
+    (tls13, alpn, cert)
+}
+
+/// Stage-2 real check: openssl s_client pinned to the stage-1
+/// IP with SNI `domain`, ALPN h2/http1.1, TLS1.3 requested;
+/// SAN read from the leaf certificate via `openssl x509`.
+/// Missing openssl = unknown triple (Bash), any other failure
+/// = failed triple, never a fabricated pass.
+pub fn sni_openssl_check(domain: &str, target_ip: IpAddr, timeout_s: u64) -> SniStage2 {
+    let connect = if target_ip.is_ipv6() {
+        format!("[{target_ip}]:443")
+    } else {
+        format!("{target_ip}:443")
+    };
+    let args: Vec<String> = vec![
+        "openssl".into(),
+        "s_client".into(),
+        "-connect".into(),
+        connect,
+        "-servername".into(),
+        domain.into(),
+        "-alpn".into(),
+        "h2,http/1.1".into(),
+        "-tls1_3".into(),
+        "-showcerts".into(),
+    ];
+    let out = match run_probe_process(&args, b"", Duration::from_secs(timeout_s.max(1)), &|_| {
+        false
+    }) {
+        Ok((out, _)) => String::from_utf8_lossy(&out).replace('\0', ""),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return SniStage2::unknown(),
+        Err(_) => return SniStage2::failed(),
+    };
+    if out.is_empty() {
+        return SniStage2::failed();
+    }
+    let (tls13, alpn, cert) = parse_sni_openssl_output(&out);
+    let san = match cert {
+        Some(pem) => {
+            let xargs: Vec<String> = vec![
+                "openssl".into(),
+                "x509".into(),
+                "-noout".into(),
+                "-ext".into(),
+                "subjectAltName".into(),
+            ];
+            match run_probe_process(
+                &xargs,
+                format!("{pem}\n").as_bytes(),
+                Duration::from_secs(5),
+                &|_| false,
+            ) {
+                Ok((san_out, _)) => {
+                    sni_san_matches_domain(domain, &String::from_utf8_lossy(&san_out))
+                }
+                Err(_) => false,
+            }
+        }
+        None => false,
+    };
+    SniStage2 {
+        tls13: Some(tls13),
+        alpn,
+        san: Some(san),
+    }
+}
+
+/// Parse an ipinfo.io JSON body into (asn, country, org);
+/// missing fields read "unknown" (Bash `asn_lookup_ip`).
+pub fn parse_ipinfo_json(body: &str) -> (String, String, String) {
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if matches!(c, '\t' | '\n' | '\r') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let org_raw = v.get("org").and_then(|x| x.as_str()).unwrap_or("");
+    let org = {
+        let c = clean(org_raw);
+        if c.is_empty() {
+            "unknown".to_string()
+        } else {
+            c
+        }
+    };
+    let asn = org
+        .split_whitespace()
+        .next()
+        .filter(|w| {
+            w.len() > 2 && w.starts_with("AS") && w[2..].bytes().all(|b| b.is_ascii_digit())
+        })
+        .unwrap_or("unknown")
+        .to_string();
+    let country = {
+        let c = clean(v.get("country").and_then(|x| x.as_str()).unwrap_or(""));
+        if c.is_empty() {
+            "unknown".to_string()
+        } else {
+            c
+        }
+    };
+    (asn, country, org)
+}
+
+const SNI_TRACKING_LABELS: &[&str] = &[
+    "doubleclick",
+    "googlesyndication",
+    "googleadservices",
+    "facebook",
+    "tiktok",
+    "tracking",
+    "track",
+    "ads",
+    "analytics",
+    "telemetry",
+];
+
+fn sni_normalize_one(line: &str) -> Option<String> {
+    let mut s = line.trim().to_ascii_lowercase();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+        }
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some(host) = s.strip_suffix(":443") {
+        s = host.to_string();
+    }
+    s.retain(|c| !c.is_whitespace());
+    if !sni_probe_domain_shape(&s) {
+        return None;
+    }
+    // Bash tracking filter: (^|\.)(label)\. anywhere in the host.
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels[..labels.len() - 1]
+        .iter()
+        .any(|l| SNI_TRACKING_LABELS.contains(l))
+    {
+        return None;
+    }
+    Some(s)
+}
+
+const SNI_STRONG_APEX_BASES: &[&str] = &[
+    "github",
+    "cloudflare",
+    "microsoft",
+    "google",
+    "apache",
+    "mozilla",
+    "docker",
+    "kubernetes",
+    "linuxfoundation",
+    "cncf",
+    "python",
+    "rust-lang",
+    "golang",
+    "go",
+    "oracle",
+    "ibm",
+    "redhat",
+    "ubuntu",
+    "debian",
+    "nginx",
+    "postgresql",
+    "mongodb",
+    "elastic",
+    "hashicorp",
+    "terraform",
+    "confluent",
+    "fastly",
+    "akamai",
+    "digitalocean",
+    "linode",
+    "vultr",
+    "hetzner",
+    "ovhcloud",
+    "scaleway",
+    "openai",
+    "anthropic",
+    "huggingface",
+    "pytorch",
+    "tensorflow",
+    "ietf",
+    "w3",
+    "rfc-editor",
+    "openssl",
+    "curl",
+    "gnu",
+    "kernel",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "eclipse",
+    "jetbrains",
+    "npmjs",
+    "nodejs",
+    "typescriptlang",
+    "redis",
+    "sqlite",
+    "mysql",
+    "wikimedia",
+    "wikipedia",
+    "archive",
+    "stackoverflow",
+    "stackexchange",
+    "nasa",
+    "nist",
+    "cisa",
+    "stanford",
+    "mit",
+    "berkeley",
+    "cambridge",
+    "ox",
+    "ethz",
+    "epfl",
+    "unimelb",
+    "sydney",
+    "unsw",
+    "monash",
+    "auckland",
+    "cloudfront",
+    "amazonaws",
+];
+const SNI_VARIANT_PREFIXES: &[&str] = &[
+    "www",
+    "docs",
+    "doc",
+    "developer",
+    "developers",
+    "api",
+    "status",
+    "support",
+    "blog",
+    "cdn",
+    "static",
+    "assets",
+    "download",
+    "downloads",
+    "registry",
+    "repo",
+    "packages",
+    "pkg",
+    "files",
+    "raw",
+    "resources",
+    "community",
+    "help",
+    "learn",
+    "training",
+    "security",
+];
+
+/// Bash `write_sni_candidate_library`: normalize the seed, add
+/// conservative subdomain variants for strong apexes, filter
+/// tracking hosts, dedupe (first-seen order), cap at `cap`
+/// (0 = no cap beyond the caller's hard ceiling handling).
+pub fn sni_candidate_library<'a>(seed: impl Iterator<Item = &'a str>, cap: usize) -> Vec<String> {
+    let base: Vec<String> = seed.filter_map(sni_normalize_one).collect();
+    let mut apexes: Vec<String> = Vec::new();
+    for host in &base {
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() >= 2 {
+            let (b, tld) = (labels[labels.len() - 2], labels[labels.len() - 1]);
+            if SNI_STRONG_APEX_BASES.contains(&b) {
+                let apex = format!("{b}.{tld}");
+                if !apexes.contains(&apex) {
+                    apexes.push(apex);
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |host: String, out: &mut Vec<String>| {
+        if seen.insert(host.clone()) {
+            out.push(host);
+        }
+    };
+    for host in base {
+        push(host, &mut out);
+    }
+    for apex in &apexes {
+        for p in SNI_VARIANT_PREFIXES {
+            if let Some(h) = sni_normalize_one(&format!("{p}.{apex}")) {
+                push(h, &mut out);
+            }
+        }
+        push(apex.clone(), &mut out);
+    }
+    if cap > 0 && out.len() > cap {
+        out.truncate(cap);
+    }
+    out
+}
+
+// ---------- Traffic: TLS smoke ----------
+
+/// The exact 50-byte TLS 1.2 ClientHello Bash sends.
+pub const TLS_CLIENT_HELLO: [u8; 50] = [
+    0x16, 0x03, 0x01, 0x00, 0x2d, 0x01, 0x00, 0x00, 0x29, 0x03, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+    0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x02, 0x00, 0x2f,
+    0x01, 0x00,
+];
+
+/// Record verdict, Bash verbatim: full header+payload present,
+/// major 0x03, len 1..=16384, type 0x16 always, 0x15 only for
+/// REALITY or payload exactly 02 46 (fatal protocol_version).
+pub fn tls_record_ok(header: &[u8], payload: &[u8], reality: bool) -> bool {
+    if header.len() != 5 || header[1] != 0x03 {
+        return false;
+    }
+    let rlen = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if !(1..=16384).contains(&rlen) || payload.len() != rlen {
+        return false;
+    }
+    match header[0] {
+        0x16 => true,
+        0x15 => reality || payload == [0x02, 0x46],
+        _ => false,
+    }
+}
+
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "tls smoke"));
+        }
+        stream.set_read_timeout(Some(deadline - now))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "tls record truncated",
+                ))
+            }
+            Ok(n) => filled += n,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// One TLS smoke probe (Bash timeout 5s for the whole exchange).
+pub fn tls_smoke_probe(addr: SocketAddr, reality: bool, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&TLS_CLIENT_HELLO)?;
+    let mut header = [0u8; 5];
+    read_exact_deadline(&mut stream, &mut header, deadline)?;
+    if header[1] != 0x03 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls major"));
+    }
+    let rlen = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if !(1..=16384).contains(&rlen) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls len"));
+    }
+    let mut payload = vec![0u8; rlen];
+    read_exact_deadline(&mut stream, &mut payload, deadline)?;
+    if tls_record_ok(&header, &payload, reality) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls record rejected",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsTarget {
+    pub host: IpAddr,
+    pub port: u16,
+    pub reality: bool,
+}
+
+fn dial_host(listen: Option<&str>, default_loopback: bool) -> Result<Option<IpAddr>, String> {
+    // Ok(None) = unix/abstract listener, not a TCP target.
+    match listen {
+        None | Some("") if default_loopback => Ok(Some(IpAddr::from([127, 0, 0, 1]))),
+        None => Ok(Some(IpAddr::from([127, 0, 0, 1]))), // xray default 0.0.0.0
+        Some(s) if s.contains('/') || s.starts_with('@') => Ok(None),
+        Some("0.0.0.0") => Ok(Some(IpAddr::from([127, 0, 0, 1]))),
+        Some("::") => Ok(Some(IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]))),
+        Some(s) => {
+            let bare = s.trim_start_matches('[').trim_end_matches(']');
+            bare.parse::<IpAddr>()
+                .map(Some)
+                .map_err(|_| format!("hostname listen {s} is not a dialable address"))
+        }
+    }
+}
+
+fn xray_ports(raw: Option<&Value>) -> Result<Vec<u16>, String> {
+    let bad = || {
+        format!(
+            "non-scalar TLS port {}",
+            raw.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+        )
+    };
+    let ports: Vec<u16> = match raw {
+        Some(Value::Number(n)) => vec![n
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(bad)?],
+        Some(Value::String(s)) => {
+            let mut out = Vec::new();
+            for part in s.split(',') {
+                if let Some((lo, hi)) = part.split_once('-') {
+                    let lo: u32 = lo.parse().map_err(|_| bad())?;
+                    let hi: u32 = hi.parse().map_err(|_| bad())?;
+                    if !(1..=65535).contains(&lo) || !(1..=65535).contains(&hi) || lo > hi {
+                        return Err(bad());
+                    }
+                    out.push(lo as u16);
+                } else {
+                    let p: u32 = part.parse().map_err(|_| bad())?;
+                    if !(1..=65535).contains(&p) {
+                        return Err(bad());
+                    }
+                    out.push(p as u16);
+                }
+            }
+            out
+        }
+        _ => return Err(bad()),
+    };
+    if ports.is_empty() || ports.contains(&0) {
+        return Err(bad());
+    }
+    Ok(ports)
+}
+
+/// Enumerate TLS TCP targets (Bash core_expected_tls_tcp_targets).
+/// Err = diagnosed selected-but-unusable target / bad shape;
+/// Ok(empty) = legitimately nothing to probe. Other cores: empty.
+pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, String> {
+    if core != "xray" && core != "singbox" {
+        return Ok(Vec::new());
+    }
+    if !cfg.is_object() {
+        return Err("config is not one JSON object".into());
+    }
+    let inbounds = match cfg.get("inbounds") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("inbounds is not null-or-array".into()),
+    };
+    let mut out: Vec<TlsTarget> = Vec::new();
+    let mut push = |t: TlsTarget| {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    if core == "xray" {
+        let api_tag = cfg
+            .get("api")
+            .and_then(|a| a.get("tag"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("__no_api__");
+        for ib in inbounds {
+            if ib.get("tag").and_then(|t| t.as_str()) == Some(api_tag) {
+                continue;
+            }
+            let ss = ib.get("streamSettings");
+            let security = ss.and_then(|s| s.get("security")).and_then(|v| v.as_str());
+            if security != Some("tls") && security != Some("reality") {
+                continue;
+            }
+            let net = ss
+                .and_then(|s| s.get("method"))
+                .and_then(|v| v.as_str())
+                .filter(|m| !m.is_empty())
+                .or_else(|| ss.and_then(|s| s.get("network")).and_then(|v| v.as_str()))
+                .unwrap_or("tcp");
+            let listen = ib.get("listen");
+            if matches!(listen, Some(v) if !v.is_string()) {
+                return Err("non-string listen on a TLS inbound".into());
+            }
+            let host = dial_host(listen.and_then(|v| v.as_str()), false)?;
+            let Some(host) = host else { continue };
+            match net {
+                "tcp" | "raw" | "ws" | "websocket" | "grpc" | "http" | "h2" | "httpupgrade"
+                | "xhttp" | "splithttp" => {}
+                "kcp" | "mkcp" | "quic" => continue,
+                other => return Err(format!("unclassified TLS transport {other}")),
+            }
+            for port in xray_ports(ib.get("port"))? {
+                push(TlsTarget {
+                    host,
+                    port,
+                    reality: security == Some("reality"),
+                });
+            }
+        }
+    } else {
+        for ib in inbounds {
+            let tls = ib.get("tls");
+            if tls.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            let ty = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(ty, "tuic" | "hysteria2" | "hysteria") {
+                continue;
+            }
+            if ib.get("network").and_then(|v| v.as_str()) == Some("udp") {
+                continue;
+            }
+            let listen = ib.get("listen");
+            if matches!(listen, Some(v) if !v.is_null() && !v.is_string()) {
+                return Err("non-string listen on a TLS inbound".into());
+            }
+            let host = dial_host(listen.and_then(|v| v.as_str()), true)?;
+            let Some(host) = host else { continue };
+            let port = ib
+                .get("listen_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "non-scalar TLS port {}",
+                        ib.get("listen_port")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".into())
+                    )
+                })?;
+            push(TlsTarget {
+                host,
+                port,
+                reality: tls
+                    .and_then(|t| t.get("reality"))
+                    .and_then(|r| r.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Probe every enumerated target; first failure fails the gate
+/// (Bash core_tls_smoke_probe). Empty target list passes.
+pub fn tls_smoke_all(core: &str, cfg: &Value, timeout: Duration) -> io::Result<Vec<TlsTarget>> {
+    let targets = expected_tls_targets(core, cfg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    for t in &targets {
+        tls_smoke_probe(SocketAddr::new(t.host, t.port), t.reality, timeout).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "{core} TLS smoke {}:{} reality={}: {e}",
+                    t.host, t.port, t.reality
+                ),
+            )
+        })?;
+    }
+    Ok(targets)
+}
+
+// ---------- Reality end-to-end verification (Bash FAIL-1) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealityClass {
+    Verified,
+    HandshakeFailed,
+    Network,
+    ProbeUnavailable,
+}
+
+/// Bash reality_probe_classify: an HTTP response through the proxy
+/// proves the handshake; the core's verification-failure log lines
+/// prove the dest unverifiable; anything else is network.
+pub fn reality_probe_classify(log: &str, http_code: &str) -> RealityClass {
+    let code = http_code.trim();
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) && code != "000" {
+        return RealityClass::Verified;
+    }
+    let l = log.to_ascii_lowercase();
+    if l.contains("reality verification failed")
+        || l.contains("received real certificate")
+        || l.contains("invalid sni")
+        || (l.contains("reality")
+            && (l.contains("handshake failed")
+                || l.contains("verification failed")
+                || l.contains("handshake invalid")
+                || l.contains("verification invalid")))
+    {
+        return RealityClass::HandshakeFailed;
+    }
+    RealityClass::Network
+}
+
+/// Temporary probe client config (Bash reality_e2e_probe jq shapes):
+/// loopback SOCKS/mixed inbound -> Reality outbound to 127.0.0.1:port.
+#[allow(clippy::too_many_arguments)]
+pub fn reality_probe_client_config(
+    core: &str,
+    transport: &str,
+    inbound_port: u16,
+    socks_port: u16,
+    sni: &str,
+    public_key: &str,
+    short_id: &str,
+    uuid: &str,
+) -> io::Result<String> {
+    let cfg = match core {
+        "xray" => {
+            let mut user = serde_json::json!({"id": uuid, "encryption": "none"});
+            if transport == "tcp" {
+                user["flow"] = serde_json::json!("xtls-rprx-vision");
+            }
+            let mut ss = serde_json::json!({
+                "network": transport, "security": "reality",
+                "realitySettings": {"serverName": sni, "fingerprint": "chrome",
+                    "publicKey": public_key, "shortId": short_id, "spiderX": "/"}
+            });
+            if transport == "xhttp" {
+                ss["xhttpSettings"] = serde_json::json!({"mode": "auto", "path": "/xhttp"});
+            }
+            serde_json::json!({
+                "log": {"loglevel": "warning"},
+                "inbounds": [{"tag": "probe-in", "listen": "127.0.0.1", "port": socks_port,
+                    "protocol": "socks", "settings": {"udp": false}}],
+                "outbounds": [{"tag": "probe-out", "protocol": "vless",
+                    "settings": {"vnext": [{"address": "127.0.0.1", "port": inbound_port,
+                        "users": [user]}]},
+                    "streamSettings": ss}]
+            })
+        }
+        "sing-box" => serde_json::json!({
+            "log": {"level": "warn", "timestamp": true},
+            "inbounds": [{"tag": "probe-in", "type": "mixed", "listen": "127.0.0.1",
+                "listen_port": socks_port}],
+            "outbounds": [{"tag": "probe-out", "type": "vless", "server": "127.0.0.1",
+                "server_port": inbound_port, "uuid": uuid, "flow": "xtls-rprx-vision",
+                "tls": {"enabled": true, "server_name": sni,
+                    "utls": {"enabled": true, "fingerprint": "chrome"},
+                    "reality": {"enabled": true, "public_key": public_key,
+                        "short_id": short_id}}}]
+        }),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reality probe: unknown core {other}"),
+            ))
+        }
+    };
+    serde_json::to_string(&cfg).map_err(io::Error::other)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealityVerifyOutcome {
+    Verified {
+        sni: String,
+        tried: Vec<String>,
+    },
+    HandshakeFailed {
+        sni: String,
+        tried: Vec<String>,
+        explicit: bool,
+    },
+    Unverified {
+        sni: String,
+        class: RealityClass,
+    },
+}
+
+/// Verify loop (Bash reality_verify_deploy): at most 3 candidates;
+/// handshake failure on an auto SNI swaps in the next candidate via
+/// `apply` (rewrite+restart) and re-verifies; an explicit SNI is
+/// never swapped; network/probe failures are unverified, never
+/// blamed on the SNI and never swapped.
+pub fn reality_verify_loop(
+    initial_sni: &str,
+    explicit: bool,
+    mut probe: impl FnMut(&str) -> RealityClass,
+    mut next_candidate: impl FnMut(&[String]) -> Option<String>,
+    mut apply: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<(RealityVerifyOutcome, Vec<String>)> {
+    let mut notes = Vec::new();
+    let mut tried: Vec<String> = Vec::new();
+    let mut sni = initial_sni.to_string();
+    loop {
+        tried.push(sni.clone());
+        match probe(&sni) {
+            RealityClass::Verified => {
+                notes.push(format!(
+                    "reality e2e verified (SNI {sni}, real handshake succeeded)"
+                ));
+                return Ok((RealityVerifyOutcome::Verified { sni, tried }, notes));
+            }
+            class @ (RealityClass::Network | RealityClass::ProbeUnavailable) => {
+                notes.push(format!(
+                    "reality UNVERIFIED: SNI {sni} could not be judged (not auto-replaced); deployment is not a full success"
+                ));
+                return Ok((RealityVerifyOutcome::Unverified { sni, class }, notes));
+            }
+            RealityClass::HandshakeFailed => {
+                if explicit {
+                    notes.push(format!(
+                        "reality NOT ready: specified SNI {sni} failed handshake verification; not auto-replaced"
+                    ));
+                    return Ok((
+                        RealityVerifyOutcome::HandshakeFailed {
+                            sni,
+                            tried,
+                            explicit: true,
+                        },
+                        notes,
+                    ));
+                }
+                if tried.len() >= 3 {
+                    notes.push(format!(
+                        "reality NOT ready: every tried candidate failed handshake verification (last SNI {sni})"
+                    ));
+                    return Ok((
+                        RealityVerifyOutcome::HandshakeFailed {
+                            sni,
+                            tried,
+                            explicit: false,
+                        },
+                        notes,
+                    ));
+                }
+                let Some(candidate) = next_candidate(&tried).filter(|c| !tried.contains(c)) else {
+                    notes.push(format!(
+                        "reality NOT ready: SNI {sni} failed and no further qualified candidate is available"
+                    ));
+                    return Ok((
+                        RealityVerifyOutcome::HandshakeFailed {
+                            sni,
+                            tried,
+                            explicit: false,
+                        },
+                        notes,
+                    ));
+                };
+                notes.push(format!(
+                    "reality verification failed for SNI {sni}; automatically retrying with candidate {candidate}"
+                ));
+                apply(&sni, &candidate)?;
+                sni = candidate;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn dns_packet_and_validation() {
+        let pkt = dns_query_packet("example.com", 0x1234).unwrap();
+        assert_eq!(&pkt[..4], &[0x12, 0x34, 0x01, 0x00]);
+        assert!(pkt.ends_with(&[0, 0, 1, 0, 1]));
+        assert!(dns_query_packet("bad..name", 1).is_err());
+        let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        assert!(dns_response_ok(&resp, 0x1234));
+        resp[7] = 0; // an=0
+        assert!(!dns_response_ok(&resp, 0x1234));
+        assert!(!dns_response_ok(&resp[..11], 0x1234));
+    }
+
+    #[test]
+    fn dns_probe_loopback() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = server.recv_from(&mut buf).unwrap();
+            let mut resp = buf[..n].to_vec();
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[6] = 0;
+            resp[7] = 1;
+            server.send_to(&resp, from).unwrap();
+        });
+        // This sandbox blocks UDP send entirely (EPERM even on
+        // loopback, verified with a Python socket too); there the
+        // packet/validation units above are the evidence and the
+        // live exchange is exercised wherever UDP is permitted.
+        match dns_probe_once(
+            addr.ip(),
+            addr.port(),
+            "example.com",
+            Duration::from_secs(2),
+        ) {
+            Ok(d) => assert!(d < Duration::from_secs(2)),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("dns loopback probe: {e}"),
+        }
+        // Silent server -> timeout error, not a pass.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let a2 = silent.local_addr().unwrap();
+        assert!(dns_probe_once(
+            a2.ip(),
+            a2.port(),
+            "example.com",
+            Duration::from_millis(150)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sni_multi_answer_screening() {
+        // Predicate stands in for health::valid_public_ip.
+        let public = |ip: IpAddr| !ip.is_loopback() && !ip.is_unspecified();
+        let a: IpAddr = "93.184.216.34".parse().unwrap();
+        let b: IpAddr = "93.184.216.35".parse().unwrap();
+        let priv_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        // All public: first answer chosen, duplicates ignored.
+        assert_eq!(sni_choose_public_ip(&[a, b, a], &public), Some(a));
+        assert_eq!(sni_choose_public_ip(&[b, a], &public), Some(b));
+        // ANY non-public answer refuses the whole domain, wherever
+        // it sits in the answer set (Bash sni_resolve_public_ip).
+        assert_eq!(sni_choose_public_ip(&[a, priv_ip], &public), None);
+        assert_eq!(sni_choose_public_ip(&[priv_ip, a], &public), None);
+        assert_eq!(sni_choose_public_ip(&[], &public), None);
+    }
+
+    /// Local TLS server fixture for the DoT/DoH probes: openssl
+    /// self-signed cert for dot.test + a python3 ssl server that
+    /// answers one DNS query per connection (framed for DoT, HTTP
+    /// for DoH) and then holds the connection open, like a real
+    /// DoT server. Returns (port, ca_path, dir) or None when
+    /// openssl/python3 are unavailable on this box.
+    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf)> {
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "abox-probe-{mode}-{}-{}-{:x}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let ok = crate::safe_open::hardened_command("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .args([
+                "-days",
+                "2",
+                "-nodes",
+                "-subj",
+                "/CN=dot.test",
+                "-addext",
+                "subjectAltName=DNS:dot.test",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let script = r#"
+import socket, ssl, struct, sys, threading, time
+mode, cert, key, portfile = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(('127.0.0.1', 0)); ls.listen(8)
+open(portfile, 'w').write(str(ls.getsockname()[1]))
+def resp(q):
+    r = bytearray(q); r[2] = 0x81; r[3] = 0x80; r[6] = 0; r[7] = 1
+    return bytes(r) + b'\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x5d\xb8\xd8\x22'
+def handle(c):
+    try:
+        conn = ctx.wrap_socket(c, server_side=True)
+        if mode == 'dot':
+            hdr = b''
+            while len(hdr) < 2:
+                chunk = conn.recv(2 - len(hdr))
+                if not chunk: return
+                hdr += chunk
+            (n,) = struct.unpack('!H', hdr); q = b''
+            while len(q) < n:
+                chunk = conn.recv(n - len(q))
+                if not chunk: return
+                q += chunk
+            body = resp(q)
+            conn.sendall(struct.pack('!H', len(body)) + body)
+        else:
+            buf = b''
+            while b'\r\n\r\n' not in buf:
+                chunk = conn.recv(65536)
+                if not chunk: return
+                buf += chunk
+            head, _, body = buf.partition(b'\r\n\r\n')
+            clen = 0
+            for line in head.split(b'\r\n'):
+                if line.lower().startswith(b'content-length:'):
+                    clen = int(line.split(b':', 1)[1])
+            while len(body) < clen:
+                chunk = conn.recv(65536)
+                if not chunk: return
+                body += chunk
+            out = resp(body[:clen])
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % len(out) + out)
+        time.sleep(5)  # hold open like a real DoT server
+        conn.close()
+    except Exception:
+        pass
+while True:
+    c, _ = ls.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"#;
+        let portfile = dir.join("port");
+        let mut child = crate::safe_open::hardened_command("python3")
+            .args(["-c", script, mode])
+            .arg(&cert)
+            .arg(&key)
+            .arg(&portfile)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        // The port file is written after bind+listen, so its
+        // presence means the server accepts. Wait generously
+        // (loaded CI), but bail at once if python died instead
+        // of polling a port that will never appear.
+        let mut port = None;
+        for _ in 0..300 {
+            if let Ok(t) =
+                crate::safe_open::read_capped_string(&portfile, crate::safe_open::CAP_CONFIG_BYTES)
+            {
+                if let Ok(p) = t.trim().parse::<u16>() {
+                    port = Some(p);
+                    break;
+                }
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let port = port?;
+        // Leak the child handle into a detached reaper: the test
+        // process exit takes the fixture down with it; kill via
+        // the pid file is unnecessary for a loopback listener.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.kill();
+        });
+        Some((port, cert.to_string_lossy().into_owned(), dir))
+    }
+
+    /// Positive loopback probes get bounded retries: a transient
+    /// scheduling/TLS hiccup on a loaded box must not flake the
+    /// suite, while a genuinely broken probe still fails after
+    /// 3 attempts. Negative (must-refuse) probes stay single-shot.
+    fn probe_retry(what: &str, mut f: impl FnMut() -> io::Result<Duration>) -> Duration {
+        let mut last = None;
+        for attempt in 0..3 {
+            match f() {
+                Ok(d) => return d,
+                Err(e) => {
+                    last = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        panic!(
+            "{what} loopback probe failed 3 attempts: {:?}",
+            last.unwrap()
+        )
+    }
+
+    #[test]
+    fn dot_doh_probe_loopback_tls() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        // DoT: verified response passes and returns promptly even
+        // though the server holds the connection open (5s).
+        if let Some((port, ca, _dir)) = tls_dns_fixture("dot") {
+            let d = probe_retry("DoT", || {
+                dns_dot_probe_at(
+                    ip,
+                    port,
+                    "dot.test",
+                    "example.com",
+                    Duration::from_secs(8),
+                    Some(&ca),
+                )
+            });
+            assert!(
+                d < Duration::from_secs(4),
+                "DoT probe waited for EOF: {d:?}"
+            );
+            // Wrong verification hostname: handshake refused.
+            assert!(dns_dot_probe_at(
+                ip,
+                port,
+                "wrong.test",
+                "example.com",
+                Duration::from_secs(8),
+                Some(&ca),
+            )
+            .is_err());
+            // Untrusted (self-signed, system store): refused.
+            assert!(dns_dot_probe_at(
+                ip,
+                port,
+                "dot.test",
+                "example.com",
+                Duration::from_secs(8),
+                None,
+            )
+            .is_err());
+        }
+        // DoH: same fixture over HTTPS POST.
+        if let Some((port, ca, _dir)) = tls_dns_fixture("doh") {
+            let d = probe_retry("DoH", || {
+                dns_doh_probe_at(
+                    ip,
+                    port,
+                    "dot.test",
+                    "example.com",
+                    Duration::from_secs(8),
+                    Some(&ca),
+                )
+            });
+            assert!(d < Duration::from_secs(4), "DoH probe slow: {d:?}");
+            assert!(dns_doh_probe_at(
+                ip,
+                port,
+                "dot.test",
+                "example.com",
+                Duration::from_secs(8),
+                None,
+            )
+            .is_err());
+        }
+        // Bad hostname shape never reaches the network.
+        assert!(dns_dot_probe_once(ip, "BAD HOST", "example.com", Duration::from_secs(1)).is_err());
+        assert!(dns_doh_probe_once(
+            ip,
+            "-bad.example.com",
+            "example.com",
+            Duration::from_secs(1)
+        )
+        .is_err());
+        // Argv shape: verification flags always present.
+        let args = dot_openssl_args(ip, 853, "dns.google", None);
+        assert!(args.contains(&"-verify_return_error".to_string()));
+        assert!(args.contains(&"-verify_hostname".to_string()));
+        let args = doh_curl_args(ip, 443, "dns.google", Duration::from_secs(12), None);
+        assert!(args.contains(&"dns.google:443:127.0.0.1".to_string()));
+        assert!(args.contains(&"--max-filesize".to_string()));
+        assert!(!args.iter().any(|a| a == "-k" || a == "--insecure"));
+    }
+
+    #[test]
+    fn ssh_ports_and_banner() {
+        let ss = "LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n\
+                  LISTEN 0 128 [::]:2222 [::]:* users:((\"sshd\",pid=1,fd=4))\n\
+                  LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"xray\",pid=2,fd=3))";
+        assert_eq!(ssh_ports_discover(ss, "port 22\n"), vec![2222]);
+        assert_eq!(
+            ssh_ports_discover("", "port 2200\nport 22\n"),
+            vec![22, 2200]
+        );
+        assert_eq!(ssh_ports_discover("", ""), vec![22]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").unwrap();
+        });
+        assert_eq!(
+            ssh_banner_probe(addr, Duration::from_secs(2)).unwrap(),
+            "SSH-2.0-OpenSSH_9.6"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+        });
+        assert!(ssh_banner_probe(addr, Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn sni_metrics_strict() {
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let line = "200\t0.010\t0.030\t0.040\t0.050\t2\t93.184.216.34";
+        let m = parse_sni_metrics(line, ip).unwrap();
+        assert_eq!(m.http_code, 200);
+        // remote_ip mismatch / malformed decimal / zero appconnect
+        assert!(parse_sni_metrics("200\t0.01\t0.03\t0.04\t0.05\t2\t1.2.3.4", ip).is_none());
+        assert!(
+            parse_sni_metrics("200\t0.01\t0.030.1\t0.04\t0.05\t2\t93.184.216.34", ip).is_none()
+        );
+        assert!(parse_sni_metrics("200\t0.01\t0\t0.04\t0.05\t2\t93.184.216.34", ip).is_none());
+        let args = sni_curl_args("example.com", ip, 6, true, true);
+        assert!(args.contains(&"example.com:443:93.184.216.34".to_string()));
+        assert!(args.contains(&"--tlsv1.3".to_string()));
+        assert!(sni_probe_domain_shape("www.example.com"));
+        assert!(!sni_probe_domain_shape("-bad.example.com"));
+        assert!(!sni_probe_domain_shape("EXAMPLE.com"));
+    }
+
+    #[test]
+    fn sni_stage2_parse_and_san() {
+        let out = "CONNECTED\n---\nCertificate chain\n 0 s:CN = www.example.com\n\
+                   -----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
+                   ---\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\n\
+                   ALPN protocol: h2\n";
+        let (tls13, alpn, cert) = parse_sni_openssl_output(out);
+        assert!(tls13);
+        assert_eq!(alpn, "h2");
+        assert!(cert.unwrap().contains("MIIB"));
+        let (tls13, alpn, cert) = parse_sni_openssl_output("Protocol  : TLSv1.2\n");
+        assert!(!tls13);
+        assert_eq!(alpn, "none");
+        assert!(cert.is_none());
+        let san = "X509v3 Subject Alternative Name:\n    DNS:example.com, DNS:*.example.net, DNS:other.org";
+        assert!(sni_san_matches_domain("example.com", san));
+        assert!(sni_san_matches_domain("www.example.net", san));
+        // Wildcard covers exactly one label, never the apex or two.
+        assert!(!sni_san_matches_domain("example.net", san));
+        assert!(!sni_san_matches_domain("a.b.example.net", san));
+        assert!(!sni_san_matches_domain("evil-example.com", san));
+        assert_eq!(
+            parse_ipinfo_json(r#"{"org":"AS13335 Cloudflare, Inc.","country":"US"}"#),
+            (
+                "AS13335".into(),
+                "US".into(),
+                "AS13335 Cloudflare, Inc.".into()
+            )
+        );
+        assert_eq!(
+            parse_ipinfo_json("{}"),
+            ("unknown".into(), "unknown".into(), "unknown".into())
+        );
+    }
+
+    #[test]
+    fn sni_candidate_library_variants_and_filters() {
+        let seed = [
+            "# comment",
+            "https://WWW.Apache.ORG:443/path",
+            "www.apache.org",
+            "ads.example.com",
+            "example.com",
+            "not a domain",
+            "foo.tracking.example.net",
+        ];
+        let lib = sni_candidate_library(seed.iter().copied(), 0);
+        assert_eq!(lib[0], "www.apache.org");
+        assert!(lib.contains(&"example.com".to_string()));
+        assert!(!lib
+            .iter()
+            .any(|h| h.starts_with("ads.") || h.contains(".tracking.")));
+        // Strong apex variants generated, deduped.
+        assert!(lib.contains(&"docs.apache.org".to_string()));
+        assert!(lib.contains(&"apache.org".to_string()));
+        assert_eq!(lib.iter().filter(|h| *h == "www.apache.org").count(), 1);
+        let capped = sni_candidate_library(seed.iter().copied(), 3);
+        assert_eq!(capped.len(), 3);
+    }
+
+    #[test]
+    fn tls_record_rules() {
+        assert!(tls_record_ok(&[0x16, 0x03, 0x03, 0, 2], &[1, 2], false));
+        assert!(!tls_record_ok(&[0x15, 0x03, 0x03, 0, 2], &[2, 0x28], false));
+        assert!(tls_record_ok(&[0x15, 0x03, 0x03, 0, 2], &[2, 0x28], true));
+        assert!(tls_record_ok(
+            &[0x15, 0x03, 0x03, 0, 2],
+            &[0x02, 0x46],
+            false
+        ));
+        assert!(!tls_record_ok(&[0x17, 0x03, 0x03, 0, 2], &[1, 2], true));
+        assert!(!tls_record_ok(&[0x16, 0x03, 0x03, 0, 3], &[1, 2], false)); // truncated
+        assert!(!tls_record_ok(&[0x16, 0x02, 0x03, 0, 2], &[1, 2], false));
+    }
+
+    #[test]
+    fn tls_smoke_loopback_and_plain_reject() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 50];
+            s.read_exact(&mut hello).unwrap();
+            assert_eq!(hello, TLS_CLIENT_HELLO);
+            s.write_all(&[0x16, 0x03, 0x03, 0, 2, 0x02, 0x00]).unwrap();
+        });
+        tls_smoke_probe(addr, false, Duration::from_secs(2)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 50];
+            let _ = s.read_exact(&mut hello);
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        });
+        assert!(tls_smoke_probe(addr, false, Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn enumerate_targets_parity() {
+        let xray = json!({"api":{"tag":"api"},"inbounds":[
+            {"tag":"api","port":10085,"streamSettings":{"security":"tls","network":"tcp"}},
+            {"tag":"vless","listen":"0.0.0.0","port":"443,8443-8445","streamSettings":{"security":"reality","network":"tcp"}},
+            {"tag":"k","port":9443,"streamSettings":{"security":"tls","network":"kcp"}},
+            {"tag":"unix","listen":"/run/x.sock","port":443,"streamSettings":{"security":"tls","network":"tcp"}},
+            {"tag":"none","port":80,"streamSettings":{"security":"none","network":"tcp"}}
+        ]});
+        let t = expected_tls_targets("xray", &xray).unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].host, IpAddr::from([127, 0, 0, 1]));
+        assert!(t[0].reality && t[0].port == 443 && t[1].port == 8443);
+        // hostname listen / unclassified transport are diagnosed
+        let bad = json!({"inbounds":[{"listen":"example.com","port":443,"streamSettings":{"security":"tls","network":"tcp"}}]});
+        assert!(expected_tls_targets("xray", &bad).is_err());
+        let bad2 = json!({"inbounds":[{"port":443,"streamSettings":{"security":"tls","network":"quic2"}}]});
+        assert!(expected_tls_targets("xray", &bad2).is_err());
+
+        let sb = json!({"inbounds":[
+            {"type":"vless","listen":"::","listen_port":443,"tls":{"enabled":true,"reality":{"enabled":true}}},
+            {"type":"tuic","listen_port":8443,"tls":{"enabled":true}},
+            {"type":"trojan","listen_port":9443,"network":"udp","tls":{"enabled":true}},
+            {"type":"shadowsocks","listen_port":10443}
+        ]});
+        let t = expected_tls_targets("singbox", &sb).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].host, IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(expected_tls_targets("hysteria", &json!({"listen":":443"}))
+            .unwrap()
+            .is_empty());
+        assert!(expected_tls_targets("xray", &json!([])).is_err());
+    }
+
+    #[test]
+    fn reality_classify_and_loop() {
+        assert_eq!(reality_probe_classify("", "204"), RealityClass::Verified);
+        assert_eq!(
+            reality_probe_classify("REALITY verification failed", "000"),
+            RealityClass::HandshakeFailed
+        );
+        assert_eq!(
+            reality_probe_classify("dial timeout", "000"),
+            RealityClass::Network
+        );
+        let cfg = reality_probe_client_config(
+            "xray",
+            "tcp",
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+        assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
+        // Auto: fail -> swap -> verified.
+        let mut applied: Vec<(String, String)> = Vec::new();
+        let (outcome, _) = reality_verify_loop(
+            "old.example.com",
+            false,
+            |s| {
+                if s == "old.example.com" {
+                    RealityClass::HandshakeFailed
+                } else {
+                    RealityClass::Verified
+                }
+            },
+            |_| Some("new.example.com".into()),
+            |old, new| {
+                applied.push((old.into(), new.into()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, RealityVerifyOutcome::Verified { .. }));
+        assert_eq!(applied.len(), 1);
+        // Explicit: never swaps.
+        let (outcome, _) = reality_verify_loop(
+            "old.example.com",
+            true,
+            |_| RealityClass::HandshakeFailed,
+            |_| Some("new.example.com".into()),
+            |_, _| panic!("explicit SNI must not swap"),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            RealityVerifyOutcome::HandshakeFailed { explicit: true, .. }
+        ));
+        // Network: unverified, no swap.
+        let (outcome, _) = reality_verify_loop(
+            "old.example.com",
+            false,
+            |_| RealityClass::Network,
+            |_| Some("new.example.com".into()),
+            |_, _| panic!("network must not swap"),
+        )
+        .unwrap();
+        assert!(matches!(outcome, RealityVerifyOutcome::Unverified { .. }));
+    }
+}

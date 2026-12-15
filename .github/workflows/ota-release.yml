@@ -1,0 +1,230 @@
+# Signed OTA release to the fixed `abox-ota` tag (Rust switch, v195).
+# workflow_dispatch only: publishing is a maintainer decision.
+#
+# Flow: drill (ephemeral key) -> dual musl build -> mint+sign+
+# verify metas (scripts/ota-release.sh, ABOX_OTA_REQUIRE_SIGN=1)
+# -> publish. Signing bytes are b"abox-ota-meta-v1\n" ||
+# canonical_json, exactly what the Rust verifier checks; the old
+# sign-ota-meta.yml (no prefix) is retired, never use it for this.
+#
+# Publish discipline (same as the four mirror workflows):
+#   - versioned assets abox-rs-<version>-<arch> are immutable:
+#     same name + same digest = skip, same name + different
+#     digest = hard failure, never clobber;
+#   - generation meta copies ota-meta-<arch>-<build_epoch>.json
+#     upload before the fixed-name ota-meta-<arch>.json, so a
+#     half-failed publish leaves the previous fixed meta intact;
+#     keep current + previous generation per arch, prune older;
+#   - SHA256SUMS uploads last (regenerated over the published
+#     set; the build-side file also lists .unsigned.json files
+#     that are not published);
+#   - `abox-ota` is a permanent tag once clients hard-code it:
+#     never delete it or its versioned assets.
+#
+# Permissions: top level read-only. Only the publish job gets
+# contents:write, and both jobs that touch the signing
+# environment declare `environment: signing` (main-only
+# deployment policy; the secret exists only there).
+name: ota-release
+on:
+  workflow_dispatch:
+    inputs:
+      expires_days:
+        description: OTA meta validity in days
+        required: false
+        default: "90"
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: abox-ota-release
+  cancel-in-progress: false
+env:
+  # See rust-ci.yml: channel 1.100.1 in rust-toolchain.toml may
+  # not be fetchable on a runner; public stable + MSRV 1.88.
+  RUSTUP_TOOLCHAIN: stable
+jobs:
+  build-sign:
+    name: build + sign (read-only)
+    runs-on: ubuntu-latest
+    environment: signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
+      ABOX_OTA_REQUIRE_SIGN: "1"
+      EXPIRES_DAYS: ${{ inputs.expires_days }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+      - name: Install Rust stable + both musl targets
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install stable \
+            --profile minimal \
+            --target x86_64-unknown-linux-musl \
+            --target aarch64-unknown-linux-musl
+      - name: Validate expires_days input
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$EXPIRES_DAYS" =~ ^[0-9]{1,4}$ ]] \
+            || { echo "::error::expires_days must be 1-4 digits"; exit 1; }
+      # Ephemeral-key drill first: proves mint/sign/verify +
+      # tamper rejection on this runner before the production
+      # key is used.
+      - name: OTA signing drill (ephemeral key)
+        shell: bash
+        run: scripts/ota-release.sh --drill
+      - name: Build both musl arches, sign and verify metas
+        shell: bash
+        run: scripts/ota-release.sh --out dist/ota --expires-days "$EXPIRES_DAYS"
+      - name: Show release manifest
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat dist/ota/ota-meta-x86_64.json
+          cat dist/ota/ota-meta-aarch64.json
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: abox-ota-signed
+          path: |
+            dist/ota/abox-rs-*
+            dist/ota/ota-meta-x86_64.json
+            dist/ota/ota-meta-aarch64.json
+          if-no-files-found: error
+
+  publish:
+    name: publish to abox-ota (write)
+    needs: build-sign
+    runs-on: ubuntu-latest
+    environment: signing
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: abox-ota
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: abox-ota-signed
+          path: dist/ota
+      - name: Re-verify signed metas before publish
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for arch in x86_64 aarch64; do
+            version="$(python3 -c "import json;print(json.load(open('dist/ota/ota-meta-$arch.json'))['version'])")"
+            python3 scripts/ota-meta.py verify \
+              --meta "dist/ota/ota-meta-$arch.json" \
+              --pkg "dist/ota/abox-rs-$version-$arch"
+          done
+      - name: Publish assets (immutable binaries, generation metas, fixed metas, SHA256SUMS last)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd dist/ota
+          ls -lh
+
+          # Create the fixed release once, as a draft; it is
+          # un-drafted only after every asset is in place. An
+          # existing release is updated in place with the upload
+          # order below (fixed metas near-last, SHA256SUMS last).
+          created=0
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" \
+              --title "A-Box OTA" \
+              --notes "Fixed OTA channel for A-Box (Rust). Versioned abox-rs assets are immutable; ota-meta-<arch>.json is the current signed meta. Do not delete this tag."
+            created=1
+          fi
+
+          asset_exists() {
+            local names
+            names="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')"
+            grep -qx "$1" <<<"$names"
+          }
+
+          # Immutable upload: identical digest = skip, different
+          # digest under the same name = hard failure.
+          upload_immutable() {
+            local file="$1" name
+            name="$(basename "$file")"
+            if asset_exists "$name"; then
+              mkdir -p existing
+              gh release download "$TAG" --pattern "$name" \
+                --dir existing --clobber >/dev/null
+              local have want
+              have="$(sha256sum "existing/$name" | awk '{print $1}')"
+              want="$(sha256sum "$file" | awk '{print $1}')"
+              if [[ "$have" != "$want" ]]; then
+                echo "::error::$name already published with different digest (have $have, want $want); versioned assets are immutable"
+                exit 1
+              fi
+              echo "skip $name (already published, identical digest)"
+            else
+              gh release upload "$TAG" "$file"
+              echo "uploaded $name"
+            fi
+          }
+
+          # 1. Versioned binaries (immutable).
+          for f in abox-rs-*; do
+            upload_immutable "$f"
+          done
+
+          # 2. Generation meta copies (immutable), before the
+          #    fixed-name metas move.
+          for arch in x86_64 aarch64; do
+            epoch="$(python3 -c "import json;print(json.load(open('ota-meta-$arch.json'))['build_epoch'])")"
+            cp "ota-meta-$arch.json" "ota-meta-$arch-$epoch.json"
+            upload_immutable "ota-meta-$arch-$epoch.json"
+          done
+
+          # 3. Fixed-name metas (clobber): the client entry point.
+          gh release upload "$TAG" \
+            ota-meta-x86_64.json ota-meta-aarch64.json --clobber
+
+          # 4. SHA256SUMS last, over exactly the published set.
+          sha256sum abox-rs-* ota-meta-x86_64.json \
+            ota-meta-aarch64.json ota-meta-x86_64-*.json \
+            ota-meta-aarch64-*.json > SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
+
+          # 5. Prune generation metas: keep current + previous
+          #    per arch. Fixed-name metas and versioned binaries
+          #    are never pruned.
+          for arch in x86_64 aarch64; do
+            mapfile -t gens < <(
+              gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+                --jq '.assets[].name' \
+                | grep -E "^ota-meta-$arch-[0-9]+\.json$" \
+                | sort -t- -k4 -n || true
+            )
+            keep=2
+            total="${#gens[@]}"
+            if (( total > keep )); then
+              for (( i=0; i<total-keep; i++ )); do
+                echo "pruning old generation meta ${gens[$i]}"
+                gh release delete-asset "$TAG" "${gens[$i]}" --yes
+              done
+            fi
+          done
+
+          # 6. First publish: un-draft, never mark as latest
+          #    (mirror tags own their own channels).
+          if [[ "$created" == 1 ]]; then
+            gh release edit "$TAG" --draft=false --latest=false
+          fi
+          echo "published to $TAG:"
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name) \(.size)"'

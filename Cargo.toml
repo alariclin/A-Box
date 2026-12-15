@@ -1,0 +1,52 @@
+[package]
+name = "abox-rs"
+# Single source of truth for every version surface (leg A, 2026-12-13):
+#   version (semver, OTA meta "version") = 0.1.<build number>
+#   [package.metadata.abox] build / build_epoch carry the same
+#   ABOX_BUILD / ABOX_BUILD_EPOCH shape the Bash install.sh used
+#   (v195 is the first Rust-only release number).
+# build.rs fails the build if the three drift apart (build -vNNN,
+# epoch YYYYMMDDNNN, semver patch NNN, dates agree). Bump all three
+# together, in this file only; src/state.rs reads them via env!.
+version = "0.1.195"
+edition = "2021"
+# MSRV tracks the newest std APIs actually used, not the pinned
+# build toolchain (rust-toolchain.toml): slice::as_chunks and
+# int::is_multiple_of are the binding ones; everything else
+# (is_none_or, Error::other, deps) is older. Verified empirically:
+# --all-targets builds on 1.88 and fails on 1.85 (as_chunks /
+# is_multiple_of not yet stable there).
+rust-version = "1.88"
+publish = false
+license = "GPL-3.0-only"
+description = "A-Box proxy deployment and management tool (Rust rewrite of the A-Box shell script)"
+
+[package.metadata.abox]
+build = "2026-12-14-rust-v195"
+build_epoch = 20261214195
+
+[features]
+# Fault-injection hooks (kill9/sighup/enospc env gate in tx.rs).
+# OFF in plain release builds: a production binary must not let
+# an inherited ABOX_RS_ALLOW_FAULT/ABOX_RS_FAULT env kill the
+# process or forge ENOSPC (deep-audit leg2 residual 10).
+# build.rs enables the hooks for non-release profiles (cargo
+# test/debug); release harness builds (14-system/fault-matrix)
+# must pass --features fault-injection explicitly.
+fault-injection = []
+
+[dependencies]
+# alloc only (leg3, measured -12,904 B): no io::Read/Write
+# impls are used, only from_str/from_slice/to_string on Value.
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+libc = "0.2"
+
+# Phase0/bench裁决: opt=s, LTO fat, strip, panic=unwind (RAII rollback).
+# No Tokio: host/network actions go through the Executor argv seam
+# (system curl/openssl), so no HTTP client dependency is needed.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

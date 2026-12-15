@@ -1,0 +1,1 @@
+{"version": 1, "policy": {"cn_block": true, "whitelist_enabled": true, "preset": {"warp": "streaming"}, "rules": [{"match": "example.com", "action": "direct"}]}}

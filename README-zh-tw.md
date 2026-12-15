@@ -1,10 +1,10 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>Linux 網路服務一鍵部署與管理工具箱</b> — 單一檔案 Bash 腳本 · Xray / sing-box / Hysteria 2 · 六種語言選單</p>
+  <p><b>Linux 網路服務一鍵部署與管理工具箱</b> — Rust 二進位 v0.1.195 · Xray / sing-box / Hysteria 2 · 六種語言選單</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
+    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +44,28 @@ XHTTP-CDN（選單 18 → 8 → 2）：
 
 ## 這是什麼
 
-A-Box 是一個單一檔案 Bash 腳本（`install.sh`，約 112,390 行），用於在 Linux VPS 上部署和維護代理與網路服務。它負責安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，腳本不會部署任何東西；破壞性操作都會先要求確認。
+A-Box 0.1.195 是一個 Rust 程式，以 x86_64 與 aarch64 雙架構靜態 musl 二進位分發（約 3.4–3.9 MB，視架構而定）。指令中釘住的 `install.sh` 只是一個薄引導腳本：它辨識架構、從 `abox-ota` release 下載對應架構的簽名二進位、校驗後執行。A-Box 用於在 Linux VPS 上部署和維護代理與網路服務：安裝和設定 Xray、sing-box 與官方 Hysteria 2 伺服器端，產生用戶端設定，並把日常維運——防火牆規則、Fail2ban 防護、DNS 設定、備份、升級與診斷——收進一個六種語言的互動選單。你在選單裡選定之前，不會部署任何東西；破壞性操作都會先要求確認。
 
 ## 快速開始
 
-官方來源，指令已鎖定到不可變的提交：
+官方來源，指令已鎖定到不可變的提交。這一步只下載薄引導腳本；引導腳本隨後從 `abox-ota` release 拉取對應架構的簽名 Rust 二進位，校驗後執行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-第三方鏡像（與上面是同一個鎖定檔案，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
+第三方鏡像（與上面是同一個鎖定引導腳本，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
-- 全新的 Alpine 系統請先執行 `apk add --no-cache bash curl sudo`。
-- 首次執行後，輸入 `ab`（或 `abox`）即可再次開啟選單，兩個快捷鍵都可用；已有的舊 `sb` 快捷鍵（如有）保持不動。
-- 如果 `ab` 已被其他程式佔用，安裝時會提示選擇改用 `abox`、輸入自訂名稱或保留 `sb`；之後可在綜合工具箱 17 號（自訂快捷鍵）裡變更啟動快捷鍵。
-- 生產環境使用前，請透過獨立可信管道核對下載到的檔案。
+- 引導腳本只需要 POSIX shell、`curl` 或 `wget`、`sha256sum`；Rust 二進位本身是靜態 musl，零執行時依賴。全新的 Alpine 系統執行 `apk add --no-cache curl sudo` 即可（BusyBox 自帶的 `wget`/`sha256sum` 也能用）。若缺少 `python3`/`openssl`，引導腳本無法驗 Ed25519 簽名，會明確降級為 SHA-256 + HTTPS + 釘住的提交，並在螢幕上明示，絕不假裝已驗簽。
+- 再次開啟選單時重新執行 `sudo bash A-Box.sh`。本版本不承諾 `ab` / `abox` / `sb` 啟動快捷鍵，不要依賴它存在。
+- 參數會經引導腳本透傳給 Rust 二進位，例如 `sudo bash A-Box.sh --lang zh-tw`（見下方命令行一節）。
+- 生產環境使用前，請透過獨立可信管道核對下載到的引導腳本，並確認二進位驗簽成功（不是上面說的降級路徑）。
 
 ## 主選單
 
@@ -84,9 +84,9 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 | 11 | 綜合工具箱 | 16 | 清空節點與重置環境（刪單個/清空全部/重置環境） |
 | 12 | 查看節點配置與參數 | 17 | 流量管控與額度限制 |
 | 13 | 使用幫助與說明書 | 18 | 更多協議（子選單見下） |
-| 14 | 核心與腳本升級（OTA） | 19 | 多語言設定 |
-| 15 | VPS 一鍵優化 | 20 | 徹底卸載腳本與核心 |
-| 0 | 退出腳本 | R | 一鍵 Reality（快捷鍵） |
+| 14 | 核心與 A-Box 升級（OTA） | 19 | 多語言設定 |
+| 15 | VPS 一鍵優化 | 20 | 徹底卸載 A-Box 與核心 |
+| 0 | 退出 | | |
 
 ### 更多協議（選單 18）
 
@@ -141,7 +141,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **WARP 與分流。** 一鍵把 Cloudflare WARP 作為原生 WireGuard 出站部署，帶串流、CN 直連與全域三種預設，外加自訂網域分流規則和多主機 SOCKS5 出站。匿名 WARP 註冊須顯式啟用：互動使用時先詢問確認，自動化須設定 `ABOX_WARP_ENABLE=1`（已有持久化帳號無需再次同意）。
 
-**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、米哈遊、極驗、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 19 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
+**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、HoYoverse、Geetest、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 19 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
 
 **指定 IP 連接（工具箱第 16 項）。** 選一個已部署的代理連接埠（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只讓名單裡的 IP 連這個連接埠，其他 IP 連不上；沒選的連接埠不受影響。落地機填前置節點 IP、直連填本地出口 IP，填錯會把自己鎖在外面，所以每次改動都是試運行：限時內確認才保留，沒確認自動撤銷；目前 SSH 來源 IP 可以一鍵加入。只支援原生 iptables/ip6tables 後端，UFW、firewalld、原生 nftables 會明確拒絕、不會偷偷寫入。這和上面的大陸黑名單不是一回事：那個管流量去哪裡，這個管誰能連進來。
 
@@ -157,37 +157,37 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **原生伴隨核心選擇。** `ABOX_SS_IMPL` 與 `ABOX_HY2_IMPL` 預選組合部署中 Shadowsocks / Hysteria 的實作：`native` 使用獨立伴隨核心（shadowsocks-rust / 官方 Hysteria），`builtin` 使用 sing-box 內建入站。留空（預設）時互動詢問，無終端時預設 `native`；非法值直接報錯。Wallos 私用部署建議在隧道域名前加 Cloudflare Access，避免登入頁公開可達。
 
-**備份、升級與 OTA。** 配置備份/還原使用帶版本號的清單格式與還原金鑰（`--export-backup-key`）。核心升級保留現有節點參數；腳本自身的 OTA 更新會顯示 SHA-256 並要求明確確認。Xray Geo 資料可單獨更新。
+**備份、升級與 OTA。** 配置備份/還原使用帶版本號的清單格式與還原金鑰（`--export-backup-key`）。核心升級保留現有節點參數。A-Box 自身的 OTA 更新從 `abox-ota` release 下載，安裝前 fail-closed 全套校驗：Ed25519 簽名的 meta（`abox-ota-meta-v1` 協議）、二進位 SHA-256、架構匹配、有效期與防回滾序號，任一不過即拒絕更新。經引導腳本的首次安裝走同一套校驗（降級情形見快速開始的明示說明）。Xray Geo 資料可單獨更新。
 
-**核心版本。** Xray、sing-box、Hysteria 與 shadowsocks-rust 均預設跟隨官方最新穩定版（`auto-stable`，排除草稿／預發佈標籤）。不設冷卻期；採用前仍須通過 SHA-256 清單校驗、二進位版本探測、設定檢查與健康檢查關卡。上游下載失敗後，自動復原先嘗試同標籤版本化鏡像，再嘗試目前經驗證的鏡像版本，後者可能較舊。上游與鏡像均無可用候選時，安裝程式拒絕安裝；不會自動回退到固定相容釘版。明確指定的 `pinned` 策略選擇 `install.sh` 中設定的預設相容版本；明確指定的版本覆寫則要求其指定標籤，並優先於更新策略。兩者透過鏡像復原時都必須符合所選標籤。Xray >= `v26.9.8` 對 REALITY ClientHello 有 ML-KEM 要求，可能破壞用戶端互通，因此採用新版 Xray 時仍須驗證用戶端握手。Argo 使用的 cloudflared 與 Wallos 的 HTTPS 前端 Caddy 均在 digest/checksums 交叉校驗後安裝最新穩定版，失敗時回退到已驗地板版 cloudflared `2026.12.0` 與 Caddy `2.11.9`。已發佈簽章時強制執行 Ed25519 驗簽（見 `docs/SIGNING.md`）。`core-binaries` 中被取代的資產會在鏡像更新時刪除；歷史相容釘版對應關係不保證對應版本仍然可用，因此該發佈不是多版本回滾庫。
+**核心版本。** Xray、sing-box、Hysteria 與 shadowsocks-rust 均預設跟隨官方最新穩定版（`auto-stable`，排除草稿／預發佈標籤）。不設冷卻期；採用前仍須通過 SHA-256 清單校驗、二進位版本探測、設定檢查與健康檢查關卡。上游下載失敗後，自動復原先嘗試同標籤版本化鏡像，再嘗試目前經驗證的鏡像版本，後者可能較舊。上游與鏡像均無可用候選時，安裝程式拒絕安裝；不會自動回退到固定相容釘版。明確指定的 `pinned` 策略選擇 Rust 二進位中內建的預設相容版本；明確指定的版本覆寫則要求其指定標籤，並優先於更新策略。兩者透過鏡像復原時都必須符合所選標籤。Xray >= `v26.9.8` 對 REALITY ClientHello 有 ML-KEM 要求，可能破壞用戶端互通，因此採用新版 Xray 時仍須驗證用戶端握手。Argo 使用的 cloudflared 與 Wallos 的 HTTPS 前端 Caddy 均在 digest/checksums 交叉校驗後安裝最新穩定版，失敗時回退到已驗地板版 cloudflared `2026.12.0` 與 Caddy `2.11.9`。已發佈簽章時強制執行 Ed25519 驗簽（見 `docs/SIGNING.md`）。`core-binaries` 中被取代的資產會在鏡像更新時刪除；歷史相容釘版對應關係不保證對應版本仍然可用，因此該發佈不是多版本回滾庫。
 
-**SNI 候選。** 倉庫自帶 4,092 條候選網域種子列表（`data/sni-candidates.txt`）。工具箱可在目標 VPS 上實測優選（完整版或微型版）並保存記錄。列表裡的網域只是候選，不保證在你的網路可用、也不保證適合某個具體的 REALITY 部署。拿不到有效列表時該流程直接失敗，不硬湊。
+**SNI 候選。** 倉庫自帶 4,088 條候選網域種子列表（`data/sni-candidates.txt`，已內嵌進 Rust 二進位）。工具箱可在目標 VPS 上實測優選（完整版或微型版）並保存記錄。列表裡的網域只是候選，不保證在你的網路可用、也不保證適合某個具體的 REALITY 部署。拿不到有效列表時該流程直接失敗，不硬湊。
 
 ## 命令行
 
 | 指令 | 用途 |
 |---|---|
-| `sudo bash A-Box.sh` | 開啟互動選單 |
+| `sudo bash A-Box.sh` | 開啟互動選單（引導腳本先下載並校驗簽名 Rust 二進位） |
 | `sudo bash A-Box.sh --help` | 顯示命令行幫助 |
 | `sudo bash A-Box.sh --lang zh` / `zh-tw` / `en` / `ja` / `ru` / `fa` | 指定介面語言啟動 |
-| `sudo bash A-Box.sh --self-test` | 執行內建自檢 |
-| `sudo bash A-Box.sh --status` | 顯示受管服務與配置狀態 |
-| `sudo bash A-Box.sh --start` / `--stop` | 啟動或停止受管服務 |
-| `sudo bash A-Box.sh --version` | 顯示腳本建置標識 |
-| `sudo bash A-Box.sh --vless-enc enable|disable|status` | 管理 VLESS 原生加密（獨立 opt-in 入站，僅 Xray 用戶端） |
+| `sudo bash A-Box.sh --self-test` | 執行內建自檢（相容別名） |
+| `sudo bash A-Box.sh --status` | 顯示受管服務與配置狀態（`status` 的別名） |
+| `sudo bash A-Box.sh --start` / `--stop` | 啟動或停止受管服務（相容別名） |
+| `sudo bash A-Box.sh --version` | 顯示 A-Box 版本（0.1.195）與建置標識 |
+| `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | 管理 VLESS 原生加密（`vless-enc` 的別名；獨立 opt-in 入站，僅 Xray 用戶端） |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | 用 JSON 清單腳本化部署/策略/升級（密鑰放單獨 0600 檔案） |
-| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | 匯出備份還原金鑰 |
-| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 把舊格式備份轉換為現行格式 |
+| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | 匯出備份還原金鑰（相容別名） |
+| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 把舊格式備份轉換為現行格式（相容別名） |
 
-自檢通過不等於真實安裝或用戶端連通驗證都通過。
+`--self-test`、`--status`、`--start` / `--stop`、`--vless-enc`、`--export-backup-key`、`--convert-legacy-backup` 是 Rust 二進位原生指令的相容別名。自檢通過不等於真實安裝或用戶端連通驗證都通過。
 
 ## 系統要求
 
-已實測系統（14 個）：Debian 10 / 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04、Rocky Linux 8 / 9、AlmaLinux 8 / 9、Fedora 40、Alpine 3.18 / 3.19。14 系統矩陣由外部 VPS 測試腳本 `vps-all-systems-test.sh` 在真實 VPS 主機上執行，而非由 GitHub CI 執行；CI 執行 Bash 語法檢查、ShellCheck、ubuntu-latest 上的內建自測，以及 Debian/Alpine 測試夾具相容性矩陣。
+系統（14 個）：Debian 10 / 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04、Rocky Linux 8 / 9、AlmaLinux 8 / 9、Fedora 40、Alpine 3.18 / 3.19。Rust 靜態 musl 二進位已通過覆蓋此清單的 14 系統容器矩陣；同一建置還在三台真機上通過 159/159 功能矩陣——Ubuntu（S1）、Debian 13（S2）、aarch64（大阪）——均為沙箱根目錄加高位連接埠執行。該矩陣未驗證真實 `--live` 部署、systemd 啟停與宿主機防火牆改動，生產使用前請先在自己的 VPS 上實測；14 系統結果不等於清單內每個系統都做過真實部署。
 
 | 項目 | 要求 |
 |---|---|
-| 初始化系統 | systemd 或 OpenRC |
+| 初始化系統 | systemd 或 OpenRC (靜態 musl 二進位，無 glibc 與執行時依賴) |
 | CPU | amd64 / x86_64 或 arm64 / aarch64 |
 | 權限 | root，或 sudo |
 | 網路 | 能存取系統套件來源與 GitHub / 上游發布端點；部署的連接埠必須可達（雲端廠商防火牆也要放行） |
@@ -204,7 +204,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 請僅在你擁有、管理或已獲得明確授權的伺服器、網路與系統上使用本專案，並遵守適用於你的法律法規——包括當地關於加密、代理與網路存取的規定。本專案面向授權環境下的系統管理、網路測試與研究。不得用於未授權存取、攻擊、濫用或規避合法監管。
 
-本軟體按「現狀」提供，不附任何擔保。執行前請先審閱腳本內容，維護或升級前請保留可還原的備份。使用後果由你自行承擔法律、維運與安全責任。
+本軟體按「現狀」提供，不附任何擔保。執行前請先審閱引導腳本、確認二進位驗簽通過，維護或升級前請保留可還原的備份。使用後果由你自行承擔法律、維運與安全責任。
 
 ## 回饋與授權
 

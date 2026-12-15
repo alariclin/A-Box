@@ -1,10 +1,10 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>Linux ネットワークサービスの一括導入・管理ツールキット</b> — 単一ファイルの Bash スクリプト · Xray / sing-box / Hysteria 2 · 6言語メニュー</p>
+  <p><b>Linux ネットワークサービスの一括導入・管理ツールキット</b> — Rust バイナリ v0.1.195 · Xray / sing-box / Hysteria 2 · 6言語メニュー</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
+    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +44,28 @@ XHTTP-CDN（メニュー 18 → 8 → 2）：
 
 ## 概要
 
-A-Box は単一ファイルの Bash スクリプト（`install.sh`、約112,390行）で、Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成に加え、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を、6言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box 0.1.195 は Rust プログラムで、x86_64 と aarch64 向けの静的 musl バイナリ（アーキテクチャにより約 3.4–3.9 MB）として配布されます。固定された `install.sh` は薄いブートストラップにすぎません。アーキテクチャを判定し、`abox-ota` リリースから対応する署名済みバイナリをダウンロードして検証し、実行します。A-Box は Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行い、Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を 6 言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
-公式ソース（不変のコミットに固定）：
+公式ソース（不変のコミットに固定）。ここでダウンロードするのは薄いブートストラップだけです。ブートストラップが `abox-ota` リリースから対応アーキテクチャの署名済み Rust バイナリを取得し、検証して実行します：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-サードパーティミラー（同じ固定ファイルの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
+サードパーティミラー（同じ固定ブートストラップの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
-- 新規の Alpine では、先に `apk add --no-cache bash curl sudo` を実行してください。
-- 初回実行後は `ab`（または `abox`）と入力すればメニューを再度開けます。どちらのショートカットも使え、既存の古い `sb` ショートカットがあってもそのまま残ります。
-- `ab` が他のプログラムに既に使われている場合、インストーラーは `abox` を使うか、カスタム名を入力するか、`sb` を残すかを尋ねます。起動ショートカットは後からツールボックスの 17 番（カスタムショートカット）で変更できます。
-- 本番利用の前に、ダウンロードしたファイルを独立した信頼できる経路で確認してください。
+- ブートストラップに必要なのは POSIX シェル、`curl` または `wget`、`sha256sum` だけです。Rust バイナリ自体は静的 musl で実行時依存はありません。新規の Alpine では `apk add --no-cache curl sudo` で十分です（BusyBox の `wget`/`sha256sum` も使えます）。`python3`/`openssl` がない場合、ブートストラップは Ed25519 署名を検証できず、SHA-256 + HTTPS + 固定コミットへ明示的に降格します。画面にその旨を表示し、署名検証済みとは決して主張しません。
+- メニューを再度開くには `sudo bash A-Box.sh` をもう一度実行してください。このバージョンでは `ab` / `abox` / `sb` 起動ショートカットは約束されません。存在を前提にしないでください。
+- 引数はブートストラップを経由して Rust バイナリへ渡されます。例：`sudo bash A-Box.sh --lang ja`（下のコマンドライン節を参照）。
+- 本番利用の前に、ダウンロードしたブートストラップを独立した信頼できる経路で確認し、バイナリの署名検証が成功したこと（上記の降格経路でないこと）を確かめてください。
 
 ## メインメニュー
 
@@ -84,9 +84,9 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 | 11 | ツールボックス | 16 | ノード消去と環境リセット（単一削除/全削除/環境リセット） |
 | 12 | ノード設定とリンクの表示 | 17 | 月間トラフィック制限 |
 | 13 | ユーザーガイドとマニュアル | 18 | 追加のプロトコル（下記サブメニュー） |
-| 14 | コアとスクリプトの更新（OTA） | 19 | 言語設定 |
-| 15 | VPS 一括最適化 | 20 | スクリプトとコアのアンインストール |
-| 0 | 終了 | R | ワンクリック Reality（ショートカットキー） |
+| 14 | コアと A-Box の更新（OTA） | 19 | 言語設定 |
+| 15 | VPS 一括最適化 | 20 | A-Box とコアのアンインストール |
+| 0 | 終了 | | |
 
 ### 追加のプロトコル（メニュー 18）
 
@@ -157,37 +157,37 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 
 **ネイティブコンパニオン選択。** `ABOX_SS_IMPL` と `ABOX_HY2_IMPL` は、コンボ導入における Shadowsocks / Hysteria の実装を事前選択します。`native` は独立コンパニオンコア（shadowsocks-rust / 公式 Hysteria）、`builtin` は sing-box 内蔵インバウンドを使います。空（デフォルト）の場合は対話で尋ね、端末がない場合は `native` がデフォルトです。無効な値はエラーになります。Wallos を私用で運用する場合は、ログインページを公開しないよう、トンネルホスト名の前に Cloudflare Access を置くことを推奨します。
 
-**バックアップ、アップグレード、OTA。** 設定のバックアップ/復元は、バージョン付きマニフェスト形式と復旧キー（`--export-backup-key`）を使います。コアのアップグレードでは既存のノードパラメータが保持されます。スクリプト自体の OTA 更新は SHA-256 を表示し、明示的な確認を求めます。Xray の Geo データは個別に更新できます。
+**バックアップ、アップグレード、OTA。** 設定のバックアップ/復元は、バージョン付きマニフェスト形式と復旧キー（`--export-backup-key`）を使います。コアのアップグレードでは既存のノードパラメータが保持されます。A-Box 自体の OTA 更新は `abox-ota` リリースからダウンロードし、インストール前に fail-closed で全て検証します：Ed25519 署名済み meta（`abox-ota-meta-v1` プロトコル）、バイナリの SHA-256、アーキテクチャ一致、有効期限、ロールバック防止シーケンス。いずれか失敗すれば更新を拒否します。ブートストラップ経由の初回インストールも同じ検証を行います（降格の場合はクイックスタートの明示を参照）。Xray の Geo データは個別に更新できます。
 
-**コアバージョン。** Xray、sing-box、Hysteria、shadowsocks-rust はすべて、既定で最新の公式安定版に追随します（`auto-stable`。ドラフトとプレリリースのタグは除外）。クールダウン期間はありませんが、採用には引き続き SHA-256 マニフェスト照合、バイナリのバージョン確認、設定検査、ヘルスゲートの通過が必要です。上流からのダウンロードに失敗した場合、自動復旧ではまず同じタグのバージョン付きミラーアセットを試し、次にミラーの現在の検証済みバージョンを試します。後者は元の候補より古い場合があります。上流にもミラーにも利用可能な候補がなければ、インストールを拒否します。固定された互換バージョンへの自動フォールバックはありません。明示的な `pinned` ポリシーは `install.sh` に設定された既定の互換バージョンを選択します。一方、バージョンを明示的に指定すると、そのタグが要求され、ポリシーより優先されます。どちらの場合も、ミラーからの復旧は選択されたタグと完全に一致する必要があります。Xray >= `v26.9.8` には REALITY ClientHello の ML-KEM 要件があり、クライアントとの相互運用性を損なう可能性があるため、新しい Xray リリースの採用時には引き続きクライアントのハンドシェイクを検証する必要があります。Argo 用 cloudflared と Wallos HTTPS フロントエンド用 Caddy は、digest/checksums の相互検証後に最新安定版をインストールし、失敗時は検証済み下限版 cloudflared `2026.12.0` と Caddy `2.11.9` にフォールバックします。署名が公開されている場合は Ed25519 署名検証を強制します（`docs/SIGNING.md` 参照）。`core-binaries` の置き換え済みアセットはミラー更新時に削除されます。過去の互換固定版の対応表は、そのバージョンが引き続き利用可能であることを保証しないため、このリリースは複数バージョンのロールバック保管庫ではありません。
+**コアバージョン。** Xray、sing-box、Hysteria、shadowsocks-rust はすべて、既定で最新の公式安定版に追随します（`auto-stable`。ドラフトとプレリリースのタグは除外）。クールダウン期間はありませんが、採用には引き続き SHA-256 マニフェスト照合、バイナリのバージョン確認、設定検査、ヘルスゲートの通過が必要です。上流からのダウンロードに失敗した場合、自動復旧ではまず同じタグのバージョン付きミラーアセットを試し、次にミラーの現在の検証済みバージョンを試します。後者は元の候補より古い場合があります。上流にもミラーにも利用可能な候補がなければ、インストールを拒否します。固定された互換バージョンへの自動フォールバックはありません。明示的な `pinned` ポリシーは Rust バイナリに組み込まれた既定の互換バージョンを選択します。一方、バージョンを明示的に指定すると、そのタグが要求され、ポリシーより優先されます。どちらの場合も、ミラーからの復旧は選択されたタグと完全に一致する必要があります。Xray >= `v26.9.8` には REALITY ClientHello の ML-KEM 要件があり、クライアントとの相互運用性を損なう可能性があるため、新しい Xray リリースの採用時には引き続きクライアントのハンドシェイクを検証する必要があります。Argo 用 cloudflared と Wallos HTTPS フロントエンド用 Caddy は、digest/checksums の相互検証後に最新安定版をインストールし、失敗時は検証済み下限版 cloudflared `2026.12.0` と Caddy `2.11.9` にフォールバックします。署名が公開されている場合は Ed25519 署名検証を強制します（`docs/SIGNING.md` 参照）。`core-binaries` の置き換え済みアセットはミラー更新時に削除されます。過去の互換固定版の対応表は、そのバージョンが引き続き利用可能であることを保証しないため、このリリースは複数バージョンのロールバック保管庫ではありません。
 
-**SNI 候補。** リポジトリには 4,092 件の候補ドメインのシードリスト（`data/sni-candidates.txt`）が含まれます。ツールボックスで対象 VPS から実測して選定（フル版またはミニ版）し、結果を記録できます。リストに載っていることは候補であるという意味にすぎず、そのネットワークで使えることや、特定の REALITY 導入に適することを保証しません。有効なリストが得られない場合、この処理は失敗として終了します。
+**SNI 候補。** リポジトリには 4,088 件の候補ドメインのシードリスト（`data/sni-candidates.txt`、Rust バイナリに内蔵）が含まれます。ツールボックスで対象 VPS から実測して選定（フル版またはミニ版）し、結果を記録できます。リストに載っていることは候補であるという意味にすぎず、そのネットワークで使えることや、特定の REALITY 導入に適することを保証しません。有効なリストが得られない場合、この処理は失敗として終了します。
 
 ## コマンドライン
 
 | コマンド | 用途 |
 |---|---|
-| `sudo bash A-Box.sh` | 対話型メニューを開く |
+| `sudo bash A-Box.sh` | 対話型メニューを開く（ブートストラップが先に署名済み Rust バイナリをダウンロードして検証） |
 | `sudo bash A-Box.sh --help` | コマンドラインヘルプを表示 |
 | `sudo bash A-Box.sh --lang zh` / `zh-tw` / `en` / `ja` / `ru` / `fa` | UI 言語を指定して起動 |
-| `sudo bash A-Box.sh --self-test` | 内蔵セルフテストを実行 |
-| `sudo bash A-Box.sh --status` | 管理対象サービスと設定の状態を表示 |
-| `sudo bash A-Box.sh --start` / `--stop` | 管理対象サービスを起動 / 停止 |
-| `sudo bash A-Box.sh --version` | スクリプトのビルド識別子を表示 |
-| `sudo bash A-Box.sh --vless-enc enable|disable|status` | VLESS ネイティブ暗号化を管理（独立した opt-in インバウンド、Xray クライアントのみ） |
+| `sudo bash A-Box.sh --self-test` | 内蔵セルフテストを実行（互換エイリアス） |
+| `sudo bash A-Box.sh --status` | 管理対象サービスと設定の状態を表示（`status` のエイリアス） |
+| `sudo bash A-Box.sh --start` / `--stop` | 管理対象サービスを起動 / 停止（互換エイリアス） |
+| `sudo bash A-Box.sh --version` | A-Box のバージョン（0.1.195）とビルド識別子を表示 |
+| `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | VLESS ネイティブ暗号化を管理（`vless-enc` のエイリアス。独立した opt-in インバウンド、Xray クライアントのみ） |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | JSON マニフェストによるスクリプト化デプロイ/ポリシー/アップグレード（秘密情報は別途 0600 ファイル） |
-| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | バックアップ復旧キーをエクスポート |
-| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 旧形式のバックアップを現行形式に変換 |
+| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | バックアップ復旧キーをエクスポート（互換エイリアス） |
+| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | 旧形式のバックアップを現行形式に変換（互換エイリアス） |
 
-セルフテストの合格は、実際のインストール、クライアント接続確認の代わりにはなりません。
+`--self-test`、`--status`、`--start` / `--stop`、`--vless-enc`、`--export-backup-key`、`--convert-legacy-backup` は Rust バイナリのネイティブコマンドへの互換エイリアスです。セルフテストの合格は、実際のインストール、クライアント接続確認の代わりにはなりません。
 
 ## システム要件
 
-実測済みシステム（14）：Debian 10 / 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04、Rocky Linux 8 / 9、AlmaLinux 8 / 9、Fedora 40、Alpine 3.18 / 3.19。14 システムのマトリクスは GitHub CI ではなく、外部の VPS テストスクリプト `vps-all-systems-test.sh` が実際の VPS ホスト上で実行します。CI は Bash 構文検査、ShellCheck、ubuntu-latest 上の組み込みセルフテスト、および Debian/Alpine のテストフィクスチャ互換性マトリクスを実行します。
+システム（14）：Debian 10 / 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04、Rocky Linux 8 / 9、AlmaLinux 8 / 9、Fedora 40、Alpine 3.18 / 3.19。Rust 静的 musl バイナリはこの一覧をカバーする 14 システムのコンテナマトリクスに合格し、同じビルドが実機 3 台——Ubuntu（S1）、Debian 13（S2）、aarch64（大阪）——で 159/159 の機能マトリクスに合格しました（いずれもサンドボックスルート＋高位ポートで実行）。このマトリクスでは実際の `--live` 導入、systemd の起動/停止、ホストのファイアウォール変更は検証していません。本番利用前に自分の VPS で実測してください。14 システムの結果は、一覧の全システムで実導入したという主張ではありません。
 
 | 項目 | 要件 |
 |---|---|
-| init システム | systemd または OpenRC |
+| init システム | systemd または OpenRC (静的 musl バイナリ、glibc や実行時依存なし) |
 | CPU | amd64 / x86_64 または arm64 / aarch64 |
 | 権限 | root、または sudo |
 | ネットワーク | OS のパッケージリポジトリと GitHub / 上流のリリースエンドポイントへアクセスできること。導入するポートに到達できること（クラウド事業者のファイアウォールでも開放が必要） |
@@ -204,7 +204,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 
 本プロジェクトは、自分が所有・管理するか、明示的な許可を得たサーバー、ネットワーク、システムでのみ使用し、適用される法令——暗号化、プロキシ、ネットワークアクセスに関する地域の規則を含む——を守ってください。想定用途は、許可された環境でのシステム管理、ネットワークテスト、研究です。無許可のアクセス、攻撃、濫用、正当な監督の回避には使用しないでください。
 
-本ソフトウェアは「現状のまま」提供され、いかなる保証もありません。実行前にスクリプトの内容を確認し、保守やアップグレードの前には復旧可能なバックアップを取ってください。利用に伴う法的・運用的・セキュリティ上の結果は利用者の責任です。
+本ソフトウェアは「現状のまま」提供され、いかなる保証もありません。実行前にブートストラップを確認し、バイナリの署名検証が通ったことを確かめ、保守やアップグレードの前には復旧可能なバックアップを取ってください。利用に伴う法的・運用的・セキュリティ上の結果は利用者の責任です。
 
 ## フィードバックとライセンス
 

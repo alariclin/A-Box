@@ -219,11 +219,11 @@ fn inspect_normal_and_dirty_and_missing() {
     ]);
     assert_eq!(rc, 0);
     for needle in [
-        "\"enabled\": true",
-        "\"whitelist_tier\": \"full\"",
+        "\"enabled\":true",
+        "\"whitelist_tier\":\"full\"",
         "vision-in",
         "hysteria2",
-        "\"floor_status\": \"ok\"",
+        "\"floor_status\":\"ok\"",
         "<redacted>",
         "203.0.113.0/24",
     ] {
@@ -254,7 +254,7 @@ fn inspect_normal_and_dirty_and_missing() {
         s.join("missing").to_str().unwrap(),
     ]);
     assert_eq!(rc, 0);
-    assert!(out.contains("\"present\": false"), "{out}");
+    assert!(out.contains("\"present\":false"), "{out}");
 
     let (rc, out, _) = run(&[
         "inspect",
@@ -325,7 +325,7 @@ fn symlink_escape_rejected_both_paths() {
         let (rc, out, _) = run(&args);
         assert_eq!(rc, 0);
         assert!(
-            out.contains("\"enabled\": false"),
+            out.contains("\"enabled\":false"),
             "symlinked policy must not be read: {out}"
         );
         assert!(out.contains("problems"), "{out}");

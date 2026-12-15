@@ -1044,6 +1044,15 @@ pub struct DiagReport {
     pub items: Vec<DiagItem>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagFinding {
+    pub code: String,
+    pub status: CheckStatus,
+    pub subject: String,
+    pub detail: String,
+    pub next_action: String,
+}
+
 impl DiagReport {
     pub fn statuses(&self) -> Vec<CheckStatus> {
         let mut v: Vec<CheckStatus> = Vec::new();
@@ -1077,6 +1086,179 @@ impl DiagReport {
             }
         }
         (p, w, f, u)
+    }
+
+    /// Actionable conclusions derived only from recorded evidence.
+    /// Unknown is reported as inconclusive, never as healthy or as
+    /// proof that a port/IP is blocked externally.
+    pub fn findings(&self) -> Vec<DiagFinding> {
+        let mut out = Vec::new();
+        let mut push = |code: &str, status, subject: String, detail: String, next: &str| {
+            if status != CheckStatus::Pass {
+                out.push(DiagFinding {
+                    code: code.into(),
+                    status,
+                    subject,
+                    detail,
+                    next_action: next.into(),
+                });
+            }
+        };
+        for x in &self.ports {
+            let subject = format!("{}/{}", x.port, x.proto.as_str());
+            match x.listening {
+                Some(false) => push(
+                    "port_not_listening",
+                    CheckStatus::Fail,
+                    subject,
+                    "configured port has no local listener".into(),
+                    "check the core service and config; only then check host/cloud firewall rules",
+                ),
+                None => push(
+                    "port_state_unknown",
+                    CheckStatus::Unknown,
+                    subject,
+                    "local listener state was not probed".into(),
+                    "rerun live diagnosis with --live + ABOX_RS_ALLOW_LIVE=1",
+                ),
+                Some(true) => {}
+            }
+        }
+        for x in &self.services {
+            match x.status() {
+                CheckStatus::Fail => push(
+                    "service_down",
+                    CheckStatus::Fail,
+                    x.name.clone(),
+                    "service is not active".into(),
+                    "inspect the service journal and core config, then restart the service",
+                ),
+                CheckStatus::Warn => push(
+                    "service_not_enabled",
+                    CheckStatus::Warn,
+                    x.name.clone(),
+                    "service is active but not enabled at boot".into(),
+                    "enable the service for boot persistence",
+                ),
+                CheckStatus::Unknown => push(
+                    "service_state_unknown",
+                    CheckStatus::Unknown,
+                    x.name.clone(),
+                    "service state was not probed".into(),
+                    "rerun live diagnosis with --live + ABOX_RS_ALLOW_LIVE=1",
+                ),
+                CheckStatus::Pass => {}
+            }
+        }
+        for x in &self.certs {
+            match x.status() {
+                CheckStatus::Fail => push(
+                    "certificate_expired",
+                    CheckStatus::Fail,
+                    x.path.clone(),
+                    format!(
+                        "certificate expired {} day(s) ago",
+                        -x.days_left.unwrap_or(0)
+                    ),
+                    "renew or replace the certificate and restart the affected core",
+                ),
+                CheckStatus::Warn => push(
+                    "certificate_expiring",
+                    CheckStatus::Warn,
+                    x.path.clone(),
+                    format!("certificate expires in {} day(s)", x.days_left.unwrap_or(0)),
+                    "renew the certificate before expiry",
+                ),
+                CheckStatus::Unknown => push(
+                    "certificate_state_unknown",
+                    CheckStatus::Unknown,
+                    x.path.clone(),
+                    "certificate expiry could not be read".into(),
+                    "inspect the certificate file and its SAN/expiry",
+                ),
+                CheckStatus::Pass => {}
+            }
+        }
+        for x in &self.disks {
+            match x.status() {
+                CheckStatus::Fail => push(
+                    "disk_full",
+                    CheckStatus::Fail,
+                    x.mount.clone(),
+                    "disk usage is at least 95%".into(),
+                    "free disk space before restarting or upgrading cores",
+                ),
+                CheckStatus::Warn => push(
+                    "disk_low",
+                    CheckStatus::Warn,
+                    x.mount.clone(),
+                    "disk usage is at least 85%".into(),
+                    "free disk space and check log growth",
+                ),
+                CheckStatus::Unknown => push(
+                    "disk_state_unknown",
+                    CheckStatus::Unknown,
+                    x.mount.clone(),
+                    "disk usage could not be determined".into(),
+                    "check filesystem capacity manually",
+                ),
+                CheckStatus::Pass => {}
+            }
+        }
+        for x in &self.items {
+            if x.status == CheckStatus::Pass {
+                continue;
+            }
+            let code = format!(
+                "{}_{}",
+                x.section.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                x.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            )
+            .to_ascii_lowercase();
+            let next = match x.section.as_str() {
+                "config" => "fix or redeploy the core config, then rerun diagnosis",
+                "deployment" => "deploy a node first, then rerun diagnosis",
+                "firewall" => "allow the configured TCP/UDP ports in both host and cloud firewalls",
+                "sni" => "run health probe-sni for the configured SNI and replace it if it fails",
+                "external" => {
+                    "test from an external network; local checks cannot prove IP/port blocking"
+                }
+                _ => "inspect this check and rerun diagnosis",
+            };
+            push(&code, x.status, x.name.clone(), x.detail.clone(), next);
+        }
+        out
+    }
+
+    pub fn conclusion(&self) -> String {
+        let findings = self.findings();
+        match self.overall() {
+            CheckStatus::Pass => "healthy: all recorded checks passed".into(),
+            CheckStatus::Warn => format!(
+                "warning: {} issue(s) need attention; first: {}",
+                findings.len(),
+                findings.first().map(|f| f.code.as_str()).unwrap_or("unknown")
+            ),
+            CheckStatus::Unknown => format!(
+                "inconclusive: {} check(s) could not be determined; do not treat this as healthy or as proof of external blocking",
+                findings.len()
+            ),
+            CheckStatus::Fail => format!(
+                "fault found: {} issue(s); first: {}",
+                findings.len(),
+                findings.first().map(|f| f.code.as_str()).unwrap_or("unknown")
+            ),
+        }
+    }
+
+    /// Stable process exit mapping for `health diag`:
+    /// pass/warn=0, fail=1, unknown/inconclusive=3.
+    pub fn exit_code(&self) -> i32 {
+        match self.overall() {
+            CheckStatus::Pass | CheckStatus::Warn => 0,
+            CheckStatus::Fail => 1,
+            CheckStatus::Unknown => 3,
+        }
     }
 
     fn clean(s: &str) -> String {
@@ -1155,6 +1337,17 @@ impl DiagReport {
             "overall={} pass={p} warn={w} fail={f} unknown={u}\n",
             self.overall().as_str()
         ));
+        out.push_str(&format!("conclusion={}\n", Self::clean(&self.conclusion())));
+        for f in self.findings() {
+            out.push_str(&format!(
+                "finding [{}] {} {}: {}; next: {}\n",
+                f.status.as_str(),
+                Self::clean(&f.code),
+                Self::clean(&f.subject),
+                Self::clean(&f.detail),
+                Self::clean(&f.next_action)
+            ));
+        }
         out
     }
 
@@ -1162,6 +1355,13 @@ impl DiagReport {
         let (p, w, f, u) = self.counts();
         json!({
             "overall": self.overall().as_str(),
+            "conclusion": self.conclusion(),
+            "exit_code": self.exit_code(),
+            "findings": self.findings().iter().map(|x| json!({
+                "code": x.code, "status": x.status.as_str(),
+                "subject": x.subject, "detail": x.detail,
+                "next_action": x.next_action,
+            })).collect::<Vec<_>>(),
             "counts": {"pass": p, "warn": w, "fail": f, "unknown": u},
             "ports": self.ports.iter().map(|x| json!({
                 "port": x.port, "proto": x.proto.as_str(),

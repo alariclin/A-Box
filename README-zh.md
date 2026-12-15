@@ -1,10 +1,9 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>Linux 网络服务一键部署与管理工具箱</b> — Rust 二进制 v0.1.195 · Xray / sing-box / Hysteria 2 · 六种语言菜单</p>
+  <p><b>Linux 网络服务一键部署与管理工具箱</b> — Xray / sing-box / Hysteria 2 · 六种语言菜单</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +43,18 @@ XHTTP-CDN（菜单 18 → 8 → 2）：
 
 ## 这是什么
 
-A-Box 0.1.195 是一个 Rust 程序，以 x86_64 与 aarch64 双架构静态 musl 二进制分发（约 3.4–3.9 MB，视架构而定）。命令中钉住的 `install.sh` 只是一个薄引导脚本：它识别架构、从 `abox-ota` release 下载对应架构的签名二进制、校验后运行。A-Box 用于在 Linux VPS 上部署和维护代理与网络服务：安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，生成客户端配置，并把日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——收进一个六种语言的交互菜单。你在菜单里选定之前，不会部署任何东西；破坏性操作都会先要求确认。
+A-Box 用于在 Linux VPS 上部署和维护代理与网络服务：安装和配置 Xray、sing-box 与官方 Hysteria 2 服务端，并生成客户端配置。日常运维——防火墙规则、Fail2ban 防护、DNS 设置、备份、升级与诊断——都收进一个六种语言的交互菜单。你在菜单里选定之前，不会部署任何东西；破坏性操作都会先要求确认。
 
 ## 快速开始
 
-官方来源，命令已锁定到不可变的提交。这一步只下载薄引导脚本；引导脚本随后从 `abox-ota` release 拉取对应架构的签名 Rust 二进制，校验后运行：
+在 VPS 上运行这一行即可：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-第三方镜像（与上面是同一个锁定引导脚本，仅作传输通道，不是官方入口）。不要直接运行：先下载，再与官方来源逐字节比对，通过后才运行。仅在信任该代理时使用镜像；未经核对的镜像文件不得用于生产：
-
-```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.official.sh &&
-cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
-```
-
-- 引导脚本只需要 POSIX shell、`curl` 或 `wget`、`sha256sum`；Rust 二进制本身是静态 musl，零运行时依赖。全新的 Alpine 系统运行 `apk add --no-cache curl sudo` 即可（BusyBox 自带的 `wget`/`sha256sum` 也能用）。若缺少 `python3`/`openssl`，引导脚本无法验 Ed25519 签名，会明确降级为 SHA-256 + HTTPS + 钉住的提交，并在屏幕上明示，绝不假装已验签。
-- 再次打开菜单时重新运行 `sudo bash A-Box.sh`。本版本不承诺 `ab` / `abox` / `sb` 启动快捷键，不要依赖它存在。
-- 参数会经引导脚本透传给 Rust 二进制，例如 `sudo bash A-Box.sh --lang zh`（见下方命令行一节）。
-- 生产环境使用前，请通过独立可信渠道核对下载到的引导脚本，并确认二进制验签成功（不是上面说的降级路径）。
+- 第三方镜像仅作传输通道、不是官方入口：先下载，与上面官方来源逐字节比对（`cmp`）通过后才运行。安装程序运行前会校验签名下载；缺少 `python3`/`openssl` 需降级校验时会在屏幕上明示。
+- 再次打开菜单时重新运行 `sudo bash A-Box.sh`；参数（如 `--lang zh`）会透传，见下方命令行一节。全新的 Alpine 系统先运行 `apk add --no-cache curl sudo`。
 
 ## 主菜单
 
@@ -173,7 +162,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | `sudo bash A-Box.sh --self-test` | 运行内置自检（兼容别名） |
 | `sudo bash A-Box.sh --status` | 显示受管服务与配置状态（`status` 的别名） |
 | `sudo bash A-Box.sh --start` / `--stop` | 启动或停止受管服务（兼容别名） |
-| `sudo bash A-Box.sh --version` | 显示 A-Box 版本（0.1.195）与构建标识 |
+| `sudo bash A-Box.sh --version` | 显示 A-Box 版本与构建标识 |
 | `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | 管理 VLESS 原生加密（`vless-enc` 的别名；独立 opt-in 入站，仅 Xray 客户端） |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | 用 JSON 清单脚本化部署/策略/升级（密钥放单独 0600 文件） |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | 导出备份恢复密钥（兼容别名） |

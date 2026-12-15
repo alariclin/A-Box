@@ -1,10 +1,9 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>One-click deployment and management toolkit for Linux network services</b> — Rust binary v0.1.195 · Xray / sing-box / Hysteria 2 · six-language menu</p>
+  <p><b>One-click deployment and management toolkit for Linux network services</b> — Xray / sing-box / Hysteria 2 · six-language menu</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +43,18 @@ Mainland blacklist (toolbox item 19):
 
 ## What it is
 
-A-Box 0.1.195 is a Rust program shipped as a static musl binary for x86_64 and aarch64 (about 3.4–3.9 MB, depending on architecture). The pinned `install.sh` is only a thin bootstrap: it detects the architecture, downloads the matching signed binary from the `abox-ota` release, verifies it, and runs it. A-Box deploys and maintains proxy and network services on a Linux VPS: it installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
+A-Box deploys and maintains proxy and network services on a Linux VPS: it installs and configures Xray, sing-box and the official Hysteria 2 server and generates client configurations. Day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — live in one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation first.
 
 ## Quick start
 
-Official source, pinned to an immutable commit. This downloads the thin bootstrap only; the bootstrap then fetches the signed Rust binary for your architecture from the `abox-ota` release, verifies it, and runs it:
+Run this on your VPS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-Third-party mirror of the same pinned bootstrap (transport only, not an official endpoint). Do not run it directly: download it, verify it byte-for-byte against the official source, then run it. Only use the mirror when you trust the proxy; never run an unverified mirror file in production:
-
-```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.official.sh &&
-cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
-```
-
-- The bootstrap needs only a POSIX shell, `curl` or `wget`, and `sha256sum`; the Rust binary itself is static musl with no runtime dependencies. On a fresh Alpine system, `apk add --no-cache curl sudo` is enough (BusyBox `wget`/`sha256sum` also work). If `python3`/`openssl` are missing, the bootstrap cannot check the Ed25519 signature and explicitly downgrades to SHA-256 + HTTPS + the pinned commit — it says so on screen and never claims the signature was verified.
-- To reopen the menu, run `sudo bash A-Box.sh` again. No `ab` / `abox` / `sb` launch shortcut is promised in this version; do not rely on one existing.
-- Arguments pass through the bootstrap to the Rust binary, for example `sudo bash A-Box.sh --lang en` (see Command line below).
-- For production use, verify the downloaded bootstrap through an independent trusted channel before running it, and check that signature verification of the binary succeeded (not the downgraded path above).
+- Third-party mirrors are transport only, not an official endpoint: download, byte-compare against the official source above (`cmp`), and only then run. The installer verifies the signed download before running it, and says so on screen if it must downgrade the check (missing `python3`/`openssl`).
+- Reopen the menu by running `sudo bash A-Box.sh` again; arguments such as `--lang en` pass through (see Command line below). On a fresh Alpine system, run `apk add --no-cache curl sudo` first.
 
 ## Main menu
 
@@ -173,7 +162,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 | `sudo bash A-Box.sh --self-test` | Run the built-in self-tests (compatibility alias) |
 | `sudo bash A-Box.sh --status` | Show managed services and configuration status (alias of `status`) |
 | `sudo bash A-Box.sh --start` / `--stop` | Start or stop the managed services (compatibility aliases) |
-| `sudo bash A-Box.sh --version` | Show the A-Box version (0.1.195) and build identifier |
+| `sudo bash A-Box.sh --version` | Show the A-Box version and build identifier |
 | `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | Manage VLESS native encryption (alias of `vless-enc`; separate opt-in inbounds, Xray clients only) |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | Scripted deploy/policy/upgrade from a JSON manifest (secrets in a separate 0600 file) |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | Export the backup recovery key (compatibility alias) |

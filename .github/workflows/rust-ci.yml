@@ -248,3 +248,24 @@ jobs:
           echo "check=$CHECK_RESULT build-musl=$BUILD_RESULT container-self-test=$CONTAINER_RESULT"
           [[ "$CHECK_RESULT" == success && "$BUILD_RESULT" == success \
              && "$CONTAINER_RESULT" == success ]]
+
+  fixture-compat-gate:
+    # Second fixed-name summary gate (ruleset also requires
+    # "fixture-compat"); same needs as shell-regression above.
+    name: fixture-compat
+    needs: [check, build-musl, container-self-test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all Rust CI jobs to pass
+        shell: bash
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          BUILD_RESULT: ${{ needs.build-musl.result }}
+          CONTAINER_RESULT: ${{ needs.container-self-test.result }}
+        run: |
+          set -Eeuo pipefail
+          echo "check=$CHECK_RESULT build-musl=$BUILD_RESULT container-self-test=$CONTAINER_RESULT"
+          [[ "$CHECK_RESULT" == success && "$BUILD_RESULT" == success \
+             && "$CONTAINER_RESULT" == success ]]

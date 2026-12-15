@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,7 +9,33 @@ fn bin() -> PathBuf {
 }
 
 fn samples() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/samples")
+    // Git cannot store 0600 modes; materialize a private copy so the
+    // state-file permission gates see production-shaped fixtures on
+    // any checkout (root or CI runner alike).
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/samples");
+    let dst = std::env::temp_dir().join(format!(
+        "abox-shadow-samples-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let (fp, tp) = (e.path(), to.join(e.file_name()));
+            if fp.is_dir() {
+                copy(&fp, &tp);
+            } else {
+                fs::copy(&fp, &tp).unwrap();
+                fs::set_permissions(&tp, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
+    copy(&src, &dst);
+    dst
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {

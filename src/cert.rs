@@ -1970,7 +1970,7 @@ mod tests {
         )
         .unwrap();
         let text = String::from_utf8_lossy(&text);
-        assert!(text.contains("CN = localhost"), "{text}");
+        assert!(text.contains("CN = localhost") || text.contains("CN=localhost"), "{text}");
         assert!(text.contains("DNS:localhost"), "{text}");
         assert!(text.contains("IP Address:127.0.0.1"), "{text}");
         assert!(text.contains("IP Address:203.0.113.7"), "{text}");
@@ -2043,7 +2043,7 @@ mod tests {
         )
         .unwrap();
         let text = String::from_utf8_lossy(&text);
-        assert!(text.contains("CN = hy2.example.com"), "{text}");
+        assert!(text.contains("CN = hy2.example.com") || text.contains("CN=hy2.example.com"), "{text}");
         assert!(text.contains("DNS:localhost"), "{text}");
         assert!(text.contains("DNS:hy2.example.com"), "{text}");
         assert!(text.contains("IP Address:127.0.0.1"), "{text}");

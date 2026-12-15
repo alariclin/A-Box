@@ -1,10 +1,9 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>Linux ネットワークサービスの一括導入・管理ツールキット</b> — Rust バイナリ v0.1.195 · Xray / sing-box / Hysteria 2 · 6言語メニュー</p>
+  <p><b>Linux ネットワークサービスの一括導入・管理ツールキット</b> — Xray / sing-box / Hysteria 2 · 6言語メニュー</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +43,18 @@ XHTTP-CDN（メニュー 18 → 8 → 2）：
 
 ## 概要
 
-A-Box 0.1.195 は Rust プログラムで、x86_64 と aarch64 向けの静的 musl バイナリ（アーキテクチャにより約 3.4–3.9 MB）として配布されます。固定された `install.sh` は薄いブートストラップにすぎません。アーキテクチャを判定し、`abox-ota` リリースから対応する署名済みバイナリをダウンロードして検証し、実行します。A-Box は Linux VPS 上のプロキシおよびネットワークサービスの導入と保守を行い、Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成、ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用を 6 言語対応の対話型メニューにまとめています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
+A-Box は Linux VPS 上でプロキシおよびネットワークサービスの導入と保守を行います。Xray、sing-box、公式 Hysteria 2 サーバーのインストールと設定、クライアント設定の生成を担います。ファイアウォールルール、Fail2ban、DNS 設定、バックアップ、アップグレード、診断といった日常運用は 6 言語対応の対話型メニューにまとまっています。メニューで選択するまで何も導入されず、破壊的な操作では必ず確認を求めます。
 
 ## クイックスタート
 
-公式ソース（不変のコミットに固定）。ここでダウンロードするのは薄いブートストラップだけです。ブートストラップが `abox-ota` リリースから対応アーキテクチャの署名済み Rust バイナリを取得し、検証して実行します：
+VPS 上で次を実行してください：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-サードパーティミラー（同じ固定ブートストラップの転送経路であり、公式の入口ではありません）。直接実行せず、ダウンロードして公式ソースとバイト単位で照合し、一致してから実行してください。ミラーはプロキシを信頼できる場合にのみ使用し、未検証のミラーファイルを本番で実行しないでください：
-
-```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b500f5b512b5205f3225ab0910894b07a84380e/install.sh -o A-Box.official.sh &&
-cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
-```
-
-- ブートストラップに必要なのは POSIX シェル、`curl` または `wget`、`sha256sum` だけです。Rust バイナリ自体は静的 musl で実行時依存はありません。新規の Alpine では `apk add --no-cache curl sudo` で十分です（BusyBox の `wget`/`sha256sum` も使えます）。`python3`/`openssl` がない場合、ブートストラップは Ed25519 署名を検証できず、SHA-256 + HTTPS + 固定コミットへ明示的に降格します。画面にその旨を表示し、署名検証済みとは決して主張しません。
-- メニューを再度開くには `sudo bash A-Box.sh` をもう一度実行してください。このバージョンでは `ab` / `abox` / `sb` 起動ショートカットは約束されません。存在を前提にしないでください。
-- 引数はブートストラップを経由して Rust バイナリへ渡されます。例：`sudo bash A-Box.sh --lang ja`（下のコマンドライン節を参照）。
-- 本番利用の前に、ダウンロードしたブートストラップを独立した信頼できる経路で確認し、バイナリの署名検証が成功したこと（上記の降格経路でないこと）を確かめてください。
+- サードパーティミラーは転送経路にすぎず公式の入口ではありません。ダウンロード後、上記の公式ソースとバイト単位で照合（`cmp`）してから実行してください。インストーラーは実行前に署名済みダウンロードを検証し、`python3`/`openssl` がなく検証を降格する場合は画面に明示します。
+- メニューを再度開くには `sudo bash A-Box.sh` をもう一度実行してください。`--lang ja` などの引数はそのまま渡されます（下のコマンドライン節を参照）。新規の Alpine では先に `apk add --no-cache curl sudo` を実行してください。
 
 ## メインメニュー
 
@@ -173,7 +162,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 | `sudo bash A-Box.sh --self-test` | 内蔵セルフテストを実行（互換エイリアス） |
 | `sudo bash A-Box.sh --status` | 管理対象サービスと設定の状態を表示（`status` のエイリアス） |
 | `sudo bash A-Box.sh --start` / `--stop` | 管理対象サービスを起動 / 停止（互換エイリアス） |
-| `sudo bash A-Box.sh --version` | A-Box のバージョン（0.1.195）とビルド識別子を表示 |
+| `sudo bash A-Box.sh --version` | A-Box のバージョンとビルド識別子を表示 |
 | `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | VLESS ネイティブ暗号化を管理（`vless-enc` のエイリアス。独立した opt-in インバウンド、Xray クライアントのみ） |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | JSON マニフェストによるスクリプト化デプロイ/ポリシー/アップグレード（秘密情報は別途 0600 ファイル） |
 | `sudo bash A-Box.sh --export-backup-key /secure/path.key` | バックアップ復旧キーをエクスポート（互換エイリアス） |

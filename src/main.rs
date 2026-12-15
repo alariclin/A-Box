@@ -78,6 +78,7 @@ struct Global {
     force_fallback: bool,
     allow_nonroot: bool,
     live: bool,
+    suppress_output: bool,
 }
 
 impl Global {
@@ -123,20 +124,83 @@ impl Global {
 }
 
 fn emit(json_out: bool, rc: i32, action: &str, detail: &str) -> i32 {
+    emit_data(json_out, rc, action, detail, None)
+}
+
+/// One machine-readable envelope for every `--json` command:
+/// `{ok, exit_code, action, detail, data?}`. `detail` stays for
+/// humans/back-compat; structured payloads live in `data`, never
+/// as JSON escaped inside the detail string.
+fn emit_data(json_out: bool, rc: i32, action: &str, detail: &str, data: Option<Value>) -> i32 {
     if json_out {
-        println!(
-            "{}",
-            json!({"ok": rc == 0, "exit_code": rc, "action": action, "detail": detail})
-        );
+        let mut out = json!({"ok": rc == 0, "exit_code": rc, "action": action, "detail": detail});
+        if let Some(data) = data {
+            out["data"] = data;
+        }
+        println!("{out}");
     } else {
         println!("[{action}] {detail}");
     }
     rc
 }
 
-fn help() {
-    println!(
-        "A-Box -- proxy deployment and management (Rust)\n\
+fn emit_lines(json_out: bool, rc: i32, action: &str, lines: &[String]) -> i32 {
+    // health diag carries its typed report as one internal marker
+    // line; lift it into data.diag instead of double-encoding it.
+    let mut clean: Vec<String> = Vec::new();
+    let mut diag: Option<Value> = None;
+    for line in lines {
+        if let Some(raw) = line.strip_prefix("diag_json=") {
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                diag = Some(v);
+                continue;
+            }
+        }
+        clean.push(line.clone());
+    }
+    let detail = clean.join("; ");
+    let mut data = json!({"lines": clean});
+    if let Some(diag) = diag {
+        data["diag"] = diag;
+    }
+    emit_data(json_out, rc, action, &detail, Some(data))
+}
+
+/// status/inspect/menu keep their established top-level payload
+/// fields and gain the same envelope fields as every other command.
+fn emit_payload(json_out: bool, rc: i32, action: &str, detail: &str, mut payload: Value) -> i32 {
+    if json_out {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ok".into(), json!(rc == 0));
+            obj.insert("exit_code".into(), json!(rc));
+            obj.insert("action".into(), json!(action));
+            obj.insert("detail".into(), json!(detail));
+        }
+        println!("{payload}");
+        rc
+    } else {
+        emit(false, rc, action, detail)
+    }
+}
+
+fn suppressed(g: &Global) -> Global {
+    Global {
+        root: g.root.clone(),
+        root_explicit: g.root_explicit,
+        state_dir: g.state_dir.clone(),
+        state_explicit: g.state_explicit,
+        json: g.json,
+        lang: g.lang.clone(),
+        lang_explicit: g.lang_explicit,
+        force_fallback: g.force_fallback,
+        allow_nonroot: g.allow_nonroot,
+        live: g.live,
+        suppress_output: true,
+    }
+}
+
+fn help_text() -> String {
+    "A-Box -- proxy deployment and management (Rust)\n\
          Usage:\n\
          \x20 abox-rs deploy|policy|upgrade --manifest FILE --plan [--json] [--state-dir DIR]\n\
          \x20 abox-rs status|inspect|audit [--json] [--state-dir DIR]  (alias: --status)\n\
@@ -163,8 +227,14 @@ fn help() {
          abox-rs health probe-sni --domain D [--ip IP] [--timeout S] [--no-asn] | health sni-run [--mini] [--write] [--candidates FILE] [--limit N] [--concurrency N] [--timeout S] [--verify N] [--top N] [--no-asn]\n\
          abox-rs inbound list | inbound remove --core xray|sing-box|hysteria --tag vless-in|xhttp|ss-in|hy2-in\n\
          abox-rs wallos status|install|rollback|remove|backup-verify | acme plan|apply --domain D [--type dns --provider cloudflare --token T]\n\
-         (host actions -- service/firewall/downloads incl. ota check|update -- need --live + ABOX_RS_ALLOW_LIVE=1)"
-    );
+         (host actions -- service/firewall/downloads incl. ota check|update -- need --live + ABOX_RS_ALLOW_LIVE=1)\n\
+         --json always emits one envelope {ok,exit_code,action,detail,data?} (status/inspect/menu keep payload fields).\n\
+         health diag exit: 0 pass/warn, 1 fault found, 3 inconclusive; findings include next_action."
+    .to_string()
+}
+
+fn help() {
+    println!("{}", help_text());
 }
 
 /// Parse shadow-global flags out of argv; returns remaining positionals.
@@ -187,6 +257,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         // Only an explicit --live flag sets this; live_allowed()
         // additionally requires ABOX_RS_ALLOW_LIVE=1 as second factor.
         live: false,
+        suppress_output: false,
         state_explicit: std::env::var("ABOX_RS_STATE_DIR").is_ok(),
     };
     let mut rest = Vec::new();
@@ -232,26 +303,37 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
 
 fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     // Exact fusion_cli argv grammar: --manifest FILE, --plan|--apply,
-    // --json, any order; duplicates/unknown/missing -> 2 (no emit in
-    // Bash for argv errors before ABOX_CLI_JSON is set; we mirror that:
-    // silent rc 2 unless --json was already seen... Bash sets json only
-    // after full parse, so argv errors print nothing. Mirror it.)
+    // --json, any order; duplicates/unknown/missing -> 2. Non-JSON
+    // argv errors stay silent like Bash; with --json anywhere the
+    // caller always gets the standard envelope (JSON consistency).
     let mut manifest_path: Option<String> = None;
     let mut mode: Option<String> = None;
-    let mut json_out = false;
+    let mut json_out = args.iter().any(|a| a == "--json");
+    let argv_err = |json_out: bool| {
+        if json_out {
+            emit(
+                true,
+                2,
+                cmd,
+                "invalid arguments: expected --manifest FILE --plan|--apply [--json]",
+            )
+        } else {
+            2
+        }
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--manifest" => {
                 if i + 1 >= args.len() {
-                    return 2;
+                    return argv_err(json_out);
                 }
                 manifest_path = Some(args[i + 1].clone());
                 i += 2;
             }
             "--plan" | "--apply" => {
                 if mode.is_some() {
-                    return 2;
+                    return argv_err(json_out);
                 }
                 mode = Some(args[i][2..].to_string());
                 i += 1;
@@ -264,7 +346,7 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
         }
     }
     let (Some(manifest_path), Some(mode)) = (manifest_path, mode) else {
-        return 2;
+        return argv_err(json_out);
     };
     g.json = json_out;
 
@@ -282,20 +364,20 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     let mpath = PathBuf::from(&manifest_path);
     let meta = match std::fs::symlink_metadata(&mpath) {
         Ok(m) if m.file_type().is_file() => m,
-        _ => return emit(json_out, 2, "plan", "manifest invalid"),
+        _ => return emit(json_out, 2, &mode, "manifest invalid"),
     };
     if meta.len() > (4 << 20) {
-        return emit(json_out, 2, "plan", "manifest invalid");
+        return emit(json_out, 2, &mode, "manifest invalid");
     }
     let text =
         match crate::safe_open::read_capped_string(&mpath, crate::safe_open::CAP_CONFIG_BYTES) {
             Ok(t) => t,
-            Err(_) => return emit(json_out, 2, "plan", "manifest invalid"),
+            Err(_) => return emit(json_out, 2, &mode, "manifest invalid"),
         };
     // Bash manifest is strict JSON via jq (no JSONC). Keep strict.
     let m: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
-        Err(_) => return emit(json_out, 2, "plan", "manifest invalid"),
+        Err(_) => return emit(json_out, 2, &mode, "manifest invalid"),
     };
     let (problems, unknown) = manifest::validate(&m);
     if !problems.is_empty() {
@@ -304,13 +386,13 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
                 eprintln!("manifest: {p}");
             }
         }
-        return emit(json_out, 2, "plan", "manifest invalid");
+        return emit(json_out, 2, &mode, "manifest invalid");
     }
     // secrets_file: regular non-symlink 0600 JSON object (validate only;
     // the shadow never reads the secret values into output).
     if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
         if !sf.is_empty() && !secrets_file_ok(sf) {
-            return emit(json_out, 2, "plan", "manifest invalid");
+            return emit(json_out, 2, &mode, "manifest invalid");
         }
     }
 
@@ -1484,12 +1566,15 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
         "rollback-legacy" => rollback_legacy_guarded(&g.root),
         _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
     };
+    if g.suppress_output {
+        return match result {
+            Ok(_) => 0,
+            Err(_) => 4,
+        };
+    }
     match result {
-        Ok(changed) => emit(
-            g.json,
-            0,
-            cmd,
-            &format!(
+        Ok(changed) => {
+            let detail = format!(
                 "{}: {}{}",
                 cmd,
                 changed.join(","),
@@ -1498,8 +1583,15 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 } else {
                     format!("; exec=[{}]", exec.log().join("; "))
                 }
-            ),
-        ),
+            );
+            emit_data(
+                g.json,
+                0,
+                cmd,
+                &detail,
+                Some(json!({"lines": changed, "exec": exec.log()})),
+            )
+        }
         Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed, rolled back: {e}")),
     }
 }
@@ -1548,6 +1640,44 @@ fn wdelete(root: &std::path::Path, rels: &[&str]) -> std::io::Result<()> {
             let _ = tx.rollback();
             Err(e)
         }
+    }
+}
+
+/// Reality/TLS SNI values named in a core config (serverNames /
+/// server_name / dest host), for diagnosis only. Values are
+/// validated by the caller; secrets are never collected.
+fn collect_diag_snis(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                match k.as_str() {
+                    "serverNames" => {
+                        if let Some(arr) = val.as_array() {
+                            out.extend(arr.iter().filter_map(|x| x.as_str().map(String::from)));
+                        }
+                    }
+                    "server_name" | "serverName" => {
+                        if let Some(x) = val.as_str() {
+                            out.push(x.to_string());
+                        }
+                    }
+                    "dest" => {
+                        if let Some(x) = val.as_str() {
+                            let host = x.rsplit_once(':').map(|(h, _)| h).unwrap_or(x);
+                            out.push(host.trim_matches(['[', ']']).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                collect_diag_snis(val, out);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                collect_diag_snis(val, out);
+            }
+        }
+        _ => {}
     }
 }
 fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Value> {
@@ -4631,24 +4761,72 @@ fn wired_cmd(
         "health" => match sub {
             "diag" | "" => {
                 let mut rep = health::DiagReport::default();
-                for (name, rel) in [
+                // Only deployed cores are diagnosed: an absent
+                // optional core is not an unknown fault, and no
+                // deployed core at all is an explicit failure.
+                let deployed: Vec<(&str, &str)> = [
                     ("xray", xr),
                     ("sing-box", sb),
                     ("hysteria", "etc/hysteria/config.yaml"),
-                ] {
-                    let exists = root.join(rel).is_file();
+                    ("shadowsocks", "etc/shadowsocks/config.json"),
+                ]
+                .into_iter()
+                .filter(|(_, rel)| root.join(rel).is_file())
+                .collect();
+                if deployed.is_empty() {
+                    rep.items.push(health::DiagItem {
+                        section: "deployment".into(),
+                        name: "none".into(),
+                        status: health::CheckStatus::Fail,
+                        detail: "no core config deployed".into(),
+                    });
+                }
+                let mut diag_snis: Vec<String> = Vec::new();
+                for (name, rel) in &deployed {
+                    let (status, detail) = if *name == "hysteria" {
+                        match crate::safe_open::read_capped_string(
+                            root.join(rel),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        ) {
+                            Ok(t) if t.lines().any(|l| l.trim().starts_with("listen:")) => (
+                                health::CheckStatus::Pass,
+                                format!("{rel} present with listen"),
+                            ),
+                            Ok(_) => (
+                                health::CheckStatus::Fail,
+                                format!("{rel} present but no listen line"),
+                            ),
+                            Err(e) => (health::CheckStatus::Fail, format!("{rel} unreadable: {e}")),
+                        }
+                    } else {
+                        let empty = std::fs::metadata(root.join(rel))
+                            .map(|m| m.len() == 0)
+                            .unwrap_or(true);
+                        if empty {
+                            (health::CheckStatus::Fail, format!("{rel} is empty"))
+                        } else {
+                            match wcfg(root, rel, *name == "sing-box") {
+                                Ok(cfg) => {
+                                    collect_diag_snis(&cfg, &mut diag_snis);
+                                    (
+                                        health::CheckStatus::Pass,
+                                        format!("{rel} parses as JSON object"),
+                                    )
+                                }
+                                Err(e) => {
+                                    (health::CheckStatus::Fail, format!("{rel} invalid: {e}"))
+                                }
+                            }
+                        }
+                    };
                     rep.items.push(health::DiagItem {
                         section: "config".into(),
-                        name: name.into(),
-                        status: if exists {
-                            health::CheckStatus::Pass
-                        } else {
-                            health::CheckStatus::Unknown
-                        },
-                        detail: format!("{rel} exists={exists}"),
+                        name: (*name).into(),
+                        status,
+                        detail,
                     });
                     rep.services.push(health::ServiceCheck {
-                        name: name.into(),
+                        name: (*name).into(),
                         active: if live_allowed(g) {
                             match init {
                                 schema::Init::Systemd => {
@@ -4663,7 +4841,52 @@ fn wired_cmd(
                         } else {
                             None
                         },
-                        enabled: None,
+                        enabled: if live_allowed(g) {
+                            match init {
+                                schema::Init::Systemd => exec
+                                    .run_status(&["systemctl", "is-enabled", name], b"")
+                                    .map(|(ok, _)| ok)
+                                    .ok(),
+                                schema::Init::OpenRc => None,
+                            }
+                        } else {
+                            None
+                        },
+                    });
+                }
+                diag_snis.sort();
+                diag_snis.dedup();
+                for sni in diag_snis {
+                    let valid = health::valid_sni(&sni);
+                    rep.items.push(health::DiagItem {
+                        section: "sni".into(),
+                        name: sni.clone(),
+                        status: if valid {
+                            health::CheckStatus::Unknown
+                        } else {
+                            health::CheckStatus::Fail
+                        },
+                        detail: if valid {
+                            "configured SNI not probed by local diagnosis".into()
+                        } else {
+                            "configured SNI has invalid shape".into()
+                        },
+                    });
+                }
+                if !deployed.is_empty() {
+                    rep.items.push(health::DiagItem {
+                        section: "firewall".into(),
+                        name: "host_cloud".into(),
+                        status: health::CheckStatus::Unknown,
+                        detail:
+                            "local listening does not prove host/cloud firewall allows the ports"
+                                .into(),
+                    });
+                    rep.items.push(health::DiagItem {
+                        section: "external".into(),
+                        name: "reachability".into(),
+                        status: health::CheckStatus::Unknown,
+                        detail: "external reachability/blocking not tested from this host".into(),
                     });
                 }
                 // Expected ports from configs, with the real
@@ -4699,6 +4922,15 @@ fn wired_cmd(
                                     _ => ports.push((p as u16, health::Proto::Tcp)),
                                 }
                             }
+                        }
+                    }
+                }
+                // Native shadowsocks-rust config: server_port, TCP+UDP.
+                if let Ok(cfg) = wcfg(root, "etc/shadowsocks/config.json", false) {
+                    if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
+                        if (1..=65535).contains(&p) {
+                            ports.push((p as u16, health::Proto::Tcp));
+                            ports.push((p as u16, health::Proto::Udp));
                         }
                     }
                 }
@@ -4791,9 +5023,7 @@ fn wired_cmd(
                     health::ports_all_listening(&rep.ports),
                     health::services_all_running(&rep.services)
                 ));
-                if has("--json") {
-                    notes.push(format!("diag_json={}", rep.to_json()));
-                }
+                notes.push(format!("diag_json={}", rep.to_json()));
                 if has("--write") {
                     notes.extend(wwrite(
                         root,
@@ -7707,8 +7937,30 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
         }
     })();
+    if g.suppress_output {
+        return match result {
+            Ok(_) => 0,
+            Err(_) => 4,
+        };
+    }
     match result {
-        Ok(lines) => emit(g.json, 0, cmd, &lines.join("; ")),
+        Ok(lines) => {
+            // health diag: exit code carries the verdict
+            // (fail=1, inconclusive=3), not a blanket success.
+            let rc = if cmd == "health"
+                && matches!(args.first().map(|s| s.as_str()), Some("diag") | None)
+            {
+                lines
+                    .iter()
+                    .find_map(|l| l.strip_prefix("diag_json="))
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
+                    .unwrap_or(0) as i32
+            } else {
+                0
+            };
+            emit_lines(g.json, rc, cmd, &lines)
+        }
         Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed: {e}")),
     }
 }
@@ -7720,8 +7972,11 @@ fn status(g: &Global) -> i32 {
     match g.load_state() {
         Ok(st) => {
             if g.json {
-                println!(
-                    "{}",
+                return emit_payload(
+                    true,
+                    0,
+                    "status",
+                    "status loaded",
                     json!({
                         "version": state::VERSION,
                         "build": state::BUILD,
@@ -7732,7 +7987,7 @@ fn status(g: &Global) -> i32 {
                         "env_valid": st.env_problems.is_empty(),
                         "cn_block": st.cn_block_enabled(),
                         "state_dir": st.root_display,
-                    })
+                    }),
                 );
             } else {
                 println!("A-Box status");
@@ -7764,14 +8019,23 @@ fn status(g: &Global) -> i32 {
             };
             let not_installed = !state_dir.is_dir();
             if g.json {
-                if not_installed {
-                    println!(
-                        "{}",
-                        json!({"build": state::BUILD, "installed": false, "core": "", "mode": ""})
-                    );
+                return if not_installed {
+                    emit_payload(
+                        true,
+                        0,
+                        "status",
+                        "not installed",
+                        json!({"build": state::BUILD, "installed": false, "core": "", "mode": ""}),
+                    )
                 } else {
-                    println!("{}", json!({"build": state::BUILD, "error": e}));
-                }
+                    emit_payload(
+                        true,
+                        0,
+                        "status",
+                        &e,
+                        json!({"build": state::BUILD, "error": e}),
+                    )
+                };
             } else {
                 println!("A-Box status");
                 println!("Build: {} ({})", state::BUILD, state::BUILD_EPOCH);
@@ -7792,11 +8056,7 @@ fn inspect(g: &Global) -> i32 {
         Ok(st) => {
             let v = st.inspect_json();
             if g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&v)
-                        .expect("serializing a serde_json::Value cannot fail")
-                );
+                return emit_payload(true, 0, "inspect", "inspect loaded", v);
             } else {
                 println!("A-Box inspect (read-only shadow)");
                 println!("Build: {} ({})", state::BUILD, state::BUILD_EPOCH);
@@ -7854,8 +8114,12 @@ fn inspect(g: &Global) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("inspect: {e}");
-            1
+            if g.json {
+                emit(true, 1, "inspect", &format!("inspect failed: {e}"))
+            } else {
+                eprintln!("inspect: {e}");
+                1
+            }
         }
     }
 }
@@ -11722,8 +11986,11 @@ fn menu(g: &Global) -> i32 {
                 })
                 .collect::<Vec<_>>()
         };
-        println!(
-            "{}",
+        return emit_payload(
+            true,
+            0,
+            "menu",
+            "menu inventory",
             json!({
                 "lang": lang0, "langs": LANGS, "i18n_keys_per_lang": I18N_KEYS_PER_LANG,
                 "items": items_json(menu::MAIN_ITEMS),
@@ -11732,9 +11999,8 @@ fn menu(g: &Global) -> i32 {
                 "toolbox_rows": menu::toolbox_rows(),
                 "toolbox": "Bash semantic two-column: main (1,6)..(5,10)/(11,16)..(15,20)/0; toolbox (1,5)..(4,8)/(9,13)..(12,16)/(17,18)/(19,0)",
                 "dispatch": "interactive stdin loop; every main/toolbox feature opens its Bash sub-page (menu_pages) and options execute Rust internals under --root / live dual gate",
-            })
+            }),
         );
-        return 0;
     }
     use std::io::BufRead;
     let theme = menu::Theme::detect();
@@ -11806,9 +12072,15 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
         "--cn-block-refresh" => {
             // Bash cn_block_refresh: no-op when disabled, else
             // derive artifacts then sync live configs.
-            let status = phase5_cmd("cn-block", &argv(&["status"]), g);
+            let quiet = suppressed(g);
+            let inner = if g.json { &quiet } else { g };
+            let status = phase5_cmd("cn-block", &argv(&["status"]), inner);
             if status != 0 {
-                return status;
+                return if g.json {
+                    emit(true, status, "cn-block-refresh", "cn-block status failed")
+                } else {
+                    status
+                };
             }
             let enabled = schema::policy_enabled(&schema::load_policy(&g.root));
             if !enabled {
@@ -11819,11 +12091,29 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
                     "cn-block disabled; nothing to refresh",
                 );
             }
-            let rc = phase5_cmd("cn-block", &argv(&["derive"]), g);
+            let rc = phase5_cmd("cn-block", &argv(&["derive"]), inner);
             if rc != 0 {
-                return rc;
+                return if g.json {
+                    emit(true, rc, "cn-block-refresh", "cn-block derive failed")
+                } else {
+                    rc
+                };
             }
-            phase5_cmd("cn-block", &argv(&["sync"]), g)
+            let rc = phase5_cmd("cn-block", &argv(&["sync"]), inner);
+            if g.json {
+                emit(
+                    true,
+                    rc,
+                    "cn-block-refresh",
+                    if rc == 0 {
+                        "cn-block refreshed"
+                    } else {
+                        "cn-block sync failed"
+                    },
+                )
+            } else {
+                rc
+            }
         }
         "upa" => phase5_cmd("argo", &argv(&["upa"]), g),
         "cf-register" => phase5_cmd("argo", &argv(&["register"]), g),
@@ -11892,14 +12182,28 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
             if units.is_empty() {
                 return emit(g.json, 0, cmd, "no A-Box managed units installed");
             }
+            let quiet = suppressed(g);
+            let inner = if g.json { &quiet } else { g };
             let mut rc = 0;
+            let mut results = Vec::new();
             for unit in &units {
-                let r = domain_cmd("svc", &argv(&["--action", action, "--unit", unit]), g);
+                let r = domain_cmd("svc", &argv(&["--action", action, "--unit", unit]), inner);
+                results.push(json!({"unit": unit, "exit_code": r}));
                 if r != 0 {
                     rc = r;
                 }
             }
-            rc
+            if g.json {
+                emit_data(
+                    true,
+                    rc,
+                    cmd,
+                    &format!("{action} {} managed unit(s)", units.len()),
+                    Some(json!({"units": results})),
+                )
+            } else {
+                rc
+            }
         }
         "--vless-enc" => match args.first().map(|s| s.as_str()) {
             Some("enable") => phase5_cmd("vless-enc", &argv(&[]), g),
@@ -11920,9 +12224,13 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
                 )
             }
             _ => {
-                // Bash: show_cli_help >&2; exit 2.
-                eprintln!("usage: --vless-enc enable|disable|status");
-                2
+                if g.json {
+                    emit(true, 2, cmd, "usage: --vless-enc enable|disable|status")
+                } else {
+                    // Bash: show_cli_help >&2; exit 2.
+                    eprintln!("usage: --vless-enc enable|disable|status");
+                    2
+                }
             }
         },
         _ => unreachable!("legacy_alias called for {cmd}"),
@@ -12054,12 +12362,7 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
 fn xray_config_autorecover(g: &Global) -> i32 {
     let mut exec = make_executor(g);
     let o = autorecover::run(&g.root, &mut *exec, live_allowed(g));
-    emit(
-        g.json,
-        o.rc,
-        "--xray-config-autorecover",
-        &o.lines.join("; "),
-    )
+    emit_lines(g.json, o.rc, "--xray-config-autorecover", &o.lines)
 }
 
 /// Bash --self-test equivalent: offline internal checks only (menu
@@ -12067,8 +12370,12 @@ fn xray_config_autorecover(g: &Global) -> i32 {
 /// root). No network, no host mutation.
 fn self_test(g: &Global) -> i32 {
     let mut failures = 0usize;
+    let mut checks: Vec<Value> = Vec::new();
     let mut check = |name: &str, ok: bool| {
-        println!("[self-test] {} {}", if ok { "PASS" } else { "FAIL" }, name);
+        if !g.json {
+            println!("[self-test] {} {}", if ok { "PASS" } else { "FAIL" }, name);
+        }
+        checks.push(json!({"name": name, "ok": ok}));
         if !ok {
             failures += 1;
         }
@@ -12106,6 +12413,7 @@ fn self_test(g: &Global) -> i32 {
         force_fallback: false,
         allow_nonroot: true,
         live: false,
+        suppress_output: true,
     };
     for (core, mode) in [
         ("xray", "VISION"),
@@ -12132,19 +12440,30 @@ fn self_test(g: &Global) -> i32 {
         let _ = &mut sg;
     }
     let _ = std::fs::remove_dir_all(&scratch);
-    println!(
-        "[self-test] {} ({} failure(s))",
-        if failures == 0 {
-            "SELF_TEST_OK"
-        } else {
-            "SELF_TEST_FAILED"
-        },
-        failures
-    );
-    if failures == 0 {
-        0
+    let rc = if failures == 0 { 0 } else { 1 };
+    if g.json {
+        emit_data(
+            true,
+            rc,
+            "--self-test",
+            if failures == 0 {
+                "SELF_TEST_OK"
+            } else {
+                "SELF_TEST_FAILED"
+            },
+            Some(json!({"checks": checks, "failures": failures})),
+        )
     } else {
-        1
+        println!(
+            "[self-test] {} ({} failure(s))",
+            if failures == 0 {
+                "SELF_TEST_OK"
+            } else {
+                "SELF_TEST_FAILED"
+            },
+            failures
+        );
+        rc
     }
 }
 
@@ -12152,11 +12471,16 @@ fn run() -> i32 {
     // args_os + explicit UTF-8 gate: env::args() panics on a
     // non-UTF8 argv (a hostile or accidental byte sequence must
     // be a clean rc=2, never a panic backtrace).
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let json_requested = raw_args.iter().any(|a| a == "--json");
     let mut args: Vec<String> = Vec::new();
-    for a in std::env::args_os().skip(1) {
+    for a in raw_args {
         match a.into_string() {
             Ok(s) => args.push(s),
             Err(_) => {
+                if json_requested {
+                    return emit(true, 2, "argv", "argument is not valid UTF-8");
+                }
                 eprintln!("argument is not valid UTF-8");
                 return 2;
             }
@@ -12173,12 +12497,36 @@ fn run() -> i32 {
     };
     match cmd {
         "--help" | "-h" | "help" => {
-            help();
-            0
+            if g.json {
+                emit_data(
+                    true,
+                    0,
+                    "help",
+                    "A-Box usage",
+                    Some(json!({"help": help_text()})),
+                )
+            } else {
+                help();
+                0
+            }
         }
         "--version" | "-V" => {
-            println!("A-Box {} ({})", state::BUILD, state::BUILD_EPOCH);
-            0
+            if g.json {
+                emit_data(
+                    true,
+                    0,
+                    "version",
+                    &format!("A-Box {} ({})", state::BUILD, state::BUILD_EPOCH),
+                    Some(json!({
+                        "version": state::VERSION,
+                        "build": state::BUILD,
+                        "build_epoch": state::BUILD_EPOCH,
+                    })),
+                )
+            } else {
+                println!("A-Box {} ({})", state::BUILD, state::BUILD_EPOCH);
+                0
+            }
         }
         "deploy" | "policy" | "upgrade" => fusion(cmd, &rest[1..], &mut g),
         "--status" | "status" => status(&g),
@@ -12205,10 +12553,20 @@ fn run() -> i32 {
         | "--start"
         | "--vless-enc" => legacy_alias(cmd, &rest[1..], &g),
         _ => {
-            // Bash: unknown first arg -> help to stderr, exit 2.
-            eprintln!("unknown command: {cmd}");
-            help();
-            2
+            if g.json {
+                emit_data(
+                    true,
+                    2,
+                    cmd,
+                    &format!("unknown command: {cmd}"),
+                    Some(json!({"help": help_text()})),
+                )
+            } else {
+                // Bash: unknown first arg -> help to stderr, exit 2.
+                eprintln!("unknown command: {cmd}");
+                help();
+                2
+            }
         }
     }
 }

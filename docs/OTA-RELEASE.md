@@ -4,11 +4,11 @@
 
 `Cargo.toml` is the only place a release number is written:
 
-| Surface | Value (v195) | Source |
+| Surface | Value (v196) | Source |
 |---|---|---|
-| Cargo semver / OTA meta `version` | `0.1.195` | `[package] version` |
-| `BUILD` (`--version`, status JSON) | `2026-12-14-rust-v195` | `[package.metadata.abox] build` |
-| `BUILD_EPOCH` | `20261214195` | `[package.metadata.abox] build_epoch` |
+| Cargo semver / OTA meta `version` | `0.1.196` | `[package] version` |
+| `BUILD` (`--version`, status JSON) | `2026-12-15-rust-v196` | `[package.metadata.abox] build` |
+| `BUILD_EPOCH` | `20261215196` | `[package.metadata.abox] build_epoch` |
 
 `build`/`build_epoch` keep the Bash `install.sh`
 `ABOX_BUILD`/`ABOX_BUILD_EPOCH` shape (unified at v194 on

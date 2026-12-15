@@ -51,14 +51,14 @@ A-Box 0.1.195 is a Rust program shipped as a static musl binary for x86_64 and a
 Official source, pinned to an immutable commit. This downloads the thin bootstrap only; the bootstrap then fetches the signed Rust binary for your architecture from the `abox-ota` release, verifies it, and runs it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 Third-party mirror of the same pinned bootstrap (transport only, not an official endpoint). Do not run it directly: download it, verify it byte-for-byte against the official source, then run it. Only use the mirror when you trust the proxy; never run an unverified mirror file in production:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 

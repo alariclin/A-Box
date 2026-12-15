@@ -51,14 +51,14 @@ A-Box 0.1.195 是一個 Rust 程式，以 x86_64 與 aarch64 雙架構靜態 mus
 官方來源，指令已鎖定到不可變的提交。這一步只下載薄引導腳本；引導腳本隨後從 `abox-ota` release 拉取對應架構的簽名 Rust 二進位，校驗後執行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 第三方鏡像（與上面是同一個鎖定引導腳本，僅作傳輸通道，不是官方入口）。不要直接執行：先下載，再與官方來源逐位元組比對，通過後才執行。僅在信任該代理時使用鏡像；未經核對的鏡像檔案不得用於生產：
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 

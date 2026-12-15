@@ -51,14 +51,14 @@ A-Box 0.1.195 یک برنامه Rust است که به‌صورت باینری ا
 منبع رسمی، با دستور قفل‌شده روی یک کامیت تغییرناپذیر. در این گام فقط راه‌انداز باریک دانلود می‌شود؛ سپس راه‌انداز باینری امضاشدهٔ Rust متناسب با معماری شما را از انتشار `abox-ota` می‌گیرد، بررسی و اجرا می‌کند:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 آینه شخص ثالث همان راه‌انداز قفل‌شده (فقط مسیر انتقال است، نه یک درگاه رسمی). آن را مستقیم اجرا نکنید: ابتدا دانلود کنید، سپس بایت‌به‌بایت با منبع رسمی مقایسه کنید و تنها پس از تطابق اجرا کنید. آینه را فقط زمانی به کار ببرید که به پروکسی اعتماد دارید؛ فایل بررسی‌نشدهٔ آینه را در محیط واقعی اجرا نکنید:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/cfa09d15a8775f66d1a7c3b8ca5d7081d3e3af79/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
